@@ -37,11 +37,12 @@ A second optional seam rebinds edges without rewriting the head:
 
 The default is again a no-op. `LadybugStore` creates edges under the same `extractor = 'upsert'` provenance as an upsert would, stamps each replacement edge's `metadata.edge_sources` entry through the same builder `upsert` uses (declaration index, declared and resolved targets, evidence id), and then runs `reconcile_declared_edges`. Content, identity metadata and history stay untouched; only the citation lists change. The vault importer uses it only for an unchanged declarer whose preferred exact target arrived in that import, so a byte-identical note can follow a newly named target without minting a content version and without losing the live edge's reference.
 
-Machine-made records, such as the guard's `guard_event` audit rows, go through one more optional seam:
+Machine-made records written by the event bus, such as the guard's `guard_event` audit rows and the export freshness flag, go through two more optional seams:
 
-- `async fn append_record(&self, namespace: &str, id: &str, vector: Vec<f32>, payload: MemoryPayload) -> Result<()>` — write one new row under a fresh id whose metadata declares no edges, `topology` or `domain`
+- `async fn append_record(&self, namespace: &str, id: &str, vector: Vec<f32>, payload: MemoryPayload) -> Result<()>` — write one new row under a fresh id
+- `async fn put_record(&self, namespace: &str, id: &str, vector: Vec<f32>, payload: MemoryPayload) -> Result<()>` — write a row under a fixed id: update it in place when this namespace owns it, create it when no row has the id
 
-The default calls `upsert`. `LadybugStore` writes the row with a single `CREATE` in one write turn, with the same facet stamping and lexical document as `upsert` but without its pre-write reads (ontology refresh, legacy-alias lookup, symbol list) and without mention detection on the text. `CREATE` refuses an id that already exists, so an override must never overwrite or move a row, and must refuse metadata it would otherwise have to resolve.
+Both default to `upsert`. `LadybugStore` writes each in one write turn, with the same facet stamping and lexical document as `upsert` but without its pre-write reads (ontology refresh, legacy-alias lookup, symbol list) and without mention detection on the text; an update in place removes the row's old mention-detector links. An override must never overwrite a row through `append_record` (`CREATE` refuses an existing id) and never move or touch another namespace's row through either. Both refuse what `upsert` would resolve first: edge fields, `topology`, `domain`, `mentions`, `action_type` rows and the namespace registry row.
 
 Both traits are generic over storage backend. The default implementation uses a local in-memory store; custom implementations can target GPU-accelerated indexes or distributed stores.
 
