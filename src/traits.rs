@@ -624,6 +624,15 @@ pub trait VectorStore: Send + Sync + AsAny {
         Ok(0)
     }
 
+    /// Every published source's `(active_generation, previous_generation)` in
+    /// `namespace`; `previous` is 0 when the source has published once. The
+    /// post-ingest normalize pass uses it to move a target pinned to a
+    /// source's previous generation onto that source's active one. The
+    /// default reports none, so no pin is moved.
+    async fn generation_pointers(&self, _namespace: &str) -> Result<Vec<(u64, u64)>> {
+        Ok(Vec::new())
+    }
+
     /// The ids of every node in `generation`. A storage-level primitive for
     /// generation-scoped filtering and tests; the default returns nothing.
     async fn generation_nodes(&self, _namespace: &str, _generation: u64) -> Result<Vec<String>> {

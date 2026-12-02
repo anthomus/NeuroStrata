@@ -38,11 +38,74 @@ impl PostIngestNormalize {
 const NORMALIZABLE_RELATION_KEYS: [&str; 4] =
     ["related_to", "contained_by", "governs", "extracted_from"];
 
+/// Where a target pinned to an older generation of this namespace moves.
+///
+/// A generation-scoped target (`ns::G::path`) is how a memory belongs to one
+/// worktree's tree. When that worktree publishes a new generation, its
+/// previous one stays as history and file lookups stop seeing it, so the pin
+/// follows the worktree: from a source's previous generation to its active
+/// one. With a single source in the namespace, every older generation is that
+/// source's, so it moves too. Another worktree's pin is never moved.
+///
+/// Limit: with several sources, only a pin on a source's immediate previous
+/// generation moves. A pin two publishes behind (two re-ingests before a
+/// normalize pass, or a file missing from one generation and back in a later
+/// one) stays where it is, because the store keeps no record of which source
+/// an older generation belonged to.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct GenerationSuccessors {
+    namespace: String,
+    by_previous: std::collections::HashMap<u64, u64>,
+    only_active: Option<u64>,
+}
+
+impl GenerationSuccessors {
+    /// `pointers` are every source's `(active, previous)` in `namespace`.
+    pub(crate) fn new(namespace: &str, pointers: &[(u64, u64)]) -> Self {
+        let by_previous = pointers
+            .iter()
+            .filter(|(active, previous)| *previous > 0 && previous != active)
+            .map(|(active, previous)| (*previous, *active))
+            .collect();
+        let only_active = match pointers {
+            [(active, _)] => Some(*active),
+            _ => None,
+        };
+        Self {
+            namespace: namespace.to_string(),
+            by_previous,
+            only_active,
+        }
+    }
+
+    /// The id `target` should name now, when it is pinned to a superseded
+    /// generation of this namespace and the same path exists in the newer one.
+    fn successor_of(
+        &self,
+        target: &str,
+        known: &crate::store::ladybug::KnownIds<'_>,
+    ) -> Option<String> {
+        let (namespace, generation, path) = crate::parser::ingest::split_scoped_id(target)?;
+        if namespace != self.namespace {
+            return None;
+        }
+        let next = match self.by_previous.get(&generation) {
+            Some(next) => *next,
+            None => self.only_active.filter(|active| generation < *active)?,
+        };
+        let moved = crate::parser::ingest::generation_scoped_id(&namespace, next, &path);
+        // A file gone from the newer generation keeps its old target: its
+        // link stops matching, as it does today.
+        known.contains(moved.as_str()).then_some(moved)
+    }
+}
+
 /// Rewrite every string element of the four relation arrays in one memory's
 /// metadata. Returns true when anything changed; the metadata object is
 /// mutated in place so the caller only needs to persist it.
 fn normalize_payload_metadata(
     known: &crate::store::ladybug::KnownIds<'_>,
+    successors: &GenerationSuccessors,
     metadata: &mut serde_json::Value,
 ) -> bool {
     use serde_json::Value;
@@ -57,6 +120,13 @@ fn normalize_payload_metadata(
         };
         for item in arr.iter_mut() {
             let Value::String(s) = item else { continue };
+            // First, so it also applies when the old generation's node is no
+            // longer listed (listings only return active generations).
+            if let Some(moved) = successors.successor_of(s.as_str(), known) {
+                *item = Value::String(moved);
+                changed = true;
+                continue;
+            }
             if known.contains(s.as_str()) {
                 continue;
             }
@@ -84,6 +154,11 @@ pub async fn normalize_namespace_targets(
         .await
         .map_err(|e| e.to_string())?;
     let known = crate::store::ladybug::KnownIds::new(all.iter().map(|m| m.id.as_str()));
+    let pointers = store
+        .generation_pointers(namespace)
+        .await
+        .map_err(|e| e.to_string())?;
+    let successors = GenerationSuccessors::new(namespace, &pointers);
     let mut updated = 0usize;
 
     for mem in &all {
@@ -95,7 +170,7 @@ pub async fn normalize_namespace_targets(
             continue;
         }
         let mut payload = mem.payload.clone();
-        let changed = normalize_payload_metadata(&known, &mut payload.metadata);
+        let changed = normalize_payload_metadata(&known, &successors, &mut payload.metadata);
         if !changed {
             continue;
         }
@@ -245,6 +320,55 @@ mod tests {
     }
 
     #[test]
+    fn a_pin_moves_only_within_its_own_source() {
+        let known = crate::store::ladybug::KnownIds::new([
+            "ns::3::a.rs",
+            "ns::4::a.rs",
+            "ns::3::gone.rs",
+            "ns::2::a.rs",
+            "other::3::a.rs",
+        ]);
+        // Source A published 3 then 4; source B is on 2 and never republished.
+        let successors = GenerationSuccessors::new("ns", &[(4, 3), (2, 0)]);
+        let mut meta = serde_json::json!({
+            "governs": ["ns::3::a.rs", "ns::3::gone.rs", "ns::2::a.rs", "other::3::a.rs"]
+        });
+        assert!(normalize_payload_metadata(&known, &successors, &mut meta));
+        assert_eq!(
+            meta["governs"],
+            serde_json::json!([
+                "ns::4::a.rs",
+                "ns::3::gone.rs",
+                "ns::2::a.rs",
+                "other::3::a.rs"
+            ]),
+            "A's pin moves; a missing file, B's pin and another namespace stay"
+        );
+        assert!(!normalize_payload_metadata(&known, &successors, &mut meta));
+    }
+
+    /// The documented limit: with several sources, a pin two publishes behind
+    /// its source is not moved, because nothing records which source owned it.
+    #[test]
+    fn with_several_sources_a_pin_two_publishes_behind_stays_put() {
+        let known = crate::store::ladybug::KnownIds::new(["ns::1::a.rs", "ns::5::a.rs"]);
+        // Source A went 1 -> 3 -> 5; source B is on 4.
+        let successors = GenerationSuccessors::new("ns", &[(5, 3), (4, 0)]);
+        let mut meta = serde_json::json!({ "governs": ["ns::1::a.rs"] });
+        assert!(!normalize_payload_metadata(&known, &successors, &mut meta));
+        assert_eq!(meta["governs"], serde_json::json!(["ns::1::a.rs"]));
+    }
+
+    #[test]
+    fn with_one_source_every_older_generation_moves_to_its_active_one() {
+        let known = crate::store::ladybug::KnownIds::new(["ns::2::a.rs", "ns::4::a.rs"]);
+        let successors = GenerationSuccessors::new("ns", &[(4, 3)]);
+        let mut meta = serde_json::json!({ "governs": ["ns::2::a.rs"] });
+        assert!(normalize_payload_metadata(&known, &successors, &mut meta));
+        assert_eq!(meta["governs"], serde_json::json!(["ns::4::a.rs"]));
+    }
+
+    #[test]
     fn normalize_payload_metadata_rewrites_and_flags_change() {
         let known = crate::store::ladybug::KnownIds::new(["NeuroStrata::src/lib.rs"]);
         let mut meta = serde_json::json!({
@@ -252,12 +376,20 @@ mod tests {
             "governs": [],
             "topology": {"component": "x"}
         });
-        assert!(normalize_payload_metadata(&known, &mut meta));
+        assert!(normalize_payload_metadata(
+            &known,
+            &GenerationSuccessors::default(),
+            &mut meta
+        ));
         assert_eq!(meta["related_to"][0], "NeuroStrata::src/lib.rs");
         assert_eq!(meta["related_to"][1], "NeuroStrata::src/lib.rs");
         assert_eq!(meta["related_to"][2], "docs/absent.md");
         // Second pass: already normalized, so nothing changes.
-        assert!(!normalize_payload_metadata(&known, &mut meta));
+        assert!(!normalize_payload_metadata(
+            &known,
+            &GenerationSuccessors::default(),
+            &mut meta
+        ));
         assert_eq!(
             meta,
             serde_json::json!({

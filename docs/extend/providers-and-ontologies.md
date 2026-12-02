@@ -37,6 +37,12 @@ A second optional seam rebinds edges without rewriting the head:
 
 The default is again a no-op. `LadybugStore` creates edges under the same `extractor = 'upsert'` provenance as an upsert would, stamps each replacement edge's `metadata.edge_sources` entry through the same builder `upsert` uses (declaration index, declared and resolved targets, evidence id), and then runs `reconcile_declared_edges`. Content, identity metadata and history stay untouched; only the citation lists change. The vault importer uses it only for an unchanged declarer whose preferred exact target arrived in that import, so a byte-identical note can follow a newly named target without minting a content version and without losing the live edge's reference.
 
+A store with staged generations can also report them through an optional seam:
+
+- `async fn generation_pointers(&self, namespace: &str) -> Result<Vec<(u64, u64)>>` — every published source's `(active_generation, previous_generation)` in `namespace`; `previous` is 0 when the source has published once
+
+The default reports none. The post-ingest normalize pass uses it to move a relation target pinned to a source's previous generation (`ns::G::path`) onto that source's active one when the file still exists there, so a rule saved against one generation keeps matching its file after a re-ingest. A store that does not report pointers moves no targets.
+
 Both traits are generic over storage backend. The default implementation uses a local in-memory store; custom implementations can target GPU-accelerated indexes or distributed stores.
 
 ## Custom `JudgmentProvider` Adapters

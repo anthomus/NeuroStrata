@@ -3458,6 +3458,127 @@ mod tests {
         std::fs::remove_dir_all(&db).ok();
     }
 
+    /// A memory pinned to one worktree's generation follows that worktree's
+    /// next generation after a re-ingest, when the file is still there. A pin
+    /// on another worktree, or on a file the re-ingest removed, stays put.
+    #[tokio::test]
+    async fn a_pin_follows_its_worktree_to_the_next_generation() {
+        let worktree_a = std::env::temp_dir().join(format!("ns-pin-a-{}", uuid::Uuid::new_v4()));
+        let worktree_b = std::env::temp_dir().join(format!("ns-pin-b-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&worktree_a).expect("create worktree a");
+        std::fs::create_dir_all(&worktree_b).expect("create worktree b");
+        std::fs::write(worktree_a.join("hello.rs"), "fn main() {}").expect("write a");
+        std::fs::write(worktree_a.join("gone.rs"), "fn gone() {}").expect("write a2");
+        std::fs::write(worktree_b.join("hello.rs"), "fn main() { loop {} }").expect("write b");
+
+        let db = std::env::temp_dir().join(format!("ns-pin-db-{}", uuid::Uuid::new_v4()));
+        let store: Arc<dyn VectorStore> =
+            Arc::new(crate::store::LadybugStore::for_testing(&db, 4).expect("open temp database"));
+        store.init("shared-ns").await.expect("create the schema");
+        let schema =
+            ParserSchema::load(include_str!("../schema.json")).expect("shipped schema parses");
+        let ingest = |root: std::path::PathBuf| {
+            let store = store.clone();
+            let schema = schema.clone();
+            async move {
+                ingest_directory(
+                    &root,
+                    &schema,
+                    Arc::new(ZeroEmbedder),
+                    store,
+                    "shared-ns",
+                    None,
+                    &[],
+                )
+                .await
+                .expect("ingest");
+            }
+        };
+        ingest(worktree_a.clone()).await; // generation 1
+        ingest(worktree_b.clone()).await; // generation 2
+
+        let rule = |governs: &str| crate::traits::MemoryPayload {
+            content: "a rule".to_string(),
+            user_id: "agent".to_string(),
+            memory_type: "rule".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: serde_json::json!({ "governs": [governs] }),
+        };
+        for (id, target) in [
+            (
+                "rule-on-a",
+                generation_scoped_id("shared-ns", 1, "hello.rs"),
+            ),
+            (
+                "rule-on-b",
+                generation_scoped_id("shared-ns", 2, "hello.rs"),
+            ),
+            (
+                "rule-on-gone",
+                generation_scoped_id("shared-ns", 1, "gone.rs"),
+            ),
+        ] {
+            store
+                .upsert("shared-ns", id, vec![0.0; 4], rule(&target))
+                .await
+                .expect("seed a pinned rule");
+        }
+
+        // Worktree A drops one file and re-ingests: generation 3.
+        std::fs::remove_file(worktree_a.join("gone.rs")).expect("delete a file");
+        ingest(worktree_a.clone()).await;
+        assert_eq!(
+            store
+                .active_generation("shared-ns", &source_key_for(&worktree_a))
+                .await
+                .expect("read"),
+            3
+        );
+
+        crate::events::subscribers::post_ingest_normalize::normalize_namespace_targets(
+            store.as_ref(),
+            "shared-ns",
+        )
+        .await
+        .expect("normalize");
+
+        let governs = |id: &'static str| {
+            let store = store.clone();
+            async move {
+                let (_, payload) = store
+                    .get("shared-ns", id)
+                    .await
+                    .expect("read")
+                    .expect("rule exists");
+                payload.metadata["governs"][0]
+                    .as_str()
+                    .expect("one target")
+                    .to_string()
+            }
+        };
+        assert_eq!(
+            governs("rule-on-a").await,
+            generation_scoped_id("shared-ns", 3, "hello.rs"),
+            "the pin follows worktree A to its new generation"
+        );
+        assert_eq!(
+            governs("rule-on-b").await,
+            generation_scoped_id("shared-ns", 2, "hello.rs"),
+            "worktree B's pin is not moved"
+        );
+        assert_eq!(
+            governs("rule-on-gone").await,
+            generation_scoped_id("shared-ns", 1, "gone.rs"),
+            "a pin on a file the re-ingest removed stays where it was"
+        );
+
+        std::fs::remove_dir_all(&worktree_a).ok();
+        std::fs::remove_dir_all(&worktree_b).ok();
+        std::fs::remove_dir_all(&db).ok();
+    }
+
     #[tokio::test]
     async fn two_worktrees_ingest_the_same_namespace_into_distinct_generations() {
         // Two worktrees of one repository share a namespace but not a source.

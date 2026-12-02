@@ -16329,6 +16329,17 @@ impl VectorStore for LadybugStore {
         Ok(())
     }
 
+    async fn generation_pointers(&self, namespace: &str) -> Result<Vec<(u64, u64)>> {
+        let namespace = namespace.to_string();
+        let pointers = self
+            .with_conn(move |conn| ingest_pointers_of(conn, &namespace))
+            .await?;
+        Ok(pointers
+            .into_iter()
+            .map(|(_, active, previous)| (active, previous))
+            .collect())
+    }
+
     async fn active_generation(&self, namespace: &str, source_key: &str) -> Result<u64> {
         let namespace = namespace.to_string();
         let source_key = source_key.to_string();
