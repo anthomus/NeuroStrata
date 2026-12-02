@@ -37,6 +37,12 @@ A second optional seam rebinds edges without rewriting the head:
 
 The default is again a no-op. `LadybugStore` creates edges under the same `extractor = 'upsert'` provenance as an upsert would, stamps each replacement edge's `metadata.edge_sources` entry through the same builder `upsert` uses (declaration index, declared and resolved targets, evidence id), and then runs `reconcile_declared_edges`. Content, identity metadata and history stay untouched; only the citation lists change. The vault importer uses it only for an unchanged declarer whose preferred exact target arrived in that import, so a byte-identical note can follow a newly named target without minting a content version and without losing the live edge's reference.
 
+Machine-made records, such as the guard's `guard_event` audit rows, go through one more optional seam:
+
+- `async fn append_record(&self, namespace: &str, id: &str, vector: Vec<f32>, payload: MemoryPayload) -> Result<()>` — write one new row under a fresh id whose metadata declares no edges, `topology` or `domain`
+
+The default calls `upsert`. `LadybugStore` writes the row with a single `CREATE` in one write turn, with the same facet stamping and lexical document as `upsert` but without its pre-write reads (ontology refresh, legacy-alias lookup, symbol list) and without mention detection on the text. `CREATE` refuses an id that already exists, so an override must never overwrite or move a row, and must refuse metadata it would otherwise have to resolve.
+
 Both traits are generic over storage backend. The default implementation uses a local in-memory store; custom implementations can target GPU-accelerated indexes or distributed stores.
 
 ## Custom `JudgmentProvider` Adapters
