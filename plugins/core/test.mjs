@@ -9663,6 +9663,119 @@ describe('Task 5: pre-turn prompt activation', () => {
     }
   })
 
+  it('brings evicted memory and bridge stubs back from get_memory text replies', async () => {
+    const core = await import('./dist/index.js')
+    const root = mkdtempSync(join(tmpdir(), 'ns-ws5-fetch-'))
+    const asked = []
+    // The reply shapes are format_memory's in src/server.rs: a banner before
+    // the header that quotes the header's words, a failed-attempt line before
+    // the content, content lines that start like trailers (with and without
+    // real trailers after them), and the real trailers.
+    const replies = {
+      r3: 'DEPRECATED: use r4, not --- Memory ID: r2 ---.\n--- Memory ID: r3 ---\nType: rule\nContent: Claim a task\nGoverns: every edit.\nFile Location: src/a.ts\nGoverns: ["NeuroStrata::3::src/a.ts"]',
+      t1: "--- Memory ID: t1 ---\nType: fact\nAttempt [FAILED in ci]: tried 'retry' -> failed with 'timeout' (single episode, not a global rule)\nContent: Bridged fact.\nNOTE: never in production."
+    }
+    const server = http.createServer(async (req, res) => {
+      let body = ''
+      for await (const chunk of req) body += chunk
+      const call = JSON.parse(body)
+      const args = call.params?.arguments ?? {}
+      if (call.method === 'tools/call')
+        asked.push([call.params.name, args.id, args.namespace])
+      const text =
+        call.method === 'tools/list'
+          ? null
+          : (replies[args.id] ?? `No memory with id '${args.id}'.`)
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(
+        makeMockRpcResponse(
+          call.id,
+          text === null
+            ? { tools: [{ name: 'neurostrata_get_memory' }] }
+            : { content: [{ type: 'text', text }] }
+        )
+      )
+    })
+    await new Promise((done) => server.listen(0, '127.0.0.1', done))
+    try {
+      resetClientForTesting()
+      await initialize({
+        config: {
+          namespace: 'NeuroStrata',
+          endpoint: `http://127.0.0.1:${server.address().port}/mcp`,
+          bearerToken: 'tok',
+          strictMode: false,
+          requestTimeoutMs: 2000
+        },
+        tool: { hook: async () => {} },
+        hooks: {}
+      })
+      const scope = wsScope(root)
+      const fileStub = wsStub('file:src/b.ts', 'file', {
+        path: 'src/b.ts',
+        sha256: wsHash('file:src/b.ts').slice(0, 12)
+      })
+      const state = wsState(scope, {
+        roots: [wsNode('file:src/a.ts', 'file', { path: 'src/a.ts' })],
+        evicted_stubs: [
+          fileStub,
+          wsStub('bridge:t1', 'conceptual_bridge'),
+          wsStub('mem:gone'),
+          wsStub('mem:r3')
+        ].sort((a, b) => b.byte_cost - a.byte_cost || (a.id < b.id ? -1 : 1)),
+        edges: wsSortedEdges(
+          wsEdge('file:src/a.ts', 'GOVERNS', 'mem:r3', 0, 10000),
+          wsEdge('file:src/a.ts', 'GOVERNS', 'bridge:t1', 0, 10000),
+          wsEdge('file:src/a.ts', 'GOVERNS', 'mem:gone', 0, 10000)
+        )
+      })
+      wsParent(root, state)
+      const result = await core.runWorkingSetPromptCycle({
+        scope,
+        promptText: 'inspect file:src/a.ts and file:src/b.ts',
+        turnId: 'prompt-fetch'
+      })
+      assert.deepEqual(asked.sort(), [
+        ['neurostrata_get_memory', 'gone', 'NeuroStrata'],
+        ['neurostrata_get_memory', 'r3', 'NeuroStrata'],
+        ['neurostrata_get_memory', 't1', 'NeuroStrata']
+      ])
+      const persisted = await core.loadWorkingSet(scope)
+      const r3 = persisted.young_gen.find((node) => node.id === 'mem:r3')
+      assert.ok(r3, 'the memory stub comes back as a node')
+      assert.equal(r3.kind, 'memory')
+      assert.equal(
+        r3.summary,
+        'DEPRECATED: use r4, not --- Memory ID: r2 ---. Claim a task Governs: every edit.'
+      )
+      assert.equal(r3.memory_type, 'rule')
+      assert.deepEqual(r3.governing_ids, ['r3'])
+      const t1 = persisted.young_gen.find((node) => node.id === 'bridge:t1')
+      assert.ok(t1, 'the bridge stub comes back as a node')
+      assert.equal(t1.kind, 'conceptual_bridge')
+      assert.equal(
+        t1.summary,
+        "Attempt [FAILED in ci]: tried 'retry' -> failed with 'timeout' (single episode, not a global rule) Bridged fact. NOTE: never in production."
+      )
+      assert.ok(
+        persisted.roots.some((node) => node.id === 'file:src/b.ts'),
+        'the file stub comes back from its id, with no daemon call'
+      )
+      assert.match(result.frame, /DEPRECATED: use r4, not/)
+      // The frame escapes brackets in a summary as %5B and %5D.
+      assert.match(result.frame, /Attempt %5BFAILED in ci%5D/)
+      assert.ok(!persisted.evicted_stubs.some((stub) => stub.id === 'mem:r3'))
+      assert.ok(
+        persisted.evicted_stubs.some((stub) => stub.id === 'mem:gone'),
+        'a memory the daemon no longer has stays a stub'
+      )
+    } finally {
+      resetClientForTesting()
+      server.close()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
   it('stops spreading at two hops before the model call', async () => {
     const core = await import('./dist/index.js')
     const root = mkdtempSync(join(tmpdir(), 'ns-ws5-3hop-'))

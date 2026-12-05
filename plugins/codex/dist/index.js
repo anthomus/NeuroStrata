@@ -4361,47 +4361,112 @@ export function wsSyncBridges(state, parent) {
         state.young_gen.push(node);
     }
 }
+/**
+ * The lines `format_memory` (src/server.rs) writes after the content, in
+ * order, each matched by its whole shape so a content line that only starts
+ * with the same label is not taken for one.
+ */
+const MEMORY_REPLY_TRAILERS = [
+    /^File Location: /u,
+    /^Code Graph Locations: /u,
+    /^Related Nodes: \[.*\]$/u,
+    /^Contained By: \[.*\]$/u,
+    /^Governs: \[.*\]$/u,
+    /^NOTE: the prose above lists Governs /u
+];
+const MEMORY_REPLY_HEADER = /(?:^|\n)--- Memory ID: [^\n]* ---\nType: /u;
+/**
+ * The parts of `neurostrata_get_memory`'s text reply a working-set node
+ * needs: its type, and its content with the notices the daemon puts around
+ * it kept in front (a deprecation banner before the header, a failed-attempt
+ * line between the type and the content).
+ */
+function wsParseMemoryReply(text) {
+    // The header is the marker line followed by the Type line, so the same
+    // words inside a deprecation banner are not taken for it.
+    const header = MEMORY_REPLY_HEADER.exec(text);
+    if (!header)
+        return null;
+    const start = header.index + (header[0].startsWith('\n') ? 1 : 0);
+    const banner = text.slice(0, start).trim();
+    const lines = text.slice(start).split('\n');
+    const at = lines.findIndex((line, i) => i > 1 && line.startsWith('Content: '));
+    if (at === -1)
+        return null;
+    const notes = lines.slice(2, at).join(' ').trim();
+    // Trailer lines are one line each, in a fixed order after the content.
+    // Reading them from the end keeps a content line that only looks like one.
+    let end = lines.length;
+    let next = MEMORY_REPLY_TRAILERS.length;
+    while (end - 1 > at) {
+        const line = lines[end - 1];
+        const k = MEMORY_REPLY_TRAILERS.findIndex((shape) => shape.test(line));
+        if (k === -1 || k >= next)
+            break;
+        next = k;
+        end--;
+    }
+    const content = [
+        lines[at].slice('Content: '.length),
+        ...lines.slice(at + 1, end)
+    ].join('\n');
+    return {
+        memoryType: lines[1].slice('Type: '.length).trim(),
+        content: [banner, notes, content.trim()].filter(Boolean).join(' ')
+    };
+}
+const WS_CONTROL_CHARS_ALL = new RegExp(CONTROL_CHARS.source, 'gu');
+/**
+ * Bring an evicted stub back as a node. A file or symbol node holds only its
+ * path, so it is rebuilt from the stub's id. Memory and conceptual-bridge
+ * stubs name a stored row: `neurostrata_get_memory` answers in text, so the
+ * id and kind come from the stub and the type and content from the reply.
+ * Task-header and Golden-Rule nodes are never evicted.
+ */
 async function wsExpansion(request) {
+    if (request.id.startsWith('file:') || request.id.startsWith('symbol:')) {
+        // With nothing resident, the touch is read from the id alone.
+        const none = { roots: [], young_gen: [], evicted_stubs: [] };
+        const touch = wsTouchForId(none, request.id);
+        if (!touch || (touch.kind !== 'file' && touch.kind !== 'symbol'))
+            return null;
+        const node = wsTouchNode(touch, 0, process.cwd());
+        return node === null ? null : wsValidateNode(node, 'roots');
+    }
     if (!mcpClient)
         return null;
+    const kind = request.id.startsWith('mem:')
+        ? 'memory'
+        : request.id.startsWith('bridge:')
+            ? 'conceptual_bridge'
+            : null;
+    const namespace = asString(request.input.namespace);
+    const memoryId = request.id.slice(request.id.indexOf(':') + 1);
+    if (!kind || !namespace || !memoryId)
+        return null;
     try {
-        const text = await mcpClient.callTool(request.expandTool, request.input);
-        const body = wsRecord(JSON.parse(text));
-        const value = wsRecord(body?.memory) ?? wsRecord(body?.node) ?? body;
-        if (!value)
+        const text = await mcpClient.callTool('neurostrata_get_memory', {
+            namespace,
+            id: memoryId
+        });
+        const reply = wsParseMemoryReply(text);
+        if (!reply)
             return null;
-        const id = asString(value.id);
-        const kind = asString(value.kind);
-        if (!id || !kind || !NODE_KINDS.has(kind) || kind === 'recall_text')
+        const node = wsTouchNode({ id: request.id, kind, memoryId }, 0, '');
+        if (!node)
             return null;
-        const summary = asString(value.summary) ?? asString(value.content) ?? id;
-        const collection = IMMORTAL_KINDS.has(kind) || PINNED_KINDS.has(kind) ? 'roots' : 'young_gen';
-        const expand_tool = kind === 'file' || kind === 'symbol'
-            ? 'neurostrata_memories_for_file'
-            : kind === 'task_header' || kind === 'golden_rule'
-                ? 'neurostrata_get_snapshot'
-                : kind === 'ast_summary' || kind === 'conceptual_bridge'
-                    ? 'neurostrata_related'
-                    : 'neurostrata_get_memory';
-        const node = {
-            id,
-            kind,
-            label: wsTruncateUtf8(asString(value.label) ?? id, 128),
-            summary: wsTruncateUtf8(summary, WORKING_SET_SUMMARY_MAX_BYTES),
-            governing_ids: wsGoverningIds(Array.isArray(value.governing_ids)
-                ? value.governing_ids
-                : []) ?? [],
-            byte_cost: 1,
-            last_touched_turn: 0,
-            expand_tool,
-            ...(typeof value.path === 'string' ? { path: value.path } : {}),
-            ...(typeof value.symbol === 'string' ? { symbol: value.symbol } : {}),
-            ...(typeof value.memory_type === 'string'
-                ? { memory_type: value.memory_type }
-                : {})
-        };
-        node.byte_cost = Buffer.byteLength(wsCanonicalNodeLine(node, collection));
-        return wsValidateNode(node, collection);
+        const oneLine = reply.content
+            .replace(/\s+/gu, ' ')
+            .replace(WS_CONTROL_CHARS_ALL, ' ')
+            .trim();
+        node.summary = wsTruncateUtf8(oneLine || memoryId, WORKING_SET_SUMMARY_MAX_BYTES);
+        if (kind === 'memory') {
+            node.governing_ids = wsGoverningIds([memoryId]) ?? [];
+            if (wsText(reply.memoryType, 64, true))
+                node.memory_type = reply.memoryType;
+        }
+        node.byte_cost = Buffer.byteLength(wsCanonicalNodeLine(node, 'young_gen'));
+        return wsValidateNode(node, 'young_gen');
     }
     catch {
         return null;
