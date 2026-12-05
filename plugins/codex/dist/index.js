@@ -4361,15 +4361,20 @@ export function wsSyncBridges(state, parent) {
         state.young_gen.push(node);
     }
 }
-/** The lines `format_memory` (src/server.rs) writes after the content, in order. */
+/**
+ * The lines `format_memory` (src/server.rs) writes after the content, in
+ * order, each matched by its whole shape so a content line that only starts
+ * with the same label is not taken for one.
+ */
 const MEMORY_REPLY_TRAILERS = [
-    'File Location',
-    'Code Graph Locations',
-    'Related Nodes',
-    'Contained By',
-    'Governs',
-    'NOTE'
+    /^File Location: /u,
+    /^Code Graph Locations: /u,
+    /^Related Nodes: \[.*\]$/u,
+    /^Contained By: \[.*\]$/u,
+    /^Governs: \[.*\]$/u,
+    /^NOTE: the prose above lists Governs /u
 ];
+const MEMORY_REPLY_HEADER = /(?:^|\n)--- Memory ID: [^\n]* ---\nType: /u;
 /**
  * The parts of `neurostrata_get_memory`'s text reply a working-set node
  * needs: its type, and its content with the notices the daemon puts around
@@ -4377,13 +4382,14 @@ const MEMORY_REPLY_TRAILERS = [
  * line between the type and the content).
  */
 function wsParseMemoryReply(text) {
-    const start = text.indexOf('--- Memory ID: ');
-    if (start === -1)
+    // The header is the marker line followed by the Type line, so the same
+    // words inside a deprecation banner are not taken for it.
+    const header = MEMORY_REPLY_HEADER.exec(text);
+    if (!header)
         return null;
+    const start = header.index + (header[0].startsWith('\n') ? 1 : 0);
     const banner = text.slice(0, start).trim();
     const lines = text.slice(start).split('\n');
-    if (!lines[1]?.startsWith('Type: '))
-        return null;
     const at = lines.findIndex((line, i) => i > 1 && line.startsWith('Content: '));
     if (at === -1)
         return null;
@@ -4394,7 +4400,7 @@ function wsParseMemoryReply(text) {
     let next = MEMORY_REPLY_TRAILERS.length;
     while (end - 1 > at) {
         const line = lines[end - 1];
-        const k = MEMORY_REPLY_TRAILERS.findIndex((label) => line.startsWith(`${label}: `));
+        const k = MEMORY_REPLY_TRAILERS.findIndex((shape) => shape.test(line));
         if (k === -1 || k >= next)
             break;
         next = k;

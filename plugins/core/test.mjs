@@ -9668,11 +9668,12 @@ describe('Task 5: pre-turn prompt activation', () => {
     const root = mkdtempSync(join(tmpdir(), 'ns-ws5-fetch-'))
     const asked = []
     // The reply shapes are format_memory's in src/server.rs: a banner before
-    // the header, a failed-attempt line before the content, a content line
-    // that looks like a trailer, and the real trailers after it.
+    // the header that quotes the header's words, a failed-attempt line before
+    // the content, content lines that start like trailers (with and without
+    // real trailers after them), and the real trailers.
     const replies = {
-      r3: 'DEPRECATED: use r4.\n--- Memory ID: r3 ---\nType: rule\nContent: Claim a task\nGoverns: every edit.\nFile Location: src/a.ts\nGoverns: ["NeuroStrata::3::src/a.ts"]',
-      t1: "--- Memory ID: t1 ---\nType: fact\nAttempt [FAILED in ci]: tried 'retry' -> failed with 'timeout' (single episode, not a global rule)\nContent: Bridged fact."
+      r3: 'DEPRECATED: use r4, not --- Memory ID: r2 ---.\n--- Memory ID: r3 ---\nType: rule\nContent: Claim a task\nGoverns: every edit.\nFile Location: src/a.ts\nGoverns: ["NeuroStrata::3::src/a.ts"]',
+      t1: "--- Memory ID: t1 ---\nType: fact\nAttempt [FAILED in ci]: tried 'retry' -> failed with 'timeout' (single episode, not a global rule)\nContent: Bridged fact.\nNOTE: never in production."
     }
     const server = http.createServer(async (req, res) => {
       let body = ''
@@ -9745,19 +9746,22 @@ describe('Task 5: pre-turn prompt activation', () => {
       assert.equal(r3.kind, 'memory')
       assert.equal(
         r3.summary,
-        'DEPRECATED: use r4. Claim a task Governs: every edit.'
+        'DEPRECATED: use r4, not --- Memory ID: r2 ---. Claim a task Governs: every edit.'
       )
       assert.equal(r3.memory_type, 'rule')
       assert.deepEqual(r3.governing_ids, ['r3'])
       const t1 = persisted.young_gen.find((node) => node.id === 'bridge:t1')
       assert.ok(t1, 'the bridge stub comes back as a node')
       assert.equal(t1.kind, 'conceptual_bridge')
-      assert.match(t1.summary, /^Attempt \[FAILED in ci\].* Bridged fact\.$/)
+      assert.equal(
+        t1.summary,
+        "Attempt [FAILED in ci]: tried 'retry' -> failed with 'timeout' (single episode, not a global rule) Bridged fact. NOTE: never in production."
+      )
       assert.ok(
         persisted.roots.some((node) => node.id === 'file:src/b.ts'),
         'the file stub comes back from its id, with no daemon call'
       )
-      assert.match(result.frame, /DEPRECATED: use r4\. Claim a task/)
+      assert.match(result.frame, /DEPRECATED: use r4, not/)
       // The frame escapes brackets in a summary as %5B and %5D.
       assert.match(result.frame, /Attempt %5BFAILED in ci%5D/)
       assert.ok(!persisted.evicted_stubs.some((stub) => stub.id === 'mem:r3'))
