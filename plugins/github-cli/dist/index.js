@@ -4361,37 +4361,72 @@ export function wsSyncBridges(state, parent) {
         state.young_gen.push(node);
     }
 }
+/** The lines `format_memory` (src/server.rs) writes after the content, in order. */
+const MEMORY_REPLY_TRAILERS = [
+    'File Location',
+    'Code Graph Locations',
+    'Related Nodes',
+    'Contained By',
+    'Governs',
+    'NOTE'
+];
 /**
  * The parts of `neurostrata_get_memory`'s text reply a working-set node
- * needs: its type and its content, with any deprecation banner the daemon
- * puts before the header kept in front of the content.
+ * needs: its type, and its content with the notices the daemon puts around
+ * it kept in front (a deprecation banner before the header, a failed-attempt
+ * line between the type and the content).
  */
 function wsParseMemoryReply(text) {
     const start = text.indexOf('--- Memory ID: ');
     if (start === -1)
         return null;
     const banner = text.slice(0, start).trim();
-    const body = text.slice(start);
-    const type = /\nType: ([^\n]*)/u.exec(body);
-    const at = body.indexOf('\nContent: ');
-    if (!type || at === -1)
+    const lines = text.slice(start).split('\n');
+    if (!lines[1]?.startsWith('Type: '))
         return null;
-    const rest = body.slice(at + '\nContent: '.length);
-    const end = rest.search(/\n(?:File Location|Code Graph Locations|Related Nodes|Contained By|Governs|NOTE): /u);
-    const content = (end === -1 ? rest : rest.slice(0, end)).trim();
+    const at = lines.findIndex((line, i) => i > 1 && line.startsWith('Content: '));
+    if (at === -1)
+        return null;
+    const notes = lines.slice(2, at).join(' ').trim();
+    // Trailer lines are one line each, in a fixed order after the content.
+    // Reading them from the end keeps a content line that only looks like one.
+    let end = lines.length;
+    let next = MEMORY_REPLY_TRAILERS.length;
+    while (end - 1 > at) {
+        const line = lines[end - 1];
+        const k = MEMORY_REPLY_TRAILERS.findIndex((label) => line.startsWith(`${label}: `));
+        if (k === -1 || k >= next)
+            break;
+        next = k;
+        end--;
+    }
+    const content = [
+        lines[at].slice('Content: '.length),
+        ...lines.slice(at + 1, end)
+    ].join('\n');
     return {
-        memoryType: type[1].trim(),
-        content: banner ? `${banner} ${content}` : content
+        memoryType: lines[1].slice('Type: '.length).trim(),
+        content: [banner, notes, content.trim()].filter(Boolean).join(' ')
     };
 }
 const WS_CONTROL_CHARS_ALL = new RegExp(CONTROL_CHARS.source, 'gu');
 /**
- * Bring an evicted memory or conceptual-bridge stub back. Both name a stored
- * row, and `neurostrata_get_memory` answers in text, so the node's id and
- * kind come from the stub and only its type and content from the reply.
- * File and symbol stubs carry nothing a reply would add, so they stay stubs.
+ * Bring an evicted stub back as a node. A file or symbol node holds only its
+ * path, so it is rebuilt from the stub's id. Memory and conceptual-bridge
+ * stubs name a stored row: `neurostrata_get_memory` answers in text, so the
+ * id and kind come from the stub and the type and content from the reply.
+ * Task-header and Golden-Rule nodes are never evicted.
  */
 async function wsExpansion(request) {
+    if (request.id.startsWith('file:') || request.id.startsWith('symbol:')) {
+        // With nothing resident, the touch is read from the id alone.
+        const none = { roots: [], young_gen: [], evicted_stubs: [] };
+        const touch = wsTouchForId(none, request.id);
+        if (!touch || (touch.kind !== 'file' && touch.kind !== 'symbol'))
+            return null;
+        const node = wsTouchNode(touch, 0, process.cwd());
+        return node === null ? null : wsValidateNode(node, 'roots');
+    }
     if (!mcpClient)
         return null;
     const kind = request.id.startsWith('mem:')

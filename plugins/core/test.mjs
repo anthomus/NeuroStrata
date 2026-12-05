@@ -9667,17 +9667,20 @@ describe('Task 5: pre-turn prompt activation', () => {
     const core = await import('./dist/index.js')
     const root = mkdtempSync(join(tmpdir(), 'ns-ws5-fetch-'))
     const asked = []
-    // The reply shape is format_memory's in src/server.rs, banner included.
+    // The reply shapes are format_memory's in src/server.rs: a banner before
+    // the header, a failed-attempt line before the content, a content line
+    // that looks like a trailer, and the real trailers after it.
     const replies = {
-      r3: 'DEPRECATED: use r4.\n--- Memory ID: r3 ---\nType: rule\nContent: Claim a task\nbefore editing.\nFile Location: src/a.ts\nGoverns: ["NeuroStrata::3::src/a.ts"]',
-      t1: '--- Memory ID: t1 ---\nType: fact\nContent: Bridged fact.'
+      r3: 'DEPRECATED: use r4.\n--- Memory ID: r3 ---\nType: rule\nContent: Claim a task\nGoverns: every edit.\nFile Location: src/a.ts\nGoverns: ["NeuroStrata::3::src/a.ts"]',
+      t1: "--- Memory ID: t1 ---\nType: fact\nAttempt [FAILED in ci]: tried 'retry' -> failed with 'timeout' (single episode, not a global rule)\nContent: Bridged fact."
     }
     const server = http.createServer(async (req, res) => {
       let body = ''
       for await (const chunk of req) body += chunk
       const call = JSON.parse(body)
       const args = call.params?.arguments ?? {}
-      if (call.method === 'tools/call') asked.push([call.params.name, args.id])
+      if (call.method === 'tools/call')
+        asked.push([call.params.name, args.id, args.namespace])
       const text =
         call.method === 'tools/list'
           ? null
@@ -9707,13 +9710,18 @@ describe('Task 5: pre-turn prompt activation', () => {
         hooks: {}
       })
       const scope = wsScope(root)
+      const fileStub = wsStub('file:src/b.ts', 'file', {
+        path: 'src/b.ts',
+        sha256: wsHash('file:src/b.ts').slice(0, 12)
+      })
       const state = wsState(scope, {
         roots: [wsNode('file:src/a.ts', 'file', { path: 'src/a.ts' })],
         evicted_stubs: [
+          fileStub,
           wsStub('bridge:t1', 'conceptual_bridge'),
           wsStub('mem:gone'),
           wsStub('mem:r3')
-        ],
+        ].sort((a, b) => b.byte_cost - a.byte_cost || (a.id < b.id ? -1 : 1)),
         edges: wsSortedEdges(
           wsEdge('file:src/a.ts', 'GOVERNS', 'mem:r3', 0, 10000),
           wsEdge('file:src/a.ts', 'GOVERNS', 'bridge:t1', 0, 10000),
@@ -9721,33 +9729,37 @@ describe('Task 5: pre-turn prompt activation', () => {
         )
       })
       wsParent(root, state)
-      await core.runWorkingSetPromptCycle({
+      const result = await core.runWorkingSetPromptCycle({
         scope,
-        promptText: 'inspect file:src/a.ts',
+        promptText: 'inspect file:src/a.ts and file:src/b.ts',
         turnId: 'prompt-fetch'
       })
-      assert.deepEqual(
-        asked.filter(([name]) => name === 'neurostrata_get_memory').sort(),
-        [
-          ['neurostrata_get_memory', 'gone'],
-          ['neurostrata_get_memory', 'r3'],
-          ['neurostrata_get_memory', 't1']
-        ]
-      )
+      assert.deepEqual(asked.sort(), [
+        ['neurostrata_get_memory', 'gone', 'NeuroStrata'],
+        ['neurostrata_get_memory', 'r3', 'NeuroStrata'],
+        ['neurostrata_get_memory', 't1', 'NeuroStrata']
+      ])
       const persisted = await core.loadWorkingSet(scope)
       const r3 = persisted.young_gen.find((node) => node.id === 'mem:r3')
       assert.ok(r3, 'the memory stub comes back as a node')
       assert.equal(r3.kind, 'memory')
       assert.equal(
         r3.summary,
-        'DEPRECATED: use r4. Claim a task before editing.'
+        'DEPRECATED: use r4. Claim a task Governs: every edit.'
       )
       assert.equal(r3.memory_type, 'rule')
       assert.deepEqual(r3.governing_ids, ['r3'])
       const t1 = persisted.young_gen.find((node) => node.id === 'bridge:t1')
       assert.ok(t1, 'the bridge stub comes back as a node')
       assert.equal(t1.kind, 'conceptual_bridge')
-      assert.equal(t1.summary, 'Bridged fact.')
+      assert.match(t1.summary, /^Attempt \[FAILED in ci\].* Bridged fact\.$/)
+      assert.ok(
+        persisted.roots.some((node) => node.id === 'file:src/b.ts'),
+        'the file stub comes back from its id, with no daemon call'
+      )
+      assert.match(result.frame, /DEPRECATED: use r4\. Claim a task/)
+      // The frame escapes brackets in a summary as %5B and %5D.
+      assert.match(result.frame, /Attempt %5BFAILED in ci%5D/)
       assert.ok(!persisted.evicted_stubs.some((stub) => stub.id === 'mem:r3'))
       assert.ok(
         persisted.evicted_stubs.some((stub) => stub.id === 'mem:gone'),
