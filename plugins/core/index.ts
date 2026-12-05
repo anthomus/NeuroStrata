@@ -5311,52 +5311,74 @@ export function wsSyncBridges(
     state.young_gen.push(node)
   }
 }
+/**
+ * The parts of `neurostrata_get_memory`'s text reply a working-set node
+ * needs: its type and its content, with any deprecation banner the daemon
+ * puts before the header kept in front of the content.
+ */
+function wsParseMemoryReply(
+  text: string
+): { memoryType: string; content: string } | null {
+  const start = text.indexOf('--- Memory ID: ')
+  if (start === -1) return null
+  const banner = text.slice(0, start).trim()
+  const body = text.slice(start)
+  const type = /\nType: ([^\n]*)/u.exec(body)
+  const at = body.indexOf('\nContent: ')
+  if (!type || at === -1) return null
+  const rest = body.slice(at + '\nContent: '.length)
+  const end = rest.search(
+    /\n(?:File Location|Code Graph Locations|Related Nodes|Contained By|Governs|NOTE): /u
+  )
+  const content = (end === -1 ? rest : rest.slice(0, end)).trim()
+  return {
+    memoryType: type[1].trim(),
+    content: banner ? `${banner} ${content}` : content
+  }
+}
+const WS_CONTROL_CHARS_ALL = new RegExp(CONTROL_CHARS.source, 'gu')
+/**
+ * Bring an evicted memory or conceptual-bridge stub back. Both name a stored
+ * row, and `neurostrata_get_memory` answers in text, so the node's id and
+ * kind come from the stub and only its type and content from the reply.
+ * File and symbol stubs carry nothing a reply would add, so they stay stubs.
+ */
 async function wsExpansion(
   request: WorkingSetExpansionRequest
 ): Promise<WorkingSetNode | null> {
   if (!mcpClient) return null
+  const kind: WorkingSetNodeKind | null = request.id.startsWith('mem:')
+    ? 'memory'
+    : request.id.startsWith('bridge:')
+      ? 'conceptual_bridge'
+      : null
+  const namespace = asString(request.input.namespace)
+  const memoryId = request.id.slice(request.id.indexOf(':') + 1)
+  if (!kind || !namespace || !memoryId) return null
   try {
-    const text = await mcpClient.callTool(request.expandTool, request.input)
-    const body = wsRecord(JSON.parse(text))
-    const value = wsRecord(body?.memory) ?? wsRecord(body?.node) ?? body
-    if (!value) return null
-    const id = asString(value.id)
-    const kind = asString(value.kind) as WorkingSetNodeKind | undefined
-    if (!id || !kind || !NODE_KINDS.has(kind) || kind === 'recall_text')
-      return null
-    const summary = asString(value.summary) ?? asString(value.content) ?? id
-    const collection =
-      IMMORTAL_KINDS.has(kind) || PINNED_KINDS.has(kind) ? 'roots' : 'young_gen'
-    const expand_tool =
-      kind === 'file' || kind === 'symbol'
-        ? 'neurostrata_memories_for_file'
-        : kind === 'task_header' || kind === 'golden_rule'
-          ? 'neurostrata_get_snapshot'
-          : kind === 'ast_summary' || kind === 'conceptual_bridge'
-            ? 'neurostrata_related'
-            : 'neurostrata_get_memory'
-    const node: WorkingSetNode = {
-      id,
-      kind,
-      label: wsTruncateUtf8(asString(value.label) ?? id, 128),
-      summary: wsTruncateUtf8(summary, WORKING_SET_SUMMARY_MAX_BYTES),
-      governing_ids:
-        wsGoverningIds(
-          Array.isArray(value.governing_ids)
-            ? (value.governing_ids as string[])
-            : []
-        ) ?? [],
-      byte_cost: 1,
-      last_touched_turn: 0,
-      expand_tool,
-      ...(typeof value.path === 'string' ? { path: value.path } : {}),
-      ...(typeof value.symbol === 'string' ? { symbol: value.symbol } : {}),
-      ...(typeof value.memory_type === 'string'
-        ? { memory_type: value.memory_type }
-        : {})
+    const text = await mcpClient.callTool('neurostrata_get_memory', {
+      namespace,
+      id: memoryId
+    })
+    const reply = wsParseMemoryReply(text)
+    if (!reply) return null
+    const node = wsTouchNode({ id: request.id, kind, memoryId }, 0, '')
+    if (!node) return null
+    const oneLine = reply.content
+      .replace(/\s+/gu, ' ')
+      .replace(WS_CONTROL_CHARS_ALL, ' ')
+      .trim()
+    node.summary = wsTruncateUtf8(
+      oneLine || memoryId,
+      WORKING_SET_SUMMARY_MAX_BYTES
+    )
+    if (kind === 'memory') {
+      node.governing_ids = wsGoverningIds([memoryId]) ?? []
+      if (wsText(reply.memoryType, 64, true))
+        node.memory_type = reply.memoryType
     }
-    node.byte_cost = Buffer.byteLength(wsCanonicalNodeLine(node, collection))
-    return wsValidateNode(node, collection)
+    node.byte_cost = Buffer.byteLength(wsCanonicalNodeLine(node, 'young_gen'))
+    return wsValidateNode(node, 'young_gen')
   } catch {
     return null
   }
