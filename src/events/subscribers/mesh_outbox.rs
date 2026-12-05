@@ -207,12 +207,9 @@ impl MemorySubscriber for MeshOutbox {
                 // archived or retired. Exporting it as a creation would
                 // make the mesh worker overwrite the newer lifecycle, so
                 // replay the state the payload actually records.
-                let op = if payload_is_retired(&payload) {
-                    OP_ARCHIVED
-                } else {
-                    OP_CREATED
-                };
-                if let Some(entry) = self.entry(op, id, namespace, payload, None, stamp, "created")
+                let (op, superseded_by) = recorded_lifecycle(&payload).replay_op();
+                if let Some(entry) =
+                    self.entry(op, id, namespace, payload, superseded_by, stamp, "created")
                 {
                     entries.push(entry);
                 }
@@ -230,30 +227,26 @@ impl MemorySubscriber for MeshOutbox {
                 // archived. Exporting a `superseded` lifecycle there would
                 // roll the mesh back from Archived to Superseded, so
                 // capture the state the row actually records now.
-                let retire_op = if payload_is_retired(&old_payload) {
-                    OP_ARCHIVED
-                } else {
-                    OP_SUPERSEDED
+                let (retire_op, successor) = match recorded_lifecycle(&old_payload) {
+                    RecordedLifecycle::Archived => (OP_ARCHIVED, new_id.clone()),
+                    RecordedLifecycle::Superseded(successor) => (OP_SUPERSEDED, successor),
+                    RecordedLifecycle::Active => (OP_SUPERSEDED, new_id.clone()),
                 };
                 if let Some(entry) = self.entry(
                     retire_op,
                     old_id,
                     namespace,
                     old_payload,
-                    Some(new_id.clone()),
+                    Some(successor),
                     stamp,
                     "retire",
                 ) {
                     entries.push(entry);
                 }
                 let new_payload = self.read(ctx, namespace, new_id).await?;
-                let op = if payload_is_retired(&new_payload) {
-                    OP_ARCHIVED
-                } else {
-                    OP_CREATED
-                };
+                let (op, superseded_by) = recorded_lifecycle(&new_payload).replay_op();
                 if let Some(entry) =
-                    self.entry(op, new_id, namespace, new_payload, None, stamp, "replace")
+                    self.entry(op, new_id, namespace, new_payload, superseded_by, stamp, "replace")
                 {
                     entries.push(entry);
                 }
@@ -409,19 +402,33 @@ impl MeshOutbox {
     }
 }
 
-/// Whether a captured payload already records a retired/archived lifecycle.
-/// A replayed creation must not export an `Active` lifecycle over it.
-fn payload_is_retired(payload: &MemoryPayload) -> bool {
-    // A superseded row is not active; replay must not export it as OP_CREATED.
-    // (Successor-link preservation needs a dedicated OP_SUPERSEDED replay path.)
-    if payload
-        .metadata
-        .get("superseded_by")
-        .and_then(|v| v.as_str())
-        .is_some_and(|successor| !successor.is_empty())
-    {
-        return true;
+/// The lifecycle a captured payload records. A replayed pulse exports this
+/// state rather than the one the pulse announced, so a late replay never
+/// rolls the mesh back to an older lifecycle.
+#[derive(Debug, PartialEq)]
+enum RecordedLifecycle {
+    Active,
+    Superseded(String),
+    Archived,
+}
+
+impl RecordedLifecycle {
+    /// The op (and successor link) a captured row is exported with: an active
+    /// row as a creation, a superseded row as a supersession that keeps its
+    /// successor, an archived row as a tombstone.
+    fn replay_op(self) -> (&'static str, Option<String>) {
+        match self {
+            RecordedLifecycle::Active => (OP_CREATED, None),
+            RecordedLifecycle::Superseded(successor) => (OP_SUPERSEDED, Some(successor)),
+            RecordedLifecycle::Archived => (OP_ARCHIVED, None),
+        }
     }
+}
+
+/// An explicit archive marker wins (it is the later, terminal state); then a
+/// supersession, which outranks a lapsed `valid_to` so its successor link
+/// survives; then a lapsed `valid_to` on anything but a procedure.
+fn recorded_lifecycle(payload: &MemoryPayload) -> RecordedLifecycle {
     let metadata = &payload.metadata;
     let memory_type = &payload.memory_type;
     let archived = match metadata.get("archived") {
@@ -433,15 +440,22 @@ fn payload_is_retired(payload: &MemoryPayload) -> bool {
         _ => false,
     };
     if archived {
-        return true;
+        return RecordedLifecycle::Archived;
+    }
+    if let Some(successor) = metadata
+        .get("superseded_by")
+        .and_then(|v| v.as_str())
+        .filter(|successor| !successor.is_empty())
+    {
+        return RecordedLifecycle::Superseded(successor.to_string());
     }
     // A procedure's `valid_to` is its rehearsal-budget expiry: a lapsed
     // procedure still answers and its row is NOT archived. Only an explicit
     // retirement marker changes the exported lifecycle.
     if memory_type == "procedure" {
-        return false;
+        return RecordedLifecycle::Active;
     }
-    match metadata.get("valid_to") {
+    let lapsed = match metadata.get("valid_to") {
         Some(serde_json::Value::Number(value)) => value
             .as_i64()
             .is_some_and(|ts| ts > 0 && ts <= chrono::Utc::now().timestamp()),
@@ -449,6 +463,11 @@ fn payload_is_retired(payload: &MemoryPayload) -> bool {
             .parse::<i64>()
             .is_ok_and(|ts| ts > 0 && ts <= chrono::Utc::now().timestamp()),
         _ => false,
+    };
+    if lapsed {
+        RecordedLifecycle::Archived
+    } else {
+        RecordedLifecycle::Active
     }
 }
 
@@ -1083,6 +1102,46 @@ mod tests {
             pending[0].superseded_by.is_some(),
             "the successor link must survive an expired valid_to"
         );
+    }
+
+    /// A replayed `Created` for a row that was superseded since exports the
+    /// supersession with its successor link, never a creation over it.
+    #[tokio::test]
+    async fn a_replayed_creation_of_a_superseded_row_keeps_its_successor() {
+        let dir = scratch("created-superseded");
+        let outbox_dir = dir.join("mesh");
+        let wake = Arc::new(Notify::new());
+        let (bus, store) = wired("created-superseded-db", outbox_dir.clone(), wake).await;
+        let id = uuid::Uuid::now_v7().to_string();
+        let successor = uuid::Uuid::now_v7().to_string();
+        store
+            .upsert(
+                "ns",
+                &id,
+                vec![0.0; TEST_DIMENSIONS],
+                payload(
+                    "fact",
+                    serde_json::json!({
+                        "eligibility": "shareable",
+                        "superseded_by": successor.clone(),
+                    }),
+                ),
+            )
+            .await
+            .unwrap();
+        bus.emit(
+            ThalamicPulse::Created {
+                id: id.clone(),
+                namespace: "ns".to_string(),
+                kind: "rule".to_string(),
+            },
+            &RecursionToken::root(),
+        );
+        tokio::time::sleep(DISPATCH_WAIT).await;
+        let pending = Outbox::open(&outbox_dir).unwrap().pending().unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].op, OP_SUPERSEDED);
+        assert_eq!(pending[0].superseded_by.as_deref(), Some(successor.as_str()));
     }
 
     #[tokio::test]
