@@ -811,7 +811,9 @@ impl EventOutbox {
     fn mark_poisoned_on_disk(&self) {
         let path = self.poison_marker_path();
         let _ = std::fs::write(&path, b"poisoned\n");
-        let _ = sync_parent_dir(&path);
+        if let Some(parent) = path.parent() {
+            sync_dir(parent);
+        }
     }
 
     /// Serialise one cross-handle / cross-process critical section. The lock
@@ -910,7 +912,7 @@ impl EventOutbox {
                 format!(
                     "outbox class {} does not match pulse kind {}",
                     class.as_str(),
-                    pulse.kind()
+                    pulse_kind(pulse)
                 ),
             )));
         }
@@ -1306,6 +1308,16 @@ fn write_offsets(dir: &Path, offsets: Offsets) -> Result<(), EventOutboxError> {
     std::fs::rename(&tmp_path, dir.join(OFFSETS_FILE_NAME))?;
     sync_dir(dir);
     Ok(())
+}
+
+/// The pulse's variant name, for error messages.
+fn pulse_kind(pulse: &ThalamicPulse) -> &'static str {
+    match pulse {
+        ThalamicPulse::Created { .. } => "created",
+        ThalamicPulse::Superseded { .. } => "superseded",
+        ThalamicPulse::Archived { .. } => "archived",
+        ThalamicPulse::GuardedActionFired { .. } => "guarded_action_fired",
+    }
 }
 
 /// Best-effort directory sync so a rename is durable. Not every platform
