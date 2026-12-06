@@ -260,7 +260,8 @@ function createMockDaemonServer({
   returnTask = null,
   guardReject = false,
   root = process.cwd(),
-  ledger = null
+  ledger = null,
+  oldPlanner = false
 } = {}) {
   const counters = {
     memoriesForFile: 0,
@@ -343,7 +344,9 @@ function createMockDaemonServer({
                   text: JSON.stringify(
                     name !== 'neurostrata_context_plan'
                       ? bodyFor(args.path)
-                      : ledger
+                      : oldPlanner
+                        ? { items: [] }
+                        : ledger
                         ? mockLedgerReply(ledger, args, bodyFor)
                         : fileTouchReply(args, bodyFor)
                   )
@@ -1686,7 +1689,7 @@ describe('formatFileTouchRecallBlock', () => {
 })
 
 describe('file touch through context_plan', () => {
-  async function touchDaemon(opts) {
+  async function touchDaemon(opts, projectDir) {
     const mock = await createMockDaemonServer(opts)
     resetClientForTesting()
     await initialize({
@@ -1697,6 +1700,7 @@ describe('file touch through context_plan', () => {
         strictMode: false,
         requestTimeoutMs: 2000
       },
+      ...(projectDir ? { projectDir } : {}),
       tool: { hook: async () => {} },
       hooks: {}
     })
@@ -1733,6 +1737,42 @@ describe('file touch through context_plan', () => {
     } finally {
       server.close()
       resetModuleState()
+    }
+  })
+
+  it('an older daemon still recalls each file, and stores no epoch start', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'ns-core-old-'))
+    mkdirSync(join(root, '.NeuroStrata'))
+    const { server, counters } = await touchDaemon({ oldPlanner: true }, root)
+    try {
+      const recalls = await prefetchMemoriesForFiles(
+        'pref-ns',
+        ['src/foo.ts', 'src/bar.ts'],
+        { sessionId: 's-old' }
+      )
+      assert.deepEqual(
+        recalls.map((r) => [r.path, r.snippets.length]),
+        [
+          ['src/foo.ts', 1],
+          ['src/bar.ts', 1]
+        ]
+      )
+      assert.equal(counters.contextPlanArgs.length, 1)
+      assert.equal(counters.memoriesForFile, 4, '2 planned + 2 looked up')
+      await handleSessionStartEvent({ session_id: 's-old', source: 'clear' })
+      await prefetchMemoriesForFiles('pref-ns', ['src/foo.ts'], {
+        sessionId: 's-old'
+      })
+      assert.equal(counters.contextPlanArgs.at(-1).epoch_start, undefined)
+      const session = join(root, '.NeuroStrata', 'active_session.json')
+      const stored = existsSync(session)
+        ? JSON.parse(readFileSync(session, 'utf8'))
+        : {}
+      assert.equal(stored.pending_epoch_starts?.['s-old'], undefined)
+    } finally {
+      server.close()
+      resetModuleState()
+      rmSync(root, { recursive: true, force: true })
     }
   })
 

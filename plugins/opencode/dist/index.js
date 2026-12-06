@@ -5202,6 +5202,19 @@ export function inspectCodeModeExecution(code) {
  * 2,770 characters in the recall baseline.
  */
 export const PREFETCH_MAX_CHARS = 6500;
+/** The daemon's cap on files looked up per file touch. */
+const FILE_TOUCH_MAX_FILES = 6;
+/** One file's governing memories as a plain memories_for_file lookup. */
+function memoriesForFileText(namespace, path) {
+    if (!mcpClient)
+        return Promise.reject(new Error('no MCP client'));
+    return mcpClient.callTool('neurostrata_memories_for_file', {
+        namespace,
+        path,
+        limit: 5,
+        max_chars: PREFETCH_MAX_CHARS
+    });
+}
 /** The session a file touch is sent under when an in-process harness has
  *  none: the daemon then sends each memory once per plugin process. */
 const PROCESS_SESSION_ID = `process:${randomUUID()}`;
@@ -5461,6 +5474,20 @@ export async function prefetchMemoriesForFiles(namespace, filePaths, opts) {
         })));
         if (pending && sessionId && typeof body.epoch === 'number')
             pendingEpochStart(sessionId, { drop: pending });
+        // A daemon older than file_touch answers as the old planner: look each
+        // file up as a plain memories_for_file call, at most the daemon's cap.
+        if (!Array.isArray(body.files))
+            body.files = await Promise.all(files.slice(0, FILE_TOUCH_MAX_FILES).map(async (path) => {
+                try {
+                    return {
+                        ...asRecord(JSON.parse(await memoriesForFileText(namespace, path))),
+                        path
+                    };
+                }
+                catch {
+                    return { path };
+                }
+            }));
     }
     catch {
         // A stateless call recorded nothing to give back.
@@ -5652,8 +5679,11 @@ export async function handleSessionStartEvent(event) {
             session_id: sessionId,
             epoch_start: source
         })));
+        if (reply.error !== undefined)
+            throw new Error(String(reply.error));
+        // A daemon older than epochs keeps none: nothing to retry.
         if (typeof reply.epoch !== 'number')
-            throw new Error(asString(reply.error) ?? 'the reply names no epoch');
+            return;
         if (superseded)
             pendingEpochStart(sessionId, { drop: superseded });
     }
@@ -5671,12 +5701,7 @@ async function recallMemoriesForSubagentFile(namespace, filePath, seenInPrompt) 
         return [];
     let entries;
     try {
-        const text = await mcpClient.callTool('neurostrata_memories_for_file', {
-            namespace,
-            path: normalized,
-            limit: 5,
-            max_chars: PREFETCH_MAX_CHARS
-        });
+        const text = await memoriesForFileText(namespace, normalized);
         try {
             recordLocalSessionQuery(namespace, 'neurostrata_memories_for_file', normalized);
         }
