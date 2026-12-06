@@ -2294,7 +2294,12 @@ async fn _with_watch(
                             | "neurostrata_chat_ask"
                             | "neurostrata_context_plan"
                             | "neurostrata_provenance_for"
-                    ) {
+                    ) && params.pointer("/arguments/trigger").and_then(Value::as_str)
+                        != Some("file_touch")
+                    {
+                        // A file touch records each file it looks up, as
+                        // memories_for_file does; its control calls record
+                        // nothing.
                         // Legacy `queries[]` compatibility for tools that used
                         // to be recorded here but are outside GRAPH_TOOLS.
                         // `record_graph_query_with_root` is now legacy-only —
@@ -20069,6 +20074,55 @@ mod tests {
             task.metadata["task"]["graph_queries_count"],
             serde_json::json!(1)
         );
+    }
+
+    /// A file touch counts once per looked-up file, as memories_for_file
+    /// did; a control call with no files counts nothing.
+    #[tokio::test]
+    async fn file_touch_counts_each_looked_up_file_and_control_calls_nothing() {
+        let (store, _rule_id) = store_with_one_rule("probe").await;
+        let vector = StubEmbedder.embed("task").await.unwrap();
+        let mut task_payload = payload("task");
+        task_payload.memory_type = "task".to_string();
+        task_payload.metadata = serde_json::json!({
+            "task": { "status": "in_progress", "title": "active" }
+        });
+        store
+            .upsert("probe", "task-active", vector, task_payload)
+            .await
+            .expect("seed active task");
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join(".NeuroStrata")).unwrap();
+        let count = || async {
+            let (_, task) = store.get("probe", "task-active").await.unwrap().unwrap();
+            task.metadata["task"]["graph_queries_count"].clone()
+        };
+        for (files, expected) in [(vec!["src/lib.rs"], 1), (vec![], 1)] {
+            let request = JsonRpcRequest {
+                jsonrpc: "2.0".to_string(),
+                id: Some(serde_json::json!(1)),
+                method: "tools/call".to_string(),
+                params: Some(serde_json::json!({
+                    "name": "neurostrata_context_plan",
+                    "arguments": {
+                        "namespace": "probe", "trigger": "file_touch", "files": files,
+                        "project_root": tmp.path().to_string_lossy(),
+                    }
+                })),
+            };
+            let ingests = Arc::new(crate::ingest_jobs::IngestJobs::new());
+            let (bus, _seen) = recording_bus();
+            let reply = process_mcp_request(
+                request,
+                Arc::new(StubEmbedder),
+                store.clone(),
+                ingests,
+                None,
+                bus,
+            )
+            .await;
+            assert_eq!(count().await, serde_json::json!(expected), "{reply}");
+        }
     }
 
     /// Two in-progress tasks in one namespace must not cross-attribute a
