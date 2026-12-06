@@ -166,6 +166,9 @@ impl DeliveredLedger {
         if start != EpochStart::Resume || state.epoch == 0 {
             state.epoch += 1;
             state.delivered.clear();
+            // A late forget_request from the old epoch must not take back
+            // what a new-epoch request delivered.
+            state.requests.clear();
         }
         state.epoch
     }
@@ -281,11 +284,14 @@ mod tests {
         // A scope's first call opens epoch 1 even as a resume.
         let planned = l.begin_epoch(&s, EpochStart::Resume);
         assert_eq!(planned, 1);
+        l.mark_delivered_for(&s, Some(1), Some("r1"), &keys("m1#a"));
         assert_eq!(l.begin_epoch(&s, EpochStart::Clear), 2);
         l.mark_delivered_for(&s, Some(planned), None, &keys("m1#a"));
         assert!(!l.is_delivered(&s, "m1#a"));
         l.mark_delivered_for(&s, Some(2), None, &keys("m1#a"));
         assert!(l.is_delivered(&s, "m1#a"));
+        l.forget_request(&s, "r1");
+        assert!(l.is_delivered(&s, "m1#a"), "an old-epoch give-back");
     }
 
     #[test]

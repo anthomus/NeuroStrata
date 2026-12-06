@@ -6330,7 +6330,8 @@ type TouchSession = { session_id?: string; agent_id?: string }
 
 /**
  * What a file touch recorded as sent and has not been delivered yet, by
- * `namespace:path`. A denied edit never delivers its recall block, so the
+ * `namespace:request:path`: per call, so an overlapping touch of the same path
+ * keeps its own keys. A denied edit never delivers its recall block, so the
  * daemon is told to forget these keys: the allowed retry gets the rules.
  */
 const pendingPrefetchDeliveries = new Map<
@@ -6577,6 +6578,8 @@ export interface FileRecall {
   /** The name the block is shown under: the daemon's resolved_path. */
   label: string
   snippets: string[]
+  /** The file-touch call that recorded it as sent. */
+  request?: string
 }
 
 /**
@@ -6676,9 +6679,13 @@ export async function prefetchMemoriesForFiles(
     const keys = memories
       .map((m) => asString(asRecord(m).delivery_key))
       .filter((key): key is string => key !== undefined)
-    pendingPrefetchDeliveries.set(`${namespace}:${path}`, { session, keys })
+    pendingPrefetchDeliveries.set(`${namespace}:${requestId}:${path}`, {
+      session,
+      keys
+    })
     out.push({
       path,
+      request: requestId,
       label: asString(entry.resolved_path) ?? path,
       snippets: parseRawFileRecallEntries(JSON.stringify(entry), path).map(
         (e) => e.snippet
@@ -6700,10 +6707,11 @@ export async function prefetchMemoriesForFile(
   namespace: string,
   filePath: string,
   opts?: Parameters<typeof prefetchMemoriesForFiles>[2] & {
-    resolved?: { path?: string }
+    resolved?: { path?: string; request?: string }
   }
 ): Promise<string[]> {
   const [recall] = await prefetchMemoriesForFiles(namespace, [filePath], opts)
+  if (recall && opts?.resolved) opts.resolved.request = recall.request
   if (recall && opts?.resolved && recall.label !== recall.path)
     opts.resolved.path = recall.label
   return recall?.snippets ?? []
@@ -6728,11 +6736,12 @@ export function formatFileTouchRecallBlocks(recalls: FileRecall[]): string {
  */
 export function confirmPrefetchDelivery(
   namespace: string,
-  filePath: string
+  filePath: string,
+  request?: string
 ): void {
   const normalized = filePath.trim()
   if (!normalized) return
-  pendingPrefetchDeliveries.delete(`${namespace}:${normalized}`)
+  pendingPrefetchDeliveries.delete(`${namespace}:${request}:${normalized}`)
 }
 
 /**
@@ -6740,18 +6749,19 @@ export function confirmPrefetchDelivery(
  * never delivered (the guard denied the edit), so the allowed retry still
  * sees the governing rules.
  */
-export function restorePrefetchDelivery(
+export async function restorePrefetchDelivery(
   namespace: string,
-  filePath: string
-): void {
-  const key = `${namespace}:${filePath.trim()}`
+  filePath: string,
+  request?: string
+): Promise<void> {
+  const key = `${namespace}:${request}:${filePath.trim()}`
   const pending = pendingPrefetchDeliveries.get(key)
   // Only a prefetch that is still pending was consumed but not delivered.
   if (pending === undefined) return
   pendingPrefetchDeliveries.delete(key)
   if (!mcpClient || pending.keys.length === 0 || !pending.session.session_id)
     return
-  mcpClient
+  await mcpClient
     .callTool('neurostrata_context_plan', {
       namespace,
       trigger: 'file_touch',
@@ -8151,7 +8161,7 @@ const executeAfterHandler = async (
       event?.toolInput?.path
     if (filePath) {
       const fp = absoluteToolPath(String(filePath), agentDirFromCtx(pluginCtx))
-      const resolved: { path?: string } = {}
+      const resolved: { path?: string; request?: string } = {}
       const dedupKey = `${sessionId ?? '__no_session__'}:${epoch}:${fp}`
       const seen = sessionSeenFiles(sessionId)
       if (!seen.has(dedupKey)) {
@@ -8170,7 +8180,7 @@ const executeAfterHandler = async (
           snippets = []
         }
         if (snippets.length > 0) {
-          confirmPrefetchDelivery(config.namespace, fp)
+          confirmPrefetchDelivery(config.namespace, fp, resolved.request)
           let block = `[NeuroStrata File Context — ${resolved.path ?? fp}]\n${snippets.join('\n')}`
           if (scope) block = await dehydrateWorkingSetRecall(scope, block)
           suffixParts.push(block)
@@ -8394,7 +8404,8 @@ const executeBeforeHandler = async (input: any): Promise<any> => {
   // Non-mutating file-touch with recalled snippets -> return the recall block.
   if (block && !isMutatingTool(toolName)) {
     enqueuePendingRecall(block, asRecord(input), args)
-    for (const r of recalls) confirmPrefetchDelivery(config.namespace, r.path)
+    for (const r of recalls)
+      confirmPrefetchDelivery(config.namespace, r.path, r.request)
     return { additionalContext: block, neurostrataContext: block, snippets }
   }
 
@@ -8458,7 +8469,11 @@ const executeBeforeHandler = async (input: any): Promise<any> => {
         // The recall block never reaches the caller on a rejection, so the
         // prefetch dedup state is rolled back: an allowed retry must still
         // see the governing rules.
-        for (const r of recalls) restorePrefetchDelivery(config.namespace, r.path)
+        await Promise.all(
+          recalls.map((r) =>
+            restorePrefetchDelivery(config.namespace, r.path, r.request)
+          )
+        )
         if (
           message.includes('Zero-Action Start violation:') ||
           message.includes('Guard rejected')
@@ -8472,7 +8487,8 @@ const executeBeforeHandler = async (input: any): Promise<any> => {
     if (!shellExempt) mutationsSinceNote++
   }
 
-  for (const r of recalls) confirmPrefetchDelivery(config.namespace, r.path)
+  for (const r of recalls)
+    confirmPrefetchDelivery(config.namespace, r.path, r.request)
   if (block) {
     enqueuePendingRecall(block, asRecord(input), args)
     return { additionalContext: block, neurostrataContext: block, snippets }
@@ -8724,8 +8740,12 @@ export async function handleHookEvent(
     // has to be rolled back: an allowed retry must still see the governing
     // rules. The block is attached to the denial as well, so the agent reads
     // the rules that blocked it.
-    const denyWithRecall = (reason: string) => {
-      for (const r of recalls) restorePrefetchDelivery(config.namespace, r.path)
+    const denyWithRecall = async (reason: string) => {
+      await Promise.all(
+        recalls.map((r) =>
+          restorePrefetchDelivery(config.namespace, r.path, r.request)
+        )
+      )
       return {
         ...(recallBlock ? { systemMessage: recallBlock } : {}),
         hookSpecificOutput: {
@@ -8803,7 +8823,8 @@ export async function handleHookEvent(
       }
       if (!shellExempt) mutationsSinceNote++
     }
-    for (const r of recalls) confirmPrefetchDelivery(config.namespace, r.path)
+    for (const r of recalls)
+      confirmPrefetchDelivery(config.namespace, r.path, r.request)
     return {
       ...(recallBlock ? { systemMessage: recallBlock } : {}),
       hookSpecificOutput: {

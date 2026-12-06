@@ -699,6 +699,8 @@ export interface FileRecall {
     /** The name the block is shown under: the daemon's resolved_path. */
     label: string;
     snippets: string[];
+    /** The file-touch call that recorded it as sent. */
+    request?: string;
 }
 /**
  * Recall the governing memories of the files one tool call touches: one
@@ -724,6 +726,7 @@ export declare function prefetchMemoriesForFiles(namespace: string, filePaths: s
 export declare function prefetchMemoriesForFile(namespace: string, filePath: string, opts?: Parameters<typeof prefetchMemoriesForFiles>[2] & {
     resolved?: {
         path?: string;
+        request?: string;
     };
 }): Promise<string[]>;
 /** The recall block of a file touch: one section per file with snippets. */
@@ -733,13 +736,13 @@ export declare function formatFileTouchRecallBlocks(recalls: FileRecall[]): stri
  * dedup state stays and a later touch of the same file does not re-inject
  * them.
  */
-export declare function confirmPrefetchDelivery(namespace: string, filePath: string): void;
+export declare function confirmPrefetchDelivery(namespace: string, filePath: string, request?: string): void;
 /**
  * Give back the memories a prefetch recorded as sent when its recall was
  * never delivered (the guard denied the edit), so the allowed retry still
  * sees the governing rules.
  */
-export declare function restorePrefetchDelivery(namespace: string, filePath: string): void;
+export declare function restorePrefetchDelivery(namespace: string, filePath: string, request?: string): Promise<void>;
 /**
  * Tell the daemon how a session's context (re)started: `startup`, `clear`
  * and `compact` start a new epoch, so every memory is sent again; `resume`

@@ -3306,13 +3306,15 @@ async fn file_touch_plan(
     };
     let pointers_alone: usize = dealt.iter().map(|r| line(r, NOT_SHOWN_NOTE)).sum();
     let overflowing = !not_looked_up.is_empty() || headings + pointers_alone > max_chars;
+    // The overflow line gets what is left of the budget, up to its cap.
+    let overflow_chars = if overflowing {
+        FILE_TOUCH_OVERFLOW_CHARS.min(max_chars.saturating_sub(headings))
+    } else {
+        0
+    };
     let budget = max_chars
         .saturating_sub(headings)
-        .saturating_sub(if overflowing {
-            FILE_TOUCH_OVERFLOW_CHARS
-        } else {
-            0
-        });
+        .saturating_sub(overflow_chars);
     let (whole, mut pointers) = split_whole_within(dealt, budget);
     let mut used: usize = whole
         .iter()
@@ -3360,12 +3362,14 @@ async fn file_touch_plan(
         );
         let mut cut = String::new();
         for c in note.chars() {
-            if units(&cut) + c.len_utf16() > FILE_TOUCH_OVERFLOW_CHARS - 1 {
+            if units(&cut) + c.len_utf16() + 1 > overflow_chars {
                 break;
             }
             cut.push(c);
         }
-        reply["overflow"] = serde_json::json!(cut);
+        if !cut.is_empty() {
+            reply["overflow"] = serde_json::json!(cut);
+        }
     }
     if let (Some(scope), Some(epoch)) = (&scope, epoch) {
         // A caller that gives up waiting names this request in
@@ -32546,7 +32550,7 @@ mod context_plan_tests {
 
     /// A patch whose pointers alone exceed the budget stays within it: the
     /// files past the cap and the pointers past the budget are named in one
-    /// overflow line.
+    /// overflow line, cut to what is left of a small budget.
     #[tokio::test]
     async fn file_touch_stays_within_the_budget_when_pointers_alone_exceed_it() {
         use crate::graph_read::memories_for_file::{NOT_SHOWN_NOTE, recall_line_chars};
@@ -32562,55 +32566,60 @@ mod context_plan_tests {
             }
         }
         let refs: Vec<&str> = files.iter().map(String::as_str).collect();
-        let ledger = crate::context::delivered::DeliveredLedger::default();
-        let max = 1200;
-        let reply = touch(
-            &store,
-            &ledger,
-            &refs,
-            serde_json::json!({"max_bytes": max}),
-        )
-        .await;
-        let units = |s: &str| s.encode_utf16().count();
-        let mut shown = 0;
-        for entry in reply["files"].as_array().unwrap() {
-            let rows = |k: &str| entry[k].as_array().cloned().unwrap_or_default();
-            let (whole, pointers) = (rows("memories"), rows("not_shown"));
-            if !whole.is_empty() || !pointers.is_empty() {
-                let label = entry["resolved_path"].as_str().or(entry["path"].as_str());
-                shown += "[NeuroStrata Governing Memories for ]\n".len() + units(label.unwrap());
+        for max in [1200, 300] {
+            let ledger = crate::context::delivered::DeliveredLedger::default();
+            let reply = touch(
+                &store,
+                &ledger,
+                &refs,
+                serde_json::json!({"max_bytes": max}),
+            )
+            .await;
+            let units = |s: &str| s.encode_utf16().count();
+            let mut shown = 0;
+            for entry in reply["files"].as_array().unwrap() {
+                let rows = |k: &str| entry[k].as_array().cloned().unwrap_or_default();
+                let (whole, pointers) = (rows("memories"), rows("not_shown"));
+                if !whole.is_empty() || !pointers.is_empty() {
+                    let label = entry["resolved_path"].as_str().or(entry["path"].as_str());
+                    shown +=
+                        "[NeuroStrata Governing Memories for ]\n".len() + units(label.unwrap());
+                }
+                let line = |r: &Value, text: &str| {
+                    recall_line_chars(
+                        r["memory_type"].as_str().unwrap(),
+                        r["id"].as_str().unwrap(),
+                        text,
+                    )
+                };
+                shown += whole
+                    .iter()
+                    .map(|r| line(r, r["content"].as_str().unwrap()))
+                    .sum::<usize>();
+                shown += pointers
+                    .iter()
+                    .map(|r| line(r, NOT_SHOWN_NOTE))
+                    .sum::<usize>();
             }
-            let line = |r: &Value, text: &str| {
-                recall_line_chars(
-                    r["memory_type"].as_str().unwrap(),
-                    r["id"].as_str().unwrap(),
-                    text,
-                )
-            };
-            shown += whole
-                .iter()
-                .map(|r| line(r, r["content"].as_str().unwrap()))
-                .sum::<usize>();
-            shown += pointers
-                .iter()
-                .map(|r| line(r, NOT_SHOWN_NOTE))
-                .sum::<usize>();
+            let overflow = reply["overflow"].as_str().unwrap_or_default();
+            shown += units(overflow) + 1;
+            assert!(shown <= max, "{shown} > {max}: {reply}");
+            if max < 1200 {
+                continue;
+            }
+            assert_eq!(
+                reply["files"].as_array().unwrap().len(),
+                FILE_TOUCH_MAX_FILES
+            );
+            assert!(
+                overflow.contains("2 more files not looked up"),
+                "{overflow}"
+            );
+            assert!(
+                overflow.contains("more governing memories not listed"),
+                "{overflow}"
+            );
         }
-        let overflow = reply["overflow"].as_str().expect("overflow line");
-        shown += units(overflow) + 1;
-        assert!(shown <= max, "{shown} > {max}: {reply}");
-        assert_eq!(
-            reply["files"].as_array().unwrap().len(),
-            FILE_TOUCH_MAX_FILES
-        );
-        assert!(
-            overflow.contains("2 more files not looked up"),
-            "{overflow}"
-        );
-        assert!(
-            overflow.contains("more governing memories not listed"),
-            "{overflow}"
-        );
     }
 
     /// A file whose lookup fails is named with its error, not left out.

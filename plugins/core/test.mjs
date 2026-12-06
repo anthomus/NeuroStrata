@@ -1684,8 +1684,8 @@ describe('formatFileTouchRecallBlock', () => {
 })
 
 describe('file touch through context_plan', () => {
-  async function touchDaemon() {
-    const mock = await createMockDaemonServer()
+  async function touchDaemon(opts) {
+    const mock = await createMockDaemonServer(opts)
     resetClientForTesting()
     await initialize({
       config: {
@@ -1735,22 +1735,35 @@ describe('file touch through context_plan', () => {
   })
 
   it('gives back the keys of a recall the guard denied, and a session start', async () => {
-    const { server, counters } = await touchDaemon()
+    const { server, counters } = await touchDaemon({ ledger: new Map() })
     try {
-      await prefetchMemoriesForFiles('pref-ns', ['src/foo.ts'], {
-        sessionId: 's1'
-      })
-      restorePrefetchDelivery('pref-ns', 'src/foo.ts')
-      await new Promise((r) => setTimeout(r, 200))
-      const back = counters.contextPlanArgs[1]
+      const [first] = await prefetchMemoriesForFiles(
+        'pref-ns',
+        ['src/foo.ts'],
+        {
+          sessionId: 's1'
+        }
+      )
+      // An overlapping touch of the same path, deduplicated by the daemon,
+      // must not take the first touch's keys.
+      const [second] = await prefetchMemoriesForFiles(
+        'pref-ns',
+        ['src/foo.ts'],
+        {
+          sessionId: 's1'
+        }
+      )
+      await restorePrefetchDelivery('pref-ns', 'src/foo.ts', first.request)
+      const back = counters.contextPlanArgs[2]
       assert.deepEqual(back.files, [])
       assert.equal(back.session_id, 's1')
       assert.deepEqual(back.forget_delivered, ['mem-rule-1#abc'])
       // Already given back: nothing more is sent.
-      restorePrefetchDelivery('pref-ns', 'src/foo.ts')
+      await restorePrefetchDelivery('pref-ns', 'src/foo.ts', first.request)
+      await restorePrefetchDelivery('pref-ns', 'src/foo.ts', second?.request)
       await handleSessionStartEvent({ session_id: 's1', source: 'clear' })
-      const start = counters.contextPlanArgs[2]
-      assert.equal(counters.contextPlanArgs.length, 3)
+      const start = counters.contextPlanArgs[3]
+      assert.equal(counters.contextPlanArgs.length, 4)
       assert.equal(start.epoch_start, 'clear')
       assert.equal(start.session_id, 's1')
     } finally {
@@ -5774,9 +5787,6 @@ describe('round-9: denied edit restores prefetch dedup state', () => {
       )
 
       reject = false
-      // The give-back is not awaited; a CLI hook process stays alive until
-      // it is sent. Here the next touch runs in the same process.
-      await new Promise((r) => setTimeout(r, 100))
       const allowed = await handleHookEvent({
         hook_event_name: 'PreToolUse',
         session_id: 'r9-session',
