@@ -32362,6 +32362,63 @@ mod context_plan_tests {
         assert_eq!(touched_ids(&last, 0, "memories"), vec!["rule:a"], "{last}");
     }
 
+    /// A patch that touches several files gets every file's memories, dealt
+    /// in turns within one budget: each file's first memory comes whole
+    /// before any file's second; a memory that governs two of the files is
+    /// served once, for the first.
+    #[tokio::test]
+    async fn file_touch_deals_every_files_first_memory_first() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = test_store(&tmp).await;
+        let files = ["src/f0.rs", "src/f1.rs", "src/f2.rs"];
+        for (i, file) in files.iter().enumerate() {
+            for j in 0..2 {
+                let body = format!("rule {i}.{j} {}", "x".repeat(1500));
+                seed_rule(
+                    &store,
+                    &format!("rule:{i}:{j}"),
+                    vec![0.1f32; 4],
+                    file,
+                    &body,
+                )
+                .await;
+            }
+        }
+        let both = serde_json::json!({"governs": ["src/f0.rs", "src/f1.rs"]});
+        seed_typed(
+            &store,
+            "fact:both",
+            vec![0.1f32; 4],
+            "fact",
+            both,
+            "fact both",
+        )
+        .await;
+        let ledger = crate::context::delivered::DeliveredLedger::default();
+        let reply = touch(&store, &ledger, &files, serde_json::json!({})).await;
+        let all: Vec<String> = (0..3)
+            .flat_map(|n| {
+                touched_ids(&reply, n, "memories")
+                    .into_iter()
+                    .chain(touched_ids(&reply, n, "not_shown"))
+            })
+            .collect();
+        assert_eq!(
+            all.iter().filter(|id| *id == "fact:both").count(),
+            1,
+            "{reply}"
+        );
+        for (n, _) in files.iter().enumerate() {
+            let whole = touched_ids(&reply, n, "memories");
+            assert!(whole.contains(&format!("rule:{n}:0")), "file {n}: {reply}");
+            assert!(!whole.contains(&format!("rule:{n}:1")), "file {n}: {reply}");
+            assert!(
+                touched_ids(&reply, n, "not_shown").contains(&format!("rule:{n}:1")),
+                "{reply}"
+            );
+        }
+    }
+
     /// A file whose lookup fails is named with its error, not left out.
     #[tokio::test]
     async fn file_touch_names_a_file_whose_lookup_failed() {

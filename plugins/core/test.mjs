@@ -172,6 +172,7 @@ import {
   prefetchMemoriesForFiles,
   restorePrefetchDelivery,
   handleSessionStartEvent,
+  extractFilePaths,
   cachedTaskInjection,
   cachedSubagentPromptByTask,
   PREFETCH_MAX_CHARS,
@@ -1931,6 +1932,45 @@ describe('prefetchMemoriesForFile whole-or-pointer recall', () => {
       rmSync(tmpDir, { recursive: true, force: true })
       resetModuleState()
     }
+  })
+})
+
+describe('extractFilePaths', () => {
+  const patch = (headers) =>
+    `*** Begin Patch\n${headers.map((h) => `${h}\n@@\n+x`).join('\n')}\n*** End Patch`
+  it('reads the one path field of Claude, OpenCode, Codex and notebook tools', () => {
+    for (const key of ['file_path', 'filePath', 'path', 'notebook_path']) {
+      assert.deepEqual(extractFilePaths({ [key]: 'src/a.rs' }), ['src/a.rs'])
+    }
+    assert.deepEqual(extractFilePaths({ file_path: 'my docs\\a.md' }), [
+      'my docs\\a.md'
+    ])
+  })
+  it('returns every file of an apply_patch, once each, in patch order', () => {
+    const text = patch([
+      '*** Update File: src/a.rs',
+      '*** Add File: src/b.rs',
+      '*** Delete File: src/c.rs',
+      '*** Update File: src/from.rs\n*** Move to: src/to.rs',
+      '*** Update File: src/a.rs'
+    ])
+    const want = ['src/a.rs', 'src/b.rs', 'src/c.rs', 'src/from.rs', 'src/to.rs']
+    assert.deepEqual(extractFilePaths({ command: text }), want)
+    assert.deepEqual(extractFilePaths({ input: text }), want)
+    assert.deepEqual(extractFilePaths({ patch: text.replace(/\n/g, '\r\n') }), want)
+    assert.deepEqual(extractFilePaths({}, undefined, text), want)
+  })
+  it('reads a unified diff by its file headers', () => {
+    const diff = ['--- a/src/a.rs', '+++ b/src/a.rs', '@@ -1 +1 @@', '-a', '+b'].join('\n')
+    assert.deepEqual(extractFilePaths({ diff }), ['src/a.rs'])
+  })
+  it('prefers a named path over patch text, and finds nothing in a shell command', () => {
+    assert.deepEqual(
+      extractFilePaths({ file_path: 'src/a.rs', input: patch(['*** Update File: src/b.rs']) }),
+      ['src/a.rs']
+    )
+    assert.deepEqual(extractFilePaths({ command: 'ls -la' }), [])
+    assert.deepEqual(extractFilePaths({}), [])
   })
 })
 

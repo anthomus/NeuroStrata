@@ -845,6 +845,9 @@ export declare function sessionPromptHandler(event: any, config: ResolvedConfig)
 export declare function sessionCompactionHandler(event: any, config: ResolvedConfig): Promise<void>;
 export declare const pendingRecallBlocks: string[];
 export declare const pendingRecallByCall: Map<string, string>;
+/** The files a tool call touches: its one path field, else every file its
+ *  patch text names. */
+export declare function extractFilePaths(args: Record<string, unknown>, altArgs?: Record<string, unknown>, rawPatch?: unknown): string[];
 /**
  * Tool-name extraction for execute.after events. OpenCode V2 passes
  * `event.name`; V1 / Claude / Hermes pass `event.tool` / `event.tool_name`.

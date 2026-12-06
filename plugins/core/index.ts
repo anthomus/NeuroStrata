@@ -7821,38 +7821,43 @@ function consumePendingRecall(
   return shifted
 }
 
-function extractPatchPath(raw: unknown): string | undefined {
-  if (typeof raw !== 'string') return undefined
-  const m = raw.match(
-    /(?:^\*\*\*\s+(?:Update|Add|Delete)\s+File:\s*|^---\s+a\/|^\+\+\+\s+b\/)([^\r\n]+)/m
-  )
-  return m?.[1]?.trim()
+/** Every file a patch names: each `*** Update/Add/Delete File:` header and
+ *  `*** Move to:` target, or a unified diff's `--- a/` / `+++ b/` headers. */
+function extractPatchPaths(raw: unknown): string[] {
+  if (typeof raw !== 'string') return []
+  const paths = [
+    ...raw.matchAll(
+      /^(?:\*\*\*\s+(?:(?:Update|Add|Delete)\s+File|Move\s+to):\s*|---\s+a\/|\+\+\+\s+b\/)([^\r\n]+)/gm
+    )
+  ].map((m) => m[1].trim())
+  return [...new Set(paths)].filter(Boolean)
 }
 
-function extractFilePath(
+/** The files a tool call touches: its one path field, else every file its
+ *  patch text names. */
+export function extractFilePaths(
   args: Record<string, unknown>,
   altArgs?: Record<string, unknown>,
   rawPatch?: unknown
-): string | undefined {
-  return (
-    asString(args.file_path) ??
-    asString(args.filePath) ??
-    asString(args.path) ??
-    asString(args.notebook_path) ??
-    extractPatchPath(args.patchText ?? args.patch ?? args.diff ?? args.input) ??
-    extractPatchPath(rawPatch) ??
-    // Codex CLI's PreToolUse hook sends apply_patch as {"command": "<patch>"}.
-    extractPatchPath(args.command) ??
-    (altArgs
-      ? (asString(altArgs.file_path) ??
-        asString(altArgs.filePath) ??
-        asString(altArgs.path) ??
-        asString(altArgs.notebook_path) ??
-        extractPatchPath(
-          altArgs.patchText ?? altArgs.patch ?? altArgs.diff ?? altArgs.input
-        ))
-      : undefined)
-  )
+): string[] {
+  for (const a of altArgs ? [args, altArgs] : [args]) {
+    const one =
+      asString(a.file_path) ??
+      asString(a.filePath) ??
+      asString(a.path) ??
+      asString(a.notebook_path)
+    if (one) return [one]
+    for (const raw of [
+      a.patchText ?? a.patch ?? a.diff ?? a.input,
+      rawPatch,
+      // Codex CLI's PreToolUse hook sends apply_patch as {"command": "<patch>"}.
+      a.command
+    ]) {
+      const paths = extractPatchPaths(raw)
+      if (paths.length > 0) return paths
+    }
+  }
+  return []
 }
 
 /**
@@ -8304,8 +8309,9 @@ const executeBeforeHandler = async (input: any): Promise<any> => {
   // Bug 5: file-touch recall, for every file the call touches.
   let recalls: FileRecall[] = []
   if (isFileTouchTool(toolName)) {
-    const file = extractFilePath(args, altArgs, input?.input)
-    const files = file ? [absoluteToolPath(file, agentDirFromCtx(pluginCtx))] : []
+    const files = extractFilePaths(args, altArgs, input?.input).map((f) =>
+      absoluteToolPath(f, agentDirFromCtx(pluginCtx))
+    )
     recalls = await prefetchMemoriesForFiles(config.namespace, files, {
       recordLedgerDir: config.projectRoot,
       projectRoot: config.projectRoot,
@@ -8642,10 +8648,9 @@ export async function handleHookEvent(
     // File-touch tools: the governing memories of every touched file.
     let recalls: FileRecall[] = []
     if (isFileTouchTool(toolNameRaw)) {
-      const file = extractFilePath(toolInput, undefined, toolInputRaw)
-      const files = file
-        ? [absoluteToolPath(file, asString(event.cwd) ?? process.cwd())]
-        : []
+      const files = extractFilePaths(toolInput, undefined, toolInputRaw).map(
+        (f) => absoluteToolPath(f, asString(event.cwd) ?? process.cwd())
+      )
       recalls = await prefetchMemoriesForFiles(config.namespace, files, {
         sessionId: asString(event.session_id) ?? asString(event.sessionId),
         agentId: asString(event.agent_id) ?? asString(event.agentId)
