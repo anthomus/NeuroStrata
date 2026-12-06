@@ -741,7 +741,8 @@ export declare function restorePrefetchDelivery(namespace: string, filePath: str
 /**
  * Tell the daemon how a session's context (re)started: `startup`, `clear`
  * and `compact` start a new epoch, so every memory is sent again; `resume`
- * keeps the current one. Fail-soft.
+ * keeps the current one. Fail-soft: a new epoch the daemon did not get is
+ * kept and sent with the session's next file touch.
  */
 export declare function handleSessionStartEvent(event: Record<string, unknown>): Promise<void>;
 export declare function formatFileTouchRecallBlock(filePath: string, snippets: string[]): string;

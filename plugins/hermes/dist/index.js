@@ -5449,13 +5449,21 @@ export async function prefetchMemoriesForFiles(namespace, filePaths, opts) {
     };
     const call = { namespace, trigger: 'file_touch', ...session };
     const requestId = randomUUID();
+    // An epoch start the daemon missed goes with the session's next touch (a
+    // subagent's touch has its own scope, so it waits for the session's own).
+    const pending = opts?.sessionId && !opts?.agentId
+        ? pendingEpochStart(opts.sessionId)
+        : undefined;
     let body;
     try {
         body = asRecord(JSON.parse(await mcpClient.callTool('neurostrata_context_plan', {
             ...call,
             files,
-            request_id: requestId
+            request_id: requestId,
+            ...(pending ? { epoch_start: pending.start } : {})
         })));
+        if (pending && typeof body.epoch === 'number')
+            pendingEpochStart(session.session_id, { drop: pending });
     }
     catch {
         mcpClient
@@ -5561,10 +5569,55 @@ export function restorePrefetchDelivery(namespace, filePath) {
         // Fail-soft: the memories stay marked as sent for this epoch.
     });
 }
+/** Session starts that begin a new epoch; `resume` keeps the current one. */
+const NEW_EPOCH_STARTS = new Set(['startup', 'clear', 'compact']);
+/**
+ * The epoch start the daemon missed for `sessionId`, kept in the project's
+ * active_session.json under `pending_epoch_starts` (each hook runs in a new
+ * process, so only the file carries it to the next touch). `set` replaces it;
+ * `drop` removes it only while it is still the one sent, so a newer start
+ * recorded meanwhile stays. Without a change it reads the entry, unlocked.
+ */
+function pendingEpochStart(sessionId, change) {
+    const root = effectiveProjectRoot(config);
+    const sessionPath = join(root, '.NeuroStrata', 'active_session.json');
+    const of = (state) => {
+        const entry = asRecord(asRecord(state?.pending_epoch_starts)[sessionId]);
+        const start = asString(entry.start);
+        return start ? { start, token: asString(entry.token) ?? '' } : undefined;
+    };
+    if (!change) {
+        if (!safeProjectStateDir(root, dirname(sessionPath), sessionPath))
+            return;
+        const read = readSessionFileBounded(sessionPath);
+        try {
+            return read.status === 'ok'
+                ? of(asRecord(JSON.parse(read.text)))
+                : undefined;
+        }
+        catch {
+            return undefined;
+        }
+    }
+    mutateSessionFileLocked(root, sessionPath, (current) => {
+        const all = asRecord(current?.pending_epoch_starts);
+        if ('drop' in change && of(current)?.token !== change.drop.token)
+            return undefined;
+        const kept = Object.entries(all).filter(([id]) => id !== sessionId);
+        if ('set' in change)
+            kept.push([sessionId, { start: change.set, token: randomUUID() }]);
+        return {
+            ...(current ?? {}),
+            pending_epoch_starts: Object.fromEntries(kept.slice(-CLAUDE_SESSION_DIRS_KEEP))
+        };
+    });
+    return undefined;
+}
 /**
  * Tell the daemon how a session's context (re)started: `startup`, `clear`
  * and `compact` start a new epoch, so every memory is sent again; `resume`
- * keeps the current one. Fail-soft.
+ * keeps the current one. Fail-soft: a new epoch the daemon did not get is
+ * kept and sent with the session's next file touch.
  */
 export async function handleSessionStartEvent(event) {
     const sessionId = asString(event?.session_id) ??
@@ -5573,17 +5626,25 @@ export async function handleSessionStartEvent(event) {
     const source = asString(event?.source);
     if (!mcpClient || !sessionId || !source)
         return;
+    const newEpoch = NEW_EPOCH_STARTS.has(source);
+    const superseded = newEpoch ? pendingEpochStart(sessionId) : undefined;
     try {
-        await mcpClient.callTool('neurostrata_context_plan', {
+        const reply = asRecord(JSON.parse(await mcpClient.callTool('neurostrata_context_plan', {
             namespace: config.namespace,
             trigger: 'file_touch',
             files: [],
             session_id: sessionId,
             epoch_start: source
-        });
+        })));
+        if (typeof reply.epoch !== 'number')
+            throw new Error(asString(reply.error) ?? 'the reply names no epoch');
+        if (superseded)
+            pendingEpochStart(sessionId, { drop: superseded });
     }
     catch (err) {
         console.error(`[NeuroStrata] epoch_start ${source} for session ${sessionId} failed: ${String(err)}`);
+        if (newEpoch)
+            pendingEpochStart(sessionId, { set: source });
     }
 }
 async function recallMemoriesForSubagentFile(namespace, filePath, seenInPrompt) {

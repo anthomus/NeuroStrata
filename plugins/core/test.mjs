@@ -432,9 +432,23 @@ function createMockDaemonServer({
 /** The daemon's file_touch reply: one entry per file, holding the body
  *  `bodyFor(path)` neurostrata_memories_for_file would answer it. */
 function fileTouchReply(args, bodyFor) {
+  const epoch = args.session_id
+    ? mockEpoch(args.session_id, args.epoch_start)
+    : {}
   return {
-    files: (args.files ?? []).map((path) => ({ path, ...bodyFor(path) }))
+    files: (args.files ?? []).map((path) => ({ path, ...bodyFor(path) })),
+    ...epoch
   }
+}
+
+/** The mock daemon's epoch per session: a new-epoch start advances it, as
+ *  DeliveredLedger::begin_epoch does. */
+const mockEpochs = new Map()
+function mockEpoch(sessionId, start) {
+  let epoch = mockEpochs.get(sessionId) ?? 0
+  if (epoch === 0 || (start && start !== 'resume')) epoch++
+  mockEpochs.set(sessionId, epoch)
+  return { epoch }
 }
 
 function resetModuleState() {
@@ -1755,6 +1769,84 @@ describe('file touch through context_plan', () => {
     } finally {
       server.close()
       resetModuleState()
+    }
+  })
+
+  it('sends a missed epoch start with the next file touch', async () => {
+    const calls = []
+    const replies = []
+    const server = http.createServer((req, res) => {
+      let raw = ''
+      req.on('data', (c) => (raw += c))
+      req.on('end', () => {
+        const payload = JSON.parse(raw)
+        const args = payload.params?.arguments ?? {}
+        const isStart = args.epoch_start && (args.files ?? []).length === 0
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        if (payload.params?.name !== 'neurostrata_context_plan' || isStart) {
+          res.end(
+            JSON.stringify({
+              jsonrpc: '2.0',
+              id: payload.id ?? 0,
+              error: { code: -32000, message: 'busy' }
+            })
+          )
+          return
+        }
+        calls.push(args)
+        const body = fileTouchReply(args, () => ({ memories: [] }))
+        replies.push(body)
+        res.end(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: payload.id ?? 0,
+            result: { content: [{ type: 'text', text: JSON.stringify(body) }] }
+          })
+        )
+      })
+    })
+    await new Promise((r) => server.listen(0, '127.0.0.1', r))
+    const root = mkdtempSync(join(tmpdir(), 'ns-core-epoch-'))
+    mkdirSync(join(root, '.NeuroStrata'))
+    try {
+      resetClientForTesting()
+      await initialize({
+        config: {
+          namespace: 'pref-ns',
+          endpoint: `http://127.0.0.1:${server.address().port}/mcp`,
+          bearerToken: 'tok',
+          strictMode: false,
+          requestTimeoutMs: 2000
+        },
+        projectDir: root,
+        tool: { hook: async () => {} },
+        hooks: {}
+      })
+      await prefetchMemoriesForFiles('pref-ns', ['src/a.ts'], {
+        sessionId: 'e1'
+      })
+      const before = replies.at(-1).epoch
+      // The clear never reaches the daemon: it is kept for the next touch.
+      await handleSessionStartEvent({ session_id: 'e1', source: 'clear' })
+      await prefetchMemoriesForFiles('pref-ns', ['src/a.ts'], {
+        sessionId: 'e1'
+      })
+      const retry = calls.at(-1)
+      assert.equal(retry.epoch_start, 'clear')
+      assert.equal(
+        replies.at(-1).epoch,
+        before + 1,
+        'the daemon starts a new epoch'
+      )
+      // Once the daemon took it, the next touch carries no epoch start.
+      await prefetchMemoriesForFiles('pref-ns', ['src/a.ts'], {
+        sessionId: 'e1'
+      })
+      assert.equal(calls.at(-1).epoch_start, undefined)
+    } finally {
+      server.close()
+      resetModuleState()
+      rmSync(root, { recursive: true, force: true })
     }
   })
 
