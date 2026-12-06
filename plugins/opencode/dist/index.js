@@ -5460,7 +5460,15 @@ export async function prefetchMemoriesForFiles(namespace, filePaths, opts) {
             ...(opts?.agentId ? { agent_id: opts.agentId } : {})
         }
         : {};
-    const call = { namespace, trigger: 'file_touch', ...session };
+    // The caller's worktree, so the daemon reads that checkout's generation
+    // and credits its task, as task_claim's `worktree` does.
+    const projectRoot = opts?.projectRoot ?? effectiveProjectRoot(config);
+    const call = {
+        namespace,
+        trigger: 'file_touch',
+        project_root: projectRoot,
+        ...session
+    };
     const requestId = randomUUID();
     // An epoch start the daemon missed goes with the session's next touch (a
     // subagent's touch has its own scope, so it waits for the session's own).

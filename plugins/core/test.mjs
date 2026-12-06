@@ -1714,9 +1714,10 @@ describe('file touch through context_plan', () => {
       const recalls = await prefetchMemoriesForFiles(
         'pref-ns',
         ['src/foo.ts', ' ', 'src/bar.ts', 'src/foo.ts'],
-        { sessionId: 's1', agentId: 'a1' }
+        { sessionId: 's1', agentId: 'a1', projectRoot: '/work/tree-b' }
       )
       assert.equal(counters.contextPlanArgs.length, 1)
+      assert.equal(counters.contextPlanArgs[0].project_root, '/work/tree-b')
       const args = counters.contextPlanArgs[0]
       assert.equal(args.trigger, 'file_touch')
       assert.deepEqual(args.files, ['src/foo.ts', 'src/bar.ts'])
