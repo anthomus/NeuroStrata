@@ -2184,7 +2184,18 @@ async fn _with_watch(
                     // in-scope graph/ontology tool, derived from the REAL
                     // outcome the handler just returned — never a hardcoded
                     // success/0/[]. GRAPH_TOOLS is the single source of truth,
-                    // so all eight tools get identical coverage.
+                    // so all eight tools get identical coverage. A file touch
+                    // records the memories_for_file receipt it replaces, so
+                    // what it sent whole still earns reflection credit.
+                    let file_touch_text = (name == "neurostrata_context_plan"
+                        && params.pointer("/arguments/trigger").and_then(Value::as_str)
+                            == Some("file_touch"))
+                    .then(|| crate::task::tool_receipts::file_touch_receipt_text(&result_text))
+                    .flatten();
+                    let (name, receipt_text) = match &file_touch_text {
+                        Some(text) => ("neurostrata_memories_for_file", text.as_str()),
+                        None => (name, result_text.as_str()),
+                    };
                     if crate::task::snapshot_readiness::GRAPH_TOOLS.contains(&name) {
                         // `arguments` was moved into the handler; read the
                         // original params value instead.
@@ -2247,11 +2258,11 @@ async fn _with_watch(
                                         ns.clone(),
                                         name.to_string(),
                                         query_raw,
-                                        &result_text,
+                                        receipt_text,
                                         error_response.is_some(),
                                         dispatch_started.elapsed().as_millis() as u64,
                                     ),
-                                    &result_text,
+                                    receipt_text,
                                 );
                                 // Task 11 Fix 2b: a failed taxonomy call carries no
                                 // handler `operation`, so recover the requested op
@@ -32673,6 +32684,71 @@ mod context_plan_tests {
         );
         assert_eq!(reply["files"][1]["path"], outside.as_ref(), "{reply}");
         assert!(reply["files"][1]["error"].is_string(), "{reply}");
+    }
+
+    /// A file touch writes the memories_for_file receipt it replaces, so
+    /// the rule it sent earns the task's reflection credit; a control call
+    /// with no files writes none.
+    #[tokio::test]
+    async fn file_touch_writes_the_memories_for_file_receipt() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = test_store(&tmp).await;
+        seed_rule(&store, "rule:a", vec![0.1f32; 4], "src/one.rs", "rule a").await;
+        let task = crate::traits::MemoryPayload {
+            content: "task".to_string(),
+            user_id: "test".to_string(),
+            memory_type: "task".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: serde_json::json!({"task": {"status": "in_progress", "title": "t"}}),
+        };
+        store
+            .upsert("ns", "task-1", vec![0.1f32; 4], task)
+            .await
+            .expect("seed task");
+        std::fs::create_dir_all(tmp.path().join(".NeuroStrata")).unwrap();
+        for files in [vec!["src/one.rs"], vec![]] {
+            let request = JsonRpcRequest {
+                jsonrpc: "2.0".to_string(),
+                id: Some(serde_json::json!(1)),
+                method: "tools/call".to_string(),
+                params: Some(serde_json::json!({
+                    "name": "neurostrata_context_plan",
+                    "arguments": {
+                        "namespace": "ns", "trigger": "file_touch", "files": files,
+                        "project_root": tmp.path().to_string_lossy(),
+                    }
+                })),
+            };
+            process_mcp_request(
+                request,
+                Arc::new(LocalStubEmbedder),
+                store.clone(),
+                Arc::new(crate::ingest_jobs::IngestJobs::new()),
+                None,
+                Arc::new(crate::events::ThalamicBus::new(16)),
+            )
+            .await;
+        }
+        let text =
+            std::fs::read_to_string(tmp.path().join(".NeuroStrata/session_queries.json")).unwrap();
+        let doc: Value = serde_json::from_str(&text).unwrap();
+        let events = doc["events"].as_array().expect("events[]");
+        assert_eq!(events.len(), 1, "{doc}");
+        assert_eq!(events[0]["tool"], "neurostrata_memories_for_file", "{doc}");
+        assert_eq!(events[0]["status"], "success", "{doc}");
+        assert_eq!(events[0]["task_id"], "task-1", "{doc}");
+        assert_eq!(events[0]["returned_ids"], serde_json::json!(["rule:a"]));
+        let rows = store.list("ns", None, None).await.unwrap();
+        let targets = crate::learning::hooks::collect_reflection_targets(
+            &rows,
+            None,
+            &[],
+            &text,
+            Some("task-1"),
+        );
+        assert!(targets.contains("rule:a"), "{targets:?}");
     }
 }
 
