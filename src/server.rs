@@ -3093,6 +3093,10 @@ async fn handle_context_plan(
 /// in characters as `split_whole_within` counts them. Claude Code replaces a
 /// hook string over 10,000 characters with a 2,000-character preview.
 const FILE_TOUCH_MAX_CHARS: usize = 6500;
+/// The most files one file-touch call looks up.
+const FILE_TOUCH_MAX_FILES: usize = 6;
+/// The room kept for the one line naming what a file-touch reply left out.
+const FILE_TOUCH_OVERFLOW_CHARS: usize = 400;
 
 /// `neurostrata_context_plan` with `trigger: "file_touch"`: the governing
 /// memories of the files one tool call touches. Each file is looked up as
@@ -3110,7 +3114,8 @@ async fn file_touch_plan(
 ) -> String {
     use crate::context::delivered::{EpochStart, SessionScope, delivery_key};
     use crate::graph_read::memories_for_file::{
-        DEFAULT_LIMIT, DEFAULT_MEMORY_TYPES, not_shown_entry, split_whole_within,
+        DEFAULT_LIMIT, DEFAULT_MEMORY_TYPES, NOT_SHOWN_NOTE, not_shown_entry, recall_line_chars,
+        split_whole_within,
     };
     let refuse = |error: String| serde_json::json!({"ok": false, "error": error}).to_string();
     let namespace = arguments
@@ -3155,14 +3160,8 @@ async fn file_touch_plan(
         if let Some(request) = text_arg("forget_request") {
             delivered.forget_request(scope, request);
         }
-        epoch = Some(match start {
-            Some(start) => delivered.begin_epoch(scope, start),
-            // A session's first call opens its first epoch.
-            None if delivered.epoch(scope) == 0 => {
-                delivered.begin_epoch(scope, EpochStart::Startup)
-            }
-            None => delivered.epoch(scope),
-        });
+        // Resume keeps the epoch, or opens a session's first one.
+        epoch = Some(delivered.begin_epoch(scope, start.unwrap_or(EpochStart::Resume)));
     }
     let mut paths: Vec<&str> = Vec::new();
     for path in arguments
@@ -3177,6 +3176,9 @@ async fn file_touch_plan(
             paths.push(path);
         }
     }
+    // Files past the cap are named in the overflow line, not looked up, so
+    // a large patch stays within the plugin's timeout.
+    let not_looked_up = paths.split_off(paths.len().min(FILE_TOUCH_MAX_FILES));
     let Some(ls) = crate::traits::VectorStore::as_any(store.as_ref())
         .downcast_ref::<crate::store::LadybugStore>()
     else {
@@ -3273,7 +3275,51 @@ async fn file_touch_plan(
         .get("max_bytes")
         .and_then(Value::as_u64)
         .map_or(FILE_TOUCH_MAX_CHARS, |n| n as usize);
-    let (whole, pointers) = split_whole_within(dealt, max_chars);
+    // The budget covers what the plugin shows: a heading per file, the
+    // whole lines, the pointer lines and, when something is left out, one
+    // bounded overflow line.
+    let units = |s: &str| s.encode_utf16().count();
+    let headings: usize = files
+        .iter()
+        .zip(&per_file)
+        .filter(|(_, rows)| !rows.is_empty())
+        .map(|(entry, _)| {
+            let label = entry
+                .get("resolved_path")
+                .or_else(|| entry.get("path"))
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            "[NeuroStrata Governing Memories for ]
+"
+            .len()
+                + units(label)
+        })
+        .sum();
+    let line = |row: &Value, text: &str| {
+        let field = |k: &str| row[k].as_str().unwrap_or_default().to_string();
+        recall_line_chars(&field("memory_type"), &field("id"), text)
+    };
+    let pointers_alone: usize = dealt.iter().map(|r| line(r, NOT_SHOWN_NOTE)).sum();
+    let overflowing = !not_looked_up.is_empty() || headings + pointers_alone > max_chars;
+    let budget = max_chars
+        .saturating_sub(headings)
+        .saturating_sub(if overflowing {
+            FILE_TOUCH_OVERFLOW_CHARS
+        } else {
+            0
+        });
+    let (whole, mut pointers) = split_whole_within(dealt, budget);
+    let mut used: usize = whole
+        .iter()
+        .map(|r| line(r, r["content"].as_str().unwrap_or_default()))
+        .chain(pointers.iter().map(|r| line(r, NOT_SHOWN_NOTE)))
+        .sum();
+    let mut unlisted = 0usize;
+    while used > budget {
+        let Some(row) = pointers.pop() else { break };
+        used -= line(&row, NOT_SHOWN_NOTE);
+        unlisted += 1;
+    }
     let file_of = |row: &Value| owner[row["id"].as_str().unwrap_or_default()];
     let mut sent: Vec<String> = Vec::new();
     for row in whole {
@@ -3291,10 +3337,35 @@ async fn file_touch_plan(
         }
     }
     let mut reply = serde_json::json!({"files": files});
+    let mut left_out = Vec::new();
+    if !not_looked_up.is_empty() {
+        left_out.push(format!(
+            "{} more files not looked up (at most {FILE_TOUCH_MAX_FILES} per call): {}",
+            not_looked_up.len(),
+            not_looked_up.join(", ")
+        ));
+    }
+    if unlisted > 0 {
+        left_out.push(format!("{unlisted} more governing memories not listed"));
+    }
+    if !left_out.is_empty() {
+        let note = format!(
+            "[NeuroStrata] {}. Call neurostrata_memories_for_file for each file.",
+            left_out.join("; ")
+        );
+        let mut cut = String::new();
+        for c in note.chars() {
+            if units(&cut) + c.len_utf16() > FILE_TOUCH_OVERFLOW_CHARS - 1 {
+                break;
+            }
+            cut.push(c);
+        }
+        reply["overflow"] = serde_json::json!(cut);
+    }
     if let (Some(scope), Some(epoch)) = (&scope, epoch) {
         // A caller that gives up waiting names this request in
         // forget_request, so a reply that never arrived is not recorded.
-        delivered.mark_delivered_for(scope, text_arg("request_id"), &sent);
+        delivered.mark_delivered_for(scope, Some(epoch), text_arg("request_id"), &sent);
         reply["already_delivered"] = serde_json::json!(already_delivered);
         reply["epoch"] = serde_json::json!(epoch);
     }
@@ -32417,6 +32488,75 @@ mod context_plan_tests {
                 "{reply}"
             );
         }
+    }
+
+    /// A patch whose pointers alone exceed the budget stays within it: the
+    /// files past the cap and the pointers past the budget are named in one
+    /// overflow line.
+    #[tokio::test]
+    async fn file_touch_stays_within_the_budget_when_pointers_alone_exceed_it() {
+        use crate::graph_read::memories_for_file::{NOT_SHOWN_NOTE, recall_line_chars};
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = test_store(&tmp).await;
+        let files: Vec<String> = (0..FILE_TOUCH_MAX_FILES + 2)
+            .map(|i| format!("src/g{i}.rs"))
+            .collect();
+        for (i, file) in files.iter().enumerate() {
+            for j in 0..5 {
+                let id = format!("rule:{i}:{j}");
+                seed_rule(&store, &id, vec![0.1f32; 4], file, &"y".repeat(400)).await;
+            }
+        }
+        let refs: Vec<&str> = files.iter().map(String::as_str).collect();
+        let ledger = crate::context::delivered::DeliveredLedger::default();
+        let max = 1200;
+        let reply = touch(
+            &store,
+            &ledger,
+            &refs,
+            serde_json::json!({"max_bytes": max}),
+        )
+        .await;
+        let units = |s: &str| s.encode_utf16().count();
+        let mut shown = 0;
+        for entry in reply["files"].as_array().unwrap() {
+            let rows = |k: &str| entry[k].as_array().cloned().unwrap_or_default();
+            let (whole, pointers) = (rows("memories"), rows("not_shown"));
+            if !whole.is_empty() || !pointers.is_empty() {
+                let label = entry["resolved_path"].as_str().or(entry["path"].as_str());
+                shown += "[NeuroStrata Governing Memories for ]\n".len() + units(label.unwrap());
+            }
+            let line = |r: &Value, text: &str| {
+                recall_line_chars(
+                    r["memory_type"].as_str().unwrap(),
+                    r["id"].as_str().unwrap(),
+                    text,
+                )
+            };
+            shown += whole
+                .iter()
+                .map(|r| line(r, r["content"].as_str().unwrap()))
+                .sum::<usize>();
+            shown += pointers
+                .iter()
+                .map(|r| line(r, NOT_SHOWN_NOTE))
+                .sum::<usize>();
+        }
+        let overflow = reply["overflow"].as_str().expect("overflow line");
+        shown += units(overflow) + 1;
+        assert!(shown <= max, "{shown} > {max}: {reply}");
+        assert_eq!(
+            reply["files"].as_array().unwrap().len(),
+            FILE_TOUCH_MAX_FILES
+        );
+        assert!(
+            overflow.contains("2 more files not looked up"),
+            "{overflow}"
+        );
+        assert!(
+            overflow.contains("more governing memories not listed"),
+            "{overflow}"
+        );
     }
 
     /// A file whose lookup fails is named with its error, not left out.

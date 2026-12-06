@@ -158,11 +158,12 @@ impl DeliveredLedger {
     }
 
     /// Startup, Clear and Compact add 1 to the epoch and empty the set;
-    /// Resume keeps both. Returns the epoch.
+    /// Resume keeps both, except that a scope's first call opens epoch 1.
+    /// Returns the epoch.
     pub fn begin_epoch(&self, scope: &SessionScope, start: EpochStart) -> u64 {
         let mut inner = self.lock();
         let state = inner.touch(scope);
-        if start != EpochStart::Resume {
+        if start != EpochStart::Resume || state.epoch == 0 {
             state.epoch += 1;
             state.delivered.clear();
         }
@@ -181,14 +182,25 @@ impl DeliveredLedger {
     }
 
     pub fn mark_delivered(&self, scope: &SessionScope, keys: &[String]) {
-        self.mark_delivered_for(scope, None, keys);
+        self.mark_delivered_for(scope, None, None, keys);
     }
 
     /// `mark_delivered` for a named request: a request its caller already
-    /// gave up on records nothing, and one given up later is forgotten.
-    pub fn mark_delivered_for(&self, scope: &SessionScope, request: Option<&str>, keys: &[String]) {
+    /// gave up on records nothing, and one given up later is forgotten. A
+    /// reply planned in `epoch` records nothing once a clear or compact has
+    /// ended that epoch: the new context never got it.
+    pub fn mark_delivered_for(
+        &self,
+        scope: &SessionScope,
+        epoch: Option<u64>,
+        request: Option<&str>,
+        keys: &[String],
+    ) {
         let mut inner = self.lock();
         let state = inner.touch(scope);
+        if epoch.is_some_and(|e| e != state.epoch) {
+            return;
+        }
         if let Some(request) = request {
             if let Some(pos) = state.requests.iter().position(|(r, _)| r == request) {
                 if matches!(state.requests[pos].1, Request::GivenUp) {
@@ -263,6 +275,20 @@ mod tests {
     }
 
     #[test]
+    fn a_reply_planned_before_a_clear_records_nothing_in_the_new_epoch() {
+        let l = DeliveredLedger::new(8);
+        let s = scope("s1", None);
+        // A scope's first call opens epoch 1 even as a resume.
+        let planned = l.begin_epoch(&s, EpochStart::Resume);
+        assert_eq!(planned, 1);
+        assert_eq!(l.begin_epoch(&s, EpochStart::Clear), 2);
+        l.mark_delivered_for(&s, Some(planned), None, &keys("m1#a"));
+        assert!(!l.is_delivered(&s, "m1#a"));
+        l.mark_delivered_for(&s, Some(2), None, &keys("m1#a"));
+        assert!(l.is_delivered(&s, "m1#a"));
+    }
+
+    #[test]
     fn marked_key_is_delivered_until_the_next_epoch() {
         let l = DeliveredLedger::new(8);
         let s = scope("s1", None);
@@ -312,10 +338,10 @@ mod tests {
         let l = DeliveredLedger::new(8);
         let s = scope("s1", None);
         l.forget_request(&s, "req-1");
-        l.mark_delivered_for(&s, Some("req-1"), &keys("m1#a"));
+        l.mark_delivered_for(&s, None, Some("req-1"), &keys("m1#a"));
         assert!(!l.is_delivered(&s, "m1#a"));
         // Another request still records.
-        l.mark_delivered_for(&s, Some("req-2"), &keys("m1#a"));
+        l.mark_delivered_for(&s, None, Some("req-2"), &keys("m1#a"));
         assert!(l.is_delivered(&s, "m1#a"));
     }
 
@@ -323,8 +349,8 @@ mod tests {
     fn a_request_given_up_after_it_finished_sends_its_keys_again() {
         let l = DeliveredLedger::new(8);
         let s = scope("s1", None);
-        l.mark_delivered_for(&s, Some("req-1"), &keys("m1#a"));
-        l.mark_delivered_for(&s, Some("req-2"), &keys("m2#b"));
+        l.mark_delivered_for(&s, None, Some("req-1"), &keys("m1#a"));
+        l.mark_delivered_for(&s, None, Some("req-2"), &keys("m2#b"));
         l.forget_request(&s, "req-1");
         assert!(!l.is_delivered(&s, "m1#a"));
         assert!(l.is_delivered(&s, "m2#b"));
