@@ -1776,6 +1776,81 @@ describe('file touch through context_plan', () => {
     }
   })
 
+  it('an older daemon gets one budget for all files of a touch', async () => {
+    const budgets = []
+    const server = http.createServer((req, res) => {
+      let raw = ''
+      req.on('data', (c) => (raw += c))
+      req.on('end', () => {
+        const payload = JSON.parse(raw)
+        const args = payload.params?.arguments ?? {}
+        let body = { items: [] }
+        if (payload.params?.name === 'neurostrata_memories_for_file') {
+          budgets.push(args.max_chars)
+          // Whole when it fits within max_chars, else a pointer.
+          const m = { id: `m-${args.path}`, memory_type: 'rule' }
+          const content = 'x'.repeat(3000)
+          body =
+            content.length <= args.max_chars
+              ? { memories: [{ ...m, content }] }
+              : { memories: [], not_shown: [m] }
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: payload.id ?? 0,
+            result: { content: [{ type: 'text', text: JSON.stringify(body) }] }
+          })
+        )
+      })
+    })
+    await new Promise((r) => server.listen(0, '127.0.0.1', r))
+    try {
+      resetClientForTesting()
+      await initialize({
+        config: {
+          namespace: 'pref-ns',
+          endpoint: `http://127.0.0.1:${server.address().port}/mcp`,
+          bearerToken: 'tok',
+          strictMode: false,
+          requestTimeoutMs: 2000
+        },
+        tool: { hook: async () => {} },
+        hooks: {}
+      })
+      const files = Array.from({ length: 8 }, (_, i) => `src/f${i}.ts`)
+      const recalls = await prefetchMemoriesForFiles('pref-ns', files)
+      assert.equal(budgets[0], PREFETCH_MAX_CHARS)
+      assert.ok(budgets[1] < PREFETCH_MAX_CHARS - 3000, String(budgets))
+      assert.equal(budgets.length, 6, 'at most the daemon cap')
+      const shown = recalls.flatMap((r) => r.snippets).join('\n')
+      assert.ok(shown.length < PREFETCH_MAX_CHARS + 500, String(shown.length))
+      assert.match(recalls.at(-1).snippets[0], /Not looked up: src\/f6\.ts/)
+    } finally {
+      server.close()
+      resetModuleState()
+    }
+  })
+
+  it('keeps a new epoch start when the daemon client is not up', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'ns-core-noclient-'))
+    mkdirSync(join(root, '.NeuroStrata'))
+    const { server } = await touchDaemon({}, root)
+    try {
+      resetClientForTesting()
+      await handleSessionStartEvent({ session_id: 'nc', source: 'compact' })
+      const stored = JSON.parse(
+        readFileSync(join(root, '.NeuroStrata', 'active_session.json'), 'utf8')
+      )
+      assert.equal(stored.pending_epoch_starts?.nc?.start, 'compact')
+    } finally {
+      server.close()
+      resetModuleState()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
   it('keeps nothing for touches that return nothing', async () => {
     const { server } = await touchDaemon({ ledger: new Map() })
     try {

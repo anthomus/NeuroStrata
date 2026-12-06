@@ -32489,6 +32489,34 @@ mod context_plan_tests {
         .await;
         let last = touch(&store, &ledger, &["src/one.rs"], s1).await;
         assert_eq!(touched_ids(&last, 0, "memories"), vec!["rule:a"], "{last}");
+        // A give-up that is a fresh session's first call outlives the epoch
+        // its own request opens.
+        touch(
+            &store,
+            &ledger,
+            &[],
+            serde_json::json!({"session_id": "s3", "forget_request": "r3"}),
+        )
+        .await;
+        touch(
+            &store,
+            &ledger,
+            &["src/one.rs"],
+            serde_json::json!({"session_id": "s3", "request_id": "r3", "epoch_start": "clear"}),
+        )
+        .await;
+        let fresh = touch(
+            &store,
+            &ledger,
+            &["src/one.rs"],
+            serde_json::json!({"session_id": "s3"}),
+        )
+        .await;
+        assert_eq!(
+            touched_ids(&fresh, 0, "memories"),
+            vec!["rule:a"],
+            "{fresh}"
+        );
     }
 
     /// A patch that touches several files gets every file's memories, dealt

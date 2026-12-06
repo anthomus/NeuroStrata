@@ -6324,13 +6324,17 @@ export const PREFETCH_MAX_CHARS = 6500
 const FILE_TOUCH_MAX_FILES = 6
 
 /** One file's governing memories as a plain memories_for_file lookup. */
-function memoriesForFileText(namespace: string, path: string): Promise<string> {
+function memoriesForFileText(
+  namespace: string,
+  path: string,
+  maxChars = PREFETCH_MAX_CHARS
+): Promise<string> {
   if (!mcpClient) return Promise.reject(new Error('no MCP client'))
   return mcpClient.callTool('neurostrata_memories_for_file', {
     namespace,
     path,
     limit: 5,
-    max_chars: PREFETCH_MAX_CHARS
+    max_chars: maxChars
   })
 }
 
@@ -6655,34 +6659,45 @@ export async function prefetchMemoriesForFiles(
     if (pending && sessionId && typeof body.epoch === 'number')
       pendingEpochStart(sessionId, { drop: pending })
     // A daemon older than file_touch answers as the old planner: look each
-    // file up as a plain memories_for_file call, at most the daemon's cap.
-    if (!Array.isArray(body.files))
-      body.files = await Promise.all(
-        files.slice(0, FILE_TOUCH_MAX_FILES).map(async (path) => {
-          try {
-            return {
-              ...asRecord(
-                JSON.parse(await memoriesForFileText(namespace, path))
-              ),
-              path
-            }
-          } catch {
-            return { path }
-          }
-        })
-      )
+    // file up as a plain memories_for_file call, at most the daemon's cap,
+    // all within one budget; the files left when it is spent are named.
+    if (!Array.isArray(body.files)) {
+      const looked: Record<string, unknown>[] = []
+      let budget = PREFETCH_MAX_CHARS
+      for (const path of files.slice(0, FILE_TOUCH_MAX_FILES)) {
+        if (budget <= 0) break
+        let entry: Record<string, unknown> = { path }
+        try {
+          const text = await memoriesForFileText(namespace, path, budget)
+          entry = { ...asRecord(JSON.parse(text)), path }
+        } catch {
+          // Shown as a file with nothing found.
+        }
+        for (const e of parseRawFileRecallEntries(JSON.stringify(entry), path))
+          budget -= e.snippet.length
+        looked.push(entry)
+      }
+      body.files = looked
+      const left = files.slice(looked.length)
+      if (left.length > 0)
+        body.overflow = `[NeuroStrata] Not looked up: ${left.join(', ')}. Call neurostrata_memories_for_file for each file.`
+    }
   } catch {
     // A stateless call recorded nothing to give back.
-    if (!sessionId) return []
-    mcpClient
-      .callTool('neurostrata_context_plan', {
-        ...call,
-        files: [],
-        forget_request: requestId
-      })
-      .catch(() => {
-        // Fail-soft: the memories stay marked as sent for this epoch.
-      })
+    if (!sessionId || !mcpClient) return []
+    // Awaited, briefly: a CLI hook process may exit right after.
+    await Promise.race([
+      mcpClient
+        .callTool('neurostrata_context_plan', {
+          ...call,
+          files: [],
+          forget_request: requestId
+        })
+        .catch(() => {
+          // Fail-soft: the memories stay marked as sent for this epoch.
+        }),
+      new Promise((resolve) => setTimeout(resolve, 1000).unref())
+    ])
     return []
   }
   const out: FileRecall[] = []
@@ -6876,9 +6891,13 @@ export async function handleSessionStartEvent(
     asString(event?.sessionId) ??
     asString(event?.sessionID)
   const source = asString(event?.source)
-  if (!mcpClient || !sessionId || !source) return
+  if (!sessionId || !source) return
   if (!NEW_EPOCH_STARTS.has(source) && source !== 'resume') return
   const newEpoch = NEW_EPOCH_STARTS.has(source)
+  if (!mcpClient) {
+    if (newEpoch) pendingEpochStart(sessionId, { set: source })
+    return
+  }
   const superseded = newEpoch ? pendingEpochStart(sessionId) : undefined
   try {
     const reply = asRecord(
@@ -8358,7 +8377,14 @@ const executeBeforeHandler = async (input: any): Promise<any> => {
     const read = await prefetchMemoriesForFiles(
       config.namespace,
       inspection.queriedFiles,
-      { recordLedgerDir: config.projectRoot, projectRoot: config.projectRoot }
+      {
+        recordLedgerDir: config.projectRoot,
+        projectRoot: config.projectRoot,
+        sessionId:
+          asString(input?.session_id) ??
+          asString(input?.sessionID) ??
+          activeSessionId
+      }
     )
     for (const r of read)
       confirmPrefetchDelivery(config.namespace, r.path, r.request)
@@ -8696,6 +8722,11 @@ export async function handleHookEvent(
   )
   const toolInputRaw = event.tool_input ?? event.input ?? event.args ?? {}
   const toolInput = firstRecord(toolInputRaw)
+  const touchSession = {
+    sessionId: asString(event.session_id) ?? asString(event.sessionId),
+    cliHook: true,
+    agentId: asString(event.agent_id) ?? asString(event.agentId)
+  }
 
   if (hookEventName === 'PreToolUse') {
     // task_claim / get_snapshot get the session's project folder as
@@ -8744,7 +8775,8 @@ export async function handleHookEvent(
       }
       const read = await prefetchMemoriesForFiles(
         config.namespace,
-        inspection.queriedFiles
+        inspection.queriedFiles,
+        touchSession
       )
       for (const r of read)
         confirmPrefetchDelivery(config.namespace, r.path, r.request)
@@ -8770,15 +8802,17 @@ export async function handleHookEvent(
 
     // File-touch tools: the governing memories of every touched file.
     let recalls: FileRecall[] = []
-    if (isFileTouchTool(toolNameRaw)) {
+    // A harness whose reply drops the recall text (recall_dropped) gets no
+    // lookup, so nothing is recorded as sent.
+    if (isFileTouchTool(toolNameRaw) && event.recall_dropped !== true) {
       const files = extractFilePaths(toolInput, undefined, toolInputRaw).map(
         (f) => absoluteToolPath(f, asString(event.cwd) ?? process.cwd())
       )
-      recalls = await prefetchMemoriesForFiles(config.namespace, files, {
-        sessionId: asString(event.session_id) ?? asString(event.sessionId),
-        cliHook: true,
-        agentId: asString(event.agent_id) ?? asString(event.agentId)
-      })
+      recalls = await prefetchMemoriesForFiles(
+        config.namespace,
+        files,
+        touchSession
+      )
     }
     const recallBlock = formatFileTouchRecallBlocks(recalls) || undefined
 

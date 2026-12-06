@@ -167,8 +167,11 @@ impl DeliveredLedger {
             state.epoch += 1;
             state.delivered.clear();
             // A late forget_request from the old epoch must not take back
-            // what a new-epoch request delivered.
-            state.requests.clear();
+            // what a new-epoch request delivered; a give-up stays, since
+            // it can arrive before its own request opens the epoch.
+            state
+                .requests
+                .retain(|(_, r)| matches!(r, Request::GivenUp));
         }
         state.epoch
     }
