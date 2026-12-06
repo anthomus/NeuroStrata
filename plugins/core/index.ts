@@ -6339,6 +6339,12 @@ const pendingPrefetchDeliveries = new Map<
   { session: TouchSession; keys: string[] }
 >()
 
+/**
+ * `namespace:path` of files the OpenCode before-handler looked up for a call
+ * it let run; its after-handler skips their lookup.
+ */
+const beforeHandledTouches = new Set<string>()
+
 export interface FileMemoryHit {
   id: string
   valid_from: string
@@ -6679,10 +6685,11 @@ export async function prefetchMemoriesForFiles(
     const keys = memories
       .map((m) => asString(asRecord(m).delivery_key))
       .filter((key): key is string => key !== undefined)
-    pendingPrefetchDeliveries.set(`${namespace}:${requestId}:${path}`, {
-      session,
-      keys
-    })
+    if (keys.length > 0)
+      pendingPrefetchDeliveries.set(`${namespace}:${requestId}:${path}`, {
+        session,
+        keys
+      })
     out.push({
       path,
       request: requestId,
@@ -6840,6 +6847,7 @@ export async function handleSessionStartEvent(
     asString(event?.sessionID)
   const source = asString(event?.source)
   if (!mcpClient || !sessionId || !source) return
+  if (!NEW_EPOCH_STARTS.has(source) && source !== 'resume') return
   const newEpoch = NEW_EPOCH_STARTS.has(source)
   const superseded = newEpoch ? pendingEpochStart(sessionId) : undefined
   try {
@@ -7394,6 +7402,7 @@ export function resetState(): void {
   mutationsSinceNote = 0
   cachedTaskInjection.clear()
   pendingPrefetchDeliveries.clear()
+  beforeHandledTouches.clear()
   resetAllSessionEpochs()
 }
 
@@ -7420,6 +7429,11 @@ export const DAEMON_MEMORY_ADVICE_MARKER = 'NEUROSTRATA_ADVICE[daemon_memory]'
 const ADVISORY_THROTTLE_MS = 10 * 60 * 1000
 
 let advisoryLastShown = 0
+
+/** Undelivered file-touch entries the plugin still holds. */
+export function pendingPrefetchCountForTesting(): number {
+  return pendingPrefetchDeliveries.size
+}
 
 export function resetAdvisoryStateForTesting(): void {
   advisoryLastShown = 0
@@ -8164,7 +8178,9 @@ const executeAfterHandler = async (
       const resolved: { path?: string; request?: string } = {}
       const dedupKey = `${sessionId ?? '__no_session__'}:${epoch}:${fp}`
       const seen = sessionSeenFiles(sessionId)
-      if (!seen.has(dedupKey)) {
+      if (beforeHandledTouches.delete(`${config.namespace}:${fp}`)) {
+        // The before-handler already looked this file up for the call.
+      } else if (!seen.has(dedupKey)) {
         let snippets: string[] = []
         try {
           snippets = await prefetchMemoriesForFile(config.namespace, fp, {
@@ -8179,8 +8195,8 @@ const executeAfterHandler = async (
         } catch {
           snippets = []
         }
+        confirmPrefetchDelivery(config.namespace, fp, resolved.request)
         if (snippets.length > 0) {
-          confirmPrefetchDelivery(config.namespace, fp, resolved.request)
           let block = `[NeuroStrata File Context — ${resolved.path ?? fp}]\n${snippets.join('\n')}`
           if (scope) block = await dehydrateWorkingSetRecall(scope, block)
           suffixParts.push(block)
@@ -8312,16 +8328,14 @@ const executeBeforeHandler = async (input: any): Promise<any> => {
     if (inspection.memoryMutated) {
       cachedTaskInjection.clear()
     }
-    for (const fp of inspection.queriedFiles) {
-      try {
-        await prefetchMemoriesForFile(config.namespace, fp, {
-          recordLedgerDir: config.projectRoot,
-          projectRoot: config.projectRoot
-        })
-      } catch {
-        // prefetch never blocks execution
-      }
-    }
+    // The agent read these itself: record them as sent, nothing to show.
+    const read = await prefetchMemoriesForFiles(
+      config.namespace,
+      inspection.queriedFiles,
+      { recordLedgerDir: config.projectRoot, projectRoot: config.projectRoot }
+    )
+    for (const r of read)
+      confirmPrefetchDelivery(config.namespace, r.path, r.request)
   }
 
   // Track native task mutation tools (claim/update/complete) and memory mutations.
@@ -8396,6 +8410,15 @@ const executeBeforeHandler = async (input: any): Promise<any> => {
   }
   const snippets = recalls.flatMap((r) => r.snippets)
   const block = formatFileTouchRecallBlocks(recalls) || undefined
+  // The call runs: its recall is delivered, and the after-handler need not
+  // look these files up again.
+  const delivered = () => {
+    if (beforeHandledTouches.size > 256) beforeHandledTouches.clear()
+    for (const r of recalls) {
+      confirmPrefetchDelivery(config.namespace, r.path, r.request)
+      if (r.path) beforeHandledTouches.add(`${config.namespace}:${r.path}`)
+    }
+  }
   if (block) {
     input.additionalContext = block
     input.neurostrataContext = block
@@ -8404,8 +8427,7 @@ const executeBeforeHandler = async (input: any): Promise<any> => {
   // Non-mutating file-touch with recalled snippets -> return the recall block.
   if (block && !isMutatingTool(toolName)) {
     enqueuePendingRecall(block, asRecord(input), args)
-    for (const r of recalls)
-      confirmPrefetchDelivery(config.namespace, r.path, r.request)
+    delivered()
     return { additionalContext: block, neurostrataContext: block, snippets }
   }
 
@@ -8487,8 +8509,7 @@ const executeBeforeHandler = async (input: any): Promise<any> => {
     if (!shellExempt) mutationsSinceNote++
   }
 
-  for (const r of recalls)
-    confirmPrefetchDelivery(config.namespace, r.path, r.request)
+  delivered()
   if (block) {
     enqueuePendingRecall(block, asRecord(input), args)
     return { additionalContext: block, neurostrataContext: block, snippets }
@@ -8695,13 +8716,12 @@ export async function handleHookEvent(
       if (inspection.memoryMutated) {
         cachedTaskInjection.clear()
       }
-      for (const fp of inspection.queriedFiles) {
-        try {
-          await prefetchMemoriesForFile(config.namespace, fp)
-        } catch {
-          // prefetch never blocks execution
-        }
-      }
+      const read = await prefetchMemoriesForFiles(
+        config.namespace,
+        inspection.queriedFiles
+      )
+      for (const r of read)
+        confirmPrefetchDelivery(config.namespace, r.path, r.request)
     }
 
     // Subagent tools: enrich & inject subagent prompt, return allow + updatedInput.

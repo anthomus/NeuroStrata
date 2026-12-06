@@ -171,6 +171,8 @@ import {
   pendingRecallByCall,
   prefetchMemoriesForFiles,
   restorePrefetchDelivery,
+  confirmPrefetchDelivery,
+  pendingPrefetchCountForTesting,
   handleSessionStartEvent,
   extractFilePaths,
   cachedTaskInjection,
@@ -1734,6 +1736,21 @@ describe('file touch through context_plan', () => {
     }
   })
 
+  it('keeps nothing for touches that return nothing', async () => {
+    const { server } = await touchDaemon({ ledger: new Map() })
+    try {
+      const touch = () =>
+        prefetchMemoriesForFiles('pref-ns', ['src/foo.ts'], { sessionId: 's1' })
+      const [first] = await touch()
+      confirmPrefetchDelivery('pref-ns', first.path, first.request)
+      for (let i = 0; i < 20; i++) await touch()
+      assert.equal(pendingPrefetchCountForTesting(), 0)
+    } finally {
+      server.close()
+      resetModuleState()
+    }
+  })
+
   it('gives back the keys of a recall the guard denied, and a session start', async () => {
     const { server, counters } = await touchDaemon({ ledger: new Map() })
     try {
@@ -1766,6 +1783,9 @@ describe('file touch through context_plan', () => {
       assert.equal(counters.contextPlanArgs.length, 4)
       assert.equal(start.epoch_start, 'clear')
       assert.equal(start.session_id, 's1')
+      // A source that is no session start is not sent.
+      await handleSessionStartEvent({ session_id: 's1', source: 'other' })
+      assert.equal(counters.contextPlanArgs.length, 4)
     } finally {
       server.close()
       resetModuleState()
@@ -2391,6 +2411,21 @@ describe('OpenCode handlers join a relative tool path onto the ctx folder', () =
         resolve(root, 'sub', 'lib.rs'),
         join(root, 'lib.rs')
       ])
+    } finally {
+      server.close()
+      rmSync(root, { recursive: true, force: true })
+      resetModuleState()
+    }
+  })
+
+  it('one tool call sends one file touch', async () => {
+    const { server, url, counters } = await createMockDaemonServer()
+    const root = mkdtempSync(join(tmpdir(), 'ns-oc-once-'))
+    try {
+      const h = await startOpenCode(url, root, { v2: true })
+      await h['execute.before']({ tool: 'read', input: { path: 'lib.rs' } })
+      await h['execute.after'](afterRead('lib.rs'))
+      assert.equal(counters.contextPlanArgs.length, 1)
     } finally {
       server.close()
       rmSync(root, { recursive: true, force: true })

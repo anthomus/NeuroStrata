@@ -808,6 +808,8 @@ export declare function getTrackingState(): {
  *  it reports buffer-pool / RSS pressure. Memory payloads and tool-result
  *  rows never carry it, so matching it can never misfire on user content. */
 export declare const DAEMON_MEMORY_ADVICE_MARKER = "NEUROSTRATA_ADVICE[daemon_memory]";
+/** Undelivered file-touch entries the plugin still holds. */
+export declare function pendingPrefetchCountForTesting(): number;
 export declare function resetAdvisoryStateForTesting(): void;
 /** Drain the live client's pending advisory (if any). Returns-and-clears. */
 export declare function flushPendingDaemonAdvisory(): string | null;
