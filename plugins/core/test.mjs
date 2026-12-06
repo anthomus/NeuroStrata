@@ -257,7 +257,8 @@ function mockResolvedPath(path, root) {
 function createMockDaemonServer({
   returnTask = null,
   guardReject = false,
-  root = process.cwd()
+  root = process.cwd(),
+  ledger = null
 } = {}) {
   const counters = {
     memoriesForFile: 0,
@@ -338,9 +339,11 @@ function createMockDaemonServer({
                 {
                   type: 'text',
                   text: JSON.stringify(
-                    name === 'neurostrata_context_plan'
-                      ? fileTouchReply(args, bodyFor)
-                      : bodyFor(args.path)
+                    name !== 'neurostrata_context_plan'
+                      ? bodyFor(args.path)
+                      : ledger
+                        ? mockLedgerReply(ledger, args, bodyFor)
+                        : fileTouchReply(args, bodyFor)
                   )
                 }
               ]
@@ -439,6 +442,38 @@ function fileTouchReply(args, bodyFor) {
     files: (args.files ?? []).map((path) => ({ path, ...bodyFor(path) })),
     ...epoch
   }
+}
+
+/** A file_touch reply as DeliveredLedger shapes it, in `ledger` (a Map by
+ *  session): memories the session holds are left out, forget_delivered and
+ *  forget_request give keys back, and a request given up before its reply
+ *  records nothing. */
+function mockLedgerReply(ledger, args, bodyFor) {
+  const st = ledger.get(args.session_id) ?? {
+    delivered: new Set(),
+    givenUp: new Set(),
+    recorded: new Map()
+  }
+  ledger.set(args.session_id, st)
+  for (const k of args.forget_delivered ?? []) st.delivered.delete(k)
+  if (args.forget_request) {
+    const keys = st.recorded.get(args.forget_request)
+    if (keys) for (const k of keys) st.delivered.delete(k)
+    else st.givenUp.add(args.forget_request)
+  }
+  const files = (args.files ?? []).map((path) => {
+    const body = bodyFor(path)
+    const memories = (body.memories ?? []).filter(
+      (m) => !st.delivered.has(m.delivery_key)
+    )
+    return { path, ...body, memories }
+  })
+  const sent = files.flatMap((f) => f.memories.map((m) => m.delivery_key))
+  if (!st.givenUp.has(args.request_id)) {
+    for (const k of sent) st.delivered.add(k)
+    if (args.request_id) st.recorded.set(args.request_id, sent)
+  }
+  return { files, epoch: 1 }
 }
 
 /** The mock daemon's epoch per session: a new-epoch start advances it, as
@@ -1847,6 +1882,82 @@ describe('file touch through context_plan', () => {
       server.close()
       resetModuleState()
       rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('a reply that arrives after the plugin gave up does not hide the rule', async () => {
+    const ledger = new Map()
+    let delayFirst = true
+    const rule = {
+      id: 'mem-rule-1',
+      memory_type: 'rule',
+      content: 'Always claim a task before editing files.',
+      delivery_key: 'mem-rule-1#abc'
+    }
+    const server = http.createServer((req, res) => {
+      let raw = ''
+      req.on('data', (c) => (raw += c))
+      req.on('end', () => {
+        const payload = JSON.parse(raw)
+        const args = payload.params?.arguments ?? {}
+        const answer = () => {
+          res.writeHead(200, { 'Content-Type': 'application/json' })
+          if (payload.params?.name !== 'neurostrata_context_plan') {
+            res.end(
+              JSON.stringify({
+                jsonrpc: '2.0',
+                id: payload.id ?? 0,
+                error: { code: -32601, message: 'Unknown tool' }
+              })
+            )
+            return
+          }
+          // The daemon records when it finishes, after the give-back.
+          const body = mockLedgerReply(ledger, args, () => ({
+            memories: [rule]
+          }))
+          res.end(
+            JSON.stringify({
+              jsonrpc: '2.0',
+              id: payload.id ?? 0,
+              result: {
+                content: [{ type: 'text', text: JSON.stringify(body) }]
+              }
+            })
+          )
+        }
+        if ((args.files ?? []).length > 0 && delayFirst) {
+          delayFirst = false
+          setTimeout(answer, 600)
+        } else answer()
+      })
+    })
+    await new Promise((r) => server.listen(0, '127.0.0.1', r))
+    try {
+      resetClientForTesting()
+      await initialize({
+        config: {
+          namespace: 'pref-ns',
+          endpoint: `http://127.0.0.1:${server.address().port}/mcp`,
+          bearerToken: 'tok',
+          strictMode: false,
+          requestTimeoutMs: 250
+        },
+        tool: { hook: async () => {} },
+        hooks: {}
+      })
+      const late = await prefetchMemoriesForFiles('pref-ns', ['src/a.ts'], {
+        sessionId: 'late'
+      })
+      assert.deepEqual(late, [], 'the plugin gave up waiting')
+      await new Promise((r) => setTimeout(r, 700))
+      const next = await prefetchMemoriesForFiles('pref-ns', ['src/a.ts'], {
+        sessionId: 'late'
+      })
+      assert.equal(next[0]?.snippets.length, 1, 'the next touch gets the rule')
+    } finally {
+      server.close()
+      resetModuleState()
     }
   })
 
@@ -5628,8 +5739,11 @@ describe('round-9: governed_prefixes records the queried path verbatim', () => {
 describe('round-9: denied edit restores prefetch dedup state', () => {
   it('the allowed retry still receives the governing memories', async () => {
     let reject = true
+    // The mock leaves out what the session already got, as the daemon does,
+    // so only the give-back lets the retry see the rule again.
     const { server, url, counters } = await createMockDaemonServer({
-      guardReject: () => reject
+      guardReject: () => reject,
+      ledger: new Map()
     })
     try {
       resetClientForTesting()
@@ -5647,6 +5761,7 @@ describe('round-9: denied edit restores prefetch dedup state', () => {
 
       const denied = await handleHookEvent({
         hook_event_name: 'PreToolUse',
+        session_id: 'r9-session',
         tool_name: 'write',
         tool_input: { file_path: 'src/foo.ts', content: 'x' }
       })
@@ -5659,8 +5774,12 @@ describe('round-9: denied edit restores prefetch dedup state', () => {
       )
 
       reject = false
+      // The give-back is not awaited; a CLI hook process stays alive until
+      // it is sent. Here the next touch runs in the same process.
+      await new Promise((r) => setTimeout(r, 100))
       const allowed = await handleHookEvent({
         hook_event_name: 'PreToolUse',
+        session_id: 'r9-session',
         tool_name: 'write',
         tool_input: { file_path: 'src/foo.ts', content: 'x' }
       })

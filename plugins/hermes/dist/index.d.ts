@@ -678,7 +678,6 @@ export interface CodeModeInspection {
  * each matched call's own argument slice.
  */
 export declare function inspectCodeModeExecution(code: string): CodeModeInspection;
-export declare const PREFETCH_LRU_CAP = 128;
 /**
  * The max_chars sent with a file-touch lookup: the daemon returns memories
  * whole, and pointers for the rest, within this size; nothing is cut. Claude
@@ -714,6 +713,9 @@ export declare function prefetchMemoriesForFiles(namespace: string, filePaths: s
     projectRoot?: string;
     sessionId?: string | null;
     agentId?: string | null;
+    /** A CLI hook runs in a new process per event: without a session id its
+     *  call is stateless, as a plain memories_for_file lookup is. */
+    cliHook?: boolean;
 }): Promise<FileRecall[]>;
 /**
  * [`prefetchMemoriesForFiles`] for one file: its snippets.

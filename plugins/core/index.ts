@@ -6312,7 +6312,6 @@ export function inspectCodeModeExecution(code: string): CodeModeInspection {
 // File-touch recall (the daemon sends each memory once per session epoch)
 // ──────────────────────────────────────────────────────────────────────
 
-export const PREFETCH_LRU_CAP = 128
 /**
  * The max_chars sent with a file-touch lookup: the daemon returns memories
  * whole, and pointers for the rest, within this size; nothing is cut. Claude
@@ -6322,13 +6321,12 @@ export const PREFETCH_LRU_CAP = 128
  */
 export const PREFETCH_MAX_CHARS = 6500
 
-/** The session a file touch is sent under when the caller has none (an
- *  in-process harness): the daemon then sends each memory once per plugin
- *  process. */
+/** The session a file touch is sent under when an in-process harness has
+ *  none: the daemon then sends each memory once per plugin process. */
 const PROCESS_SESSION_ID = `process:${randomUUID()}`
 
-/** The session fields of a file-touch call. */
-type TouchSession = { session_id: string; agent_id?: string }
+/** The session fields of a file-touch call; empty for a stateless one. */
+type TouchSession = { session_id?: string; agent_id?: string }
 
 /**
  * What a file touch recorded as sent and has not been delivered yet, by
@@ -6486,20 +6484,6 @@ interface RawFileRecallEntry {
   pointer?: boolean
 }
 
-const subagentFileRecallCache = new Map<string, RawFileRecallEntry[]>()
-
-function cacheSubagentFileRecall(
-  key: string,
-  entries: RawFileRecallEntry[]
-): void {
-  subagentFileRecallCache.delete(key)
-  subagentFileRecallCache.set(key, entries)
-  if (subagentFileRecallCache.size > PREFETCH_LRU_CAP) {
-    const oldest = subagentFileRecallCache.keys().next().value
-    if (oldest !== undefined) subagentFileRecallCache.delete(oldest)
-  }
-}
-
 function formatAstEntryList(val: unknown, maxItems = 5): string {
   if (!Array.isArray(val)) return '[]'
   const arr = val.map((item) => {
@@ -6611,14 +6595,21 @@ export async function prefetchMemoriesForFiles(
     projectRoot?: string
     sessionId?: string | null
     agentId?: string | null
+    /** A CLI hook runs in a new process per event: without a session id its
+     *  call is stateless, as a plain memories_for_file lookup is. */
+    cliHook?: boolean
   }
 ): Promise<FileRecall[]> {
   const files = [...new Set(filePaths.map((f) => f.trim()))].filter(Boolean)
   if (files.length === 0 || !mcpClient) return []
-  const session: TouchSession = {
-    session_id: opts?.sessionId || PROCESS_SESSION_ID,
-    ...(opts?.agentId ? { agent_id: opts.agentId } : {})
-  }
+  const sessionId =
+    opts?.sessionId || (opts?.cliHook ? undefined : PROCESS_SESSION_ID)
+  const session: TouchSession = sessionId
+    ? {
+        session_id: sessionId,
+        ...(opts?.agentId ? { agent_id: opts.agentId } : {})
+      }
+    : {}
   const call = { namespace, trigger: 'file_touch', ...session }
   const requestId = randomUUID()
   // An epoch start the daemon missed goes with the session's next touch (a
@@ -6639,9 +6630,11 @@ export async function prefetchMemoriesForFiles(
         })
       )
     )
-    if (pending && typeof body.epoch === 'number')
-      pendingEpochStart(session.session_id, { drop: pending })
+    if (pending && sessionId && typeof body.epoch === 'number')
+      pendingEpochStart(sessionId, { drop: pending })
   } catch {
+    // A stateless call recorded nothing to give back.
+    if (!sessionId) return []
     mcpClient
       .callTool('neurostrata_context_plan', {
         ...call,
@@ -6692,6 +6685,10 @@ export async function prefetchMemoriesForFiles(
       )
     })
   }
+  // What the daemon left out (files past its cap, pointers past the
+  // budget), as one line of its own.
+  const overflow = asString(body.overflow)
+  if (overflow) out.push({ path: '', label: '', snippets: [overflow] })
   return out
 }
 
@@ -6716,7 +6713,11 @@ export async function prefetchMemoriesForFile(
 export function formatFileTouchRecallBlocks(recalls: FileRecall[]): string {
   return recalls
     .filter((r) => r.snippets.length > 0)
-    .map((r) => formatFileTouchRecallBlock(r.label, r.snippets))
+    .map((r) =>
+      r.label
+        ? formatFileTouchRecallBlock(r.label, r.snippets)
+        : r.snippets.join('\n')
+    )
     .join('\n')
 }
 
@@ -6748,7 +6749,8 @@ export function restorePrefetchDelivery(
   // Only a prefetch that is still pending was consumed but not delivered.
   if (pending === undefined) return
   pendingPrefetchDeliveries.delete(key)
-  if (!mcpClient || pending.keys.length === 0) return
+  if (!mcpClient || pending.keys.length === 0 || !pending.session.session_id)
+    return
   mcpClient
     .callTool('neurostrata_context_plan', {
       namespace,
@@ -6860,33 +6862,27 @@ async function recallMemoriesForSubagentFile(
 ): Promise<string[]> {
   const normalized = filePath.trim()
   if (normalized === '') return []
-  const key = `${namespace}:${normalized}`
-  let entries = subagentFileRecallCache.get(key)
-  if (!entries) {
-    if (!mcpClient) return []
+  if (!mcpClient) return []
+  let entries: RawFileRecallEntry[]
+  try {
+    const text = await mcpClient.callTool('neurostrata_memories_for_file', {
+      namespace,
+      path: normalized,
+      limit: 5,
+      max_chars: PREFETCH_MAX_CHARS
+    })
     try {
-      const text = await mcpClient.callTool('neurostrata_memories_for_file', {
+      recordLocalSessionQuery(
         namespace,
-        path: normalized,
-        limit: 5,
-        max_chars: PREFETCH_MAX_CHARS
-      })
-      try {
-        recordLocalSessionQuery(
-          namespace,
-          'neurostrata_memories_for_file',
-          normalized
-        )
-      } catch {
-        // ledger is best-effort
-      }
-      entries = parseRawFileRecallEntries(text, normalized)
-      cacheSubagentFileRecall(key, entries)
+        'neurostrata_memories_for_file',
+        normalized
+      )
     } catch {
-      return []
+      // ledger is best-effort
     }
-  } else {
-    cacheSubagentFileRecall(key, entries)
+    entries = parseRawFileRecallEntries(text, normalized)
+  } catch {
+    return []
   }
   const out: string[] = []
   for (const entry of entries) {
@@ -7360,7 +7356,6 @@ function trackNativeTaskToolCall(
   }
   if (MEMORY_MUTATION_TOOLS.has(toolName)) {
     cachedTaskInjection.clear()
-    subagentFileRecallCache.clear()
     return
   }
   if (toolName === 'neurostrata_task_complete') {
@@ -7388,7 +7383,6 @@ export function resetState(): void {
   activeTaskId = null
   mutationsSinceNote = 0
   cachedTaskInjection.clear()
-  subagentFileRecallCache.clear()
   pendingPrefetchDeliveries.clear()
   resetAllSessionEpochs()
 }
@@ -8307,7 +8301,6 @@ const executeBeforeHandler = async (input: any): Promise<any> => {
     }
     if (inspection.memoryMutated) {
       cachedTaskInjection.clear()
-      subagentFileRecallCache.clear()
     }
     for (const fp of inspection.queriedFiles) {
       try {
@@ -8327,7 +8320,6 @@ const executeBeforeHandler = async (input: any): Promise<any> => {
   // Memory mutation tools (archive/add/update) invalidate all cached prompts and file recall.
   if (MEMORY_MUTATION_TOOLS.has(toolName)) {
     cachedTaskInjection.clear()
-    subagentFileRecallCache.clear()
   }
 
   // Enhancement 1: resolve active task from daemon before subagent injection & mutating guard.
@@ -8509,7 +8501,6 @@ export async function initialize(ctx: any): Promise<void> {
     timeoutMs: config.requestTimeoutMs
   })
   cachedTaskInjection.clear()
-  subagentFileRecallCache.clear()
 
   setStatus({
     state: 'uninitialized',
@@ -8687,7 +8678,6 @@ export async function handleHookEvent(
       }
       if (inspection.memoryMutated) {
         cachedTaskInjection.clear()
-        subagentFileRecallCache.clear()
       }
       for (const fp of inspection.queriedFiles) {
         try {
@@ -8724,6 +8714,7 @@ export async function handleHookEvent(
       )
       recalls = await prefetchMemoriesForFiles(config.namespace, files, {
         sessionId: asString(event.session_id) ?? asString(event.sessionId),
+        cliHook: true,
         agentId: asString(event.agent_id) ?? asString(event.agentId)
       })
     }

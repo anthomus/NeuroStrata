@@ -5194,7 +5194,6 @@ export function inspectCodeModeExecution(code) {
 // ──────────────────────────────────────────────────────────────────────
 // File-touch recall (the daemon sends each memory once per session epoch)
 // ──────────────────────────────────────────────────────────────────────
-export const PREFETCH_LRU_CAP = 128;
 /**
  * The max_chars sent with a file-touch lookup: the daemon returns memories
  * whole, and pointers for the rest, within this size; nothing is cut. Claude
@@ -5203,9 +5202,8 @@ export const PREFETCH_LRU_CAP = 128;
  * 2,770 characters in the recall baseline.
  */
 export const PREFETCH_MAX_CHARS = 6500;
-/** The session a file touch is sent under when the caller has none (an
- *  in-process harness): the daemon then sends each memory once per plugin
- *  process. */
+/** The session a file touch is sent under when an in-process harness has
+ *  none: the daemon then sends each memory once per plugin process. */
 const PROCESS_SESSION_ID = `process:${randomUUID()}`;
 /**
  * What a file touch recorded as sent and has not been delivered yet, by
@@ -5337,16 +5335,6 @@ function recordLocalSessionQuery(namespace, tool, query, recordLedgerDir) {
         // best-effort; never break a file touch for a ledger write
     }
 }
-const subagentFileRecallCache = new Map();
-function cacheSubagentFileRecall(key, entries) {
-    subagentFileRecallCache.delete(key);
-    subagentFileRecallCache.set(key, entries);
-    if (subagentFileRecallCache.size > PREFETCH_LRU_CAP) {
-        const oldest = subagentFileRecallCache.keys().next().value;
-        if (oldest !== undefined)
-            subagentFileRecallCache.delete(oldest);
-    }
-}
 function formatAstEntryList(val, maxItems = 5) {
     if (!Array.isArray(val))
         return '[]';
@@ -5443,10 +5431,13 @@ export async function prefetchMemoriesForFiles(namespace, filePaths, opts) {
     const files = [...new Set(filePaths.map((f) => f.trim()))].filter(Boolean);
     if (files.length === 0 || !mcpClient)
         return [];
-    const session = {
-        session_id: opts?.sessionId || PROCESS_SESSION_ID,
-        ...(opts?.agentId ? { agent_id: opts.agentId } : {})
-    };
+    const sessionId = opts?.sessionId || (opts?.cliHook ? undefined : PROCESS_SESSION_ID);
+    const session = sessionId
+        ? {
+            session_id: sessionId,
+            ...(opts?.agentId ? { agent_id: opts.agentId } : {})
+        }
+        : {};
     const call = { namespace, trigger: 'file_touch', ...session };
     const requestId = randomUUID();
     // An epoch start the daemon missed goes with the session's next touch (a
@@ -5462,10 +5453,13 @@ export async function prefetchMemoriesForFiles(namespace, filePaths, opts) {
             request_id: requestId,
             ...(pending ? { epoch_start: pending.start } : {})
         })));
-        if (pending && typeof body.epoch === 'number')
-            pendingEpochStart(session.session_id, { drop: pending });
+        if (pending && sessionId && typeof body.epoch === 'number')
+            pendingEpochStart(sessionId, { drop: pending });
     }
     catch {
+        // A stateless call recorded nothing to give back.
+        if (!sessionId)
+            return [];
         mcpClient
             .callTool('neurostrata_context_plan', {
             ...call,
@@ -5513,6 +5507,11 @@ export async function prefetchMemoriesForFiles(namespace, filePaths, opts) {
             snippets: parseRawFileRecallEntries(JSON.stringify(entry), path).map((e) => e.snippet)
         });
     }
+    // What the daemon left out (files past its cap, pointers past the
+    // budget), as one line of its own.
+    const overflow = asString(body.overflow);
+    if (overflow)
+        out.push({ path: '', label: '', snippets: [overflow] });
     return out;
 }
 /**
@@ -5529,7 +5528,9 @@ export async function prefetchMemoriesForFile(namespace, filePath, opts) {
 export function formatFileTouchRecallBlocks(recalls) {
     return recalls
         .filter((r) => r.snippets.length > 0)
-        .map((r) => formatFileTouchRecallBlock(r.label, r.snippets))
+        .map((r) => r.label
+        ? formatFileTouchRecallBlock(r.label, r.snippets)
+        : r.snippets.join('\n'))
         .join('\n');
 }
 /**
@@ -5555,7 +5556,7 @@ export function restorePrefetchDelivery(namespace, filePath) {
     if (pending === undefined)
         return;
     pendingPrefetchDeliveries.delete(key);
-    if (!mcpClient || pending.keys.length === 0)
+    if (!mcpClient || pending.keys.length === 0 || !pending.session.session_id)
         return;
     mcpClient
         .callTool('neurostrata_context_plan', {
@@ -5651,33 +5652,26 @@ async function recallMemoriesForSubagentFile(namespace, filePath, seenInPrompt) 
     const normalized = filePath.trim();
     if (normalized === '')
         return [];
-    const key = `${namespace}:${normalized}`;
-    let entries = subagentFileRecallCache.get(key);
-    if (!entries) {
-        if (!mcpClient)
-            return [];
+    if (!mcpClient)
+        return [];
+    let entries;
+    try {
+        const text = await mcpClient.callTool('neurostrata_memories_for_file', {
+            namespace,
+            path: normalized,
+            limit: 5,
+            max_chars: PREFETCH_MAX_CHARS
+        });
         try {
-            const text = await mcpClient.callTool('neurostrata_memories_for_file', {
-                namespace,
-                path: normalized,
-                limit: 5,
-                max_chars: PREFETCH_MAX_CHARS
-            });
-            try {
-                recordLocalSessionQuery(namespace, 'neurostrata_memories_for_file', normalized);
-            }
-            catch {
-                // ledger is best-effort
-            }
-            entries = parseRawFileRecallEntries(text, normalized);
-            cacheSubagentFileRecall(key, entries);
+            recordLocalSessionQuery(namespace, 'neurostrata_memories_for_file', normalized);
         }
         catch {
-            return [];
+            // ledger is best-effort
         }
+        entries = parseRawFileRecallEntries(text, normalized);
     }
-    else {
-        cacheSubagentFileRecall(key, entries);
+    catch {
+        return [];
     }
     const out = [];
     for (const entry of entries) {
@@ -6070,7 +6064,6 @@ function trackNativeTaskToolCall(toolName, payloadArgs, outerInput) {
     }
     if (MEMORY_MUTATION_TOOLS.has(toolName)) {
         cachedTaskInjection.clear();
-        subagentFileRecallCache.clear();
         return;
     }
     if (toolName === 'neurostrata_task_complete') {
@@ -6097,7 +6090,6 @@ export function resetState() {
     activeTaskId = null;
     mutationsSinceNote = 0;
     cachedTaskInjection.clear();
-    subagentFileRecallCache.clear();
     pendingPrefetchDeliveries.clear();
     resetAllSessionEpochs();
 }
@@ -6878,7 +6870,6 @@ const executeBeforeHandler = async (input) => {
         }
         if (inspection.memoryMutated) {
             cachedTaskInjection.clear();
-            subagentFileRecallCache.clear();
         }
         for (const fp of inspection.queriedFiles) {
             try {
@@ -6897,7 +6888,6 @@ const executeBeforeHandler = async (input) => {
     // Memory mutation tools (archive/add/update) invalidate all cached prompts and file recall.
     if (MEMORY_MUTATION_TOOLS.has(toolName)) {
         cachedTaskInjection.clear();
-        subagentFileRecallCache.clear();
     }
     // Enhancement 1: resolve active task from daemon before subagent injection & mutating guard.
     if (!activeTaskId && (isSubagentTool(toolName) || isMutatingTool(toolName))) {
@@ -7051,7 +7041,6 @@ export async function initialize(ctx) {
         timeoutMs: config.requestTimeoutMs
     });
     cachedTaskInjection.clear();
-    subagentFileRecallCache.clear();
     setStatus({
         state: 'uninitialized',
         endpoint: config.endpoint,
@@ -7183,7 +7172,6 @@ export async function handleHookEvent(event) {
             }
             if (inspection.memoryMutated) {
                 cachedTaskInjection.clear();
-                subagentFileRecallCache.clear();
             }
             for (const fp of inspection.queriedFiles) {
                 try {
@@ -7213,6 +7201,7 @@ export async function handleHookEvent(event) {
             const files = extractFilePaths(toolInput, undefined, toolInputRaw).map((f) => absoluteToolPath(f, asString(event.cwd) ?? process.cwd()));
             recalls = await prefetchMemoriesForFiles(config.namespace, files, {
                 sessionId: asString(event.session_id) ?? asString(event.sessionId),
+                cliHook: true,
                 agentId: asString(event.agent_id) ?? asString(event.agentId)
             });
         }
