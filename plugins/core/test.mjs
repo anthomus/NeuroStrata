@@ -169,11 +169,11 @@ import {
   adapterStatus,
   pendingRecallBlocks,
   pendingRecallByCall,
-  injectedMemoryIds,
-  prefetchedPaths,
+  prefetchMemoriesForFiles,
+  restorePrefetchDelivery,
+  handleSessionStartEvent,
   cachedTaskInjection,
   cachedSubagentPromptByTask,
-  PREFETCH_LRU_CAP,
   PREFETCH_MAX_CHARS,
   sessionContextHandler,
   sessionOwnParent,
@@ -264,6 +264,7 @@ function createMockDaemonServer({
     guardValidate: 0,
     taskCandidates: 0,
     memoriesForFilePaths: [],
+    contextPlanArgs: [],
     guardArgs: [],
     taskListArgs: []
   }
@@ -304,28 +305,42 @@ function createMockDaemonServer({
             })
             return
           }
-          if (name === 'neurostrata_memories_for_file') {
-            counters.memoriesForFile++
+          if (
+            name === 'neurostrata_memories_for_file' ||
+            name === 'neurostrata_context_plan'
+          ) {
             const args = params.arguments ?? {}
-            if (typeof args.path === 'string')
-              counters.memoriesForFilePaths.push(args.path)
+            if (name === 'neurostrata_context_plan')
+              counters.contextPlanArgs.push(args)
+            const paths =
+              name === 'neurostrata_context_plan'
+                ? (args.files ?? [])
+                : [args.path].filter((p) => typeof p === 'string')
+            counters.memoriesForFile += paths.length
+            counters.memoriesForFilePaths.push(...paths)
+            const bodyFor = (path) => ({
+              ...(root !== null
+                ? { resolved_path: mockResolvedPath(path, root) }
+                : {}),
+              memories: [
+                {
+                  id: 'mem-rule-1',
+                  valid_from: '2026-01-01T00:00:00Z',
+                  memory_type: 'rule',
+                  content: 'Always claim a task before editing files.',
+                  delivery_key: 'mem-rule-1#abc'
+                }
+              ]
+            })
             respond({
               content: [
                 {
                   type: 'text',
-                  text: JSON.stringify({
-                    ...(root !== null && typeof args.path === 'string'
-                      ? { resolved_path: mockResolvedPath(args.path, root) }
-                      : {}),
-                    hits: [
-                      {
-                        id: 'mem-rule-1',
-                        valid_from: '2026-01-01T00:00:00Z',
-                        memory_type: 'rule',
-                        content: 'Always claim a task before editing files.'
-                      }
-                    ]
-                  })
+                  text: JSON.stringify(
+                    name === 'neurostrata_context_plan'
+                      ? fileTouchReply(args, bodyFor)
+                      : bodyFor(args.path)
+                  )
                 }
               ]
             })
@@ -413,10 +428,16 @@ function createMockDaemonServer({
   })
 }
 
+/** The daemon's file_touch reply: one entry per file, holding the body
+ *  `bodyFor(path)` neurostrata_memories_for_file would answer it. */
+function fileTouchReply(args, bodyFor) {
+  return {
+    files: (args.files ?? []).map((path) => ({ path, ...bodyFor(path) }))
+  }
+}
+
 function resetModuleState() {
   resetClientForTesting()
-  prefetchedPaths.clear()
-  injectedMemoryIds.clear()
   cachedTaskInjection.clear()
   pendingRecallBlocks.length = 0
 }
@@ -1612,51 +1633,124 @@ describe('formatFileTouchRecallBlock', () => {
   })
 })
 
-describe('prefetchMemoriesForFile LRU + dedup', () => {
-  it('queries once per path, dedupes injected memories across paths, caps LRU', async () => {
-    const { server, url, counters } = await createMockDaemonServer()
+describe('file touch through context_plan', () => {
+  async function touchDaemon() {
+    const mock = await createMockDaemonServer()
+    resetClientForTesting()
+    await initialize({
+      config: {
+        namespace: 'pref-ns',
+        endpoint: mock.url,
+        bearerToken: 'tok',
+        strictMode: false,
+        requestTimeoutMs: 2000
+      },
+      tool: { hook: async () => {} },
+      hooks: {}
+    })
+    return mock
+  }
+
+  it('sends every touched file in one file_touch call, in the session', async () => {
+    const { server, counters } = await touchDaemon()
     try {
-      const ctx = {
+      const recalls = await prefetchMemoriesForFiles(
+        'pref-ns',
+        ['src/foo.ts', ' ', 'src/bar.ts', 'src/foo.ts'],
+        { sessionId: 's1', agentId: 'a1' }
+      )
+      assert.equal(counters.contextPlanArgs.length, 1)
+      const args = counters.contextPlanArgs[0]
+      assert.equal(args.trigger, 'file_touch')
+      assert.deepEqual(args.files, ['src/foo.ts', 'src/bar.ts'])
+      assert.equal(args.session_id, 's1')
+      assert.equal(args.agent_id, 'a1')
+      assert.equal(typeof args.request_id, 'string')
+      assert.deepEqual(
+        recalls.map((r) => [r.path, r.snippets.length]),
+        [
+          ['src/foo.ts', 1],
+          ['src/bar.ts', 1]
+        ]
+      )
+      // A caller without a session gets the plugin process's own.
+      await prefetchMemoriesForFile('pref-ns', 'src/foo.ts')
+      assert.match(counters.contextPlanArgs[1].session_id, /^process:/)
+      assert.deepEqual(await prefetchMemoriesForFile('pref-ns', '   '), [])
+      assert.equal(counters.contextPlanArgs.length, 2, 'a blank path sends nothing')
+    } finally {
+      server.close()
+      resetModuleState()
+    }
+  })
+
+  it('gives back the keys of a recall the guard denied, and a session start', async () => {
+    const { server, counters } = await touchDaemon()
+    try {
+      await prefetchMemoriesForFiles('pref-ns', ['src/foo.ts'], {
+        sessionId: 's1'
+      })
+      restorePrefetchDelivery('pref-ns', 'src/foo.ts')
+      await new Promise((r) => setTimeout(r, 200))
+      const back = counters.contextPlanArgs[1]
+      assert.deepEqual(back.files, [])
+      assert.equal(back.session_id, 's1')
+      assert.deepEqual(back.forget_delivered, ['mem-rule-1#abc'])
+      // Already given back: nothing more is sent.
+      restorePrefetchDelivery('pref-ns', 'src/foo.ts')
+      await handleSessionStartEvent({ session_id: 's1', source: 'clear' })
+      const start = counters.contextPlanArgs[2]
+      assert.equal(counters.contextPlanArgs.length, 3)
+      assert.equal(start.epoch_start, 'clear')
+      assert.equal(start.session_id, 's1')
+    } finally {
+      server.close()
+      resetModuleState()
+    }
+  })
+
+  it('gives the request back when the reply never arrives', async () => {
+    const calls = []
+    const server = http.createServer((req, res) => {
+      let raw = ''
+      req.on('data', (c) => (raw += c))
+      req.on('end', () => {
+        const payload = JSON.parse(raw)
+        calls.push(payload.params?.arguments ?? {})
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: payload.id ?? 0,
+            error: { code: -32000, message: 'busy' }
+          })
+        )
+      })
+    })
+    await new Promise((r) => server.listen(0, '127.0.0.1', r))
+    try {
+      resetClientForTesting()
+      await initialize({
         config: {
           namespace: 'pref-ns',
-          endpoint: url,
+          endpoint: `http://127.0.0.1:${server.address().port}/mcp`,
           bearerToken: 'tok',
           strictMode: false,
           requestTimeoutMs: 2000
         },
         tool: { hook: async () => {} },
         hooks: {}
-      }
-      await initialize(ctx)
-
-      const first = await prefetchMemoriesForFile('pref-ns', 'src/foo.ts')
-      assert.equal(first.length, 1)
-      assert.ok(first[0].includes('mem-rule-1'))
-      assert.equal(counters.memoriesForFile, 1)
-
-      const second = await prefetchMemoriesForFile('pref-ns', 'src/foo.ts')
-      assert.deepEqual(
-        second,
-        [],
-        'LRU dedup: second touch returns empty, no re-query'
-      )
-      assert.equal(counters.memoriesForFile, 1, 'LRU dedup must not re-query')
-
-      const third = await prefetchMemoriesForFile('pref-ns', 'src/bar.ts')
-      assert.deepEqual(third, [], 'same memories already injected -> empty')
-      assert.equal(counters.memoriesForFile, 2, 'new path queried once')
-      assert.equal(injectedMemoryIds.size, 1, 'one memory key injected')
-
-      for (let i = 0; i < PREFETCH_LRU_CAP * 2; i++) {
-        await prefetchMemoriesForFile('pref-ns', `file-${i}.ts`)
-      }
-      assert.equal(prefetchedPaths.size, PREFETCH_LRU_CAP)
-
-      assert.deepEqual(
-        await prefetchMemoriesForFile('pref-ns', '   '),
-        [],
-        'empty path no-op'
-      )
+      })
+      const touch = calls.length
+      const out = await prefetchMemoriesForFiles('pref-ns', ['src/a.ts'], {
+        sessionId: 's1'
+      })
+      await new Promise((r) => setTimeout(r, 200))
+      assert.deepEqual(out, [])
+      const sent = calls[touch]
+      const back = calls[touch + 1]
+      assert.equal(back.forget_request, sent.request_id)
+      assert.equal(back.session_id, 's1')
     } finally {
       server.close()
       resetModuleState()
@@ -1684,18 +1778,19 @@ describe('prefetchMemoriesForFile whole-or-pointer recall', () => {
         const payload = JSON.parse(raw)
         const params = payload.params ?? {}
         res.writeHead(200, { 'Content-Type': 'application/json' })
-        if (params.name === 'neurostrata_memories_for_file') {
+        if (params.name === 'neurostrata_context_plan') {
           calls.push(params.arguments)
           // Like the daemon, an absolute path resolves to the project-relative
           // file it names, which comes back as resolved_path.
-          const sent = String(params.arguments.path).replace(/\\/g, '/')
-          const key =
-            sent in bodies
-              ? sent
-              : Object.keys(bodies).find((k) => sent.endsWith(`/${k}`))
-          const body = key
-            ? { resolved_path: key, ...bodies[key] }
-            : { memories: [] }
+          const bodyFor = (path) => {
+            const sent = String(path).replace(/\\/g, '/')
+            const key =
+              sent in bodies
+                ? sent
+                : Object.keys(bodies).find((k) => sent.endsWith(`/${k}`))
+            return key ? { resolved_path: key, ...bodies[key] } : { memories: [] }
+          }
+          const body = fileTouchReply(params.arguments, bodyFor)
           res.end(
             JSON.stringify({
               jsonrpc: '2.0',
@@ -1740,7 +1835,7 @@ describe('prefetchMemoriesForFile whole-or-pointer recall', () => {
     note: 'Not shown: it does not fit in this reply. Fetch it with neurostrata_get_memory before relying on it.'
   }
 
-  it('sends max_chars and delivers a memory longer than the old 2,048 cap whole', async () => {
+  it('delivers a memory longer than the old 2,048 cap whole', async () => {
     const { server, calls } = await fileRecallDaemon({
       'src/a.ts': {
         memories: [{ id: 'mem-long', memory_type: 'rule', content: longRule }]
@@ -1749,17 +1844,15 @@ describe('prefetchMemoriesForFile whole-or-pointer recall', () => {
     try {
       const out = await prefetchMemoriesForFile('whole-ns', 'src/a.ts')
       assert.equal(calls.length, 1)
-      assert.equal(calls[0].max_chars, PREFETCH_MAX_CHARS)
-      assert.equal(calls[0].limit, 5)
+      assert.equal(calls[0].trigger, 'file_touch')
       assert.deepEqual(out, [`[NeuroStrata rule mem-long] ${longRule}`])
-      assert.ok(injectedMemoryIds.has('mem-long:'))
     } finally {
       server.close()
       resetModuleState()
     }
   })
 
-  it('renders not_shown as a pointer, never marks it delivered, and sends it whole later', async () => {
+  it('renders not_shown as a pointer', async () => {
     const { server } = await fileRecallDaemon({
       'src/a.ts': {
         memories: [{ id: 'mem-short', memory_type: 'rule', content: 'Short rule.' }],
@@ -1776,12 +1869,6 @@ describe('prefetchMemoriesForFile whole-or-pointer recall', () => {
         `[NeuroStrata rule mem-long] ${pointer.note}`
       ])
       assert.ok(!first.join('\n').includes('LONG RULE'))
-      assert.ok(injectedMemoryIds.has('mem-short:'))
-      assert.ok(!injectedMemoryIds.has('mem-long:'))
-
-      const second = await prefetchMemoriesForFile('whole-ns', 'src/b.ts')
-      assert.deepEqual(second, [`[NeuroStrata rule mem-long] ${longRule}`])
-      assert.ok(injectedMemoryIds.has('mem-long:'))
     } finally {
       server.close()
       resetModuleState()
@@ -1842,22 +1929,6 @@ describe('prefetchMemoriesForFile whole-or-pointer recall', () => {
     } finally {
       server.close()
       rmSync(tmpDir, { recursive: true, force: true })
-      resetModuleState()
-    }
-  })
-
-  it('drops a pointer to a memory already delivered whole', async () => {
-    const { server } = await fileRecallDaemon({
-      'src/b.ts': {
-        memories: [{ id: 'mem-long', memory_type: 'rule', content: longRule }]
-      },
-      'src/a.ts': { memories: [], not_shown: [pointer] }
-    })
-    try {
-      await prefetchMemoriesForFile('whole-ns', 'src/b.ts')
-      assert.deepEqual(await prefetchMemoriesForFile('whole-ns', 'src/a.ts'), [])
-    } finally {
-      server.close()
       resetModuleState()
     }
   })
@@ -4472,7 +4543,7 @@ describe('round-6: task_update title invalidation, AST summary formatting, dev s
             const id = payload.id ?? 0
             const params = payload.params ?? {}
             const name = params.name ?? params.arguments?.name
-            if (name === 'neurostrata_memories_for_file') {
+            if (name === 'neurostrata_context_plan') {
               const astResponse = {
                 jsonrpc: '2.0',
                 id,
@@ -4480,25 +4551,27 @@ describe('round-6: task_update title invalidation, AST summary formatting, dev s
                   content: [
                     {
                       type: 'text',
-                      text: JSON.stringify({
-                        hits: [
-                          {
-                            id: 'mem-rule-1',
-                            valid_from: '2026-01-01T00:00:00Z',
-                            memory_type: 'rule',
-                            content: 'Always claim a task before editing.'
+                      text: JSON.stringify(
+                        fileTouchReply(params.arguments, () => ({
+                          hits: [
+                            {
+                              id: 'mem-rule-1',
+                              valid_from: '2026-01-01T00:00:00Z',
+                              memory_type: 'rule',
+                              content: 'Always claim a task before editing.'
+                            }
+                          ],
+                          ast_summary: {
+                            callers: ['fnA@src/a.rs', 'fnB@src/b.rs'],
+                            importers: ['modC@src/c.rs'],
+                            blast_radius_count: 42,
+                            blast_radius: ['fnX@src/x.rs'],
+                            symbols: ['symbol1', 'symbol2'],
+                            callees: ['callee1'],
+                            imports: ['import1']
                           }
-                        ],
-                        ast_summary: {
-                          callers: ['fnA@src/a.rs', 'fnB@src/b.rs'],
-                          importers: ['modC@src/c.rs'],
-                          blast_radius_count: 42,
-                          blast_radius: ['fnX@src/x.rs'],
-                          symbols: ['symbol1', 'symbol2'],
-                          callees: ['callee1'],
-                          imports: ['import1']
-                        }
-                      })
+                        }))
+                      )
                     }
                   ]
                 }

@@ -192,6 +192,10 @@ async function main() {
     await writeStdout(JSON.stringify({ continue: true }));
     return;
   }
+  if (name === "SessionStart") {
+    // startup, clear and compact start a new recall epoch in the daemon.
+    await mod.handleSessionStartEvent?.(event);
+  }
   await writeStdout(JSON.stringify(noOpReply(name)));
 }
 main().catch(async (err) => {

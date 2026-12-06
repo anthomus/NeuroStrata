@@ -133,6 +133,7 @@ pub async fn process_mcp_request_with_watch(
     deduplication_checker: Option<Arc<crate::judgment::DeduplicationChecker>>,
     bus: Arc<crate::events::ThalamicBus>,
     watch: Option<Arc<crate::ingest_watch::IngestWatchService>>,
+    delivered: crate::context::delivered::DeliveredLedger,
 ) -> Value {
     _with_watch(
         request,
@@ -142,6 +143,7 @@ pub async fn process_mcp_request_with_watch(
         deduplication_checker,
         bus,
         watch,
+        delivered,
     )
     .await
 }
@@ -165,6 +167,8 @@ pub async fn process_mcp_request(
         deduplication_checker,
         bus,
         None,
+        // No daemon behind this wrapper, so nothing outlives the call.
+        crate::context::delivered::DeliveredLedger::default(),
     )
     .await
 }
@@ -177,6 +181,7 @@ async fn _with_watch(
     deduplication_checker: Option<Arc<crate::judgment::DeduplicationChecker>>,
     bus: Arc<crate::events::ThalamicBus>,
     watch: Option<Arc<crate::ingest_watch::IngestWatchService>>,
+    delivered: crate::context::delivered::DeliveredLedger,
 ) -> Value {
     let id = request.id.clone();
     // Echo the negotiated JSON-RPC version so a malformed envelope is visible
@@ -1276,7 +1281,7 @@ async fn _with_watch(
                                 "query": { "type": "string", "description": "Optional search query. Without one (absent or blank) no search runs: the plan holds the requested files' governing rules, facts and procedures, plus memories that cite the files in refs or location." },
                                 "include_code_ast": { "type": "boolean", "default": false, "description": "Let ingested code and document rows (code_ast, doc_section) fill the plan as search hits. Off by default; has no effect without a query." },
                                 "file_path": { "type": "string", "description": "Optional governed file path." },
-                                "files": { "type": "array", "items": { "type": "string" }, "description": "Optional governed file paths." },
+                                "files": { "type": "array", "items": { "type": "string" }, "description": "Optional governed file paths. With trigger file_touch: the files the tool call touches, as neurostrata_memories_for_file takes a path." },
                                 "max_items": { "type": "integer", "description": "Max items (default 10). Rules that govern the requested files are dealt first, one per file in turns, each sent whole; a rule that does not fit is listed in not_shown as a pointer to fetch with neurostrata_get_memory." },
                                 "max_bytes": { "type": "integer", "description": "Approx byte budget (converted to tokens at ~4 bytes/token; defaults to max_items * 1024 bytes). Governing rules and search hits share it; nothing is cut, a rule that does not fit becomes a pointer in not_shown." },
                                 "exclude_stale": { "type": "boolean", "default": false, "description": "Exclude memories marked stale from the context plan." },
@@ -1288,7 +1293,14 @@ async fn _with_watch(
                                 "turn_tokens_used": { "type": "integer", "description": "Tokens already used in the current turn budget (alias accepted with turn_used)." },
                                 "session_tokens_used": { "type": "integer", "description": "Tokens already used in the current session budget (alias accepted with session_used)." },
                                 "deny_egress": { "type": "boolean", "description": "When true, restrict planning to local-only context (no external egress)." },
-                                "format": { "type": "string", "enum": ["json", "text"], "description": "Output format." }
+                                "format": { "type": "string", "enum": ["json", "text"], "description": "Output format." },
+                                "trigger": { "type": "string", "description": "\"file_touch\": the governing memories of the files one tool call touches, for a harness plugin. Each of files is looked up as neurostrata_memories_for_file looks up a path (limit 5, no AST neighborhood); the memories are dealt across the files in turns, whole within max_bytes (default 6,500 characters) or as pointers. The reply's files holds one memories_for_file-shaped entry per file (path, resolved_path, memories each with delivery_key, not_shown, error when its lookup failed). Only namespace, files, max_bytes and the session fields below are read." },
+                                "session_id": { "type": "string", "description": "file_touch only: the caller's session. The daemon leaves out what it sent the session whole this epoch, naming the ids in already_delivered, and remembers what it sends whole now. Without it the call is stateless." },
+                                "agent_id": { "type": "string", "description": "file_touch only: a subagent's id; a subagent has its own context, so its own delivered set." },
+                                "epoch_start": { "type": "string", "enum": ["startup", "clear", "compact", "resume"], "description": "file_touch only: how the session (re)started. startup, clear and compact begin a new epoch, which forgets what was delivered; resume keeps it." },
+                                "forget_delivered": { "type": "array", "items": { "type": "string" }, "description": "file_touch only: delivery_key values the agent never got (the guard denied the call); they are sent again." },
+                                "request_id": { "type": "string", "description": "file_touch only: names this request, so a caller that gives up waiting can send forget_request with it." },
+                                "forget_request": { "type": "string", "description": "file_touch only: a request_id whose reply never reached the agent: what it recorded is forgotten, and if it has not finished it records nothing." }
                             },
                             "required": ["namespace"]
                         }
@@ -2054,8 +2066,13 @@ async fn _with_watch(
                                 handle_export_wasm_snapshot(&arguments, store.clone()).await;
                         }
                         "neurostrata_context_plan" => {
-                            result_text =
-                                handle_context_plan(&arguments, emb.clone(), store.clone()).await;
+                            result_text = if arguments.get("trigger").and_then(|v| v.as_str())
+                                == Some("file_touch")
+                            {
+                                file_touch_plan(&arguments, &store, &delivered).await
+                            } else {
+                                handle_context_plan(&arguments, emb.clone(), store.clone()).await
+                            };
                         }
                         "neurostrata_action" => {
                             result_text =
@@ -3070,6 +3087,226 @@ async fn handle_context_plan(
     } else {
         serde_json::to_string_pretty(&plan).unwrap_or_else(|_| "{}".into())
     }
+}
+
+/// The size bound of a file-touch reply when the call gives no `max_bytes`,
+/// in characters as `split_whole_within` counts them. Claude Code replaces a
+/// hook string over 10,000 characters with a 2,000-character preview.
+const FILE_TOUCH_MAX_CHARS: usize = 6500;
+
+/// `neurostrata_context_plan` with `trigger: "file_touch"`: the governing
+/// memories of the files one tool call touches. Each file is looked up as
+/// `neurostrata_memories_for_file` looks up a path (default types, limit 5,
+/// no AST neighborhood) and recorded as that lookup is. With `session_id`,
+/// what the session already holds this epoch is left out and named in
+/// `already_delivered`, and what goes out whole is remembered. The files'
+/// memories are dealt in turns, every file's first before any file's
+/// second, whole within `max_bytes` characters or as pointers. Each file's
+/// entry has the shape of a `neurostrata_memories_for_file` reply.
+async fn file_touch_plan(
+    arguments: &Value,
+    store: &Arc<dyn VectorStore>,
+    delivered: &crate::context::delivered::DeliveredLedger,
+) -> String {
+    use crate::context::delivered::{EpochStart, SessionScope, delivery_key};
+    use crate::graph_read::memories_for_file::{
+        DEFAULT_LIMIT, DEFAULT_MEMORY_TYPES, not_shown_entry, split_whole_within,
+    };
+    let refuse = |error: String| serde_json::json!({"ok": false, "error": error}).to_string();
+    let namespace = arguments
+        .get("namespace")
+        .and_then(Value::as_str)
+        .unwrap_or("global");
+    if let Err(e) = check_namespace_arg(namespace) {
+        return refuse(e);
+    }
+    let text_arg = |key: &str| {
+        arguments
+            .get(key)
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+    };
+    let scope = text_arg("session_id").map(|session_id| SessionScope {
+        namespace: namespace.to_string(),
+        session_id: session_id.to_string(),
+        agent_id: text_arg("agent_id").map(String::from),
+    });
+    // Checked before anything changes, so a refused call has no effect.
+    let start = match text_arg("epoch_start") {
+        Some(start) => match EpochStart::parse(start) {
+            Some(start) => Some(start),
+            None => {
+                return refuse(format!(
+                    "epoch_start '{start}' is not one of startup, clear, compact, resume"
+                ));
+            }
+        },
+        None => None,
+    };
+    let mut epoch = None;
+    if let Some(scope) = &scope {
+        if let Some(Value::Array(keys)) = arguments.get("forget_delivered") {
+            let keys: Vec<String> = keys
+                .iter()
+                .filter_map(|k| k.as_str().map(String::from))
+                .collect();
+            delivered.forget(scope, &keys);
+        }
+        if let Some(request) = text_arg("forget_request") {
+            delivered.forget_request(scope, request);
+        }
+        epoch = Some(match start {
+            Some(start) => delivered.begin_epoch(scope, start),
+            // A session's first call opens its first epoch.
+            None if delivered.epoch(scope) == 0 => {
+                delivered.begin_epoch(scope, EpochStart::Startup)
+            }
+            None => delivered.epoch(scope),
+        });
+    }
+    let mut paths: Vec<&str> = Vec::new();
+    for path in arguments
+        .get("files")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::trim)
+    {
+        if !path.is_empty() && !paths.contains(&path) {
+            paths.push(path);
+        }
+    }
+    let Some(ls) = crate::traits::VectorStore::as_any(store.as_ref())
+        .downcast_ref::<crate::store::LadybugStore>()
+    else {
+        return serde_json::json!({"files": [], "unsupported": true}).to_string();
+    };
+    let memory_types: Vec<String> = DEFAULT_MEMORY_TYPES.iter().map(|s| s.to_string()).collect();
+    let mut files: Vec<Value> = Vec::with_capacity(paths.len());
+    // Per file, its memories the session does not hold yet, in rank order.
+    let mut per_file: Vec<Vec<Value>> = Vec::with_capacity(paths.len());
+    let mut already_delivered: Vec<String> = Vec::new();
+    for path in paths {
+        let mut entry = serde_json::json!({"path": path, "memories": [], "not_shown": []});
+        let mut rows = Vec::new();
+        if crate::secrets::scan_entry_point(path, &Value::Null, "memories_for_file").is_some() {
+            entry["error"] = serde_json::json!("refused: the path looks like a secret");
+            files.push(entry);
+            per_file.push(rows);
+            continue;
+        }
+        let marker = lookup_marker(store, namespace, path).await;
+        let found = match lookup_path_for(store, namespace, path, None, &marker)
+            .await
+            .0
+        {
+            Ok((lookup, forms)) => {
+                if lookup.source != crate::paths::RootSource::Relative {
+                    entry["resolved_path"] = serde_json::json!(lookup.path);
+                }
+                memories_for_forms(
+                    ls,
+                    namespace,
+                    None,
+                    &forms,
+                    None,
+                    true,
+                    &memory_types,
+                    &[],
+                    DEFAULT_LIMIT,
+                    true,
+                )
+                .await
+            }
+            Err(e) => Err(e),
+        };
+        match found {
+            Ok(retrieval) => {
+                record_graph_query_for_caller_root(
+                    store,
+                    namespace,
+                    "neurostrata_memories_for_file",
+                    path,
+                    None,
+                )
+                .await;
+                for hit in &retrieval.hits {
+                    let key = delivery_key(&hit.id, &hit.content);
+                    if scope
+                        .as_ref()
+                        .is_some_and(|scope| delivered.is_delivered(scope, &key))
+                    {
+                        if !already_delivered.contains(&hit.id) {
+                            already_delivered.push(hit.id.clone());
+                        }
+                        continue;
+                    }
+                    let mut row = presented_memory_value(hit);
+                    row["delivery_key"] = serde_json::json!(key);
+                    rows.push(row);
+                }
+            }
+            // Named in the reply, never dropped without a word.
+            Err(e) => entry["error"] = serde_json::json!(format!("{e:#}")),
+        }
+        files.push(entry);
+        per_file.push(rows);
+    }
+    // Every file's first memory, then every file's second; a memory that
+    // governs two touched files is dealt once, for the first.
+    let mut owner: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut dealt: Vec<Value> = Vec::new();
+    let depth = per_file.iter().map(Vec::len).max().unwrap_or(0);
+    for turn in 0..depth {
+        for (n, rows) in per_file.iter().enumerate() {
+            if let Some(row) = rows.get(turn) {
+                let id = row["id"].as_str().unwrap_or_default().to_string();
+                if !owner.contains_key(&id) {
+                    owner.insert(id, n);
+                    dealt.push(row.clone());
+                }
+            }
+        }
+    }
+    let max_chars = arguments
+        .get("max_bytes")
+        .and_then(Value::as_u64)
+        .map_or(FILE_TOUCH_MAX_CHARS, |n| n as usize);
+    let (whole, pointers) = split_whole_within(dealt, max_chars);
+    let file_of = |row: &Value| owner[row["id"].as_str().unwrap_or_default()];
+    let mut sent: Vec<String> = Vec::new();
+    for row in whole {
+        sent.extend(row["delivery_key"].as_str().map(String::from));
+        let entry = &mut files[file_of(&row)];
+        if let Some(memories) = entry["memories"].as_array_mut() {
+            memories.push(row);
+        }
+    }
+    for row in pointers {
+        let entry = &mut files[file_of(&row)];
+        let pointer = not_shown_entry(&row, entry["path"].as_str().unwrap_or_default());
+        if let Some(not_shown) = entry["not_shown"].as_array_mut() {
+            not_shown.push(pointer);
+        }
+    }
+    let mut reply = serde_json::json!({"files": files});
+    if let (Some(scope), Some(epoch)) = (&scope, epoch) {
+        // A caller that gives up waiting names this request in
+        // forget_request, so a reply that never arrived is not recorded.
+        delivered.mark_delivered_for(scope, text_arg("request_id"), &sent);
+        reply["already_delivered"] = serde_json::json!(already_delivered);
+        reply["epoch"] = serde_json::json!(epoch);
+    }
+    reply.to_string()
+}
+
+/// A memory row as recall tools send it: the hit with the deprecation and
+/// boundary presentation attached and any banner added to its content.
+fn presented_memory_value(hit: &crate::graph_read::memories_for_file::MemoryHit) -> Value {
+    let mut value = serde_json::to_value(hit).unwrap_or(Value::Null);
+    crate::rdf::provenance::attach_presentation(&mut value, &hit.metadata, "content");
+    value
 }
 
 // Optional proxy helper to keep backwards compat with the stdio loop
@@ -4386,12 +4623,8 @@ async fn handle_memories_for_file(arguments: Value, store: Arc<dyn VectorStore>)
             // MemoryHit is a typed struct; decorate its serialized form so the
             // structured fields appear in the JSON answer without changing the
             // ranking struct.
-            let mut memory_values: Vec<serde_json::Value> = Vec::with_capacity(hits.len());
-            for hit in &hits {
-                let mut value = serde_json::to_value(hit).unwrap_or(serde_json::Value::Null);
-                crate::rdf::provenance::attach_presentation(&mut value, &hit.metadata, "content");
-                memory_values.push(value);
-            }
+            let memory_values: Vec<serde_json::Value> =
+                hits.iter().map(presented_memory_value).collect();
             // `max_chars` bounds the text of the reply without cutting a
             // memory: the ones that do not fit, counted as sent (banner
             // included), come back as pointers in `not_shown`. Without it
@@ -15067,6 +15300,7 @@ mod tests {
                 None,
                 bus,
                 watch,
+                crate::context::delivered::DeliveredLedger::default(),
             )
             .await
         }
@@ -15096,6 +15330,7 @@ mod tests {
                 None,
                 bus,
                 None,
+                crate::context::delivered::DeliveredLedger::default(),
             )
             .await;
             let tools = response["result"]["tools"]
@@ -31886,6 +32121,270 @@ mod context_plan_tests {
         assert!(plan["removed_entailments"].as_array().unwrap().is_empty());
         assert!(plan["schema_ddl_diff"].as_array().unwrap().is_empty());
         assert_eq!(plan["validation_conforms"], true);
+    }
+
+    async fn touch(
+        store: &Arc<dyn VectorStore>,
+        ledger: &crate::context::delivered::DeliveredLedger,
+        files: &[&str],
+        extra: serde_json::Value,
+    ) -> serde_json::Value {
+        let mut args =
+            serde_json::json!({"namespace": "ns", "trigger": "file_touch", "files": files});
+        if let (Some(args), Some(extra)) = (args.as_object_mut(), extra.as_object()) {
+            args.extend(extra.clone());
+        }
+        let reply = file_touch_plan(&args, store, ledger).await;
+        serde_json::from_str(&reply).expect("file touch json")
+    }
+
+    /// The ids of what `reply` holds for its file `n`, under `key`
+    /// (`memories` or `not_shown`).
+    fn touched_ids(reply: &serde_json::Value, n: usize, key: &str) -> Vec<String> {
+        reply["files"][n][key]
+            .as_array()
+            .unwrap_or_else(|| panic!("files[{n}].{key}: {reply}"))
+            .iter()
+            .filter_map(|m| m["id"].as_str().map(String::from))
+            .collect()
+    }
+
+    /// For one file a file touch serves what the file-touch lookup on main
+    /// served: memories_for_file with limit 5 and max_chars 6,500, whole or
+    /// as pointers, with no AST neighborhood.
+    #[tokio::test]
+    async fn file_touch_serves_one_file_as_memories_for_file_does() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = test_store(&tmp).await;
+        seed_rule(&store, "rule:a", vec![0.1f32; 4], "src/one.rs", "rule a").await;
+        for tag in ["b", "c", "d"] {
+            let long = format!("rule {tag} {}", "x".repeat(3000));
+            seed_rule(
+                &store,
+                &format!("rule:{tag}"),
+                vec![0.1f32; 4],
+                "src/one.rs",
+                &long,
+            )
+            .await;
+        }
+        let governs = serde_json::json!({"governs": ["src/one.rs"]});
+        seed_typed(&store, "fact:e", vec![0.1f32; 4], "fact", governs, "fact e").await;
+        let direct: serde_json::Value = serde_json::from_str(
+            &handle_memories_for_file(
+                serde_json::json!({"namespace": "ns", "path": "src/one.rs", "limit": 5, "max_chars": 6500}),
+                store.clone(),
+            )
+            .await,
+        )
+        .expect("memories_for_file json");
+        let ids = |rows: &serde_json::Value| -> Vec<String> {
+            rows.as_array()
+                .expect("array")
+                .iter()
+                .filter_map(|r| r["id"].as_str().map(String::from))
+                .collect()
+        };
+        assert!(
+            !ids(&direct["not_shown"]).is_empty(),
+            "needs a pointer: {direct}"
+        );
+        let ledger = crate::context::delivered::DeliveredLedger::default();
+        let reply = touch(&store, &ledger, &["src/one.rs"], serde_json::json!({})).await;
+        assert_eq!(
+            touched_ids(&reply, 0, "memories"),
+            ids(&direct["memories"]),
+            "{reply}"
+        );
+        assert_eq!(
+            reply["files"][0]["not_shown"], direct["not_shown"],
+            "{reply}"
+        );
+        let file = reply["files"][0].as_object().expect("file entry");
+        for absent in ["ast_summary", "related_memories", "error"] {
+            assert!(!file.contains_key(absent), "{absent}: {reply}");
+        }
+        assert!(
+            reply.get("already_delivered").is_none(),
+            "stateless: {reply}"
+        );
+    }
+
+    /// With a session each memory goes out once per epoch: a second touch
+    /// names it in already_delivered; clear, compact and startup send it
+    /// again, resume does not; another session and a subagent have their
+    /// own sets; a pointer is never recorded.
+    #[tokio::test]
+    async fn file_touch_sends_each_memory_once_per_session_epoch() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = test_store(&tmp).await;
+        seed_rule(&store, "rule:a", vec![0.1f32; 4], "src/one.rs", "rule a").await;
+        let long = format!("rule big {}", "x".repeat(7000));
+        seed_rule(&store, "rule:big", vec![0.1f32; 4], "src/one.rs", &long).await;
+        let ledger = crate::context::delivered::DeliveredLedger::default();
+        let s1 = serde_json::json!({"session_id": "s1"});
+        let first = touch(&store, &ledger, &["src/one.rs"], s1.clone()).await;
+        assert_eq!(
+            touched_ids(&first, 0, "memories"),
+            vec!["rule:a"],
+            "{first}"
+        );
+        assert_eq!(
+            touched_ids(&first, 0, "not_shown"),
+            vec!["rule:big"],
+            "{first}"
+        );
+        let key = first["files"][0]["memories"][0]["delivery_key"]
+            .as_str()
+            .expect("key");
+        assert!(key.starts_with("rule:a#"), "{first}");
+        let second = touch(&store, &ledger, &["src/one.rs"], s1.clone()).await;
+        assert!(touched_ids(&second, 0, "memories").is_empty(), "{second}");
+        assert_eq!(
+            touched_ids(&second, 0, "not_shown"),
+            vec!["rule:big"],
+            "{second}"
+        );
+        assert_eq!(
+            second["already_delivered"],
+            serde_json::json!(["rule:a"]),
+            "{second}"
+        );
+        let resumed = touch(
+            &store,
+            &ledger,
+            &["src/one.rs"],
+            serde_json::json!({"session_id": "s1", "epoch_start": "resume"}),
+        )
+        .await;
+        assert!(touched_ids(&resumed, 0, "memories").is_empty(), "{resumed}");
+        for start in ["clear", "compact", "startup"] {
+            let args = serde_json::json!({"session_id": "s1", "epoch_start": start});
+            let again = touch(&store, &ledger, &["src/one.rs"], args).await;
+            assert_eq!(
+                touched_ids(&again, 0, "memories"),
+                vec!["rule:a"],
+                "{start}: {again}"
+            );
+        }
+        for other in [
+            serde_json::json!({"session_id": "s2"}),
+            serde_json::json!({"session_id": "s1", "agent_id": "a1"}),
+        ] {
+            let fresh = touch(&store, &ledger, &["src/one.rs"], other).await;
+            assert_eq!(
+                touched_ids(&fresh, 0, "memories"),
+                vec!["rule:a"],
+                "{fresh}"
+            );
+        }
+        // A refused epoch start changes nothing, even with a key to forget.
+        let bad = serde_json::json!({"session_id": "s1", "epoch_start": "sideways", "forget_delivered": [key]});
+        assert_eq!(
+            touch(&store, &ledger, &["src/one.rs"], bad).await["ok"],
+            false
+        );
+        let held = touch(&store, &ledger, &["src/one.rs"], s1).await;
+        assert_eq!(
+            held["already_delivered"],
+            serde_json::json!(["rule:a"]),
+            "{held}"
+        );
+    }
+
+    /// What the agent never got is sent again: the keys of a call the guard
+    /// denied (forget_delivered, a call with no files), and a request the
+    /// caller gave up on, before or after the daemon finished it.
+    #[tokio::test]
+    async fn file_touch_gives_back_what_the_agent_never_got() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = test_store(&tmp).await;
+        seed_rule(&store, "rule:a", vec![0.1f32; 4], "src/one.rs", "rule a").await;
+        let ledger = crate::context::delivered::DeliveredLedger::default();
+        let s1 = serde_json::json!({"session_id": "s1"});
+        let first = touch(&store, &ledger, &["src/one.rs"], s1.clone()).await;
+        let key = first["files"][0]["memories"][0]["delivery_key"].clone();
+        let release = serde_json::json!({"session_id": "s1", "forget_delivered": [key]});
+        let released = touch(&store, &ledger, &[], release).await;
+        assert_eq!(released["files"], serde_json::json!([]), "{released}");
+        let again = touch(&store, &ledger, &["src/one.rs"], s1.clone()).await;
+        assert_eq!(
+            touched_ids(&again, 0, "memories"),
+            vec!["rule:a"],
+            "{again}"
+        );
+        // Given up after it finished: what it recorded is forgotten.
+        let give_up = serde_json::json!({"session_id": "s1", "forget_request": "r1"});
+        touch(
+            &store,
+            &ledger,
+            &[],
+            serde_json::json!({"session_id": "s1", "epoch_start": "clear"}),
+        )
+        .await;
+        touch(
+            &store,
+            &ledger,
+            &["src/one.rs"],
+            serde_json::json!({"session_id": "s1", "request_id": "r1"}),
+        )
+        .await;
+        touch(&store, &ledger, &[], give_up).await;
+        let after = touch(&store, &ledger, &["src/one.rs"], s1.clone()).await;
+        assert_eq!(
+            touched_ids(&after, 0, "memories"),
+            vec!["rule:a"],
+            "{after}"
+        );
+        // Given up before it finished: it records nothing.
+        touch(
+            &store,
+            &ledger,
+            &[],
+            serde_json::json!({"session_id": "s1", "epoch_start": "clear"}),
+        )
+        .await;
+        touch(
+            &store,
+            &ledger,
+            &[],
+            serde_json::json!({"session_id": "s1", "forget_request": "r2"}),
+        )
+        .await;
+        touch(
+            &store,
+            &ledger,
+            &["src/one.rs"],
+            serde_json::json!({"session_id": "s1", "request_id": "r2"}),
+        )
+        .await;
+        let last = touch(&store, &ledger, &["src/one.rs"], s1).await;
+        assert_eq!(touched_ids(&last, 0, "memories"), vec!["rule:a"], "{last}");
+    }
+
+    /// A file whose lookup fails is named with its error, not left out.
+    #[tokio::test]
+    async fn file_touch_names_a_file_whose_lookup_failed() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = test_store(&tmp).await;
+        seed_rule(&store, "rule:a", vec![0.1f32; 4], "src/one.rs", "rule a").await;
+        let outside = tmp.path().join("nowhere").join("a.rs");
+        let outside = outside.to_string_lossy();
+        let ledger = crate::context::delivered::DeliveredLedger::default();
+        let reply = touch(
+            &store,
+            &ledger,
+            &["src/one.rs", &outside],
+            serde_json::json!({}),
+        )
+        .await;
+        assert_eq!(
+            touched_ids(&reply, 0, "memories"),
+            vec!["rule:a"],
+            "{reply}"
+        );
+        assert_eq!(reply["files"][1]["path"], outside.as_ref(), "{reply}");
+        assert!(reply["files"][1]["error"].is_string(), "{reply}");
     }
 }
 

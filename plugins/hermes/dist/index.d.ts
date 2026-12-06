@@ -687,8 +687,6 @@ export declare const PREFETCH_LRU_CAP = 128;
  * 2,770 characters in the recall baseline.
  */
 export declare const PREFETCH_MAX_CHARS = 6500;
-export declare const prefetchedPaths: Map<string, number>;
-export declare const injectedMemoryIds: Set<string>;
 export interface FileMemoryHit {
     id: string;
     valid_from: string;
@@ -696,18 +694,38 @@ export interface FileMemoryHit {
     content: string;
 }
 export declare function parseFileMemoryHits(text: string): FileMemoryHit[];
+/** The governing memories of one touched file, as a file touch shows them. */
+export interface FileRecall {
+    path: string;
+    /** The name the block is shown under: the daemon's resolved_path. */
+    label: string;
+    snippets: string[];
+}
 /**
- * Recall governing memories for a touched file. LRU path dedup (no re-query within the
- * window) and injectedMemoryIds dedup (each memory injected once per session).
- * `opts.resolved.path` receives the daemon's `resolved_path`, the recall label.
+ * Recall the governing memories of the files one tool call touches: one
+ * neurostrata_context_plan file_touch call. The daemon looks each file up as
+ * neurostrata_memories_for_file does (no AST line) and leaves out what this
+ * session, or `agentId`'s context, already got this epoch. On an error or a
+ * timeout nothing is shown and the request is given back (forget_request),
+ * because the daemon may still finish it and record memories never shown.
  */
-export declare function prefetchMemoriesForFile(namespace: string, filePath: string, opts?: {
+export declare function prefetchMemoriesForFiles(namespace: string, filePaths: string[], opts?: {
     recordLedgerDir?: string;
     projectRoot?: string;
+    sessionId?: string | null;
+    agentId?: string | null;
+}): Promise<FileRecall[]>;
+/**
+ * [`prefetchMemoriesForFiles`] for one file: its snippets.
+ * `opts.resolved.path` receives the daemon's `resolved_path`, the recall label.
+ */
+export declare function prefetchMemoriesForFile(namespace: string, filePath: string, opts?: Parameters<typeof prefetchMemoriesForFiles>[2] & {
     resolved?: {
         path?: string;
     };
 }): Promise<string[]>;
+/** The recall block of a file touch: one section per file with snippets. */
+export declare function formatFileTouchRecallBlocks(recalls: FileRecall[]): string;
 /**
  * Mark a prefetch as delivered: its memories were handed to the caller, so the
  * dedup state stays and a later touch of the same file does not re-inject
@@ -715,12 +733,17 @@ export declare function prefetchMemoriesForFile(namespace: string, filePath: str
  */
 export declare function confirmPrefetchDelivery(namespace: string, filePath: string): void;
 /**
- * Roll back the dedup state of a prefetch whose recall was never delivered
- * (the guard denied the edit). The path is un-marked and the memory ids the
- * prefetch consumed are returned, so the allowed retry still sees the
- * governing rules.
+ * Give back the memories a prefetch recorded as sent when its recall was
+ * never delivered (the guard denied the edit), so the allowed retry still
+ * sees the governing rules.
  */
 export declare function restorePrefetchDelivery(namespace: string, filePath: string): void;
+/**
+ * Tell the daemon how a session's context (re)started: `startup`, `clear`
+ * and `compact` start a new epoch, so every memory is sent again; `resume`
+ * keeps the current one. Fail-soft.
+ */
+export declare function handleSessionStartEvent(event: Record<string, unknown>): Promise<void>;
 export declare function formatFileTouchRecallBlock(filePath: string, snippets: string[]): string;
 export declare const SUBAGENT_CONTEXT_MARKER = "### NeuroStrata Task & Graph Context";
 export declare function isReadOnlySubagentAgent(agentId?: string | null): boolean;
