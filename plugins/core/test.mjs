@@ -170,6 +170,7 @@ import {
   pendingRecallBlocks,
   pendingRecallByCall,
   prefetchMemoriesForFiles,
+  formatFileTouchRecallBlocks,
   restorePrefetchDelivery,
   confirmPrefetchDelivery,
   pendingPrefetchCountForTesting,
@@ -1821,11 +1822,10 @@ describe('file touch through context_plan', () => {
       })
       const files = Array.from({ length: 8 }, (_, i) => `src/f${i}.ts`)
       const recalls = await prefetchMemoriesForFiles('pref-ns', files)
-      assert.equal(budgets[0], PREFETCH_MAX_CHARS)
-      assert.ok(budgets[1] < PREFETCH_MAX_CHARS - 3000, String(budgets))
+      assert.ok(budgets[1] < budgets[0] - 3000, String(budgets))
       assert.equal(budgets.length, 6, 'at most the daemon cap')
-      const shown = recalls.flatMap((r) => r.snippets).join('\n')
-      assert.ok(shown.length < PREFETCH_MAX_CHARS + 500, String(shown.length))
+      const shown = formatFileTouchRecallBlocks(recalls)
+      assert.ok(shown.length <= PREFETCH_MAX_CHARS, String(shown.length))
       assert.match(recalls.at(-1).snippets[0], /Not looked up: src\/f6\.ts/)
     } finally {
       server.close()
@@ -1859,6 +1859,11 @@ describe('file touch through context_plan', () => {
       const [first] = await touch()
       confirmPrefetchDelivery('pref-ns', first.path, first.request)
       for (let i = 0; i < 20; i++) await touch()
+      // The one-file wrapper (Hermes, OpenClaw) confirms what it returns.
+      const shown = await prefetchMemoriesForFile('pref-ns', 'src/foo.ts', {
+        sessionId: 's2'
+      })
+      assert.ok(shown.length > 0)
       assert.equal(pendingPrefetchCountForTesting(), 0)
     } finally {
       server.close()
@@ -4915,7 +4920,7 @@ describe('round-6: task_update title invalidation, AST summary formatting, dev s
     }
   })
 
-  it('prefetchMemoriesForFile formats callers, importers, blast_radius_count into [NeuroStrata AST ...] snippet', async () => {
+  it('memories_for_file AST data from an older daemon is formatted into a [NeuroStrata AST ...] snippet', async () => {
     const { server, url } = await createMockDaemonServer()
     try {
       const ctx = {
@@ -4949,37 +4954,40 @@ describe('round-6: task_update title invalidation, AST summary formatting, dev s
             const id = payload.id ?? 0
             const params = payload.params ?? {}
             const name = params.name ?? params.arguments?.name
-            if (name === 'neurostrata_context_plan') {
+            // A daemon older than file_touch answers context_plan as the
+            // old planner; the plugin then looks the file up with
+            // memories_for_file, which still carries the AST summary.
+            if (
+              name === 'neurostrata_context_plan' ||
+              name === 'neurostrata_memories_for_file'
+            ) {
+              const reply =
+                name === 'neurostrata_context_plan'
+                  ? { items: [] }
+                  : {
+                      hits: [
+                        {
+                          id: 'mem-rule-1',
+                          valid_from: '2026-01-01T00:00:00Z',
+                          memory_type: 'rule',
+                          content: 'Always claim a task before editing.'
+                        }
+                      ],
+                      ast_summary: {
+                        callers: ['fnA@src/a.rs', 'fnB@src/b.rs'],
+                        importers: ['modC@src/c.rs'],
+                        blast_radius_count: 42,
+                        blast_radius: ['fnX@src/x.rs'],
+                        symbols: ['symbol1', 'symbol2'],
+                        callees: ['callee1'],
+                        imports: ['import1']
+                      }
+                    }
               const astResponse = {
                 jsonrpc: '2.0',
                 id,
                 result: {
-                  content: [
-                    {
-                      type: 'text',
-                      text: JSON.stringify(
-                        fileTouchReply(params.arguments, () => ({
-                          hits: [
-                            {
-                              id: 'mem-rule-1',
-                              valid_from: '2026-01-01T00:00:00Z',
-                              memory_type: 'rule',
-                              content: 'Always claim a task before editing.'
-                            }
-                          ],
-                          ast_summary: {
-                            callers: ['fnA@src/a.rs', 'fnB@src/b.rs'],
-                            importers: ['modC@src/c.rs'],
-                            blast_radius_count: 42,
-                            blast_radius: ['fnX@src/x.rs'],
-                            symbols: ['symbol1', 'symbol2'],
-                            callees: ['callee1'],
-                            imports: ['import1']
-                          }
-                        }))
-                      )
-                    }
-                  ]
+                  content: [{ type: 'text', text: JSON.stringify(reply) }]
                 }
               }
               res.writeHead(200, { 'Content-Type': 'application/json' })

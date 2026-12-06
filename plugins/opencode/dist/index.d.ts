@@ -720,13 +720,13 @@ export declare function prefetchMemoriesForFiles(namespace: string, filePaths: s
     cliHook?: boolean;
 }): Promise<FileRecall[]>;
 /**
- * [`prefetchMemoriesForFiles`] for one file: its snippets.
+ * [`prefetchMemoriesForFiles`] for one file: its snippets, confirmed as
+ * delivered since they go to the caller.
  * `opts.resolved.path` receives the daemon's `resolved_path`, the recall label.
  */
 export declare function prefetchMemoriesForFile(namespace: string, filePath: string, opts?: Parameters<typeof prefetchMemoriesForFiles>[2] & {
     resolved?: {
         path?: string;
-        request?: string;
     };
 }): Promise<string[]>;
 /** The recall block of a file touch: one section per file with snippets. */

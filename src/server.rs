@@ -3130,8 +3130,7 @@ async fn file_touch_plan(
 ) -> String {
     use crate::context::delivered::{EpochStart, SessionScope, delivery_key};
     use crate::graph_read::memories_for_file::{
-        DEFAULT_LIMIT, DEFAULT_MEMORY_TYPES, NOT_SHOWN_NOTE, not_shown_entry, recall_line_chars,
-        split_whole_within,
+        DEFAULT_LIMIT, DEFAULT_MEMORY_TYPES, not_shown_entry, split_whole_within,
     };
     let refuse = |error: String| serde_json::json!({"ok": false, "error": error}).to_string();
     let namespace = arguments
@@ -3201,6 +3200,11 @@ async fn file_touch_plan(
         return serde_json::json!({"files": [], "unsupported": true}).to_string();
     };
     let memory_types: Vec<String> = DEFAULT_MEMORY_TYPES.iter().map(|s| s.to_string()).collect();
+    // As in `neurostrata_memories_for_file`: the caller's worktree pins the
+    // generation read and the task credited.
+    let project_root = text_arg("project_root");
+    let source =
+        project_root.map(|root| crate::parser::ingest::source_key_for(std::path::Path::new(root)));
     let mut files: Vec<Value> = Vec::with_capacity(paths.len());
     // Per file, its memories the session does not hold yet, in rank order.
     let mut per_file: Vec<Vec<Value>> = Vec::with_capacity(paths.len());
@@ -3215,7 +3219,7 @@ async fn file_touch_plan(
             continue;
         }
         let marker = lookup_marker(store, namespace, path).await;
-        let found = match lookup_path_for(store, namespace, path, None, &marker)
+        let found = match lookup_path_for(store, namespace, path, project_root, &marker)
             .await
             .0
         {
@@ -3226,7 +3230,7 @@ async fn file_touch_plan(
                 memories_for_forms(
                     ls,
                     namespace,
-                    None,
+                    source.as_deref(),
                     &forms,
                     None,
                     true,
@@ -3246,7 +3250,7 @@ async fn file_touch_plan(
                     namespace,
                     "neurostrata_memories_for_file",
                     path,
-                    None,
+                    project_root,
                 )
                 .await;
                 for hit in &retrieval.hits {
@@ -3311,14 +3315,8 @@ async fn file_touch_plan(
                 + units(label)
         })
         .sum();
-    let line = |row: &Value, text: &str| {
-        let field = |k: &str| row[k].as_str().unwrap_or_default().to_string();
-        recall_line_chars(&field("memory_type"), &field("id"), text)
-    };
-    let pointers_alone: usize = dealt.iter().map(|r| line(r, NOT_SHOWN_NOTE)).sum();
-    let overflowing = !not_looked_up.is_empty() || headings + pointers_alone > max_chars;
     // The overflow line gets what is left of the budget, up to its cap.
-    let overflow_chars = if overflowing {
+    let overflow_chars = if !not_looked_up.is_empty() {
         FILE_TOUCH_OVERFLOW_CHARS.min(max_chars.saturating_sub(headings))
     } else {
         0
@@ -3326,18 +3324,11 @@ async fn file_touch_plan(
     let budget = max_chars
         .saturating_sub(headings)
         .saturating_sub(overflow_chars);
-    let (whole, mut pointers) = split_whole_within(dealt, budget);
-    let mut used: usize = whole
-        .iter()
-        .map(|r| line(r, r["content"].as_str().unwrap_or_default()))
-        .chain(pointers.iter().map(|r| line(r, NOT_SHOWN_NOTE)))
-        .sum();
-    let mut unlisted = 0usize;
-    while used > budget {
-        let Some(row) = pointers.pop() else { break };
-        used -= line(&row, NOT_SHOWN_NOTE);
-        unlisted += 1;
-    }
+    // A memory goes whole only with room left for the pointer of every
+    // memory after it, so the lines stay within the budget; every memory
+    // left out keeps its pointer, past the budget only when the pointers
+    // alone exceed it: a rule the agent cannot see must still be named.
+    let (whole, pointers) = split_whole_within(dealt, budget);
     let file_of = |row: &Value| owner[row["id"].as_str().unwrap_or_default()];
     let mut sent: Vec<String> = Vec::new();
     for row in whole {
@@ -3355,21 +3346,11 @@ async fn file_touch_plan(
         }
     }
     let mut reply = serde_json::json!({"files": files});
-    let mut left_out = Vec::new();
     if !not_looked_up.is_empty() {
-        left_out.push(format!(
-            "{} more files not looked up (at most {FILE_TOUCH_MAX_FILES} per call): {}",
+        let note = format!(
+            "[NeuroStrata] {} more files not looked up (at most {FILE_TOUCH_MAX_FILES} per call): {}. Call neurostrata_memories_for_file for each file.",
             not_looked_up.len(),
             not_looked_up.join(", ")
-        ));
-    }
-    if unlisted > 0 {
-        left_out.push(format!("{unlisted} more governing memories not listed"));
-    }
-    if !left_out.is_empty() {
-        let note = format!(
-            "[NeuroStrata] {}. Call neurostrata_memories_for_file for each file.",
-            left_out.join("; ")
         );
         let mut cut = String::new();
         for c in note.chars() {
@@ -20211,6 +20192,26 @@ mod tests {
             serde_json::json!(1)
         );
         assert_eq!(b.metadata["task"]["graph_queried"], serde_json::json!(true));
+
+        // A file touch with the same root credits the same task.
+        let touch = serde_json::json!({
+            "namespace": "probe", "trigger": "file_touch", "files": ["src/lib.rs"],
+            "project_root": root_b.to_string_lossy(),
+        });
+        let ledger = crate::context::delivered::DeliveredLedger::default();
+        file_touch_plan(&touch, &store, &ledger).await;
+        let (_, a) = store.get("probe", "task-A").await.unwrap().unwrap();
+        let (_, b) = store.get("probe", "task-B").await.unwrap().unwrap();
+        assert_eq!(
+            a.metadata["task"]["graph_queries_count"]
+                .as_i64()
+                .unwrap_or(0),
+            0
+        );
+        assert_eq!(
+            b.metadata["task"]["graph_queries_count"],
+            serde_json::json!(2)
+        );
     }
 
     /// `include_ast_edges: true` bundles `related_memories` and `ast_summary`
@@ -32587,11 +32588,11 @@ mod context_plan_tests {
         }
     }
 
-    /// A patch whose pointers alone exceed the budget stays within it: the
-    /// files past the cap and the pointers past the budget are named in one
-    /// overflow line, cut to what is left of a small budget.
+    /// A patch stays within the budget, with a pointer for every memory
+    /// left out and the files past the cap in one overflow line; when the
+    /// pointers alone exceed a small budget, every one is still sent.
     #[tokio::test]
-    async fn file_touch_stays_within_the_budget_when_pointers_alone_exceed_it() {
+    async fn file_touch_names_every_memory_it_leaves_out() {
         use crate::graph_read::memories_for_file::{NOT_SHOWN_NOTE, recall_line_chars};
         let tmp = tempfile::tempdir().expect("tempdir");
         let store = test_store(&tmp).await;
@@ -32605,7 +32606,7 @@ mod context_plan_tests {
             }
         }
         let refs: Vec<&str> = files.iter().map(String::as_str).collect();
-        for max in [1200, 300] {
+        for max in [FILE_TOUCH_MAX_CHARS, 300] {
             let ledger = crate::context::delivered::DeliveredLedger::default();
             let reply = touch(
                 &store,
@@ -32619,6 +32620,7 @@ mod context_plan_tests {
             for entry in reply["files"].as_array().unwrap() {
                 let rows = |k: &str| entry[k].as_array().cloned().unwrap_or_default();
                 let (whole, pointers) = (rows("memories"), rows("not_shown"));
+                assert_eq!(whole.len() + pointers.len(), 5, "{max}: {reply}");
                 if !whole.is_empty() || !pointers.is_empty() {
                     let label = entry["resolved_path"].as_str().or(entry["path"].as_str());
                     shown +=
@@ -32642,20 +32644,20 @@ mod context_plan_tests {
             }
             let overflow = reply["overflow"].as_str().unwrap_or_default();
             shown += units(overflow) + 1;
-            assert!(shown <= max, "{shown} > {max}: {reply}");
-            if max < 1200 {
+            if max < FILE_TOUCH_MAX_CHARS {
                 continue;
             }
+            assert!(shown <= max, "{shown} > {max}: {reply}");
+            assert!(
+                !touched_ids(&reply, 0, "not_shown").is_empty(),
+                "needs pointers: {reply}"
+            );
             assert_eq!(
                 reply["files"].as_array().unwrap().len(),
                 FILE_TOUCH_MAX_FILES
             );
             assert!(
                 overflow.contains("2 more files not looked up"),
-                "{overflow}"
-            );
-            assert!(
-                overflow.contains("more governing memories not listed"),
                 "{overflow}"
             );
         }

@@ -5204,6 +5204,8 @@ export function inspectCodeModeExecution(code) {
 export const PREFETCH_MAX_CHARS = 6500;
 /** The daemon's cap on files looked up per file touch. */
 const FILE_TOUCH_MAX_FILES = 6;
+/** The daemon's cap on the line naming what a file touch left out. */
+const FILE_TOUCH_OVERFLOW_CHARS = 400;
 /** One file's governing memories as a plain memories_for_file lookup. */
 function memoriesForFileText(namespace, path, maxChars = PREFETCH_MAX_CHARS) {
     if (!mcpClient)
@@ -5476,30 +5478,37 @@ export async function prefetchMemoriesForFiles(namespace, filePaths, opts) {
         if (pending && sessionId && typeof body.epoch === 'number')
             pendingEpochStart(sessionId, { drop: pending });
         // A daemon older than file_touch answers as the old planner: look each
-        // file up as a plain memories_for_file call, at most the daemon's cap,
-        // all within one budget; the files left when it is spent are named.
+        // file up as a plain memories_for_file call, at most the daemon's cap.
+        // One file gets the budget it got on its own; several share it, with
+        // their headings and a capped line naming the files left out.
         if (!Array.isArray(body.files)) {
             const looked = [];
-            let budget = PREFETCH_MAX_CHARS;
+            const several = files.length > 1;
+            let budget = PREFETCH_MAX_CHARS - (several ? FILE_TOUCH_OVERFLOW_CHARS : 0);
             for (const path of files.slice(0, FILE_TOUCH_MAX_FILES)) {
-                if (budget <= 0)
+                const room = budget -
+                    (several ? formatFileTouchRecallBlock(path, []).length : 0);
+                if (room <= 0)
                     break;
                 let entry = { path };
                 try {
-                    const text = await memoriesForFileText(namespace, path, budget);
+                    const text = await memoriesForFileText(namespace, path, room);
                     entry = { ...asRecord(JSON.parse(text)), path };
                 }
                 catch {
                     // Shown as a file with nothing found.
                 }
-                for (const e of parseRawFileRecallEntries(JSON.stringify(entry), path))
-                    budget -= e.snippet.length;
+                const shown = parseRawFileRecallEntries(JSON.stringify(entry), path);
+                if (shown.length > 0)
+                    budget -=
+                        formatFileTouchRecallBlock(asString(entry.resolved_path) ?? path, shown.map((e) => e.snippet)).length + 1;
                 looked.push(entry);
             }
             body.files = looked;
             const left = files.slice(looked.length);
+            const note = `[NeuroStrata] Not looked up: ${left.join(', ')}. Call neurostrata_memories_for_file for each file.`;
             if (left.length > 0)
-                body.overflow = `[NeuroStrata] Not looked up: ${left.join(', ')}. Call neurostrata_memories_for_file for each file.`;
+                body.overflow = note.slice(0, FILE_TOUCH_OVERFLOW_CHARS - 1);
         }
     }
     catch {
@@ -5570,13 +5579,14 @@ export async function prefetchMemoriesForFiles(namespace, filePaths, opts) {
     return out;
 }
 /**
- * [`prefetchMemoriesForFiles`] for one file: its snippets.
+ * [`prefetchMemoriesForFiles`] for one file: its snippets, confirmed as
+ * delivered since they go to the caller.
  * `opts.resolved.path` receives the daemon's `resolved_path`, the recall label.
  */
 export async function prefetchMemoriesForFile(namespace, filePath, opts) {
     const [recall] = await prefetchMemoriesForFiles(namespace, [filePath], opts);
-    if (recall && opts?.resolved)
-        opts.resolved.request = recall.request;
+    if (recall)
+        confirmPrefetchDelivery(namespace, recall.path, recall.request);
     if (recall && opts?.resolved && recall.label !== recall.path)
         opts.resolved.path = recall.label;
     return recall?.snippets ?? [];
@@ -6820,7 +6830,6 @@ const executeAfterHandler = async (output, secondArg) => {
                 catch {
                     snippets = [];
                 }
-                confirmPrefetchDelivery(config.namespace, fp, resolved.request);
                 if (snippets.length > 0) {
                     let block = `[NeuroStrata File Context — ${resolved.path ?? fp}]\n${snippets.join('\n')}`;
                     if (scope)
