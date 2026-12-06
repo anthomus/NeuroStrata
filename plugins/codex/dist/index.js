@@ -5216,8 +5216,9 @@ function memoriesForFileText(namespace, path, maxChars = PREFETCH_MAX_CHARS) {
     });
 }
 /** The session a file touch is sent under when an in-process harness has
- *  none: the daemon then sends each memory once per plugin process. */
-const PROCESS_SESSION_ID = `process:${randomUUID()}`;
+ *  none: the daemon then sends each memory once per plugin process, until
+ *  resetState() starts a new one. */
+let PROCESS_SESSION_ID = `process:${randomUUID()}`;
 /**
  * What a file touch recorded as sent and has not been delivered yet, by
  * `namespace:request:path`: per call, so an overlapping touch of the same path
@@ -6154,6 +6155,7 @@ export function resetState() {
     pendingPrefetchDeliveries.clear();
     beforeHandledTouches.clear();
     resetAllSessionEpochs();
+    PROCESS_SESSION_ID = `process:${randomUUID()}`;
 }
 export function resetClientForTesting() {
     mcpClient = undefined;

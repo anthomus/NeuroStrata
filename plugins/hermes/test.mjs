@@ -465,6 +465,14 @@ test('prefetchMemoriesForFile: one file_touch call; the daemon dedups per sessio
     assert.ok(counters.fileTouchArgs.session_id)
     assert.deepEqual(await prefetchMemoriesForFile('prefetch-ns', '   '), [])
     assert.equal(counters.memoriesForFile, 1, 'a blank path sends nothing')
+    // Re-initializing resets state, so the daemon sees a new session.
+    const before = counters.fileTouchArgs.session_id
+    await plugin.setup({
+      config: { namespace: 'prefetch-ns', endpoint: url, bearerToken: 'mock-token', strictMode: false, requestTimeoutMs: 500 },
+      tool: { hook: async () => {} }
+    })
+    await prefetchMemoriesForFile('prefetch-ns', 'src/foo.rs')
+    assert.notEqual(counters.fileTouchArgs.session_id, before)
   } finally {
     server.close()
   }

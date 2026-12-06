@@ -6339,8 +6339,9 @@ function memoriesForFileText(
 }
 
 /** The session a file touch is sent under when an in-process harness has
- *  none: the daemon then sends each memory once per plugin process. */
-const PROCESS_SESSION_ID = `process:${randomUUID()}`
+ *  none: the daemon then sends each memory once per plugin process, until
+ *  resetState() starts a new one. */
+let PROCESS_SESSION_ID = `process:${randomUUID()}`
 
 /** The session fields of a file-touch call; empty for a stateless one. */
 type TouchSession = { session_id?: string; agent_id?: string }
@@ -7449,6 +7450,7 @@ export function resetState(): void {
   pendingPrefetchDeliveries.clear()
   beforeHandledTouches.clear()
   resetAllSessionEpochs()
+  PROCESS_SESSION_ID = `process:${randomUUID()}`
 }
 
 export function resetClientForTesting(): void {
