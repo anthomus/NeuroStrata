@@ -5207,14 +5207,15 @@ const FILE_TOUCH_MAX_FILES = 6;
 /** The daemon's cap on the line naming what a file touch left out. */
 const FILE_TOUCH_OVERFLOW_CHARS = 400;
 /** One file's governing memories as a plain memories_for_file lookup. */
-function memoriesForFileText(namespace, path, maxChars = PREFETCH_MAX_CHARS) {
+function memoriesForFileText(namespace, path, maxChars = PREFETCH_MAX_CHARS, projectRoot) {
     if (!mcpClient)
         return Promise.reject(new Error('no MCP client'));
     return mcpClient.callTool('neurostrata_memories_for_file', {
         namespace,
         path,
         limit: 5,
-        max_chars: maxChars
+        max_chars: maxChars,
+        ...(projectRoot ? { project_root: projectRoot } : {})
     });
 }
 /** The session a file touch is sent under when an in-process harness has
@@ -5500,7 +5501,7 @@ export async function prefetchMemoriesForFiles(namespace, filePaths, opts) {
                     break;
                 let entry = { path };
                 try {
-                    const text = await memoriesForFileText(namespace, path, room);
+                    const text = await memoriesForFileText(namespace, path, room, projectRoot);
                     entry = { ...asRecord(JSON.parse(text)), path };
                 }
                 catch {

@@ -1780,6 +1780,7 @@ describe('file touch through context_plan', () => {
 
   it('an older daemon gets one budget for all files of a touch', async () => {
     const budgets = []
+    const roots = []
     const server = http.createServer((req, res) => {
       let raw = ''
       req.on('data', (c) => (raw += c))
@@ -1789,6 +1790,7 @@ describe('file touch through context_plan', () => {
         let body = { items: [] }
         if (payload.params?.name === 'neurostrata_memories_for_file') {
           budgets.push(args.max_chars)
+          roots.push(args.project_root)
           // Whole when it fits within max_chars, else a pointer.
           const m = { id: `m-${args.path}`, memory_type: 'rule' }
           const content = 'x'.repeat(3000)
@@ -1822,8 +1824,14 @@ describe('file touch through context_plan', () => {
         hooks: {}
       })
       const files = Array.from({ length: 8 }, (_, i) => `src/f${i}.ts`)
-      const recalls = await prefetchMemoriesForFiles('pref-ns', files)
+      const recalls = await prefetchMemoriesForFiles('pref-ns', files, {
+        projectRoot: '/work/tree-b'
+      })
       assert.ok(budgets[1] < budgets[0] - 3000, String(budgets))
+      assert.ok(
+        roots.every((r) => r === '/work/tree-b'),
+        'each lookup names the caller worktree'
+      )
       assert.equal(budgets.length, 6, 'at most the daemon cap')
       const shown = formatFileTouchRecallBlocks(recalls)
       assert.ok(shown.length <= PREFETCH_MAX_CHARS, String(shown.length))

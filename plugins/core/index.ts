@@ -6329,14 +6329,16 @@ const FILE_TOUCH_OVERFLOW_CHARS = 400
 function memoriesForFileText(
   namespace: string,
   path: string,
-  maxChars = PREFETCH_MAX_CHARS
+  maxChars = PREFETCH_MAX_CHARS,
+  projectRoot?: string
 ): Promise<string> {
   if (!mcpClient) return Promise.reject(new Error('no MCP client'))
   return mcpClient.callTool('neurostrata_memories_for_file', {
     namespace,
     path,
     limit: 5,
-    max_chars: maxChars
+    max_chars: maxChars,
+    ...(projectRoot ? { project_root: projectRoot } : {})
   })
 }
 
@@ -6685,7 +6687,12 @@ export async function prefetchMemoriesForFiles(
         if (room <= 0) break
         let entry: Record<string, unknown> = { path }
         try {
-          const text = await memoriesForFileText(namespace, path, room)
+          const text = await memoriesForFileText(
+            namespace,
+            path,
+            room,
+            projectRoot
+          )
           entry = { ...asRecord(JSON.parse(text)), path }
         } catch {
           // Shown as a file with nothing found.
