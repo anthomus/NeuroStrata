@@ -3254,7 +3254,11 @@ async fn file_touch_plan(
                 )
                 .await;
                 for hit in &retrieval.hits {
-                    let key = delivery_key(&hit.id, &hit.content);
+                    // Keyed on the text the agent reads, so a banner added
+                    // later (deprecated) sends the memory again.
+                    let mut row = presented_memory_value(hit);
+                    let key =
+                        delivery_key(&hit.id, row["content"].as_str().unwrap_or(&hit.content));
                     if scope
                         .as_ref()
                         .is_some_and(|scope| delivered.is_delivered(scope, &key))
@@ -3264,7 +3268,6 @@ async fn file_touch_plan(
                         }
                         continue;
                     }
-                    let mut row = presented_memory_value(hit);
                     row["delivery_key"] = serde_json::json!(key);
                     rows.push(row);
                 }
@@ -32349,6 +32352,43 @@ mod context_plan_tests {
             reply.get("already_delivered").is_none(),
             "stateless: {reply}"
         );
+    }
+
+    /// A banner added after delivery (the memory was deprecated) changes the
+    /// text the agent reads, so the next touch in the epoch sends it again.
+    #[tokio::test]
+    async fn file_touch_resends_a_memory_whose_banner_changed() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = test_store(&tmp).await;
+        seed_rule(&store, "rule:a", vec![0.1f32; 4], "src/one.rs", "rule a").await;
+        let ledger = crate::context::delivered::DeliveredLedger::default();
+        let s1 = serde_json::json!({"session_id": "s1"});
+        let first = touch(&store, &ledger, &["src/one.rs"], s1.clone()).await;
+        assert_eq!(
+            touched_ids(&first, 0, "memories"),
+            vec!["rule:a"],
+            "{first}"
+        );
+        let again = touch(&store, &ledger, &["src/one.rs"], s1.clone()).await;
+        assert!(touched_ids(&again, 0, "memories").is_empty(), "{again}");
+        let (vector, mut row) = store.get("ns", "rule:a").await.expect("get").expect("row");
+        row.metadata["deprecation"] = serde_json::json!({
+            "status": "deprecated", "superseded_by": "rule:b", "reason": "retired"
+        });
+        store
+            .upsert("ns", "rule:a", vector, row)
+            .await
+            .expect("mark deprecated");
+        let banner = touch(&store, &ledger, &["src/one.rs"], s1).await;
+        assert_eq!(
+            touched_ids(&banner, 0, "memories"),
+            vec!["rule:a"],
+            "{banner}"
+        );
+        let content = banner["files"][0]["memories"][0]["content"]
+            .as_str()
+            .expect("content");
+        assert!(content.starts_with("[DEPRECATED"), "{banner}");
     }
 
     /// With a session each memory goes out once per epoch: a second touch
