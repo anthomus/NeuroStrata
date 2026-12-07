@@ -600,7 +600,7 @@ test('OpenCode V2 execute.after mutates event.result.content and registers sessi
   writeFileSync(
     join(nsDir, 'active_session.json'),
     JSON.stringify({
-      namespace: 'NeuroStrata',
+      namespace: 'oc2-test-ns',
       task_id: 'neurostrata-a1si',
       status: 'in_progress',
       session_id: 'ses_v226',
@@ -612,7 +612,9 @@ test('OpenCode V2 execute.after mutates event.result.content and registers sessi
     JSON.stringify({
       guardMode: 'warn',
       enableSubagentContextPropagation: true,
-      daemonUrl: 'http://127.0.0.1:59999'
+      // A closed port: the test must never reach a developer's daemon.
+      endpoint: 'http://127.0.0.1:1/mcp',
+      requestTimeoutMs: 50
     })
   )
 
@@ -676,12 +678,16 @@ test('OpenCode V2 execute.after preserves array content[0].text and appends TASK
   writeFileSync(
     join(nsDir, 'active_session.json'),
     JSON.stringify({
-      namespace: 'NeuroStrata',
+      namespace: 'oc2-test-ns',
       task_id: 'neurostrata-a1si',
       status: 'in_progress',
       session_id: 'ses_array',
       updated_at: new Date().toISOString()
     })
+  )
+  writeFileSync(
+    join(nsDir, 'PluginConfig.json'),
+    JSON.stringify({ endpoint: 'http://127.0.0.1:1/mcp', requestTimeoutMs: 50 })
   )
 
   const toolHooks = new Map()
