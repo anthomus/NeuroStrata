@@ -12,8 +12,9 @@ as their own files. Rate = used replies / replies with a non-empty history.
 
 False positives that are not use: the transcript's own session id (and a
 subagent file's parent session id); a token that appears only as a
-`session_id` / `agent_id` argument value; a token that appears only inside a
-`.jsonl` path or file name. Replies with the same token set count once per
+uuid beside `.jsonl` in a Bash/PowerShell call (printed as EXCLUDED); a token
+that appears only inside a `.jsonl` path or file name. Replies whose history
+holds no quotable value are not counted. Replies with the same token set count once per
 transcript. Every hit is printed so a person can check it. The method sees
 only values quoted verbatim, so a zero count is a floor, not proof of non-use.
 """
@@ -71,36 +72,33 @@ def history_tokens(reply_text):
 
 
 UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
-ID_ARGS = ("session_id", "agent_id")
 JSONL_PATH = re.compile(r"[^\s\"'=]*\.jsonl")
+SHELL_TOOLS = ("Bash", "PowerShell")
 
 
-def uses_of(token, written_blocks):
-    """Where an agent used `token`, ignoring id arguments and .jsonl paths."""
+def uses_of(token, written_blocks, excluded=None):
+    """Where an agent used `token`, ignoring transcript paths and file names."""
     found = []
-    for kind, text, args in written_blocks:
+    for kind, text, name in written_blocks:
         if token not in text:
             continue
         if kind == "tool":
-            # Strip the only two places a bare id is plumbing, not use.
-            scrubbed = {k: v for k, v in args.items() if k not in ID_ARGS}
-            text = json.dumps(scrubbed)
             text = text.replace("\\\\", "/")
             # A shell loop names transcripts by bare id and adds .jsonl later.
-            if ".jsonl" in text and UUID.fullmatch(token):
+            # Only shell tools: an MCP call naming a transcript may still use it.
+            if (name in SHELL_TOOLS and ".jsonl" in text
+                    and UUID.fullmatch(token)):
+                if excluded is not None:
+                    excluded.append(token)
                 continue
-            text = JSONL_PATH.sub("", text)
-            if token not in text:
-                continue
-        else:
-            text = JSONL_PATH.sub("", text)
-            if token not in text:
-                continue
+        text = JSONL_PATH.sub("", text)
+        if token not in text:
+            continue
         found.append(kind)
     return found
 
 
-def scan(path, stats, hits=None):
+def scan(path, stats, hits=None, excluded=None):
     names = {}
     pending = []  # [tokens, used] per reply seen so far in this transcript
     own = {path.stem}
@@ -121,11 +119,10 @@ def scan(path, stats, hits=None):
                 if not isinstance(c, dict):
                     continue
                 if c.get("type") == "text":
-                    blocks.append(("text", c.get("text", ""), {}))
+                    blocks.append(("text", c.get("text", ""), ""))
                 elif c.get("type") == "tool_use":
-                    inp = c.get("input", {})
-                    inp = inp if isinstance(inp, dict) else {}
-                    blocks.append(("tool", json.dumps(inp), inp))
+                    blocks.append(("tool", json.dumps(c.get("input", {})),
+                                   c.get("name", "")))
             for c in content:
                 if isinstance(c, dict) and c.get("type") == "tool_use":
                     names[c.get("id")] = c.get("name", "")
@@ -133,7 +130,11 @@ def scan(path, stats, hits=None):
                 if entry[1]:
                     continue
                 for t in sorted(entry[0]):
-                    where = uses_of(t, blocks)
+                    skipped = []
+                    where = uses_of(t, blocks, skipped)
+                    if excluded is not None:
+                        excluded.extend(
+                            (str(path), entry[2], v) for v in skipped)
                     if where:
                         entry[1] = True
                         if hits is not None:
@@ -148,6 +149,8 @@ def scan(path, stats, hits=None):
                 tokens = history_tokens(text_of(c.get("content")))
                 if tokens is not None:
                     tokens = tokens - own
+                    if not tokens:
+                        continue  # nothing an agent could quote: not a sample
                     key = frozenset(tokens)
                     if key in seen_sets:
                         continue  # same history again: one reply, not many
@@ -157,13 +160,13 @@ def scan(path, stats, hits=None):
     stats["used"] += sum(1 for _, used, _n in pending if used)
 
 
-def run(root, flt="neurostrata", hits=None):
+def run(root, flt="neurostrata", hits=None, excluded=None):
     stats = {"replies": 0, "with history": 0, "used": 0, "files": 0}
     for proj in Path(root).iterdir():
         if proj.is_dir() and flt.lower() in proj.name.lower():
             for f in proj.rglob("*.jsonl"):
                 stats["files"] += 1
-                scan(f, stats, hits)
+                scan(f, stats, hits, excluded)
     return stats
 
 
@@ -182,8 +185,12 @@ def main(argv):
     if len(argv) < 2:
         print(__doc__)
         return 2
-    hits = []
-    stats = run(argv[1], argv[2] if len(argv) > 2 else "neurostrata", hits)
+    hits, excluded = [], []
+    stats = run(argv[1], argv[2] if len(argv) > 2 else "neurostrata", hits,
+                excluded)
+    for transcript, reply_no, value in excluded:
+        print(f"EXCLUDED transcript={transcript} reply#{reply_no} "
+              f"value={value} (uuid beside .jsonl in a shell call)")
     for transcript, reply_no, value, where in hits:
         print(f"HIT transcript={transcript} reply#{reply_no} "
               f"value={value} used_in={where}")

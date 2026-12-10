@@ -79,10 +79,37 @@ class ClaimHistoryUse(unittest.TestCase):
                       {"session_id": own, "note": "done"})])
         self.assertEqual((s["with history"], s["used"]), (1, 0))
 
-    def test_session_id_argument_value_alone_is_not_use(self):
+    def test_a_holders_id_passed_as_session_id_argument_is_use(self):
         s = self.measure([call("1"), result("1", reply(past(PAST))),
                           self.tool("t", {"session_id": PAST})])
-        self.assertEqual(s["used"], 0)
+        self.assertEqual(s["used"], 1)
+
+    def test_reply_with_nothing_quotable_is_not_in_the_denominator(self):
+        # Every history value also shows elsewhere in the reply.
+        same = json.dumps({"claim": {"holder": {"session_id": PAST},
+                                     "history": [{"holder": {"session_id": PAST}}]}})
+        s = self.measure([call("1"), result("1", same)])
+        self.assertEqual((s["replies"], s["with history"]), (1, 0))
+
+    def test_mcp_call_mentioning_jsonl_is_still_use(self):
+        tid = "8cdcc034-f877-4363-9e7f-52ca78a244e3"
+        s = self.measure([call("1"), result("1", reply(past(tid))),
+                          self.tool("mcp__neurostrata__neurostrata_task_update",
+                                    {"note": "held by " + tid + ", see a.jsonl"})])
+        self.assertEqual(s["used"], 1)
+
+    def test_shell_skip_is_reported_as_excluded(self):
+        tid = "8cdcc034-f877-4363-9e7f-52ca78a244e3"
+        ex = []
+        root = tempfile.mkdtemp()
+        proj = Path(root) / "C--dev-NeuroStrata-x"
+        proj.mkdir()
+        events = [call("1"), result("1", reply(past(tid))),
+                  self.tool("Bash", {"command": "for f in " + tid + "; do cat $f.jsonl; done"})]
+        (proj / "s.jsonl").write_text(
+            "\n".join(json.dumps(e) for e in events) + "\n", encoding="utf-8")
+        ch.run(root, excluded=ex)
+        self.assertEqual([v for _, _, v in ex], [tid])
 
     def test_transcript_file_name_in_a_command_is_not_use(self):
         s = self.measure([call("1"), result("1", reply(past(PAST))),
