@@ -3199,7 +3199,8 @@ async fn file_touch_plan(
     store: &Arc<dyn VectorStore>,
     delivered: &crate::context::delivered::DeliveredLedger,
 ) -> String {
-    use crate::context::delivered::{delivery_key, EpochStart, SessionScope};
+    use crate::context::delivered::delivery_key;
+    use crate::context::send_once::{delivery_from_args, record_sent, split_owed};
     use crate::graph_read::memories_for_file::{
         not_shown_entry, split_whole_within, DEFAULT_LIMIT, DEFAULT_MEMORY_TYPES,
     };
@@ -3222,11 +3223,10 @@ async fn file_touch_plan(
             .filter(|s| !s.is_empty())
     };
     let pending = arguments.get("pending").and_then(Value::as_bool) == Some(true);
-    let request = text_arg("request_id");
     // A pending touch holds its memories back from other touches; without a
     // request id nothing could ever settle or give it back, so it would
     // silently become a settled record (#702). Refuse instead.
-    if pending && request.is_none() {
+    if pending && text_arg("request_id").is_none() {
         return refuse(
             "pending requires request_id: a pending touch holds its memories back, and only a request id lets them be settled or given back"
                 .to_string(),
@@ -3234,33 +3234,7 @@ async fn file_touch_plan(
     }
     // A stateless call names its session only to credit the lookup: the
     // ledger is neither read nor written.
-    let stateless = arguments.get("stateless").and_then(Value::as_bool) == Some(true);
-    let scope = text_arg("session_id")
-        .filter(|_| !stateless)
-        .map(|session_id| SessionScope::new(namespace, session_id, text_arg("agent_id")));
-    let mut epoch = None;
-    if let Some(scope) = &scope {
-        // One request, or several: give-backs that failed earlier are
-        // resent together with the next call.
-        let given_back: Vec<&str> = match arguments.get("forget_request") {
-            Some(Value::String(r)) => vec![r.as_str()],
-            Some(Value::Array(rs)) => rs.iter().filter_map(Value::as_str).collect(),
-            _ => Vec::new(),
-        };
-        for request in given_back.into_iter().filter(|r| !r.is_empty()) {
-            delivered.forget_request(scope, request);
-        }
-        // Pending calls the guard allowed: their keys now count.
-        if let Some(Value::Array(settled)) = arguments.get("settled") {
-            for request in settled.iter().filter_map(Value::as_str) {
-                delivered.settle(scope, request);
-            }
-        }
-        // A new epoch begins with the session's lifecycle report
-        // (POST /session/event); here the epoch is kept, or a session's
-        // first one opened.
-        epoch = Some(delivered.begin_epoch(scope, EpochStart::Resume));
-    }
+    let delivery = delivery_from_args(arguments, namespace, delivered);
     let mut paths: Vec<&str> = Vec::new();
     for path in arguments
         .get("files")
@@ -3337,21 +3311,26 @@ async fn file_touch_plan(
                     text_arg("session_id"),
                 )
                 .await;
-                for hit in &retrieval.hits {
-                    // Keyed on the text the agent reads, so a banner added
-                    // later (deprecated) sends the memory again.
-                    let mut row = presented_memory_value(hit);
-                    let key =
-                        delivery_key(&hit.id, row["content"].as_str().unwrap_or(&hit.content));
-                    if scope
-                        .as_ref()
-                        .is_some_and(|scope| delivered.is_delivered(scope, &key))
-                    {
-                        if !already_delivered.contains(&hit.id) {
-                            already_delivered.push(hit.id.clone());
-                        }
-                        continue;
+                // Keyed on the text the agent reads, so a banner added
+                // later (deprecated) sends the memory again.
+                let presented: Vec<Value> =
+                    retrieval.hits.iter().map(presented_memory_value).collect();
+                let (owed, held) = split_owed(delivery.as_ref(), presented, |row| {
+                    (
+                        row["id"].as_str().unwrap_or_default().to_string(),
+                        row["content"].as_str().unwrap_or_default().to_string(),
+                    )
+                });
+                for id in held {
+                    if !already_delivered.contains(&id) {
+                        already_delivered.push(id);
                     }
+                }
+                for mut row in owed {
+                    let key = delivery_key(
+                        row["id"].as_str().unwrap_or_default(),
+                        row["content"].as_str().unwrap_or_default(),
+                    );
                     row["delivery_key"] = serde_json::json!(key);
                     rows.push(row);
                 }
@@ -3417,9 +3396,12 @@ async fn file_touch_plan(
     // alone exceed it: a rule the agent cannot see must still be named.
     let (whole, pointers) = split_whole_within(dealt, budget);
     let file_of = |row: &Value| owner[row["id"].as_str().unwrap_or_default()];
-    let mut sent: Vec<String> = Vec::new();
+    let mut sent: Vec<(String, String)> = Vec::new();
     for row in whole {
-        sent.extend(row["delivery_key"].as_str().map(String::from));
+        sent.push((
+            row["id"].as_str().unwrap_or_default().to_string(),
+            row["content"].as_str().unwrap_or_default().to_string(),
+        ));
         let entry = &mut files[file_of(&row)];
         if let Some(memories) = entry["memories"].as_array_mut() {
             memories.push(row);
@@ -3450,13 +3432,12 @@ async fn file_touch_plan(
             reply["overflow"] = serde_json::json!(cut);
         }
     }
-    if let (Some(scope), Some(epoch)) = (&scope, epoch) {
-        // A caller that gives up waiting names this request in
-        // forget_request, so a reply that never arrived is not recorded.
-        // A call the guard may still deny (pending) holds its keys back
-        // from suppressing other calls until it is settled; it always has
-        // a request id (checked above).
-        delivered.record(scope, Some(epoch), request, pending, &sent);
+    // A caller that gives up waiting names this request in forget_request,
+    // so a reply that never arrived is not recorded. A call the guard may
+    // still deny (pending) holds its keys back from suppressing other calls
+    // until it is settled; it always has a request id (checked above).
+    if delivery.is_some() {
+        record_sent(delivery.as_ref(), &sent);
         reply["already_delivered"] = serde_json::json!(already_delivered);
     }
     reply.to_string()

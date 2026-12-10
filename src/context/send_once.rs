@@ -1,0 +1,167 @@
+//! One send-once rule for every reply that carries memories: a row the
+//! session's context already holds this epoch is named, not sent again.
+//! Callers parse the session once (`delivery_from_args`), split their rows
+//! (`split_owed`) and record what actually went out (`record_sent`).
+
+use serde_json::Value;
+
+use super::delivered::{delivery_key, DeliveredLedger, EpochStart, SessionScope};
+
+/// A session's delivery state for one reply. Absent (`None` at the call
+/// sites) means fail open: send everything.
+pub struct Delivery<'a> {
+    pub ledger: &'a DeliveredLedger,
+    pub scope: SessionScope,
+    /// The epoch the reply is planned in; a clear or compact ending it
+    /// makes the record a no-op.
+    pub epoch: u64,
+    pub request: Option<String>,
+    /// The guard may still deny the call: its keys count once settled.
+    pub pending: bool,
+}
+
+fn text_arg<'v>(args: &'v Value, key: &str) -> Option<&'v str> {
+    args.get(key)
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+}
+
+/// Reads `session_id`, `agent_id`, `stateless`, `request_id`, `pending`,
+/// `forget_request` and `settled`; applies the give-backs and settlements
+/// the call carries; and opens the epoch with `Resume` (a new epoch begins
+/// with the lifecycle report, not here). `None` without a session id, or
+/// when `stateless` (the session is named only to credit the lookup).
+pub fn delivery_from_args<'a>(
+    args: &Value,
+    namespace: &str,
+    ledger: &'a DeliveredLedger,
+) -> Option<Delivery<'a>> {
+    let stateless = args.get("stateless").and_then(Value::as_bool) == Some(true);
+    if stateless {
+        return None;
+    }
+    let session_id = text_arg(args, "session_id")?;
+    let scope = SessionScope::new(namespace, session_id, text_arg(args, "agent_id"));
+    // One request, or several: give-backs that failed earlier are resent
+    // together with the next call.
+    let given_back: Vec<&str> = match args.get("forget_request") {
+        Some(Value::String(r)) => vec![r.as_str()],
+        Some(Value::Array(rs)) => rs.iter().filter_map(Value::as_str).collect(),
+        _ => Vec::new(),
+    };
+    for request in given_back.into_iter().filter(|r| !r.is_empty()) {
+        ledger.forget_request(&scope, request);
+    }
+    // Pending calls the guard allowed: their keys now count.
+    if let Some(Value::Array(settled)) = args.get("settled") {
+        for request in settled.iter().filter_map(Value::as_str) {
+            ledger.settle(&scope, request);
+        }
+    }
+    let epoch = ledger.begin_epoch(&scope, EpochStart::Resume);
+    Some(Delivery {
+        ledger,
+        scope,
+        epoch,
+        request: text_arg(args, "request_id").map(String::from),
+        pending: args.get("pending").and_then(Value::as_bool) == Some(true),
+    })
+}
+
+/// Splits `rows` into those owed whole and the ids already delivered
+/// (each once, in first-seen order). `key` gives `(id, content)` as the
+/// agent reads it. Without a delivery every row is owed.
+pub fn split_owed<T>(
+    d: Option<&Delivery>,
+    rows: Vec<T>,
+    key: impl Fn(&T) -> (String, String),
+) -> (Vec<T>, Vec<String>) {
+    let Some(d) = d else {
+        return (rows, Vec::new());
+    };
+    let mut owed = Vec::with_capacity(rows.len());
+    let mut held: Vec<String> = Vec::new();
+    for row in rows {
+        let (id, content) = key(&row);
+        if d.ledger
+            .is_delivered(&d.scope, &delivery_key(&id, &content))
+        {
+            if !held.contains(&id) {
+                held.push(id);
+            }
+        } else {
+            owed.push(row);
+        }
+    }
+    (owed, held)
+}
+
+/// Records the `(id, content)` rows that actually went out whole.
+pub fn record_sent(d: Option<&Delivery>, sent: &[(String, String)]) {
+    let Some(d) = d else { return };
+    let keys: Vec<String> = sent.iter().map(|(id, c)| delivery_key(id, c)).collect();
+    d.ledger.record(
+        &d.scope,
+        Some(d.epoch),
+        d.request.as_deref(),
+        d.pending,
+        &keys,
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn row(id: &str, text: &str) -> (String, String) {
+        (id.to_string(), text.to_string())
+    }
+
+    fn args() -> Value {
+        json!({"session_id": "s1"})
+    }
+
+    #[test]
+    fn split_owed_sends_all_without_a_scope() {
+        let rows = vec![row("a", "x"), row("b", "y")];
+        let (owed, held) = split_owed(None, rows.clone(), |r| r.clone());
+        assert_eq!(owed, rows);
+        assert!(held.is_empty());
+    }
+
+    #[test]
+    fn split_owed_omits_a_row_already_recorded_this_epoch() {
+        let ledger = DeliveredLedger::new(8);
+        let a = args();
+        let d = delivery_from_args(&a, "ns", &ledger);
+        let rows = vec![row("a", "x")];
+        let (owed, held) = split_owed(d.as_ref(), rows.clone(), |r| r.clone());
+        assert_eq!(owed, rows);
+        assert!(held.is_empty());
+        record_sent(d.as_ref(), &rows);
+        let (owed, held) = split_owed(d.as_ref(), rows, |r| r.clone());
+        assert!(owed.is_empty());
+        assert_eq!(held, vec!["a".to_string()]);
+    }
+
+    #[test]
+    fn a_changed_text_is_owed_again() {
+        let ledger = DeliveredLedger::new(8);
+        let a = args();
+        let d = delivery_from_args(&a, "ns", &ledger);
+        record_sent(d.as_ref(), &[row("a", "x")]);
+        let (owed, held) = split_owed(d.as_ref(), vec![row("a", "x2")], |r| r.clone());
+        assert_eq!(owed, vec![row("a", "x2")]);
+        assert!(held.is_empty());
+    }
+
+    #[test]
+    fn delivery_from_args_is_none_when_stateless() {
+        let ledger = DeliveredLedger::new(8);
+        let a = json!({"session_id": "s1", "stateless": true});
+        assert!(delivery_from_args(&a, "ns", &ledger).is_none());
+        assert!(delivery_from_args(&json!({}), "ns", &ledger).is_none());
+        assert!(delivery_from_args(&args(), "ns", &ledger).is_some());
+    }
+}
