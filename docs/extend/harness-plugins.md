@@ -119,7 +119,7 @@ On OpenCode, the delta frame and each folded stub are messages built with the ho
 python -I scripts/measure/context_repeats.py 2026-12-10T00:00:00Z 2026-12-11T00:00:00Z path/to/session.jsonl
 ```
 
-The first two arguments are the start and end of the window (ISO timestamps), followed by one or more transcript files. Only the main chain is counted. A line counts as repeated when it is at least 20 characters and the session already received the identical line. Tokens are estimated at 2.24 characters per token. The table columns are `surface`, `n` (messages), `tokens`, `repeat` (tokens), `rep%`, and `tok/n`. Tests: `python -I -m unittest discover -s scripts/measure`.
+The first two arguments are the start and end of the window (ISO timestamps), followed by one or more transcript files. Only the main chain is counted. A line counts as repeated when it is at least 20 characters and the session already received the identical line. Tokens are estimated at 2.24 characters per token. Hook size is measured as the text itself, not `len(json.dumps(...))` as the older burn script did, so hook numbers run slightly lower than old runs (the earlier 820 tokens per tool call baseline came from the old scripts). First turn is the NeuroStrata text received before the session's first API call with usage inside the window; a window that starts mid-session measures its first in-window turn. Per session hour is the total tokens divided by the first-to-last in-window event span of each session, idle gaps included. The table columns are `surface`, `n` (messages), `tokens`, `repeat` (tokens), `rep%`, and `tok/n`. Tests: `python -I -m unittest discover -s scripts/measure`.
 
 ## Implementing a New Harness Adapter
 

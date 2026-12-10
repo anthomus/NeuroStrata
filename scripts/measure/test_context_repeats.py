@@ -36,6 +36,48 @@ class ContextRepeats(unittest.TestCase):
         self.assertEqual(r["rep"]["hook PostToolUse"], 2 * len(RULE))
         self.assertIn("hook PostToolUse", cr.render(r))
 
+    def test_mcp_reply_surface_first_turn_compact_and_hours(self):
+        line = "Governing memory: use one implementation per rule."
+        use = {"type": "assistant", "timestamp": "2026-12-10T10:00:01Z",
+               "message": {"id": "m0", "content": [
+                   {"type": "tool_use", "id": "t1",
+                    "name": "mcp__neurostrata__neurostrata_search_memory"}]}}
+
+        def result(ts, tid):
+            return {"type": "user", "timestamp": ts, "message": {"content": [
+                {"type": "tool_result", "tool_use_id": tid,
+                 "content": [{"type": "text", "text": line}]}]}}
+
+        def call(ts, mid, tid):
+            return {"type": "assistant", "timestamp": ts, "message": {
+                "id": mid, "usage": {"input_tokens": 100},
+                "content": [{"type": "tool_use", "id": tid,
+                             "name": "mcp__neurostrata__neurostrata_search_memory"}]}}
+
+        path = self.write([
+            hook("2026-12-10T10:00:00Z", RULE),
+            use,
+            result("2026-12-10T10:00:02Z", "t1"),
+            call("2026-12-10T10:30:00Z", "m1", "t2"),
+            result("2026-12-10T10:30:01Z", "t2"),
+            {"type": "system", "subtype": "compact_boundary",
+             "timestamp": "2026-12-10T11:00:00Z"},
+            hook("2026-12-10T11:00:01Z", RULE),
+            call("2026-12-10T11:00:02Z", "m2", "t3"),
+            result("2026-12-10T11:00:03Z", "t3"),
+        ])
+        r = cr.run("2026-12-10T00:00:00Z", "2026-12-11T00:00:00Z", [path])
+        s = "mcp search_memory"
+        self.assertEqual(r["count"][s], 3)
+        # second reply repeats; third follows compaction so it is not a repeat
+        self.assertEqual(r["rep"][s], len(line))
+        # the post-compact hook repeats nothing either
+        self.assertEqual(r["rep"]["hook PostToolUse"], 0)
+        # only the hook and first reply arrive before the first API call
+        self.assertEqual(r["first_turn"], len(RULE) + len(line))
+        self.assertAlmostEqual(r["hours"], 1 + 3 / 3600, places=6)
+        self.assertEqual(r["tools"], 3)
+
 
 if __name__ == "__main__":
     unittest.main()

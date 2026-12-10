@@ -7,6 +7,13 @@ received the identical line (stripped, >= 20 chars) on any NeuroStrata surface
 since the last /clear or compaction boundary. Surfaces: hook events, and the
 replies of mcp__neurostrata__* tools by tool name. Text is converted to tokens
 at the measured ~2.24 chars per token; API usage supplies context growth.
+
+Hook size is the text length of the hook content, not len(json.dumps(...)) as
+the older burn.py measured, so hook numbers run slightly lower than old runs.
+First turn: NeuroStrata text received before the session's first API call with
+usage inside the window (a mid-session window measures its first in-window
+turn). Per session hour: total tokens over the first-to-last in-window event
+span of each session, idle gaps included.
 """
 import collections
 import json
@@ -142,7 +149,7 @@ def render(r):
         f'tool calls {tools}   NeuroStrata text {T/CPT:,.0f} tok   repeated {R/CPT:,.0f} tok '
         f'({100*R/max(T,1):.0f}%)   per tool call {T/CPT/max(tools,1):.0f} tok',
         f'first turn {r["first_turn"]/CPT:,.0f} tok   per session hour '
-        f'{T/CPT/max(r["hours"],1e-9) if r["hours"] else 0:,.0f} tok   '
+        f'{T/CPT/max(r["hours"],1e-9):,.0f} tok   '
         f'sessions {r["sessions"]}   api calls {r["api_calls"]}',
     ]
     if r["growth"]:
