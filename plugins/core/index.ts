@@ -2331,11 +2331,31 @@ export interface SessionEventBody {
   excerpt?: string
   /** Only the daemon's recall epoch starts over; nothing else is applied. */
   recall_only?: boolean
+  /** A subagent of `session_id` whose own context was reset (an OpenCode
+   *  child session's compaction): only its scope starts over. */
+  agent_id?: string
+  /** Names the Golden Rules a start reply sends: they count as delivered
+   *  only once a later call settles it, after the start frame showed them. */
+  request_id?: string
+  /** The bytes of rule text the start frame has room for. */
+  rules_max_bytes?: number
 }
 
 /** A hook must finish within the harness budget even when the daemon hangs. */
 export const SESSION_EVENT_TIMEOUT_MS = 1500
 export const OWED_RULES_TIMEOUT_MS = 5000
+/**
+ * The most text one hook reply carries: Claude Code replaces a hook string
+ * over 10,000 characters with a 2,000-character preview. The daemon sends
+ * whole rules within what is left of it; the rest stay owed and go out whole
+ * with the next hook.
+ */
+export const HOOK_TEXT_MAX_CHARS = 9500
+/**
+ * The rule text a start report asks for. The start reply also carries the
+ * frame (at most 4,096 bytes) and the handoffs, within HOOK_TEXT_MAX_CHARS.
+ */
+export const START_RULES_MAX_BYTES = 4000
 /** Reports kept for a retry, oldest dropped first. */
 export const SESSION_EVENT_PENDING_MAX = 10
 /** A report older than this no longer describes the session; it is dropped. */
@@ -2390,6 +2410,8 @@ export interface SessionEventResult {
   golden_rules?: DeliveredRule[]
   /** Ids of rules the session's context already holds. */
   already_delivered?: string[]
+  /** Ids of rules owed that did not fit `rules_max_bytes`. */
+  left_out?: string[]
 }
 
 /**
@@ -2426,17 +2448,23 @@ function rememberStartHandoffs(
   if (text) startHandoffsToShow.set(body.session_id, text)
 }
 
+/** The rules a start reply sent, whole, and the request that sent them. */
+interface StartRules {
+  rules: DeliveredRule[]
+  request: string
+  /** Owed rules that did not fit: the next hook asks for them. */
+  leftOut: string[]
+}
+
 /** The rules a start reply owed, whole, by session id, until the start frame
  *  of that session renders them. The hook runner reports the start and builds
  *  the frame in one process. */
-const startRulesToShow = new Map<string, DeliveredRule[]>()
+const startRulesToShow = new Map<string, StartRules>()
 
 /** The rules this session's start owed, given once; undefined when the daemon
  *  sent none (an older daemon, or it was away): the frame then renders the
  *  session file's rules. */
-function takeStartRules(
-  sessionId: string | undefined
-): DeliveredRule[] | undefined {
+function takeStartRules(sessionId: string | undefined): StartRules | undefined {
   if (!sessionId) return undefined
   const rules = startRulesToShow.get(sessionId)
   startRulesToShow.delete(sessionId)
@@ -2602,6 +2630,31 @@ function pendingBody(e: PendingSessionEvent): SessionEventBody {
   return excerpt ? { ...e.body, excerpt } : e.body
 }
 
+function stringList(value: unknown): string[] {
+  return Array.isArray(value)
+    ? value.filter((v): v is string => typeof v === 'string')
+    : []
+}
+
+function deliveredRules(value: unknown): DeliveredRule[] {
+  return Array.isArray(value)
+    ? value.filter(
+        (r): r is DeliveredRule =>
+          typeof r === 'object' &&
+          r !== null &&
+          typeof (r as DeliveredRule).id === 'string' &&
+          typeof (r as DeliveredRule).content === 'string'
+      )
+    : []
+}
+
+/** What `/context/owed` answered: the rules sent now, whole, and the ids
+ *  still owed that did not fit. */
+export interface OwedRules {
+  rules: DeliveredRule[]
+  leftOut: string[]
+}
+
 export class NeuroStrataMCPClient {
   private readonly endpoint: string
   private readonly token: string | null
@@ -2700,15 +2753,22 @@ export class NeuroStrataMCPClient {
   }
 
   /**
-   * Asks the daemon which Golden Rules this session (and agent) is owed, and
-   * has it record them as sent. `null` when the daemon is away, older, or
-   * answers oddly: the caller then sends no rules block.
+   * Asks the daemon which Golden Rules this session (and agent) is owed,
+   * whole, within `max_bytes`. What it sends counts once a later call
+   * settles `request_id` (`settled`), so a reply that never reaches the agent
+   * leaves them owed. `null` when the daemon is away, older, answers oddly,
+   * or may not know yet that the context was emptied (a lifecycle report is
+   * queued or in flight): the caller then sends the frame's own rules.
    */
   async postOwedRules(body: {
     namespace: string
     session_id: string
     agent_id?: string
-  }): Promise<DeliveredRule[] | null> {
+    request_id: string
+    settled?: string[]
+    max_bytes: number
+  }): Promise<OwedRules | null> {
+    if (await this.recallEpochUnsure().catch(() => true)) return null
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(), OWED_RULES_TIMEOUT_MS)
     try {
@@ -2722,15 +2782,15 @@ export class NeuroStrataMCPClient {
         }
       )
       if (!response.ok) return null
-      const reply = (await response.json()) as { golden_rules?: unknown }
+      const reply = (await response.json()) as {
+        golden_rules?: unknown
+        left_out?: unknown
+      }
       if (!Array.isArray(reply?.golden_rules)) return null
-      return reply.golden_rules.filter(
-        (r): r is DeliveredRule =>
-          typeof r === 'object' &&
-          r !== null &&
-          typeof (r as DeliveredRule).id === 'string' &&
-          typeof (r as DeliveredRule).content === 'string'
-      )
+      return {
+        rules: deliveredRules(reply.golden_rules),
+        leftOut: stringList(reply.left_out)
+      }
     } catch {
       return null
     } finally {
@@ -2754,6 +2814,7 @@ export class NeuroStrataMCPClient {
       let handoffs: SessionHandoff[] | undefined
       let rules: DeliveredRule[] | undefined
       let held: string[] | undefined
+      let leftOut: string[] | undefined
       if (response.ok) {
         try {
           const reply = (await response.json()) as {
@@ -2761,6 +2822,7 @@ export class NeuroStrataMCPClient {
             handoffs?: unknown
             golden_rules?: unknown
             already_delivered?: unknown
+            left_out?: unknown
           }
           accepted = reply?.ok === true
           if (Array.isArray(reply?.handoffs))
@@ -2768,18 +2830,9 @@ export class NeuroStrataMCPClient {
               (h): h is SessionHandoff => typeof h === 'object' && h !== null
             )
           if (accepted && Array.isArray(reply?.golden_rules)) {
-            rules = reply.golden_rules.filter(
-              (r): r is DeliveredRule =>
-                typeof r === 'object' &&
-                r !== null &&
-                typeof (r as DeliveredRule).id === 'string' &&
-                typeof (r as DeliveredRule).content === 'string'
-            )
-            held = Array.isArray(reply.already_delivered)
-              ? reply.already_delivered.filter(
-                  (id): id is string => typeof id === 'string'
-                )
-              : []
+            rules = deliveredRules(reply.golden_rules)
+            held = stringList(reply.already_delivered)
+            leftOut = stringList(reply.left_out)
           }
         } catch {
           accepted = false
@@ -2789,7 +2842,9 @@ export class NeuroStrataMCPClient {
         ok: accepted,
         status: response.status,
         ...(handoffs ? { handoffs } : {}),
-        ...(rules ? { golden_rules: rules, already_delivered: held } : {})
+        ...(rules
+          ? { golden_rules: rules, already_delivered: held, left_out: leftOut }
+          : {})
       }
     } catch {
       return { ok: false, status: 0 }
@@ -5410,15 +5465,125 @@ function withWholeRules(frame: string, rules: DeliveredRule[]): string {
   const workingHeading = '[NeuroStrata Working Set]\n'
   const at = frame.indexOf(workingHeading)
   if (at < 0) return frame
-  const block =
-    '[NeuroStrata Golden Rules — ALWAYS ENFORCED]\n' +
+  return frame.slice(0, at) + wholeRulesBlock(rules) + frame.slice(at)
+}
+
+const WHOLE_RULES_HEADING = '[NeuroStrata Golden Rules — ALWAYS ENFORCED]\n'
+
+/** The rules section alone: what an unchanged cycle sends when rules are
+ *  owed (the frame itself went out before). */
+function wholeRulesBlock(rules: DeliveredRule[]): string {
+  return (
+    WHOLE_RULES_HEADING +
     rules
       .map(
         (r) =>
           `  - ${wsEscapeFrameToken(r.id)} | ${wsEscapeFrameToken(wsNormalizedText(r.content).trim())}\n`
       )
       .join('')
-  return frame.slice(0, at) + block + frame.slice(at)
+  )
+}
+
+/**
+ * Per context (a session, or one of its subagents), what its Golden Rules
+ * delivery needs between hooks, in `active_session.json` under
+ * `rule_delivery`: the requests whose rules a hook showed, settled with the
+ * next daemon call (only then do they count as delivered), and whether the
+ * context got every rule it was owed this epoch (`confirmed`). Never rule
+ * text: the daemon's ledger decides what is owed. A start or compaction that
+ * empties the context forgets the session's entries.
+ */
+interface RuleDelivery {
+  settle: string[]
+  confirmed: boolean
+  at: number
+}
+
+const RULE_DELIVERY_KEY = 'rule_delivery'
+const RULE_DELIVERY_MAX = 64
+const RULE_DELIVERY_SETTLE_MAX = 16
+
+function ruleDeliveryKey(sessionId: string, agentId?: string): string {
+  return `${sessionId}\u0000${agentId ?? ''}`
+}
+
+function ruleDeliveries(
+  current: Record<string, unknown> | null
+): Record<string, RuleDelivery> {
+  const out: Record<string, RuleDelivery> = {}
+  for (const [key, raw] of Object.entries(asRecord(current?.[RULE_DELIVERY_KEY]))) {
+    const rec = asRecord(raw)
+    out[key] = {
+      settle: stringList(rec.settle),
+      confirmed: rec.confirmed === true,
+      at: typeof rec.at === 'number' ? rec.at : 0
+    }
+  }
+  return out
+}
+
+/** This context's entry; a context with none is owed its rules. */
+function readRuleDelivery(
+  scope: WorkingSetScope,
+  agentId?: string
+): RuleDelivery {
+  let found: RuleDelivery | undefined
+  mutateSessionFileLocked(
+    scope.projectRoot,
+    sessionStatePath(scope.projectRoot),
+    (current) => {
+      found = ruleDeliveries(current)[ruleDeliveryKey(scope.sessionId, agentId)]
+      return undefined
+    }
+  )
+  return found ?? { settle: [], confirmed: false, at: 0 }
+}
+
+/**
+ * Updates this context's entry: drops the requests the daemon settled
+ * (`applied`), adds the one whose rules this hook shows (`shown`), and sets
+ * `confirmed`. Another hook's requests stay, so parallel hooks lose none.
+ */
+function updateRuleDelivery(
+  scope: WorkingSetScope,
+  agentId: string | undefined,
+  change: { applied: string[]; shown?: string; confirmed: boolean }
+): void {
+  const key = ruleDeliveryKey(scope.sessionId, agentId)
+  mutateSessionFileLocked(
+    scope.projectRoot,
+    sessionStatePath(scope.projectRoot),
+    (current) => {
+      const state = current ?? {}
+      const all = ruleDeliveries(current)
+      const settle = (all[key]?.settle ?? []).filter(
+        (r) => !change.applied.includes(r)
+      )
+      if (change.shown) settle.push(change.shown)
+      all[key] = {
+        settle: settle.slice(-RULE_DELIVERY_SETTLE_MAX),
+        confirmed: change.confirmed,
+        at: Date.now()
+      }
+      const kept = Object.entries(all)
+        .sort((a, b) => a[1].at - b[1].at)
+        .slice(-RULE_DELIVERY_MAX)
+      return { ...state, [RULE_DELIVERY_KEY]: Object.fromEntries(kept) }
+    }
+  )
+}
+
+/** Forgets the entries of `sessionId` and its subagents: their contexts
+ *  were emptied, and the daemon starts their scopes over. */
+function forgetRuleDeliveries(projectRoot: string, sessionId: string): void {
+  const prefix = ruleDeliveryKey(sessionId, '')
+  mutateSessionFileLocked(projectRoot, sessionStatePath(projectRoot), (current) => {
+    if (current === null || !(RULE_DELIVERY_KEY in current)) return undefined
+    const all = ruleDeliveries(current)
+    const kept = Object.entries(all).filter(([k]) => !k.startsWith(prefix))
+    if (kept.length === Object.keys(all).length) return undefined
+    return { ...current, [RULE_DELIVERY_KEY]: Object.fromEntries(kept) }
+  })
 }
 
 /** Render one bounded, marker-safe frame; state nodes are never demoted here. */
@@ -6789,15 +6954,17 @@ export async function runWorkingSetToolCycle(input: {
 
 /**
  * Decide what a hook appends for the working-set frame. Golden Rule text is
- * sent whole at session start (the rules the daemon named). On a changed
- * cycle the frame carries no rules except those the daemon says this session,
- * or `agentId`'s context, is owed now (`fetchOwedRules`), whole; with no
- * answer it carries none. An unchanged cycle sends nothing.
+ * sent whole at session start (the rules the daemon named). Later hooks ask
+ * the daemon what this session, or `agentId`'s context, is owed now
+ * (`fetchOwedRules`) on a changed cycle, and on any cycle while the context
+ * has shown rules to settle or has not got all its rules this epoch; the
+ * rules owed go out whole, within HOOK_TEXT_MAX_CHARS. An unchanged cycle
+ * with nothing owed makes no daemon call and sends nothing. With no daemon
+ * answer the frame carries its own rules, as before the daemon kept a
+ * ledger.
  *
  * It never throws: a Stop hook that fails blocks the turn end, so any error
- * at session start falls back to the cycle's own frame (its rules are the
- * start frame's file fallback); on a tool cycle it sends nothing, because
- * that frame's rules are shortened and the daemon owes them whole.
+ * falls back to the cycle's own frame, rules included.
  */
 export async function workingSetInjection(
   scope: WorkingSetScope,
@@ -6812,7 +6979,7 @@ export async function workingSetInjection(
   try {
     return await workingSetInjectionInner(scope, cycle, options)
   } catch {
-    const send = !!options?.sessionStart
+    const send = cycle.changed || !!options?.sessionStart
     return send && typeof cycle.frame === 'string' ? cycle.frame : ''
   }
 }
@@ -6831,7 +6998,6 @@ async function workingSetInjectionInner(
   if (!active) return ''
   const subagent = !!options?.subagent
   const sessionStart = !!options?.sessionStart
-  if (subagent && !sessionStart && !cycle.changed) return ''
   const state = await loadWorkingSet(active)
   const parent = wsActiveParent(active)
   const full = renderWorkingSetFrame(state, parent)
@@ -6843,7 +7009,7 @@ async function workingSetInjectionInner(
     const bare = renderWorkingSetFrame(state, parent, {
       omitGoldenRules: true
     }).text
-    return owed.length === 0 ? bare : withWholeRules(bare, owed)
+    return owed.rules.length === 0 ? bare : withWholeRules(bare, owed.rules)
   }
   const useCycle =
     typeof cycle.frame === 'string' &&
@@ -6852,36 +7018,82 @@ async function workingSetInjectionInner(
     typeof cycle.goldenFingerprint === 'string'
   const fullText = useCycle ? cycle.frame! : full.text
   const fullFingerprint = useCycle ? cycle.fingerprint! : full.fingerprint
+  const agentId = options?.agentId
   if (sessionStart) {
-    if (!subagent) await persistInjectionMarks(active, fullFingerprint, state)
+    if (!subagent) {
+      await persistInjectionMarks(active, fullFingerprint, state)
+      // The start frame shows the daemon's rules: settled with the next
+      // call. Without its answer it shows the frame's own rules; the next
+      // changed cycle asks the daemon.
+      updateRuleDelivery(
+        active,
+        undefined,
+        owed
+          ? {
+              applied: [],
+              ...(owed.rules.length > 0 ? { shown: owed.request } : {}),
+              confirmed: owed.leftOut.length === 0
+            }
+          : { applied: [], confirmed: true }
+      )
+    }
     return startFrame(fullText)
   }
-  if (!cycle.changed) return ''
-  // The start frame gave the session its rules, and they change only through
-  // the daemon: a changed cycle carries just what the daemon says is owed
-  // now, whole. No answer (daemon away, older, odd reply) sends no block.
-  const bare = renderWorkingSetFrame(state, parent, {
-    omitGoldenRules: true
-  }).text
-  const owedRules = await fetchOwedRules(active, options?.agentId)
-  return owedRules && owedRules.length > 0
-    ? withWholeRules(bare, owedRules)
-    : bare
+  const marker = readRuleDelivery(active, agentId)
+  if (!cycle.changed && marker.confirmed && marker.settle.length === 0)
+    return ''
+  const bare = cycle.changed
+    ? renderWorkingSetFrame(state, parent, { omitGoldenRules: true }).text
+    : ''
+  const requestId = randomUUID()
+  const answer = await fetchOwedRules(active, agentId, {
+    requestId,
+    settled: marker.settle,
+    maxBytes: Math.max(
+      0,
+      HOOK_TEXT_MAX_CHARS -
+        Buffer.byteLength(bare) -
+        Buffer.byteLength(WHOLE_RULES_HEADING)
+    )
+  })
+  if (answer === null) {
+    // No answer (daemon away, older, a store error), as before the daemon
+    // kept a ledger: a context not shown any rules this epoch (a fresh
+    // subagent, a lost start) gets the frame with its own rules, once; the
+    // others get the changed frame alone. The next changed cycle asks again.
+    if (marker.confirmed) return bare
+    updateRuleDelivery(active, agentId, { applied: [], confirmed: true })
+    return fullText
+  }
+  // Only the rules this reply shows are settled, with the next call.
+  updateRuleDelivery(active, agentId, {
+    applied: marker.settle,
+    ...(answer.rules.length > 0 ? { shown: requestId } : {}),
+    confirmed: answer.leftOut.length === 0
+  })
+  if (cycle.changed)
+    return answer.rules.length > 0 ? withWholeRules(bare, answer.rules) : bare
+  return answer.rules.length > 0 ? wholeRulesBlock(answer.rules) : ''
 }
 
 /**
  * The Golden Rules the daemon says this session (and `agentId`'s context)
- * is owed, whole, now recorded as sent; `null` when it gave no answer.
+ * is owed, whole, within `maxBytes`; they count once `settled` names
+ * `requestId` on a later call. `null` when it gave no answer.
  */
 export async function fetchOwedRules(
   scope: WorkingSetScope,
-  agentId?: string
-): Promise<DeliveredRule[] | null> {
+  agentId: string | undefined,
+  request: { requestId: string; settled: string[]; maxBytes: number }
+): Promise<OwedRules | null> {
   if (!mcpClient) return null
   return mcpClient.postOwedRules({
     namespace: scope.namespace,
     session_id: scope.sessionId,
-    ...(agentId ? { agent_id: agentId } : {})
+    ...(agentId ? { agent_id: agentId } : {}),
+    request_id: request.requestId,
+    ...(request.settled.length > 0 ? { settled: request.settled } : {}),
+    max_bytes: request.maxBytes
   })
 }
 
@@ -10391,10 +10603,10 @@ export async function writeSessionHandoff(
         folder: root,
         at: Date.now()
       })
-    // A PreCompact reply may carry golden_rules; they are not shown here (the
-    // daemon records them delivered after the compaction emptied the context)
-    // because SessionStart(compact) reports again and renders what it owes.
     if (kind === 'end') startRulesToShow.delete(body.session_id)
+    // A compaction empties the context: what it was shown is gone. The start
+    // after it, or the next tool hook, gets the rules again.
+    if (kind === 'compact') forgetRuleDeliveries(root, body.session_id)
     const transcript = asString(event.transcript_path ?? event.transcriptPath)
     const excerpt = lastAssistantExcerpt(transcript)
     if (excerpt) body.excerpt = excerpt
@@ -10409,10 +10621,15 @@ export async function writeSessionHandoff(
  * process builds next. Later tool hooks ask the daemon for what they owe.
  */
 function keepDeliveredRules(
-  sessionId: string,
+  body: SessionEventBody,
   result: SessionEventResult
 ): void {
-  startRulesToShow.set(sessionId, result.golden_rules ?? [])
+  if (!body.request_id) return
+  startRulesToShow.set(body.session_id, {
+    rules: result.golden_rules ?? [],
+    request: body.request_id,
+    leftOut: result.left_out ?? []
+  })
 }
 
 /**
@@ -10429,6 +10646,11 @@ export async function reportSessionStart(
     const root = effectiveProjectRoot(config as ResolvedConfig)
     const body = lifecycleBody(event, 'start', root)
     if (!body) return undefined
+    body.request_id = randomUUID()
+    body.rules_max_bytes = START_RULES_MAX_BYTES
+    // A start that empties the context: what its contexts were shown is
+    // gone, as the daemon starts their scopes over.
+    if (body.reason !== 'resume') forgetRuleDeliveries(root, body.session_id)
     const replaced = findReplacedSession(
       event,
       env,
@@ -10447,8 +10669,7 @@ export async function reportSessionStart(
         at: Date.now()
       })
     const result = await mcpClient.sendSessionEvent(body, root)
-    if (result.ok && result.golden_rules)
-      keepDeliveredRules(body.session_id, result)
+    if (result.ok && result.golden_rules) keepDeliveredRules(body, result)
     // The Claude pairing is kept until the daemon took the start, so a retry
     // still finds it.
     if (replaced && result.ok && replaced.map === 'ending_sessions')
@@ -10506,9 +10727,19 @@ export function openCodeSessionReport(
         ? { ...base, kind: 'compact', reason }
         : { ...base, kind: 'compact' }
       // Not ours (a child, another folder): only its recall epoch starts
-      // over, since its file touches were recorded under its own id.
-      if (elsewhere || notOurs.has(session))
-        return { ...report, recall_only: true }
+      // over. A child in this folder makes its calls as its top session's
+      // subagent ([callerSession]), so that is the scope reset.
+      if (elsewhere || notOurs.has(session)) {
+        const caller = callerSession(session)
+        return !elsewhere && caller.agentId
+          ? {
+              ...report,
+              session_id: caller.sessionId,
+              agent_id: caller.agentId,
+              recall_only: true
+            }
+          : { ...report, recall_only: true }
+      }
       return report
     }
     case 'session.deleted':
@@ -10546,8 +10777,10 @@ export async function watchOpenCodeSessions(
       sending = sending
         .then(async () => {
           const result = await client.sendSessionEvent(body, folder)
-          // After a compaction or an end the handoffs are history.
-          if (body.kind !== 'start') startHandoffsToShow.delete(body.session_id)
+          // After a compaction or an end the handoffs are history; a
+          // subagent's compaction leaves its top session's alone.
+          if (body.kind !== 'start' && !body.agent_id)
+            startHandoffsToShow.delete(body.session_id)
           rememberStartHandoffs(body, result)
         })
         .catch(() => undefined)

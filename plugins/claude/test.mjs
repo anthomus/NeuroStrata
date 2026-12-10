@@ -805,6 +805,14 @@ function writeClaudeWorkingSetParent(
   )
 }
 
+/** Changes the stored rule in place, keeping the rest of the session file. */
+function setStoredRule(root, rule) {
+  const file = join(root, '.NeuroStrata', 'active_session.json')
+  const session = JSON.parse(readFileSync(file, 'utf8'))
+  session.golden_rules = [rule]
+  writeFileSync(file, JSON.stringify(session))
+}
+
 function runClaudeReply(event, root) {
   const run = runFailingRunner(event, root)
   assert.equal(run.status, 0, run.stderr)
@@ -923,7 +931,10 @@ test('Golden Rules go out once at session start, not on tool calls', () => {
       compact.hookSpecificOutput.additionalContext,
       /claim before editing/
     )
-    writeClaudeWorkingSetParent(root, 'changed claude rule')
+    // The session file's rule changes in place (as a claim refresh does):
+    // with no daemon to ask, the context already shown its rules this epoch
+    // gets the frame alone.
+    setStoredRule(root, 'changed claude rule')
     const c = touch('t3', 'src/c.ts')
     assert.doesNotMatch(c.hookSpecificOutput.additionalContext, /changed claude rule/)
   } finally {
@@ -932,7 +943,7 @@ test('Golden Rules go out once at session start, not on tool calls', () => {
   }
 })
 
-test('a subagent PostToolUse is not sent a changed live rule without stored rules', () => {
+test('with no daemon a subagent gets the frame rules once, the main agent keeps its own', () => {
   const root = canonicalTempDir('ns-claude-gr-sub-')
   try {
     writeClaudeWorkingSetParent(root, 'claim before editing')
@@ -959,13 +970,15 @@ test('a subagent PostToolUse is not sent a changed live rule without stored rule
         },
         root
       )
-    writeClaudeWorkingSetParent(root, 'subagent-visible rule')
-    const sub = touch('s1', 'src/s.ts', {
-      agent_id: 'agent-1',
-      agent_type: 'general-purpose'
-    })
+    setStoredRule(root, 'subagent-visible rule')
+    const subTouch = (id, file) =>
+      touch(id, file, { agent_id: 'agent-1', agent_type: 'general-purpose' })
+    // A subagent has no start frame: it is never left without rules.
+    const sub = subTouch('s1', 'src/s.ts')
+    assert.match(sub.hookSpecificOutput.additionalContext, /subagent-visible rule/)
+    const again = subTouch('s2', 'src/s2.ts')
     assert.doesNotMatch(
-      sub.hookSpecificOutput.additionalContext,
+      again.hookSpecificOutput.additionalContext ?? '',
       /subagent-visible rule/
     )
     const main = touch('m1', 'src/m.ts')

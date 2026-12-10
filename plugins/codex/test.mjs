@@ -57,6 +57,15 @@ function writeCodexWorkingSetParent(root, goldenRule = 'claim before editing') {
   )
 }
 
+/** Changes the stored rule in place, keeping the rest of the session file
+ *  (its per-context rule delivery state too), as a claim refresh does. */
+function setStoredRule(root, rule) {
+  const file = join(root, '.NeuroStrata', 'active_session.json')
+  const session = JSON.parse(readFileSync(file, 'utf8'))
+  session.golden_rules = [rule]
+  writeFileSync(file, JSON.stringify(session))
+}
+
 function runCodexReply(event, root) {
   const env = { ...process.env }
   delete env.NEUROSTRATA_NAMESPACE
@@ -675,7 +684,7 @@ test('Golden Rules go out once at session start, not on tool calls', () => {
       session().hookSpecificOutput.additionalContext,
       /claim before editing/
     )
-    writeCodexWorkingSetParent(root, 'changed codex rule')
+    setStoredRule(root, 'changed codex rule')
     assert.doesNotMatch(
       touch('t3', 'src/c.ts').hookSpecificOutput.additionalContext,
       /changed codex rule/
@@ -686,7 +695,7 @@ test('Golden Rules go out once at session start, not on tool calls', () => {
   }
 })
 
-test('a Codex subagent is not sent a changed live rule without stored rules', () => {
+test('with no daemon a Codex subagent gets the frame rules once, the main agent keeps its own', () => {
   const root = canonicalTempDir('ns-codex-gr-sub-')
   try {
     writeCodexWorkingSetParent(root, 'claim before editing')
@@ -714,10 +723,13 @@ test('a Codex subagent is not sent a changed live rule without stored rules', ()
         },
         root
       ).reply
-    writeCodexWorkingSetParent(root, 'subagent-visible rule')
+    setStoredRule(root, 'subagent-visible rule')
+    // A subagent has no start frame: it is never left without rules.
     const sub = touch('s1', 'src/s.ts', { agent_id: 'agent-1' })
+    assert.match(sub.hookSpecificOutput.additionalContext, /subagent-visible rule/)
+    const again = touch('s2', 'src/s2.ts', { agent_id: 'agent-1' })
     assert.doesNotMatch(
-      sub.hookSpecificOutput.additionalContext,
+      again.hookSpecificOutput.additionalContext ?? '',
       /subagent-visible rule/
     )
     const main = touch('m1', 'src/m.ts')
@@ -764,7 +776,7 @@ test('working-set GC SessionStart UserPromptSubmit and Stop emit native shapes',
     ).reply
     assert.equal(repeat.hookSpecificOutput.additionalContext, undefined)
 
-    writeCodexWorkingSetParent(root, 'changed codex rule')
+    setStoredRule(root, 'changed codex rule')
     const prompt = runCodexReply(
       {
         hook_event_name: 'UserPromptSubmit',

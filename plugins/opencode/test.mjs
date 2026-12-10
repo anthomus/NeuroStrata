@@ -757,6 +757,15 @@ async function registerWorkingSetHooks(root) {
   return { sessionHooks, toolHooks }
 }
 
+/** Changes the stored rule in place, keeping the rest of the session file
+ *  (its per-context rule delivery state too), as a claim refresh does. */
+function setStoredRule(root, rule) {
+  const file = join(root, '.NeuroStrata', 'active_session.json')
+  const session = JSON.parse(readFileSync(file, 'utf8'))
+  session.golden_rules = [rule]
+  writeFileSync(file, JSON.stringify(session))
+}
+
 function writeOpenCodeWorkingSetParent(
   root,
   goldenRule = 'always claim first'
@@ -1009,7 +1018,7 @@ test('hook runner sends Golden Rules once per session start, not on every tool c
     assert.ok(!touch('t1', 'src/a.ts').includes('claim before editing'))
     assert.ok(!touch('t2', 'src/b.ts').includes('claim before editing'))
     assert.match(start(), /claim before editing/)
-    writeOpenCodeWorkingSetParent(root, 'changed opencode rule')
+    setStoredRule(root, 'changed opencode rule')
     assert.doesNotMatch(touch('t3', 'src/c.ts'), /changed opencode rule/)
   } finally {
     rmSync(root, { recursive: true, force: true })
@@ -1311,6 +1320,17 @@ test('opencode reports compaction and deletion of a session it did not see start
               type: 'session.compaction.ended',
               data: { sessionID: 'ses_r', reason: 'auto', location: here }
             },
+            // A subagent's child session compacts: its tool calls are keyed
+            // under its top session with the child as agent, so that scope
+            // is the one reset.
+            {
+              type: 'session.created',
+              data: { sessionID: 'ses_c', parentID: 'ses_r', location: here }
+            },
+            {
+              type: 'session.compaction.ended',
+              data: { sessionID: 'ses_c', location: here }
+            },
             // Another folder's session is still not ours: only its recall
             // epoch starts over.
             {
@@ -1321,18 +1341,20 @@ test('opencode reports compaction and deletion of a session it did not see start
           ])
       }
     })
-    await settle(daemon.reports, 3)
+    await settle(daemon.reports, 4)
     assert.deepEqual(
       daemon.reports.map((r) => [
         r.kind,
         r.session_id,
         r.reason,
-        r.recall_only
+        r.recall_only,
+        r.agent_id
       ]),
       [
-        ['compact', 'ses_r', 'auto', undefined],
-        ['compact', 'ses_x', undefined, true],
-        ['end', 'ses_r', 'deleted', undefined]
+        ['compact', 'ses_r', 'auto', undefined, undefined],
+        ['compact', 'ses_r', undefined, true, 'ses_c'],
+        ['compact', 'ses_x', undefined, true, undefined],
+        ['end', 'ses_r', 'deleted', undefined, undefined]
       ]
     )
   } finally {
