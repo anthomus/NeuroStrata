@@ -137,14 +137,17 @@ pub fn begin_recall_epoch(
 /// `golden_rules: [{id, content}]` (whole, never cut) and `already_delivered:
 /// [id]`. Nothing is added, nor recorded, for another kind, a report the
 /// daemon skipped or failed (its sender sends it again), or without a
-/// session: the plugin then renders as it did before.
+/// session: the plugin then renders as it did before. The rules come from
+/// `cache` (see [`current_golden_rules`]), the same ones `/context/owed` uses.
 pub async fn attach_golden_rules(
     reply: &mut Value,
     ev: &SessionEvent,
     store: &Arc<dyn VectorStore>,
     ledger: &crate::context::delivered::DeliveredLedger,
+    cache: &crate::context::owed::GoldenRuleCache,
 ) {
-    use crate::context::send_once::{delivery_from_args, record_sent, split_owed};
+    use crate::context::owed::{current_golden_rules, deliver_rules};
+    use crate::context::send_once::delivery_from_args;
     if !matches!(
         ev.kind,
         Some(SessionEventKind::Start | SessionEventKind::Compact)
@@ -160,18 +163,10 @@ pub async fn attach_golden_rules(
         return;
     }
     let namespace = crate::server::resolve_namespace(store, raw_ns).await;
-    let rules: Vec<(String, String)> = super::collect_golden_rules(store, &namespace, None)
-        .await
-        .into_iter()
-        .map(|r| (r.id, r.payload.content))
-        .collect();
+    let rules = current_golden_rules(store, cache, &namespace).await;
     let delivery = delivery_from_args(&json!({ "session_id": session }), &namespace, ledger);
-    let (owed, held) = split_owed(delivery.as_ref(), rules, |r| r.clone());
-    record_sent(delivery.as_ref(), &owed);
-    reply["golden_rules"] = json!(owed
-        .iter()
-        .map(|(id, content)| json!({ "id": id, "content": content }))
-        .collect::<Vec<_>>());
+    let (owed, held) = deliver_rules(delivery.as_ref(), rules);
+    reply["golden_rules"] = json!(owed);
     reply["already_delivered"] = json!(held);
 }
 
@@ -972,17 +967,18 @@ mod tests {
             .await
             .unwrap();
         let ledger = DeliveredLedger::default();
+        let cache = crate::context::owed::GoldenRuleCache::default();
         let report = |reason: &str| {
             let mut body = event("start", "ses-a", &f.root());
             body["reason"] = json!(reason);
             SessionEvent::from_json(&body)
         };
         let run = |ev: SessionEvent| {
-            let (store, ledger) = (f.store.clone(), &ledger);
+            let (store, ledger, cache) = (f.store.clone(), &ledger, &cache);
             async move {
                 begin_recall_epoch(&ev, NS, ledger);
                 let mut reply = handle_session_event_at(ev.clone(), store.clone(), NOW).await;
-                attach_golden_rules(&mut reply, &ev, &store, ledger).await;
+                attach_golden_rules(&mut reply, &ev, &store, ledger, cache).await;
                 reply
             }
         };
@@ -1005,6 +1001,7 @@ mod tests {
             &SessionEvent::from_json(&event("end", "ses-a", &f.root())),
             &f.store,
             &ledger,
+            &cache,
         )
         .await;
         assert!(end.get("golden_rules").is_none(), "{end}");

@@ -440,6 +440,8 @@ struct AppState {
     watch: Arc<crate::ingest_watch::IngestWatchService>,
     /// What a file touch has already sent each session, per epoch.
     delivered: crate::context::delivered::DeliveredLedger,
+    /// The current Golden Rules per namespace, served for a short TTL.
+    golden_rules: crate::context::owed::GoldenRuleCache,
 }
 
 #[derive(Deserialize)]
@@ -1460,6 +1462,7 @@ pub(crate) async fn start_daemon_on(
         operator_token: operator_token.clone(),
         watch: watch_service.clone(),
         delivered: crate::context::delivered::DeliveredLedger::default(),
+        golden_rules: crate::context::owed::GoldenRuleCache::default(),
     };
 
     // Start the watch service (load registry, canonicalize roots, activate notify watchers)
@@ -3114,6 +3117,7 @@ async fn handle_http_session_event(
             &event,
             &state.vector_store,
             &state.delivered,
+            &state.golden_rules,
         )
         .await;
         return (axum::http::StatusCode::OK, axum::Json(reply));
@@ -3128,6 +3132,7 @@ async fn handle_http_session_event(
         &event,
         &state.vector_store,
         &state.delivered,
+        &state.golden_rules,
     )
     .await;
     let status = axum::http::StatusCode::from_u16(crate::task::session_events::http_status(&reply))
@@ -3135,21 +3140,30 @@ async fn handle_http_session_event(
     (status, axum::Json(reply))
 }
 
-/// A tool hook asks which of the session's Golden Rules it still owes
-/// (see `context::owed`). Ledger only; a malformed body is a 400 and the
-/// plugin sends the rules whole.
+/// A tool hook asks which Golden Rules its session (and agent) is still owed
+/// (see `context::owed`): the namespace's current rules, whole, those the
+/// ledger has not recorded for the scope. A body without a tracked session is
+/// a 400 and the plugin sends no rules block.
 async fn handle_http_context_owed(
     State(state): State<AppState>,
     Json(req): Json<serde_json::Value>,
 ) -> impl axum::response::IntoResponse {
-    let valid_namespace = req
+    let namespace = req
         .get("namespace")
         .and_then(serde_json::Value::as_str)
-        .is_some_and(|ns| crate::server::check_namespace_arg(ns).is_ok());
-    let reply = if valid_namespace {
-        crate::context::owed::owed_rules(&req, &state.delivered)
-    } else {
-        Err("a valid namespace is required".to_string())
+        .filter(|ns| crate::server::check_namespace_arg(ns).is_ok());
+    let reply = match namespace {
+        Some(raw) => {
+            let namespace = crate::server::resolve_namespace(&state.vector_store, raw).await;
+            let rules = crate::context::owed::current_golden_rules(
+                &state.vector_store,
+                &state.golden_rules,
+                &namespace,
+            )
+            .await;
+            crate::context::owed::owed_reply(&req, &namespace, rules, &state.delivered)
+        }
+        None => Err("a valid namespace is required".to_string()),
     };
     match reply {
         Ok(body) => (axum::http::StatusCode::OK, axum::Json(body)),
@@ -5501,6 +5515,7 @@ mod tests {
             operator_token: "test-operator-token".to_string(),
             watch: watch_service,
             delivered: crate::context::delivered::DeliveredLedger::default(),
+            golden_rules: crate::context::owed::GoldenRuleCache::default(),
         }
     }
 

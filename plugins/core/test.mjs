@@ -11681,81 +11681,62 @@ describe('golden rules once per epoch: workingSetInjection', () => {
       advanceTurn: false
     })
 
-  /** A daemon stand-in for POST /context/owed backed by a real key set. */
-  const owedDaemon = async (status = 200, startRules = []) => {
+  const R1 = { id: 'r-1', content: 'Rule one: always claim first' }
+  const R2 = { id: 'r-2', content: 'Rule two: never skip the gate' }
+
+  /**
+   * A daemon stand-in: /session/event (start) and /context/owed both answer
+   * with the rules the scope has not been sent, from one real key set over
+   * the current rules (`setRules` changes them, like an edit in the store).
+   */
+  const owedDaemon = async ({ status = 200, rules = [R1, R2] } = {}) => {
+    let current = rules
     const held = new Map()
     const calls = []
+    const owedFor = (session, agent) => {
+      const key = `${session}|${agent ?? ''}`
+      const keys = held.get(key) ?? new Set()
+      held.set(key, keys)
+      const owed = current.filter((r) => !keys.has(`${r.id}\0${r.content}`))
+      for (const r of owed) keys.add(`${r.id}\0${r.content}`)
+      return {
+        golden_rules: owed,
+        already_delivered: current
+          .filter((r) => !owed.includes(r))
+          .map((r) => r.id)
+      }
+    }
     const server = http.createServer((req, res) => {
       let body = ''
       req.on('data', (c) => (body += c))
       req.on('end', () => {
-        if (req.url === '/session/event') {
-          // A start owes every rule its scope has not been sent.
-          const b = JSON.parse(body)
-          const keys = held.get(`${b.session_id}|`) ?? new Set()
-          held.set(`${b.session_id}|`, keys)
-          const owed = startRules.filter(
-            (r) => !keys.has(`${r.id}\0${r.content}`)
-          )
-          for (const r of owed) keys.add(`${r.id}\0${r.content}`)
-          res.writeHead(200, { 'Content-Type': 'application/json' })
-          res.end(
-            JSON.stringify({
-              ok: true,
-              did: [],
-              skipped: null,
-              golden_rules: owed,
-              already_delivered: []
-            })
-          )
-          return
+        const b = body ? JSON.parse(body) : {}
+        const reply = (code, value) => {
+          res.writeHead(code, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify(value))
         }
-        if (req.url !== '/context/owed' || status !== 200) {
-          res.writeHead(req.url === '/context/owed' ? status : 200, {
-            'Content-Type': 'application/json'
+        if (req.url === '/session/event')
+          return reply(200, {
+            ok: true,
+            did: [],
+            skipped: null,
+            ...(status === 200 && b.kind === 'start'
+              ? owedFor(b.session_id)
+              : {})
           })
-          res.end(JSON.stringify({ ok: true, did: [], skipped: null }))
-          return
-        }
-        const b = JSON.parse(body)
+        if (req.url !== '/context/owed') return reply(404, {})
         calls.push(b)
-        const scopeKey = `${b.session_id}|${b.agent_id ?? ''}`
-        const keys = held.get(scopeKey) ?? new Set()
-        held.set(scopeKey, keys)
-        const owed = []
-        for (const r of b.rules) {
-          const key = `${r.id}\0${r.content}`
-          if (!keys.has(key)) {
-            keys.add(key)
-            if (!owed.includes(r.id)) owed.push(r.id)
-          }
-        }
-        res.writeHead(200, { 'Content-Type': 'application/json' })
-        res.end(JSON.stringify({ owed, epoch: 1 }))
+        if (status !== 200) return reply(status, {})
+        reply(200, { ...owedFor(b.session_id, b.agent_id), epoch: 1 })
       })
     })
     await new Promise((done) => server.listen(0, '127.0.0.1', done))
     return {
       server,
       calls,
-      /** What a session start already recorded for a scope. */
-      seed: (session, rules, agent = '') =>
-        held.set(
-          `${session}|${agent}`,
-          new Set(rules.map((r) => `${r.id}\0${r.content}`))
-        ),
+      setRules: (next) => (current = next),
       endpoint: `http://127.0.0.1:${server.address().port}/mcp`
     }
-  }
-  const storeRules = (path, entries) => {
-    const parent = JSON.parse(readFileSync(path, 'utf8'))
-    parent.session_rules = Object.fromEntries(
-      Object.entries(entries).map(([sid, rules]) => [
-        sid,
-        { rules, at: Date.now() }
-      ])
-    )
-    writeFileSync(path, JSON.stringify(parent, null, 2))
   }
   const withDaemon = async (root, d) => {
     await lifecycleInitialize({
@@ -11767,23 +11748,42 @@ describe('golden rules once per epoch: workingSetInjection', () => {
       projectDir: root
     })
   }
-  const R1 = { id: 'r-1', content: 'Rule one: always claim first' }
-  const R2 = { id: 'r-2', content: 'Rule two: never skip the gate' }
+  const count = (text, needle) => text.split(needle).length - 1
+  // Each call touches something new, so the frame changes every cycle.
+  const changingCycle = (sc, id) =>
+    runWorkingSetToolCycle({
+      scope: sc,
+      eventId: id,
+      toolName: 'Read',
+      toolInput: { file_path: `src/${id}.ts` },
+      rawText: `${id}\n`,
+      outputIsText: true,
+      isError: false,
+      advanceTurn: false
+    })
 
-  it('golden: sends the rules once, then frames without them', async () => {
-    const { root, scope, path } = setup('ns-gr-once-')
+  it('golden: the start frame carries the rules once, tool cycles do not', async () => {
+    const { root, scope } = setup('ns-gr-once-')
     const d = await owedDaemon()
     try {
       await withDaemon(root, d)
-      storeRules(path, { [scope.sessionId]: [R1, R2] })
-      d.seed(scope.sessionId, [R1, R2])
       const mod = await import('./dist/index.js')
-      const b = await mod.workingSetInjection(scope, { changed: true })
-      assert.ok(!b.includes('Golden Rules'), b)
-      assert.ok(!b.includes('Rule one'), b)
-      assert.match(b, /\[NeuroStrata Working Set\]/)
+      await reportSessionStart({ session_id: scope.sessionId }, {})
+      const start = await mod.workingSetInjection(
+        scope,
+        { changed: true },
+        { sessionStart: true }
+      )
+      assert.equal(count(start, 'Rule one'), 1, start)
+      for (const id of ['c1', 'c2']) {
+        const text = await mod.workingSetInjection(
+          scope,
+          await changingCycle(scope, id)
+        )
+        assert.ok(!text.includes('Rule one'), text)
+        assert.match(text, /\[NeuroStrata Working Set\]/)
+      }
       assert.equal(await mod.workingSetInjection(scope, { changed: false }), '')
-      assert.equal(d.calls.length, 1, 'an unchanged cycle asks nothing')
     } finally {
       d.server.close()
       lifecycleReset()
@@ -11793,7 +11793,7 @@ describe('golden rules once per epoch: workingSetInjection', () => {
 
   it('golden: two sessions sharing one session file each get the rules once', async () => {
     const { root, scope } = setup('ns-gr-two-')
-    const d = await owedDaemon(200, [R1, R2])
+    const d = await owedDaemon()
     try {
       await withDaemon(root, d)
       const mod = await import('./dist/index.js')
@@ -11817,9 +11817,8 @@ describe('golden rules once per epoch: workingSetInjection', () => {
         for (const sc of sessions)
           text[sc.sessionId] += await mod.workingSetInjection(
             sc,
-            await toolCycle(sc, `t${i}-${sc.sessionId}`)
+            await changingCycle(sc, `t${i}-${sc.sessionId}`)
           )
-      const count = (t, needle) => t.split(needle).length - 1
       for (const sid of Object.keys(text)) {
         assert.equal(count(text[sid], 'Rule one'), 1, text[sid])
         assert.equal(count(text[sid], 'Rule two'), 1, text[sid])
@@ -11831,21 +11830,32 @@ describe('golden rules once per epoch: workingSetInjection', () => {
     }
   })
 
-  it('golden: when the owed call fails no rules block is sent', async () => {
-    const { root, scope, path } = setup('ns-gr-down-')
-    const d = await owedDaemon(503)
+  it('golden: no rules block when the owed call fails; the start frame still has the rules', async () => {
+    const { root, scope } = setup('ns-gr-down-')
+    const d = await owedDaemon({ status: 503 })
     try {
       await withDaemon(root, d)
-      storeRules(path, { [scope.sessionId]: [R1] })
       const mod = await import('./dist/index.js')
-      const noRules = async () =>
-        !(await mod.workingSetInjection(scope, { changed: true })).includes(
-          'always claim first'
+      const start = await mod.workingSetInjection(
+        scope,
+        { changed: true },
+        { sessionStart: true }
+      )
+      assert.match(start, /always claim first/)
+      const noRules = async (id) => {
+        const text = await mod.workingSetInjection(
+          scope,
+          await changingCycle(scope, id)
         )
-      assert.ok(await noRules())
+        assert.ok(!text.includes('always claim first'), text)
+        assert.match(text, /\[NeuroStrata Working Set\]/)
+      }
+      await noRules('c1')
       d.server.close()
-      assert.ok(await noRules())
-      const saved = JSON.parse(readFileSync(path, 'utf8')).working_set
+      await noRules('c2')
+      const saved = JSON.parse(
+        readFileSync(join(root, '.NeuroStrata', 'active_session.json'), 'utf8')
+      ).working_set
       assert.equal(saved.golden_injected_fingerprint, '0'.repeat(64))
     } finally {
       d.server.close()
@@ -11854,43 +11864,21 @@ describe('golden rules once per epoch: workingSetInjection', () => {
     }
   })
 
-  it('golden: no rules block is sent when no stored rules exist for the session', async () => {
-    const { root, scope } = setup('ns-gr-nostore-')
+  it('golden: a reworded rule is sent once more', async () => {
+    const { root, scope } = setup('ns-gr-reword-')
     const d = await owedDaemon()
     try {
       await withDaemon(root, d)
       const mod = await import('./dist/index.js')
-      const text = await mod.workingSetInjection(scope, { changed: true })
-      assert.ok(!text.includes('always claim first'), text)
-      assert.match(text, /\[NeuroStrata Working Set\]/)
-      assert.equal(d.calls.length, 0)
-    } finally {
-      d.server.close()
-      lifecycleReset()
-      rmSync(root, { recursive: true, force: true })
-    }
-  })
-
-  it('golden: a rule reworded mid-session is sent whole once', async () => {
-    const { root, scope, path } = setup('ns-gr-reword-')
-    const d = await owedDaemon()
-    try {
-      await withDaemon(root, d)
-      storeRules(path, { [scope.sessionId]: [R1] })
-      d.seed(scope.sessionId, [R1])
-      const mod = await import('./dist/index.js')
+      await reportSessionStart({ session_id: scope.sessionId }, {})
       const cycleText = async (id) =>
-        mod.workingSetInjection(scope, await toolCycle(scope, id))
-      assert.ok(!(await cycleText('c1')).includes('always claim first'))
-      // What a claim writes mid-session: the live rule list changes.
-      const parent = JSON.parse(readFileSync(path, 'utf8'))
-      parent.golden_rules = ['always claim first', 'never skip the gate']
-      writeFileSync(path, JSON.stringify(parent, null, 2))
+        mod.workingSetInjection(scope, await changingCycle(scope, id))
+      assert.ok(!(await cycleText('c1')).includes('Rule two'))
+      d.setRules([R1, { ...R2, content: 'Rule two v2: never skip the gate' }])
       const next = await cycleText('c2')
-      assert.match(next, /never skip the gate/)
-      const after = await cycleText('c3')
-      assert.ok(!after.includes('never skip the gate'), after)
-      assert.ok(!(await cycleText('c4')).includes('never skip the gate'))
+      assert.match(next, /Rule two v2: never skip the gate/)
+      assert.ok(!next.includes('Rule one'), next)
+      assert.ok(!(await cycleText('c3')).includes('Rule two v2'))
     } finally {
       d.server.close()
       lifecycleReset()
@@ -11899,26 +11887,20 @@ describe('golden rules once per epoch: workingSetInjection', () => {
   })
 
   it('golden: a subagent is owed the rules whole and the main agent keeps its own', async () => {
-    const { root, scope, path } = setup('ns-gr-subagent-')
+    const { root, scope } = setup('ns-gr-subagent-')
     const d = await owedDaemon()
     try {
       await withDaemon(root, d)
-      storeRules(path, { [scope.sessionId]: [R1] })
-      d.seed(scope.sessionId, [R1])
       const mod = await import('./dist/index.js')
-      const sub = await mod.workingSetInjection(
-        scope,
-        { changed: true },
-        { subagent: true, agentId: 'agent-7' }
-      )
-      assert.match(sub, /Rule one: always claim first/)
+      await reportSessionStart({ session_id: scope.sessionId }, {})
+      const sub = (id) =>
+        mod.workingSetInjection(scope, { changed: true }, {
+          subagent: true,
+          agentId: 'agent-7'
+        })
+      assert.match(await sub(), /Rule one: always claim first/)
       assert.equal(d.calls[0].agent_id, 'agent-7')
-      const again = await mod.workingSetInjection(
-        scope,
-        { changed: true },
-        { subagent: true, agentId: 'agent-7' }
-      )
-      assert.ok(!again.includes('Rule one'), again)
+      assert.ok(!(await sub()).includes('Rule one'))
       const main = await mod.workingSetInjection(scope, { changed: true })
       assert.ok(!main.includes('Rule one'), main)
     } finally {
@@ -11927,6 +11909,7 @@ describe('golden rules once per epoch: workingSetInjection', () => {
       rmSync(root, { recursive: true, force: true })
     }
   })
+
   it('golden: a subagent session start gets the rules and marks nothing', async () => {
     const { root, scope, path } = setup('ns-gr-substart-')
     try {
@@ -13013,13 +12996,6 @@ describe('session start, end and compaction reports', () => {
         const text = await frame(scope)
         assert.match(text, /whole text from the daemon/)
         assert.ok(!text.includes('always claim first'), text)
-        const kept = JSON.parse(
-          readFileSync(
-            join(root, '.NeuroStrata', 'active_session.json'),
-            'utf8'
-          )
-        )
-        assert.deepEqual(kept.session_rules['ses-s'].rules, [rule])
       } finally {
         d.server.close()
         lifecycleReset()
@@ -13027,23 +13003,17 @@ describe('session start, end and compaction reports', () => {
       }
     })
 
-    it('a resume that owes nothing shows no rules and keeps the stored ones', async () => {
+    it('a resume that owes nothing shows no rules', async () => {
       const { d, root, scope } = await frameAfterStart({
         golden_rules: [],
         already_delivered: ['r-1']
       })
       try {
-        const path = join(root, '.NeuroStrata', 'active_session.json')
-        const before = JSON.parse(readFileSync(path, 'utf8'))
-        before.session_rules = { 'ses-s': { rules: [rule], at: Date.now() } }
-        writeFileSync(path, JSON.stringify(before))
         await reportSessionStart({ session_id: 'ses-s', source: 'resume' }, {})
         const text = await frame(scope)
         assert.ok(!text.includes('always claim first'), text)
         assert.ok(!text.includes('Golden Rules'), text)
         assert.match(text, /\[NeuroStrata Working Set\]/)
-        const kept = JSON.parse(readFileSync(path, 'utf8'))
-        assert.deepEqual(kept.session_rules['ses-s'].rules, [rule])
       } finally {
         d.server.close()
         lifecycleReset()
@@ -13100,31 +13070,6 @@ describe('session start, end and compaction reports', () => {
         const text = await frame(scope)
         assert.match(text, /whole text from the daemon/)
         assert.ok(!text.includes('old state rule'), text)
-      } finally {
-        d.server.close()
-        lifecycleReset()
-        rmSync(root, { recursive: true, force: true })
-      }
-    })
-
-    it('forgets the stored rules when the session ends', async () => {
-      const { d, root } = await frameAfterStart({
-        golden_rules: [rule],
-        already_delivered: []
-      })
-      try {
-        await reportSessionStart({ session_id: 'ses-s', source: 'startup' }, {})
-        await writeSessionHandoff(
-          { hook_event_name: 'SessionEnd', session_id: 'ses-s' },
-          {}
-        )
-        const kept = JSON.parse(
-          readFileSync(
-            join(root, '.NeuroStrata', 'active_session.json'),
-            'utf8'
-          )
-        )
-        assert.equal(kept.session_rules['ses-s'], undefined)
       } finally {
         d.server.close()
         lifecycleReset()

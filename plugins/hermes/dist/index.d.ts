@@ -356,16 +356,15 @@ export declare class NeuroStrataMCPClient {
      */
     recallEpochUnsure(): Promise<boolean>;
     /**
-     * Asks the daemon which of `rules` this session (and agent) is still owed,
-     * and has it record them as sent. `null` when the daemon is away, older, or
-     * answers oddly: the caller then sends the rules whole.
+     * Asks the daemon which Golden Rules this session (and agent) is owed, and
+     * has it record them as sent. `null` when the daemon is away, older, or
+     * answers oddly: the caller then sends no rules block.
      */
     postOwedRules(body: {
         namespace: string;
         session_id: string;
         agent_id?: string;
-        rules: DeliveredRule[];
-    }): Promise<string[] | null>;
+    }): Promise<DeliveredRule[] | null>;
     private postSessionEventOnce;
     /**
      * Sends a lifecycle report after any earlier ones still pending for
@@ -800,12 +799,9 @@ export declare function runWorkingSetToolCycle(input: {
 /**
  * Decide what a hook appends for the working-set frame. Golden Rule text is
  * sent whole at session start (the rules the daemon named). On a changed
- * cycle the daemon says which of the session's stored rules this session, or
- * `agentId`'s context, is still owed (`fetchOwedRules`); only those go out,
- * whole. With no stored rules, or no answer from the daemon, no rules block
- * goes out: the start frame gave them and they change only through the
- * daemon. A change to the live rule list since the session last got it goes
- * out once in the frame. An unchanged cycle sends nothing.
+ * cycle the frame carries no rules except those the daemon says this session,
+ * or `agentId`'s context, is owed now (`fetchOwedRules`), whole; with no
+ * answer it carries none. An unchanged cycle sends nothing.
  *
  * It never throws: a Stop hook that fails blocks the turn end, so any error
  * falls back to the cycle's own frame, rules included.
@@ -821,10 +817,10 @@ export declare function workingSetInjection(scope: WorkingSetScope, cycle: {
     agentId?: string;
 }): Promise<string>;
 /**
- * Ids of the `rules` the daemon says this session (and agent) is owed, and
- * has now recorded as sent; `null` when it could not be asked.
+ * The Golden Rules the daemon says this session (and `agentId`'s context)
+ * is owed, whole, now recorded as sent; `null` when it gave no answer.
  */
-export declare function fetchOwedRules(scope: WorkingSetScope, rules: DeliveredRule[], agentId?: string): Promise<string[] | null>;
+export declare function fetchOwedRules(scope: WorkingSetScope, agentId?: string): Promise<DeliveredRule[] | null>;
 export declare function isReadOnlyInspectionTool(name: string): boolean;
 export declare function isSubagentTool(name: string): boolean;
 export declare function isCodeExecTool(name: string): boolean;

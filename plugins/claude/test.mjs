@@ -1712,22 +1712,16 @@ test('the daemon decides which sessions and subagents are owed the Golden Rules'
         res.writeHead(200, { 'Content-Type': 'application/json' })
         res.end(JSON.stringify(value))
       }
-      if (req.url === '/session/event') {
+      const owedNow = () => {
         const owed = keys.has(rule.id) ? [] : [rule]
         keys.add(rule.id)
-        return reply({
-          ok: true,
-          did: [],
-          skipped: null,
-          golden_rules: owed,
-          already_delivered: []
-        })
+        return { golden_rules: owed, already_delivered: [] }
       }
+      if (req.url === '/session/event')
+        return reply({ ok: true, did: [], skipped: null, ...owedNow() })
       if (req.url === '/context/owed') {
         owedBodies.push(b)
-        const owed = b.rules.filter((r) => !keys.has(r.id)).map((r) => r.id)
-        for (const id of owed) keys.add(id)
-        return reply({ owed, epoch: 1 })
+        return reply({ ...owedNow(), epoch: 1 })
       }
       res.writeHead(503)
       res.end()
@@ -1774,7 +1768,7 @@ test('the daemon decides which sessions and subagents are owed the Golden Rules'
     assert.equal(count(sub1), 1, sub1)
     assert.equal(count(sub2), 0, sub2)
     assert.ok(owedBodies.some((b) => b.agent_id === 'agent-9'))
-    assert.ok(owedBodies.every((b) => b.rules[0].id === 'r-1'))
+    assert.ok(owedBodies.every((b) => b.rules === undefined))
   } finally {
     server.closeAllConnections?.()
     server.close()

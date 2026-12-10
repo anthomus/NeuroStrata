@@ -2668,16 +2668,15 @@ export class NeuroStrataMCPClient {
   }
 
   /**
-   * Asks the daemon which of `rules` this session (and agent) is still owed,
-   * and has it record them as sent. `null` when the daemon is away, older, or
-   * answers oddly: the caller then sends the rules whole.
+   * Asks the daemon which Golden Rules this session (and agent) is owed, and
+   * has it record them as sent. `null` when the daemon is away, older, or
+   * answers oddly: the caller then sends no rules block.
    */
   async postOwedRules(body: {
     namespace: string
     session_id: string
     agent_id?: string
-    rules: DeliveredRule[]
-  }): Promise<string[] | null> {
+  }): Promise<DeliveredRule[] | null> {
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(), OWED_RULES_TIMEOUT_MS)
     try {
@@ -2691,9 +2690,15 @@ export class NeuroStrataMCPClient {
         }
       )
       if (!response.ok) return null
-      const reply = (await response.json()) as { owed?: unknown }
-      if (!Array.isArray(reply?.owed)) return null
-      return reply.owed.filter((id): id is string => typeof id === 'string')
+      const reply = (await response.json()) as { golden_rules?: unknown }
+      if (!Array.isArray(reply?.golden_rules)) return null
+      return reply.golden_rules.filter(
+        (r): r is DeliveredRule =>
+          typeof r === 'object' &&
+          r !== null &&
+          typeof (r as DeliveredRule).id === 'string' &&
+          typeof (r as DeliveredRule).content === 'string'
+      )
     } catch {
       return null
     } finally {
@@ -6754,12 +6759,9 @@ export async function runWorkingSetToolCycle(input: {
 /**
  * Decide what a hook appends for the working-set frame. Golden Rule text is
  * sent whole at session start (the rules the daemon named). On a changed
- * cycle the daemon says which of the session's stored rules this session, or
- * `agentId`'s context, is still owed (`fetchOwedRules`); only those go out,
- * whole. With no stored rules, or no answer from the daemon, no rules block
- * goes out: the start frame gave them and they change only through the
- * daemon. A change to the live rule list since the session last got it goes
- * out once in the frame. An unchanged cycle sends nothing.
+ * cycle the frame carries no rules except those the daemon says this session,
+ * or `agentId`'s context, is owed now (`fetchOwedRules`), whole; with no
+ * answer it carries none. An unchanged cycle sends nothing.
  *
  * It never throws: a Stop hook that fails blocks the turn end, so any error
  * falls back to the cycle's own frame, rules included.
@@ -6810,7 +6812,6 @@ async function workingSetInjectionInner(
     }).text
     return owed.length === 0 ? bare : withWholeRules(bare, owed)
   }
-  // Send the cycle's own frame only whole: its fingerprint is the one marked.
   const useCycle =
     typeof cycle.frame === 'string' &&
     cycle.frame !== '' &&
@@ -6818,96 +6819,36 @@ async function workingSetInjectionInner(
     typeof cycle.goldenFingerprint === 'string'
   const fullText = useCycle ? cycle.frame! : full.text
   const fullFingerprint = useCycle ? cycle.fingerprint! : full.fingerprint
-  const golden = useCycle ? cycle.goldenFingerprint! : full.goldenFingerprint
   if (sessionStart) {
-    if (!subagent) {
-      await persistInjectionMarks(active, fullFingerprint, state)
-      markSessionRulesLive(active, golden)
-    }
+    if (!subagent) await persistInjectionMarks(active, fullFingerprint, state)
     return startFrame(fullText)
   }
   if (!cycle.changed) return ''
-  // The start frame already gave this session its rules, and they change
-  // only through the daemon: with no stored rules or no answer, no rules
-  // block goes out.
+  // The start frame gave the session its rules, and they change only through
+  // the daemon: a changed cycle carries just what the daemon says is owed
+  // now, whole. No answer (daemon away, older, odd reply) sends no block.
   const bare = renderWorkingSetFrame(state, parent, {
     omitGoldenRules: true
   }).text
-  const entry = readSessionRulesEntry(active.projectRoot, active.sessionId)
-  if (!entry || entry.rules.length === 0) return bare
-  // The live rule list holds no whole text to key on, so a change to it since
-  // the session was last given it goes out once in the frame; `live` is the
-  // fingerprint of the live rules the session last got. A subagent shares
-  // the session's entry: only the main agent marks it.
-  if (entry.live !== undefined && entry.live !== golden) {
-    if (!subagent) markSessionRulesLive(active, golden)
-    return fullText
-  }
-  if (entry.live === undefined && !subagent) markSessionRulesLive(active, golden)
-  const ids = await fetchOwedRules(active, entry.rules, options?.agentId)
-  if (ids === null) return bare
-  const owedRules = entry.rules.filter((r) => ids.includes(r.id))
-  return owedRules.length === 0 ? bare : withWholeRules(bare, owedRules)
-}
-
-interface SessionRulesView {
-  rules: DeliveredRule[]
-  live?: string
-}
-
-/** The session's stored rules (from its start reply) and the live-rules
- *  fingerprint it was last given; undefined when none were stored. */
-function readSessionRulesEntry(
-  root: string,
-  sessionId: string
-): SessionRulesView | undefined {
-  const entry = asRecord(
-    asRecord(readLifecycleState(root)?.session_rules)[sessionId]
-  )
-  if (!Array.isArray(entry.rules)) return undefined
-  return {
-    rules: entry.rules.filter(
-      (r): r is DeliveredRule =>
-        typeof r?.id === 'string' && typeof r?.content === 'string'
-    ),
-    ...(typeof entry.live === 'string' ? { live: entry.live } : {})
-  }
-}
-
-/** Records the live-rules fingerprint this session has been given. */
-function markSessionRulesLive(scope: WorkingSetScope, live: string): void {
-  try {
-    const entry = asRecord(
-      asRecord(readLifecycleState(scope.projectRoot)?.session_rules)[
-        scope.sessionId
-      ]
-    )
-    if (!Array.isArray(entry.rules)) return
-    writeLifecycleEntry(scope.projectRoot, 'session_rules', scope.sessionId, {
-      rules: entry.rules as DeliveredRule[],
-      at: typeof entry.at === 'number' ? entry.at : Date.now(),
-      live
-    })
-  } catch {
-    // Only narrows a later duplicate; the daemon's ledger still decides.
-  }
+  const owedRules = await fetchOwedRules(active, options?.agentId)
+  return owedRules && owedRules.length > 0
+    ? withWholeRules(bare, owedRules)
+    : bare
 }
 
 /**
- * Ids of the `rules` the daemon says this session (and agent) is owed, and
- * has now recorded as sent; `null` when it could not be asked.
+ * The Golden Rules the daemon says this session (and `agentId`'s context)
+ * is owed, whole, now recorded as sent; `null` when it gave no answer.
  */
 export async function fetchOwedRules(
   scope: WorkingSetScope,
-  rules: DeliveredRule[],
   agentId?: string
-): Promise<string[] | null> {
+): Promise<DeliveredRule[] | null> {
   if (!mcpClient) return null
   return mcpClient.postOwedRules({
     namespace: scope.namespace,
     session_id: scope.sessionId,
-    ...(agentId ? { agent_id: agentId } : {}),
-    rules
+    ...(agentId ? { agent_id: agentId } : {})
   })
 }
 
@@ -10302,18 +10243,6 @@ function lifecycleBody(
   return body
 }
 
-/** The Golden Rules a session's context holds, as the daemon delivered them
- *  (whole): what the tool hooks ask the daemon about. */
-const SESSION_RULES_MAX_ENTRIES = 20
-const SESSION_RULES_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000
-
-interface SessionRulesEntry {
-  rules: DeliveredRule[]
-  at: number
-  /** Fingerprint of the live rules this session was last given. */
-  live?: string
-}
-
 interface EndingSession {
   session_id: string
   folder: string
@@ -10392,32 +10321,13 @@ function writeLifecycleEntry(
   root: string,
   map: string,
   key: string,
-  entry: EndingSession | SessionRulesEntry | null
+  entry: EndingSession | null
 ): void {
   mutateSessionFileLocked(root, sessionStatePath(root), (current) => {
     const state = current ?? {}
     const entries = { ...asRecord(state[map]) }
     if (entry === null) delete entries[key]
     else entries[key] = entry
-    // Delivered-rule copies belong to sessions that end without a report.
-    if (map === 'session_rules')
-      for (const [id, e] of Object.entries(entries))
-        if (
-          typeof asRecord(e).at === 'number' &&
-          Date.now() - (asRecord(e).at as number) > SESSION_RULES_MAX_AGE_MS
-        )
-          delete entries[id]
-    if (map === 'session_rules') {
-      const newest = Object.entries(entries)
-        .sort(
-          (a, b) =>
-            ((asRecord(b[1]).at as number) ?? 0) -
-            ((asRecord(a[1]).at as number) ?? 0)
-        )
-        .slice(0, SESSION_RULES_MAX_ENTRIES)
-      for (const id of Object.keys(entries))
-        if (!newest.some(([keep]) => keep === id)) delete entries[id]
-    }
     return { ...state, [map]: entries }
   })
 }
@@ -10449,10 +10359,7 @@ export async function writeSessionHandoff(
     // A PreCompact reply may carry golden_rules; they are not shown here (the
     // daemon records them delivered after the compaction emptied the context)
     // because SessionStart(compact) reports again and renders what it owes.
-    if (kind === 'end') {
-      startRulesToShow.delete(body.session_id)
-      writeLifecycleEntry(root, 'session_rules', body.session_id, null)
-    }
+    if (kind === 'end') startRulesToShow.delete(body.session_id)
     const transcript = asString(event.transcript_path ?? event.transcriptPath)
     const excerpt = lastAssistantExcerpt(transcript)
     if (excerpt) body.excerpt = excerpt
@@ -10463,37 +10370,14 @@ export async function writeSessionHandoff(
 }
 
 /**
- * Remembers the rules a start reply delivered: for the start frame in this
- * process, and in the session state file (`session_rules`, keyed by session)
- * for the hooks that follow. A resume's reply names the rules the context
- * already holds (`already_delivered`); their stored text stays.
+ * Remembers the rules a start reply delivered, for the start frame this
+ * process builds next. Later tool hooks ask the daemon for what they owe.
  */
 function keepDeliveredRules(
-  root: string,
   sessionId: string,
   result: SessionEventResult
 ): void {
-  const owed = result.golden_rules ?? []
-  startRulesToShow.set(sessionId, owed)
-  try {
-    const held = new Set(result.already_delivered ?? [])
-    const previous = asRecord(
-      asRecord(readLifecycleState(root)?.session_rules)[sessionId]
-    )
-    const kept = (Array.isArray(previous.rules) ? previous.rules : []).filter(
-      (r): r is DeliveredRule =>
-        typeof r?.id === 'string' &&
-        typeof r?.content === 'string' &&
-        held.has(r.id) &&
-        !owed.some((o) => o.id === r.id)
-    )
-    writeLifecycleEntry(root, 'session_rules', sessionId, {
-      rules: [...owed, ...kept],
-      at: Date.now()
-    })
-  } catch {
-    // The stored copy only serves later hooks; the start frame has its own.
-  }
+  startRulesToShow.set(sessionId, result.golden_rules ?? [])
 }
 
 /**
@@ -10529,7 +10413,7 @@ export async function reportSessionStart(
       })
     const result = await mcpClient.sendSessionEvent(body, root)
     if (result.ok && result.golden_rules)
-      keepDeliveredRules(root, body.session_id, result)
+      keepDeliveredRules(body.session_id, result)
     // The Claude pairing is kept until the daemon took the start, so a retry
     // still finds it.
     if (replaced && result.ok && replaced.map === 'ending_sessions')
