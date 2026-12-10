@@ -20,7 +20,7 @@ pub struct Delivery<'a> {
     pub pending: bool,
 }
 
-fn text_arg<'v>(args: &'v Value, key: &str) -> Option<&'v str> {
+pub(crate) fn text_arg<'v>(args: &'v Value, key: &str) -> Option<&'v str> {
     args.get(key)
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
@@ -154,6 +154,25 @@ mod tests {
         let (owed, held) = split_owed(d.as_ref(), vec![row("a", "x2")], |r| r.clone());
         assert_eq!(owed, vec![row("a", "x2")]);
         assert!(held.is_empty());
+    }
+
+    #[test]
+    fn settled_and_forgotten_requests_reach_the_ledger_through_the_arguments() {
+        let ledger = DeliveredLedger::new(8);
+        let sent = [row("a", "x")];
+        let first = json!({"session_id": "s1", "request_id": "r1", "pending": true});
+        let d = delivery_from_args(&first, "ns", &ledger);
+        record_sent(d.as_ref(), &sent);
+        let held = |d: &Option<Delivery>| split_owed(d.as_ref(), sent.to_vec(), |r| r.clone()).1;
+        // A pending record does not count until settled.
+        assert!(held(&d).is_empty());
+        let settle = json!({"session_id": "s1", "settled": ["r1"]});
+        let d = delivery_from_args(&settle, "ns", &ledger);
+        assert_eq!(held(&d), vec!["a".to_string()]);
+        // Giving the request back (string form) drops what it recorded.
+        let forget = json!({"session_id": "s1", "forget_request": "r1"});
+        let d = delivery_from_args(&forget, "ns", &ledger);
+        assert!(held(&d).is_empty());
     }
 
     #[test]

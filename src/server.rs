@@ -3204,6 +3204,14 @@ async fn file_touch_plan(
     use crate::graph_read::memories_for_file::{
         not_shown_entry, split_whole_within, DEFAULT_LIMIT, DEFAULT_MEMORY_TYPES,
     };
+    // The id and the text the agent reads: what the ledger keys on, for the
+    // split, the delivery_key field and the record alike.
+    let row_key = |row: &Value| {
+        (
+            row["id"].as_str().unwrap_or_default().to_string(),
+            row["content"].as_str().unwrap_or_default().to_string(),
+        )
+    };
     let refuse = |error: String| serde_json::json!({"ok": false, "error": error}).to_string();
     let namespace = arguments
         .get("namespace")
@@ -3216,12 +3224,7 @@ async fn file_touch_plan(
     // reads, and is remembered as, the stored one.
     let resolved_namespace = resolve_namespace(store, namespace).await;
     let namespace = resolved_namespace.as_str();
-    let text_arg = |key: &str| {
-        arguments
-            .get(key)
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-    };
+    let text_arg = |key: &str| crate::context::send_once::text_arg(arguments, key);
     let pending = arguments.get("pending").and_then(Value::as_bool) == Some(true);
     // A pending touch holds its memories back from other touches; without a
     // request id nothing could ever settle or give it back, so it would
@@ -3315,22 +3318,15 @@ async fn file_touch_plan(
                 // later (deprecated) sends the memory again.
                 let presented: Vec<Value> =
                     retrieval.hits.iter().map(presented_memory_value).collect();
-                let (owed, held) = split_owed(delivery.as_ref(), presented, |row| {
-                    (
-                        row["id"].as_str().unwrap_or_default().to_string(),
-                        row["content"].as_str().unwrap_or_default().to_string(),
-                    )
-                });
+                let (owed, held) = split_owed(delivery.as_ref(), presented, row_key);
                 for id in held {
                     if !already_delivered.contains(&id) {
                         already_delivered.push(id);
                     }
                 }
                 for mut row in owed {
-                    let key = delivery_key(
-                        row["id"].as_str().unwrap_or_default(),
-                        row["content"].as_str().unwrap_or_default(),
-                    );
+                    let (id, content) = row_key(&row);
+                    let key = delivery_key(&id, &content);
                     row["delivery_key"] = serde_json::json!(key);
                     rows.push(row);
                 }
@@ -3398,10 +3394,7 @@ async fn file_touch_plan(
     let file_of = |row: &Value| owner[row["id"].as_str().unwrap_or_default()];
     let mut sent: Vec<(String, String)> = Vec::new();
     for row in whole {
-        sent.push((
-            row["id"].as_str().unwrap_or_default().to_string(),
-            row["content"].as_str().unwrap_or_default().to_string(),
-        ));
+        sent.push(row_key(&row));
         let entry = &mut files[file_of(&row)];
         if let Some(memories) = entry["memories"].as_array_mut() {
             memories.push(row);
@@ -3436,8 +3429,8 @@ async fn file_touch_plan(
     // so a reply that never arrived is not recorded. A call the guard may
     // still deny (pending) holds its keys back from suppressing other calls
     // until it is settled; it always has a request id (checked above).
+    record_sent(delivery.as_ref(), &sent);
     if delivery.is_some() {
-        record_sent(delivery.as_ref(), &sent);
         reply["already_delivered"] = serde_json::json!(already_delivered);
     }
     reply.to_string()
