@@ -1682,6 +1682,8 @@ const SESSION_SCOPED_TOOLS = [
  */
 const SESSION_STAMPED_TOOLS = [
     'neurostrata_task_claim',
+    'neurostrata_task_create',
+    'neurostrata_task_get',
     'neurostrata_task_update',
     'neurostrata_task_complete',
     'neurostrata_get_snapshot',
@@ -1735,6 +1737,31 @@ export function addSessionWorktree(toolName, args, projectDir) {
         asString(args.cwd))
         return false;
     args.worktree = projectDir;
+    return true;
+}
+/**
+ * Calls whose replies leave out what the session already holds. A harness
+ * that cannot tell a subagent's call from its parent's (no `agent_id`) marks
+ * them stateless, so the rules and memories come back whole.
+ */
+const DELIVERY_SCOPED_TOOLS = [
+    'neurostrata_task_claim',
+    'neurostrata_task_create',
+    'neurostrata_task_get'
+];
+/**
+ * Marks a claim, create or get call `stateless: true`: the daemon keeps no
+ * delivery scope for it and sends everything. Changes `args` in place; true
+ * when it did.
+ */
+export function withoutDeliveryScope(toolName, args) {
+    if (args === null || typeof args !== 'object' || Array.isArray(args))
+        return false;
+    if (!DELIVERY_SCOPED_TOOLS.includes(canonicalToolName(toolName)))
+        return false;
+    if (args.stateless === true)
+        return false;
+    args.stateless = true;
     return true;
 }
 /**
@@ -8975,6 +9002,8 @@ function createHermesShim() {
         const name = toolName(input);
         const args = firstRecord(input?.input, input?.args);
         addSessionWorktree(name, args, sessionProjectDir);
+        // No agent id here: a subagent would share its parent's delivery scope.
+        withoutDeliveryScope(name, args);
         // Only a host-provided event id names this session: a tool's
         // caller-supplied session_id argument must never repoint the
         // working-set scope (#517).
@@ -9120,7 +9149,9 @@ function createHermesShim() {
                 };
             }
         }
-        const scoped = addSessionWorktree(name, toolInput, sessionProjectDir ?? asString(event.cwd) ?? process.cwd());
+        const worktreeAdded = addSessionWorktree(name, toolInput, sessionProjectDir ?? asString(event.cwd) ?? process.cwd());
+        // No agent id here: a subagent would share its parent's delivery scope.
+        const scoped = withoutDeliveryScope(name, toolInput) || worktreeAdded;
         return {
             hookSpecificOutput: {
                 hookEventName: 'PreToolUse',

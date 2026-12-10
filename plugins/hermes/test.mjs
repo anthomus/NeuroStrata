@@ -647,7 +647,32 @@ test('claim scope: the runner passes the session folder as worktree on task_clai
     tool_name: 'neurostrata_task_claim',
     tool_input: { id: 'example-project-1', project_root: '/own' }
   })
-  assert.equal(kept.hookSpecificOutput.updatedInput, undefined)
+  // The worktree stays the caller's own; only the delivery scope is dropped.
+  assert.equal(kept.hookSpecificOutput.updatedInput.project_root, '/own')
+  assert.equal(kept.hookSpecificOutput.updatedInput.worktree, undefined)
+})
+
+test('a subagent claim without an agent id gets the rules whole', async () => {
+  const mod = await import('./dist/index.js')
+  for (const tool of [
+    'neurostrata_task_claim',
+    'neurostrata_task_create',
+    'neurostrata_task_get'
+  ]) {
+    const out = await mod.default.handleHookEvent({
+      hook_event_name: 'PreToolUse',
+      tool_name: tool,
+      session_id: 'parent-session',
+      tool_input: { id: 'example-project-1', session_id: 'parent-session' }
+    })
+    assert.equal(out.hookSpecificOutput.updatedInput.stateless, true, tool)
+  }
+  const other = await mod.default.handleHookEvent({
+    hook_event_name: 'PreToolUse',
+    tool_name: 'neurostrata_task_update',
+    tool_input: { id: 'example-project-1', project_root: '/own' }
+  })
+  assert.equal(other.hookSpecificOutput.updatedInput, undefined)
 })
 
 // Code-scanning polynomial-redos regression (alerts 25-27): quote stripping

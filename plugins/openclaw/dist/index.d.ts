@@ -188,6 +188,12 @@ export declare function isSessionScopedTool(toolName: string): boolean;
  */
 export declare function addSessionWorktree(toolName: string, args: Record<string, unknown>, projectDir: string | undefined): boolean;
 /**
+ * Marks a claim, create or get call `stateless: true`: the daemon keeps no
+ * delivery scope for it and sends everything. Changes `args` in place; true
+ * when it did.
+ */
+export declare function withoutDeliveryScope(toolName: string, args: Record<string, unknown>): boolean;
+/**
  * Stamp the harness's own session id on every task-scoped call and graph-first
  * lookup (#433 point 2). A claim records the id, an update carries it even when
  * the agent passed none (a holderless update becomes the caller's claim), a

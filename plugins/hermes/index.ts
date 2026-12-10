@@ -4,6 +4,7 @@ import * as hermesPath from 'node:path'
 import {
   NeuroStrataMCPClient,
   addSessionWorktree,
+  withoutDeliveryScope,
   canonicalToolName,
   currentSessionEpoch,
   detectTaskIntentsLocal,
@@ -462,6 +463,8 @@ function createHermesShim() {
     const name = toolName(input)
     const args = firstRecord(input?.input, input?.args)
     addSessionWorktree(name, args, sessionProjectDir)
+    // No agent id here: a subagent would share its parent's delivery scope.
+    withoutDeliveryScope(name, args)
     // Only a host-provided event id names this session: a tool's
     // caller-supplied session_id argument must never repoint the
     // working-set scope (#517).
@@ -637,11 +640,13 @@ function createHermesShim() {
         }
       }
     }
-    const scoped = addSessionWorktree(
+    const worktreeAdded = addSessionWorktree(
       name,
       toolInput,
       sessionProjectDir ?? asString(event.cwd) ?? process.cwd()
     )
+    // No agent id here: a subagent would share its parent's delivery scope.
+    const scoped = withoutDeliveryScope(name, toolInput) || worktreeAdded
     return {
       hookSpecificOutput: {
         hookEventName: 'PreToolUse',

@@ -1879,12 +1879,17 @@ async fn _with_watch(
                                 arguments,
                                 emb.clone(),
                                 store.clone(),
+                                &delivered,
                             )
                             .await;
                         }
                         "neurostrata_task_claim" => {
-                            result_text =
-                                crate::task::handle_task_claim(arguments, store.clone()).await;
+                            result_text = crate::task::handle_task_claim(
+                                arguments,
+                                store.clone(),
+                                &delivered,
+                            )
+                            .await;
                         }
                         "neurostrata_task_update" => {
                             result_text = crate::task::handle_task_update(
@@ -20381,6 +20386,7 @@ mod tests {
                 serde_json::json!({ "namespace": "ns", "title": "a task" }),
                 emb.clone(),
                 store.clone(),
+                &crate::context::delivered::DeliveredLedger::default(),
             )
             .await,
         )
@@ -20395,6 +20401,7 @@ mod tests {
                 "project_root": repo.to_string_lossy(),
             }),
             store.clone(),
+            &crate::context::delivered::DeliveredLedger::default(),
         )
         .await;
         let parsed: Value = serde_json::from_str(&reply).expect("claim json");
@@ -23209,6 +23216,7 @@ mod tests {
             serde_json::json!({ "namespace": "probe", "title": "the work" }),
             Arc::new(StubEmbedder),
             store.clone(),
+            &crate::context::delivered::DeliveredLedger::default(),
         )
         .await;
         let created: Value = serde_json::from_str(&created).expect("create replies with json");
@@ -23216,6 +23224,7 @@ mod tests {
         crate::task::handle_task_claim(
             serde_json::json!({ "namespace": "probe", "id": id, "assignee": "agent-a" }),
             store.clone(),
+            &crate::context::delivered::DeliveredLedger::default(),
         )
         .await;
 
@@ -27922,6 +27931,7 @@ mod tests {
             serde_json::json!({ "namespace": "probe", "title": "the work" }),
             Arc::new(StubEmbedder),
             store.clone(),
+            &crate::context::delivered::DeliveredLedger::default(),
         )
         .await;
         let created: Value = serde_json::from_str(&created).expect("create replies with json");
@@ -28607,6 +28617,7 @@ mod tests {
             serde_json::json!({ "namespace": "probe", "title": "the work" }),
             Arc::new(StubEmbedder),
             store.clone(),
+            &crate::context::delivered::DeliveredLedger::default(),
         )
         .await;
         let created: Value = serde_json::from_str(&created).expect("create replies with json");
@@ -28619,6 +28630,7 @@ mod tests {
                 "session_id": "ses_a"
             }),
             store.clone(),
+            &crate::context::delivered::DeliveredLedger::default(),
         )
         .await;
         assert!(claimed.contains("in_progress"), "claim failed: {}", claimed);
@@ -28795,6 +28807,7 @@ mod tests {
                 serde_json::json!({ "namespace": "probe", "title": "the work" }),
                 Arc::new(StubEmbedder),
                 store.clone(),
+                &crate::context::delivered::DeliveredLedger::default(),
             )
             .await;
             let created: Value = serde_json::from_str(&created).expect("json");
@@ -28808,6 +28821,7 @@ mod tests {
                     "worktree": worktree.path().to_string_lossy(),
                 }),
                 store.clone(),
+                &crate::context::delivered::DeliveredLedger::default(),
             )
             .await;
             assert!(claimed.contains("in_progress"), "claim failed: {claimed}");
@@ -28910,6 +28924,7 @@ mod tests {
             serde_json::json!({ "namespace": "probe", "title": "the work" }),
             Arc::new(StubEmbedder),
             store.clone(),
+            &crate::context::delivered::DeliveredLedger::default(),
         )
         .await;
         let created: Value = serde_json::from_str(&created).expect("create replies with json");
@@ -28923,6 +28938,7 @@ mod tests {
                         "namespace": "probe", "id": id, "assignee": session, "session_id": session
                     }),
                     store,
+                    &crate::context::delivered::DeliveredLedger::default(),
                 )
                 .await
             }
@@ -28975,6 +28991,7 @@ mod tests {
             serde_json::json!({ "namespace": "probe", "title": "the work" }),
             Arc::new(StubEmbedder),
             store.clone(),
+            &crate::context::delivered::DeliveredLedger::default(),
         )
         .await;
         let created: Value = serde_json::from_str(&created).expect("create replies with json");
@@ -28984,6 +29001,7 @@ mod tests {
                 "namespace": "probe", "id": id, "assignee": "ses_b", "session_id": "ses_b"
             }),
             store.clone(),
+            &crate::context::delivered::DeliveredLedger::default(),
         )
         .await;
         assert!(claimed.contains("in_progress"), "claim failed: {claimed}");

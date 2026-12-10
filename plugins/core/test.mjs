@@ -192,6 +192,7 @@ import {
   addSessionWorktree,
   isSessionScopedTool,
   stampHarnessSessionId,
+  withoutDeliveryScope,
   WORKING_SET_MAX_FRAME_BYTES,
   WORKING_SET_MAX_IDLE_TURNS,
   WORKING_SET_STUB_MAX_BYTES,
@@ -1073,6 +1074,30 @@ describe('claim scope from a linked worktree', () => {
       false
     )
     assert.deepEqual(other, {})
+  })
+
+  it('task_create and task_get calls carry the session id', () => {
+    for (const tool of ['neurostrata_task_create', 'neurostrata_task_get']) {
+      const args = {}
+      assert.equal(stampHarnessSessionId(tool, args, 'host-s1'), true, tool)
+      assert.equal(args.session_id, 'host-s1', tool)
+    }
+  })
+
+  it('withoutDeliveryScope marks only claim, create and get stateless', () => {
+    for (const tool of [
+      'neurostrata_task_claim',
+      'mcp__neurostrata__neurostrata_task_create',
+      'neurostrata_task_get'
+    ]) {
+      const args = { session_id: 's1' }
+      assert.equal(withoutDeliveryScope(tool, args), true, tool)
+      assert.equal(args.stateless, true, tool)
+      assert.equal(withoutDeliveryScope(tool, args), false, tool)
+    }
+    const update = {}
+    assert.equal(withoutDeliveryScope('neurostrata_task_update', update), false)
+    assert.deepEqual(update, {})
   })
 
   it('the Claude PreToolUse reply carries the worktree in updatedInput', async () => {
@@ -12607,7 +12632,10 @@ describe("task claims carry the harness's own session id", () => {
         { namespace: 'NeuroStrata', title: 't' },
         'claude-ses-1'
       )
-      assert.equal(create.hookSpecificOutput.updatedInput.session_id, undefined)
+      assert.equal(
+        create.hookSpecificOutput.updatedInput.session_id,
+        'claude-ses-1'
+      )
       const noSession = await preToolUse(
         'mcp__neurostrata__neurostrata_task_claim',
         claimArgs()
@@ -12657,7 +12685,16 @@ describe("task claims carry the harness's own session id", () => {
         { namespace: 'NeuroStrata', title: 't' },
         'agent-x'
       )
-      assert.equal(create.hookSpecificOutput.updatedInput.agent_id, undefined)
+      assert.equal(create.hookSpecificOutput.updatedInput.agent_id, 'agent-x')
+      const unstamped = await subagent(
+        'mcp__neurostrata__neurostrata_add_memory',
+        { namespace: 'NeuroStrata', content: 't' },
+        'agent-x'
+      )
+      assert.equal(
+        unstamped.hookSpecificOutput.updatedInput?.agent_id,
+        undefined
+      )
     } finally {
       resetClientForTesting()
     }

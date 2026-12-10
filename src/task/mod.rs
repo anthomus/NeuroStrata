@@ -5018,6 +5018,95 @@ pub async fn build_task_graph_context(
     (auto_retrieved_context, subagent_prompt)
 }
 
+/// Send-once for the graph context of a claim or create: a memory the
+/// session's context already holds this epoch is named in `already_delivered`
+/// instead of sent again. Golden Rules are keyed on the same whole text the
+/// session hooks record (`current_golden_rules`) and, when owed, go out whole,
+/// never as a snippet. A failed rule read sends the context as built.
+async fn send_owed_context(
+    mut context: Value,
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+    delivery: Option<&crate::context::send_once::Delivery<'_>>,
+) -> Value {
+    use crate::context::send_once::{record_sent, split_owed};
+    let Some(d) = delivery else {
+        return context;
+    };
+    let row_id = |r: &Value| {
+        r.get("id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string()
+    };
+    let snippet = |r: &Value| {
+        r.get("snippet")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string()
+    };
+    let mut sent: Vec<(String, String)> = Vec::new();
+    let mut held: Vec<String> = Vec::new();
+    let mut held_items: Vec<String> = Vec::new();
+    let rules: Option<HashMap<String, String>> = crate::context::owed::current_golden_rules(
+        store,
+        &crate::context::owed::GoldenRuleCache::default(),
+        namespace,
+    )
+    .await
+    .ok()
+    .map(|r| r.into_iter().collect());
+    let list = |context: &mut Value, key: &str| -> Vec<Value> {
+        match context.get_mut(key).map(Value::take) {
+            Some(Value::Array(rows)) => rows,
+            _ => Vec::new(),
+        }
+    };
+    if let Some(rules) = rules {
+        let entries = list(&mut context, "golden_rules");
+        let (mut owed, h) = split_owed(Some(d), entries, |r| {
+            let id = row_id(r);
+            let content = rules.get(&id).cloned().unwrap_or_else(|| snippet(r));
+            (id, content)
+        });
+        for entry in owed.iter_mut() {
+            let id = row_id(entry);
+            if let Some(content) = rules.get(&id) {
+                let metadata = entry.get("metadata").cloned().unwrap_or(Value::Null);
+                entry["snippet"] =
+                    json!(crate::rdf::provenance::decorate_content(content, &metadata));
+                sent.push((id, content.clone()));
+            } else {
+                sent.push((id, snippet(entry)));
+            }
+        }
+        held = h;
+        context["golden_rules"] = Value::Array(owed);
+    }
+    let items = list(&mut context, "items");
+    let (owed_items, h) = split_owed(Some(d), items, |r| (row_id(r), snippet(r)));
+    held_items.extend(h);
+    sent.extend(owed_items.iter().map(|r| (row_id(r), snippet(r))));
+    // These two lists repeat rows of `items`.
+    for key in ["normative_memories", "structural_anchors"] {
+        let rows = list(&mut context, key);
+        let kept: Vec<Value> = rows
+            .into_iter()
+            .filter(|r| !held_items.contains(&row_id(r)))
+            .collect();
+        context[key] = Value::Array(kept);
+    }
+    context["items"] = Value::Array(owed_items);
+    record_sent(Some(d), &sent);
+    for id in held_items {
+        if !held.contains(&id) {
+            held.push(id);
+        }
+    }
+    context["already_delivered"] = json!(held);
+    context
+}
+
 /// The memory lists in `auto_retrieved_context` whose rows carry each memory's
 /// full metadata. `normative_memories` and `structural_anchors` repeat rows
 /// of `items`.
@@ -5939,6 +6028,7 @@ pub async fn handle_task_create(
     args: Value,
     emb: Arc<dyn Embedder>,
     store: Arc<dyn VectorStore>,
+    delivered: &crate::context::delivered::DeliveredLedger,
 ) -> String {
     let namespace = match required_str(&args, "namespace") {
         Ok(n) => n,
@@ -6098,6 +6188,10 @@ pub async fn handle_task_create(
             let vector = emb.embed(&payload.content).await.unwrap_or_default();
             let (hits_json, subagent_prompt) =
                 build_task_graph_context(&store, &namespace, &id, &vector, &payload).await;
+            let delivery =
+                crate::context::send_once::delivery_from_args(&args, &namespace, delivered);
+            let hits_json =
+                send_owed_context(hits_json, &store, &namespace, delivery.as_ref()).await;
             // Re-read the freshest row under the task claim lock so a
             // concurrent create/update cannot be overwritten mid-context-build.
             let claim_mutex = claim_lock(&id);
@@ -6987,7 +7081,11 @@ pub(crate) fn caller_session_id(supplied: Option<&str>) -> Option<String> {
         .map(str::to_string)
 }
 
-pub async fn handle_task_claim(args: Value, store: Arc<dyn VectorStore>) -> String {
+pub async fn handle_task_claim(
+    args: Value,
+    store: Arc<dyn VectorStore>,
+    delivered: &crate::context::delivered::DeliveredLedger,
+) -> String {
     let id = match required_str(&args, "id") {
         Ok(v) => v.to_string(),
         Err(e) => return e,
@@ -7209,6 +7307,8 @@ pub async fn handle_task_claim(args: Value, store: Arc<dyn VectorStore>) -> Stri
 
     let (hits_json, subagent_prompt) =
         build_task_graph_context(&store, &namespace, &id, &vector, &task.payload).await;
+    let delivery = crate::context::send_once::delivery_from_args(&args, &namespace, delivered);
+    let hits_json = send_owed_context(hits_json, &store, &namespace, delivery.as_ref()).await;
     {
         let obj = task_obj_mut(&mut task.payload);
         obj.insert(
@@ -13288,6 +13388,13 @@ mod tests {
         store
     }
 
+    fn spawn_claim(args: Value, store: Arc<dyn VectorStore>) -> tokio::task::JoinHandle<String> {
+        tokio::spawn(async move {
+            let ledger = crate::context::delivered::DeliveredLedger::default();
+            handle_task_claim(args, store, &ledger).await
+        })
+    }
+
     fn emb() -> Arc<dyn Embedder> {
         Arc::new(StubEmbedder)
     }
@@ -14304,7 +14411,13 @@ exit 0
         priority: i64,
     ) -> String {
         let args = json!({ "namespace": namespace, "title": title, "priority": priority });
-        let reply = handle_task_create(args, emb(), store.clone()).await;
+        let reply = handle_task_create(
+            args,
+            emb(),
+            store.clone(),
+            &crate::context::delivered::DeliveredLedger::default(),
+        )
+        .await;
         let parsed: Value = serde_json::from_str(&reply)
             .unwrap_or_else(|e| panic!("create failed: {} -- {}", reply, e));
         parsed["id"].as_str().expect("id").to_string()
@@ -14470,8 +14583,16 @@ exit 0
         let create_reply = |args: Value| {
             let store = store.clone();
             async move {
-                serde_json::from_str::<Value>(&handle_task_create(args, emb(), store).await)
-                    .unwrap()
+                serde_json::from_str::<Value>(
+                    &handle_task_create(
+                        args,
+                        emb(),
+                        store,
+                        &crate::context::delivered::DeliveredLedger::default(),
+                    )
+                    .await,
+                )
+                .unwrap()
             }
         };
         let created = create_reply(json!({
@@ -14509,7 +14630,15 @@ exit 0
                 if let Some(m) = include_metadata {
                     args["include_metadata"] = json!(m);
                 }
-                serde_json::from_str::<Value>(&handle_task_claim(args, store).await).unwrap()
+                serde_json::from_str::<Value>(
+                    &handle_task_claim(
+                        args,
+                        store,
+                        &crate::context::delivered::DeliveredLedger::default(),
+                    )
+                    .await,
+                )
+                .unwrap()
             }
         };
         let release = || {
@@ -15875,6 +16004,7 @@ exit 0
             json!({ "namespace": "NewProj", "title": "first" }),
             emb(),
             store.clone(),
+            &crate::context::delivered::DeliveredLedger::default(),
         )
         .await;
         assert!(
@@ -15905,6 +16035,7 @@ exit 0
             }),
             emb(),
             store.clone(),
+            &crate::context::delivered::DeliveredLedger::default(),
         )
         .await;
         assert!(
@@ -15953,6 +16084,7 @@ exit 0
             json!({ "namespace": "MyProj", "title": "subtask", "parent_id": parent }),
             emb(),
             store.clone(),
+            &crate::context::delivered::DeliveredLedger::default(),
         )
         .await;
         let child: Value = serde_json::from_str(&reply).expect("json reply");
@@ -15991,6 +16123,7 @@ exit 0
             }),
             emb(),
             store.clone(),
+            &crate::context::delivered::DeliveredLedger::default(),
         )
         .await;
         let child: Value = serde_json::from_str(&reply).expect("json reply");
@@ -16852,6 +16985,7 @@ exit 0
                 "session_id": "sess-rename"
             }),
             store.clone(),
+            &crate::context::delivered::DeliveredLedger::default(),
         )
         .await;
 
@@ -16921,6 +17055,7 @@ exit 0
             json!({ "namespace": "MyProj", "title": too_long }),
             emb(),
             store.clone(),
+            &crate::context::delivered::DeliveredLedger::default(),
         )
         .await;
         assert!(reply.contains("the maximum is"), "{}", reply);
@@ -16988,7 +17123,7 @@ exit 0
 
             let reply = handle_task_claim(
                 json!({ "namespace": "MyProj", "id": id, "assignee": "agent-a", "session_id": "ses_a" }),
-                store.clone(),
+                store.clone(), &crate::context::delivered::DeliveredLedger::default(),
             )
             .await;
             assert!(reply.contains("\"status\": \"in_progress\""), "{}", reply);
@@ -17049,6 +17184,7 @@ exit 0
                 "session_id": "ses_mcp"
             }),
             store.clone(),
+            &crate::context::delivered::DeliveredLedger::default(),
         )
         .await;
         std::env::remove_var("NEUROSTRATA_PROJECT_ROOT");
@@ -17152,7 +17288,12 @@ exit 0
                 if let (Some(args), Some(extra)) = (args.as_object_mut(), extra.as_object()) {
                     args.extend(extra.clone());
                 }
-                let reply = handle_task_claim(args, store).await;
+                let reply = handle_task_claim(
+                    args,
+                    store,
+                    &crate::context::delivered::DeliveredLedger::default(),
+                )
+                .await;
                 assert!(reply.contains("\"status\": \"in_progress\""), "{}", reply);
             }
         };
@@ -17238,6 +17379,7 @@ exit 0
                 "project_root": linked.to_string_lossy(),
             }),
             store.clone(),
+            &crate::context::delivered::DeliveredLedger::default(),
         )
         .await;
         std::env::remove_var("NEUROSTRATA_PROJECT_ROOT");
@@ -17617,6 +17759,7 @@ exit 0
                 "worktree": home.to_string_lossy(),
             }),
             store.clone(),
+            &crate::context::delivered::DeliveredLedger::default(),
         )
         .await;
         std::env::remove_var("NEUROSTRATA_PROJECT_ROOT");
@@ -17677,6 +17820,7 @@ exit 0
                 "cwd": dir_b.path().to_string_lossy().to_string(),
             }),
             store.clone(),
+            &crate::context::delivered::DeliveredLedger::default(),
         )
         .await;
 
@@ -17734,6 +17878,7 @@ exit 0
                 "cwd": nested_cwd.to_string_lossy().to_string(),
             }),
             store.clone(),
+            &crate::context::delivered::DeliveredLedger::default(),
         )
         .await;
         let root_session = wt_dir
@@ -17820,6 +17965,7 @@ exit 0
             }),
             emb(),
             store.clone(),
+            &crate::context::delivered::DeliveredLedger::default(),
         )
         .await;
         let secret_create: Value = serde_json::from_str(&reply).expect(&reply);
@@ -17843,6 +17989,7 @@ exit 0
             }),
             emb(),
             store.clone(),
+            &crate::context::delivered::DeliveredLedger::default(),
         )
         .await;
         let parsed: Value = serde_json::from_str(&reply).expect("json reply");
@@ -17863,6 +18010,7 @@ exit 0
             json!({ "namespace": "MyProj", "title": near_limit }),
             emb(),
             store.clone(),
+            &crate::context::delivered::DeliveredLedger::default(),
         )
         .await;
         let parsed: Value = serde_json::from_str(&reply).expect(&reply);
@@ -17874,6 +18022,7 @@ exit 0
             json!({ "namespace": "MyProj", "title": over_limit }),
             emb(),
             store.clone(),
+            &crate::context::delivered::DeliveredLedger::default(),
         )
         .await;
         assert!(reply.contains("ERROR"), "{reply}");
@@ -18264,14 +18413,14 @@ exit 0
 
         let first = handle_task_claim(
             json!({ "namespace": "MyProj", "id": id, "assignee": "agent-a", "session_id": "ses_a" }),
-            store.clone(),
+            store.clone(), &crate::context::delivered::DeliveredLedger::default(),
         )
         .await;
         assert!(first.contains("\"status\": \"in_progress\""), "{}", first);
 
         let second = handle_task_claim(
             json!({ "namespace": "MyProj", "id": id, "assignee": "agent-b", "session_id": "ses_b" }),
-            store.clone(),
+            store.clone(), &crate::context::delivered::DeliveredLedger::default(),
         )
         .await;
         assert!(second.starts_with("ERROR: task"), "{}", second);
@@ -18292,14 +18441,14 @@ exit 0
         let store: Arc<dyn VectorStore> = Arc::new(SlowGetStore {
             inner: real.clone(),
         });
-        let a = tokio::spawn(handle_task_claim(
+        let a = spawn_claim(
             json!({ "namespace": "MyProj", "id": id, "assignee": "agent-a", "session_id": "ses_a" }),
             store.clone(),
-        ));
-        let b = tokio::spawn(handle_task_claim(
+        );
+        let b = spawn_claim(
             json!({ "namespace": "MyProj", "id": id, "assignee": "agent-b", "session_id": "ses_b" }),
             store.clone(),
-        ));
+        );
         let replies = [a.await.unwrap(), b.await.unwrap()];
         let wins = replies
             .iter()
@@ -18357,7 +18506,7 @@ exit 0
         let store: Arc<dyn VectorStore> = Arc::new(SlowGetStore {
             inner: real.clone(),
         });
-        let a = tokio::spawn(handle_task_claim(
+        let a = spawn_claim(
             json!({
                 "namespace": "MyProj",
                 "id": "MyProj::task-1",
@@ -18365,8 +18514,8 @@ exit 0
                 "session_id": "ses_a"
             }),
             store.clone(),
-        ));
-        let b = tokio::spawn(handle_task_claim(
+        );
+        let b = spawn_claim(
             json!({
                 "namespace": "MyProj",
                 "id": "myproj::task-1",
@@ -18374,7 +18523,7 @@ exit 0
                 "session_id": "ses_b"
             }),
             store.clone(),
-        ));
+        );
         let replies = [a.await.unwrap(), b.await.unwrap()];
         assert_eq!(
             replies
@@ -18410,7 +18559,12 @@ exit 0
             json!({ "namespace": "MyProj", "id": id, "assignee": "agent-a", "session_id": "" }),
             json!({ "namespace": "MyProj", "id": id, "assignee": "agent-a", "session_id": "   " }),
         ] {
-            let reply = handle_task_claim(args, store.clone()).await;
+            let reply = handle_task_claim(
+                args,
+                store.clone(),
+                &crate::context::delivered::DeliveredLedger::default(),
+            )
+            .await;
             assert!(reply.starts_with("ERROR:"), "{}", reply);
             assert!(
                 reply.contains("session_id"),
@@ -18459,7 +18613,7 @@ exit 0
         let warm = create_task(&store, "MyProj", "warm-up", 2).await;
         let _ = handle_task_claim(
             json!({ "namespace": "MyProj", "id": warm, "assignee": "agent-w", "session_id": "ses_w" }),
-            store.clone(),
+            store.clone(), &crate::context::delivered::DeliveredLedger::default(),
         )
         .await;
         let id = create_task(&store, "MyProj", "the work", 2).await;
@@ -18468,7 +18622,7 @@ exit 0
         std::env::set_var("NEUROSTRATA_SESSION_ID", "ses_a");
         let reply = handle_task_claim(
             json!({ "namespace": "MyProj", "id": id, "assignee": "agent-b", "session_id": "ses_b" }),
-            store.clone(),
+            store.clone(), &crate::context::delivered::DeliveredLedger::default(),
         )
         .await;
         drop(_restore);
@@ -18489,8 +18643,18 @@ exit 0
         let id = create_task(&store, "MyProj", "the work", 2).await;
         let args = json!({ "namespace": "MyProj", "id": id, "assignee": "agent-a", "session_id": "ses_a" });
 
-        handle_task_claim(args.clone(), store.clone()).await;
-        let again = handle_task_claim(args, store.clone()).await;
+        handle_task_claim(
+            args.clone(),
+            store.clone(),
+            &crate::context::delivered::DeliveredLedger::default(),
+        )
+        .await;
+        let again = handle_task_claim(
+            args,
+            store.clone(),
+            &crate::context::delivered::DeliveredLedger::default(),
+        )
+        .await;
         assert!(
             again.contains("already claimed by this session"),
             "{}",
@@ -18516,7 +18680,7 @@ exit 0
             let id = create_task(&store, "MyProj", "the work", 2).await;
             let args = json!({ "namespace": "MyProj", "id": id, "assignee": "agent-a", "session_id": "ses_a" });
 
-            handle_task_claim(args.clone(), store.clone()).await;
+            handle_task_claim(args.clone(), store.clone(), &crate::context::delivered::DeliveredLedger::default()).await;
 
             // Simulate a legacy row: attribution dropped, claim intact.
             let expected = gate::GateScope::capture(&crate::daemon::resolve_project_root());
@@ -18531,7 +18695,7 @@ exit 0
                 .remove("worktree");
             store.upsert("MyProj", &id, vector, payload).await.unwrap();
 
-            let backfill = handle_task_claim(args.clone(), store.clone()).await;
+            let backfill = handle_task_claim(args.clone(), store.clone(), &crate::context::delivered::DeliveredLedger::default()).await;
             assert!(
                 backfill.contains("already claimed by this session"),
                 "{}",
@@ -18556,7 +18720,7 @@ exit 0
             payload.metadata["task"]["worktree"] = json!("/legacy/worktree");
             store.upsert("MyProj", &id, vector, payload).await.unwrap();
 
-            let again = handle_task_claim(args, store.clone()).await;
+            let again = handle_task_claim(args, store.clone(), &crate::context::delivered::DeliveredLedger::default()).await;
             assert!(
                 again.contains("already claimed by this session"),
                 "{}",
@@ -18610,7 +18774,7 @@ exit 0
         let id = create_task(&store, "MyProj", "the work", 2).await;
         handle_task_claim(
             json!({ "namespace": "MyProj", "id": id, "assignee": "agent-a", "session_id": "ses_a" }),
-            store.clone(),
+            store.clone(), &crate::context::delivered::DeliveredLedger::default(),
         )
         .await;
         for n in 0..7 {
@@ -18794,7 +18958,13 @@ exit 0
         args.as_object_mut()
             .unwrap()
             .extend(extra.as_object().unwrap().clone());
-        let reply = handle_task_create(args, emb(), store.clone()).await;
+        let reply = handle_task_create(
+            args,
+            emb(),
+            store.clone(),
+            &crate::context::delivered::DeliveredLedger::default(),
+        )
+        .await;
         let parsed: Value = serde_json::from_str(&reply)
             .unwrap_or_else(|e| panic!("create failed: {reply} -- {e}"));
         parsed["id"].as_str().expect("id").to_string()
@@ -18852,7 +19022,7 @@ exit 0
         let claimed: Value = serde_json::from_str(
             &handle_task_claim(
                 json!({ "namespace": "MyProj", "id": b, "assignee": "agent-b", "session_id": "ses_b" }),
-                store.clone(),
+                store.clone(), &crate::context::delivered::DeliveredLedger::default(),
             )
             .await,
         )
@@ -18862,7 +19032,7 @@ exit 0
         let again: Value = serde_json::from_str(
             &handle_task_claim(
                 json!({ "namespace": "MyProj", "id": b, "assignee": "agent-b", "session_id": "ses_b" }),
-                store.clone(),
+                store.clone(), &crate::context::delivered::DeliveredLedger::default(),
             )
             .await,
         )
@@ -18981,6 +19151,7 @@ exit 0
             &handle_task_claim(
                 json!({"id": b, "namespace":"MyProj","session_id":"ses-a","assignee":"a"}),
                 store.clone(),
+                &crate::context::delivered::DeliveredLedger::default(),
             )
             .await,
         )
@@ -18989,6 +19160,7 @@ exit 0
         let refused = handle_task_claim(
             json!({"id": b, "namespace":"MyProj","session_id":"ses-b","assignee":"b"}),
             store.clone(),
+            &crate::context::delivered::DeliveredLedger::default(),
         )
         .await;
         assert!(
@@ -19180,8 +19352,15 @@ exit 0
         )
         .await;
         let args = json!({ "namespace": "MyProj", "id": id, "assignee": "agent-a", "session_id": "ses_a" });
-        let fresh: Value =
-            serde_json::from_str(&handle_task_claim(args.clone(), store.clone()).await).unwrap();
+        let fresh: Value = serde_json::from_str(
+            &handle_task_claim(
+                args.clone(),
+                store.clone(),
+                &crate::context::delivered::DeliveredLedger::default(),
+            )
+            .await,
+        )
+        .unwrap();
         assert_eq!(fresh["transition"]["to"], json!("in_progress"), "{fresh}");
         assert_eq!(decision_ids(&fresh), ["d1"], "{fresh}");
         assert_eq!(
@@ -19197,8 +19376,15 @@ exit 0
             json!({ "extracted_from": id }),
         )
         .await;
-        let repeat: Value =
-            serde_json::from_str(&handle_task_claim(args, store.clone()).await).unwrap();
+        let repeat: Value = serde_json::from_str(
+            &handle_task_claim(
+                args,
+                store.clone(),
+                &crate::context::delivered::DeliveredLedger::default(),
+            )
+            .await,
+        )
+        .unwrap();
         assert_eq!(
             repeat["note"],
             json!("already claimed by this session"),
@@ -19220,7 +19406,7 @@ exit 0
         let claimed: Value = serde_json::from_str(
             &handle_task_claim(
                 json!({ "namespace": "MyProj", "id": id, "assignee": "agent-a", "session_id": "ses_a" }),
-                store,
+                store, &crate::context::delivered::DeliveredLedger::default(),
             )
             .await,
         )
@@ -19235,7 +19421,7 @@ exit 0
         let id = create_task(&store, "MyProj", "the work", 2).await;
         handle_task_claim(
             json!({ "namespace": "MyProj", "id": id, "assignee": "agent-a", "session_id": "ses_a" }),
-            store.clone(),
+            store.clone(), &crate::context::delivered::DeliveredLedger::default(),
         )
         .await;
 
@@ -19243,7 +19429,7 @@ exit 0
 
         let takeover = handle_task_claim(
             json!({ "namespace": "MyProj", "id": id, "assignee": "agent-b", "session_id": "ses_b" }),
-            store.clone(),
+            store.clone(), &crate::context::delivered::DeliveredLedger::default(),
         )
         .await;
         assert!(
@@ -19330,6 +19516,7 @@ exit 0
             json!({ "namespace": "MyProj", "id": id, "assignee": format!("agent-{session}"),
                     "session_id": session }),
             store.clone(),
+            &crate::context::delivered::DeliveredLedger::default(),
         )
         .await
     }
@@ -19346,7 +19533,12 @@ exit 0
         for (k, v) in extra.as_object().unwrap() {
             args[k] = v.clone();
         }
-        handle_task_claim(args, store.clone()).await
+        handle_task_claim(
+            args,
+            store.clone(),
+            &crate::context::delivered::DeliveredLedger::default(),
+        )
+        .await
     }
 
     async fn update_with(store: &Arc<dyn VectorStore>, id: &str, extra: Value) -> String {
@@ -19800,6 +19992,7 @@ exit 0
                 json!({ "namespace": "MyProj", "id": id, "assignee": "agent-a",
                         "session_id": "ses_a", "branch": "feat/lease" }),
                 store.clone(),
+                &crate::context::delivered::DeliveredLedger::default(),
             )
             .await,
         )
@@ -20290,7 +20483,7 @@ exit 0
         let id = create_task(&store, "MyProj", "the work", 2).await;
         handle_task_claim(
             json!({ "namespace": "MyProj", "id": id, "assignee": "agent-a", "session_id": "unknown" }),
-            store.clone(),
+            store.clone(), &crate::context::delivered::DeliveredLedger::default(),
         )
         .await;
         let task = stored_task(&store, &id).await;
@@ -20385,6 +20578,7 @@ exit 0
                 json!({ "namespace": "MyProj", "title": "long running work" }),
                 emb(),
                 store.clone(),
+                &crate::context::delivered::DeliveredLedger::default(),
             )
             .await,
         )
@@ -20393,7 +20587,12 @@ exit 0
         assert_eq!(created["task"]["history_count"], json!(0));
         let id = created["id"].as_str().unwrap().to_string();
         let holder = json!({ "namespace": "MyProj", "id": id, "assignee": "agent-a", "session_id": "ses_a" });
-        handle_task_claim(holder.clone(), store.clone()).await;
+        handle_task_claim(
+            holder.clone(),
+            store.clone(),
+            &crate::context::delivered::DeliveredLedger::default(),
+        )
+        .await;
         let note = "Checked the parser against the fixture; the writer is next. ".repeat(17);
         for step in 0..44 {
             handle_task_update(
@@ -20424,7 +20623,12 @@ exit 0
         let update_sizes = (text.len(), size_with_history(&update, &history));
 
         // A repeat claim by the holder: the count.
-        let text = handle_task_claim(holder.clone(), store.clone()).await;
+        let text = handle_task_claim(
+            holder.clone(),
+            store.clone(),
+            &crate::context::delivered::DeliveredLedger::default(),
+        )
+        .await;
         let again: Value = serde_json::from_str(&text).unwrap();
         assert_eq!(again["note"], json!("already claimed by this session"));
         assert!(again["task"].get("history").is_none(), "{text}");
@@ -20450,7 +20654,7 @@ exit 0
         age_claim(&store, &id).await;
         let text = handle_task_claim(
             json!({ "namespace": "MyProj", "id": id, "assignee": "agent-b", "session_id": "ses_b" }),
-            store.clone(),
+            store.clone(), &crate::context::delivered::DeliveredLedger::default(),
         )
         .await;
         let fresh: Value = serde_json::from_str(&text).unwrap();
@@ -20516,7 +20720,7 @@ exit 0
         let id = create_task(&store, "MyProj", "the work", 2).await;
         handle_task_claim(
             json!({ "namespace": "MyProj", "id": id, "assignee": "agent-a", "session_id": "ses_a" }),
-            store.clone(),
+            store.clone(), &crate::context::delivered::DeliveredLedger::default(),
         )
         .await;
         let update = |args: Value| {
@@ -20578,13 +20782,19 @@ exit 0
             serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
         };
         let claim = |session_id: &str, dir: &tempfile::TempDir| {
-            handle_task_claim(
-                json!({
-                    "namespace": "MyProj", "id": id, "assignee": session_id,
-                    "session_id": session_id, "worktree": dir.path().to_string_lossy()
-                }),
-                store.clone(),
-            )
+            let args = json!({
+                "namespace": "MyProj", "id": id, "assignee": session_id,
+                "session_id": session_id, "worktree": dir.path().to_string_lossy()
+            });
+            let store = store.clone();
+            async move {
+                handle_task_claim(
+                    args,
+                    store,
+                    &crate::context::delivered::DeliveredLedger::default(),
+                )
+                .await
+            }
         };
         claim("ses_a", &old).await;
         assert_eq!(session(&old)["task_id"], json!(id), "{}", session(&old));
@@ -20656,7 +20866,12 @@ exit 0
             "namespace": "MyProj", "id": id, "assignee": session,
             "session_id": session, "cwd": root.to_string_lossy()
         });
-        let reply = handle_task_claim(args, store.clone()).await;
+        let reply = handle_task_claim(
+            args,
+            store.clone(),
+            &crate::context::delivered::DeliveredLedger::default(),
+        )
+        .await;
         assert!(reply.contains("in_progress"), "claim failed: {reply}");
         reply
     }
@@ -21585,6 +21800,7 @@ exit 0
                 "session_id": "ses_a", "cwd": foreign_marked.path().to_string_lossy()
             }),
             store.clone(),
+            &crate::context::delivered::DeliveredLedger::default(),
         )
         .await;
         assert!(!reply.starts_with("ERROR"), "{reply}");
@@ -21625,6 +21841,7 @@ exit 0
                 "session_id": "ses_c", "cwd": foreign_state.path().to_string_lossy()
             }),
             store.clone(),
+            &crate::context::delivered::DeliveredLedger::default(),
         )
         .await;
         let file = stored_session(foreign_state.path());
@@ -21647,6 +21864,7 @@ exit 0
                 "session_id": "ses_d", "cwd": repo_b.path().to_string_lossy()
             }),
             store.clone(),
+            &crate::context::delivered::DeliveredLedger::default(),
         )
         .await;
         assert!(
@@ -21771,6 +21989,7 @@ exit 0
                 "session_id": "ses_r", "worktree": worktree.to_string_lossy()
             }),
             store.clone(),
+            &crate::context::delivered::DeliveredLedger::default(),
         )
         .await;
         assert!(!reply.starts_with("ERROR"), "{reply}");
@@ -21826,6 +22045,7 @@ exit 0
                 "cwd": claim_root.path().to_string_lossy()
             }),
             store.clone(),
+            &crate::context::delivered::DeliveredLedger::default(),
         )
         .await;
         assert!(!reply.starts_with("ERROR"), "{reply}");
@@ -21874,6 +22094,7 @@ exit 0
                 "session_id": "ses_race", "worktree": root.path().to_string_lossy()
             }),
             base.clone(),
+            &crate::context::delivered::DeliveredLedger::default(),
         )
         .await;
         let payload = seed_filterable_injection(&base, &id, "race the claim").await;
@@ -21954,6 +22175,7 @@ exit 0
                     "session_id": "ses_race", "worktree": root.path().to_string_lossy()
                 }),
                 base.clone(),
+                &crate::context::delivered::DeliveredLedger::default(),
             )
             .await;
             seed_filterable_injection(&base, &id, "race the snapshot").await;
@@ -22018,6 +22240,7 @@ exit 0
                 "session_id": "ses_churn", "worktree": root.path().to_string_lossy()
             }),
             base.clone(),
+            &crate::context::delivered::DeliveredLedger::default(),
         )
         .await;
         seed_filterable_injection(&base, &id, "churn A").await;
@@ -22124,6 +22347,7 @@ exit 0
                             "cwd": root.to_string_lossy()
                         }),
                         store,
+                        &crate::context::delivered::DeliveredLedger::default(),
                     )
                     .await
                 })
@@ -23439,7 +23663,7 @@ exit 0
 
         let reply = handle_task_claim(
             json!({ "namespace": "MyProj", "id": id, "assignee": "agent-a", "session_id": "ses_a" }),
-            store.clone(),
+            store.clone(), &crate::context::delivered::DeliveredLedger::default(),
         )
         .await;
         assert!(reply.contains("done -> in_progress"), "{}", reply);
@@ -23451,7 +23675,7 @@ exit 0
     async fn claim(store: &Arc<dyn VectorStore>, id: &str) {
         let reply = handle_task_claim(
             json!({ "namespace": "MyProj", "id": id, "assignee": "agent-a", "session_id": "ses_a" }),
-            store.clone(),
+            store.clone(), &crate::context::delivered::DeliveredLedger::default(),
         )
         .await;
         assert!(reply.contains("in_progress"), "claim failed: {}", reply);
@@ -25070,6 +25294,7 @@ exit 0
             }),
             emb(),
             store.clone(),
+            &crate::context::delivered::DeliveredLedger::default(),
         )
         .await;
         let parsed: Value = serde_json::from_str(&reply).expect(&reply);
@@ -25223,6 +25448,7 @@ exit 0
             }),
             emb(),
             store.clone(),
+            &crate::context::delivered::DeliveredLedger::default(),
         )
         .await;
         assert_security_refusal(&reply);
@@ -25402,6 +25628,7 @@ exit 0
                 "session_id": "ses_a",
             }),
             store.clone(),
+            &crate::context::delivered::DeliveredLedger::default(),
         )
         .await;
         assert_security_refusal(&reply);
@@ -25414,6 +25641,7 @@ exit 0
                 "session_id": token,
             }),
             store.clone(),
+            &crate::context::delivered::DeliveredLedger::default(),
         )
         .await;
         assert_security_refusal(&reply);
@@ -25439,6 +25667,7 @@ exit 0
             }),
             emb(),
             store.clone(),
+            &crate::context::delivered::DeliveredLedger::default(),
         )
         .await;
         let created: Value = serde_json::from_str(&reply).expect("clean create succeeds");
@@ -25490,6 +25719,7 @@ exit 0
                 "session_id": "ses_a",
             }),
             store.clone(),
+            &crate::context::delivered::DeliveredLedger::default(),
         )
         .await;
         assert!(reply.contains("in_progress"), "{}", reply);
@@ -25552,7 +25782,13 @@ exit 0
                 "title": "wire the release",
             });
             args[field] = json!(token);
-            let reply = handle_task_create(args, emb(), store.clone()).await;
+            let reply = handle_task_create(
+                args,
+                emb(),
+                store.clone(),
+                &crate::context::delivered::DeliveredLedger::default(),
+            )
+            .await;
             assert_security_refusal(&reply);
             assert_eq!(
                 store.list("MyProj", None, None).await.unwrap().len(),
@@ -25581,6 +25817,7 @@ exit 0
                 "branch": token,
             }),
             store.clone(),
+            &crate::context::delivered::DeliveredLedger::default(),
         )
         .await;
         assert_security_refusal(&reply);
@@ -25603,6 +25840,7 @@ exit 0
                 "worktree": token,
             }),
             store.clone(),
+            &crate::context::delivered::DeliveredLedger::default(),
         )
         .await;
         assert_security_refusal(&reply);
@@ -25625,6 +25863,7 @@ exit 0
                 "event_id": token,
             }),
             store.clone(),
+            &crate::context::delivered::DeliveredLedger::default(),
         )
         .await;
         assert_security_refusal(&reply);
@@ -26046,6 +26285,7 @@ exit 0
         let reply = handle_task_claim(
             json!({ "namespace": "MyProj", "id": child, "session_id": "other-session" }),
             store.clone(),
+            &crate::context::delivered::DeliveredLedger::default(),
         )
         .await;
         assert!(
@@ -26079,6 +26319,7 @@ exit 0
                 "session_id": "ses_x",
             }),
             store.clone(),
+            &crate::context::delivered::DeliveredLedger::default(),
         )
         .await;
         assert_security_refusal(&reply);
@@ -26189,6 +26430,7 @@ exit 0
         let claimed = handle_task_claim(
             json!({ "namespace": "MyProj", "id": child, "session_id": "ses_child" }),
             store.clone(),
+            &crate::context::delivered::DeliveredLedger::default(),
         )
         .await;
         assert!(
@@ -27167,6 +27409,7 @@ exit 0
                 json!({ "namespace": illegal, "title": "probe task" }),
                 emb(),
                 store.clone(),
+                &crate::context::delivered::DeliveredLedger::default(),
             )
             .await;
             assert!(
@@ -27188,6 +27431,7 @@ exit 0
             json!({ "namespace": "team:proj", "title": "probe task" }),
             emb(),
             store,
+            &crate::context::delivered::DeliveredLedger::default(),
         )
         .await;
         assert!(reply.starts_with("ERROR [NAMESPACE]"), "{reply}");
@@ -27210,6 +27454,7 @@ exit 0
             }),
             emb(),
             store,
+            &crate::context::delivered::DeliveredLedger::default(),
         )
         .await;
         assert!(reply.starts_with("ERROR [ID]"), "{reply}");
@@ -27229,6 +27474,7 @@ exit 0
         let reply = handle_task_claim(
             json!({ "namespace": "probe", "id": id, "session_id": "s-1" }),
             store,
+            &crate::context::delivered::DeliveredLedger::default(),
         )
         .await;
         assert!(reply.contains("names namespace"), "claim: {reply}");
@@ -27685,6 +27931,7 @@ exit 0
                 "session_id": "ses_lean"
             }),
             store.clone(),
+            &crate::context::delivered::DeliveredLedger::default(),
         )
         .await;
 
@@ -27782,6 +28029,7 @@ exit 0
                 "session_id": "ses_rule"
             }),
             store.clone(),
+            &crate::context::delivered::DeliveredLedger::default(),
         )
         .await;
 
@@ -28454,6 +28702,7 @@ exit 0
                 "session_id": "ses-capc-view"
             }),
             store.clone(),
+            &crate::context::delivered::DeliveredLedger::default(),
         )
         .await;
         let list: Value = serde_json::from_str(
@@ -29522,6 +29771,7 @@ exit 0
                     "assignee": "tester"
                 }),
                 inner.clone(),
+                &crate::context::delivered::DeliveredLedger::default(),
             )
             .await;
             assert!(
@@ -29812,5 +30062,254 @@ exit 0
                 .is_none(),
             "event_outbox row must be cleared once replay delivery is confirmed"
         );
+    }
+
+    // ── send each memory once per session context ──────────────────────────
+    mod send_once_claims {
+        use super::*;
+
+        const SO_NS: &str = "SendOnceNs";
+
+        fn so_rule_text(version: &str) -> String {
+            format!(
+                "{version}: {}",
+                "keep every reply short and plain. ".repeat(12)
+            )
+        }
+
+        async fn so_seed(
+            store: &Arc<dyn VectorStore>,
+            id: &str,
+            mt: &str,
+            text: &str,
+            pinned: bool,
+        ) {
+            store.init(SO_NS).await.expect("init namespace");
+            store
+                .upsert(
+                    SO_NS,
+                    id,
+                    vec![0.5f32; 4],
+                    MemoryPayload {
+                        content: text.to_string(),
+                        user_id: "owner".to_string(),
+                        memory_type: mt.to_string(),
+                        agent_name: None,
+                        location: String::new(),
+                        location_lines: String::new(),
+                        metadata: json!({"pinned": pinned, "access_count": 0}),
+                    },
+                )
+                .await
+                .expect("seed memory");
+        }
+
+        /// What the session-start hook does: every current rule recorded whole.
+        async fn so_session_start(
+            store: &Arc<dyn VectorStore>,
+            ledger: &crate::context::delivered::DeliveredLedger,
+            session: &str,
+        ) {
+            let rules = crate::context::owed::current_golden_rules(
+                store,
+                &crate::context::owed::GoldenRuleCache::default(),
+                SO_NS,
+            )
+            .await
+            .expect("read rules");
+            let body = json!({"namespace": SO_NS, "session_id": session});
+            crate::context::owed::owed_reply(&body, SO_NS, rules, ledger).expect("record rules");
+        }
+
+        async fn so_claim(
+            store: &Arc<dyn VectorStore>,
+            ledger: &crate::context::delivered::DeliveredLedger,
+            id: &str,
+            extra: Value,
+        ) -> Value {
+            let mut args = json!({"namespace": SO_NS, "id": id, "assignee": "agent"});
+            for (k, v) in extra.as_object().unwrap() {
+                args[k] = v.clone();
+            }
+            let reply = handle_task_claim(args, store.clone(), ledger).await;
+            serde_json::from_str(&reply).unwrap_or_else(|_| panic!("not JSON: {reply}"))
+        }
+
+        async fn so_create(
+            store: &Arc<dyn VectorStore>,
+            ledger: &crate::context::delivered::DeliveredLedger,
+            extra: Value,
+        ) -> Value {
+            let mut args = json!({"namespace": SO_NS, "title": "send once fixture work"});
+            for (k, v) in extra.as_object().unwrap() {
+                args[k] = v.clone();
+            }
+            let reply = handle_task_create(args, emb(), store.clone(), ledger).await;
+            serde_json::from_str(&reply).unwrap_or_else(|_| panic!("not JSON: {reply}"))
+        }
+
+        fn so_ids(ctx: &Value, key: &str) -> Vec<String> {
+            ctx[key]
+                .as_array()
+                .map(|rows| {
+                    rows.iter()
+                        .filter_map(|r| r["id"].as_str().map(String::from))
+                        .collect()
+                })
+                .unwrap_or_default()
+        }
+
+        fn so_held(ctx: &Value) -> Vec<String> {
+            ctx["already_delivered"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_str().map(String::from))
+                        .collect()
+                })
+                .unwrap_or_default()
+        }
+
+        async fn so_task(store: &Arc<dyn VectorStore>) -> String {
+            let created = so_create(store, &Default::default(), json!({})).await;
+            created["id"].as_str().expect("task id").to_string()
+        }
+
+        #[tokio::test]
+        async fn a_claim_after_session_start_lists_the_rules_by_id() {
+            let store = temp_store().await;
+            so_seed(&store, "rule-1", "rule", &so_rule_text("v1"), true).await;
+            let ledger = crate::context::delivered::DeliveredLedger::default();
+            let id = so_task(&store).await;
+            so_session_start(&store, &ledger, "s1").await;
+            let reply = so_claim(&store, &ledger, &id, json!({"session_id": "s1"})).await;
+            let ctx = &reply["auto_retrieved_context"];
+            assert!(so_ids(ctx, "golden_rules").is_empty(), "{ctx}");
+            assert!(so_held(ctx).contains(&"rule-1".to_string()), "{ctx}");
+        }
+
+        #[tokio::test]
+        async fn a_subagent_claim_gets_the_rules_whole() {
+            let store = temp_store().await;
+            let text = so_rule_text("v1");
+            so_seed(&store, "rule-1", "rule", &text, true).await;
+            let ledger = crate::context::delivered::DeliveredLedger::default();
+            let id = so_task(&store).await;
+            so_session_start(&store, &ledger, "s1").await;
+            let reply = so_claim(
+                &store,
+                &ledger,
+                &id,
+                json!({"session_id": "s1", "agent_id": "sub-1", "include_metadata": false}),
+            )
+            .await;
+            let rules = reply["auto_retrieved_context"]["golden_rules"]
+                .as_array()
+                .unwrap();
+            assert_eq!(rules.len(), 1, "{reply}");
+            assert_eq!(rules[0]["snippet"].as_str().unwrap(), text);
+            assert!(!so_held(&reply["auto_retrieved_context"]).contains(&"rule-1".to_string()));
+        }
+
+        #[tokio::test]
+        async fn a_claim_after_compact_gets_the_rules_whole() {
+            let store = temp_store().await;
+            so_seed(&store, "rule-1", "rule", &so_rule_text("v1"), true).await;
+            let ledger = crate::context::delivered::DeliveredLedger::default();
+            let id = so_task(&store).await;
+            so_session_start(&store, &ledger, "s1").await;
+            let scope = crate::context::delivered::SessionScope::new(SO_NS, "s1", None);
+            ledger.begin_session_epoch(&scope, crate::context::delivered::EpochStart::Compact);
+            let reply = so_claim(&store, &ledger, &id, json!({"session_id": "s1"})).await;
+            assert_eq!(
+                so_ids(&reply["auto_retrieved_context"], "golden_rules"),
+                vec!["rule-1".to_string()],
+                "{reply}"
+            );
+        }
+
+        #[tokio::test]
+        async fn create_then_claim_sends_each_item_once() {
+            let store = temp_store().await;
+            so_seed(&store, "rule-1", "rule", &so_rule_text("v1"), true).await;
+            so_seed(
+                &store,
+                "fact-1",
+                "fact",
+                "send once fixture work detail",
+                false,
+            )
+            .await;
+            let ledger = crate::context::delivered::DeliveredLedger::default();
+            let created = so_create(&store, &ledger, json!({"session_id": "s1"})).await;
+            let first = so_ids(&created["auto_retrieved_context"], "items");
+            assert!(first.contains(&"fact-1".to_string()), "{created}");
+            let id = created["id"].as_str().unwrap().to_string();
+            let reply = so_claim(&store, &ledger, &id, json!({"session_id": "s1"})).await;
+            let ctx = &reply["auto_retrieved_context"];
+            let again = so_ids(ctx, "items");
+            assert!(first.iter().all(|i| !again.contains(i)), "{ctx}");
+            assert!(so_held(ctx).contains(&"fact-1".to_string()), "{ctx}");
+            assert!(so_held(ctx).contains(&"rule-1".to_string()), "{ctx}");
+        }
+
+        #[tokio::test]
+        async fn the_prompt_injection_always_carries_every_rule() {
+            let store = temp_store().await;
+            so_seed(&store, "rule-1", "rule", &so_rule_text("v1"), true).await;
+            let ledger = crate::context::delivered::DeliveredLedger::default();
+            let id = so_task(&store).await;
+            so_session_start(&store, &ledger, "s1").await;
+            let reply = so_claim(&store, &ledger, &id, json!({"session_id": "s1"})).await;
+            assert!(
+                reply["subagent_prompt_injection"]
+                    .as_str()
+                    .unwrap()
+                    .contains("rule-1"),
+                "{reply}"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_claim_without_session_sends_everything() {
+            let store = temp_store().await;
+            so_seed(&store, "rule-1", "rule", &so_rule_text("v1"), true).await;
+            let ledger = crate::context::delivered::DeliveredLedger::default();
+            let id = so_task(&store).await;
+            so_session_start(&store, &ledger, "s1").await;
+            // The claim handler requires a session id; a stateless call names it
+            // only to credit the lookup.
+            let reply = so_claim(
+                &store,
+                &ledger,
+                &id,
+                json!({"session_id": "s1", "stateless": true}),
+            )
+            .await;
+            let ctx = &reply["auto_retrieved_context"];
+            assert_eq!(
+                so_ids(ctx, "golden_rules"),
+                vec!["rule-1".to_string()],
+                "{ctx}"
+            );
+            assert!(ctx.get("already_delivered").is_none(), "{ctx}");
+        }
+
+        #[tokio::test]
+        async fn a_claim_after_a_rule_changes_sends_it_whole() {
+            let store = temp_store().await;
+            so_seed(&store, "rule-1", "rule", &so_rule_text("v1"), true).await;
+            let ledger = crate::context::delivered::DeliveredLedger::default();
+            let id = so_task(&store).await;
+            so_session_start(&store, &ledger, "s1").await;
+            let v2 = so_rule_text("v2");
+            so_seed(&store, "rule-1", "rule", &v2, true).await;
+            let reply = so_claim(&store, &ledger, &id, json!({"session_id": "s1"})).await;
+            let rules = reply["auto_retrieved_context"]["golden_rules"]
+                .as_array()
+                .unwrap();
+            assert_eq!(rules.len(), 1, "{reply}");
+            assert_eq!(rules[0]["snippet"].as_str().unwrap(), v2);
+        }
     }
 }
