@@ -4679,8 +4679,8 @@ pub async fn build_task_graph_context(
 }
 
 /// [`build_task_graph_context`] with the Golden Rules already read, so a
-/// claim or create reads them once and the send-once filter, the session
-/// file and the context all see the same list.
+/// claim or create reads them once and the context and the send-once filter
+/// (and, on claim, the session file) all see the same list.
 pub async fn build_task_graph_context_with_rules(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
@@ -6234,7 +6234,7 @@ pub async fn handle_task_create(
                     json!(subagent_prompt),
                 );
             }
-            // The task row is written; the reply below carries what was sent.
+            // The reply below always goes out, so what it carries counts as sent.
             crate::context::send_once::record_sent(delivery.as_ref(), &sent);
             let hits_json = if wants_metadata(&args) {
                 hits_json
