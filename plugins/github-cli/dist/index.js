@@ -2045,6 +2045,20 @@ function rememberStartHandoffs(body, result) {
     if (text)
         startHandoffsToShow.set(body.session_id, text);
 }
+/** The rules a start reply owed, whole, by session id, until the start frame
+ *  of that session renders them. The hook runner reports the start and builds
+ *  the frame in one process. */
+const startRulesToShow = new Map();
+/** The rules this session's start owed, given once; undefined when the daemon
+ *  sent none (an older daemon, or it was away): the frame then renders the
+ *  session file's rules. */
+function takeStartRules(sessionId) {
+    if (!sessionId)
+        return undefined;
+    const rules = startRulesToShow.get(sessionId);
+    startRulesToShow.delete(sessionId);
+    return rules;
+}
 /** The handoffs a session has not been shown yet, given once. */
 function takeStartHandoffs(sessionId) {
     if (!sessionId)
@@ -2250,20 +2264,34 @@ export class NeuroStrataMCPClient {
             });
             let accepted = false;
             let handoffs;
+            let rules;
+            let held;
             if (response.ok) {
                 try {
                     const reply = (await response.json());
                     accepted = reply?.ok === true;
                     if (Array.isArray(reply?.handoffs))
                         handoffs = reply.handoffs.filter((h) => typeof h === 'object' && h !== null);
+                    if (accepted && Array.isArray(reply?.golden_rules)) {
+                        rules = reply.golden_rules.filter((r) => typeof r === 'object' &&
+                            r !== null &&
+                            typeof r.id === 'string' &&
+                            typeof r.content === 'string');
+                        held = Array.isArray(reply.already_delivered)
+                            ? reply.already_delivered.filter((id) => typeof id === 'string')
+                            : [];
+                    }
                 }
                 catch {
                     accepted = false;
                 }
             }
-            return handoffs
-                ? { ok: accepted, status: response.status, handoffs }
-                : { ok: accepted, status: response.status };
+            return {
+                ok: accepted,
+                status: response.status,
+                ...(handoffs ? { handoffs } : {}),
+                ...(rules ? { golden_rules: rules, already_delivered: held } : {})
+            };
         }
         catch {
             return { ok: false, status: 0 };
@@ -5426,6 +5454,17 @@ async function workingSetInjectionInner(scope, cycle, options) {
     const state = await loadWorkingSet(active);
     const parent = wsActiveParent(active);
     const full = renderWorkingSetFrame(state, parent);
+    // The daemon names the rules this start owes: a resume that owes none gets
+    // a frame without rules, and the rest of the frame is unchanged. The marks
+    // below stay those of the session file's rules, which later hooks compare.
+    const owed = sessionStart ? takeStartRules(active.sessionId) : undefined;
+    const startFrame = (cycleFrame) => {
+        if (owed === undefined)
+            return cycleFrame;
+        return owed.length === 0
+            ? renderWorkingSetFrame(state, parent, { omitGoldenRules: true }).text
+            : renderWorkingSetFrame(state, { ...parent, golden_rules: owed }).text;
+    };
     // Send the cycle's own frame only with the rules fingerprint of that very
     // text, so what is marked sent is always what was sent.
     const useCycle = typeof cycle.frame === 'string' &&
@@ -5442,11 +5481,11 @@ async function workingSetInjectionInner(scope, cycle, options) {
         (golden === state.golden_injected_fingerprint || golden === wsSha('')))
         return '';
     if (subagent)
-        return fullText;
+        return startFrame(fullText);
     if (!sessionStart && golden === state.golden_injected_fingerprint)
         return renderWorkingSetFrame(state, parent, { omitGoldenRules: true }).text;
     await persistInjectionMarks(active, golden, sessionStart ? fullFingerprint : null, state);
-    return fullText;
+    return startFrame(fullText);
 }
 /**
  * Write only the injection fingerprints inside the session file lock, so a
@@ -8255,6 +8294,9 @@ function lifecycleBody(event, kind, folder) {
         body.reason = reason;
     return body;
 }
+/** The Golden Rules a session's context holds, as the daemon delivered them
+ *  (whole): what the tool hooks ask the daemon about. */
+const SESSION_RULES_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 /**
  * The session a starting one replaces, from harness facts only:
  * - Claude Code: a `clear` start in the same Claude process (`CLAUDE_PID`)
@@ -8320,6 +8362,12 @@ function writeLifecycleEntry(root, map, key, entry) {
             delete entries[key];
         else
             entries[key] = entry;
+        // Delivered-rule copies belong to sessions that end without a report.
+        if (map === 'session_rules')
+            for (const [id, e] of Object.entries(entries))
+                if (typeof asRecord(e).at === 'number' &&
+                    Date.now() - asRecord(e).at > SESSION_RULES_MAX_AGE_MS)
+                    delete entries[id];
         return { ...state, [map]: entries };
     });
 }
@@ -8357,6 +8405,31 @@ export async function writeSessionHandoff(event, env = process.env) {
     }
 }
 /**
+ * Remembers the rules a start reply delivered: for the start frame in this
+ * process, and in the session state file (`session_rules`, keyed by session)
+ * for the hooks that follow. A resume's reply names the rules the context
+ * already holds (`already_delivered`); their stored text stays.
+ */
+function keepDeliveredRules(root, sessionId, result) {
+    const owed = result.golden_rules ?? [];
+    startRulesToShow.set(sessionId, owed.map((r) => r.content));
+    try {
+        const held = new Set(result.already_delivered ?? []);
+        const previous = asRecord(asRecord(readLifecycleState(root)?.session_rules)[sessionId]);
+        const kept = (Array.isArray(previous.rules) ? previous.rules : []).filter((r) => typeof r?.id === 'string' &&
+            typeof r?.content === 'string' &&
+            held.has(r.id) &&
+            !owed.some((o) => o.id === r.id));
+        writeLifecycleEntry(root, 'session_rules', sessionId, {
+            rules: [...owed, ...kept],
+            at: Date.now()
+        });
+    }
+    catch {
+        // The stored copy only serves later hooks; the start frame has its own.
+    }
+}
+/**
  * SessionStart: reports the start, naming the session it replaces when the
  * harness facts show one (see findReplacedSession). Returns the daemon's
  * reply, whose `handoffs` the start frame shows. Never throws.
@@ -8383,6 +8456,8 @@ export async function reportSessionStart(event, env = process.env) {
                 at: Date.now()
             });
         const result = await mcpClient.sendSessionEvent(body, root);
+        if (result.ok && result.golden_rules)
+            keepDeliveredRules(root, body.session_id, result);
         // The Claude pairing is kept until the daemon took the start, so a retry
         // still finds it.
         if (replaced && result.ok && replaced.map === 'ending_sessions')

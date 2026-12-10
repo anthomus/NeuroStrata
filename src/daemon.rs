@@ -3107,13 +3107,28 @@ async fn handle_http_session_event(
     // A session the plugin does not report on (a child, another folder):
     // its recall epoch starts over and nothing else is applied.
     if req.get("recall_only").and_then(serde_json::Value::as_bool) == Some(true) {
-        return (
-            axum::http::StatusCode::OK,
-            axum::Json(serde_json::json!({"ok": true, "recall_only": true})),
-        );
+        let mut reply = serde_json::json!({"ok": true, "recall_only": true});
+        crate::task::session_events::attach_golden_rules(
+            &mut reply,
+            &event,
+            &state.vector_store,
+            &state.delivered,
+        )
+        .await;
+        return (axum::http::StatusCode::OK, axum::Json(reply));
     }
-    let reply =
-        crate::task::session_events::handle_session_event(event, state.vector_store.clone()).await;
+    let mut reply = crate::task::session_events::handle_session_event(
+        event.clone(),
+        state.vector_store.clone(),
+    )
+    .await;
+    crate::task::session_events::attach_golden_rules(
+        &mut reply,
+        &event,
+        &state.vector_store,
+        &state.delivered,
+    )
+    .await;
     let status = axum::http::StatusCode::from_u16(crate::task::session_events::http_status(&reply))
         .unwrap_or(axum::http::StatusCode::OK);
     (status, axum::Json(reply))
@@ -5507,6 +5522,14 @@ mod tests {
             .await
             .into_response();
         assert_eq!(reply.status(), axum::http::StatusCode::OK);
+        // The reply names the rules it owes the session, like a start's.
+        let bytes = axum::body::to_bytes(reply.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["recall_only"], serde_json::json!(true), "{body}");
+        assert_eq!(body["golden_rules"], serde_json::json!([]), "{body}");
+        assert_eq!(body["already_delivered"], serde_json::json!([]), "{body}");
         assert!(!state.delivered.is_delivered(&scope("s2", None), "m1#abc"));
     }
 

@@ -130,6 +130,51 @@ pub fn begin_recall_epoch(
     ledger.begin_session_epoch(&scope, start);
 }
 
+/// Adds the Golden Rules this session is owed to the reply of a start or
+/// compact report, and records them as delivered. Call it after
+/// [`begin_recall_epoch`], so a report that emptied the context owes them
+/// again while a resume owes only what it has not been sent. The reply gains
+/// `golden_rules: [{id, content}]` (whole, never cut) and `already_delivered:
+/// [id]`. Nothing is added, nor recorded, for another kind, a report the
+/// daemon skipped or failed (its sender sends it again), or without a
+/// session: the plugin then renders as it did before.
+pub async fn attach_golden_rules(
+    reply: &mut Value,
+    ev: &SessionEvent,
+    store: &Arc<dyn VectorStore>,
+    ledger: &crate::context::delivered::DeliveredLedger,
+) {
+    use crate::context::send_once::{delivery_from_args, record_sent, split_owed};
+    if !matches!(
+        ev.kind,
+        Some(SessionEventKind::Start | SessionEventKind::Compact)
+    ) {
+        return;
+    }
+    let (Some(raw_ns), Some(session)) = (ev.namespace.as_deref(), ev.session_id.as_deref()) else {
+        return;
+    };
+    let failed = reply.get("error").is_some_and(|e| !e.is_null());
+    let skipped = reply.get("skipped").is_some_and(|s| !s.is_null());
+    if failed || skipped || super::check_namespace(raw_ns).is_err() {
+        return;
+    }
+    let namespace = crate::server::resolve_namespace(store, raw_ns).await;
+    let rules: Vec<(String, String)> = super::collect_golden_rules(store, &namespace, None)
+        .await
+        .into_iter()
+        .map(|r| (r.id, r.payload.content))
+        .collect();
+    let delivery = delivery_from_args(&json!({ "session_id": session }), &namespace, ledger);
+    let (owed, held) = split_owed(delivery.as_ref(), rules, |r| r.clone());
+    record_sent(delivery.as_ref(), &owed);
+    reply["golden_rules"] = json!(owed
+        .iter()
+        .map(|(id, content)| json!({ "id": id, "content": content }))
+        .collect::<Vec<_>>());
+    reply["already_delivered"] = json!(held);
+}
+
 /// The HTTP status for a reply of [`handle_session_event`]: 403 for a folder
 /// the namespace does not own; 503 when the store failed a read or a write,
 /// so the plugin keeps the report and sends it again (a replay of what did
@@ -899,6 +944,70 @@ mod tests {
         );
         begin_recall_epoch(&other, NS, &ledger);
         assert!(ledger.is_delivered(&scope, "m1#abc"));
+    }
+
+    /// A start returns each Golden Rule whole once per epoch: a resume
+    /// report names what the session already holds, a clear sends it again.
+    #[tokio::test]
+    async fn a_start_report_returns_the_rules_once_per_epoch() {
+        use crate::context::delivered::DeliveredLedger;
+        let f = fixture().await;
+        let long = format!("Rule: {}", "whole text ".repeat(80));
+        let vector = StubEmbedder.embed("rule").await.unwrap();
+        f.store
+            .upsert(
+                "global",
+                "r-1",
+                vector,
+                MemoryPayload {
+                    content: long.clone(),
+                    user_id: "tester".into(),
+                    memory_type: "rule".into(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: json!({}),
+                },
+            )
+            .await
+            .unwrap();
+        let ledger = DeliveredLedger::default();
+        let report = |reason: &str| {
+            let mut body = event("start", "ses-a", &f.root());
+            body["reason"] = json!(reason);
+            SessionEvent::from_json(&body)
+        };
+        let run = |ev: SessionEvent| {
+            let (store, ledger) = (f.store.clone(), &ledger);
+            async move {
+                begin_recall_epoch(&ev, NS, ledger);
+                let mut reply = handle_session_event_at(ev.clone(), store.clone(), NOW).await;
+                attach_golden_rules(&mut reply, &ev, &store, ledger).await;
+                reply
+            }
+        };
+        let first = run(report("startup")).await;
+        assert_eq!(
+            first["golden_rules"],
+            json!([{ "id": "r-1", "content": long }]),
+            "{first}"
+        );
+        assert_eq!(first["already_delivered"], json!([]));
+        let resumed = run(report("resume")).await;
+        assert_eq!(resumed["golden_rules"], json!([]), "{resumed}");
+        assert_eq!(resumed["already_delivered"], json!(["r-1"]));
+        let cleared = run(report("clear")).await;
+        assert_eq!(cleared["golden_rules"][0]["id"], json!("r-1"), "{cleared}");
+        // An end report carries no rules.
+        let mut end = send(&f, event("end", "ses-a", &f.root()), NOW).await;
+        attach_golden_rules(
+            &mut end,
+            &SessionEvent::from_json(&event("end", "ses-a", &f.root())),
+            &f.store,
+            &ledger,
+        )
+        .await;
+        assert!(end.get("golden_rules").is_none(), "{end}");
     }
 
     struct Fixture {

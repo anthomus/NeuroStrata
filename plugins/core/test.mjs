@@ -12896,6 +12896,99 @@ describe('session start, end and compaction reports', () => {
     }
   })
 
+  describe('the start frame renders the rules the daemon returned', () => {
+    const rule = { id: 'r-1', content: 'Rule: whole text from the daemon' }
+    const frameAfterStart = async (reply, session = 'ses-s') => {
+      const d = await recordingDaemon({
+        ok: true,
+        did: [],
+        skipped: null,
+        ...reply
+      })
+      const root = await project(d.endpoint)
+      const scope = wsScope(root, {
+        namespace: 'LifecycleNs',
+        sessionId: session
+      })
+      wsParent(root, wsState(scope))
+      return { d, root, scope }
+    }
+    const frame = async (scope) =>
+      (await import('./dist/index.js')).workingSetInjection(
+        scope,
+        { changed: true },
+        { sessionStart: true }
+      )
+
+    it('shows the daemon rule, not the session file rules', async () => {
+      const { d, root, scope } = await frameAfterStart({
+        golden_rules: [rule],
+        already_delivered: []
+      })
+      try {
+        const started = await reportSessionStart(
+          { session_id: 'ses-s', source: 'startup' },
+          {}
+        )
+        assert.deepEqual(started.golden_rules, [rule])
+        const text = await frame(scope)
+        assert.match(text, /whole text from the daemon/)
+        assert.ok(!text.includes('always claim first'), text)
+        const kept = JSON.parse(
+          readFileSync(
+            join(root, '.NeuroStrata', 'active_session.json'),
+            'utf8'
+          )
+        )
+        assert.deepEqual(kept.session_rules['ses-s'].rules, [rule])
+      } finally {
+        d.server.close()
+        lifecycleReset()
+        rmSync(root, { recursive: true, force: true })
+      }
+    })
+
+    it('a resume that owes nothing shows no rules and keeps the stored ones', async () => {
+      const { d, root, scope } = await frameAfterStart({
+        golden_rules: [],
+        already_delivered: ['r-1']
+      })
+      try {
+        const path = join(root, '.NeuroStrata', 'active_session.json')
+        const before = JSON.parse(readFileSync(path, 'utf8'))
+        before.session_rules = { 'ses-s': { rules: [rule], at: Date.now() } }
+        writeFileSync(path, JSON.stringify(before))
+        await reportSessionStart({ session_id: 'ses-s', source: 'resume' }, {})
+        const text = await frame(scope)
+        assert.ok(!text.includes('always claim first'), text)
+        assert.ok(!text.includes('Golden Rules'), text)
+        assert.match(text, /\[NeuroStrata Working Set\]/)
+        const kept = JSON.parse(readFileSync(path, 'utf8'))
+        assert.deepEqual(kept.session_rules['ses-s'].rules, [rule])
+      } finally {
+        d.server.close()
+        lifecycleReset()
+        rmSync(root, { recursive: true, force: true })
+      }
+    })
+
+    it('an older daemon without the field leaves the file rules in the frame', async () => {
+      const { d, root, scope } = await frameAfterStart({})
+      try {
+        const started = await reportSessionStart(
+          { session_id: 'ses-s', source: 'startup' },
+          {}
+        )
+        assert.equal(started.golden_rules, undefined)
+        assert.match(await frame(scope), /always claim first/)
+      } finally {
+        d.server.close()
+        lifecycleReset()
+        rmSync(root, { recursive: true, force: true })
+      }
+    })
+  })
+
   it('a start sent again later shows its handoffs on the next NeuroStrata call', async () => {
     const note = 'handoff (clear, 2026-12-08T10:00:00Z): status in_progress.'
     const state = { status: 503 }

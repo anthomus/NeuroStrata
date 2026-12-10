@@ -293,10 +293,20 @@ export interface SessionHandoff {
     reason?: string;
     note?: string;
 }
+/** A Golden Rule as the daemon delivers it, whole. */
+export interface DeliveredRule {
+    id: string;
+    content: string;
+}
 export interface SessionEventResult {
     ok: boolean;
     status: number;
     handoffs?: SessionHandoff[];
+    /** The rules this session is owed (a start or compact report); absent from
+     *  an older daemon, which leaves the frame to render the session file's. */
+    golden_rules?: DeliveredRule[];
+    /** Ids of rules the session's context already holds. */
+    already_delivered?: string[];
 }
 /**
  * The handoffs a starting session should read first, one line each; empty
