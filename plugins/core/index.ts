@@ -6756,10 +6756,10 @@ export async function runWorkingSetToolCycle(input: {
  * sent whole at session start (the rules the daemon named). On a changed
  * cycle the daemon says which of the session's stored rules this session, or
  * `agentId`'s context, is still owed (`fetchOwedRules`); only those go out,
- * whole. When the rules cannot be asked about (none stored, daemon away) the
- * frame carries its own rules: a duplicate is the safe failure.
- *
- * An unchanged cycle sends nothing.
+ * whole. With no stored rules, or no answer from the daemon, no rules block
+ * goes out: the start frame gave them and they change only through the
+ * daemon. A change to the live rule list since the session last got it goes
+ * out once in the frame. An unchanged cycle sends nothing.
  *
  * It never throws: a Stop hook that fails blocks the turn end, so any error
  * falls back to the cycle's own frame, rules included.
@@ -6818,43 +6818,79 @@ async function workingSetInjectionInner(
     typeof cycle.goldenFingerprint === 'string'
   const fullText = useCycle ? cycle.frame! : full.text
   const fullFingerprint = useCycle ? cycle.fingerprint! : full.fingerprint
-  if (!sessionStart && !cycle.changed) return ''
+  const golden = useCycle ? cycle.goldenFingerprint! : full.goldenFingerprint
   if (sessionStart) {
-    if (!subagent) await persistInjectionMarks(active, fullFingerprint, state)
+    if (!subagent) {
+      await persistInjectionMarks(active, fullFingerprint, state)
+      markSessionRulesLive(active, golden)
+    }
     return startFrame(fullText)
   }
-  // A changed cycle: the daemon says which of the session's rules this
-  // session (or this subagent) has not been sent. Without stored rules or an
-  // answer the frame carries its own rules, as it would without a daemon.
-  const stored = readSessionRules(active.projectRoot, active.sessionId)
-  if (stored === undefined) return fullText
+  if (!cycle.changed) return ''
+  // The start frame already gave this session its rules, and they change
+  // only through the daemon: with no stored rules or no answer, no rules
+  // block goes out.
   const bare = renderWorkingSetFrame(state, parent, {
     omitGoldenRules: true
   }).text
-  if (stored.length === 0) return bare
-  const ids = await fetchOwedRules(active, stored, options?.agentId)
-  if (ids === null) return fullText
-  const owedRules = stored.filter((r) => ids.includes(r.id))
+  const entry = readSessionRulesEntry(active.projectRoot, active.sessionId)
+  if (!entry || entry.rules.length === 0) return bare
+  // The live rule list holds no whole text to key on, so a change to it since
+  // the session was last given it goes out once in the frame; `live` is the
+  // fingerprint of the live rules the session last got. A subagent shares
+  // the session's entry: only the main agent marks it.
+  if (entry.live !== undefined && entry.live !== golden) {
+    if (!subagent) markSessionRulesLive(active, golden)
+    return fullText
+  }
+  if (entry.live === undefined && !subagent) markSessionRulesLive(active, golden)
+  const ids = await fetchOwedRules(active, entry.rules, options?.agentId)
+  if (ids === null) return bare
+  const owedRules = entry.rules.filter((r) => ids.includes(r.id))
   return owedRules.length === 0 ? bare : withWholeRules(bare, owedRules)
 }
 
-/**
- * The Golden Rules the daemon delivered to this session, as stored at its
- * start. Undefined when none were stored (an older daemon, an evicted entry,
- * a fresh process): the caller then sends the frame's own rules.
- */
-function readSessionRules(
+interface SessionRulesView {
+  rules: DeliveredRule[]
+  live?: string
+}
+
+/** The session's stored rules (from its start reply) and the live-rules
+ *  fingerprint it was last given; undefined when none were stored. */
+function readSessionRulesEntry(
   root: string,
   sessionId: string
-): DeliveredRule[] | undefined {
+): SessionRulesView | undefined {
   const entry = asRecord(
     asRecord(readLifecycleState(root)?.session_rules)[sessionId]
   )
   if (!Array.isArray(entry.rules)) return undefined
-  return entry.rules.filter(
-    (r): r is DeliveredRule =>
-      typeof r?.id === 'string' && typeof r?.content === 'string'
-  )
+  return {
+    rules: entry.rules.filter(
+      (r): r is DeliveredRule =>
+        typeof r?.id === 'string' && typeof r?.content === 'string'
+    ),
+    ...(typeof entry.live === 'string' ? { live: entry.live } : {})
+  }
+}
+
+/** Records the live-rules fingerprint this session has been given. */
+function markSessionRulesLive(scope: WorkingSetScope, live: string): void {
+  try {
+    const entry = asRecord(
+      asRecord(readLifecycleState(scope.projectRoot)?.session_rules)[
+        scope.sessionId
+      ]
+    )
+    if (!Array.isArray(entry.rules)) return
+    writeLifecycleEntry(scope.projectRoot, 'session_rules', scope.sessionId, {
+      rules: entry.rules as DeliveredRule[],
+      at: typeof entry.at === 'number' ? entry.at : Date.now(),
+      live
+    })
+  } catch {
+    // Only narrows a later duplicate; the daemon's ledger still decides.
+  }
 }
 
 /**
@@ -10274,6 +10310,8 @@ const SESSION_RULES_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000
 interface SessionRulesEntry {
   rules: DeliveredRule[]
   at: number
+  /** Fingerprint of the live rules this session was last given. */
+  live?: string
 }
 
 interface EndingSession {

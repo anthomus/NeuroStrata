@@ -874,7 +874,7 @@ test('working-set GC PostToolUse maps updatedToolOutput and additionalContext', 
   }
 })
 
-test('without a daemon the Golden Rules ride on each changed tool call (fail open)', () => {
+test('Golden Rules go out once at session start, not on tool calls', () => {
   const root = canonicalTempDir('ns-claude-gr-once-')
   try {
     writeClaudeWorkingSetParent(root, 'claim before editing')
@@ -908,7 +908,7 @@ test('without a daemon the Golden Rules ride on each changed tool call (fail ope
     const b = touch('t2', 'src/b.ts')
     for (const r of [a, b]) {
       const ctx = r.hookSpecificOutput.additionalContext ?? ''
-      assert.match(ctx, /claim before editing/)
+      assert.ok(!ctx.includes('claim before editing'))
     }
     const compact = runClaudeReply(
       {
@@ -925,14 +925,14 @@ test('without a daemon the Golden Rules ride on each changed tool call (fail ope
     )
     writeClaudeWorkingSetParent(root, 'changed claude rule')
     const c = touch('t3', 'src/c.ts')
-    assert.match(c.hookSpecificOutput.additionalContext, /changed claude rule/)
+    assert.doesNotMatch(c.hookSpecificOutput.additionalContext, /changed claude rule/)
   } finally {
     resetModuleState()
     rmSync(root, { recursive: true, force: true })
   }
 })
 
-test('a subagent PostToolUse gets a changed rule but the main agent still does too', () => {
+test('a subagent PostToolUse is not sent a changed live rule without stored rules', () => {
   const root = canonicalTempDir('ns-claude-gr-sub-')
   try {
     writeClaudeWorkingSetParent(root, 'claim before editing')
@@ -964,12 +964,12 @@ test('a subagent PostToolUse gets a changed rule but the main agent still does t
       agent_id: 'agent-1',
       agent_type: 'general-purpose'
     })
-    assert.match(
+    assert.doesNotMatch(
       sub.hookSpecificOutput.additionalContext,
       /subagent-visible rule/
     )
     const main = touch('m1', 'src/m.ts')
-    assert.match(
+    assert.doesNotMatch(
       main.hookSpecificOutput.additionalContext,
       /subagent-visible rule/
     )
@@ -1036,7 +1036,7 @@ test('working-set GC SessionStart and Stop emit native shapes', () => {
       },
       root
     )
-    assert.match(
+    assert.doesNotMatch(
       next.hookSpecificOutput.additionalContext ?? '',
       /changed claude rule/
     )
@@ -1083,7 +1083,7 @@ test('working-set GC SessionStart and Stop emit native shapes', () => {
       },
       root
     )
-    assert.match(
+    assert.doesNotMatch(
       nextAfterTurnStop.hookSpecificOutput.additionalContext ?? '',
       /second changed claude rule/
     )
@@ -1689,6 +1689,92 @@ test("a pending report goes out before the agent's own prefixed MCP call", async
       readFileSync(join(repo, '.NeuroStrata', 'active_session.json'), 'utf8')
     )
     assert.deepEqual(file.pending_events ?? [], [])
+  } finally {
+    server.closeAllConnections?.()
+    server.close()
+    rmSync(base, { recursive: true, force: true })
+  }
+})
+
+test('the daemon decides which sessions and subagents are owed the Golden Rules', async () => {
+  const rule = { id: 'r-1', content: 'Rule one: claim before editing' }
+  const held = new Map()
+  const owedBodies = []
+  const server = http.createServer((req, res) => {
+    let body = ''
+    req.on('data', (c) => (body += c))
+    req.on('end', () => {
+      const b = body ? JSON.parse(body) : {}
+      const scope = `${b.session_id}|${b.agent_id ?? ''}`
+      const keys = held.get(scope) ?? new Set()
+      held.set(scope, keys)
+      const reply = (value) => {
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify(value))
+      }
+      if (req.url === '/session/event') {
+        const owed = keys.has(rule.id) ? [] : [rule]
+        keys.add(rule.id)
+        return reply({
+          ok: true,
+          did: [],
+          skipped: null,
+          golden_rules: owed,
+          already_delivered: []
+        })
+      }
+      if (req.url === '/context/owed') {
+        owedBodies.push(b)
+        const owed = b.rules.filter((r) => !keys.has(r.id)).map((r) => r.id)
+        for (const id of owed) keys.add(id)
+        return reply({ owed, epoch: 1 })
+      }
+      res.writeHead(503)
+      res.end()
+    })
+  })
+  await new Promise((done) => server.listen(0, '127.0.0.1', done))
+  const { base, repo } = lifecycleRepo(
+    `http://127.0.0.1:${server.address().port}/mcp`
+  )
+  try {
+    const env = runnerEnv({ CLAUDE_PROJECT_DIR: repo, CLAUDE_PID: '4242' })
+    const hook = async (event) => {
+      const run = await runHookAsync({ cwd: repo, ...event }, repo, env)
+      assert.equal(run.status, 0, run.stderr)
+      return JSON.parse(run.stdout).hookSpecificOutput?.additionalContext ?? ''
+    }
+    const touch = (session, n, extra = {}) =>
+      hook({
+        hook_event_name: 'PostToolUse',
+        session_id: session,
+        tool_name: 'Read',
+        tool_use_id: `${session}-${n}`,
+        tool_input: { file_path: `src/${session}-${n}.ts` },
+        tool_response: 'ok',
+        ...extra
+      })
+    const count = (text) => text.split('Rule one').length - 1
+    for (const session of ['ses-a', 'ses-b']) {
+      const start = await hook({
+        hook_event_name: 'SessionStart',
+        session_id: session,
+        source: 'startup'
+      })
+      assert.equal(count(start), 1, `${session} start: ${start}`)
+    }
+    let toolText = ''
+    for (let n = 0; n < 2; n++)
+      for (const session of ['ses-a', 'ses-b'])
+        toolText += await touch(session, n)
+    assert.equal(count(toolText), 0, toolText)
+    // A subagent has its own context: it is owed the rules once.
+    const sub1 = await touch('ses-a', 'sub1', { agent_id: 'agent-9' })
+    const sub2 = await touch('ses-a', 'sub2', { agent_id: 'agent-9' })
+    assert.equal(count(sub1), 1, sub1)
+    assert.equal(count(sub2), 0, sub2)
+    assert.ok(owedBodies.some((b) => b.agent_id === 'agent-9'))
+    assert.ok(owedBodies.every((b) => b.rules[0].id === 'r-1'))
   } finally {
     server.closeAllConnections?.()
     server.close()

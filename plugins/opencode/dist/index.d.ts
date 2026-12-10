@@ -802,10 +802,10 @@ export declare function runWorkingSetToolCycle(input: {
  * sent whole at session start (the rules the daemon named). On a changed
  * cycle the daemon says which of the session's stored rules this session, or
  * `agentId`'s context, is still owed (`fetchOwedRules`); only those go out,
- * whole. When the rules cannot be asked about (none stored, daemon away) the
- * frame carries its own rules: a duplicate is the safe failure.
- *
- * An unchanged cycle sends nothing.
+ * whole. With no stored rules, or no answer from the daemon, no rules block
+ * goes out: the start frame gave them and they change only through the
+ * daemon. A change to the live rule list since the session last got it goes
+ * out once in the frame. An unchanged cycle sends nothing.
  *
  * It never throws: a Stop hook that fails blocks the turn end, so any error
  * falls back to the cycle's own frame, rules included.

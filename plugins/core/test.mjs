@@ -11682,13 +11682,34 @@ describe('golden rules once per epoch: workingSetInjection', () => {
     })
 
   /** A daemon stand-in for POST /context/owed backed by a real key set. */
-  const owedDaemon = async (status = 200) => {
+  const owedDaemon = async (status = 200, startRules = []) => {
     const held = new Map()
     const calls = []
     const server = http.createServer((req, res) => {
       let body = ''
       req.on('data', (c) => (body += c))
       req.on('end', () => {
+        if (req.url === '/session/event') {
+          // A start owes every rule its scope has not been sent.
+          const b = JSON.parse(body)
+          const keys = held.get(`${b.session_id}|`) ?? new Set()
+          held.set(`${b.session_id}|`, keys)
+          const owed = startRules.filter(
+            (r) => !keys.has(`${r.id}\0${r.content}`)
+          )
+          for (const r of owed) keys.add(`${r.id}\0${r.content}`)
+          res.writeHead(200, { 'Content-Type': 'application/json' })
+          res.end(
+            JSON.stringify({
+              ok: true,
+              did: [],
+              skipped: null,
+              golden_rules: owed,
+              already_delivered: []
+            })
+          )
+          return
+        }
         if (req.url !== '/context/owed' || status !== 200) {
           res.writeHead(req.url === '/context/owed' ? status : 200, {
             'Content-Type': 'application/json'
@@ -11771,26 +11792,38 @@ describe('golden rules once per epoch: workingSetInjection', () => {
   })
 
   it('golden: two sessions sharing one session file each get the rules once', async () => {
-    const { root, scope, path } = setup('ns-gr-two-')
-    const d = await owedDaemon()
+    const { root, scope } = setup('ns-gr-two-')
+    const d = await owedDaemon(200, [R1, R2])
     try {
       await withDaemon(root, d)
-      const a = { ...scope, sessionId: 'ses-a' }
-      const b = { ...scope, sessionId: 'ses-b' }
-      storeRules(path, { 'ses-a': [R1, R2], 'ses-b': [R1, R2] })
       const mod = await import('./dist/index.js')
-      const sent = { 'ses-a': 0, 'ses-b': 0 }
+      const sessions = ['ses-a', 'ses-b'].map((sessionId) => ({
+        ...scope,
+        sessionId
+      }))
+      const text = Object.fromEntries(sessions.map((sc) => [sc.sessionId, '']))
+      for (const sc of sessions) {
+        await reportSessionStart(
+          { session_id: sc.sessionId, source: 'startup' },
+          {}
+        )
+        text[sc.sessionId] += await mod.workingSetInjection(
+          sc,
+          { changed: true },
+          { sessionStart: true }
+        )
+      }
       for (let i = 0; i < 4; i++)
-        for (const [sid, sc] of [
-          ['ses-a', a],
-          ['ses-b', b]
-        ]) {
-          const text = await mod.workingSetInjection(sc, { changed: true })
-          if (text.includes('Rule one') && text.includes('Rule two'))
-            sent[sid]++
-          else assert.ok(!text.includes('Rule one'), text)
-        }
-      assert.deepEqual(sent, { 'ses-a': 1, 'ses-b': 1 })
+        for (const sc of sessions)
+          text[sc.sessionId] += await mod.workingSetInjection(
+            sc,
+            await toolCycle(sc, `t${i}-${sc.sessionId}`)
+          )
+      const count = (t, needle) => t.split(needle).length - 1
+      for (const sid of Object.keys(text)) {
+        assert.equal(count(text[sid], 'Rule one'), 1, text[sid])
+        assert.equal(count(text[sid], 'Rule two'), 1, text[sid])
+      }
     } finally {
       d.server.close()
       lifecycleReset()
@@ -11798,22 +11831,22 @@ describe('golden rules once per epoch: workingSetInjection', () => {
     }
   })
 
-  it('golden: rules are sent when the owed call fails', async () => {
+  it('golden: when the owed call fails no rules block is sent', async () => {
     const { root, scope, path } = setup('ns-gr-down-')
     const d = await owedDaemon(503)
     try {
       await withDaemon(root, d)
       storeRules(path, { [scope.sessionId]: [R1] })
       const mod = await import('./dist/index.js')
-      assert.match(
-        await mod.workingSetInjection(scope, { changed: true }),
-        /always claim first/
-      )
+      const noRules = async () =>
+        !(await mod.workingSetInjection(scope, { changed: true })).includes(
+          'always claim first'
+        )
+      assert.ok(await noRules())
       d.server.close()
-      assert.match(
-        await mod.workingSetInjection(scope, { changed: true }),
-        /always claim first/
-      )
+      assert.ok(await noRules())
+      const saved = JSON.parse(readFileSync(path, 'utf8')).working_set
+      assert.equal(saved.golden_injected_fingerprint, '0'.repeat(64))
     } finally {
       d.server.close()
       lifecycleReset()
@@ -11821,16 +11854,15 @@ describe('golden rules once per epoch: workingSetInjection', () => {
     }
   })
 
-  it('golden: rules are sent when no stored rules exist for the session', async () => {
+  it('golden: no rules block is sent when no stored rules exist for the session', async () => {
     const { root, scope } = setup('ns-gr-nostore-')
     const d = await owedDaemon()
     try {
       await withDaemon(root, d)
       const mod = await import('./dist/index.js')
-      assert.match(
-        await mod.workingSetInjection(scope, { changed: true }),
-        /always claim first/
-      )
+      const text = await mod.workingSetInjection(scope, { changed: true })
+      assert.ok(!text.includes('always claim first'), text)
+      assert.match(text, /\[NeuroStrata Working Set\]/)
       assert.equal(d.calls.length, 0)
     } finally {
       d.server.close()
@@ -11839,26 +11871,26 @@ describe('golden rules once per epoch: workingSetInjection', () => {
     }
   })
 
-  it('golden: a reworded rule is sent once more', async () => {
+  it('golden: a rule reworded mid-session is sent whole once', async () => {
     const { root, scope, path } = setup('ns-gr-reword-')
     const d = await owedDaemon()
     try {
       await withDaemon(root, d)
-      storeRules(path, { [scope.sessionId]: [R1, R2] })
-      d.seed(scope.sessionId, [R1, R2])
+      storeRules(path, { [scope.sessionId]: [R1] })
+      d.seed(scope.sessionId, [R1])
       const mod = await import('./dist/index.js')
-      assert.ok(
-        !(await mod.workingSetInjection(scope, { changed: true })).includes(
-          'Rule two'
-        )
-      )
-      const reworded = { ...R2, content: 'Rule two: never skip the gate, ever' }
-      storeRules(path, { [scope.sessionId]: [R1, reworded] })
-      const next = await mod.workingSetInjection(scope, { changed: true })
-      assert.match(next, /never skip the gate, ever/)
-      assert.ok(!next.includes('Rule one'), next)
-      const after = await mod.workingSetInjection(scope, { changed: true })
+      const cycleText = async (id) =>
+        mod.workingSetInjection(scope, await toolCycle(scope, id))
+      assert.ok(!(await cycleText('c1')).includes('always claim first'))
+      // What a claim writes mid-session: the live rule list changes.
+      const parent = JSON.parse(readFileSync(path, 'utf8'))
+      parent.golden_rules = ['always claim first', 'never skip the gate']
+      writeFileSync(path, JSON.stringify(parent, null, 2))
+      const next = await cycleText('c2')
+      assert.match(next, /never skip the gate/)
+      const after = await cycleText('c3')
       assert.ok(!after.includes('never skip the gate'), after)
+      assert.ok(!(await cycleText('c4')).includes('never skip the gate'))
     } finally {
       d.server.close()
       lifecycleReset()
@@ -11911,8 +11943,9 @@ describe('golden rules once per epoch: workingSetInjection', () => {
         after.golden_injected_fingerprint,
         before.golden_injected_fingerprint
       )
+      // The main agent's start gave it the rules; nothing is owed here.
       const main = await mod.workingSetInjection(scope, { changed: true })
-      assert.match(main, /always claim first/)
+      assert.ok(!main.includes('always claim first'), main)
     } finally {
       rmSync(root, { recursive: true, force: true })
     }
@@ -12020,34 +12053,6 @@ describe('golden rules once per epoch: workingSetInjection', () => {
     }
   })
 
-  it('golden: rotating over-budget rules are each sent', async () => {
-    // Ids are long enough that even the shortest projections overflow the
-    // frame, which is what makes the renderer rotate a window of rules.
-    const rules = Array.from({ length: 5 }, (_, i) =>
-      wsNode(`rule:rot-${i}-${'x'.repeat(900)}`, 'golden_rule', {
-        label: `r${i}`,
-        summary: 's'.repeat(512)
-      })
-    )
-    const { root, scope, path } = setup('ns-gr-rotate-', rules)
-    try {
-      const mod = await import('./dist/index.js')
-      const lineOf = (text) =>
-        text.split('\n').find((line) => line.startsWith('  - rule:rot-'))
-      const seen = new Set()
-      for (let i = 0; i < 10 && seen.size < 5; i++) {
-        const cycle = await toolCycle(scope, `rot-${i}`)
-        const text = await mod.workingSetInjection(scope, cycle)
-        const line = lineOf(text)
-        assert.ok(line, text)
-        seen.add(line.match(/rule:rot-(\d)/)[1])
-      }
-      assert.equal(seen.size, 5, `rules sent: ${[...seen]}`)
-    } finally {
-      rmSync(root, { recursive: true, force: true })
-    }
-  })
-
   it('golden: an edit beyond the shortened budget still changes the mark', async () => {
     const root = canonicalTempDir('ns-gr-tail-')
     try {
@@ -12108,7 +12113,9 @@ describe('golden rules once per epoch: workingSetInjection', () => {
     try {
       const mod = await import('./dist/index.js')
       const first = await toolCycle(scope, 'replay-1')
-      assert.match(await mod.workingSetInjection(scope, first), /claim first/)
+      assert.ok(
+        !(await mod.workingSetInjection(scope, first)).includes('claim first')
+      )
       const again = await toolCycle(scope, 'replay-1')
       assert.equal(again.changed, false)
       assert.equal(await mod.workingSetInjection(scope, again), '')

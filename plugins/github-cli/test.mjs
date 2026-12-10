@@ -623,7 +623,7 @@ test('working-set GC postToolUse normalizes camelCase and replaces textResultFor
   }
 })
 
-test('without a daemon the Golden Rules ride on each changed tool call (fail open)', () => {
+test('Golden Rules go out once at session start, not on tool calls', () => {
   const root = canonicalTempDir('ns-github-gr-once-')
   try {
     writeGithubWorkingSetParent(root)
@@ -643,8 +643,8 @@ test('without a daemon the Golden Rules ride on each changed tool call (fail ope
         root
       ).reply
     assert.match(ctx(start()), /claim before editing/)
-    assert.match(ctx(touch('t1', 'src/a.ts')), /claim before editing/)
-    assert.match(ctx(touch('t2', 'src/b.ts')), /claim before editing/)
+    assert.ok(!ctx(touch('t1', 'src/a.ts')).includes('claim before editing'))
+    assert.ok(!ctx(touch('t2', 'src/b.ts')).includes('claim before editing'))
     assert.match(ctx(start()), /claim before editing/)
     writeFileSync(
       join(root, '.NeuroStrata', 'active_session.json'),
@@ -656,7 +656,7 @@ test('without a daemon the Golden Rules ride on each changed tool call (fail ope
         golden_rules: ['changed github rule']
       })
     )
-    assert.match(ctx(touch('t3', 'src/c.ts')), /changed github rule/)
+    assert.doesNotMatch(ctx(touch('t3', 'src/c.ts')), /changed github rule/)
   } finally {
     resetModuleState()
     rmSync(root, { recursive: true, force: true })

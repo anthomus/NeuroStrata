@@ -637,7 +637,7 @@ test('working-set GC PostToolUse records context without unsupported fields', ()
   }
 })
 
-test('without a daemon the Golden Rules ride on each changed tool call (fail open)', () => {
+test('Golden Rules go out once at session start, not on tool calls', () => {
   const root = canonicalTempDir('ns-codex-gr-once-')
   try {
     writeCodexWorkingSetParent(root, 'claim before editing')
@@ -669,14 +669,14 @@ test('without a daemon the Golden Rules ride on each changed tool call (fail ope
     )
     for (const r of [touch('t1', 'src/a.ts'), touch('t2', 'src/b.ts')]) {
       const ctx = r.hookSpecificOutput.additionalContext ?? ''
-      assert.match(ctx, /claim before editing/)
+      assert.ok(!ctx.includes('claim before editing'))
     }
     assert.match(
       session().hookSpecificOutput.additionalContext,
       /claim before editing/
     )
     writeCodexWorkingSetParent(root, 'changed codex rule')
-    assert.match(
+    assert.doesNotMatch(
       touch('t3', 'src/c.ts').hookSpecificOutput.additionalContext,
       /changed codex rule/
     )
@@ -686,7 +686,7 @@ test('without a daemon the Golden Rules ride on each changed tool call (fail ope
   }
 })
 
-test('a Codex subagent gets a changed rule and the main agent still gets it', () => {
+test('a Codex subagent is not sent a changed live rule without stored rules', () => {
   const root = canonicalTempDir('ns-codex-gr-sub-')
   try {
     writeCodexWorkingSetParent(root, 'claim before editing')
@@ -716,12 +716,12 @@ test('a Codex subagent gets a changed rule and the main agent still gets it', ()
       ).reply
     writeCodexWorkingSetParent(root, 'subagent-visible rule')
     const sub = touch('s1', 'src/s.ts', { agent_id: 'agent-1' })
-    assert.match(
+    assert.doesNotMatch(
       sub.hookSpecificOutput.additionalContext,
       /subagent-visible rule/
     )
     const main = touch('m1', 'src/m.ts')
-    assert.match(
+    assert.doesNotMatch(
       main.hookSpecificOutput.additionalContext,
       /subagent-visible rule/
     )
@@ -775,7 +775,7 @@ test('working-set GC SessionStart UserPromptSubmit and Stop emit native shapes',
       root
     ).reply
     assert.equal(prompt.hookSpecificOutput.hookEventName, 'UserPromptSubmit')
-    assert.match(
+    assert.doesNotMatch(
       prompt.hookSpecificOutput.additionalContext,
       /changed codex rule/
     )
