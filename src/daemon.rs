@@ -3110,17 +3110,13 @@ async fn handle_http_session_event(
     }
     // A session the plugin does not report on (a child, another folder):
     // its recall epoch starts over and nothing else is applied.
+    // No rules either: nothing shows this reply, and the next tool hook of
+    // that context asks for what it owes.
     if req.get("recall_only").and_then(serde_json::Value::as_bool) == Some(true) {
-        let mut reply = serde_json::json!({"ok": true, "recall_only": true});
-        crate::task::session_events::attach_golden_rules(
-            &mut reply,
-            &event,
-            &state.vector_store,
-            &state.delivered,
-            &state.golden_rules,
-        )
-        .await;
-        return (axum::http::StatusCode::OK, axum::Json(reply));
+        return (
+            axum::http::StatusCode::OK,
+            axum::Json(serde_json::json!({"ok": true, "recall_only": true})),
+        );
     }
     let mut reply = crate::task::session_events::handle_session_event(
         event.clone(),
@@ -3142,40 +3138,42 @@ async fn handle_http_session_event(
 
 /// A tool hook asks which Golden Rules its session (and agent) is still owed
 /// (see `context::owed`): the namespace's current rules, whole, those the
-/// ledger has not recorded for the scope. A body without a tracked session is
-/// a 400 and the plugin sends no rules block.
+/// scope has not been shown, within the body's `max_bytes`. What it sends
+/// counts once the plugin settles the body's `request_id`. A body without a
+/// tracked session is a 400, a failed store read a 503; either way the
+/// plugin sends the frame's own rules.
 async fn handle_http_context_owed(
     State(state): State<AppState>,
     Json(req): Json<serde_json::Value>,
 ) -> impl axum::response::IntoResponse {
-    let namespace = req
+    use axum::http::StatusCode;
+    let failed = |status: StatusCode, error: String| {
+        (status, axum::Json(serde_json::json!({ "error": error })))
+    };
+    let Some(raw) = req
         .get("namespace")
         .and_then(serde_json::Value::as_str)
-        .filter(|ns| crate::server::check_namespace_arg(ns).is_ok());
-    let reply = match namespace {
-        Some(raw) => {
-            let namespace = crate::server::resolve_namespace(&state.vector_store, raw).await;
-            match crate::context::owed::current_golden_rules(
-                &state.vector_store,
-                &state.golden_rules,
-                &namespace,
-            )
-            .await
-            {
-                Ok(rules) => {
-                    crate::context::owed::owed_reply(&req, &namespace, rules, &state.delivered)
-                }
-                Err(error) => Err(error),
-            }
-        }
-        None => Err("a valid namespace is required".to_string()),
+        .filter(|ns| crate::server::check_namespace_arg(ns).is_ok())
+    else {
+        return failed(
+            StatusCode::BAD_REQUEST,
+            "a valid namespace is required".to_string(),
+        );
     };
-    match reply {
-        Ok(body) => (axum::http::StatusCode::OK, axum::Json(body)),
-        Err(error) => (
-            axum::http::StatusCode::BAD_REQUEST,
-            axum::Json(serde_json::json!({"error": error})),
-        ),
+    let namespace = crate::server::resolve_namespace(&state.vector_store, raw).await;
+    let rules = match crate::context::owed::current_golden_rules(
+        &state.vector_store,
+        &state.golden_rules,
+        &namespace,
+    )
+    .await
+    {
+        Ok(rules) => rules,
+        Err(error) => return failed(StatusCode::SERVICE_UNAVAILABLE, error),
+    };
+    match crate::context::owed::owed_reply(&req, &namespace, rules, &state.delivered) {
+        Ok(body) => (StatusCode::OK, axum::Json(body)),
+        Err(error) => failed(StatusCode::BAD_REQUEST, error),
     }
 }
 
@@ -5568,14 +5566,13 @@ mod tests {
             .await
             .into_response();
         assert_eq!(reply.status(), axum::http::StatusCode::OK);
-        // The reply names the rules it owes the session, like a start's.
+        // Nothing shows a recall-only reply: it carries no rules.
         let bytes = axum::body::to_bytes(reply.into_body(), usize::MAX)
             .await
             .unwrap();
         let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(body["recall_only"], serde_json::json!(true), "{body}");
-        assert_eq!(body["golden_rules"], serde_json::json!([]), "{body}");
-        assert_eq!(body["already_delivered"], serde_json::json!([]), "{body}");
+        assert!(body.get("golden_rules").is_none(), "{body}");
         assert!(!state.delivered.is_delivered(&scope("s2", None), "m1#abc"));
     }
 

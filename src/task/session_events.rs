@@ -71,6 +71,14 @@ pub struct SessionEvent {
     pub replaces: Option<String>,
     pub replaced_ended: bool,
     pub excerpt: Option<String>,
+    /// A subagent of `session_id` whose own context was reset (an OpenCode
+    /// child session's compaction): only its recall scope starts over.
+    pub agent_id: Option<String>,
+    /// Names the Golden Rules a start reply sends, so the plugin can settle
+    /// them once it showed them (see [`attach_golden_rules`]).
+    pub request_id: Option<String>,
+    /// The bytes of rule text the start frame has room for.
+    pub rules_max_bytes: Option<usize>,
 }
 
 impl SessionEvent {
@@ -96,6 +104,9 @@ impl SessionEvent {
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
             excerpt: text("excerpt"),
+            agent_id: text("agent_id"),
+            request_id: text("request_id"),
+            rules_max_bytes: crate::context::owed::max_bytes_arg(v, "rules_max_bytes"),
         }
     }
 }
@@ -125,20 +136,34 @@ pub fn begin_recall_epoch(
     let Some(session_id) = &ev.session_id else {
         return;
     };
+    // A subagent's own reset (an OpenCode child session compacting) starts
+    // only its scope over: its tool calls are keyed (session, agent).
+    if let Some(agent) = ev.agent_id.as_deref() {
+        ledger.begin_epoch(
+            &SessionScope::new(namespace, session_id, Some(agent)),
+            start,
+        );
+        return;
+    }
     let scope = SessionScope::new(namespace, session_id, None);
     // The report names no agent: its subagents' scopes start over too.
     ledger.begin_session_epoch(&scope, start);
 }
 
-/// Adds the Golden Rules this session is owed to the reply of a start or
-/// compact report, and records them as delivered. Call it after
-/// [`begin_recall_epoch`], so a report that emptied the context owes them
-/// again while a resume owes only what it has not been sent. The reply gains
-/// `golden_rules: [{id, content}]` (whole, never cut) and `already_delivered:
-/// [id]`. Nothing is added, nor recorded, for another kind, a report the
-/// daemon skipped or failed (its sender sends it again), or without a
-/// session: the plugin then renders as it did before. The rules come from
-/// `cache` (see [`current_golden_rules`]), the same ones `/context/owed` uses.
+/// Adds the Golden Rules this session is owed to the reply of a start
+/// report. Call it after [`begin_recall_epoch`], so a report that emptied
+/// the context owes them again while a resume owes only what it has not been
+/// shown. The reply gains `golden_rules: [{id, content}]` (whole, never cut,
+/// as many as fit `rules_max_bytes`), `already_delivered: [id]` and
+/// `left_out: [id]` (owed, for the next hook). They are recorded under the
+/// report's `request_id` and count only once the plugin settles it, after
+/// its start frame showed them; a report without one records nothing. A
+/// compaction gets none: its hook reply is not shown, and the start after it
+/// (or the next tool hook) gets them. Nothing is added for another kind, a
+/// report the daemon skipped or failed (its sender sends it again), or
+/// without a session: the plugin then renders as it did before. The rules
+/// come from `cache` (see [`current_golden_rules`]), the same ones
+/// `/context/owed` uses.
 pub async fn attach_golden_rules(
     reply: &mut Value,
     ev: &SessionEvent,
@@ -147,11 +172,8 @@ pub async fn attach_golden_rules(
     cache: &crate::context::owed::GoldenRuleCache,
 ) {
     use crate::context::owed::{current_golden_rules, deliver_rules};
-    use crate::context::send_once::delivery_from_args;
-    if !matches!(
-        ev.kind,
-        Some(SessionEventKind::Start | SessionEventKind::Compact)
-    ) {
+    use crate::context::send_once::rules_delivery_from_args;
+    if ev.kind != Some(SessionEventKind::Start) {
         return;
     }
     let (Some(raw_ns), Some(session)) = (ev.namespace.as_deref(), ev.session_id.as_deref()) else {
@@ -167,10 +189,15 @@ pub async fn attach_golden_rules(
     let Ok(rules) = current_golden_rules(store, cache, &namespace).await else {
         return;
     };
-    let delivery = delivery_from_args(&json!({ "session_id": session }), &namespace, ledger);
-    let (owed, held) = deliver_rules(delivery.as_ref(), rules);
-    reply["golden_rules"] = json!(owed);
-    reply["already_delivered"] = json!(held);
+    let mut args = json!({ "session_id": session });
+    if let Some(request) = &ev.request_id {
+        args["request_id"] = json!(request);
+    }
+    let delivery = rules_delivery_from_args(&args, &namespace, ledger);
+    let out = deliver_rules(delivery.as_ref(), rules, ev.rules_max_bytes);
+    reply["golden_rules"] = json!(out.golden_rules);
+    reply["already_delivered"] = json!(out.already_delivered);
+    reply["left_out"] = json!(out.left_out);
 }
 
 /// The HTTP status for a reply of [`handle_session_event`]: 403 for a folder
@@ -942,6 +969,22 @@ mod tests {
         );
         begin_recall_epoch(&other, NS, &ledger);
         assert!(ledger.is_delivered(&scope, "m1#abc"));
+        // A subagent's own compaction (an OpenCode child session, reported
+        // under its top session) starts only its scope over: the scope its
+        // tool calls use.
+        let child = SessionScope::new(NS, "s1", Some("child"));
+        ledger.begin_epoch(&child, EpochStart::Resume);
+        ledger.mark_delivered(&child, &keys);
+        let compacted = SessionEvent::from_json(&json!({
+            "namespace": NS, "session_id": "s1", "agent_id": "child",
+            "folder": "/x", "kind": "compact", "recall_only": true,
+        }));
+        begin_recall_epoch(&compacted, NS, &ledger);
+        assert!(!ledger.is_delivered(&child, "m1#abc"));
+        assert!(
+            ledger.is_delivered(&scope, "m1#abc"),
+            "the parent keeps its set"
+        );
     }
 
     /// A start returns each Golden Rule whole once per epoch: a resume
@@ -974,6 +1017,7 @@ mod tests {
         let report = |reason: &str| {
             let mut body = event("start", "ses-a", &f.root());
             body["reason"] = json!(reason);
+            body["request_id"] = json!(format!("start-{reason}"));
             SessionEvent::from_json(&body)
         };
         let run = |ev: SessionEvent| {
@@ -992,11 +1036,33 @@ mod tests {
             "{first}"
         );
         assert_eq!(first["already_delivered"], json!([]));
+        assert_eq!(first["left_out"], json!([]));
+        // Not shown yet (the plugin has not settled the start): a resume
+        // owes the rule again.
+        let resumed = run(report("resume")).await;
+        assert_eq!(resumed["golden_rules"][0]["id"], json!("r-1"), "{resumed}");
+        // The start frame showed it: the plugin settles the request.
+        let scope = crate::context::delivered::SessionScope::new(NS, "ses-a", None);
+        ledger.settle(&scope, "start-resume");
         let resumed = run(report("resume")).await;
         assert_eq!(resumed["golden_rules"], json!([]), "{resumed}");
         assert_eq!(resumed["already_delivered"], json!(["r-1"]));
         let cleared = run(report("clear")).await;
         assert_eq!(cleared["golden_rules"][0]["id"], json!("r-1"), "{cleared}");
+        // A compaction's hook reply is not shown: it carries no rules and
+        // records none, so the start after it owes them.
+        let compact = SessionEvent::from_json(&event("compact", "ses-a", &f.root()));
+        let compacted = run(compact).await;
+        assert!(compacted.get("golden_rules").is_none(), "{compacted}");
+        let after = run(report("compact")).await;
+        assert_eq!(after["golden_rules"][0]["id"], json!("r-1"), "{after}");
+        // A start without a request id (an older plugin) records nothing.
+        let mut old = event("start", "ses-b", &f.root());
+        old["reason"] = json!("startup");
+        run(SessionEvent::from_json(&old)).await;
+        old["reason"] = json!("resume");
+        let again = run(SessionEvent::from_json(&old)).await;
+        assert_eq!(again["golden_rules"][0]["id"], json!("r-1"), "{again}");
         // An end report carries no rules.
         let mut end = send(&f, event("end", "ses-a", &f.root()), NOW).await;
         attach_golden_rules(
@@ -1008,6 +1074,33 @@ mod tests {
         )
         .await;
         assert!(end.get("golden_rules").is_none(), "{end}");
+    }
+
+    /// A store that cannot list the rules: the read fails, nothing is cached
+    /// (the next read tries again) and the start reply carries no rules, so
+    /// the plugin renders its own; nothing is recorded.
+    #[tokio::test]
+    async fn a_failed_rule_read_attaches_and_records_nothing() {
+        use crate::context::delivered::DeliveredLedger;
+        use crate::context::owed::{current_golden_rules, GoldenRuleCache};
+        let f = fixture().await;
+        let flaky = Arc::new(FlakyStore {
+            inner: f.store.clone(),
+            fail_writes: AtomicBool::new(false),
+            fail_list: AtomicBool::new(true),
+        });
+        let store: Arc<dyn VectorStore> = flaky.clone();
+        let (ledger, cache) = (DeliveredLedger::default(), GoldenRuleCache::default());
+        assert!(current_golden_rules(&store, &cache, NS).await.is_err());
+        let mut body = event("start", "ses-a", &f.root());
+        body["reason"] = json!("startup");
+        body["request_id"] = json!("start-1");
+        let ev = SessionEvent::from_json(&body);
+        let mut reply = json!({"ok": true});
+        attach_golden_rules(&mut reply, &ev, &store, &ledger, &cache).await;
+        assert!(reply.get("golden_rules").is_none(), "{reply}");
+        flaky.fail_list.store(false, Ordering::SeqCst);
+        assert!(current_golden_rules(&store, &cache, NS).await.is_ok());
     }
 
     struct Fixture {
