@@ -7,7 +7,7 @@ import unittest
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import context_repeats as cr  # noqa: E402
 
-RULE = "Rule: always claim a task before editing any file."
+RULE = "[NeuroStrata Golden Rules] always claim a task before editing any file."
 
 
 def hook(ts, text):
@@ -77,6 +77,36 @@ class ContextRepeats(unittest.TestCase):
         self.assertEqual(r["first_turn"], len(RULE) + len(line))
         self.assertAlmostEqual(r["hours"], 1 + 3 / 3600, places=6)
         self.assertEqual(r["tools"], 3)
+
+    def test_only_neurostrata_hook_text_counts(self):
+        other = "Another plugin: remember to run the formatter before committing."
+        path = self.write([
+            hook("2026-12-10T10:00:00Z", other),
+            hook("2026-12-10T10:01:00Z", other),
+            hook("2026-12-10T10:02:00Z", RULE),
+        ])
+        r = cr.run("2026-12-10T00:00:00Z", "2026-12-11T00:00:00Z", [path])
+        self.assertEqual(r["count"]["hook PostToolUse"], 1)
+        self.assertEqual(r["total"]["hook PostToolUse"], len(RULE))
+        self.assertEqual(r["rep"]["hook PostToolUse"], 0)
+
+    def test_a_reply_to_a_call_made_before_the_window_counts(self):
+        text = "Governing memory: use one implementation per rule."
+        path = self.write([
+            {"type": "assistant", "timestamp": "2026-12-10T09:59:59Z",
+             "message": {"id": "m0", "content": [
+                 {"type": "tool_use", "id": "t0",
+                  "name": "mcp__neurostrata__neurostrata_get_snapshot"}]}},
+            {"type": "user", "timestamp": "2026-12-10T10:00:01Z",
+             "message": {"content": [
+                 {"type": "tool_result", "tool_use_id": "t0",
+                  "content": [{"type": "text", "text": text}]}]}},
+        ])
+        r = cr.run("2026-12-10T10:00:00Z", "2026-12-11T00:00:00Z", [path])
+        self.assertEqual(r["count"]["mcp get_snapshot"], 1)
+        self.assertEqual(r["total"]["mcp get_snapshot"], len(text))
+        # The call itself is outside the window: it is not counted.
+        self.assertEqual(r["tools"], 0)
 
     def test_single_event_session_has_zero_per_hour(self):
         path = self.write([hook("2026-12-10T10:00:00Z", RULE)])

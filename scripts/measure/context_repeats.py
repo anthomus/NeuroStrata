@@ -4,9 +4,11 @@ Usage: python -I scripts/measure/context_repeats.py <since ISO> <until ISO> <tra
 
 Main chain only. A line counts as repeated when the same session already
 received the identical line (stripped, >= 20 chars) on any NeuroStrata surface
-since the last /clear or compaction boundary. Surfaces: hook events, and the
-replies of mcp__neurostrata__* tools by tool name. Text is converted to tokens
-at the measured ~2.24 chars per token; API usage supplies context growth.
+since the last /clear or compaction boundary. Surfaces: hook events whose text
+carries a NeuroStrata marker ("[NeuroStrata"; other plugins' hook text is not
+counted), and the replies of mcp__neurostrata__* tools by tool name, also a
+reply inside the window to a call made just before it. Text is converted to
+tokens at the measured ~2.24 chars per token; API usage supplies context growth.
 
 Hook size is the text length of the hook content, not len(json.dumps(...)) as
 the older burn.py measured, so hook numbers run slightly lower than old runs.
@@ -23,6 +25,17 @@ from datetime import datetime
 
 CPT = 2.24
 MIN_LINE = 20
+# Every NeuroStrata hook block starts with one ("[NeuroStrata Active Context]",
+# "[NeuroStrata Golden Rules ...]", "[NeuroStrata Governing Memories ...]").
+MARKER = "[NeuroStrata"
+NS_TOOL = "mcp__neurostrata__"
+
+
+def ns_calls(message):
+    """(id, surface) of the NeuroStrata tool calls in an assistant message."""
+    for b in message.get("content") or []:
+        if b.get("type") == "tool_use" and b["name"].startswith(NS_TOOL):
+            yield b["id"], b["name"].replace("mcp__neurostrata__neurostrata_", "mcp ")
 
 
 def text_of(c):
@@ -62,7 +75,13 @@ def analyze(since, until, paths):
                     continue
                 e = json.loads(line)
                 ts = e.get("timestamp") or ""
-                if e.get("isSidechain") or not (since <= ts < until):
+                if e.get("isSidechain"):
+                    continue
+                if not (since <= ts < until):
+                    # A call made just before the window names the reply
+                    # that lands inside it.
+                    if e.get("type") == "assistant":
+                        ns_ids.update(ns_calls(e["message"]))
                     continue
                 dt = _parse(ts)
                 if dt:
@@ -78,15 +97,16 @@ def analyze(since, until, paths):
                 if t == "attachment":
                     a = e.get("attachment", {})
                     if a.get("type") in ("hook_additional_context", "hook_system_message"):
-                        surface = "hook " + str(a.get("hookEvent"))
-                        body = text_of(a.get("content"))
+                        text = text_of(a.get("content"))
+                        if MARKER in text:
+                            surface = "hook " + str(a.get("hookEvent"))
+                            body = text
                 elif t == "assistant":
                     m = e["message"]
                     for b in m.get("content") or []:
                         if b.get("type") == "tool_use":
                             tool_ids.add(b["id"])
-                            if b["name"].startswith("mcp__neurostrata__"):
-                                ns_ids[b["id"]] = b["name"].replace("mcp__neurostrata__neurostrata_", "mcp ")
+                    ns_ids.update(ns_calls(m))
                     u = m.get("usage") or {}
                     c = (u.get("input_tokens", 0) + u.get("cache_read_input_tokens", 0)
                          + u.get("cache_creation_input_tokens", 0))
