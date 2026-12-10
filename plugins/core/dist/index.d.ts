@@ -188,7 +188,7 @@ export declare function isSessionScopedTool(toolName: string): boolean;
  */
 export declare function addSessionWorktree(toolName: string, args: Record<string, unknown>, projectDir: string | undefined): boolean;
 /**
- * Marks a claim, create or get call `stateless: true`: the daemon keeps no
+ * Marks a claim, create, get or snapshot call `stateless: true`: the daemon keeps no
  * delivery scope for it and sends everything. Changes `args` in place; true
  * when it did.
  */

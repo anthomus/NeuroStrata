@@ -1084,11 +1084,12 @@ describe('claim scope from a linked worktree', () => {
     }
   })
 
-  it('withoutDeliveryScope marks only claim, create and get stateless', () => {
+  it('withoutDeliveryScope marks only claim, create, get and snapshot stateless', () => {
     for (const tool of [
       'neurostrata_task_claim',
       'mcp__neurostrata__neurostrata_task_create',
-      'neurostrata_task_get'
+      'neurostrata_task_get',
+      'neurostrata_get_snapshot'
     ]) {
       const args = { session_id: 's1' }
       assert.equal(withoutDeliveryScope(tool, args), true, tool)

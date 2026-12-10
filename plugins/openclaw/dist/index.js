@@ -1747,10 +1747,11 @@ export function addSessionWorktree(toolName, args, projectDir) {
 const DELIVERY_SCOPED_TOOLS = [
     'neurostrata_task_claim',
     'neurostrata_task_create',
-    'neurostrata_task_get'
+    'neurostrata_task_get',
+    'neurostrata_get_snapshot'
 ];
 /**
- * Marks a claim, create or get call `stateless: true`: the daemon keeps no
+ * Marks a claim, create, get or snapshot call `stateless: true`: the daemon keeps no
  * delivery scope for it and sends everything. Changes `args` in place; true
  * when it did.
  */
@@ -8093,7 +8094,9 @@ export async function handleHookEvent(event) {
         // task_claim / get_snapshot get the session's project folder as
         // `worktree`; the allow below carries the changed input.
         addSessionWorktree(toolNameRaw, toolInput, effectiveProjectRoot(config));
-        stampHarnessSessionId(toolNameRaw, toolInput, eventSessionId, asString(event.agent_id));
+        // The same agent id every spelling the file-touch scope reads: a runner
+        // that sends `agentId` must not look like its parent's own call.
+        stampHarnessSessionId(toolNameRaw, toolInput, eventSessionId, touchSession.agentId);
         // Track native task mutation tools (claim/update/complete) for state bookkeeping.
         trackNativeTaskToolCall(toolNameRaw, firstRecord(toolInput), asRecord(event), asString(event.cwd) ?? effectiveProjectRoot(config));
         // Code execution: inspect OpenCode V2 Code Mode to update task/session state.

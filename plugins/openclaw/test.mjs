@@ -366,7 +366,8 @@ test('a subagent claim without an agent id gets the rules whole', async () => {
   for (const tool of [
     'neurostrata_task_claim',
     'neurostrata_task_create',
-    'neurostrata_task_get'
+    'neurostrata_task_get',
+    'neurostrata_get_snapshot'
   ]) {
     const out = await mod.default.handleHookEvent({
       hook_event_name: 'PreToolUse',

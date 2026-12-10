@@ -1973,11 +1973,12 @@ export function addSessionWorktree(
 const DELIVERY_SCOPED_TOOLS = [
   'neurostrata_task_claim',
   'neurostrata_task_create',
-  'neurostrata_task_get'
+  'neurostrata_task_get',
+  'neurostrata_get_snapshot'
 ]
 
 /**
- * Marks a claim, create or get call `stateless: true`: the daemon keeps no
+ * Marks a claim, create, get or snapshot call `stateless: true`: the daemon keeps no
  * delivery scope for it and sends everything. Changes `args` in place; true
  * when it did.
  */
