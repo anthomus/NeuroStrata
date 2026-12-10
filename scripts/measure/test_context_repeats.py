@@ -78,6 +78,12 @@ class ContextRepeats(unittest.TestCase):
         self.assertAlmostEqual(r["hours"], 1 + 3 / 3600, places=6)
         self.assertEqual(r["tools"], 3)
 
+    def test_single_event_session_has_zero_per_hour(self):
+        path = self.write([hook("2026-12-10T10:00:00Z", RULE)])
+        r = cr.run("2026-12-10T00:00:00Z", "2026-12-11T00:00:00Z", [path])
+        self.assertEqual(r["hours"], 0)
+        self.assertIn("per session hour 0 tok", cr.render(r))
+
 
 if __name__ == "__main__":
     unittest.main()

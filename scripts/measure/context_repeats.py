@@ -145,11 +145,13 @@ def render(r):
     T = sum(total.values())
     R = sum(rep.values())
     tools = r["tools"]
+    # a zero-length span (one event) has no meaningful rate
+    per_hour = T / CPT / r["hours"] if r["hours"] else 0
     out = [
         f'tool calls {tools}   NeuroStrata text {T/CPT:,.0f} tok   repeated {R/CPT:,.0f} tok '
         f'({100*R/max(T,1):.0f}%)   per tool call {T/CPT/max(tools,1):.0f} tok',
         f'first turn {r["first_turn"]/CPT:,.0f} tok   per session hour '
-        f'{T/CPT/max(r["hours"],1e-9):,.0f} tok   '
+        f'{per_hour:,.0f} tok   '
         f'sessions {r["sessions"]}   api calls {r["api_calls"]}',
     ]
     if r["growth"]:
