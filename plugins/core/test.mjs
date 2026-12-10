@@ -12972,6 +12972,87 @@ describe('session start, end and compaction reports', () => {
       }
     })
 
+    it('shows long rules whole, past the per-rule and frame caps', async () => {
+      const rules = Array.from({ length: 6 }, (_, i) => ({
+        id: `long-${i}`,
+        content: `Rule ${i}: ${'x'.repeat(900)} END${i}`
+      }))
+      const { d, root, scope } = await frameAfterStart({
+        golden_rules: rules,
+        already_delivered: []
+      })
+      try {
+        await reportSessionStart({ session_id: 'ses-s', source: 'startup' }, {})
+        const text = await frame(scope)
+        assert.ok(Buffer.byteLength(text) > 4096, 'past the frame cap')
+        for (const r of rules) assert.ok(text.includes(`END${r.id.slice(-1)}`))
+        assert.ok(text.includes('x'.repeat(900)))
+        assert.match(text, /\[NeuroStrata Working Set\]/)
+      } finally {
+        d.server.close()
+        lifecycleReset()
+        rmSync(root, { recursive: true, force: true })
+      }
+    })
+
+    it('replaces the rules the working-set state already holds', async () => {
+      const d = await recordingDaemon({
+        ok: true,
+        did: [],
+        skipped: null,
+        golden_rules: [rule],
+        already_delivered: []
+      })
+      const root = await project(d.endpoint)
+      try {
+        const scope = wsScope(root, {
+          namespace: 'LifecycleNs',
+          sessionId: 'ses-s'
+        })
+        wsParent(
+          root,
+          wsState(scope, {
+            roots: [
+              wsNode('rule:old', 'golden_rule', { summary: 'old state rule' })
+            ]
+          })
+        )
+        await reportSessionStart({ session_id: 'ses-s', source: 'startup' }, {})
+        const text = await frame(scope)
+        assert.match(text, /whole text from the daemon/)
+        assert.ok(!text.includes('old state rule'), text)
+      } finally {
+        d.server.close()
+        lifecycleReset()
+        rmSync(root, { recursive: true, force: true })
+      }
+    })
+
+    it('forgets the stored rules when the session ends', async () => {
+      const { d, root } = await frameAfterStart({
+        golden_rules: [rule],
+        already_delivered: []
+      })
+      try {
+        await reportSessionStart({ session_id: 'ses-s', source: 'startup' }, {})
+        await writeSessionHandoff(
+          { hook_event_name: 'SessionEnd', session_id: 'ses-s' },
+          {}
+        )
+        const kept = JSON.parse(
+          readFileSync(
+            join(root, '.NeuroStrata', 'active_session.json'),
+            'utf8'
+          )
+        )
+        assert.equal(kept.session_rules['ses-s'], undefined)
+      } finally {
+        d.server.close()
+        lifecycleReset()
+        rmSync(root, { recursive: true, force: true })
+      }
+    })
+
     it('an older daemon without the field leaves the file rules in the frame', async () => {
       const { d, root, scope } = await frameAfterStart({})
       try {

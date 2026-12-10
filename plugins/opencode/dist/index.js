@@ -4331,6 +4331,23 @@ function wsHandoffLine(activeSession) {
     // bound the emitted line.
     return `[NeuroStrata Handoff] ${wsTruncateEscapedToken(wsEscapeFrameToken(note), WORKING_SET_SUMMARY_MAX_BYTES)}\n`;
 }
+/**
+ * The rules the daemon delivered, whole, in the frame's rules section. They
+ * bypass the per-rule and frame byte caps: the daemon records them as
+ * delivered whole, and a Golden Rule is never cut short. Only the frame's
+ * own marker characters are escaped.
+ */
+function withWholeRules(frame, rules) {
+    const workingHeading = '[NeuroStrata Working Set]\n';
+    const at = frame.indexOf(workingHeading);
+    if (at < 0)
+        return frame;
+    const block = '[NeuroStrata Golden Rules — ALWAYS ENFORCED]\n' +
+        rules
+            .map((r) => `  - ${wsEscapeFrameToken(r.id)} | ${wsEscapeFrameToken(wsNormalizedText(r.content).trim())}\n`)
+            .join('');
+    return frame.slice(0, at) + block + frame.slice(at);
+}
 /** Render one bounded, marker-safe frame; state nodes are never demoted here. */
 export function renderWorkingSetFrame(state, activeSession, options) {
     const close = `${WORKING_SET_FRAME_CLOSE}\n`;
@@ -5461,9 +5478,10 @@ async function workingSetInjectionInner(scope, cycle, options) {
     const startFrame = (cycleFrame) => {
         if (owed === undefined)
             return cycleFrame;
-        return owed.length === 0
-            ? renderWorkingSetFrame(state, parent, { omitGoldenRules: true }).text
-            : renderWorkingSetFrame(state, { ...parent, golden_rules: owed }).text;
+        const bare = renderWorkingSetFrame(state, parent, {
+            omitGoldenRules: true
+        }).text;
+        return owed.length === 0 ? bare : withWholeRules(bare, owed);
     };
     // Send the cycle's own frame only with the rules fingerprint of that very
     // text, so what is marked sent is always what was sent.
@@ -8296,6 +8314,7 @@ function lifecycleBody(event, kind, folder) {
 }
 /** The Golden Rules a session's context holds, as the daemon delivered them
  *  (whole): what the tool hooks ask the daemon about. */
+const SESSION_RULES_MAX_ENTRIES = 20;
 const SESSION_RULES_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 /**
  * The session a starting one replaces, from harness facts only:
@@ -8368,6 +8387,15 @@ function writeLifecycleEntry(root, map, key, entry) {
                 if (typeof asRecord(e).at === 'number' &&
                     Date.now() - asRecord(e).at > SESSION_RULES_MAX_AGE_MS)
                     delete entries[id];
+        if (map === 'session_rules') {
+            const newest = Object.entries(entries)
+                .sort((a, b) => (asRecord(b[1]).at ?? 0) -
+                (asRecord(a[1]).at ?? 0))
+                .slice(0, SESSION_RULES_MAX_ENTRIES);
+            for (const id of Object.keys(entries))
+                if (!newest.some(([keep]) => keep === id))
+                    delete entries[id];
+        }
         return { ...state, [map]: entries };
     });
 }
@@ -8394,6 +8422,13 @@ export async function writeSessionHandoff(event, env = process.env) {
                 folder: root,
                 at: Date.now()
             });
+        // A PreCompact reply may carry golden_rules; they are not shown here (the
+        // daemon records them delivered after the compaction emptied the context)
+        // because SessionStart(compact) reports again and renders what it owes.
+        if (kind === 'end') {
+            startRulesToShow.delete(body.session_id);
+            writeLifecycleEntry(root, 'session_rules', body.session_id, null);
+        }
         const transcript = asString(event.transcript_path ?? event.transcriptPath);
         const excerpt = lastAssistantExcerpt(transcript);
         if (excerpt)
@@ -8412,7 +8447,7 @@ export async function writeSessionHandoff(event, env = process.env) {
  */
 function keepDeliveredRules(root, sessionId, result) {
     const owed = result.golden_rules ?? [];
-    startRulesToShow.set(sessionId, owed.map((r) => r.content));
+    startRulesToShow.set(sessionId, owed);
     try {
         const held = new Set(result.already_delivered ?? []);
         const previous = asRecord(asRecord(readLifecycleState(root)?.session_rules)[sessionId]);
