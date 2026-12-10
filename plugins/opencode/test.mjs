@@ -975,7 +975,7 @@ test('hook runner injects the working-set context at SessionStart', async () => 
   }
 })
 
-test('hook runner sends Golden Rules once per session start, not on every tool call', async () => {
+test('without a daemon the hook runner sends Golden Rules on each changed tool call (fail open)', async () => {
   const { spawnSync } = await import('node:child_process')
   const { fileURLToPath } = await import('node:url')
   const runner = fileURLToPath(new URL('./cli-hook.mjs', import.meta.url))
@@ -1006,8 +1006,8 @@ test('hook runner sends Golden Rules once per session start, not on every tool c
         tool_response: 'ok'
       })
     assert.match(start(), /claim before editing/)
-    assert.ok(!touch('t1', 'src/a.ts').includes('claim before editing'))
-    assert.ok(!touch('t2', 'src/b.ts').includes('claim before editing'))
+    assert.match(touch('t1', 'src/a.ts'), /claim before editing/)
+    assert.match(touch('t2', 'src/b.ts'), /claim before editing/)
     assert.match(start(), /claim before editing/)
     writeOpenCodeWorkingSetParent(root, 'changed opencode rule')
     assert.match(touch('t3', 'src/c.ts'), /changed opencode rule/)

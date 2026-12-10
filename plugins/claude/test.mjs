@@ -874,7 +874,7 @@ test('working-set GC PostToolUse maps updatedToolOutput and additionalContext', 
   }
 })
 
-test('Golden Rules go out once per session start, not on every tool call', () => {
+test('without a daemon the Golden Rules ride on each changed tool call (fail open)', () => {
   const root = canonicalTempDir('ns-claude-gr-once-')
   try {
     writeClaudeWorkingSetParent(root, 'claim before editing')
@@ -908,7 +908,7 @@ test('Golden Rules go out once per session start, not on every tool call', () =>
     const b = touch('t2', 'src/b.ts')
     for (const r of [a, b]) {
       const ctx = r.hookSpecificOutput.additionalContext ?? ''
-      assert.ok(!ctx.includes('claim before editing'))
+      assert.match(ctx, /claim before editing/)
     }
     const compact = runClaudeReply(
       {

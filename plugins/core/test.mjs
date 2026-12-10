@@ -11681,147 +11681,220 @@ describe('golden rules once per epoch: workingSetInjection', () => {
       advanceTurn: false
     })
 
+  /** A daemon stand-in for POST /context/owed backed by a real key set. */
+  const owedDaemon = async (status = 200) => {
+    const held = new Map()
+    const calls = []
+    const server = http.createServer((req, res) => {
+      let body = ''
+      req.on('data', (c) => (body += c))
+      req.on('end', () => {
+        if (req.url !== '/context/owed' || status !== 200) {
+          res.writeHead(req.url === '/context/owed' ? status : 200, {
+            'Content-Type': 'application/json'
+          })
+          res.end(JSON.stringify({ ok: true, did: [], skipped: null }))
+          return
+        }
+        const b = JSON.parse(body)
+        calls.push(b)
+        const scopeKey = `${b.session_id}|${b.agent_id ?? ''}`
+        const keys = held.get(scopeKey) ?? new Set()
+        held.set(scopeKey, keys)
+        const owed = []
+        for (const r of b.rules) {
+          const key = `${r.id}\0${r.content}`
+          if (!keys.has(key)) {
+            keys.add(key)
+            if (!owed.includes(r.id)) owed.push(r.id)
+          }
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ owed, epoch: 1 }))
+      })
+    })
+    await new Promise((done) => server.listen(0, '127.0.0.1', done))
+    return {
+      server,
+      calls,
+      /** What a session start already recorded for a scope. */
+      seed: (session, rules, agent = '') =>
+        held.set(
+          `${session}|${agent}`,
+          new Set(rules.map((r) => `${r.id}\0${r.content}`))
+        ),
+      endpoint: `http://127.0.0.1:${server.address().port}/mcp`
+    }
+  }
+  const storeRules = (path, entries) => {
+    const parent = JSON.parse(readFileSync(path, 'utf8'))
+    parent.session_rules = Object.fromEntries(
+      Object.entries(entries).map(([sid, rules]) => [
+        sid,
+        { rules, at: Date.now() }
+      ])
+    )
+    writeFileSync(path, JSON.stringify(parent, null, 2))
+  }
+  const withDaemon = async (root, d) => {
+    await lifecycleInitialize({
+      config: {
+        endpoint: d.endpoint,
+        namespace: 'NeuroStrata',
+        bearerToken: 't'
+      },
+      projectDir: root
+    })
+  }
+  const R1 = { id: 'r-1', content: 'Rule one: always claim first' }
+  const R2 = { id: 'r-2', content: 'Rule two: never skip the gate' }
+
   it('golden: sends the rules once, then frames without them', async () => {
-    const { root, scope } = setup('ns-gr-once-')
+    const { root, scope, path } = setup('ns-gr-once-')
+    const d = await owedDaemon()
     try {
+      await withDaemon(root, d)
+      storeRules(path, { [scope.sessionId]: [R1, R2] })
+      d.seed(scope.sessionId, [R1, R2])
       const mod = await import('./dist/index.js')
-      const a = await mod.workingSetInjection(
-        scope,
-        { changed: true },
-        { sessionStart: true }
-      )
-      assert.match(a, /always claim first/)
       const b = await mod.workingSetInjection(scope, { changed: true })
-      assert.ok(!b.includes('Golden Rules'))
-      assert.ok(!b.includes('always claim first'))
+      assert.ok(!b.includes('Golden Rules'), b)
+      assert.ok(!b.includes('Rule one'), b)
       assert.match(b, /\[NeuroStrata Working Set\]/)
       assert.equal(await mod.workingSetInjection(scope, { changed: false }), '')
+      assert.equal(d.calls.length, 1, 'an unchanged cycle asks nothing')
     } finally {
+      d.server.close()
+      lifecycleReset()
       rmSync(root, { recursive: true, force: true })
     }
   })
 
-  it('golden: resends the rules when their text changes', async () => {
-    const { root, scope, path } = setup('ns-gr-change-')
+  it('golden: two sessions sharing one session file each get the rules once', async () => {
+    const { root, scope, path } = setup('ns-gr-two-')
+    const d = await owedDaemon()
     try {
+      await withDaemon(root, d)
+      const a = { ...scope, sessionId: 'ses-a' }
+      const b = { ...scope, sessionId: 'ses-b' }
+      storeRules(path, { 'ses-a': [R1, R2], 'ses-b': [R1, R2] })
       const mod = await import('./dist/index.js')
-      await mod.workingSetInjection(
-        scope,
-        { changed: true },
-        { sessionStart: true }
+      const sent = { 'ses-a': 0, 'ses-b': 0 }
+      for (let i = 0; i < 4; i++)
+        for (const [sid, sc] of [
+          ['ses-a', a],
+          ['ses-b', b]
+        ]) {
+          const text = await mod.workingSetInjection(sc, { changed: true })
+          if (text.includes('Rule one') && text.includes('Rule two'))
+            sent[sid]++
+          else assert.ok(!text.includes('Rule one'), text)
+        }
+      assert.deepEqual(sent, { 'ses-a': 1, 'ses-b': 1 })
+    } finally {
+      d.server.close()
+      lifecycleReset()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('golden: rules are sent when the owed call fails', async () => {
+    const { root, scope, path } = setup('ns-gr-down-')
+    const d = await owedDaemon(503)
+    try {
+      await withDaemon(root, d)
+      storeRules(path, { [scope.sessionId]: [R1] })
+      const mod = await import('./dist/index.js')
+      assert.match(
+        await mod.workingSetInjection(scope, { changed: true }),
+        /always claim first/
       )
-      const parent = JSON.parse(readFileSync(path, 'utf8'))
-      parent.golden_rules = ['always claim first', 'never skip the gate']
-      writeFileSync(path, JSON.stringify(parent, null, 2))
+      d.server.close()
+      assert.match(
+        await mod.workingSetInjection(scope, { changed: true }),
+        /always claim first/
+      )
+    } finally {
+      d.server.close()
+      lifecycleReset()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('golden: rules are sent when no stored rules exist for the session', async () => {
+    const { root, scope } = setup('ns-gr-nostore-')
+    const d = await owedDaemon()
+    try {
+      await withDaemon(root, d)
+      const mod = await import('./dist/index.js')
+      assert.match(
+        await mod.workingSetInjection(scope, { changed: true }),
+        /always claim first/
+      )
+      assert.equal(d.calls.length, 0)
+    } finally {
+      d.server.close()
+      lifecycleReset()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('golden: a reworded rule is sent once more', async () => {
+    const { root, scope, path } = setup('ns-gr-reword-')
+    const d = await owedDaemon()
+    try {
+      await withDaemon(root, d)
+      storeRules(path, { [scope.sessionId]: [R1, R2] })
+      d.seed(scope.sessionId, [R1, R2])
+      const mod = await import('./dist/index.js')
+      assert.ok(
+        !(await mod.workingSetInjection(scope, { changed: true })).includes(
+          'Rule two'
+        )
+      )
+      const reworded = { ...R2, content: 'Rule two: never skip the gate, ever' }
+      storeRules(path, { [scope.sessionId]: [R1, reworded] })
       const next = await mod.workingSetInjection(scope, { changed: true })
-      assert.match(next, /never skip the gate/)
-      assert.match(next, /always claim first/)
+      assert.match(next, /never skip the gate, ever/)
+      assert.ok(!next.includes('Rule one'), next)
       const after = await mod.workingSetInjection(scope, { changed: true })
-      assert.ok(!after.includes('never skip the gate'))
+      assert.ok(!after.includes('never skip the gate'), after)
     } finally {
+      d.server.close()
+      lifecycleReset()
       rmSync(root, { recursive: true, force: true })
     }
   })
 
-  it('golden: a subagent gets a changed rule but never marks it sent', async () => {
-    const { root, scope, path } = setup('ns-gr-sub-')
+  it('golden: a subagent is owed the rules whole and the main agent keeps its own', async () => {
+    const { root, scope, path } = setup('ns-gr-subagent-')
+    const d = await owedDaemon()
     try {
+      await withDaemon(root, d)
+      storeRules(path, { [scope.sessionId]: [R1] })
+      d.seed(scope.sessionId, [R1])
       const mod = await import('./dist/index.js')
-      await mod.workingSetInjection(
-        scope,
-        { changed: true },
-        { sessionStart: true }
-      )
-      const parent = JSON.parse(readFileSync(path, 'utf8'))
-      parent.golden_rules = ['always claim first', 'never skip the gate']
-      writeFileSync(path, JSON.stringify(parent, null, 2))
-      const before = JSON.parse(readFileSync(path, 'utf8')).working_set
       const sub = await mod.workingSetInjection(
         scope,
         { changed: true },
-        { subagent: true }
+        { subagent: true, agentId: 'agent-7' }
       )
-      assert.match(sub, /never skip the gate/)
-      const after = JSON.parse(readFileSync(path, 'utf8')).working_set
-      assert.equal(
-        after.golden_injected_fingerprint,
-        before.golden_injected_fingerprint
+      assert.match(sub, /Rule one: always claim first/)
+      assert.equal(d.calls[0].agent_id, 'agent-7')
+      const again = await mod.workingSetInjection(
+        scope,
+        { changed: true },
+        { subagent: true, agentId: 'agent-7' }
       )
-      assert.equal(
-        after.last_injected_fingerprint,
-        before.last_injected_fingerprint
-      )
-      assert.equal(
-        await mod.workingSetInjection(
-          scope,
-          { changed: false },
-          { subagent: true }
-        ),
-        ''
-      )
+      assert.ok(!again.includes('Rule one'), again)
       const main = await mod.workingSetInjection(scope, { changed: true })
-      assert.match(main, /never skip the gate/)
+      assert.ok(!main.includes('Rule one'), main)
     } finally {
+      d.server.close()
+      lifecycleReset()
       rmSync(root, { recursive: true, force: true })
     }
   })
-
-  it('golden: a rule a subagent took is sent on the next unchanged main call', async () => {
-    const { root, scope, path } = setup('ns-gr-owed-')
-    try {
-      const mod = await import('./dist/index.js')
-      await mod.workingSetInjection(
-        scope,
-        { changed: true },
-        { sessionStart: true }
-      )
-      const parent = JSON.parse(readFileSync(path, 'utf8'))
-      parent.golden_rules = ['always claim first', 'never skip the gate']
-      writeFileSync(path, JSON.stringify(parent, null, 2))
-      const sub = await mod.workingSetInjection(
-        scope,
-        { changed: true },
-        { subagent: true }
-      )
-      assert.match(sub, /never skip the gate/)
-      const main = await mod.workingSetInjection(scope, { changed: false })
-      assert.match(main, /never skip the gate/)
-      assert.equal(await mod.workingSetInjection(scope, { changed: false }), '')
-    } finally {
-      rmSync(root, { recursive: true, force: true })
-    }
-  })
-
-  it('golden: marks the rules of the frame it sent, not a newer render', async () => {
-    const { root, scope, path } = setup('ns-gr-race-')
-    try {
-      const mod = await import('./dist/index.js')
-      await mod.workingSetInjection(
-        scope,
-        { changed: true },
-        { sessionStart: true }
-      )
-      const parent = JSON.parse(readFileSync(path, 'utf8'))
-      parent.golden_rules = ['always claim first', 'never skip the gate']
-      writeFileSync(path, JSON.stringify(parent, null, 2))
-      // A cycle rendered before the rule edit landed: old rules, new frame.
-      const stale = {
-        changed: true,
-        frame: '[NeuroStrata Working Set] STALE always claim first\n',
-        fingerprint: 'a'.repeat(64),
-        goldenFingerprint: 'b'.repeat(64)
-      }
-      const sent = await mod.workingSetInjection(scope, stale)
-      assert.match(sent, /STALE/)
-      const saved = JSON.parse(readFileSync(path, 'utf8')).working_set
-      assert.equal(saved.golden_injected_fingerprint, 'b'.repeat(64))
-      const next = await mod.workingSetInjection(scope, { changed: false })
-      assert.match(next, /never skip the gate/)
-    } finally {
-      rmSync(root, { recursive: true, force: true })
-    }
-  })
-
   it('golden: a subagent session start gets the rules and marks nothing', async () => {
     const { root, scope, path } = setup('ns-gr-substart-')
     try {
@@ -11898,7 +11971,8 @@ describe('golden rules once per epoch: workingSetInjection', () => {
         saved.roots.some((r) => r.id === 'file:late.ts'),
         'late root survived'
       )
-      assert.notEqual(saved.golden_injected_fingerprint, '0'.repeat(64))
+      assert.equal(saved.golden_injected_fingerprint, '0'.repeat(64))
+      assert.notEqual(saved.last_injected_fingerprint, '0'.repeat(64))
     } finally {
       rmSync(root, { recursive: true, force: true })
     }
@@ -11919,10 +11993,10 @@ describe('golden rules once per epoch: workingSetInjection', () => {
         { sessionStart: true }
       )
       assert.match(text, /CYCLE-FRAME/)
-      // Session start persists both marks: the rules mark of the cycle and
-      // the frame mark as `last_injected_fingerprint`.
+      // Session start persists the frame mark; the rules mark stays empty
+      // because the daemon's ledger decides which rules are owed.
       const saved = JSON.parse(readFileSync(path, 'utf8')).working_set
-      assert.equal(saved.golden_injected_fingerprint, 'e'.repeat(64))
+      assert.equal(saved.golden_injected_fingerprint, '0'.repeat(64))
       assert.equal(saved.last_injected_fingerprint, 'f'.repeat(64))
     } finally {
       rmSync(root, { recursive: true, force: true })
@@ -11967,8 +12041,6 @@ describe('golden rules once per epoch: workingSetInjection', () => {
         const line = lineOf(text)
         assert.ok(line, text)
         seen.add(line.match(/rule:rot-(\d)/)[1])
-        const saved = JSON.parse(readFileSync(path, 'utf8')).working_set
-        assert.equal(saved.golden_injected_fingerprint, cycle.goldenFingerprint)
       }
       assert.equal(seen.size, 5, `rules sent: ${[...seen]}`)
     } finally {

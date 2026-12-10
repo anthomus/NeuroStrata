@@ -1485,6 +1485,7 @@ pub(crate) async fn start_daemon_on(
         .route("/validate", post(handle_validate))
         .route("/mcp", post(handle_mcp))
         .route("/session/event", post(handle_http_session_event))
+        .route("/context/owed", post(handle_http_context_owed))
         .route("/backup", post(handle_backup))
         .route("/export-graph", post(handle_export_graph))
         .route("/tasks/import", post(handle_tasks_import))
@@ -3132,6 +3133,31 @@ async fn handle_http_session_event(
     let status = axum::http::StatusCode::from_u16(crate::task::session_events::http_status(&reply))
         .unwrap_or(axum::http::StatusCode::OK);
     (status, axum::Json(reply))
+}
+
+/// A tool hook asks which of the session's Golden Rules it still owes
+/// (see `context::owed`). Ledger only; a malformed body is a 400 and the
+/// plugin sends the rules whole.
+async fn handle_http_context_owed(
+    State(state): State<AppState>,
+    Json(req): Json<serde_json::Value>,
+) -> impl axum::response::IntoResponse {
+    let valid_namespace = req
+        .get("namespace")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|ns| crate::server::check_namespace_arg(ns).is_ok());
+    let reply = if valid_namespace {
+        crate::context::owed::owed_rules(&req, &state.delivered)
+    } else {
+        Err("a valid namespace is required".to_string())
+    };
+    match reply {
+        Ok(body) => (axum::http::StatusCode::OK, axum::Json(body)),
+        Err(error) => (
+            axum::http::StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({"error": error})),
+        ),
+    }
 }
 
 async fn handle_http_taxonomy(

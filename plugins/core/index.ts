@@ -2303,20 +2303,26 @@ export interface SessionEventBody {
 
 /** A hook must finish within the harness budget even when the daemon hangs. */
 export const SESSION_EVENT_TIMEOUT_MS = 1500
+export const OWED_RULES_TIMEOUT_MS = 5000
 /** Reports kept for a retry, oldest dropped first. */
 export const SESSION_EVENT_PENDING_MAX = 10
 /** A report older than this no longer describes the session; it is dropped. */
 export const SESSION_EVENT_PENDING_TTL_MS = 10 * 60 * 1000
 
-/** The lifecycle route beside the MCP endpoint: its trailing `/mcp` replaced. */
-export function sessionEventEndpoint(endpoint: string): string {
+/** A daemon route beside the MCP endpoint: its trailing `/mcp` replaced. */
+function daemonRouteEndpoint(endpoint: string, route: string): string {
   // A loop, not /\/+$/: that regex backtracks quadratically on many slashes.
   let end = endpoint.length
   while (end > 0 && endpoint[end - 1] === '/') end--
   const base = endpoint.slice(0, end)
   return base.endsWith('/mcp')
-    ? `${base.slice(0, -'/mcp'.length)}/session/event`
-    : `${base}/session/event`
+    ? `${base.slice(0, -'/mcp'.length)}${route}`
+    : `${base}${route}`
+}
+
+/** The lifecycle route beside the MCP endpoint. */
+export function sessionEventEndpoint(endpoint: string): string {
+  return daemonRouteEndpoint(endpoint, '/session/event')
 }
 
 /**
@@ -2659,6 +2665,40 @@ export class NeuroStrataMCPClient {
     if (this.pendingRoot !== null)
       await this.flushSessionEvents(this.pendingRoot)
     return this.pendingRoot !== null || this.reportsInFlight > 0
+  }
+
+  /**
+   * Asks the daemon which of `rules` this session (and agent) is still owed,
+   * and has it record them as sent. `null` when the daemon is away, older, or
+   * answers oddly: the caller then sends the rules whole.
+   */
+  async postOwedRules(body: {
+    namespace: string
+    session_id: string
+    agent_id?: string
+    rules: DeliveredRule[]
+  }): Promise<string[] | null> {
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), OWED_RULES_TIMEOUT_MS)
+    try {
+      const response = await fetch(
+        daemonRouteEndpoint(this.endpoint, '/context/owed'),
+        {
+          method: 'POST',
+          headers: buildHeaders(this.token),
+          body: JSON.stringify(body),
+          signal: controller.signal
+        }
+      )
+      if (!response.ok) return null
+      const reply = (await response.json()) as { owed?: unknown }
+      if (!Array.isArray(reply?.owed)) return null
+      return reply.owed.filter((id): id is string => typeof id === 'string')
+    } catch {
+      return null
+    } finally {
+      clearTimeout(timer)
+    }
   }
 
   private async postSessionEventOnce(
@@ -6713,14 +6753,13 @@ export async function runWorkingSetToolCycle(input: {
 
 /**
  * Decide what a hook appends for the working-set frame. Golden Rule text is
- * sent whole at session start and again only when the rule lines themselves
- * change; every other changed frame omits the rules section.
+ * sent whole at session start (the rules the daemon named). On a changed
+ * cycle the daemon says which of the session's stored rules this session, or
+ * `agentId`'s context, is still owed (`fetchOwedRules`); only those go out,
+ * whole. When the rules cannot be asked about (none stored, daemon away) the
+ * frame carries its own rules: a duplicate is the safe failure.
  *
- * A subagent shares its parent's session id, so it must never take the only
- * copy of a changed rule: with `subagent` it gets the full frame on a changed
- * cycle or at its own session start, records nothing, and gets '' otherwise.
- * Rules not yet marked sent go out on the main agent's next call, changed
- * cycle or not.
+ * An unchanged cycle sends nothing.
  *
  * It never throws: a Stop hook that fails blocks the turn end, so any error
  * falls back to the cycle's own frame, rules included.
@@ -6733,7 +6772,7 @@ export async function workingSetInjection(
     fingerprint?: string
     goldenFingerprint?: string
   },
-  options?: { sessionStart?: boolean; subagent?: boolean }
+  options?: { sessionStart?: boolean; subagent?: boolean; agentId?: string }
 ): Promise<string> {
   try {
     return await workingSetInjectionInner(scope, cycle, options)
@@ -6751,7 +6790,7 @@ async function workingSetInjectionInner(
     fingerprint?: string
     goldenFingerprint?: string
   },
-  options?: { sessionStart?: boolean; subagent?: boolean }
+  options?: { sessionStart?: boolean; subagent?: boolean; agentId?: string }
 ): Promise<string> {
   const active = wsScope(scope)
   if (!active) return ''
@@ -6762,8 +6801,7 @@ async function workingSetInjectionInner(
   const parent = wsActiveParent(active)
   const full = renderWorkingSetFrame(state, parent)
   // The daemon names the rules this start owes: a resume that owes none gets
-  // a frame without rules, and the rest of the frame is unchanged. The marks
-  // below stay those of the session file's rules, which later hooks compare.
+  // a frame without rules, and the rest of the frame is unchanged.
   const owed = sessionStart ? takeStartRules(active.sessionId) : undefined
   const startFrame = (cycleFrame: string): string => {
     if (owed === undefined) return cycleFrame
@@ -6772,8 +6810,7 @@ async function workingSetInjectionInner(
     }).text
     return owed.length === 0 ? bare : withWholeRules(bare, owed)
   }
-  // Send the cycle's own frame only with the rules fingerprint of that very
-  // text, so what is marked sent is always what was sent.
+  // Send the cycle's own frame only whole: its fingerprint is the one marked.
   const useCycle =
     typeof cycle.frame === 'string' &&
     cycle.frame !== '' &&
@@ -6781,25 +6818,61 @@ async function workingSetInjectionInner(
     typeof cycle.goldenFingerprint === 'string'
   const fullText = useCycle ? cycle.frame! : full.text
   const fullFingerprint = useCycle ? cycle.fingerprint! : full.fingerprint
-  const golden = useCycle ? cycle.goldenFingerprint! : full.goldenFingerprint
-  // A subagent's cycle can take the frame change that carried a new rule; the
-  // main agent still owes that rule, so an unchanged cycle sends it then.
-  if (
-    !sessionStart &&
-    !cycle.changed &&
-    (golden === state.golden_injected_fingerprint || golden === wsSha(''))
+  if (!sessionStart && !cycle.changed) return ''
+  if (sessionStart) {
+    if (!subagent) await persistInjectionMarks(active, fullFingerprint, state)
+    return startFrame(fullText)
+  }
+  // A changed cycle: the daemon says which of the session's rules this
+  // session (or this subagent) has not been sent. Without stored rules or an
+  // answer the frame carries its own rules, as it would without a daemon.
+  const stored = readSessionRules(active.projectRoot, active.sessionId)
+  if (stored === undefined) return fullText
+  const bare = renderWorkingSetFrame(state, parent, {
+    omitGoldenRules: true
+  }).text
+  if (stored.length === 0) return bare
+  const ids = await fetchOwedRules(active, stored, options?.agentId)
+  if (ids === null) return fullText
+  const owedRules = stored.filter((r) => ids.includes(r.id))
+  return owedRules.length === 0 ? bare : withWholeRules(bare, owedRules)
+}
+
+/**
+ * The Golden Rules the daemon delivered to this session, as stored at its
+ * start. Undefined when none were stored (an older daemon, an evicted entry,
+ * a fresh process): the caller then sends the frame's own rules.
+ */
+function readSessionRules(
+  root: string,
+  sessionId: string
+): DeliveredRule[] | undefined {
+  const entry = asRecord(
+    asRecord(readLifecycleState(root)?.session_rules)[sessionId]
   )
-    return ''
-  if (subagent) return startFrame(fullText)
-  if (!sessionStart && golden === state.golden_injected_fingerprint)
-    return renderWorkingSetFrame(state, parent, { omitGoldenRules: true }).text
-  await persistInjectionMarks(
-    active,
-    golden,
-    sessionStart ? fullFingerprint : null,
-    state
+  if (!Array.isArray(entry.rules)) return undefined
+  return entry.rules.filter(
+    (r): r is DeliveredRule =>
+      typeof r?.id === 'string' && typeof r?.content === 'string'
   )
-  return startFrame(fullText)
+}
+
+/**
+ * Ids of the `rules` the daemon says this session (and agent) is owed, and
+ * has now recorded as sent; `null` when it could not be asked.
+ */
+export async function fetchOwedRules(
+  scope: WorkingSetScope,
+  rules: DeliveredRule[],
+  agentId?: string
+): Promise<string[] | null> {
+  if (!mcpClient) return null
+  return mcpClient.postOwedRules({
+    namespace: scope.namespace,
+    session_id: scope.sessionId,
+    ...(agentId ? { agent_id: agentId } : {}),
+    rules
+  })
 }
 
 /**
@@ -6808,8 +6881,7 @@ async function workingSetInjectionInner(
  */
 async function persistInjectionMarks(
   scope: WorkingSetScope,
-  golden: string,
-  last: string | null,
+  last: string,
   fallback: WorkingSetState
 ): Promise<void> {
   const active = wsScope(scope)
@@ -6827,8 +6899,10 @@ async function persistInjectionMarks(
       const next = wsValidateState(
         {
           ...base,
-          golden_injected_fingerprint: golden,
-          ...(last === null ? {} : { last_injected_fingerprint: last })
+          // The daemon's ledger decides which rules are owed; the field stays
+          // in the schema, empty.
+          golden_injected_fingerprint: wsEmptyFingerprint(),
+          last_injected_fingerprint: last
         },
         active
       )

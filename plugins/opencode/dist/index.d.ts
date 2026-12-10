@@ -279,11 +279,12 @@ export interface SessionEventBody {
 }
 /** A hook must finish within the harness budget even when the daemon hangs. */
 export declare const SESSION_EVENT_TIMEOUT_MS = 1500;
+export declare const OWED_RULES_TIMEOUT_MS = 5000;
 /** Reports kept for a retry, oldest dropped first. */
 export declare const SESSION_EVENT_PENDING_MAX = 10;
 /** A report older than this no longer describes the session; it is dropped. */
 export declare const SESSION_EVENT_PENDING_TTL_MS: number;
-/** The lifecycle route beside the MCP endpoint: its trailing `/mcp` replaced. */
+/** The lifecycle route beside the MCP endpoint. */
 export declare function sessionEventEndpoint(endpoint: string): string;
 /** A handoff note the daemon shows a starting session. */
 export interface SessionHandoff {
@@ -354,6 +355,17 @@ export declare class NeuroStrataMCPClient {
      * of the old epoch.
      */
     recallEpochUnsure(): Promise<boolean>;
+    /**
+     * Asks the daemon which of `rules` this session (and agent) is still owed,
+     * and has it record them as sent. `null` when the daemon is away, older, or
+     * answers oddly: the caller then sends the rules whole.
+     */
+    postOwedRules(body: {
+        namespace: string;
+        session_id: string;
+        agent_id?: string;
+        rules: DeliveredRule[];
+    }): Promise<string[] | null>;
     private postSessionEventOnce;
     /**
      * Sends a lifecycle report after any earlier ones still pending for
@@ -787,14 +799,13 @@ export declare function runWorkingSetToolCycle(input: {
 }>;
 /**
  * Decide what a hook appends for the working-set frame. Golden Rule text is
- * sent whole at session start and again only when the rule lines themselves
- * change; every other changed frame omits the rules section.
+ * sent whole at session start (the rules the daemon named). On a changed
+ * cycle the daemon says which of the session's stored rules this session, or
+ * `agentId`'s context, is still owed (`fetchOwedRules`); only those go out,
+ * whole. When the rules cannot be asked about (none stored, daemon away) the
+ * frame carries its own rules: a duplicate is the safe failure.
  *
- * A subagent shares its parent's session id, so it must never take the only
- * copy of a changed rule: with `subagent` it gets the full frame on a changed
- * cycle or at its own session start, records nothing, and gets '' otherwise.
- * Rules not yet marked sent go out on the main agent's next call, changed
- * cycle or not.
+ * An unchanged cycle sends nothing.
  *
  * It never throws: a Stop hook that fails blocks the turn end, so any error
  * falls back to the cycle's own frame, rules included.
@@ -807,7 +818,13 @@ export declare function workingSetInjection(scope: WorkingSetScope, cycle: {
 }, options?: {
     sessionStart?: boolean;
     subagent?: boolean;
+    agentId?: string;
 }): Promise<string>;
+/**
+ * Ids of the `rules` the daemon says this session (and agent) is owed, and
+ * has now recorded as sent; `null` when it could not be asked.
+ */
+export declare function fetchOwedRules(scope: WorkingSetScope, rules: DeliveredRule[], agentId?: string): Promise<string[] | null>;
 export declare function isReadOnlyInspectionTool(name: string): boolean;
 export declare function isSubagentTool(name: string): boolean;
 export declare function isCodeExecTool(name: string): boolean;

@@ -637,7 +637,7 @@ test('working-set GC PostToolUse records context without unsupported fields', ()
   }
 })
 
-test('Golden Rules go out once per session start, not on every tool call', () => {
+test('without a daemon the Golden Rules ride on each changed tool call (fail open)', () => {
   const root = canonicalTempDir('ns-codex-gr-once-')
   try {
     writeCodexWorkingSetParent(root, 'claim before editing')
@@ -669,7 +669,7 @@ test('Golden Rules go out once per session start, not on every tool call', () =>
     )
     for (const r of [touch('t1', 'src/a.ts'), touch('t2', 'src/b.ts')]) {
       const ctx = r.hookSpecificOutput.additionalContext ?? ''
-      assert.ok(!ctx.includes('claim before editing'))
+      assert.match(ctx, /claim before editing/)
     }
     assert.match(
       session().hookSpecificOutput.additionalContext,
