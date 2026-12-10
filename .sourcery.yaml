@@ -1,0 +1,4 @@
+# Generated plugin bundles are rebuilt and checked by CI (plugin dist drift);
+# reviewing them only pushes PRs past the review size limit.
+ignore:
+  - plugins/*/dist/**
