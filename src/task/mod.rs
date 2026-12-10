@@ -19053,6 +19053,8 @@ exit 0
     }
 
     const SLOW_CI_RULING: &str = "Owner: go upstream without waiting for fork CI; builds are slow";
+    const SLOW_CI_RULING_EDITED: &str =
+        "Owner: go upstream without waiting for fork CI; builds are very slow";
 
     async fn create_related_task(
         store: &Arc<dyn VectorStore>,
@@ -19241,7 +19243,29 @@ exit 0
         ] {
             let reply = get(c.clone(), extra.clone()).await;
             assert_eq!(ruling_notes(&reply), [SLOW_CI_RULING], "{extra}: {reply}");
+            if extra.get("session_id").is_none() || extra.get("stateless").is_some() {
+                assert!(
+                    reply.get("related_rulings_already_delivered").is_none(),
+                    "{extra}: {reply}"
+                );
+            }
         }
+        // A subagent of the same session has its own scope: whole.
+        let sub = get(
+            c.clone(),
+            json!({ "session_id": "ses_one", "agent_id": "agent_a" }),
+        )
+        .await;
+        assert_eq!(ruling_notes(&sub), [SLOW_CI_RULING], "{sub}");
+        // The same note edited in place (same `at`, new text) goes out again.
+        let (vector, mut payload) = store.get("MyProj", &a).await.unwrap().unwrap();
+        let history = payload.metadata["task"]["history"].as_array_mut().unwrap();
+        history.last_mut().unwrap()["note"] = json!(SLOW_CI_RULING_EDITED);
+        store.upsert("MyProj", &a, vector, payload).await.unwrap();
+        let edited = get(c.clone(), session.clone()).await;
+        assert_eq!(ruling_notes(&edited), [SLOW_CI_RULING_EDITED], "{edited}");
+        let held = get(c.clone(), session.clone()).await;
+        assert!(ruling_notes(&held).is_empty(), "{held}");
         // A new note is a new ruling: it goes out once even in the old session.
         add_dated_note(&store, &a, "Owner: decided to keep the old wire format", 0).await;
         let third = get(c, session).await;
