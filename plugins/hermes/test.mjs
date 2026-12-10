@@ -675,6 +675,37 @@ test('a subagent claim without an agent id gets the rules whole', async () => {
   assert.equal(other.hookSpecificOutput.updatedInput, undefined)
 })
 
+test('the execute.before handler marks claim, create and get stateless', async () => {
+  let before = null
+  await plugin.setup({
+    config: {
+      namespace: 'test-ns',
+      endpoint: 'http://127.0.0.1:1/mcp',
+      bearerToken: 'test-token',
+      strictMode: false,
+      requestTimeoutMs: 100
+    },
+    tool: {
+      hook: async (name, cb) => {
+        if (name === 'execute.before') before = cb
+      }
+    }
+  })
+  assert.equal(typeof before, 'function')
+  for (const tool of [
+    'neurostrata_task_claim',
+    'neurostrata_task_create',
+    'neurostrata_task_get'
+  ]) {
+    const input = { id: 'example-project-1' }
+    await before({ tool, input, sessionID: 's1' })
+    assert.equal(input.stateless, true, tool)
+  }
+  const update = { id: 'example-project-1' }
+  await before({ tool: 'neurostrata_task_update', input: update, sessionID: 's1' })
+  assert.equal(update.stateless, undefined)
+})
+
 // Code-scanning polynomial-redos regression (alerts 25-27): quote stripping
 // must be linear and preserve the original match semantics.
 test('usableNamespace linear quote stripping (code-scanning 25-27)', async () => {

@@ -9912,11 +9912,13 @@ export async function handleHookEvent(
     // task_claim / get_snapshot get the session's project folder as
     // `worktree`; the allow below carries the changed input.
     addSessionWorktree(toolNameRaw, toolInput, effectiveProjectRoot(config))
+    // The same agent id every spelling the file-touch scope reads: a runner
+    // that sends `agentId` must not look like its parent's own call.
     stampHarnessSessionId(
       toolNameRaw,
       toolInput,
       eventSessionId,
-      asString(event.agent_id)
+      touchSession.agentId
     )
     // Track native task mutation tools (claim/update/complete) for state bookkeeping.
     trackNativeTaskToolCall(

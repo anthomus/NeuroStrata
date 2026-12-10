@@ -68,6 +68,23 @@ pub fn delivery_from_args<'a>(
     })
 }
 
+/// The delivery for a route that has no guard step (`/context/owed`, claim,
+/// create): the give-back and settlement fields would change the ledger in
+/// ways those callers never meant, so they are dropped before parsing.
+pub fn delivery_from_route_args<'a>(
+    args: &Value,
+    namespace: &str,
+    ledger: &'a DeliveredLedger,
+) -> Option<Delivery<'a>> {
+    let mut args = args.clone();
+    if let Some(map) = args.as_object_mut() {
+        for key in ["forget_request", "settled", "request_id", "pending"] {
+            map.remove(key);
+        }
+    }
+    delivery_from_args(&args, namespace, ledger)
+}
+
 /// Splits `rows` into those owed whole and the ids already delivered
 /// (each once, in first-seen order). `key` gives `(id, content)` as the
 /// agent reads it. Without a delivery every row is owed.

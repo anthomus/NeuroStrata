@@ -4674,12 +4674,27 @@ pub async fn build_task_graph_context(
     payload: &MemoryPayload,
 ) -> (Value, String) {
     let golden_rules = collect_golden_rules(store, namespace, None).await;
+    build_task_graph_context_with_rules(store, namespace, task_id, vector, payload, &golden_rules)
+        .await
+}
+
+/// [`build_task_graph_context`] with the Golden Rules already read, so a
+/// claim or create reads them once and the send-once filter, the session
+/// file and the context all see the same list.
+pub async fn build_task_graph_context_with_rules(
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+    task_id: &str,
+    vector: &[f32],
+    payload: &MemoryPayload,
+    golden_rules: &[SearchResult],
+) -> (Value, String) {
     let mut golden_json = Vec::new();
-    let mut golden_lines = golden_prompt_lines(&golden_rules, 240);
+    let mut golden_lines = golden_prompt_lines(golden_rules, 240);
     let mut golden_snippet_len = 240usize;
     let mut seen_ids: HashSet<String> = HashSet::new();
 
-    for r in &golden_rules {
+    for r in golden_rules {
         seen_ids.insert(r.id.clone());
         let snippet: String = r.payload.content.chars().take(240).collect();
         let presented = crate::rdf::provenance::decorate_content(&snippet, &r.payload.metadata);
@@ -4990,7 +5005,7 @@ pub async fn build_task_graph_context(
             taxonomy_prompt = String::new();
         } else if golden_snippet_len > 60 {
             golden_snippet_len = std::cmp::max(60, golden_snippet_len.saturating_sub(30));
-            golden_lines = golden_prompt_lines(&golden_rules, golden_snippet_len);
+            golden_lines = golden_prompt_lines(golden_rules, golden_snippet_len);
         } else {
             break;
         }
@@ -5022,16 +5037,22 @@ pub async fn build_task_graph_context(
 /// session's context already holds this epoch is named in `already_delivered`
 /// instead of sent again. Golden Rules are keyed on the same whole text the
 /// session hooks record (`current_golden_rules`) and, when owed, go out whole,
-/// never as a snippet. A failed rule read sends the context as built.
-async fn send_owed_context(
+/// never as a snippet. A failed rule read (`rules_failed`) sends the context
+/// as built. Returns the context and the rows that went out; the caller
+/// records them (`record_sent`) only once the reply is certain, so a failed
+/// save never marks text as delivered. Items are keyed on the snippet the
+/// agent reads, on purpose: keying on the whole content would mark text
+/// delivered that the agent never saw.
+fn send_owed_context(
     mut context: Value,
-    store: &Arc<dyn VectorStore>,
-    namespace: &str,
+    golden: &[SearchResult],
+    rules_failed: bool,
     delivery: Option<&crate::context::send_once::Delivery<'_>>,
-) -> Value {
-    use crate::context::send_once::{record_sent, split_owed};
+) -> (Value, Vec<(String, String)>) {
+    use crate::context::send_once::split_owed;
+    let mut sent: Vec<(String, String)> = Vec::new();
     let Some(d) = delivery else {
-        return context;
+        return (context, sent);
     };
     let row_id = |r: &Value| {
         r.get("id")
@@ -5045,17 +5066,14 @@ async fn send_owed_context(
             .unwrap_or("")
             .to_string()
     };
-    let mut sent: Vec<(String, String)> = Vec::new();
     let mut held: Vec<String> = Vec::new();
     let mut held_items: Vec<String> = Vec::new();
-    let rules: Option<HashMap<String, String>> = crate::context::owed::current_golden_rules(
-        store,
-        &crate::context::owed::GoldenRuleCache::default(),
-        namespace,
-    )
-    .await
-    .ok()
-    .map(|r| r.into_iter().collect());
+    let rules: Option<HashMap<String, String>> = (!rules_failed).then(|| {
+        golden
+            .iter()
+            .map(|r| (r.id.clone(), r.payload.content.clone()))
+            .collect()
+    });
     let list = |context: &mut Value, key: &str| -> Vec<Value> {
         match context.get_mut(key).map(Value::take) {
             Some(Value::Array(rows)) => rows,
@@ -5097,14 +5115,13 @@ async fn send_owed_context(
         context[key] = Value::Array(kept);
     }
     context["items"] = Value::Array(owed_items);
-    record_sent(Some(d), &sent);
     for id in held_items {
         if !held.contains(&id) {
             held.push(id);
         }
     }
     context["already_delivered"] = json!(held);
-    context
+    (context, sent)
 }
 
 /// The memory lists in `auto_retrieved_context` whose rows carry each memory's
@@ -6186,12 +6203,16 @@ pub async fn handle_task_create(
     {
         Ok((id, mut payload)) => {
             let vector = emb.embed(&payload.content).await.unwrap_or_default();
-            let (hits_json, subagent_prompt) =
-                build_task_graph_context(&store, &namespace, &id, &vector, &payload).await;
+            let (golden, rules_failed) =
+                collect_golden_rules_checked(&store, &namespace, None).await;
+            let (hits_json, subagent_prompt) = build_task_graph_context_with_rules(
+                &store, &namespace, &id, &vector, &payload, &golden,
+            )
+            .await;
             let delivery =
-                crate::context::send_once::delivery_from_args(&args, &namespace, delivered);
-            let hits_json =
-                send_owed_context(hits_json, &store, &namespace, delivery.as_ref()).await;
+                crate::context::send_once::delivery_from_route_args(&args, &namespace, delivered);
+            let (hits_json, sent) =
+                send_owed_context(hits_json, &golden, rules_failed, delivery.as_ref());
             // Re-read the freshest row under the task claim lock so a
             // concurrent create/update cannot be overwritten mid-context-build.
             let claim_mutex = claim_lock(&id);
@@ -6213,6 +6234,8 @@ pub async fn handle_task_create(
                     json!(subagent_prompt),
                 );
             }
+            // The task row is written; the reply below carries what was sent.
+            crate::context::send_once::record_sent(delivery.as_ref(), &sent);
             let hits_json = if wants_metadata(&args) {
                 hits_json
             } else {
@@ -7305,10 +7328,19 @@ pub async fn handle_task_claim(
     // BEFORE the single save, while _claim_guard is still held, so a
     // concurrent claim cannot observe a row without the injection.
 
-    let (hits_json, subagent_prompt) =
-        build_task_graph_context(&store, &namespace, &id, &vector, &task.payload).await;
-    let delivery = crate::context::send_once::delivery_from_args(&args, &namespace, delivered);
-    let hits_json = send_owed_context(hits_json, &store, &namespace, delivery.as_ref()).await;
+    let (golden, rules_failed) = collect_golden_rules_checked(&store, &namespace, None).await;
+    let (hits_json, subagent_prompt) = build_task_graph_context_with_rules(
+        &store,
+        &namespace,
+        &id,
+        &vector,
+        &task.payload,
+        &golden,
+    )
+    .await;
+    let delivery =
+        crate::context::send_once::delivery_from_route_args(&args, &namespace, delivered);
+    let (hits_json, sent) = send_owed_context(hits_json, &golden, rules_failed, delivery.as_ref());
     {
         let obj = task_obj_mut(&mut task.payload);
         obj.insert(
@@ -7327,6 +7359,8 @@ pub async fn handle_task_claim(
     {
         return e;
     }
+    // The claim is saved: now the agent will see what was sent.
+    crate::context::send_once::record_sent(delivery.as_ref(), &sent);
     // Write active_session.json into the caller's own worktree, not the global
     // registry root: explicit worktree/project_root/cwd wins; otherwise use the
     // registry project_root. Never fall back to daemon_root here -- a worktree
@@ -7360,7 +7394,6 @@ pub async fn handle_task_claim(
                 "refusing to write the session file into a root that does not belong to this namespace"
             );
         } else {
-            let golden = collect_golden_rules(&store, &namespace, None).await;
             refresh_active_session_file(
                 &store,
                 &root,
@@ -30064,6 +30097,127 @@ exit 0
         );
     }
 
+    /// Wraps a real store and, while armed, fails the save of a claimed task
+    /// row (the one carrying the prompt injection), so a claim that errors
+    /// after its context was built can be tested.
+    struct ClaimSaveFailingStore {
+        inner: Arc<dyn VectorStore>,
+        armed: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    #[async_trait::async_trait]
+    impl VectorStore for ClaimSaveFailingStore {
+        async fn init(&self, namespace: &str) -> anyhow::Result<()> {
+            self.inner.init(namespace).await
+        }
+        async fn upsert(
+            &self,
+            namespace: &str,
+            id: &str,
+            vector: Vec<f32>,
+            payload: MemoryPayload,
+        ) -> anyhow::Result<crate::traits::UpsertReport> {
+            let carries_injection = payload
+                .metadata
+                .get("task")
+                .and_then(|t| t.get("subagent_prompt_injection"))
+                .is_some();
+            if carries_injection && self.armed.load(std::sync::atomic::Ordering::SeqCst) {
+                anyhow::bail!("injected claim save failure");
+            }
+            self.inner.upsert(namespace, id, vector, payload).await
+        }
+        async fn commit_action_batch(
+            &self,
+            namespace: &str,
+            batch: crate::rdf::action::ActionWriteSet,
+        ) -> std::result::Result<(), crate::rdf::action::ActionError> {
+            self.inner.commit_action_batch(namespace, batch).await
+        }
+        async fn search(
+            &self,
+            namespace: &str,
+            vector: Vec<f32>,
+            limit: usize,
+            include_tasks: bool,
+            include_archived: bool,
+        ) -> anyhow::Result<Vec<SearchResult>> {
+            self.inner
+                .search(namespace, vector, limit, include_tasks, include_archived)
+                .await
+        }
+        async fn delete(&self, namespace: &str, id: &str) -> anyhow::Result<()> {
+            self.inner.delete(namespace, id).await
+        }
+        async fn clear_ingested(&self, namespace: &str) -> anyhow::Result<()> {
+            self.inner.clear_ingested(namespace).await
+        }
+        async fn relink_edges(&self, namespace: &str, source_key: &str) -> anyhow::Result<usize> {
+            self.inner.relink_edges(namespace, source_key).await
+        }
+        async fn list(
+            &self,
+            namespace: &str,
+            user_id: Option<&str>,
+            memory_type: Option<&str>,
+        ) -> anyhow::Result<Vec<SearchResult>> {
+            self.inner.list(namespace, user_id, memory_type).await
+        }
+        async fn get(
+            &self,
+            namespace: &str,
+            id: &str,
+        ) -> anyhow::Result<Option<(Vec<f32>, MemoryPayload)>> {
+            self.inner.get(namespace, id).await
+        }
+        async fn relocate(
+            &self,
+            id: &str,
+            from: &str,
+            to: &str,
+        ) -> anyhow::Result<crate::traits::RelocateOutcome> {
+            self.inner.relocate(id, from, to).await
+        }
+        async fn list_namespaces(&self) -> anyhow::Result<Vec<String>> {
+            self.inner.list_namespaces().await
+        }
+        async fn export_graph(
+            &self,
+            include_retired: bool,
+            include_archived: bool,
+            project_contexts: &std::collections::HashMap<String, std::path::PathBuf>,
+            anchor_override: Option<&crate::source_context::ScopedAnchorOverride>,
+        ) -> anyhow::Result<serde_json::Value> {
+            self.inner
+                .export_graph(
+                    include_retired,
+                    include_archived,
+                    project_contexts,
+                    anchor_override,
+                )
+                .await
+        }
+        async fn increment_access_count(&self, namespace: &str, id: &str) -> anyhow::Result<()> {
+            self.inner.increment_access_count(namespace, id).await
+        }
+        async fn export_database(&self, dir: &str) -> anyhow::Result<()> {
+            self.inner.export_database(dir).await
+        }
+        async fn checkpoint(&self) -> anyhow::Result<()> {
+            self.inner.checkpoint().await
+        }
+
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    impl crate::traits::AsAny for ClaimSaveFailingStore {
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
     // ── send each memory once per session context ──────────────────────────
     mod send_once_claims {
         use super::*;
@@ -30214,18 +30368,20 @@ exit 0
         #[tokio::test]
         async fn a_claim_after_compact_gets_the_rules_whole() {
             let store = temp_store().await;
-            so_seed(&store, "rule-1", "rule", &so_rule_text("v1"), true).await;
+            let text = so_rule_text("v1");
+            so_seed(&store, "rule-1", "rule", &text, true).await;
             let ledger = crate::context::delivered::DeliveredLedger::default();
             let id = so_task(&store).await;
             so_session_start(&store, &ledger, "s1").await;
             let scope = crate::context::delivered::SessionScope::new(SO_NS, "s1", None);
             ledger.begin_session_epoch(&scope, crate::context::delivered::EpochStart::Compact);
             let reply = so_claim(&store, &ledger, &id, json!({"session_id": "s1"})).await;
-            assert_eq!(
-                so_ids(&reply["auto_retrieved_context"], "golden_rules"),
-                vec!["rule-1".to_string()],
-                "{reply}"
-            );
+            let rules = reply["auto_retrieved_context"]["golden_rules"]
+                .as_array()
+                .unwrap();
+            assert_eq!(rules.len(), 1, "{reply}");
+            assert_eq!(rules[0]["id"], "rule-1");
+            assert_eq!(rules[0]["snippet"].as_str().unwrap(), text);
         }
 
         #[tokio::test]
@@ -30251,22 +30407,102 @@ exit 0
             assert!(first.iter().all(|i| !again.contains(i)), "{ctx}");
             assert!(so_held(ctx).contains(&"fact-1".to_string()), "{ctx}");
             assert!(so_held(ctx).contains(&"rule-1".to_string()), "{ctx}");
+            for key in ["normative_memories", "structural_anchors"] {
+                assert!(
+                    !so_ids(ctx, key).contains(&"fact-1".to_string()),
+                    "{key}: {ctx}"
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn a_create_without_a_session_sends_everything() {
+            let store = temp_store().await;
+            so_seed(&store, "rule-1", "rule", &so_rule_text("v1"), true).await;
+            so_seed(
+                &store,
+                "fact-1",
+                "fact",
+                "send once fixture work detail",
+                false,
+            )
+            .await;
+            let ledger = crate::context::delivered::DeliveredLedger::default();
+            for _ in 0..2 {
+                let created = so_create(&store, &ledger, json!({})).await;
+                let ctx = &created["auto_retrieved_context"];
+                assert_eq!(so_ids(ctx, "golden_rules"), vec!["rule-1".to_string()]);
+                assert!(
+                    so_ids(ctx, "items").contains(&"fact-1".to_string()),
+                    "{ctx}"
+                );
+                assert!(ctx.get("already_delivered").is_none(), "{ctx}");
+            }
+        }
+
+        #[tokio::test]
+        async fn a_failed_claim_save_does_not_mark_the_rules_delivered() {
+            let inner = temp_store().await;
+            let text = so_rule_text("v1");
+            so_seed(&inner, "rule-1", "rule", &text, true).await;
+            let ledger = crate::context::delivered::DeliveredLedger::default();
+            let id = so_task(&inner).await;
+            let armed = Arc::new(std::sync::atomic::AtomicBool::new(true));
+            let store: Arc<dyn VectorStore> = Arc::new(ClaimSaveFailingStore {
+                inner: inner.clone(),
+                armed: armed.clone(),
+            });
+            let args = json!({
+                "namespace": SO_NS, "id": id, "assignee": "agent",
+                "session_id": "s1", "agent_id": "sub-1",
+            });
+            let failed = handle_task_claim(args.clone(), store.clone(), &ledger).await;
+            assert!(failed.contains("injected claim save failure"), "{failed}");
+            armed.store(false, std::sync::atomic::Ordering::SeqCst);
+            let retry = handle_task_claim(args, store.clone(), &ledger).await;
+            let retry: Value = serde_json::from_str(&retry).expect("JSON");
+            let rules = retry["auto_retrieved_context"]["golden_rules"]
+                .as_array()
+                .unwrap();
+            assert_eq!(rules.len(), 1, "{retry}");
+            assert_eq!(rules[0]["snippet"].as_str().unwrap(), text);
+            assert!(
+                so_held(&retry["auto_retrieved_context"]).is_empty(),
+                "{retry}"
+            );
         }
 
         #[tokio::test]
         async fn the_prompt_injection_always_carries_every_rule() {
             let store = temp_store().await;
-            so_seed(&store, "rule-1", "rule", &so_rule_text("v1"), true).await;
+            let text = so_rule_text("v1");
+            so_seed(&store, "rule-1", "rule", &text, true).await;
             let ledger = crate::context::delivered::DeliveredLedger::default();
-            let id = so_task(&store).await;
+            let held_task = so_task(&store).await;
+            let plain_task = so_task(&store).await;
             so_session_start(&store, &ledger, "s1").await;
-            let reply = so_claim(&store, &ledger, &id, json!({"session_id": "s1"})).await;
-            assert!(
-                reply["subagent_prompt_injection"]
-                    .as_str()
-                    .unwrap()
-                    .contains("rule-1"),
-                "{reply}"
+            let held = so_claim(&store, &ledger, &held_task, json!({"session_id": "s1"})).await;
+            let plain = so_claim(
+                &store,
+                &ledger,
+                &plain_task,
+                json!({"session_id": "s2", "stateless": true}),
+            )
+            .await;
+            let held = held["subagent_prompt_injection"].as_str().unwrap();
+            let plain = plain["subagent_prompt_injection"].as_str().unwrap();
+            let line: String = format!(
+                "`rule-1`: {}",
+                text.chars()
+                    .take(240)
+                    .collect::<String>()
+                    .replace('\n', " ")
+            );
+            assert!(held.contains(&line), "{held}");
+            // Held or not, the injection is the same text for the same rules.
+            assert_eq!(
+                held.replace(&held_task, "T"),
+                plain.replace(&plain_task, "T")
             );
         }
 

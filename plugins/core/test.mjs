@@ -12700,6 +12700,23 @@ describe("task claims carry the harness's own session id", () => {
     }
   })
 
+  it('a subagent whose runner spells the id agentId keeps its own scope', async () => {
+    try {
+      const out = await handleHookEvent({
+        hook_event_name: 'PreToolUse',
+        tool_name: 'mcp__neurostrata__neurostrata_task_claim',
+        tool_input: claimArgs(),
+        sessionId: 'copilot-ses-1',
+        agentId: 'agent-y'
+      })
+      const input = out.hookSpecificOutput.updatedInput
+      assert.equal(input.session_id, 'copilot-ses-1')
+      assert.equal(input.agent_id, 'agent-y')
+    } finally {
+      resetClientForTesting()
+    }
+  })
+
   it("OpenCode execute.before sets task_claim's session_id to the event's sessionID", async () => {
     const { server, url } = await createMockDaemonServer()
     try {

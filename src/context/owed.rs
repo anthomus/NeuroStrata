@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 
 use super::delivered::DeliveredLedger;
-use super::send_once::{delivery_from_args, record_sent, split_owed, Delivery};
+use super::send_once::{delivery_from_route_args, record_sent, split_owed, Delivery};
 
 /// How long a namespace's rules are served from memory. A rule changed in
 /// the store reaches the tool hooks within this time.
@@ -106,16 +106,8 @@ pub fn owed_reply(
     rules: Rules,
     ledger: &DeliveredLedger,
 ) -> Result<Value, String> {
-    // This route has no guard step and no give-backs: those fields would
-    // change the ledger in ways its caller never meant, so they are dropped.
-    let mut args = body.clone();
-    if let Some(map) = args.as_object_mut() {
-        for key in ["forget_request", "settled", "request_id", "pending"] {
-            map.remove(key);
-        }
-    }
-    let delivery =
-        delivery_from_args(&args, namespace, ledger).ok_or("a tracked session_id is required")?;
+    let delivery = delivery_from_route_args(body, namespace, ledger)
+        .ok_or("a tracked session_id is required")?;
     let (owed, held) = deliver_rules(Some(&delivery), rules);
     Ok(json!({
         "golden_rules": owed,

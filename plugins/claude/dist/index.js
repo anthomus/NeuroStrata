@@ -8093,7 +8093,9 @@ export async function handleHookEvent(event) {
         // task_claim / get_snapshot get the session's project folder as
         // `worktree`; the allow below carries the changed input.
         addSessionWorktree(toolNameRaw, toolInput, effectiveProjectRoot(config));
-        stampHarnessSessionId(toolNameRaw, toolInput, eventSessionId, asString(event.agent_id));
+        // The same agent id every spelling the file-touch scope reads: a runner
+        // that sends `agentId` must not look like its parent's own call.
+        stampHarnessSessionId(toolNameRaw, toolInput, eventSessionId, touchSession.agentId);
         // Track native task mutation tools (claim/update/complete) for state bookkeeping.
         trackNativeTaskToolCall(toolNameRaw, firstRecord(toolInput), asRecord(event), asString(event.cwd) ?? effectiveProjectRoot(config));
         // Code execution: inspect OpenCode V2 Code Mode to update task/session state.
