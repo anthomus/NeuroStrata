@@ -598,7 +598,7 @@ async fn _with_watch(
                     },
                     {
                         "name": "neurostrata_task_create",
-                        "description": "Create a tracked unit of work. Zero-Action Start: no file edits before a task exists and is claimed by this session. Task recognition: a statement of future/deferred work (TODO:, FIXME:, 'we should also', 'later we need to', 'remaining work:', 'defer'/'deferred') is a task, not a note — capture it here instead of letting it evaporate. With session_id (and agent_id for a subagent), auto_retrieved_context leaves out the memories this session's context already holds whole since its last start, clear or compact: their ids are in auto_retrieved_context.already_delivered, and neurostrata_get_memory returns one whole. subagent_prompt_injection is always complete.",
+                        "description": "Create a tracked unit of work. Zero-Action Start: no file edits before a task exists and is claimed by this session. Task recognition: a statement of future/deferred work (TODO:, FIXME:, 'we should also', 'later we need to', 'remaining work:', 'defer'/'deferred') is a task, not a note — capture it here instead of letting it evaporate. With session_id (and agent_id for a subagent), auto_retrieved_context leaves out the memories this session's context already holds since its last start, clear or compact (a Golden Rule whole; any other memory as the shortened snippet a claim or create sends): their ids are in auto_retrieved_context.already_delivered, and neurostrata_get_memory returns one whole. Golden Rules are always sent whole. subagent_prompt_injection is always complete, its Golden Rules whole.",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
@@ -612,7 +612,7 @@ async fn _with_watch(
                                 "blocked_by": { "type": "array", "items": { "type": "string" }, "description": "Ids of tasks this one waits on; a ready task has none unfinished." },
                                 "user_id": { "type": "string", "description": "Optional user identifier for audit receipts." },
                                 "agent_name": { "type": "string", "description": "Optional agent identifier for audit receipts." },
-                                "session_id": { "type": "string", "description": "The caller's session. The reply leaves out memories this session's context already holds whole (ids in auto_retrieved_context.already_delivered) and records what it sends whole now. Without it, everything is sent." },
+                                "session_id": { "type": "string", "description": "The caller's session. The reply leaves out memories this session's context already holds (ids in auto_retrieved_context.already_delivered): a Golden Rule it got whole, another memory the snippet it got. It records what it sends now. Without it, everything is sent." },
                                 "agent_id": { "type": "string", "description": "A subagent's id; a subagent has its own context, so its own delivered set." },
                                 "stateless": { "type": "boolean", "description": "session_id only credits the lookup; nothing is left out or recorded as delivered." },
                                 "include_metadata": { "type": "boolean", "description": "Defaults to false: each memory in auto_retrieved_context is one short row (id, memory_type, location, snippet, banners, a code row's symbol string, and a rule or fact's refs entries that name a symbol, as {file, symbol} objects as in the memory's metadata). Pass true to get every memory's full row with its metadata. subagent_prompt_injection is the same either way." },
@@ -622,7 +622,7 @@ async fn _with_watch(
                     },
                     {
                         "name": "neurostrata_task_claim",
-                        "description": "Claim a task for this session (open -> in_progress). Refused while another live session holds it; a stale claim (no call from its holder for 60 minutes; for a claim made before claims were recorded, no task update for 60 minutes) is released and taken over. takeover: true with a reason and holder_session_id (the holding session, as the refusal names it) takes a live claim at once: use it only when the owner says the holding session is gone. A subagent of the holding session counts as the holder. With session_id (and agent_id for a subagent), auto_retrieved_context leaves out the memories this session's context already holds whole since its last start, clear or compact: their ids are in auto_retrieved_context.already_delivered, and neurostrata_get_memory returns one whole. subagent_prompt_injection is always complete. A successful claim's reply (a refusal is an error and carries neither) lists the memories tied to the task in task_decisions and recent ruling notes from related tasks in related_rulings, as task_get does.",
+                        "description": "Claim a task for this session (open -> in_progress). Refused while another live session holds it; a stale claim (no call from its holder for 60 minutes; for a claim made before claims were recorded, no task update for 60 minutes) is released and taken over. takeover: true with a reason and holder_session_id (the holding session, as the refusal names it) takes a live claim at once: use it only when the owner says the holding session is gone. A subagent of the holding session counts as the holder. With session_id (and agent_id for a subagent), auto_retrieved_context leaves out the memories this session's context already holds since its last start, clear or compact (a Golden Rule whole; any other memory as the shortened snippet a claim or create sends): their ids are in auto_retrieved_context.already_delivered, and neurostrata_get_memory returns one whole. Golden Rules are always sent whole. subagent_prompt_injection is always complete, its Golden Rules whole. A successful claim's reply (a refusal is an error and carries neither) lists the memories tied to the task in task_decisions and recent ruling notes from related tasks in related_rulings, as task_get does.",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
@@ -8055,17 +8055,20 @@ async fn get_snapshot_reading_delivered(
     // The Golden Rules in the text above stay whole on every call (this is
     // the first call for harnesses without hooks); only these frequently
     // used memories are named, not resent, once this context holds them.
-    // The key is the content the agent reads below, whole.
+    // The key is the content the agent reads below, whole: decorated with
+    // its deprecation or boundary banner as `attach_presentation` renders it,
+    // so a banner added later sends the row again.
+    let presented = |r: &crate::traits::SearchResult| {
+        (
+            r.id.clone(),
+            crate::rdf::provenance::decorate_content(&r.payload.content, &r.payload.metadata),
+        )
+    };
     let delivery =
         crate::context::send_once::delivery_from_route_args(&arguments, namespace, delivered);
     let (owed_rows, held_ids) =
-        crate::context::send_once::split_owed(delivery.as_ref(), all_memories.clone(), |r| {
-            (r.id.clone(), r.payload.content.clone())
-        });
-    let sent_rows: Vec<(String, String)> = owed_rows
-        .iter()
-        .map(|r| (r.id.clone(), r.payload.content.clone()))
-        .collect();
+        crate::context::send_once::split_owed(delivery.as_ref(), all_memories.clone(), presented);
+    let sent_rows: Vec<(String, String)> = owed_rows.iter().map(presented).collect();
 
     let body = if all_memories.is_empty() {
         format!("No active memories found for namespace: {}", namespace)
@@ -29515,6 +29518,29 @@ mod tests {
         let third = snapshot_for(&store, &ledger, who).await;
         assert!(third.contains("hot memory text number 4"), "{third}");
         assert!(!third.contains("Already in this context"), "{third}");
+    }
+
+    /// The key is the text the agent reads, banner included: a row that
+    /// gains a boundary banner reads differently, so it is sent again.
+    #[tokio::test]
+    async fn a_snapshot_row_whose_banner_changes_is_sent_again() {
+        let store = hot_snapshot_store().await;
+        let ledger = crate::context::delivered::DeliveredLedger::default();
+        let who = serde_json::json!({ "session_id": "s1" });
+        snapshot_for(&store, &ledger, who.clone()).await;
+        let mut p = payload("hot memory text number 0");
+        p.memory_type = "fact".to_string();
+        p.metadata = serde_json::json!({
+            "access_count": 10,
+            "not_definition": "not the retry policy",
+        });
+        store
+            .upsert("probe", "hot-0", vec![0.1, 0.2, 0.3, 0.4], p)
+            .await
+            .expect("reseed hot-0");
+        let second = snapshot_for(&store, &ledger, who).await;
+        assert!(second.contains("hot memory text number 0"), "{second}");
+        assert!(second.contains("not the retry policy"), "{second}");
     }
 
     #[tokio::test]

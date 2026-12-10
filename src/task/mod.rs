@@ -2709,8 +2709,8 @@ fn persist_session_file_dropping_stale(
 
 /// The single rendered prompt used for BOTH the budget measurement and the
 /// final output, so a prompt that measures under 3,500 chars cannot grow past
-/// it in the copy that is actually emitted. Golden Rule ids/never dropped:
-/// shedding only tightens their snippet after hits/bridges/taxonomy are gone.
+/// it in the copy that is actually emitted. Golden Rules are never dropped
+/// nor cut: shedding removes hits, bridges and taxonomy only.
 fn render_subagent_prompt(
     namespace: &str,
     task_id: &str,
@@ -2743,14 +2743,14 @@ fn render_subagent_prompt(
     )
 }
 
-/// Rebuild the Golden Rule prompt lines at a shorter snippet length. Every
-/// rule keeps its id and its line — only the snippet shrinks (240 -> 60 min).
-fn golden_prompt_lines(golden_rules: &[SearchResult], snippet_len: usize) -> Vec<String> {
+/// The Golden Rule prompt lines, each rule whole: the block is pasted into a
+/// blank subagent, which has no other copy of the rules.
+fn golden_prompt_lines(golden_rules: &[SearchResult]) -> Vec<String> {
     golden_rules
         .iter()
         .map(|r| {
-            let snippet: String = r.payload.content.chars().take(snippet_len).collect();
-            let presented = crate::rdf::provenance::decorate_content(&snippet, &r.payload.metadata);
+            let presented =
+                crate::rdf::provenance::decorate_content(&r.payload.content, &r.payload.metadata);
             format!(
                 "  - [GOLDEN {}] `{}`: {}",
                 r.payload.memory_type,
@@ -4726,14 +4726,15 @@ pub async fn build_task_graph_context_with_rules(
     golden_rules: &[SearchResult],
 ) -> (Value, String) {
     let mut golden_json = Vec::new();
-    let mut golden_lines = golden_prompt_lines(golden_rules, 240);
-    let mut golden_snippet_len = 240usize;
+    let golden_lines = golden_prompt_lines(golden_rules);
     let mut seen_ids: HashSet<String> = HashSet::new();
 
+    // A Golden Rule is never cut: its "snippet" is the whole rule, also on a
+    // stateless call that keeps no delivery state.
     for r in golden_rules {
         seen_ids.insert(r.id.clone());
-        let snippet: String = r.payload.content.chars().take(240).collect();
-        let presented = crate::rdf::provenance::decorate_content(&snippet, &r.payload.metadata);
+        let presented =
+            crate::rdf::provenance::decorate_content(&r.payload.content, &r.payload.metadata);
         let mut entry = json!({
             "id": r.id,
             "memory_type": r.payload.memory_type,
@@ -5018,7 +5019,9 @@ pub async fn build_task_graph_context_with_rules(
         .unwrap_or_default();
 
     // Full-prompt budget enforcement (Task 13 P1-9): one renderer for both
-    // measuring and output. Cap the Goal line, then shed in R2.4 order.
+    // measuring and output. Cap the Goal line, then shed in R2.4 order. The
+    // Golden Rules are never shed nor cut, so a rule load larger than the
+    // budget makes the prompt longer than 3,500 chars by that much.
     let goal: String = payload.content.chars().take(240).collect();
     loop {
         let candidate = render_subagent_prompt(
@@ -5039,14 +5042,11 @@ pub async fn build_task_graph_context_with_rules(
             bridges_prompt = String::new();
         } else if !taxonomy_prompt.is_empty() {
             taxonomy_prompt = String::new();
-        } else if golden_snippet_len > 60 {
-            golden_snippet_len = std::cmp::max(60, golden_snippet_len.saturating_sub(30));
-            golden_lines = golden_prompt_lines(golden_rules, golden_snippet_len);
         } else {
             break;
         }
     }
-    let mut subagent_prompt = render_subagent_prompt(
+    let subagent_prompt = render_subagent_prompt(
         namespace,
         task_id,
         &goal,
@@ -5054,17 +5054,6 @@ pub async fn build_task_graph_context_with_rules(
         &kept_hits,
         &bridges_prompt,
         &taxonomy_prompt,
-    );
-    // Review IMPORTANT-3: an extreme Golden Rule load can still exceed 3,500
-    // after every shed stage. Golden Rule ids/lines are emitted first in the
-    // hits block, so a char-boundary-safe prefix cap keeps as many as fit and
-    // never splits a UTF-8 scalar. The assert below stays as a postcondition.
-    if subagent_prompt.chars().count() > 3500 {
-        subagent_prompt = subagent_prompt.chars().take(3500).collect();
-    }
-    assert!(
-        subagent_prompt.chars().count() <= 3500,
-        "rendered subagent prompt exceeded the 3,500-char bound"
     );
     (auto_retrieved_context, subagent_prompt)
 }
@@ -5175,7 +5164,7 @@ const CONTEXT_MEMORY_LISTS: [&str; 4] = [
 /// golden rule can live in `global`. A repeat claim by the session that holds
 /// the task returns no context at all, so `include_metadata` only helps on
 /// create or on the claim that takes the task.
-const TRIMMED_CONTEXT_NOTE: &str = "rows are trimmed to a snippet. One memory's whole text: neurostrata_get_memory with id and namespace (this task's namespace; a golden rule not found there is in global). Every row's details: pass include_metadata: true to neurostrata_task_create, or to the neurostrata_task_claim call that takes the task (a repeat claim by the same session returns no context)";
+const TRIMMED_CONTEXT_NOTE: &str = "rows are trimmed to a snippet (golden_rules rows carry the whole rule). One memory's whole text: neurostrata_get_memory with id and namespace (this task's namespace; a golden rule not found there is in global). Every row's details: pass include_metadata: true to neurostrata_task_create, or to the neurostrata_task_claim call that takes the task (a repeat claim by the same session returns no context)";
 
 /// The context `task_claim` and `task_create` answer with by default: the
 /// same keys, each memory row cut to id, type, location and snippet (plus a
@@ -7395,8 +7384,6 @@ pub async fn handle_task_claim(
     {
         return e;
     }
-    // The claim is saved: now the agent will see what was sent.
-    crate::context::send_once::record_sent(delivery.as_ref(), &sent);
     // Write active_session.json into the caller's own worktree, not the global
     // registry root: explicit worktree/project_root/cwd wins; otherwise use the
     // registry project_root. Never fall back to daemon_root here -- a worktree
@@ -7489,7 +7476,13 @@ pub async fn handle_task_claim(
     {
         reply["root_hint"] = json!(hint);
     }
-    encode(&reply)
+    let text = encode(&reply);
+    // Nothing is awaited past here: the reply goes out, so the agent sees
+    // what it carries. Recorded no earlier: a call that timed out on the work
+    // above would leave rules marked sent that no one read, and the repeat
+    // claim that follows carries no context.
+    crate::context::send_once::record_sent(delivery.as_ref(), &sent);
+    text
 }
 
 // ── tool: neurostrata_task_update ──────────────────────────────────────────
@@ -28772,8 +28765,9 @@ exit 0
         assert!(!golden.is_empty(), "golden_rules must remain present");
     }
 
-    // Task 13 P1-9: a 2,500-char goal + many golden rules still renders under
-    // 3,500 chars with every Golden Rule id preserved.
+    // Task 13 P1-9: a 2,500-char goal + many golden rules: the goal is cut,
+    // every Golden Rule arrives whole (the block goes to a blank subagent),
+    // and the rules alone may take the prompt past 3,500 chars.
     #[tokio::test]
     async fn subagent_prompt_bounded_with_long_goal_and_many_golden_rules() {
         let store = temp_store().await;
@@ -28809,21 +28803,25 @@ exit 0
             location_lines: String::new(),
             metadata: json!({}),
         };
-        let (_ctx, prompt) =
+        let (ctx, prompt) =
             build_task_graph_context(&store, "probe", "task-bound", &[0.5f32; 4], &payload).await;
-        assert!(
-            prompt.chars().count() <= 3500,
-            "prompt too long: {}",
-            prompt.chars().count()
-        );
-        for id in &ids {
-            assert!(prompt.contains(id), "golden rule id {id} was dropped");
+        assert!(!prompt.contains(&"G".repeat(241)), "the goal is cut");
+        for (i, id) in ids.iter().enumerate() {
+            let whole = format!("rule {i}: {}", "g".repeat(200));
+            assert!(
+                prompt.contains(&format!("`{id}`: {whole}")),
+                "golden rule {id} was cut or dropped"
+            );
+        }
+        // The stateless context carries them whole as well.
+        for row in ctx["golden_rules"].as_array().expect("golden_rules") {
+            let snippet = row["snippet"].as_str().unwrap();
+            assert!(snippet.ends_with(&"g".repeat(200)), "{snippet}");
         }
     }
 
-    // Review IMPORTANT-3: a pathological golden-rule load that still exceeds
-    // 3,500 after every shed stage must hard-cap gracefully (no assert panic),
-    // keeping the early Golden Rule ids and a valid UTF-8 boundary.
+    // Review IMPORTANT-3: a golden-rule load over 3,500 chars after every
+    // shed stage no longer panics nor cuts: every rule arrives whole.
     #[tokio::test]
     async fn subagent_prompt_hard_caps_with_pathological_golden_rules() {
         let store = temp_store().await;
@@ -28862,17 +28860,14 @@ exit 0
         let (_ctx, prompt) =
             build_task_graph_context(&store, "probe", "task-pathological", &[0.5f32; 4], &payload)
                 .await;
-        assert!(
-            prompt.chars().count() <= 3500,
-            "hard cap failed: {}",
-            prompt.chars().count()
-        );
-        for id in ids.iter().take(4) {
-            assert!(prompt.contains(id), "early golden rule id {id} was dropped");
+        for (i, id) in ids.iter().enumerate() {
+            let whole = format!("rule {i}: {}", "p".repeat(600));
+            assert!(
+                prompt.contains(&format!("`{id}`: {whole}")),
+                "golden rule {id} was cut or dropped"
+            );
         }
-        // A truncated tail must still be valid UTF-8 (String guarantees this),
-        // and the bound must be exactly respected, not merely approximated.
-        assert_eq!(prompt.chars().count(), prompt.chars().take(3500).count());
+        assert!(prompt.chars().count() > 28 * 600, "nothing was cut");
     }
 
     // ── Capability C: task views + task_validate production surfaces ──────
@@ -30493,8 +30488,13 @@ exit 0
             )
             .await
             .expect("read rules");
-            let body = json!({"namespace": SO_NS, "session_id": session});
+            let body = json!({"namespace": SO_NS, "session_id": session, "request_id": "start"});
             crate::context::owed::owed_reply(&body, SO_NS, rules, ledger).expect("record rules");
+            // The start frame showed them: the plugin settles the request.
+            ledger.settle(
+                &crate::context::delivered::SessionScope::new(SO_NS, session, None),
+                "start",
+            );
         }
 
         async fn so_claim(
@@ -30713,13 +30713,9 @@ exit 0
             .await;
             let held = held["subagent_prompt_injection"].as_str().unwrap();
             let plain = plain["subagent_prompt_injection"].as_str().unwrap();
-            let line: String = format!(
-                "`rule-1`: {}",
-                text.chars()
-                    .take(240)
-                    .collect::<String>()
-                    .replace('\n', " ")
-            );
+            // Whole, never the old 240-char cut: the block is pasted into a
+            // blank subagent.
+            let line = format!("`rule-1`: {}", text.replace('\n', " "));
             assert!(held.contains(&line), "{held}");
             // Held or not, the injection is the same text for the same rules.
             assert_eq!(
@@ -30751,6 +30747,12 @@ exit 0
                 "{ctx}"
             );
             assert!(ctx.get("already_delivered").is_none(), "{ctx}");
+            // Stateless, the rule still arrives whole.
+            assert_eq!(
+                ctx["golden_rules"][0]["snippet"].as_str().unwrap(),
+                so_rule_text("v1"),
+                "{ctx}"
+            );
         }
 
         #[tokio::test]
