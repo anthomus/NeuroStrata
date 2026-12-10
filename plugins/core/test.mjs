@@ -9601,7 +9601,7 @@ describe('working-set GC cycles, sweep, and rendering', () => {
     }
   })
 
-  it('rotates the deferred Golden Rules window on consecutive tool calls that do not advance the turn', async () => {
+  it('does not rotate the deferred Golden Rules window on tool calls; the renderer rotates by rule_window_seq', async () => {
     const root = canonicalTempDir('ns-core-ws-deferred-rotate-')
     try {
       const scope = wsScope(root)
@@ -9629,12 +9629,24 @@ describe('working-set GC cycles, sweep, and rendering', () => {
       assert.ok(second.frame.includes('[NeuroStrata Golden Rule Manifest]'))
       const firstDeferred = (frame) =>
         frame.split('\n').find((line) => line.startsWith('  - rule:'))
-      assert.notEqual(
+      assert.equal(
         firstDeferred(first.frame),
         firstDeferred(second.frame),
-        'consecutive tool calls must show the next deferred rule'
+        'tool-cycle frames must not change just because a call happened'
       )
-      assert.equal((await loadWorkingSet(scope)).rule_window_seq, 2)
+      assert.equal((await loadWorkingSet(scope)).rule_window_seq, 0)
+      // The start-frame fallback still rotates by the stored window.
+      const core = await import('./dist/index.js')
+      const state = await loadWorkingSet(scope)
+      const parent = JSON.parse(
+        readFileSync(join(root, '.NeuroStrata', 'active_session.json'), 'utf8')
+      )
+      const at = (seq) =>
+        firstDeferred(
+          core.renderWorkingSetFrame({ ...state, rule_window_seq: seq }, parent)
+            .text
+        )
+      assert.notEqual(at(0), at(1))
       assert.equal(
         (await loadWorkingSet(scope)).turn_seq,
         0,
@@ -11934,6 +11946,23 @@ describe('golden rules once per epoch: workingSetInjection', () => {
     }
   })
 
+  it('golden: an internal error on a changed tool cycle sends no rules block', async () => {
+    const { root, scope } = setup('ns-gr-throw-tool-')
+    try {
+      const mod = await import('./dist/index.js')
+      const cycle = {
+        changed: true,
+        frame: '[NeuroStrata Working Set] shortened rule text\n',
+        get fingerprint() {
+          throw new Error('boom')
+        }
+      }
+      assert.equal(await mod.workingSetInjection(scope, cycle), '')
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
   it('golden: an internal error falls back to the cycle frame', async () => {
     const { root, scope } = setup('ns-gr-throw-')
     try {
@@ -11945,7 +11974,10 @@ describe('golden rules once per epoch: workingSetInjection', () => {
           throw new Error('boom')
         }
       }
-      assert.equal(await mod.workingSetInjection(scope, cycle), 'CYCLE FRAME')
+      assert.equal(
+        await mod.workingSetInjection(scope, cycle, { sessionStart: true }),
+        'CYCLE FRAME'
+      )
       const quiet = {
         changed: false,
         frame: 'CYCLE FRAME',

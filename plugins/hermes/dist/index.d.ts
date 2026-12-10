@@ -804,7 +804,9 @@ export declare function runWorkingSetToolCycle(input: {
  * answer it carries none. An unchanged cycle sends nothing.
  *
  * It never throws: a Stop hook that fails blocks the turn end, so any error
- * falls back to the cycle's own frame, rules included.
+ * at session start falls back to the cycle's own frame (its rules are the
+ * start frame's file fallback); on a tool cycle it sends nothing, because
+ * that frame's rules are shortened and the daemon owes them whole.
  */
 export declare function workingSetInjection(scope: WorkingSetScope, cycle: {
     changed: boolean;

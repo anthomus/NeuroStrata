@@ -6730,11 +6730,10 @@ export async function runWorkingSetToolCycle(input: {
   }
   const state = await loadWorkingSet(scope)
   const parent = wsActiveParent(scope)
-  // Tool cycles are not turns, so they leave turn_seq (the TTL clock) alone;
-  // the deferred-rule window still advances on every call.
-  if (!input.advanceTurn)
-    state.rule_window_seq =
-      state.rule_window_seq === U32_MAX ? 0 : state.rule_window_seq + 1
+  // Tool cycles are not turns, so they leave turn_seq (the TTL clock) alone.
+  // They do not advance the rule window either: their frames carry no
+  // renderer rules (the daemon owes those whole), so a rotating window would
+  // only change the frame on every call.
   const final = wsFinalize(state, scope, parent)
   const changed = input.advanceTurn
     ? final.fingerprint !== beforeFingerprint &&
@@ -6764,7 +6763,9 @@ export async function runWorkingSetToolCycle(input: {
  * answer it carries none. An unchanged cycle sends nothing.
  *
  * It never throws: a Stop hook that fails blocks the turn end, so any error
- * falls back to the cycle's own frame, rules included.
+ * at session start falls back to the cycle's own frame (its rules are the
+ * start frame's file fallback); on a tool cycle it sends nothing, because
+ * that frame's rules are shortened and the daemon owes them whole.
  */
 export async function workingSetInjection(
   scope: WorkingSetScope,
@@ -6779,7 +6780,7 @@ export async function workingSetInjection(
   try {
     return await workingSetInjectionInner(scope, cycle, options)
   } catch {
-    const send = cycle.changed || !!options?.sessionStart
+    const send = !!options?.sessionStart
     return send && typeof cycle.frame === 'string' ? cycle.frame : ''
   }
 }

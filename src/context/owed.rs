@@ -28,17 +28,19 @@ pub struct GoldenRuleCache {
 
 impl GoldenRuleCache {
     /// The cached rules of `namespace` while younger than `ttl`, else what
-    /// `load` returns (cached from `now`). The lock is not held across `load`.
+    /// `load` returns (cached from `now`). A failed load is returned as the
+    /// error and not cached, so the next call reads again. The lock is not
+    /// held across `load`.
     pub async fn get_or_load<F, Fut>(
         &self,
         namespace: &str,
         now: Instant,
         ttl: Duration,
         load: F,
-    ) -> Rules
+    ) -> Result<Rules, String>
     where
         F: FnOnce() -> Fut,
-        Fut: Future<Output = Rules>,
+        Fut: Future<Output = Result<Rules, String>>,
     {
         let fresh = self
             .entries
@@ -47,29 +49,35 @@ impl GoldenRuleCache {
             .and_then(|e| e.get(namespace).cloned())
             .filter(|(at, _)| now.saturating_duration_since(*at) < ttl);
         if let Some((_, rules)) = fresh {
-            return rules;
+            return Ok(rules);
         }
-        let rules = load().await;
+        let rules = load().await?;
         if let Ok(mut entries) = self.entries.lock() {
             entries.insert(namespace.to_string(), (now, rules.clone()));
         }
-        rules
+        Ok(rules)
     }
 }
 
-/// The current Golden Rules of `namespace` (already resolved), whole.
+/// The current Golden Rules of `namespace` (already resolved), whole. `Err`
+/// when a store read failed: nothing is cached then, and callers send no
+/// rules rather than a partial list.
 pub async fn current_golden_rules(
     store: &Arc<dyn crate::traits::VectorStore>,
     cache: &GoldenRuleCache,
     namespace: &str,
-) -> Rules {
+) -> Result<Rules, String> {
     cache
         .get_or_load(namespace, Instant::now(), GOLDEN_RULES_TTL, || async {
-            crate::task::collect_golden_rules(store, namespace, None)
-                .await
+            let (rows, failed) =
+                crate::task::collect_golden_rules_checked(store, namespace, None).await;
+            if failed {
+                return Err(format!("could not read the Golden Rules of '{namespace}'"));
+            }
+            Ok(rows
                 .into_iter()
                 .map(|r| (r.id, r.payload.content))
-                .collect()
+                .collect())
         })
         .await
 }
@@ -219,7 +227,7 @@ mod tests {
             let loads = &loads;
             move || async move {
                 loads.fetch_add(1, Ordering::SeqCst);
-                rules(&[("a", text)])
+                Ok(rules(&[("a", text)]))
             }
         };
         let first = cache.get_or_load("ns", t0, ttl, load("v1")).await;
@@ -227,14 +235,30 @@ mod tests {
             .get_or_load("ns", t0 + Duration::from_secs(59), ttl, load("v2"))
             .await;
         assert_eq!(first, cached);
+        assert_eq!(first, Ok(rules(&[("a", "v1")])));
         assert_eq!(loads.load(Ordering::SeqCst), 1);
         let reloaded = cache
             .get_or_load("ns", t0 + Duration::from_secs(61), ttl, load("v2"))
             .await;
-        assert_eq!(reloaded, rules(&[("a", "v2")]));
+        assert_eq!(reloaded, Ok(rules(&[("a", "v2")])));
         assert_eq!(loads.load(Ordering::SeqCst), 2);
         // Another namespace has its own entry.
         cache.get_or_load("other", t0, ttl, load("v1")).await;
         assert_eq!(loads.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn a_failed_load_is_not_cached() {
+        let cache = GoldenRuleCache::default();
+        let t0 = Instant::now();
+        let ttl = Duration::from_secs(60);
+        let failed = cache
+            .get_or_load("ns", t0, ttl, || async { Err("busy".to_string()) })
+            .await;
+        assert_eq!(failed, Err("busy".to_string()));
+        let next = cache
+            .get_or_load("ns", t0, ttl, || async { Ok(rules(&[("a", "v1")])) })
+            .await;
+        assert_eq!(next, Ok(rules(&[("a", "v1")])));
     }
 }

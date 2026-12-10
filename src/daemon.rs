@@ -3155,13 +3155,18 @@ async fn handle_http_context_owed(
     let reply = match namespace {
         Some(raw) => {
             let namespace = crate::server::resolve_namespace(&state.vector_store, raw).await;
-            let rules = crate::context::owed::current_golden_rules(
+            match crate::context::owed::current_golden_rules(
                 &state.vector_store,
                 &state.golden_rules,
                 &namespace,
             )
-            .await;
-            crate::context::owed::owed_reply(&req, &namespace, rules, &state.delivered)
+            .await
+            {
+                Ok(rules) => {
+                    crate::context::owed::owed_reply(&req, &namespace, rules, &state.delivered)
+                }
+                Err(error) => Err(error),
+            }
         }
         None => Err("a valid namespace is required".to_string()),
     };

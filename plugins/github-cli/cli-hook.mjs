@@ -39,8 +39,8 @@ function asString(value) {
   return typeof value === 'string' && value.length > 0 ? value : undefined
 }
 
-// Subagent hooks share the parent's session id; core keeps them from taking
-// the only copy of a changed Golden Rule.
+// A subagent's hooks carry its agent_id: it gets its own scope, so the daemon
+// owes it the Golden Rules whole once, apart from the parent.
 function agentIdOf(event) {
   return asString(event?.agent_id) ?? asString(event?.agentId)
 }

@@ -1663,16 +1663,36 @@ pub async fn collect_golden_rules(
     namespace: &str,
     local_memories: Option<&[SearchResult]>,
 ) -> Vec<SearchResult> {
+    collect_golden_rules_checked(store, namespace, local_memories)
+        .await
+        .0
+}
+
+/// [`collect_golden_rules`] plus whether a store read failed. The rules read
+/// before a failure are still returned; a caller that must not treat a
+/// partial list as the truth (the daemon's rule cache) checks the flag.
+pub async fn collect_golden_rules_checked(
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+    local_memories: Option<&[SearchResult]>,
+) -> (Vec<SearchResult>, bool) {
     let mut out: Vec<SearchResult> = Vec::new();
     let mut seen_ids: HashSet<String> = HashSet::new();
+    let mut read_failed = false;
 
     let global_rows: Vec<SearchResult> = if namespace == "global" {
         match local_memories {
             Some(slice) => slice.to_vec(),
-            None => store.list("global", None, None).await.unwrap_or_default(),
+            None => store.list("global", None, None).await.unwrap_or_else(|_| {
+                read_failed = true;
+                Vec::new()
+            }),
         }
     } else {
-        store.list("global", None, None).await.unwrap_or_default()
+        store.list("global", None, None).await.unwrap_or_else(|_| {
+            read_failed = true;
+            Vec::new()
+        })
     };
 
     for r in global_rows {
@@ -1692,7 +1712,10 @@ pub async fn collect_golden_rules(
         let proj_rows: Vec<SearchResult> = match local_memories {
             Some(slice) => slice.to_vec(),
             // Only pinned rows qualify here, so ask the store for those.
-            None => store.list_pinned(namespace).await.unwrap_or_default(),
+            None => store.list_pinned(namespace).await.unwrap_or_else(|_| {
+                read_failed = true;
+                Vec::new()
+            }),
         };
         for r in proj_rows {
             if !is_active_golden_candidate(&r) {
@@ -1729,7 +1752,7 @@ pub async fn collect_golden_rules(
     });
     let mut seen_content: HashSet<String> = HashSet::new();
     out.retain(|r| seen_content.insert(r.payload.content.trim().to_string()));
-    out
+    (out, read_failed)
 }
 
 /// Render the Golden Rules block for `neurostrata_get_snapshot`. Whole rules

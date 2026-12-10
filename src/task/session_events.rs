@@ -163,7 +163,10 @@ pub async fn attach_golden_rules(
         return;
     }
     let namespace = crate::server::resolve_namespace(store, raw_ns).await;
-    let rules = current_golden_rules(store, cache, &namespace).await;
+    // A failed read attaches nothing: the plugin renders from its own file.
+    let Ok(rules) = current_golden_rules(store, cache, &namespace).await else {
+        return;
+    };
     let delivery = delivery_from_args(&json!({ "session_id": session }), &namespace, ledger);
     let (owed, held) = deliver_rules(delivery.as_ref(), rules);
     reply["golden_rules"] = json!(owed);
