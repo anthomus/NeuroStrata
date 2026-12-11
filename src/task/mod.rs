@@ -1771,24 +1771,55 @@ pub async fn collect_golden_rules_checked(
     namespace: &str,
     local_memories: Option<&[SearchResult]>,
 ) -> (Vec<SearchResult>, bool) {
-    let mut out: Vec<SearchResult> = Vec::new();
-    let mut seen_ids: HashSet<String> = HashSet::new();
     let mut read_failed = false;
-
-    let global_rows: Vec<SearchResult> = if namespace == "global" {
+    let global_rows: Vec<SearchResult> = match local_memories {
+        Some(slice) if namespace == "global" => slice.to_vec(),
+        _ => store.list("global", None, None).await.unwrap_or_else(|_| {
+            read_failed = true;
+            Vec::new()
+        }),
+    };
+    let proj_rows: Vec<SearchResult> = if namespace == "global" {
+        Vec::new()
+    } else {
         match local_memories {
             Some(slice) => slice.to_vec(),
-            None => store.list("global", None, None).await.unwrap_or_else(|_| {
+            // Only pinned rows qualify here, so ask the store for those.
+            None => store.list_pinned(namespace).await.unwrap_or_else(|_| {
                 read_failed = true;
                 Vec::new()
             }),
         }
-    } else {
-        store.list("global", None, None).await.unwrap_or_else(|_| {
-            read_failed = true;
-            Vec::new()
-        })
     };
+    (assemble_golden_rules(global_rows, proj_rows), read_failed)
+}
+
+/// The Golden Rules of `namespace` read from the store, or the first read's
+/// error: unlike [`collect_golden_rules_checked`], a caller that waits out a
+/// busy store (the daemon's rule cache) can tell a busy store from a failed
+/// one and retry, instead of getting a partial list.
+pub async fn try_collect_golden_rules(
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+) -> anyhow::Result<Vec<SearchResult>> {
+    let global_rows = store.list("global", None, None).await?;
+    let proj_rows = if namespace == "global" {
+        Vec::new()
+    } else {
+        store.list_pinned(namespace).await?
+    };
+    Ok(assemble_golden_rules(global_rows, proj_rows))
+}
+
+/// The Golden Rules among `global_rows` (any rule, guard rule, pinned or
+/// rule-prefixed row) and `proj_rows` (pinned rows of a project namespace),
+/// active ones only, pinned first, each id and each text once.
+fn assemble_golden_rules(
+    global_rows: Vec<SearchResult>,
+    proj_rows: Vec<SearchResult>,
+) -> Vec<SearchResult> {
+    let mut out: Vec<SearchResult> = Vec::new();
+    let mut seen_ids: HashSet<String> = HashSet::new();
 
     for r in global_rows {
         if !is_active_golden_candidate(&r) {
@@ -1803,22 +1834,12 @@ pub async fn collect_golden_rules_checked(
         }
     }
 
-    if namespace != "global" {
-        let proj_rows: Vec<SearchResult> = match local_memories {
-            Some(slice) => slice.to_vec(),
-            // Only pinned rows qualify here, so ask the store for those.
-            None => store.list_pinned(namespace).await.unwrap_or_else(|_| {
-                read_failed = true;
-                Vec::new()
-            }),
-        };
-        for r in proj_rows {
-            if !is_active_golden_candidate(&r) {
-                continue;
-            }
-            if is_pinned_memory(&r.payload.metadata) && seen_ids.insert(r.id.clone()) {
-                out.push(r);
-            }
+    for r in proj_rows {
+        if !is_active_golden_candidate(&r) {
+            continue;
+        }
+        if is_pinned_memory(&r.payload.metadata) && seen_ids.insert(r.id.clone()) {
+            out.push(r);
         }
     }
 
@@ -1847,7 +1868,7 @@ pub async fn collect_golden_rules_checked(
     });
     let mut seen_content: HashSet<String> = HashSet::new();
     out.retain(|r| seen_content.insert(r.payload.content.trim().to_string()));
-    (out, read_failed)
+    out
 }
 
 /// Render the Golden Rules block for `neurostrata_get_snapshot`. Whole rules
@@ -32045,16 +32066,15 @@ exit 0
             ledger: &crate::context::delivered::DeliveredLedger,
             session: &str,
         ) {
-            so_hook_shows(store, ledger, session, json!({})).await;
+            so_hook_shows(store, ledger, session).await;
         }
 
-        /// A hook reply the plugin showed, rendered with `limits`
-        /// (`max_bytes`, `rule_max_bytes`); settled at once.
+        /// A hook block the daemon rendered and the plugin showed: the
+        /// plugin reports its request shown at once.
         async fn so_hook_shows(
             store: &Arc<dyn VectorStore>,
             ledger: &crate::context::delivered::DeliveredLedger,
             session: &str,
-            limits: Value,
         ) -> Value {
             let rules = crate::context::owed::current_golden_rules(
                 store,
@@ -32063,19 +32083,12 @@ exit 0
             )
             .await
             .expect("read rules");
-            let request = uuid::Uuid::new_v4().to_string();
-            let mut body =
-                json!({"namespace": SO_NS, "session_id": session, "request_id": request});
-            for (k, v) in limits.as_object().unwrap() {
-                body[k] = v.clone();
-            }
+            let body = json!({"namespace": SO_NS, "session_id": session});
             let reply = crate::context::owed::owed_reply(&body, SO_NS, rules, ledger)
                 .expect("record rules");
-            // The start frame showed them: the plugin settles the request.
-            ledger.settle(
-                &crate::context::delivered::SessionScope::new(SO_NS, session, None),
-                &request,
-            );
+            if let Some(request) = reply["request_id"].as_str() {
+                assert!(ledger.shown(request, None, None), "{reply}");
+            }
             reply
         }
 
@@ -32146,18 +32159,18 @@ exit 0
             assert!(so_held(ctx).contains(&"rule-1".to_string()), "{ctx}");
         }
 
-        /// A hook that showed a rule cut to its per-rule limit does not count
-        /// for task replies: the claim still sends the rule whole, and hooks
-        /// do not show it again.
+        /// A hook that showed a rule cut to 512 bytes does not count for
+        /// task replies: the claim still sends the rule whole, and hooks do
+        /// not show it again.
         #[tokio::test]
         async fn a_claim_after_a_hook_showed_a_rule_cut_sends_it_whole() {
             let store = temp_store().await;
-            let text = so_rule_text("v1");
+            let text = so_rule_text("v1").repeat(2);
+            assert!(text.len() > crate::context::owed::RULE_TEXT_MAX_BYTES);
             so_seed(&store, "rule-1", "rule", &text, true).await;
             let ledger = crate::context::delivered::DeliveredLedger::default();
             let id = so_task(&store).await;
-            let limits = json!({"max_bytes": 100_000, "rule_max_bytes": 64});
-            let shown = so_hook_shows(&store, &ledger, "s1", limits.clone()).await;
+            let shown = so_hook_shows(&store, &ledger, "s1").await;
             assert_eq!(so_ids(&shown, "golden_rules"), vec!["rule-1".to_string()]);
             let reply = so_claim(&store, &ledger, &id, json!({"session_id": "s1"})).await;
             let ctx = &reply["auto_retrieved_context"];
@@ -32169,7 +32182,7 @@ exit 0
                 "{ctx}"
             );
             assert!(!so_held(ctx).contains(&"rule-1".to_string()), "{ctx}");
-            let again = so_hook_shows(&store, &ledger, "s1", limits).await;
+            let again = so_hook_shows(&store, &ledger, "s1").await;
             assert!(so_ids(&again, "golden_rules").is_empty(), "{again}");
             assert_eq!(again["already_delivered"], json!(["rule-1"]));
         }
@@ -32182,8 +32195,7 @@ exit 0
             so_seed(&store, "rule-1", "rule", &so_rule_text("v1"), true).await;
             let ledger = crate::context::delivered::DeliveredLedger::default();
             let id = so_task(&store).await;
-            let limits = json!({"max_bytes": 100_000, "rule_max_bytes": 4096});
-            so_hook_shows(&store, &ledger, "s1", limits).await;
+            so_hook_shows(&store, &ledger, "s1").await;
             let reply = so_claim(&store, &ledger, &id, json!({"session_id": "s1"})).await;
             let ctx = &reply["auto_retrieved_context"];
             assert!(so_ids(ctx, "golden_rules").is_empty(), "{ctx}");
@@ -32265,19 +32277,12 @@ exit 0
             let got = json!({"session_id": "s1", "request_id": "claim-2", "reply_confirmed": true});
             let reply = so_claim(&store, &ledger, &second, got).await;
             assert!(whole(&reply), "{reply}");
-            // The plugin settles the second one on its next call.
-            let rules = crate::context::owed::current_golden_rules(
-                &store,
-                &crate::context::owed::GoldenRuleCache::default(),
-                SO_NS,
-            )
-            .await
-            .expect("read rules");
-            let body = json!({"namespace": SO_NS, "session_id": "s1", "settled": ["claim-2"]});
-            let owed =
-                crate::context::owed::owed_reply(&body, SO_NS, rules, &ledger).expect("owed reply");
-            assert!(so_ids(&owed, "golden_rules").is_empty(), "{owed}");
+            // The plugin reports the second one shown (no expected text was
+            // recorded outside the MCP dispatch, so no hash is asked for).
+            assert!(ledger.shown("claim-2", None, None));
             assert!(ledger.is_delivered(&scope, &key));
+            let owed = so_hook_shows(&store, &ledger, "s1").await;
+            assert!(so_ids(&owed, "golden_rules").is_empty(), "{owed}");
             let reply = so_claim(&store, &ledger, &third, json!({"session_id": "s1"})).await;
             let ctx = &reply["auto_retrieved_context"];
             assert!(so_ids(ctx, "golden_rules").is_empty(), "{ctx}");

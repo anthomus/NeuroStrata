@@ -2483,6 +2483,7 @@ async fn _with_watch(
                     ])
                 }
             };
+            expect_confirmed_reply(request.params.as_ref(), &content, &delivered);
             let result = serde_json::json!({
                 "content": content
             });
@@ -2508,6 +2509,60 @@ async fn _with_watch(
         ))
         .unwrap_or_else(|_| serde_json::json!({})),
     }
+}
+
+/// The task replies a harness plugin confirms the agent got (claim, create,
+/// get, snapshot): what they send counts only once the plugin reports the
+/// call's `request_id` shown with the hash of the text it saw.
+const CONFIRMED_REPLY_TOOLS: [&str; 4] = [
+    "neurostrata_task_claim",
+    "neurostrata_task_create",
+    "neurostrata_task_get",
+    "neurostrata_get_snapshot",
+];
+
+/// Records what a confirmed task reply emitted, once its text is final: the
+/// SHA-256 and UTF-16 length of the result's `content` text parts joined
+/// with "\n". Only for a call marked `reply_confirmed: true` with a
+/// `request_id` and a `session_id`; `POST /context/shown` then settles the
+/// request only on that hash, within the harness's limit.
+fn expect_confirmed_reply(
+    params: Option<&Value>,
+    content: &Value,
+    delivered: &crate::context::delivered::DeliveredLedger,
+) {
+    use crate::context::send_once::text_arg;
+    let Some(params) = params else { return };
+    let named = params.get("name").and_then(Value::as_str);
+    if !named.is_some_and(|n| CONFIRMED_REPLY_TOOLS.contains(&n)) {
+        return;
+    }
+    let Some(args) = params.get("arguments") else {
+        return;
+    };
+    if args.get("reply_confirmed").and_then(Value::as_bool) != Some(true)
+        || text_arg(args, "session_id").is_none()
+    {
+        return;
+    }
+    let Some(request) = text_arg(args, "request_id") else {
+        return;
+    };
+    let text = content
+        .as_array()
+        .map(|parts| {
+            parts
+                .iter()
+                .filter_map(|p| p.get("text").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default();
+    delivered.expect_reply(
+        request,
+        &crate::context::delivered::reply_sha256(&text),
+        text.encode_utf16().count(),
+    );
 }
 
 /// Pointer-read operations whose caller-facing output exposes data-pointer
@@ -14416,51 +14471,58 @@ pub(crate) async fn lookup_effective_row(
 }
 
 pub(crate) async fn resolve_namespace(store: &Arc<dyn VectorStore>, requested: &str) -> String {
-    match store.list_namespaces().await {
-        Ok(existing) => {
-            // An exact name always wins. Only when nothing matches exactly does
-            // case decide, so a caller naming a namespace that really exists is
-            // never redirected to a differently-cased neighbour.
-            if existing.iter().any(|known| known == requested) {
-                return requested.to_string();
-            }
-            let mut candidates: Vec<String> = existing
-                .into_iter()
-                .filter(|known| known.eq_ignore_ascii_case(requested))
-                .collect();
+    // A namespace that cannot be verified is used as given: refusing the
+    // write would be worse than writing it where the caller asked.
+    try_resolve_namespace(store, requested)
+        .await
+        .unwrap_or_else(|_| requested.to_string())
+}
 
-            match candidates.len() {
-                0 => requested.to_string(),
-                1 => candidates.remove(0),
-                _ => {
-                    // Two spellings already exist. Row order is not a decision,
-                    // so take the fuller namespace and say what was passed over.
-                    candidates.sort();
-                    let mut best = candidates[0].clone();
-                    let mut best_len = 0usize;
-                    for candidate in &candidates {
-                        let held = store
-                            .list(candidate, None, None)
-                            .await
-                            .map(|m| m.len())
-                            .unwrap_or(0);
-                        if held > best_len {
-                            best_len = held;
-                            best = candidate.clone();
-                        }
-                    }
-                    eprintln!(
-                        "WARNING: '{}' matches {:?}; using '{}', which holds the most memories. Merge them with: neurostrata-mcp move <from> <id> <to>",
-                        requested, candidates, best
-                    );
-                    best
+/// [`resolve_namespace`], or the error of the namespace listing, so a caller
+/// that waits out a busy store can retry instead of using the name as given.
+pub(crate) async fn try_resolve_namespace(
+    store: &Arc<dyn VectorStore>,
+    requested: &str,
+) -> anyhow::Result<String> {
+    let existing = store.list_namespaces().await?;
+    // An exact name always wins. Only when nothing matches exactly does case
+    // decide, so a caller naming a namespace that really exists is never
+    // redirected to a differently-cased neighbour.
+    if existing.iter().any(|known| known == requested) {
+        return Ok(requested.to_string());
+    }
+    let mut candidates: Vec<String> = existing
+        .into_iter()
+        .filter(|known| known.eq_ignore_ascii_case(requested))
+        .collect();
+
+    Ok(match candidates.len() {
+        0 => requested.to_string(),
+        1 => candidates.remove(0),
+        _ => {
+            // Two spellings already exist. Row order is not a decision, so
+            // take the fuller namespace and say what was passed over.
+            candidates.sort();
+            let mut best = candidates[0].clone();
+            let mut best_len = 0usize;
+            for candidate in &candidates {
+                let held = store
+                    .list(candidate, None, None)
+                    .await
+                    .map(|m| m.len())
+                    .unwrap_or(0);
+                if held > best_len {
+                    best_len = held;
+                    best = candidate.clone();
                 }
             }
+            eprintln!(
+                "WARNING: '{}' matches {:?}; using '{}', which holds the most memories. Merge them with: neurostrata-mcp move <from> <id> <to>",
+                requested, candidates, best
+            );
+            best
         }
-        // A namespace that cannot be verified is used as given: refusing the
-        // write would be worse than writing it where the caller asked.
-        Err(_) => requested.to_string(),
-    }
+    })
 }
 
 /// What a metadata update did.
@@ -34226,6 +34288,63 @@ mod context_plan_tests {
             Some("task-1"),
         );
         assert!(targets.contains("rule:a"), "{targets:?}");
+    }
+
+    /// A snapshot call marked `reply_confirmed` records the hash and UTF-16
+    /// length of the text the MCP result carries: `/context/shown` settles
+    /// it only with that hash and a harness limit that holds the whole
+    /// text. An unmarked call keeps no request to settle.
+    #[tokio::test]
+    async fn a_confirmed_reply_settles_only_on_the_hash_of_its_text() {
+        use crate::context::delivered::reply_sha256;
+        async fn call(
+            store: &Arc<dyn VectorStore>,
+            ledger: &crate::context::delivered::DeliveredLedger,
+            extra: Value,
+        ) -> Value {
+            let mut args = json!({"namespace": "ns", "session_id": "s1"});
+            if let (Some(args), Some(extra)) = (args.as_object_mut(), extra.as_object()) {
+                args.extend(extra.clone());
+            }
+            let request = JsonRpcRequest {
+                jsonrpc: "2.0".to_string(),
+                id: Some(json!(1)),
+                method: "tools/call".to_string(),
+                params: Some(json!({"name": "neurostrata_get_snapshot", "arguments": args})),
+            };
+            process_mcp_request_with_watch(
+                request,
+                Arc::new(LocalStubEmbedder),
+                store.clone(),
+                Arc::new(crate::ingest_jobs::IngestJobs::new()),
+                None,
+                Arc::new(crate::events::ThalamicBus::new(16)),
+                None,
+                ledger.clone(),
+            )
+            .await
+        }
+        let (_tmp, store, ledger) = touch_fixture().await;
+        let confirmed = json!({"request_id": "reply:c1", "reply_confirmed": true});
+        let reply = call(&store, &ledger, confirmed).await;
+        let text = reply["result"]["content"]
+            .as_array()
+            .expect("content")
+            .iter()
+            .filter_map(|p| p["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!text.is_empty(), "{reply}");
+        let len = text.encode_utf16().count() as u64;
+        let hash = reply_sha256(&text);
+        assert!(!ledger.shown("reply:c1", None, Some(len)), "no hash");
+        assert!(!ledger.shown("reply:c1", Some(&reply_sha256("x")), Some(len)));
+        assert!(!ledger.shown("reply:c1", Some(&hash), Some(len - 1)), "cut");
+        assert!(ledger.shown("reply:c1", Some(&hash), Some(len)));
+        // Unmarked: the request id is dropped and the reply counts at once.
+        let plain = call(&store, &ledger, json!({"request_id": "reply:c2"})).await;
+        assert!(plain["result"]["content"].is_array(), "{plain}");
+        assert!(!ledger.shown("reply:c2", None, None));
     }
 }
 

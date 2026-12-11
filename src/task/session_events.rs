@@ -87,12 +87,6 @@ pub struct SessionEvent {
     /// A subagent of `session_id` whose own context was reset (an OpenCode
     /// child session's compaction): only its recall scope starts over.
     pub agent_id: Option<String>,
-    /// Names the Golden Rules a start reply sends, so the plugin can settle
-    /// them once it showed them (see [`attach_golden_rules`]).
-    pub request_id: Option<String>,
-    /// The limits the start frame renders rules with: its rules block
-    /// (`rules_max_bytes`) and each rule's shown text (`rule_max_bytes`).
-    pub rules_fit: Option<crate::context::owed::RuleFit>,
     /// When the event happened on the client, epoch seconds (P2-5): the
     /// grace is measured from it, not from when a queued report is flushed.
     pub occurred_at: Option<i64>,
@@ -142,8 +136,6 @@ impl SessionEvent {
                 .unwrap_or(false),
             excerpt: text("excerpt"),
             agent_id: text("agent_id"),
-            request_id: text("request_id"),
-            rules_fit: crate::context::owed::rule_fit_arg(v, "rules_max_bytes"),
             occurred_at: epoch_of(v.get("occurred_at")),
         }
     }
@@ -191,13 +183,13 @@ pub fn begin_recall_epoch(
 /// Adds the Golden Rules this session is owed to the reply of a start
 /// report. Call it after [`begin_recall_epoch`], so a report that emptied
 /// the context owes them again while a resume owes only what it has not been
-/// shown. The reply gains `golden_rules: [{id, content}]` (the whole text,
-/// as many as fit the frame's limits as the plugin renders them, see
-/// [`crate::context::owed::RuleFit`]), `already_delivered: [id]` and
-/// `left_out: [id]` (owed, for the next hook). They are recorded under the
-/// report's `request_id` and count only once the plugin settles it, after
-/// its start frame showed them; a report without one records nothing. A
-/// compaction gets none: its hook reply is not shown, and the start after it
+/// shown. The reply gains the fields of
+/// [`crate::context::owed::RuleReply`]: `rules_block` (rendered by the
+/// daemon, at most 2,048 bytes), `request_id` (minted when the block carries
+/// a rule), `golden_rules: [{id, content}]` (whole text), `already_delivered:
+/// [id]` and `left_out: [id]` (owed, for the next hook). They count only
+/// once the plugin reports `request_id` shown (`POST /context/shown`), after
+/// its start frame showed them. A compaction gets none: its hook reply is not shown, and the start after it
 /// (or the next tool hook) gets them. Nothing is added for another kind, a
 /// report the daemon skipped or failed (its sender sends it again), or
 /// without a session: the plugin then renders as it did before. The rules
@@ -223,20 +215,14 @@ pub async fn attach_golden_rules(
     if failed || skipped || super::check_namespace(raw_ns).is_err() {
         return;
     }
-    let namespace = crate::server::resolve_namespace(store, raw_ns).await;
     // A failed read attaches nothing: the plugin renders from its own file.
-    let Ok(rules) = current_golden_rules(store, cache, &namespace).await else {
+    // The cache resolves the namespace on a miss; the scope folds case.
+    let Ok(rules) = current_golden_rules(store, cache, raw_ns).await else {
         return;
     };
-    let mut args = json!({ "session_id": session });
-    if let Some(request) = &ev.request_id {
-        args["request_id"] = json!(request);
-    }
-    let delivery = rules_delivery_from_args(&args, &namespace, ledger);
-    let out = deliver_rules(delivery.as_ref(), rules, ev.rules_fit);
-    reply["golden_rules"] = json!(out.golden_rules);
-    reply["already_delivered"] = json!(out.already_delivered);
-    reply["left_out"] = json!(out.left_out);
+    let args = json!({ "session_id": session });
+    let delivery = rules_delivery_from_args(&args, raw_ns, ledger);
+    deliver_rules(delivery.as_ref(), rules, None).write_into(reply);
 }
 
 /// The HTTP status for a reply of [`handle_session_event`]: 403 for a folder
@@ -1297,7 +1283,6 @@ mod tests {
         let report = |reason: &str| {
             let mut body = event("start", "ses-a", &f.root());
             body["reason"] = json!(reason);
-            body["request_id"] = json!(format!("start-{reason}"));
             SessionEvent::from_json(&body)
         };
         let run = |ev: SessionEvent| {
@@ -1318,13 +1303,13 @@ mod tests {
         );
         assert_eq!(first["already_delivered"], json!([]));
         assert_eq!(first["left_out"], json!([]));
-        // Not shown yet (the plugin has not settled the start): a resume
-        // owes the rule again.
+        // Not shown yet (the plugin has not reported the start shown): a
+        // resume owes the rule again.
         let resumed = run(report("resume")).await;
         assert_eq!(resumed["golden_rules"][0]["id"], json!("r-1"), "{resumed}");
-        // The start frame showed it: the plugin settles the request.
-        let scope = crate::context::delivered::SessionScope::new(NS, "ses-a", None);
-        ledger.settle(&scope, "start-resume");
+        // The start frame showed it: the plugin reports the request shown.
+        let request = resumed["request_id"].as_str().unwrap();
+        assert!(ledger.shown(request, None, None), "{resumed}");
         let resumed = run(report("resume")).await;
         assert_eq!(resumed["golden_rules"], json!([]), "{resumed}");
         assert_eq!(resumed["already_delivered"], json!(["r-1"]));
@@ -1337,7 +1322,8 @@ mod tests {
         assert!(compacted.get("golden_rules").is_none(), "{compacted}");
         let after = run(report("compact")).await;
         assert_eq!(after["golden_rules"][0]["id"], json!("r-1"), "{after}");
-        // A start without a request id (an older plugin) records nothing.
+        // A start the plugin never reports shown (an older plugin, a lost
+        // reply) leaves the rules owed.
         let mut old = event("start", "ses-b", &f.root());
         old["reason"] = json!("startup");
         run(SessionEvent::from_json(&old)).await;
@@ -1355,6 +1341,57 @@ mod tests {
         )
         .await;
         assert!(end.get("golden_rules").is_none(), "{end}");
+    }
+
+    /// A start reply carries the rules block the daemon rendered (heading,
+    /// one escaped line per rule, text cut to 512 bytes) and the request it
+    /// minted; a request id or rule limits the report sends are ignored.
+    #[tokio::test]
+    async fn start_reply_carries_a_rendered_block() {
+        use crate::context::delivered::DeliveredLedger;
+        use crate::context::owed::RULES_HEADING;
+        let f = fixture().await;
+        let long = format!("Rule [a]: {}", "x".repeat(600));
+        let vector = StubEmbedder.embed("rule").await.unwrap();
+        f.store
+            .upsert(
+                "global",
+                "r-1",
+                vector,
+                MemoryPayload {
+                    content: long.clone(),
+                    user_id: "tester".into(),
+                    memory_type: "rule".into(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: json!({}),
+                },
+            )
+            .await
+            .unwrap();
+        let ledger = DeliveredLedger::default();
+        let cache = crate::context::owed::GoldenRuleCache::default();
+        let mut body = event("start", "ses-a", &f.root());
+        body["reason"] = json!("startup");
+        body["request_id"] = json!("plugin-made");
+        body["rules_max_bytes"] = json!(10);
+        body["rule_max_bytes"] = json!(4);
+        let ev = SessionEvent::from_json(&body);
+        begin_recall_epoch(&ev, NS, &ledger);
+        let mut reply = handle_session_event_at(ev.clone(), f.store.clone(), "admin", NOW).await;
+        attach_golden_rules(&mut reply, &ev, &f.store, &ledger, &cache).await;
+        let shown = format!("Rule %5Ba%5D: {}", "x".repeat(512 - "Rule [a]: ".len()));
+        assert_eq!(
+            reply["rules_block"],
+            json!(format!("{RULES_HEADING}  - r-1 | {shown}\n")),
+            "{reply}"
+        );
+        assert_eq!(reply["golden_rules"][0]["content"], json!(long));
+        let request = reply["request_id"].as_str().unwrap();
+        assert_ne!(request, "plugin-made");
+        assert!(!ledger.shown("plugin-made", None, None));
+        assert!(ledger.shown(request, None, None));
     }
 
     /// A store that cannot list the rules: the read fails, nothing is cached
@@ -1376,7 +1413,6 @@ mod tests {
         assert!(current_golden_rules(&store, &cache, NS).await.is_err());
         let mut body = event("start", "ses-a", &f.root());
         body["reason"] = json!("startup");
-        body["request_id"] = json!("start-1");
         let ev = SessionEvent::from_json(&body);
         let mut reply = json!({"ok": true});
         attach_golden_rules(&mut reply, &ev, &store, &ledger, &cache).await;
@@ -2234,8 +2270,6 @@ mod tests {
             replaced_ended: true,
             excerpt: None,
             agent_id: None,
-            request_id: None,
-            rules_fit: None,
             occurred_at: Some(NOW + 5),
         };
         replace_session(
