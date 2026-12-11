@@ -4,6 +4,7 @@ import * as openClawPath from 'node:path'
 import {
   NeuroStrataMCPClient,
   addSessionWorktree,
+  withoutDeliveryScope,
   currentSessionEpoch,
   detectTaskIntentsLocal,
   discoverProjectNamespace,
@@ -467,11 +468,13 @@ function createOpenClawShim() {
         await runActionGuard(toolName, JSON.stringify(toolInput), hookOpts)
       )
     }
-    const scoped = addSessionWorktree(
+    const worktreeAdded = addSessionWorktree(
       toolName,
       toolInput,
       sessionProjectDir ?? asString(event.cwd) ?? process.cwd()
     )
+    // No agent id here: a subagent would share its parent's delivery scope.
+    const scoped = withoutDeliveryScope(toolName, toolInput) || worktreeAdded
     if (
       toolName.includes('neurostrata_task_claim') ||
       toolName.includes('neurostrata_task_update') ||

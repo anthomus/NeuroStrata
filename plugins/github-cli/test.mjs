@@ -31,6 +31,15 @@ function resetModuleState() {
 
 const GITHUB_RUNNER = fileURLToPath(new URL('./cli-hook.mjs', import.meta.url))
 
+/** Changes the stored rule in place, keeping the rest of the session file
+ *  (its per-context rule delivery state too), as a claim refresh does. */
+function setStoredRule(root, rule) {
+  const file = join(root, '.NeuroStrata', 'active_session.json')
+  const session = JSON.parse(readFileSync(file, 'utf8'))
+  session.golden_rules = [rule]
+  writeFileSync(file, JSON.stringify(session))
+}
+
 function writeGithubWorkingSetParent(root) {
   writeMarker(root, 'gc-github')
   writeFileSync(
@@ -623,8 +632,8 @@ test('working-set GC postToolUse normalizes camelCase and replaces textResultFor
   }
 })
 
-test('Golden Rules go out once per session start, not on every tool call', () => {
-  const root = canonicalTempDir('ns-github-gr-once-')
+test('with no daemon every hook carries the frame rules', () => {
+  const root = canonicalTempDir('ns-github-gr-down-')
   try {
     writeGithubWorkingSetParent(root)
     const ctx = (reply) => reply.additionalContext ?? ''
@@ -643,19 +652,11 @@ test('Golden Rules go out once per session start, not on every tool call', () =>
         root
       ).reply
     assert.match(ctx(start()), /claim before editing/)
-    assert.ok(!ctx(touch('t1', 'src/a.ts')).includes('claim before editing'))
-    assert.ok(!ctx(touch('t2', 'src/b.ts')).includes('claim before editing'))
+    // A duplicate on each hook while the daemon is away; never a missing rule.
+    assert.match(ctx(touch('t1', 'src/a.ts')), /claim before editing/)
+    assert.match(ctx(touch('t2', 'src/b.ts')), /claim before editing/)
     assert.match(ctx(start()), /claim before editing/)
-    writeFileSync(
-      join(root, '.NeuroStrata', 'active_session.json'),
-      JSON.stringify({
-        namespace: 'gc-github',
-        session_id: 'ses-github-gc',
-        task_id: 'task-github-gc',
-        status: 'in_progress',
-        golden_rules: ['changed github rule']
-      })
-    )
+    setStoredRule(root, 'changed github rule')
     assert.match(ctx(touch('t3', 'src/c.ts')), /changed github rule/)
   } finally {
     resetModuleState()

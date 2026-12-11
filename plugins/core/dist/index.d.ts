@@ -191,6 +191,9 @@ export declare function isSessionScopedTool(toolName: string): boolean;
  * as `worktree` instead. Changes `args` in place; true when it did.
  */
 export declare function addSessionWorktree(toolName: string, args: Record<string, unknown>, projectDir: string | undefined): boolean;
+/** Marks such a call stateless, so its reply comes back whole: for a harness
+ *  that cannot tell a subagent's call from its parent's. */
+export declare function withoutDeliveryScope(toolName: string, args: Record<string, unknown>): boolean;
 /**
  * Stamp the harness's own session id on every task-scoped call and graph-first
  * lookup (#433 point 2). A claim records the id, an update carries it even when
@@ -283,9 +286,15 @@ export interface SessionEventBody {
     occurred_at?: string;
     /** Only the daemon's recall epoch starts over; nothing else is applied. */
     recall_only?: boolean;
+    /** A subagent of `session_id` whose own context was reset (an OpenCode
+     *  child session's compaction): only its scope starts over. */
+    agent_id?: string;
 }
 /** A hook must finish within the harness budget even when the daemon hangs. */
 export declare const SESSION_EVENT_TIMEOUT_MS = 1500;
+export declare const OWED_RULES_TIMEOUT_MS = 5000;
+/** Claude Code replaces hook text over this with a 2,000-character preview. */
+export declare const HOOK_TEXT_MAX_CHARS = 10000;
 /** Reports kept for a retry, oldest dropped first. */
 export declare const SESSION_EVENT_PENDING_MAX = 10;
 /** A report older than this no longer describes the session; it is dropped. */
@@ -295,7 +304,7 @@ export declare const SESSION_EVENT_PENDING_TTL_MS: number;
  *  order, or a small clock step, must not drop a live report — but a
  *  far-future stamp is not live, occupies no slot, and never pairs. */
 export declare const SESSION_EVENT_FUTURE_SKEW_MS: number;
-/** The lifecycle route beside the MCP endpoint: its trailing `/mcp` replaced. */
+/** The lifecycle route beside the MCP endpoint. */
 export declare function sessionEventEndpoint(endpoint: string): string;
 /** A handoff note the daemon shows a starting session. */
 export interface SessionHandoff {
@@ -309,6 +318,8 @@ export interface SessionEventResult {
     ok: boolean;
     status: number;
     handoffs?: SessionHandoff[];
+    /** The rules block the start owes; absent from an older daemon. */
+    rules_block?: string;
 }
 /**
  * The handoffs a starting session should read first, one line each; empty
@@ -359,6 +370,16 @@ export declare class NeuroStrataMCPClient {
      * of the old epoch.
      */
     recallEpochUnsure(): Promise<boolean>;
+    /** The rules block this context is owed (`POST /context/owed`); null with
+     *  no answer, or while a lifecycle report may not have reached the daemon. */
+    postOwedRules(body: {
+        namespace: string;
+        session_id: string;
+        agent_id?: string;
+        budget_chars?: number;
+    }): Promise<string | null>;
+    /** A daemon route's JSON reply, or null. Never throws. */
+    private postDaemonRoute;
     private postSessionEventOnce;
     /**
      * Sends a lifecycle report after any earlier ones still pending for
@@ -791,18 +812,9 @@ export declare function runWorkingSetToolCycle(input: {
     changed: boolean;
 }>;
 /**
- * Decide what a hook appends for the working-set frame. Golden Rule text is
- * sent whole at session start and again only when the rule lines themselves
- * change; every other changed frame omits the rules section.
- *
- * A subagent shares its parent's session id, so it must never take the only
- * copy of a changed rule: with `subagent` it gets the full frame on a changed
- * cycle or at its own session start, records nothing, and gets '' otherwise.
- * Rules not yet marked sent go out on the main agent's next call, changed
- * cycle or not.
- *
- * It never throws: a Stop hook that fails blocks the turn end, so any error
- * falls back to the cycle's own frame, rules included.
+ * A hook's whole text: the frame with the daemon's rules block, then
+ * `options.append`. With no daemon answer, the whole frame with its own
+ * rules. Never throws: a failed Stop hook blocks the turn end.
  */
 export declare function workingSetInjection(scope: WorkingSetScope, cycle: {
     changed: boolean;
@@ -812,6 +824,8 @@ export declare function workingSetInjection(scope: WorkingSetScope, cycle: {
 }, options?: {
     sessionStart?: boolean;
     subagent?: boolean;
+    agentId?: string;
+    append?: string;
 }): Promise<string>;
 export declare function isReadOnlyInspectionTool(name: string): boolean;
 export declare function isSubagentTool(name: string): boolean;

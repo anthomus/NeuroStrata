@@ -40,10 +40,14 @@ function asString(value) {
   return typeof value === 'string' && value.length > 0 ? value : undefined
 }
 
-// Subagent hooks share the parent's session id; core keeps them from taking
-// the only copy of a changed Golden Rule.
+// A subagent's hooks carry its agent_id: it gets its own scope, so the daemon
+// owes it the Golden Rules whole once, apart from the parent.
+function agentIdOf(event) {
+  return asString(event?.agent_id) ?? asString(event?.agentId)
+}
+
 function isSubagent(event) {
-  return !!(asString(event?.agent_id) ?? asString(event?.agentId))
+  return !!agentIdOf(event)
 }
 
 // The whole ancestor walk shares one deadline (#672 PR #631 P3-12/P3-19):
@@ -188,16 +192,23 @@ function noOpReply(name) {
   return { hookSpecificOutput: { hookEventName: name } }
 }
 
-async function contextReply(scope, name) {
+// `append` (the start handoffs) goes after the frame: the core leaves room
+// for it when it asks the daemon for the rules.
+async function contextReply(scope, name, append = '') {
   const output = { hookSpecificOutput: { hookEventName: name } }
-  if (!scope) return output
+  if (!scope) {
+    if (append) output.hookSpecificOutput.additionalContext = append
+    return output
+  }
   const cycle = await mod.runWorkingSetContextCycle(
     scope,
     contextEventId(currentEvent)
   )
   const text = await mod.workingSetInjection(scope, cycle, {
     sessionStart: name === 'SessionStart',
-    subagent: isSubagent(currentEvent)
+    subagent: isSubagent(currentEvent),
+    agentId: agentIdOf(currentEvent),
+    append
   })
   if (text) {
     output.hookSpecificOutput.additionalContext = text
@@ -228,7 +239,8 @@ async function postToolUseReply(projectDir, event) {
     advanceTurn: false
   })
   const text = await mod.workingSetInjection(scope, cycle, {
-    subagent: isSubagent(event)
+    subagent: isSubagent(event),
+    agentId: agentIdOf(event)
   })
   if (text) {
     output.hookSpecificOutput.additionalContext = text
@@ -313,7 +325,11 @@ async function main() {
   if (name === 'PreToolUse') {
     out = await handler(event)
   } else if (name === 'SessionStart' || name === 'UserPromptSubmit') {
-    out = await contextReply(workingSetScope(projectDir, event), name)
+    out = await contextReply(
+      workingSetScope(projectDir, event),
+      name,
+      name === 'SessionStart' ? lifecycleText : ''
+    )
   } else if (name === 'PostToolUse') {
     out = await postToolUseReply(projectDir, event)
   } else if (name === 'Stop') {
@@ -328,13 +344,6 @@ async function main() {
     }
   } else {
     out = noOpReply(name)
-  }
-  if (lifecycleText && name.toLowerCase() === 'sessionstart') {
-    const target = out.hookSpecificOutput ?? out
-    target.additionalContext = target.additionalContext
-      ? `${target.additionalContext}
-${lifecycleText}`
-      : lifecycleText
   }
   await writeStdout(JSON.stringify(out))
 }
