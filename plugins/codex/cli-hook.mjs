@@ -192,8 +192,8 @@ function noOpReply(name) {
   return { hookSpecificOutput: { hookEventName: name } }
 }
 
-// `append` (the start handoffs) goes after the frame: the core builds the
-// whole text, so the Golden Rules count as shown only when all of it fits.
+// `append` (the start handoffs) goes after the frame: the core leaves room
+// for it when it asks the daemon for the rules.
 async function contextReply(scope, name, append = '') {
   const output = { hookSpecificOutput: { hookEventName: name } }
   if (!scope) {
@@ -219,9 +219,6 @@ async function contextReply(scope, name, append = '') {
 async function postToolUseReply(projectDir, event) {
   const name = 'PostToolUse'
   const output = { hookSpecificOutput: { hookEventName: name } }
-  // The agent already has a task reply: confirm it before the frame asks
-  // the daemon, so this hook does not resend the rules the reply carried.
-  await mod.confirmHookToolReply?.(event)
   const scope = workingSetScope(projectDir, event)
   if (!scope) return output
   const before = await mod.loadWorkingSet(scope)
@@ -234,7 +231,11 @@ async function postToolUseReply(projectDir, event) {
     toolInput: event.tool_input ?? event.toolInput ?? {},
     rawText: result.rawText,
     outputIsText: result.outputIsText,
-    isError: mod.hookToolIsError(event),
+    isError:
+      event.is_error === true ||
+      event.isError === true ||
+      event.tool_response?.is_error === true ||
+      event.tool_response?.isError === true,
     advanceTurn: false
   })
   const text = await mod.workingSetInjection(scope, cycle, {
@@ -322,9 +323,6 @@ async function main() {
       ? await mod.lifecycleHookStep(name, event, lifecycleEnv).catch(() => '')
       : ''
   if (name === 'PreToolUse') {
-    // This runner's PostToolUse confirms task replies, so the plugin may
-    // name them: their rules count once the agent got them.
-    mod.markRepliesConfirmed?.(event)
     out = await handler(event)
   } else if (name === 'SessionStart' || name === 'UserPromptSubmit') {
     out = await contextReply(
@@ -348,8 +346,6 @@ async function main() {
     out = noOpReply(name)
   }
   await writeStdout(JSON.stringify(out))
-  // Only now did the rules this reply carries reach the harness.
-  await mod.reportShown?.()
 }
 main().catch(async (err) => {
   const reason = String(err)

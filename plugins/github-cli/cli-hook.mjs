@@ -142,8 +142,8 @@ function mapPreToolUseReply(reply) {
   }
 }
 
-// `append` (the start handoffs) goes after the frame: the core builds the
-// whole text, so the Golden Rules count as shown only when all of it fits.
+// `append` (the start handoffs) goes after the frame: the core leaves room
+// for it when it asks the daemon for the rules.
 async function sessionStartReply(projectDir, event, append = '') {
   const output = {}
   const scope = workingSetScope(projectDir, event)
@@ -295,8 +295,6 @@ async function main() {
     if (lifecycleText) out.additionalContext = lifecycleText
   }
   await writeStdout(JSON.stringify(out))
-  // Only now did the rules this reply carries reach the harness.
-  await mod.reportShown?.()
 }
 main().catch(async (err) => {
   const reason = String(err)

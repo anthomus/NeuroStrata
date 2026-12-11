@@ -2128,17 +2128,8 @@ function rememberStartHandoffs(body, result) {
     if (text)
         startHandoffsToShow.set(body.session_id, text);
 }
-/** The daemon's rules block, or undefined when `reply` carries none. */
-function parseRulesBlock(reply) {
-    if (typeof reply?.rules_block !== 'string')
-        return undefined;
-    const request = asString(reply.request_id);
-    return reply.rules_block !== '' && request
-        ? { block: reply.rules_block, request }
-        : { block: reply.rules_block };
-}
-/** The block a start reply owed, by session id, for the start frame the same
- *  runner process builds next. */
+/** The block a start reply owed ('' when none), by session id, for the
+ *  start frame the same runner process builds next. */
 const startRulesToShow = new Map();
 function takeStartRules(sessionId) {
     if (!sessionId)
@@ -2393,12 +2384,8 @@ export class NeuroStrataMCPClient {
     async postOwedRules(body) {
         if (await this.recallEpochUnsure().catch(() => true))
             return null;
-        return parseRulesBlock(await this.postDaemonRoute('/context/owed', body)) ?? null;
-    }
-    /** Reports a rules block or task reply shown; true when settled. */
-    async postShown(body) {
-        const reply = await this.postDaemonRoute('/context/shown', body);
-        return reply?.settled === true;
+        const reply = await this.postDaemonRoute('/context/owed', body);
+        return typeof reply?.rules_block === 'string' ? reply.rules_block : null;
     }
     /** A daemon route's JSON reply, or null. Never throws. */
     async postDaemonRoute(route, body) {
@@ -2444,8 +2431,8 @@ export class NeuroStrataMCPClient {
                     accepted = reply?.ok === true;
                     if (Array.isArray(reply?.handoffs))
                         handoffs = reply.handoffs.filter((h) => typeof h === 'object' && h !== null);
-                    if (accepted)
-                        rules = parseRulesBlock(asRecord(reply));
+                    if (accepted && typeof reply?.rules_block === 'string')
+                        rules = reply.rules_block;
                 }
                 catch {
                     accepted = false;
@@ -2455,7 +2442,7 @@ export class NeuroStrataMCPClient {
                 ok: accepted,
                 status: response.status,
                 ...(handoffs ? { handoffs } : {}),
-                ...(rules ? { rules } : {})
+                ...(rules === undefined ? {} : { rules_block: rules })
             };
         }
         catch {
@@ -4511,110 +4498,6 @@ function withRulesBlock(frame, block) {
     const at = frame.indexOf('[NeuroStrata Working Set]\n');
     return at < 0 || block === '' ? frame : frame.slice(0, at) + block + frame.slice(at);
 }
-/** A confirmed task reply's request id is this plus the host's call id, so
- *  PreToolUse and PostToolUse need no shared store. */
-const REPLY_REQUEST_PREFIX = 'reply:';
-function toolCallId(event) {
-    return (asString(event?.tool_use_id) ??
-        asString(event?.toolUseId) ??
-        asString(event?.tool_call_id) ??
-        asString(event?.toolCallId));
-}
-/** Names a claim/create/get/snapshot call `reply:<call id>` when the runner
- *  confirms replies; drops any id the agent made up. Changes `args`. */
-export function stampReplyRequest(toolName, args, confirms, callId) {
-    if (args === null || typeof args !== 'object' || Array.isArray(args))
-        return false;
-    if (!DELIVERY_SCOPED_TOOLS.includes(canonicalToolName(toolName)))
-        return false;
-    delete args.request_id;
-    delete args.reply_confirmed;
-    if (!confirms || !callId || !asString(args.session_id))
-        return false;
-    if (args.stateless === true)
-        return false;
-    args.request_id = `${REPLY_REQUEST_PREFIX}${callId}`;
-    // The daemon honors request_id on these routes only with this mark.
-    args.reply_confirmed = true;
-    return true;
-}
-/** Reply text the harness shows whole: well under Claude Code's default
- *  MCP output cut (25,000 tokens). Sent as `shown_max_chars`. */
-export const REPLY_CONFIRM_MAX_CHARS = 40_000;
-/** A `tool_response`'s text when its shape is known (a string or text
- *  parts); null otherwise. */
-function hookReplyText(value) {
-    if (typeof value === 'string')
-        return value;
-    const parts = Array.isArray(value)
-        ? value
-        : Array.isArray(asRecord(value)?.content)
-            ? asRecord(value).content
-            : null;
-    if (parts === null ||
-        parts.length === 0 ||
-        !parts.every((p) => asRecord(p)?.type === 'text' && typeof asRecord(p).text === 'string'))
-        return null;
-    return parts.map((p) => asRecord(p).text).join('\n');
-}
-/** Whether a hook event reports a failed tool call. */
-export function hookToolIsError(event) {
-    const response = asRecord(event?.tool_response);
-    return (event?.is_error === true ||
-        event?.isError === true ||
-        response?.is_error === true ||
-        response?.isError === true ||
-        (response?.error !== undefined && response?.error !== null));
-}
-/** Marks a PreToolUse event from a runner that confirms task replies. */
-export function markRepliesConfirmed(event) {
-    if (event && typeof event === 'object')
-        event.confirms_replies = true;
-}
-/** Reports a successful task reply shown, with its hash. Runs before the
- *  hook asks for owed rules, so that ask does not resend them. */
-export async function confirmHookToolReply(event) {
-    try {
-        const name = asString(event?.hook_event_name) ?? asString(event?.eventName);
-        if (name !== undefined && name !== 'PostToolUse')
-            return;
-        const tool = asString(event?.tool_name) ?? asString(event?.toolName) ?? '';
-        if (!DELIVERY_SCOPED_TOOLS.includes(canonicalToolName(tool)))
-            return;
-        if (hookToolIsError(event))
-            return;
-        const text = hookReplyText(event?.tool_response);
-        if (text === null || !mcpClient)
-            return;
-        const named = asString(asRecord(event?.tool_input ?? event?.toolInput)?.request_id);
-        const callId = toolCallId(event);
-        const request = named?.startsWith(REPLY_REQUEST_PREFIX)
-            ? named
-            : callId
-                ? `${REPLY_REQUEST_PREFIX}${callId}`
-                : undefined;
-        if (!request)
-            return;
-        await mcpClient.postShown({
-            request_id: request,
-            reply_sha256: createHash('sha256').update(text, 'utf8').digest('hex'),
-            shown_max_chars: REPLY_CONFIRM_MAX_CHARS
-        });
-    }
-    catch {
-        // Not settled: the reply's rules go out again.
-    }
-}
-/** Request ids of rules blocks this process put into hook text. */
-const pendingShown = [];
-/** Reports this process's rules blocks shown; a runner awaits it after
- *  writing stdout. A failed call leaves the rules owed. */
-export async function reportShown() {
-    const client = mcpClient;
-    const requests = pendingShown.splice(0);
-    if (client)
-        await Promise.all(requests.map((request_id) => client.postShown({ request_id })));
-}
 /** Render one bounded, marker-safe frame; state nodes are never demoted here. */
 export function renderWorkingSetFrame(state, activeSession, options) {
     const close = `${WORKING_SET_FRAME_CLOSE}\n`;
@@ -5711,11 +5594,8 @@ export async function runWorkingSetToolCycle(input) {
  */
 export async function workingSetInjection(scope, cycle, options) {
     try {
-        const built = await workingSetInjectionInner(scope, cycle, options);
-        const text = joinHookText(built.text, options?.append);
-        if (built.request && text.length <= HOOK_TEXT_MAX_CHARS)
-            pendingShown.push(built.request);
-        return text;
+        const text = await workingSetInjectionInner(scope, cycle, options);
+        return joinHookText(text, options?.append);
     }
     catch {
         const send = cycle.changed || !!options?.sessionStart;
@@ -5746,7 +5626,7 @@ function joinHookText(text, append) {
 async function workingSetInjectionInner(scope, cycle, options) {
     const active = wsScope(scope);
     if (!active)
-        return { text: '' };
+        return '';
     const subagent = !!options?.subagent;
     const sessionStart = !!options?.sessionStart;
     const state = await loadWorkingSet(active);
@@ -5761,7 +5641,7 @@ async function workingSetInjectionInner(scope, cycle, options) {
     const bareFrame = () => renderWorkingSetFrame(state, parent, { omitGoldenRules: true }).text;
     const ownRules = async () => {
         await advanceRuleWindow(active, fullText);
-        return { text: fullText };
+        return fullText;
     };
     if (sessionStart) {
         const owed = takeStartRules(active.sessionId);
@@ -5769,11 +5649,7 @@ async function workingSetInjectionInner(scope, cycle, options) {
             await persistInjectionMarks(active, fullFingerprint, state);
         if (owed === undefined)
             return ownRules();
-        return {
-            text: withRulesBlock(bareFrame(), owed.block),
-            // The block is the main session's: a subagent showing it proves nothing.
-            ...(owed.request && !subagent ? { request: owed.request } : {})
-        };
+        return withRulesBlock(bareFrame(), owed);
     }
     const bare = cycle.changed ? bareFrame() : '';
     const append = joinHookText('', options?.append);
@@ -5788,12 +5664,7 @@ async function workingSetInjectionInner(scope, cycle, options) {
         : null;
     if (answer === null)
         return ownRules();
-    const text = cycle.changed ? withRulesBlock(bare, answer.block) : answer.block;
-    const carried = answer.block !== '' && text.includes(answer.block);
-    return {
-        text,
-        ...(carried && answer.request ? { request: answer.request } : {})
-    };
+    return cycle.changed ? withRulesBlock(bare, answer) : answer;
 }
 /**
  * Write only the injection fingerprints inside the session file lock, so a
@@ -8324,7 +8195,6 @@ export async function handleHookEvent(event) {
         // The same agent id every spelling the file-touch scope reads: a runner
         // that sends `agentId` must not look like its parent's own call.
         stampHarnessSessionId(toolNameRaw, toolInput, eventSessionId, touchSession.agentId);
-        stampReplyRequest(toolNameRaw, toolInput, event.confirms_replies === true, toolCallId(event));
         // Track native task mutation tools (claim/update/complete) for state bookkeeping.
         trackNativeTaskToolCall(toolNameRaw, firstRecord(toolInput), asRecord(event), asString(event.cwd) ?? effectiveProjectRoot(config));
         // Code execution: inspect OpenCode V2 Code Mode to update task/session state.
@@ -8761,8 +8631,8 @@ export async function reportSessionStart(event, env = process.env) {
                 at: Date.now()
             });
         const result = await mcpClient.sendSessionEvent(body, root);
-        if (result.ok && result.rules)
-            startRulesToShow.set(body.session_id, result.rules);
+        if (result.ok && result.rules_block !== undefined)
+            startRulesToShow.set(body.session_id, result.rules_block);
         // The Claude pairing is kept until the daemon took the start, so a retry
         // still finds it.
         if (replaced && result.ok && replaced.map === 'ending_sessions')

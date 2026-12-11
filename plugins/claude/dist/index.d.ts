@@ -319,19 +319,13 @@ export interface SessionEventResult {
     status: number;
     handoffs?: SessionHandoff[];
     /** The rules block the start owes; absent from an older daemon. */
-    rules?: RulesBlock;
+    rules_block?: string;
 }
 /**
  * The handoffs a starting session should read first, one line each; empty
  * when there are none.
  */
 export declare function renderHandoffs(handoffs: SessionHandoff[] | undefined): string;
-/** A daemon-rendered Golden Rules block ('' when none is owed) and the
- *  request that names it. */
-export interface RulesBlock {
-    block: string;
-    request?: string;
-}
 /** The binding of a daemon client: a hash of its endpoint and token. A
  *  planter who cannot read the token cannot forge an entry that matches. */
 export declare function sessionEventAuthBinding(endpoint: string, token: string | null): string;
@@ -383,13 +377,7 @@ export declare class NeuroStrataMCPClient {
         session_id: string;
         agent_id?: string;
         budget_chars?: number;
-    }): Promise<RulesBlock | null>;
-    /** Reports a rules block or task reply shown; true when settled. */
-    postShown(body: {
-        request_id: string;
-        reply_sha256?: string;
-        shown_max_chars?: number;
-    }): Promise<boolean>;
+    }): Promise<string | null>;
     /** A daemon route's JSON reply, or null. Never throws. */
     private postDaemonRoute;
     private postSessionEventOnce;
@@ -722,22 +710,6 @@ export declare function dehydrateRepeatedReadOutput(scopeInput: WorkingSetScope,
     dehydrated: boolean;
     digest?: ToolOutputDigest;
 }>;
-/** Names a claim/create/get/snapshot call `reply:<call id>` when the runner
- *  confirms replies; drops any id the agent made up. Changes `args`. */
-export declare function stampReplyRequest(toolName: string, args: Record<string, unknown>, confirms: boolean, callId?: string): boolean;
-/** Reply text the harness shows whole: well under Claude Code's default
- *  MCP output cut (25,000 tokens). Sent as `shown_max_chars`. */
-export declare const REPLY_CONFIRM_MAX_CHARS = 40000;
-/** Whether a hook event reports a failed tool call. */
-export declare function hookToolIsError(event: Record<string, unknown>): boolean;
-/** Marks a PreToolUse event from a runner that confirms task replies. */
-export declare function markRepliesConfirmed(event: Record<string, unknown>): void;
-/** Reports a successful task reply shown, with its hash. Runs before the
- *  hook asks for owed rules, so that ask does not resend them. */
-export declare function confirmHookToolReply(event: Record<string, unknown>): Promise<void>;
-/** Reports this process's rules blocks shown; a runner awaits it after
- *  writing stdout. A failed call leaves the rules owed. */
-export declare function reportShown(): Promise<void>;
 /** Render one bounded, marker-safe frame; state nodes are never demoted here. */
 export declare function renderWorkingSetFrame(state: WorkingSetState, activeSession: Record<string, unknown>, options?: {
     omitGoldenRules?: boolean;

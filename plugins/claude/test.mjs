@@ -1,11 +1,9 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import http from 'node:http'
-import { createHash } from 'node:crypto'
 import { spawnSync } from 'node:child_process'
 import {
   copyFileSync,
-  existsSync,
   mkdirSync,
   readFileSync,
   rmSync,
@@ -1653,66 +1651,35 @@ test("a pending report goes out before the agent's own prefixed MCP call", async
   }
 })
 
-/** Runs the hook runner like runHookAsync, setting `seen.stdout` once the
- *  runner's stdout arrives, so a daemon stand-in can tell what came first. */
-function runHookWatched(event, cwd, env, seen) {
-  return new Promise((done) => {
-    const child = spawnAsync(process.execPath, [RUNNER], { cwd, env })
-    let stdout = ''
-    let stderr = ''
-    child.stdout.on('data', (c) => {
-      stdout += c
-      seen.stdout = true
-    })
-    child.stderr.on('data', (c) => (stderr += c))
-    child.on('close', (status) => done({ status, stdout, stderr }))
-    child.stdin.end(JSON.stringify(event))
-  })
-}
-
 /**
  * A daemon stand-in for send-once: /session/event (start) and /context/owed
- * answer the rule's block while the scope has not had it shown, named by a
- * fresh request id; /context/shown settles a request. Each call is logged
- * with whether the running hook had already written its stdout.
+ * answer the rule's block while the scope does not hold it, and count it
+ * delivered as they answer.
  */
 async function sendOnceDaemon() {
   const rule = { id: 'r-1', content: 'Rule one: claim before editing' }
   const block = `[NeuroStrata Golden Rules — ALWAYS ENFORCED]\n  - ${rule.id} | ${rule.content}\n`
   const held = new Set()
-  const pending = new Map()
-  const handedOut = []
   const log = []
-  const seen = { stdout: false }
-  let seq = 0
   const server = http.createServer((req, res) => {
     let body = ''
     req.on('data', (c) => (body += c))
     req.on('end', () => {
       const b = body ? JSON.parse(body) : {}
-      log.push({ url: req.url, body: b, afterStdout: seen.stdout })
+      log.push({ url: req.url, body: b })
       const reply = (value) => {
         res.writeHead(200, { 'Content-Type': 'application/json' })
         res.end(JSON.stringify(value))
       }
       const owed = () => {
         const scope = `${b.session_id}|${b.agent_id ?? ''}`
-        if (held.has(scope))
-          return { rules_block: '', golden_rules: [], already_delivered: [rule.id], left_out: [], epoch: 1 }
-        const request_id = `req-${++seq}`
-        pending.set(request_id, scope)
-        handedOut.push(request_id)
-        return { rules_block: block, request_id, golden_rules: [rule], already_delivered: [], left_out: [], epoch: 1 }
+        const sent = held.has(scope) ? '' : block
+        held.add(scope)
+        return { rules_block: sent, epoch: 1 }
       }
       if (req.url === '/session/event')
         return reply({ ok: true, did: [], skipped: null, ...(b.kind === 'start' ? owed() : {}) })
       if (req.url === '/context/owed') return reply(owed())
-      if (req.url === '/context/shown') {
-        const scope = pending.get(b.request_id)
-        pending.delete(b.request_id)
-        if (scope) held.add(scope)
-        return reply({ settled: !!scope })
-      }
       res.writeHead(503)
       res.end()
     })
@@ -1720,9 +1687,7 @@ async function sendOnceDaemon() {
   await new Promise((done) => server.listen(0, '127.0.0.1', done))
   return {
     endpoint: `http://127.0.0.1:${server.address().port}/mcp`,
-    handedOut,
     log,
-    seen,
     close() {
       server.closeAllConnections?.()
       server.close()
@@ -1736,8 +1701,7 @@ test('the daemon decides which sessions and subagents are owed the Golden Rules'
   try {
     const env = runnerEnv({ CLAUDE_PROJECT_DIR: repo, CLAUDE_PID: '4242' })
     const hook = async (event) => {
-      daemon.seen.stdout = false
-      const run = await runHookWatched({ cwd: repo, ...event }, repo, env, daemon.seen)
+      const run = await runHookAsync({ cwd: repo, ...event }, repo, env)
       assert.equal(run.status, 0, run.stderr)
       return JSON.parse(run.stdout).hookSpecificOutput?.additionalContext ?? ''
     }
@@ -1775,136 +1739,8 @@ test('the daemon decides which sessions and subagents are owed the Golden Rules'
     for (const l of owed) {
       assert.equal(typeof l.body.budget_chars, 'number')
       assert.equal(l.body.request_id, undefined)
-      assert.equal(l.body.settled, undefined)
     }
-    // Each block a hook showed was reported shown, by its request id.
-    const shown = daemon.log.filter((l) => l.url === '/context/shown')
-    assert.deepEqual(
-      shown.map((l) => l.body.request_id),
-      daemon.handedOut
-    )
-  } finally {
-    daemon.close()
-    rmSync(base, { recursive: true, force: true })
-  }
-})
-
-test('shown arrives after stdout', async () => {
-  const daemon = await sendOnceDaemon()
-  const { base, repo } = lifecycleRepo(daemon.endpoint)
-  try {
-    const env = runnerEnv({ CLAUDE_PROJECT_DIR: repo })
-    for (const event of [
-      { hook_event_name: 'SessionStart', session_id: 'ses-o', source: 'startup' },
-      {
-        hook_event_name: 'PostToolUse',
-        session_id: 'ses-o',
-        agent_id: 'agent-o',
-        tool_name: 'Read',
-        tool_use_id: 'o-1',
-        tool_input: { file_path: 'src/o.ts' },
-        tool_response: 'ok'
-      },
-      {
-        hook_event_name: 'UserPromptSubmit',
-        session_id: 'ses-o',
-        agent_id: 'agent-p',
-        prompt: 'go on'
-      }
-    ]) {
-      daemon.seen.stdout = false
-      const run = await runHookWatched({ cwd: repo, ...event }, repo, env, daemon.seen)
-      assert.equal(run.status, 0, run.stderr)
-      assert.match(run.stdout, /Rule one/, event.hook_event_name)
-    }
-    const shown = daemon.log.filter((l) => l.url === '/context/shown')
-    assert.equal(shown.length, 3, JSON.stringify(daemon.log))
-    for (const l of shown) assert.equal(l.afterStdout, true, JSON.stringify(l))
-    // Everything the hook asked before its output came before stdout.
-    for (const l of daemon.log.filter((l) => l.url === '/context/owed'))
-      assert.equal(l.afterStdout, false, JSON.stringify(l))
-  } finally {
-    daemon.close()
-    rmSync(base, { recursive: true, force: true })
-  }
-})
-
-// A task reply counts as delivered only once its PostToolUse reported it
-// shown: PreToolUse names it by the host's call id, PostToolUse sends the
-// hash of the reply the hook got, before the frame asks for owed rules.
-test('claude runner confirms a task reply only on a successful PostToolUse', async () => {
-  const daemon = await sendOnceDaemon()
-  const { base, repo } = lifecycleRepo(daemon.endpoint)
-  try {
-    const env = runnerEnv({ CLAUDE_PROJECT_DIR: repo })
-    const run = async (event) => {
-      const r = await runHookWatched({ cwd: repo, ...event }, repo, env, daemon.seen)
-      assert.equal(r.status, 0, r.stderr)
-      return JSON.parse(r.stdout)
-    }
-    const claim = 'mcp__neurostrata__neurostrata_task_claim'
-    const text = '{"id":"task-1"}'
-    const ok = { content: [{ type: 'text', text }] }
-    const sha = createHash('sha256').update(text, 'utf8').digest('hex')
-    const shownFor = async (call, post) => {
-      const pre = await run({
-        hook_event_name: 'PreToolUse',
-        session_id: 'ses-r',
-        tool_name: claim,
-        tool_use_id: call,
-        tool_input: { id: 'task-1', namespace: 'LifecycleNs' }
-      })
-      const input = pre.hookSpecificOutput.updatedInput
-      assert.equal(input.request_id, `reply:${call}`)
-      assert.equal(input.reply_confirmed, true)
-      const from = daemon.log.length
-      await run({
-        hook_event_name: 'PostToolUse',
-        session_id: 'ses-r',
-        tool_name: claim,
-        tool_input: input,
-        tool_response: ok,
-        ...post(input, call)
-      })
-      const after = daemon.log.slice(from)
-      const shown = after.findIndex(
-        (l) => l.url === '/context/shown' && l.body.request_id === `reply:${call}`
-      )
-      if (shown < 0) return null
-      // Confirmed before the hook's frame asked for owed rules.
-      const owedAt = after.findIndex((l) => l.url === '/context/owed')
-      assert.ok(owedAt < 0 || shown < owedAt, JSON.stringify(after))
-      return after[shown].body
-    }
-    // By the request id the updated input carries, no call id.
-    assert.deepEqual(await shownFor('call-a', () => ({})), {
-      request_id: 'reply:call-a',
-      reply_sha256: sha,
-      shown_max_chars: 40000
-    })
-    // By the call id, when the host reports the original input.
-    assert.ok(
-      await shownFor('call-b', (_input, call) => ({
-        tool_use_id: call,
-        tool_input: { id: 'task-1', namespace: 'LifecycleNs' }
-      }))
-    )
-    // Never: an error-shaped result or a failure event.
-    assert.equal(
-      await shownFor('call-c', () => ({ tool_response: { ...ok, isError: true } })),
-      null
-    )
-    assert.equal(
-      await shownFor('call-d', () => ({ hook_event_name: 'PostToolUseFailure' })),
-      null
-    )
-    // The plugin keeps nothing about it in the session file.
-    const file = join(repo, '.NeuroStrata', 'active_session.json')
-    if (existsSync(file)) {
-      const state = JSON.parse(readFileSync(file, 'utf8'))
-      for (const gone of ['reply_requests', 'rule_delivery'])
-        assert.equal(state[gone], undefined, gone)
-    }
+    assert.ok(!daemon.log.some((l) => l.url === '/context/shown'))
   } finally {
     daemon.close()
     rmSync(base, { recursive: true, force: true })
