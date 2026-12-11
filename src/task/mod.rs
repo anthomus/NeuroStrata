@@ -1758,17 +1758,68 @@ pub async fn collect_golden_rules(
     namespace: &str,
     local_memories: Option<&[SearchResult]>,
 ) -> Vec<SearchResult> {
-    let mut out: Vec<SearchResult> = Vec::new();
-    let mut seen_ids: HashSet<String> = HashSet::new();
+    collect_golden_rules_checked(store, namespace, local_memories)
+        .await
+        .0
+}
 
-    let global_rows: Vec<SearchResult> = if namespace == "global" {
+/// [`collect_golden_rules`] plus whether a store read failed. The rules read
+/// before a failure are still returned; a caller that must not treat a
+/// partial list as the truth (the daemon's rule cache) checks the flag.
+pub async fn collect_golden_rules_checked(
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+    local_memories: Option<&[SearchResult]>,
+) -> (Vec<SearchResult>, bool) {
+    let mut read_failed = false;
+    let global_rows: Vec<SearchResult> = match local_memories {
+        Some(slice) if namespace == "global" => slice.to_vec(),
+        _ => store.list("global", None, None).await.unwrap_or_else(|_| {
+            read_failed = true;
+            Vec::new()
+        }),
+    };
+    let proj_rows: Vec<SearchResult> = if namespace == "global" {
+        Vec::new()
+    } else {
         match local_memories {
             Some(slice) => slice.to_vec(),
-            None => store.list("global", None, None).await.unwrap_or_default(),
+            // Only pinned rows qualify here, so ask the store for those.
+            None => store.list_pinned(namespace).await.unwrap_or_else(|_| {
+                read_failed = true;
+                Vec::new()
+            }),
         }
-    } else {
-        store.list("global", None, None).await.unwrap_or_default()
     };
+    (assemble_golden_rules(global_rows, proj_rows), read_failed)
+}
+
+/// The Golden Rules of `namespace` read from the store, or the first read's
+/// error: unlike [`collect_golden_rules_checked`], a caller that waits out a
+/// busy store (the daemon's rule cache) can tell a busy store from a failed
+/// one and retry, instead of getting a partial list.
+pub async fn try_collect_golden_rules(
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+) -> anyhow::Result<Vec<SearchResult>> {
+    let global_rows = store.list("global", None, None).await?;
+    let proj_rows = if namespace == "global" {
+        Vec::new()
+    } else {
+        store.list_pinned(namespace).await?
+    };
+    Ok(assemble_golden_rules(global_rows, proj_rows))
+}
+
+/// The Golden Rules among `global_rows` (any rule, guard rule, pinned or
+/// rule-prefixed row) and `proj_rows` (pinned rows of a project namespace),
+/// active ones only, pinned first, each id and each text once.
+fn assemble_golden_rules(
+    global_rows: Vec<SearchResult>,
+    proj_rows: Vec<SearchResult>,
+) -> Vec<SearchResult> {
+    let mut out: Vec<SearchResult> = Vec::new();
+    let mut seen_ids: HashSet<String> = HashSet::new();
 
     for r in global_rows {
         if !is_active_golden_candidate(&r) {
@@ -1783,19 +1834,12 @@ pub async fn collect_golden_rules(
         }
     }
 
-    if namespace != "global" {
-        let proj_rows: Vec<SearchResult> = match local_memories {
-            Some(slice) => slice.to_vec(),
-            // Only pinned rows qualify here, so ask the store for those.
-            None => store.list_pinned(namespace).await.unwrap_or_default(),
-        };
-        for r in proj_rows {
-            if !is_active_golden_candidate(&r) {
-                continue;
-            }
-            if is_pinned_memory(&r.payload.metadata) && seen_ids.insert(r.id.clone()) {
-                out.push(r);
-            }
+    for r in proj_rows {
+        if !is_active_golden_candidate(&r) {
+            continue;
+        }
+        if is_pinned_memory(&r.payload.metadata) && seen_ids.insert(r.id.clone()) {
+            out.push(r);
         }
     }
 

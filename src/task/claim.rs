@@ -1607,7 +1607,7 @@ mod tests {
 
     /// Functions whose `(receiver, "key")` call reads a tool call's
     /// arguments, not a task row.
-    const ARGUMENT_READERS: &[&str] = &["arg_str", "required_str"];
+    const ARGUMENT_READERS: &[&str] = &["arg_str", "required_str", "text_arg"];
 
     /// The holder helpers. A function or closure of that name outside
     /// claim.rs is a second copy of who holds a task (as #598's resolver and
@@ -1720,6 +1720,7 @@ mod tests {
         for code in [
             r#"arg_str(&args, "session_id")"#,
             r#"required_str(&args, "session_id")"#,
+            r#"text_arg(args, "session_id")"#,
             r#"task_meta_str(r, "updated_at")"#,
             r#"claim::held_by(r, caller.session_id)"#,
         ] {

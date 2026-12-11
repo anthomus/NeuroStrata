@@ -14,6 +14,7 @@ pub mod freshness;
 pub mod model;
 pub mod plan;
 pub mod render;
+pub mod send_once;
 pub mod service;
 pub mod source;
 
