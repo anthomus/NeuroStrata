@@ -1798,6 +1798,8 @@ pub struct LadybugStore {
     /// insert+delete leaves COUNT(*) unchanged, but it cannot hide a moved
     /// write generation (#579).
     write_generation: Arc<std::sync::atomic::AtomicU64>,
+    /// Who holds `write_lock` now, shared like the lock.
+    turn_holder: HolderSlot,
     /// Set once the tables exist. init() is called on the way into add, move
     /// and -- because it is cheap to write and expensive to mean -- every
     /// search, and each call issued CREATE NODE TABLE only to be told it
@@ -2122,6 +2124,198 @@ struct DbAliasState {
     /// one: a writer in another process is serialized by the engine's own
     /// file lock, which this counter cannot observe.
     write_generation: Arc<std::sync::atomic::AtomicU64>,
+    /// Who holds `write_lock` right now. Shared exactly like the lock, so
+    /// every alias of one file reports the same holder.
+    turn_holder: HolderSlot,
+}
+
+/// The request that is using the store: a label such as
+/// "mcp:neurostrata_search_memory", "http:/validate" or
+/// "subscriber:guard_event_log", and the namespace it works in, if any.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StoreCaller {
+    label: String,
+    namespace: Option<String>,
+}
+
+impl StoreCaller {
+    /// The full tag, for the daemon log only.
+    fn full(&self) -> String {
+        match &self.namespace {
+            Some(ns) => format!("{} ns={ns}", self.label),
+            None => self.label.clone(),
+        }
+    }
+
+    /// The tag as told to `viewer`, the caller that is waiting. A busy error
+    /// goes back to that caller, so another namespace's name is left out:
+    /// it names someone else's project, not anything the waiter asked about.
+    fn as_seen_by(&self, viewer: Option<&StoreCaller>) -> String {
+        match &self.namespace {
+            None => self.label.clone(),
+            Some(ns) if viewer.and_then(|v| v.namespace.as_deref()) == Some(ns.as_str()) => {
+                format!("{} ns={ns}", self.label)
+            }
+            Some(_) => format!("{}, another namespace", self.label),
+        }
+    }
+}
+
+tokio::task_local! {
+    /// The request using the store in this task. Unscoped work reads None.
+    static STORE_CALLER: StoreCaller;
+}
+
+/// Runs `fut` with `label` and `namespace` as the store caller that a held
+/// turn and a busy error name.
+pub(crate) async fn with_store_caller<F: std::future::Future>(
+    label: String,
+    namespace: Option<String>,
+    fut: F,
+) -> F::Output {
+    STORE_CALLER
+        .scope(StoreCaller { label, namespace }, fut)
+        .await
+}
+
+fn current_store_caller() -> Option<StoreCaller> {
+    STORE_CALLER.try_with(StoreCaller::clone).ok()
+}
+
+/// A turn held longer than this is logged at warn when it is released.
+const LONG_TURN_WARN: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The current owner of a store turn.
+#[derive(Debug, Clone)]
+struct TurnHolder {
+    token: u64,
+    what: &'static str,
+    site: &'static std::panic::Location<'static>,
+    caller: Option<StoreCaller>,
+    since: std::time::Instant,
+}
+
+impl TurnHolder {
+    fn describe_with(&self, tag: &str) -> String {
+        format!(
+            "{} at {}:{} ({}) for {:.1}s",
+            self.what,
+            self.site.file(),
+            self.site.line(),
+            tag,
+            self.since.elapsed().as_secs_f64()
+        )
+    }
+
+    /// For the daemon log: the holder's namespace in full.
+    fn describe_full(&self) -> String {
+        self.describe_with(
+            &self
+                .caller
+                .as_ref()
+                .map_or_else(|| "untagged".to_string(), StoreCaller::full),
+        )
+    }
+
+    /// For the waiting caller's error text (see [`StoreCaller::as_seen_by`]).
+    fn describe_for(&self, viewer: Option<&StoreCaller>) -> String {
+        self.describe_with(
+            &self
+                .caller
+                .as_ref()
+                .map_or_else(|| "untagged".to_string(), |c| c.as_seen_by(viewer)),
+        )
+    }
+}
+
+type HolderSlot = Arc<std::sync::Mutex<Option<TurnHolder>>>;
+
+fn read_holder(slot: &HolderSlot) -> Option<TurnHolder> {
+    slot.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// Records the holder in the slot while it lives and clears it on drop, but
+/// only if the slot still names this mark's token.
+struct HolderMark {
+    slot: HolderSlot,
+    token: u64,
+}
+
+impl HolderMark {
+    fn claim(
+        slot: &HolderSlot,
+        what: &'static str,
+        site: &'static std::panic::Location<'static>,
+        caller: Option<StoreCaller>,
+    ) -> Self {
+        static NEXT_TOKEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let token = NEXT_TOKEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(TurnHolder {
+            token,
+            what,
+            site,
+            caller,
+            since: std::time::Instant::now(),
+        });
+        Self {
+            slot: Arc::clone(slot),
+            token,
+        }
+    }
+}
+
+impl Drop for HolderMark {
+    fn drop(&mut self) {
+        let released = {
+            let mut slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+            if slot.as_ref().is_some_and(|h| h.token == self.token) {
+                slot.take()
+            } else {
+                None
+            }
+        };
+        if let Some(holder) = released {
+            let held = holder.since.elapsed();
+            if held > LONG_TURN_WARN {
+                tracing::warn!("long store turn: {}", holder.describe_full());
+            }
+        }
+    }
+}
+
+/// The store turn plus its holder mark. Fields drop in declaration order, so
+/// the mark clears the slot before the next waiter can take the turn. The
+/// pair travels together into the blocking task, so a caller that stops
+/// waiting cannot clear the slot while its statement still runs.
+struct StoreTurn {
+    _mark: HolderMark,
+    _guard: tokio::sync::OwnedMutexGuard<()>,
+}
+
+/// Puts the current holder into a [`StoreBusy`] that `viewer` gave up with
+/// and logs it at warn, at most once per 5 s. The error text hides another
+/// namespace's name; the log line keeps it.
+fn annotate_store_busy(err: &mut anyhow::Error, slot: &HolderSlot, viewer: Option<&StoreCaller>) {
+    let Some(busy) = err.downcast_mut::<StoreBusy>() else {
+        return;
+    };
+    let holder = read_holder(slot);
+    busy.held_by = holder.as_ref().map(|h| h.describe_for(viewer));
+    static LAST_WARN: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+    let mut last = LAST_WARN.lock().unwrap_or_else(|e| e.into_inner());
+    if last.is_none_or(|at| at.elapsed() >= std::time::Duration::from_secs(5)) {
+        *last = Some(std::time::Instant::now());
+        drop(last);
+        tracing::warn!(
+            "store busy for {} ({}): turn held by {}",
+            busy.operation,
+            viewer.map_or_else(|| "untagged".to_string(), StoreCaller::full),
+            holder.as_ref().map_or_else(
+                || "nobody (released before the report)".to_string(),
+                TurnHolder::describe_full
+            )
+        );
+    }
 }
 
 fn db_alias_state(path: &std::path::Path) -> Arc<DbAliasState> {
@@ -2137,6 +2331,7 @@ fn db_alias_state(path: &std::path::Path) -> Arc<DbAliasState> {
             Arc::new(DbAliasState {
                 write_lock: Arc::new(tokio::sync::Mutex::new(())),
                 write_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+                turn_holder: Arc::new(std::sync::Mutex::new(None)),
             })
         })
         .clone()
@@ -6962,6 +7157,7 @@ impl LadybugStore {
             checkpoints,
             write_lock: Arc::clone(&alias_state.write_lock),
             write_generation: Arc::clone(&alias_state.write_generation),
+            turn_holder: Arc::clone(&alias_state.turn_holder),
             schema_ready: std::sync::atomic::AtomicBool::new(false),
             ontology: Arc::new(arc_swap::ArcSwap::from_pointee(
                 std::collections::BTreeMap::new(),
@@ -8250,12 +8446,17 @@ impl LadybugStore {
     /// Compatibility entry point for the store-busy contract from main: same
     /// bounded turn and dirty-on-dispatch semantics, with no byte-cap estimate.
     /// New growing writes must use [`Self::write_with_deadline_within_cap`].
-    async fn write_with_deadline<T, F>(&self, what: &'static str, f: F) -> Result<T>
+    #[track_caller]
+    fn write_with_deadline<T, F>(
+        &self,
+        what: &'static str,
+        f: F,
+    ) -> impl std::future::Future<Output = Result<T>> + '_
     where
         T: Send + 'static,
         F: Fn(&Connection) -> Result<T> + Clone + Send + 'static,
     {
-        self.write_with_deadline_unmetered(what, f).await
+        self.write_with_deadline_unmetered(what, f)
     }
 
     /// Runs a write with a deadline, so a caller is told the database is busy
@@ -8280,89 +8481,109 @@ impl LadybugStore {
     /// maintenance and open-time writes that must work on an over-cap store.
     /// Every growing write uses [`Self::write_with_deadline_within_cap`] with
     /// a conservative incoming estimate (#453 follow-up).
-    async fn write_with_deadline_unmetered<T, F>(&self, what: &'static str, f: F) -> Result<T>
+    #[track_caller]
+    fn write_with_deadline_unmetered<T, F>(
+        &self,
+        what: &'static str,
+        f: F,
+    ) -> impl std::future::Future<Output = Result<T>> + '_
     where
         T: Send + 'static,
         F: Fn(&Connection) -> Result<T> + Clone + Send + 'static,
     {
-        self.write_with_deadline_admitted(what, None, false, write_turn_budget(), f)
-            .await
+        let site = std::panic::Location::caller();
+        self.write_with_deadline_admitted(what, None, false, write_turn_budget(), site, f)
     }
 
     /// Strict cap admission. A write that would push an under-cap store past
     /// `max_db_bytes` is refused before it reaches the engine.
-    async fn write_with_deadline_within_cap<T, F>(
+    #[track_caller]
+    fn write_with_deadline_within_cap<T, F>(
         &self,
         what: &'static str,
         incoming_bytes: Option<u64>,
         f: F,
-    ) -> Result<T>
+    ) -> impl std::future::Future<Output = Result<T>> + '_
     where
         T: Send + 'static,
         F: Fn(&Connection) -> Result<T> + Clone + Send + 'static,
     {
-        self.write_with_deadline_admitted(what, incoming_bytes, false, write_turn_budget(), f)
-            .await
+        let site = std::panic::Location::caller();
+        self.write_with_deadline_admitted(what, incoming_bytes, false, write_turn_budget(), site, f)
     }
 
     /// Cap admission for writes that must remain possible on an already
     /// over-cap store (single-id deletion, schema init, hygiene repair).
     /// Their WAL growth is still accounted for while the store is under the
     /// cap; once it is over, refusing them would prevent recovery (#453 review).
-    async fn write_with_deadline_recovery<T, F>(
+    #[track_caller]
+    fn write_with_deadline_recovery<T, F>(
         &self,
         what: &'static str,
         incoming_bytes: u64,
         f: F,
-    ) -> Result<T>
+    ) -> impl std::future::Future<Output = Result<T>> + '_
     where
         T: Send + 'static,
         F: Fn(&Connection) -> Result<T> + Clone + Send + 'static,
     {
-        self.write_with_deadline_admitted(what, Some(incoming_bytes), true, write_turn_budget(), f)
-            .await
+        let site = std::panic::Location::caller();
+        self.write_with_deadline_admitted(
+            what,
+            Some(incoming_bytes),
+            true,
+            write_turn_budget(),
+            site,
+            f,
+        )
     }
 
     /// A full-store migration runs under [`migration_write_budget`], not the
     /// per-write budget: it rewrites every row in one turn and is bounded by the
     /// store's size, not by a single statement. Unmetered (the migration must
     /// run on an over-cap store to recover it).
-    async fn write_with_deadline_migration<T, F>(&self, what: &'static str, f: F) -> Result<T>
+    #[track_caller]
+    fn write_with_deadline_migration<T, F>(
+        &self,
+        what: &'static str,
+        f: F,
+    ) -> impl std::future::Future<Output = Result<T>> + '_
     where
         T: Send + 'static,
         F: Fn(&Connection) -> Result<T> + Clone + Send + 'static,
     {
+        let site = std::panic::Location::caller();
+        // Counted at call time: the fn returns the future unpolled so
+        // #[track_caller] can see the migration's call site.
         #[cfg(test)]
-        {
-            let _ = what;
-            self.migration_write_deadline_calls
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        }
-        self.write_with_deadline_admitted(what, None, false, migration_write_budget(), f)
-            .await
+        self.migration_write_deadline_calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.write_with_deadline_admitted(what, None, false, migration_write_budget(), site, f)
     }
 
     /// Cap-admitted migration: schema init and the first-open migration leg.
     /// Same [`migration_write_budget`] as [`Self::write_with_deadline_migration`],
     /// but with the `max_db_bytes` admission check taken inside the writer turn.
-    async fn write_with_deadline_migration_recovery<T, F>(
+    #[track_caller]
+    fn write_with_deadline_migration_recovery<T, F>(
         &self,
         what: &'static str,
         incoming_bytes: u64,
         f: F,
-    ) -> Result<T>
+    ) -> impl std::future::Future<Output = Result<T>> + '_
     where
         T: Send + 'static,
         F: Fn(&Connection) -> Result<T> + Clone + Send + 'static,
     {
+        let site = std::panic::Location::caller();
         self.write_with_deadline_admitted(
             what,
             Some(incoming_bytes),
             true,
             migration_write_budget(),
+            site,
             f,
         )
-        .await
     }
 
     /// [`Self::write_with_deadline_unmetered`] with the `max_db_bytes` admission check
@@ -8379,6 +8600,7 @@ impl LadybugStore {
         incoming_bytes: Option<u64>,
         recovery: bool,
         budget: std::time::Duration,
+        site: &'static std::panic::Location<'static>,
         f: F,
     ) -> Result<T>
     where
@@ -8386,6 +8608,7 @@ impl LadybugStore {
         F: Fn(&Connection) -> Result<T> + Clone + Send + 'static,
     {
         let write_lock = Arc::clone(&self.write_lock);
+        let caller = current_store_caller();
         let write_generation = Arc::clone(&self.write_generation);
         let db = self.db.clone();
         let latch = self.checkpoints.clone();
@@ -8413,10 +8636,21 @@ impl LadybugStore {
         // started before the turn is acquired.
         let queue_wait_budget = write_queue_wait_budget();
         write_generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let mut turn = bounded(what, queue_wait_budget, false, async {
+        let guard = match bounded(what, queue_wait_budget, false, async {
             Ok(write_lock.lock_owned().await)
         })
-        .await?;
+        .await
+        {
+            Ok(guard) => guard,
+            Err(mut err) => {
+                annotate_store_busy(&mut err, &self.turn_holder, caller.as_ref());
+                return Err(err);
+            }
+        };
+        let mut turn = StoreTurn {
+            _mark: HolderMark::claim(&self.turn_holder, what, site, caller.clone()),
+            _guard: guard,
+        };
         write_generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 
         // MEDIUM 4822961524: pass the *remaining* time from the execution
@@ -8542,6 +8776,10 @@ impl LadybugStore {
             }
         })
         .await;
+        let mut outcome = outcome;
+        if let Err(err) = outcome.as_mut() {
+            annotate_store_busy(err, &self.turn_holder, caller.as_ref());
+        }
 
         let refused = cap_refused.load(std::sync::atomic::Ordering::Relaxed);
         if outcome.is_err() && !refused {
@@ -8573,10 +8811,10 @@ impl LadybugStore {
         db: Arc<Database>,
         latch: CheckpointLatch,
         dirty: Option<Arc<Dirty>>,
-        turn: tokio::sync::OwnedMutexGuard<()>,
+        turn: StoreTurn,
         cap_guard: Option<Arc<std::fs::File>>,
         f: F,
-    ) -> Result<(tokio::sync::OwnedMutexGuard<()>, Result<T>)>
+    ) -> Result<(StoreTurn, Result<T>)>
     where
         T: Send + 'static,
         F: FnOnce(&Connection) -> Result<T> + Send + 'static,
@@ -8630,12 +8868,24 @@ impl LadybugStore {
         &self,
         what: &'static str,
         budget: std::time::Duration,
-    ) -> Result<tokio::sync::OwnedMutexGuard<()>> {
+        site: &'static std::panic::Location<'static>,
+    ) -> Result<StoreTurn> {
         let write_lock = Arc::clone(&self.write_lock);
-        bounded(what, budget, false, async move {
-            Ok(write_lock.lock_owned().await)
+        let turn_holder = Arc::clone(&self.turn_holder);
+        let caller = current_store_caller();
+        let holder_caller = caller.clone();
+        let mut outcome = bounded(what, budget, false, async move {
+            let guard = write_lock.lock_owned().await;
+            Ok(StoreTurn {
+                _mark: HolderMark::claim(&turn_holder, what, site, holder_caller),
+                _guard: guard,
+            })
         })
-        .await
+        .await;
+        if let Err(err) = outcome.as_mut() {
+            annotate_store_busy(err, &self.turn_holder, caller.as_ref());
+        }
+        outcome
     }
 
     /// Runs one read with a bounded wait for the turn.
@@ -8644,10 +8894,26 @@ impl LadybugStore {
     /// runs with the same rules as [`Self::with_conn`], which is this method
     /// with [`READ_TURN_BUDGET`]: a slow query is allowed to finish, but a
     /// reader is never left waiting indefinitely behind a held turn.
-    async fn read_with_turn_within<T, F>(
+    #[track_caller]
+    fn read_with_turn_within<T, F>(
         &self,
         what: &'static str,
         budget: std::time::Duration,
+        f: F,
+    ) -> impl std::future::Future<Output = Result<T>> + '_
+    where
+        T: Send + 'static,
+        F: FnOnce(&Connection) -> Result<T> + Send + 'static,
+    {
+        let site = std::panic::Location::caller();
+        self.read_with_turn_within_at(what, budget, site, f)
+    }
+
+    async fn read_with_turn_within_at<T, F>(
+        &self,
+        what: &'static str,
+        budget: std::time::Duration,
+        site: &'static std::panic::Location<'static>,
         f: F,
     ) -> Result<T>
     where
@@ -8663,7 +8929,7 @@ impl LadybugStore {
         // writer holds the turn. As in `write_owning_turn`, the guard lives
         // inside the blocking task, so a dropped await cannot release it
         // while a statement is still running.
-        let turn = match self.acquire_write_turn_within(what, budget).await {
+        let turn = match self.acquire_write_turn_within(what, budget, site).await {
             Ok(turn) => turn,
             Err(err) => {
                 if is_store_busy(&err) {
@@ -8715,13 +8981,13 @@ impl LadybugStore {
     /// The connection is opened inside the closure on purpose. It borrows the
     /// Database and is not Send, so it must never be created here and moved, nor
     /// held across an await.
-    pub(crate) async fn with_conn<T, F>(&self, f: F) -> Result<T>
+    #[track_caller]
+    pub(crate) fn with_conn<T, F>(&self, f: F) -> impl std::future::Future<Output = Result<T>> + '_
     where
         T: Send + 'static,
         F: FnOnce(&Connection) -> Result<T> + Send + 'static,
     {
         self.read_with_turn_within("reading the database", READ_TURN_BUDGET, f)
-            .await
     }
 }
 
@@ -21579,7 +21845,11 @@ impl VectorStore for LadybugStore {
         // store without this instance's lock) can still mutate the source
         // mid-copy; the metadata bracket on the copy catches that.
         let mut turn = self
-            .acquire_write_turn_within("exporting the database", write_turn_budget())
+            .acquire_write_turn_within(
+                "exporting the database",
+                write_turn_budget(),
+                std::panic::Location::caller(),
+            )
             .await?;
         let started = std::time::Instant::now();
         let latch = self.checkpoints.clone();
@@ -27645,6 +27915,8 @@ pub struct StoreBusy {
     /// that only failed to acquire the turn must not be told a statement may
     /// still be running: nothing was sent to the engine.
     dispatched: bool,
+    /// Who held the turn when this caller gave up, as this caller may see it.
+    held_by: Option<String>,
 }
 
 impl std::fmt::Display for StoreBusy {
@@ -27663,7 +27935,11 @@ impl std::fmt::Display for StoreBusy {
             f,
             "the database is busy: {} did not finish within {}. {}",
             self.operation, budget, recovery
-        )
+        )?;
+        if let Some(held_by) = &self.held_by {
+            write!(f, " Turn held by {held_by}.")?;
+        }
+        Ok(())
     }
 }
 
@@ -27698,6 +27974,7 @@ async fn bounded<T>(
             operation: what.to_string(),
             budget: limit,
             dispatched,
+            held_by: None,
         }
         .into()),
     }
@@ -52048,7 +52325,11 @@ eurostrata\src\daemon.rs",
             let held = Arc::clone(&store.write_lock).lock_owned().await;
 
             let err = match store
-                .acquire_write_turn_within("writing a memory", Duration::from_millis(20))
+                .acquire_write_turn_within(
+                    "writing a memory",
+                    Duration::from_millis(20),
+                    std::panic::Location::caller(),
+                )
                 .await
             {
                 Ok(_) => panic!("a held turn must not be acquired within 20ms"),
@@ -52179,6 +52460,7 @@ eurostrata\src\daemon.rs",
                 operation: "reading a memory".to_string(),
                 budget: Duration::from_secs(3),
                 dispatched: true,
+                held_by: None,
             })
             .context("outer context");
             assert!(is_store_busy(&wrapped), "{wrapped:?}");
@@ -52431,6 +52713,269 @@ eurostrata\src\daemon.rs",
                 Arc::clone(&store.write_lock).try_lock().is_ok(),
                 "the turn is free once the statement has ended"
             );
+        }
+    }
+}
+
+/// The store turn holder slot: who a busy error and a long-turn warning name.
+#[cfg(test)]
+mod turn_holder_tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn slot() -> HolderSlot {
+        Arc::new(std::sync::Mutex::new(None))
+    }
+
+    fn caller(label: &str, namespace: Option<&str>) -> Option<StoreCaller> {
+        Some(StoreCaller {
+            label: label.to_string(),
+            namespace: namespace.map(str::to_string),
+        })
+    }
+
+    fn busy_reading() -> anyhow::Error {
+        StoreBusy {
+            operation: "reading the database".to_string(),
+            budget: Duration::from_millis(250),
+            dispatched: false,
+            held_by: None,
+        }
+        .into()
+    }
+
+    fn described(slot: &HolderSlot) -> Option<String> {
+        read_holder(slot).map(|h| h.describe_full())
+    }
+
+    async fn holder_test_store() -> LadybugStore {
+        let dir = std::env::temp_dir().join(format!("ns-holder-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create temp test dir");
+        let mut store = LadybugStore::for_testing(dir.join("db"), 4).expect("open temp database");
+        store.test_cleanup_dir = Some(TestCleanupDir(dir));
+        store.init("probe").await.expect("create the schema");
+        store
+    }
+
+    #[test]
+    fn a_mark_names_its_holder_and_clears_only_its_own_token() {
+        let slot = slot();
+        let site = std::panic::Location::caller();
+        let first = HolderMark::claim(&slot, "first", site, caller("mcp:a", Some("alpha")));
+        let text = described(&slot).expect("slot is set");
+        assert!(text.starts_with("first at "), "{text}");
+        assert!(
+            text.contains(&format!("{}:{}", site.file(), site.line())),
+            "{text}"
+        );
+        assert!(text.contains("(mcp:a ns=alpha)"), "{text}");
+
+        // A later holder overwrites the slot; the earlier mark must not clear it.
+        let second = HolderMark::claim(&slot, "second", site, None);
+        drop(first);
+        let text = described(&slot).expect("second still holds");
+        assert!(text.starts_with("second at "), "{text}");
+        assert!(text.contains("(untagged)"), "{text}");
+
+        drop(second);
+        assert!(described(&slot).is_none());
+    }
+
+    #[test]
+    fn a_busy_message_names_a_holder_in_the_same_namespace() {
+        let slot = slot();
+        let _mark = HolderMark::claim(
+            &slot,
+            "writing a memory",
+            std::panic::Location::caller(),
+            caller("subscriber:guard_event_log", Some("alpha")),
+        );
+        let mut err = busy_reading();
+        let viewer = caller("mcp:neurostrata_search_memory", Some("alpha"));
+        annotate_store_busy(&mut err, &slot, viewer.as_ref());
+        let text = store_busy_message(&err).expect("still a busy error");
+        assert!(
+            text.starts_with(
+                "the database is busy: reading the database did not finish within 250ms. \
+                 No statement was dispatched, so retrying is safe. Turn held by writing a memory at "
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("(subscriber:guard_event_log ns=alpha) for "),
+            "{text}"
+        );
+        assert!(text.ends_with("s."), "{text}");
+    }
+
+    #[test]
+    fn a_busy_message_does_not_name_another_namespace() {
+        let slot = slot();
+        let _mark = HolderMark::claim(
+            &slot,
+            "reading the database",
+            std::panic::Location::caller(),
+            caller("mcp:neurostrata_context_plan", Some("other-project")),
+        );
+        for viewer in [
+            caller("mcp:neurostrata_task_claim", Some("alpha")),
+            caller("http:/validate", None),
+            None,
+        ] {
+            let mut err = busy_reading();
+            annotate_store_busy(&mut err, &slot, viewer.as_ref());
+            let text = store_busy_message(&err).expect("still a busy error");
+            assert!(
+                text.contains("(mcp:neurostrata_context_plan, another namespace) for "),
+                "{viewer:?}: {text}"
+            );
+            assert!(!text.contains("other-project"), "{viewer:?}: {text}");
+        }
+        // The daemon log keeps the namespace.
+        assert!(
+            described(&slot).expect("held").contains("ns=other-project"),
+            "the log line names the namespace"
+        );
+    }
+
+    #[test]
+    fn annotating_an_ordinary_error_changes_nothing() {
+        let slot = slot();
+        let mut err = anyhow::anyhow!("plain failure");
+        annotate_store_busy(&mut err, &slot, None);
+        assert_eq!(err.to_string(), "plain failure");
+    }
+
+    #[tokio::test]
+    async fn a_reader_behind_a_held_turn_hears_who_holds_it() {
+        let store = holder_test_store().await;
+        let held = with_store_caller(
+            "mcp:neurostrata_context_plan".to_string(),
+            Some("alpha".to_string()),
+            store.acquire_write_turn_within(
+                "holding for a test",
+                Duration::from_secs(5),
+                std::panic::Location::caller(),
+            ),
+        )
+        .await
+        .expect("turn is free");
+
+        let read_as = |namespace: &'static str| {
+            with_store_caller(
+                "mcp:neurostrata_search_memory".to_string(),
+                Some(namespace.to_string()),
+                store.read_with_turn_within(
+                    "reading for a test",
+                    Duration::from_millis(50),
+                    |_conn| Ok(()),
+                ),
+            )
+        };
+
+        let err = read_as("alpha").await.expect_err("the turn is held");
+        let text = store_busy_message(&err).expect("busy");
+        assert!(
+            text.contains("Turn held by holding for a test at "),
+            "{text}"
+        );
+        assert!(
+            text.contains("(mcp:neurostrata_context_plan ns=alpha)"),
+            "{text}"
+        );
+
+        let err = read_as("beta").await.expect_err("the turn is held");
+        let text = store_busy_message(&err).expect("busy");
+        assert!(
+            text.contains("(mcp:neurostrata_context_plan, another namespace)"),
+            "{text}"
+        );
+        assert!(!text.contains("alpha"), "{text}");
+
+        drop(held);
+        assert!(described(&store.turn_holder).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_writer_queued_behind_a_held_turn_hears_who_holds_it() {
+        let store = holder_test_store().await;
+        let held = with_store_caller(
+            "http:/ingest".to_string(),
+            None,
+            store.acquire_write_turn_within(
+                "holding for a test",
+                Duration::from_secs(5),
+                std::panic::Location::caller(),
+            ),
+        )
+        .await
+        .expect("turn is free");
+
+        let err = store
+            .write_with_deadline("writing for a test", |_conn| Ok(()))
+            .await
+            .expect_err("the turn is held");
+        let text = store_busy_message(&err).expect("busy");
+        assert!(
+            text.contains("Turn held by holding for a test at "),
+            "{text}"
+        );
+        assert!(text.contains("(http:/ingest)"), "{text}");
+        drop(held);
+    }
+
+    #[tokio::test]
+    async fn the_mark_outlives_a_caller_that_stops_waiting() {
+        let store = holder_test_store().await;
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+        let site = std::panic::Location::caller();
+        let read = with_store_caller(
+            "mcp:slow".to_string(),
+            None,
+            store.read_with_turn_within_at(
+                "a slow read",
+                Duration::from_secs(5),
+                site,
+                move |_| {
+                    let _ = started_tx.send(());
+                    let _ = release_rx.recv_timeout(Duration::from_secs(30));
+                    Ok(())
+                },
+            ),
+        );
+        // The caller gives up while the statement is still running.
+        let gave_up = tokio::time::timeout(Duration::from_millis(200), async {
+            tokio::pin!(read);
+            tokio::select! {
+                _ = &mut read => panic!("the read must still be blocked"),
+                _ = tokio::time::sleep(Duration::from_secs(10)) => {}
+            }
+        })
+        .await;
+        assert!(gave_up.is_err(), "the outer timeout fired");
+        started_rx.await.expect("the statement started");
+
+        let text = described(&store.turn_holder).expect("still held by the running statement");
+        assert!(text.starts_with("a slow read at "), "{text}");
+        assert!(text.contains("(mcp:slow)"), "{text}");
+
+        release_tx.send(()).expect("release the statement");
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while described(&store.turn_holder).is_some() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the slot was never cleared"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // The mark drops just before the turn guard, so the turn follows shortly.
+        while Arc::clone(&store.write_lock).try_lock_owned().is_err() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the turn was never released"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }
 }
@@ -54787,7 +55332,11 @@ impl LadybugStore {
     /// and returns `ontobug::Catalog::from_database(self.db.clone(), &self.local_path)`.
     pub async fn ontobug_catalog(&self) -> anyhow::Result<ontobug::Catalog> {
         let _guard = self
-            .acquire_write_turn_within("reading the ontobug catalog", write_turn_budget())
+            .acquire_write_turn_within(
+                "reading the ontobug catalog",
+                write_turn_budget(),
+                std::panic::Location::caller(),
+            )
             .await?;
         ontobug::Catalog::from_database(self.db.clone(), &self.local_path)
             .map_err(|e| anyhow::anyhow!(e))
@@ -54800,7 +55349,11 @@ impl LadybugStore {
         F: FnOnce(&mut ontobug::Catalog) -> ontobug::Result<R>,
     {
         let _guard = self
-            .acquire_write_turn_within("updating the ontobug catalog", write_turn_budget())
+            .acquire_write_turn_within(
+                "updating the ontobug catalog",
+                write_turn_budget(),
+                std::panic::Location::caller(),
+            )
             .await?;
         // Constructed only after the turn is held: a caller that gave up while
         // queued returns above and marks nothing, while schema init or a caller
@@ -61294,6 +61847,7 @@ mod store_migration {
                 None,
                 false,
                 std::time::Duration::from_millis(500),
+                std::panic::Location::caller(),
                 |_conn| {
                     std::thread::sleep(std::time::Duration::from_millis(420));
                     Ok(())

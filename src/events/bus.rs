@@ -1499,11 +1499,15 @@ async fn dispatch(
             // catch_unwind inside the timeout: a panicking subscriber is a
             // result to count, not an error to propagate -- the dispatcher
             // outlives every subscriber it runs.
-            let invocation = with_delivery(delivery, async {
-                AssertUnwindSafe(sub.handle(&event, &token, &ctx))
-                    .catch_unwind()
-                    .await
-            });
+            let invocation = crate::store::ladybug::with_store_caller(
+                format!("subscriber:{}", sub.name()),
+                Some(namespace.to_string()),
+                with_delivery(delivery, async {
+                    AssertUnwindSafe(sub.handle(&event, &token, &ctx))
+                        .catch_unwind()
+                        .await
+                }),
+            );
             let outcome = tokio::time::timeout(SUBSCRIBER_TIMEOUT, invocation).await;
             match outcome {
                 Ok(Ok(Ok(()))) => note_delivery(&completion, true, counts, delivery, &deps, false),
@@ -1558,11 +1562,19 @@ async fn dispatch(
                                 namespace: &ns,
                                 ts,
                             };
-                            let invocation = with_delivery(delivery, async {
-                                AssertUnwindSafe(sub.handle(&event, &RecursionToken::new(), &ctx))
+                            let invocation = crate::store::ladybug::with_store_caller(
+                                format!("subscriber:{name} retry"),
+                                Some(ns.clone()),
+                                with_delivery(delivery, async {
+                                    AssertUnwindSafe(sub.handle(
+                                        &event,
+                                        &RecursionToken::new(),
+                                        &ctx,
+                                    ))
                                     .catch_unwind()
                                     .await
-                            });
+                                }),
+                            );
                             let retry =
                                 tokio::time::timeout(SUBSCRIBER_TIMEOUT * 4, invocation).await;
                             match retry {

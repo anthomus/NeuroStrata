@@ -245,7 +245,55 @@ pub async fn process_mcp_request(
     .await
 }
 
+/// Names the store caller for a held turn or a busy error: the MCP method,
+/// and for tools/call the tool name, plus the namespace argument if any.
+fn mcp_store_caller(request: &JsonRpcRequest) -> (String, Option<String>) {
+    if request.method != "tools/call" {
+        return (format!("mcp:{}", request.method), None);
+    }
+    let params = request.params.as_ref();
+    let tool = params
+        .and_then(|p| p.get("name"))
+        .and_then(Value::as_str)
+        .unwrap_or("?");
+    let namespace = params
+        .and_then(|p| p.get("arguments"))
+        .and_then(|a| a.get("namespace"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    (format!("mcp:{tool}"), namespace)
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn _with_watch(
+    request: JsonRpcRequest,
+    emb: Arc<dyn Embedder>,
+    store: Arc<dyn VectorStore>,
+    ingests: Arc<crate::ingest_jobs::IngestJobs>,
+    deduplication_checker: Option<Arc<crate::judgment::DeduplicationChecker>>,
+    bus: Arc<crate::events::ThalamicBus>,
+    watch: Option<Arc<crate::ingest_watch::IngestWatchService>>,
+    delivered: crate::context::delivered::DeliveredLedger,
+) -> Value {
+    let (label, namespace) = mcp_store_caller(&request);
+    crate::store::ladybug::with_store_caller(
+        label,
+        namespace,
+        _with_watch_inner(
+            request,
+            emb,
+            store,
+            ingests,
+            deduplication_checker,
+            bus,
+            watch,
+            delivered,
+        ),
+    )
+    .await
+}
+
+async fn _with_watch_inner(
     request: JsonRpcRequest,
     emb: Arc<dyn Embedder>,
     store: Arc<dyn VectorStore>,
