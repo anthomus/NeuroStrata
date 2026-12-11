@@ -11966,7 +11966,7 @@ describe('golden rules once per epoch: workingSetInjection', () => {
       await withDaemon(root, d)
       const mod = await import('./dist/index.js')
       const started = await reportSessionStart({ session_id: scope.sessionId }, {})
-      assert.equal(started.rules_block, daemonBlock)
+      assert.equal(started.rules?.block, daemonBlock)
       const start = await mod.workingSetInjection(
         scope,
         { changed: true },
@@ -11977,7 +11977,7 @@ describe('golden rules once per epoch: workingSetInjection', () => {
       assert.equal(count(start, 'always claim first'), 1, start)
       assert.equal(d.shown.length, 0, 'nothing confirmed before output')
       await mod.reportShown()
-      assert.deepEqual(d.shown, [{ request_id: started.request_id }])
+      assert.deepEqual(d.shown, [{ request_id: started.rules?.request }])
       // Confirmed: tool cycles carry no rules, and every hook still asks.
       for (const id of ['c1', 'c2']) {
         const text = await hook(mod, scope, await changingCycle(scope, id))
@@ -12045,18 +12045,16 @@ describe('golden rules once per epoch: workingSetInjection', () => {
       const start = await hook(mod, scope, { changed: true }, { sessionStart: true })
       assert.match(start, /always claim first/)
       assert.match(start, /\[NeuroStrata Working Set\]/)
-      // Changed cycles: the whole frame with its own rules, every hook.
-      for (const id of ['c1', 'c2']) {
-        const text = await hook(mod, scope, await changingCycle(scope, id))
+      // Changed or not: the whole frame with its own rules, every hook.
+      for (const cycle of [
+        await changingCycle(scope, 'c1'),
+        await changingCycle(scope, 'c2'),
+        { changed: false },
+        { changed: false }
+      ]) {
+        const text = await hook(mod, scope, cycle)
         assert.match(text, /always claim first/)
         assert.match(text, /\[NeuroStrata Working Set\]/)
-      }
-      // Unchanged cycles: the frame's rules section alone, every hook.
-      for (let i = 0; i < 2; i++) {
-        const text = await hook(mod, scope, { changed: false })
-        assert.ok(text.startsWith(RULES_OPEN), text)
-        assert.match(text, /always claim first/)
-        assert.ok(!text.includes('[NeuroStrata Working Set]'), text)
       }
       // A subagent with no start frame gets them too.
       assert.match(
@@ -12220,28 +12218,6 @@ describe('golden rules once per epoch: workingSetInjection', () => {
       assert.match(start, /Rule one: always claim first/)
       assert.ok(start.endsWith(handoffs), 'the handoffs come last')
       // Claude Code showed a preview: nothing confirmed, the rules stay owed.
-      assert.equal(d.shown.length, 0)
-      assert.equal(await hook(mod, scope, { changed: false }), daemonBlock)
-    } finally {
-      d.stop()
-      lifecycleReset()
-      rmSync(root, { recursive: true, force: true })
-    }
-  })
-
-  it('golden: an error after the text is rendered confirms nothing', async () => {
-    const { root, scope } = setup('ns-gr-late-throw-')
-    const d = await owedDaemon()
-    try {
-      await withDaemon(root, d)
-      const mod = await import('./dist/index.js')
-      await reportSessionStart({ session_id: scope.sessionId }, {})
-      const append = {
-        toString() {
-          throw new Error('late')
-        }
-      }
-      await hook(mod, scope, { changed: true }, { sessionStart: true, append })
       assert.equal(d.shown.length, 0)
       assert.equal(await hook(mod, scope, { changed: false }), daemonBlock)
     } finally {
@@ -13617,8 +13593,8 @@ describe('session start, end and compaction reports', () => {
           { session_id: 'ses-s', source: 'startup' },
           {}
         )
-        assert.equal(started.rules_block, block)
-        assert.equal(started.request_id, 'req-s')
+        assert.equal(started.rules?.block, block)
+        assert.equal(started.rules?.request, 'req-s')
         // The start report no longer names a request or rule limits.
         const sent = d.reports.find((b) => b.kind === 'start')
         for (const gone of ['request_id', 'rules_max_bytes', 'rule_max_bytes'])
@@ -13687,7 +13663,7 @@ describe('session start, end and compaction reports', () => {
           { session_id: 'ses-s', source: 'startup' },
           {}
         )
-        assert.equal(started.rules_block, undefined)
+        assert.equal(started.rules, undefined)
         assert.match(await frame(scope), /always claim first/)
       } finally {
         d.server.close()

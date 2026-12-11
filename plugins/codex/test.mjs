@@ -731,10 +731,10 @@ test('working-set GC SessionStart UserPromptSubmit and Stop emit native shapes',
       },
       root
     ).reply
-    // An unchanged cycle with no daemon to ask: the frame's rules alone.
+    // No daemon to ask: the whole frame, rules included, on every hook.
     const again = repeat.hookSpecificOutput.additionalContext
-    assert.ok(again.startsWith('[NeuroStrata Golden Rules'), again)
-    assert.ok(!again.includes('task:task-codex-gc'), again)
+    assert.match(again, /claim before editing/)
+    assert.match(again, /task:task-codex-gc/)
 
     setStoredRule(root, 'changed codex rule')
     const prompt = runCodexReply(
