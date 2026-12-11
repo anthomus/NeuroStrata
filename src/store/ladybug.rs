@@ -27580,6 +27580,10 @@ pub static WRITES_ABANDONED: std::sync::atomic::AtomicU64 = std::sync::atomic::A
 pub static WRITE_COLLISIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Reads that gave up waiting for the store turn before an engine call began.
 pub static READ_TURNS_BUSY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Held by every test that makes a read give up busy, so the test that
+/// counts [`READ_TURNS_BUSY`] sees only its own increment.
+#[cfg(test)]
+pub(crate) static READ_TURNS_BUSY_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Serializes the process-wide write-timeout override used by tests. Without
 /// this lock one test's `NEUROSTRATA_WRITE_TIMEOUT_SECS` changes another
@@ -41631,6 +41635,9 @@ eurostrata\src\daemon.rs",
 
     #[tokio::test]
     async fn refresh_ontology_keeps_the_cached_index_when_the_store_is_busy() {
+        let _busy_count = READ_TURNS_BUSY_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("ns-ontology-busy-{}", uuid::Uuid::new_v4()));
         let store = LadybugStore::for_testing(&dir, 4).expect("open temp database");
         store.init("probe").await.expect("create the schema");
@@ -52350,6 +52357,9 @@ eurostrata\src\daemon.rs",
 
         #[tokio::test]
         async fn store_busy_is_recoverable_in_under_five_seconds() {
+            let _busy_count = READ_TURNS_BUSY_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             let (_dir, store) = fresh_store().await;
             let held = Arc::clone(&store.write_lock).lock_owned().await;
 
@@ -52376,6 +52386,9 @@ eurostrata\src\daemon.rs",
 
         #[tokio::test]
         async fn a_read_behind_a_held_turn_reports_busy_not_empty() {
+            let _busy_count = READ_TURNS_BUSY_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             let (_dir, store) = fresh_store().await;
             let held = Arc::clone(&store.write_lock).lock_owned().await;
             let busy_before = READ_TURNS_BUSY.load(Ordering::Relaxed);
@@ -52407,6 +52420,9 @@ eurostrata\src\daemon.rs",
 
         #[tokio::test]
         async fn active_generations_behind_a_held_turn_report_busy() {
+            let _busy_count = READ_TURNS_BUSY_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             let (_dir, store) = fresh_store().await;
             let held = Arc::clone(&store.write_lock).lock_owned().await;
 
@@ -52421,6 +52437,9 @@ eurostrata\src\daemon.rs",
 
         #[tokio::test]
         async fn mention_symbol_ids_behind_a_held_turn_report_busy() {
+            let _busy_count = READ_TURNS_BUSY_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             let (_dir, store) = fresh_store().await;
             let held = Arc::clone(&store.write_lock).lock_owned().await;
 
@@ -52435,6 +52454,9 @@ eurostrata\src\daemon.rs",
 
         #[tokio::test]
         async fn shape_warnings_behind_a_held_turn_report_busy() {
+            let _busy_count = READ_TURNS_BUSY_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             let (_dir, store) = fresh_store().await;
             let held = Arc::clone(&store.write_lock).lock_owned().await;
 
@@ -52480,6 +52502,9 @@ eurostrata\src\daemon.rs",
         /// cached here would silently drop every mention the caller checks.
         #[tokio::test]
         async fn mention_symbol_ids_keep_their_cache_when_a_refresh_is_busy() {
+            let _busy_count = READ_TURNS_BUSY_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             let store = retired_test_store().await;
             let id = crate::parser::ingest::generation_scoped_id("probe", 1, "src/lib.rs");
             store
@@ -52540,6 +52565,9 @@ eurostrata\src\daemon.rs",
         /// report the row as absent.
         #[tokio::test]
         async fn get_behind_a_held_turn_reports_busy_not_a_missing_row() {
+            let _busy_count = READ_TURNS_BUSY_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             let (_dir, store) = fresh_store().await;
             let held = Arc::clone(&store.write_lock).lock_owned().await;
 
@@ -52577,6 +52605,9 @@ eurostrata\src\daemon.rs",
 
         #[tokio::test]
         async fn reads_recover_once_the_turn_is_released() {
+            let _busy_count = READ_TURNS_BUSY_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             let (_dir, store) = fresh_store().await;
             let held = Arc::clone(&store.write_lock).lock_owned().await;
 
@@ -52922,6 +52953,9 @@ mod turn_holder_tests {
 
     #[tokio::test]
     async fn a_reader_behind_a_held_turn_hears_who_holds_it() {
+        let _busy_count = READ_TURNS_BUSY_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let store = holder_test_store().await;
         let held = with_store_caller(
             "mcp:neurostrata_context_plan".to_string(),
