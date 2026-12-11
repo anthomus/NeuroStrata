@@ -766,11 +766,27 @@ function setStoredRule(root, rule) {
   writeFileSync(file, JSON.stringify(session))
 }
 
+/**
+ * Points the hook runner at a port nothing listens on. Without it the runner
+ * asks the daemon at the default endpoint, and a daemon that answers decides
+ * which Golden Rules are owed (it does not read the rules in
+ * active_session.json), so a test of the frame's own rules would depend on
+ * whether one runs on the machine.
+ */
+function pinNoDaemon(root) {
+  mkdirSync(join(root, '.NeuroStrata'), { recursive: true })
+  writeFileSync(
+    join(root, '.NeuroStrata', 'neurostrata-plugin.json'),
+    JSON.stringify({ endpoint: 'http://127.0.0.1:1/mcp', requestTimeoutMs: 50 })
+  )
+}
+
 function writeOpenCodeWorkingSetParent(
   root,
   goldenRule = 'always claim first'
 ) {
   writeMarker(root, 'gc-opencode')
+  pinNoDaemon(root)
   writeFileSync(
     join(root, '.NeuroStrata', 'active_session.json'),
     JSON.stringify({
@@ -950,7 +966,7 @@ test('hook runner injects the working-set context at SessionStart', async () => 
   const root = canonicalTempDir('ns-oc-cli-start-')
   try {
     writeMarker(root, 'gc-opencode')
-    mkdirSync(join(root, '.NeuroStrata'), { recursive: true })
+    pinNoDaemon(root)
     writeFileSync(
       join(root, '.NeuroStrata', 'active_session.json'),
       JSON.stringify({
