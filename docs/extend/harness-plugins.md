@@ -115,16 +115,6 @@ On OpenCode, the delta frame and each folded stub are messages built with the ho
 
 `sessionPromptHandler` registers as `ctx.session.hook("prompt")` and the Claude runner handles `UserPromptSubmit`: `runWorkingSetPromptCycle` extracts `file:`, `symbol:`, `mem:`, and project-relative path anchors with a linear tokenizer, then applies deterministic 1-hop (`GOVERNS`/`EXTRACTED_FROM`/`CONCEPTUAL_BRIDGE`) and 2-hop (structural edge → `GOVERNS`) spreading activation before the model call. Cyclic edges terminate via a visited key; page-faulted stub neighbors are promoted through the existing ReBAC-filtered expansion callback. `sessionCompactionHandler` replaces the lossy host LLM summary with `event.result = { summary }` from `renderWorkingSetCompactionSummary`, preserving Golden Rules, active task, roots, edges, and stub restore pointers in a deterministic bounded payload. Older v1 snapshots with no `working_set.edges` load with `edges: []`.
 
-## Measuring NeuroStrata context use
-
-`scripts/measure/context_repeats.py` reads Claude Code transcripts and reports how many tokens NeuroStrata put into the context, per surface (each hook event, and each `mcp__neurostrata__*` tool reply). It also reports how much of that text the same session had already received since the last `/clear` or compaction, the tokens per tool call, the tokens in the first turn, and the tokens per session hour. Run it before and after a change to compare.
-
-```
-python -I scripts/measure/context_repeats.py 2026-12-10T00:00:00Z 2026-12-11T00:00:00Z path/to/session.jsonl
-```
-
-The first two arguments are the start and end of the window (ISO timestamps), followed by one or more transcript files. Only the main chain is counted. A line counts as repeated when it is at least 20 characters and the session already received the identical line. Tokens are estimated at 2.24 characters per token. Hook size is measured as the text itself, not `len(json.dumps(...))` as the older burn script did, so hook numbers run slightly lower than old runs (the earlier 820 tokens per tool call baseline came from the old scripts). First turn is the NeuroStrata text received before the session's first API call with usage inside the window; a window that starts mid-session measures its first in-window turn. It is summed across sessions. Per session hour is the total tokens divided by the first-to-last in-window event span of each session, idle gaps included. The table columns are `surface`, `n` (messages), `tokens`, `repeat` (tokens), `rep%`, and `tok/n`. Tests: `python -I -m unittest discover -s scripts/measure`.
-
 ## Implementing a New Harness Adapter
 
 To add a new harness adapter:
