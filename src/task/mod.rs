@@ -5259,21 +5259,41 @@ pub async fn build_task_graph_context_with_rules(
 /// instead of sent again. Golden Rules are keyed on the same whole text the
 /// session hooks record (`current_golden_rules`) and, when owed, go out whole,
 /// never as a snippet. A failed rule read (`rules_failed`) sends the context
-/// as built. Returns the context and the rows that went out; the caller
-/// records them (`record_sent`) only once the reply is certain, so a failed
-/// save never marks text as delivered. Items are keyed on the snippet the
-/// agent reads, on purpose: keying on the whole content would mark text
-/// delivered that the agent never saw.
+/// as built. Returns the context and the ledger keys of the rows that went
+/// out; the caller records them (`record_keys`) only once the reply is
+/// certain, so a failed save never marks text as delivered. Items are keyed
+/// on the snippet the agent reads, on purpose: keying on the whole content
+/// would mark text delivered that the agent never saw.
+///
+/// `full_rows` (the caller passed `include_metadata: true`) asks for every
+/// row with its metadata, which a lean reply never sent: such a reply looks
+/// for the row's [`full_row_key`], so a row an earlier lean reply or a hook
+/// already delivered still goes out in full once. It records both keys.
 fn send_owed_context(
     mut context: Value,
     golden: &[SearchResult],
     rules_failed: bool,
+    full_rows: bool,
     delivery: Option<&crate::context::send_once::Delivery<'_>>,
-) -> (Value, Vec<(String, String)>) {
-    use crate::context::send_once::split_owed;
-    let mut sent: Vec<(String, String)> = Vec::new();
+) -> (Value, Vec<String>) {
+    use crate::context::delivered::delivery_key;
+    use crate::context::send_once::split_owed_keyed;
+    let mut sent: Vec<String> = Vec::new();
     let Some(d) = delivery else {
         return (context, sent);
+    };
+    let lookup_key = |id: &str, content: &str| {
+        if full_rows {
+            full_row_key(id, content)
+        } else {
+            delivery_key(id, content)
+        }
+    };
+    let record = |sent: &mut Vec<String>, id: &str, content: &str| {
+        sent.push(delivery_key(id, content));
+        if full_rows {
+            sent.push(full_row_key(id, content));
+        }
     };
     let row_id = |r: &Value| {
         r.get("id")
@@ -5303,10 +5323,11 @@ fn send_owed_context(
     };
     if let Some(rules) = rules {
         let entries = list(&mut context, "golden_rules");
-        let (mut owed, h) = split_owed(Some(d), entries, |r| {
+        let (mut owed, h) = split_owed_keyed(Some(d), entries, |r| {
             let id = row_id(r);
             let content = rules.get(&id).cloned().unwrap_or_else(|| snippet(r));
-            (id, content)
+            let key = lookup_key(&id, &content);
+            (id, key)
         });
         for entry in owed.iter_mut() {
             let id = row_id(entry);
@@ -5314,18 +5335,24 @@ fn send_owed_context(
                 let metadata = entry.get("metadata").cloned().unwrap_or(Value::Null);
                 entry["snippet"] =
                     json!(crate::rdf::provenance::decorate_content(content, &metadata));
-                sent.push((id, content.clone()));
+                record(&mut sent, &id, content);
             } else {
-                sent.push((id, snippet(entry)));
+                record(&mut sent, &id, &snippet(entry));
             }
         }
         held = h;
         context["golden_rules"] = Value::Array(owed);
     }
     let items = list(&mut context, "items");
-    let (owed_items, h) = split_owed(Some(d), items, |r| (row_id(r), snippet(r)));
+    let (owed_items, h) = split_owed_keyed(Some(d), items, |r| {
+        let id = row_id(r);
+        let key = lookup_key(&id, &snippet(r));
+        (id, key)
+    });
     held_items.extend(h);
-    sent.extend(owed_items.iter().map(|r| (row_id(r), snippet(r))));
+    for r in &owed_items {
+        record(&mut sent, &row_id(r), &snippet(r));
+    }
     // These two lists repeat rows of `items`.
     for key in ["normative_memories", "structural_anchors"] {
         let rows = list(&mut context, key);
@@ -5343,6 +5370,16 @@ fn send_owed_context(
     }
     context["already_delivered"] = json!(held);
     (context, sent)
+}
+
+/// The ledger key of a row sent in full, with its metadata
+/// (`include_metadata: true`). A lean reply or a hook sends only the text,
+/// so a later call that asks for metadata must not find the row delivered.
+fn full_row_key(id: &str, content: &str) -> String {
+    format!(
+        "{}~meta",
+        crate::context::delivered::delivery_key(id, content)
+    )
 }
 
 /// The memory lists in `auto_retrieved_context` whose rows carry each memory's
@@ -6435,8 +6472,13 @@ pub async fn handle_task_create(
             .await;
             let delivery =
                 crate::context::send_once::delivery_from_route_args(&args, &namespace, delivered);
-            let (hits_json, sent) =
-                send_owed_context(hits_json, &golden, rules_failed, delivery.as_ref());
+            let (hits_json, sent) = send_owed_context(
+                hits_json,
+                &golden,
+                rules_failed,
+                wants_metadata(&args),
+                delivery.as_ref(),
+            );
             // Re-read the freshest row under the task claim lock so a
             // concurrent create/update cannot be overwritten mid-context-build.
             let claim_mutex = claim_lock(&id);
@@ -6459,7 +6501,7 @@ pub async fn handle_task_create(
                 );
             }
             // The reply below always goes out, so what it carries counts as sent.
-            crate::context::send_once::record_sent(delivery.as_ref(), &sent);
+            crate::context::send_once::record_keys(delivery.as_ref(), &sent);
             let hits_json = if wants_metadata(&args) {
                 hits_json
             } else {
@@ -7573,7 +7615,13 @@ pub async fn handle_task_claim(
     .await;
     let delivery =
         crate::context::send_once::delivery_from_route_args(&args, &namespace, delivered);
-    let (hits_json, sent) = send_owed_context(hits_json, &golden, rules_failed, delivery.as_ref());
+    let (hits_json, sent) = send_owed_context(
+        hits_json,
+        &golden,
+        rules_failed,
+        wants_metadata(&args),
+        delivery.as_ref(),
+    );
     {
         let obj = task_obj_mut(&mut task.payload);
         obj.insert(
@@ -7689,7 +7737,7 @@ pub async fn handle_task_claim(
     // what it carries. Recorded no earlier: a call that timed out on the work
     // above would leave rules marked sent that no one read, and the repeat
     // claim that follows carries no context.
-    crate::context::send_once::record_sent(delivery.as_ref(), &sent);
+    crate::context::send_once::record_keys(delivery.as_ref(), &sent);
     text
 }
 
@@ -32126,6 +32174,57 @@ exit 0
                     "{key}: {ctx}"
                 );
             }
+        }
+
+        /// A lean create sends only snippets, so a claim in the same session
+        /// that asks for metadata still gets every row in full, Golden Rules
+        /// included. Once full rows went out, a later full reply names them.
+        #[tokio::test]
+        async fn a_claim_with_metadata_after_a_lean_create_sends_full_rows() {
+            let store = temp_store().await;
+            so_seed(&store, "rule-1", "rule", &so_rule_text("v1"), true).await;
+            so_seed(
+                &store,
+                "fact-1",
+                "fact",
+                "send once fixture work detail",
+                false,
+            )
+            .await;
+            let ledger = crate::context::delivered::DeliveredLedger::default();
+            let created = so_create(&store, &ledger, json!({"session_id": "s1"})).await;
+            let lean = &created["auto_retrieved_context"];
+            assert!(
+                so_ids(lean, "items").contains(&"fact-1".to_string()),
+                "{lean}"
+            );
+            let id = created["id"].as_str().unwrap().to_string();
+            let reply = so_claim(
+                &store,
+                &ledger,
+                &id,
+                json!({"session_id": "s1", "include_metadata": true}),
+            )
+            .await;
+            let ctx = &reply["auto_retrieved_context"];
+            assert!(so_held(ctx).is_empty(), "{ctx}");
+            for (key, want) in [("items", "fact-1"), ("golden_rules", "rule-1")] {
+                let row = ctx[key]
+                    .as_array()
+                    .and_then(|rows| rows.iter().find(|r| r["id"] == want))
+                    .unwrap_or_else(|| panic!("{want} missing from {key}: {ctx}"));
+                assert!(row.get("metadata").is_some(), "{key}: {ctx}");
+            }
+            // Full rows went out: a second full reply names them by id.
+            let full = so_create(
+                &store,
+                &ledger,
+                json!({"session_id": "s1", "include_metadata": true}),
+            )
+            .await;
+            let ctx = &full["auto_retrieved_context"];
+            assert!(so_held(ctx).contains(&"fact-1".to_string()), "{ctx}");
+            assert!(so_held(ctx).contains(&"rule-1".to_string()), "{ctx}");
         }
 
         #[tokio::test]
