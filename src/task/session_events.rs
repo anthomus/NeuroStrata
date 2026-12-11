@@ -77,8 +77,9 @@ pub struct SessionEvent {
     /// Names the Golden Rules a start reply sends, so the plugin can settle
     /// them once it showed them (see [`attach_golden_rules`]).
     pub request_id: Option<String>,
-    /// The bytes of rule text the start frame has room for.
-    pub rules_max_bytes: Option<usize>,
+    /// The limits the start frame renders rules with: its rules block
+    /// (`rules_max_bytes`) and each rule's shown text (`rule_max_bytes`).
+    pub rules_fit: Option<crate::context::owed::RuleFit>,
 }
 
 impl SessionEvent {
@@ -106,7 +107,7 @@ impl SessionEvent {
             excerpt: text("excerpt"),
             agent_id: text("agent_id"),
             request_id: text("request_id"),
-            rules_max_bytes: crate::context::owed::max_bytes_arg(v, "rules_max_bytes"),
+            rules_fit: crate::context::owed::rule_fit_arg(v, "rules_max_bytes"),
         }
     }
 }
@@ -153,8 +154,9 @@ pub fn begin_recall_epoch(
 /// Adds the Golden Rules this session is owed to the reply of a start
 /// report. Call it after [`begin_recall_epoch`], so a report that emptied
 /// the context owes them again while a resume owes only what it has not been
-/// shown. The reply gains `golden_rules: [{id, content}]` (whole, never cut,
-/// as many as fit `rules_max_bytes`), `already_delivered: [id]` and
+/// shown. The reply gains `golden_rules: [{id, content}]` (the whole text,
+/// as many as fit the frame's limits as the plugin renders them, see
+/// [`crate::context::owed::RuleFit`]), `already_delivered: [id]` and
 /// `left_out: [id]` (owed, for the next hook). They are recorded under the
 /// report's `request_id` and count only once the plugin settles it, after
 /// its start frame showed them; a report without one records nothing. A
@@ -194,7 +196,7 @@ pub async fn attach_golden_rules(
         args["request_id"] = json!(request);
     }
     let delivery = rules_delivery_from_args(&args, &namespace, ledger);
-    let out = deliver_rules(delivery.as_ref(), rules, ev.rules_max_bytes);
+    let out = deliver_rules(delivery.as_ref(), rules, ev.rules_fit);
     reply["golden_rules"] = json!(out.golden_rules);
     reply["already_delivered"] = json!(out.already_delivered);
     reply["left_out"] = json!(out.left_out);

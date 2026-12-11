@@ -1,8 +1,10 @@
 //! Which Golden Rules a session (and agent) still owes its context, from the
 //! daemon's own current rules. Session start (`attach_golden_rules`) and the
 //! tool hooks' `/context/owed` both go through [`current_golden_rules`] and
-//! [`deliver_rules`], so both key the same text and a rule reworded
-//! mid-session reaches every live scope whole, once.
+//! [`deliver_rules`], so both key the same whole text and a rule reworded
+//! mid-session reaches every live scope once. Both fit what they send to
+//! the limits the plugin renders with ([`RuleFit`]): a hook shows each rule
+//! cut, its id the pointer to the whole text.
 //!
 //! A rule counts as delivered only once the plugin showed it: both routes
 //! record what they send under the caller's `request_id` as unshown
@@ -28,7 +30,7 @@ pub const GOLDEN_RULES_TTL: Duration = Duration::from_secs(60);
 type Rules = Vec<(String, String)>;
 
 /// What a rule line costs in a hook reply beyond its id and text: the
-/// plugin renders each as `  - {id} | {content}\n`.
+/// plugin renders each as `  - {id} | {text}\n`.
 const RULE_LINE_OVERHEAD: usize = 8;
 
 /// One namespace's cached rules: when they were read, and the ticket of the
@@ -124,22 +126,81 @@ pub async fn current_golden_rules(
         .await
 }
 
-/// The rules a reply sends now, sent whole: as many of `owed` as fit in
-/// `max_bytes` (each costs its id, its text and the line around them), in
-/// order, skipping one that does not fit for a later one that does. The
-/// first rule always goes, even alone over the budget: a rule is never cut,
-/// and one left out of every reply would never arrive. Returns the rules
-/// sent and the ids left owed for a later reply.
-fn fit_rules(owed: Rules, max_bytes: Option<usize>) -> (Rules, Vec<String>) {
-    let Some(max) = max_bytes else {
+/// The limits a hook renders Golden Rules with, as the plugin names them in
+/// its request: the bytes its rules block has for rule lines (`block`), and
+/// the bytes of each rule's text it shows (`per_rule`; the rest is cut, and
+/// the line's id points to the whole text). The daemon fits rules to the
+/// plugin's own limits, so what it records is what the hook shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RuleFit {
+    pub block: usize,
+    pub per_rule: Option<usize>,
+}
+
+/// The limits a body names: `block_key` for the block, `rule_max_bytes` for
+/// each rule. None without a block limit (every owed rule is sent).
+pub fn rule_fit_arg(body: &Value, block_key: &str) -> Option<RuleFit> {
+    max_bytes_arg(body, block_key).map(|block| RuleFit {
+        block,
+        per_rule: max_bytes_arg(body, "rule_max_bytes"),
+    })
+}
+
+/// The whitespace JavaScript's `String.prototype.trim` removes: Unicode
+/// White_Space without U+0085, plus U+FEFF.
+fn js_trim(text: &str) -> &str {
+    text.trim_matches(|c: char| (c.is_whitespace() && c != '\u{85}') || c == '\u{feff}')
+}
+
+/// The bytes of `text` once the plugin escaped it: it writes each `%`, `[`
+/// and `]` as a three-byte `%XX`, so rule text cannot forge a frame line.
+fn escaped_len(text: &str) -> usize {
+    text.len()
+        + 2 * text
+            .bytes()
+            .filter(|b| matches!(b, b'%' | b'[' | b']'))
+            .count()
+}
+
+/// The bytes of one rule's line as the plugin renders it in a hook's rules
+/// block: the text with CRLF made LF and trimmed, cut to `per_rule` bytes on
+/// a character boundary, then the id and the text escaped. This is the cost
+/// side of the plugin's rule line (`wsRuleLine` in plugins/core); a test
+/// there checks that a rendered block never passes the limit it asked for.
+fn rule_line_bytes(id: &str, content: &str, per_rule: Option<usize>) -> usize {
+    let normalized = content.replace("\r\n", "\n");
+    let text = js_trim(&normalized);
+    let shown = match per_rule {
+        Some(max) if text.len() > max => {
+            let mut end = 0;
+            for (at, c) in text.char_indices() {
+                if at + c.len_utf8() > max {
+                    break;
+                }
+                end = at + c.len_utf8();
+            }
+            &text[..end]
+        }
+        _ => text,
+    };
+    RULE_LINE_OVERHEAD + escaped_len(id) + escaped_len(shown)
+}
+
+/// The rules a reply sends now: as many of `owed` as fit the plugin's `fit`,
+/// each costing its line as the hook renders it, in order, skipping one that
+/// does not fit for a later one that does. A rule that does not fit is not
+/// sent: it stays owed, its id returned for a later reply. Without `fit`
+/// every owed rule is sent.
+fn fit_rules(owed: Rules, fit: Option<RuleFit>) -> (Rules, Vec<String>) {
+    let Some(fit) = fit else {
         return (owed, Vec::new());
     };
     let mut used = 0usize;
     let mut sent = Rules::new();
     let mut left_out = Vec::new();
     for (id, content) in owed {
-        let cost = id.len() + content.len() + RULE_LINE_OVERHEAD;
-        if sent.is_empty() || used + cost <= max {
+        let cost = rule_line_bytes(&id, &content, fit.per_rule);
+        if used + cost <= fit.block {
             used += cost;
             sent.push((id, content));
         } else {
@@ -149,9 +210,10 @@ fn fit_rules(owed: Rules, max_bytes: Option<usize>) -> (Rules, Vec<String>) {
     (sent, left_out)
 }
 
-/// The rules a reply carries: `golden_rules` (`[{id, content}]`, whole),
+/// The rules a reply carries: `golden_rules` (`[{id, content}]`, the whole
+/// text; the hook shows each cut to the plugin's per-rule limit),
 /// `already_delivered` (ids the scope holds) and `left_out` (ids still owed
-/// that did not fit `max_bytes`; the next reply sends them).
+/// that did not fit; the next reply sends them).
 pub struct RuleReply {
     pub golden_rules: Vec<Value>,
     pub already_delivered: Vec<String>,
@@ -159,15 +221,11 @@ pub struct RuleReply {
 }
 
 /// Splits `rules` into those the delivery's scope is owed and the ids it
-/// holds, keeps the owed ones that fit `max_bytes`, and records those as
-/// sent. Without a delivery every rule is owed and nothing is recorded.
-pub fn deliver_rules(
-    delivery: Option<&Delivery>,
-    rules: Rules,
-    max_bytes: Option<usize>,
-) -> RuleReply {
+/// holds, keeps the owed ones that fit `fit`, and records those as sent.
+/// Without a delivery every rule is owed and nothing is recorded.
+pub fn deliver_rules(delivery: Option<&Delivery>, rules: Rules, fit: Option<RuleFit>) -> RuleReply {
     let (owed, held) = split_owed(delivery, rules, |r| r.clone());
-    let (sent, left_out) = fit_rules(owed, max_bytes);
+    let (sent, left_out) = fit_rules(owed, fit);
     record_sent(delivery, &sent);
     RuleReply {
         golden_rules: sent
@@ -186,8 +244,9 @@ pub fn max_bytes_arg(body: &Value, key: &str) -> Option<usize> {
         .and_then(|n| usize::try_from(n).ok())
 }
 
-/// `{namespace, session_id, agent_id?, request_id, settled?, max_bytes?}`
-/// in; the reply of `/context/owed` out: `{golden_rules: [{id, content}],
+/// `{namespace, session_id, agent_id?, request_id, settled?, max_bytes?,
+/// rule_max_bytes?}` in (`max_bytes` and `rule_max_bytes` are the plugin's
+/// rules-block and per-rule limits, see [`RuleFit`]); the reply of `/context/owed` out: `{golden_rules: [{id, content}],
 /// already_delivered: [id], left_out: [id], epoch}`. `namespace` is the
 /// resolved one and `rules` its current rules. What goes out counts once the
 /// plugin settles `request_id`. `Err` is a body that names no tracked
@@ -200,7 +259,7 @@ pub fn owed_reply(
 ) -> Result<Value, String> {
     let delivery = rules_delivery_from_args(body, namespace, ledger)
         .ok_or("a tracked session_id is required")?;
-    let reply = deliver_rules(Some(&delivery), rules, max_bytes_arg(body, "max_bytes"));
+    let reply = deliver_rules(Some(&delivery), rules, rule_fit_arg(body, "max_bytes"));
     Ok(json!({
         "golden_rules": reply.golden_rules,
         "already_delivered": reply.already_delivered,
@@ -320,9 +379,9 @@ mod tests {
         assert_eq!(ids(&again, "golden_rules"), vec!["a"]);
     }
 
-    /// Rules go out whole within `max_bytes`; the rest stay owed, named in
+    /// Rules go out within the plugin's block; the rest stay owed, named in
     /// `left_out`, and the next reply sends them. Only what was sent is
-    /// recorded. A single rule over the budget still goes, alone.
+    /// recorded. A rule that does not fit is not sent, not even alone.
     #[test]
     fn owed_splits_an_oversize_rule_set_across_replies() {
         let ledger = DeliveredLedger::new(8);
@@ -344,12 +403,37 @@ mod tests {
         let mut tiny = body("s2", None, "r1");
         tiny["max_bytes"] = json!(10);
         let reply = owed_reply(&tiny, "ns", rows, &ledger).unwrap();
+        assert!(ids(&reply, "golden_rules").is_empty(), "{reply}");
+        assert_eq!(reply["left_out"], json!(["a", "b", "c"]));
+    }
+
+    /// The fit counts each rule as the hook shows it: cut to the plugin's
+    /// per-rule bytes, and with `%`, `[` and `]` escaped to three bytes.
+    #[test]
+    fn owed_fits_rules_as_the_hook_renders_them() {
+        // Cut: a 3,000-byte rule costs its first 512 bytes plus the line.
         assert_eq!(
-            ids(&reply, "golden_rules"),
-            vec!["a"],
-            "never cut, never none"
+            rule_line_bytes("r", &"x".repeat(3000), Some(512)),
+            8 + 1 + 512
         );
+        assert_eq!(rule_line_bytes("r", &"x".repeat(3000), None), 8 + 1 + 3000);
+        // Trimmed and CRLF made LF before the cut, as the plugin does.
+        assert_eq!(rule_line_bytes("r", "\u{feff} a\r\nb \n", None), 8 + 1 + 3);
+        // A multi-byte character is never split by the cut.
+        assert_eq!(rule_line_bytes("r", "aé", Some(2)), 8 + 1 + 1);
+        // Escaped: each % [ ] costs three bytes, in the id and the text.
+        assert_eq!(rule_line_bytes("[r]", "100% [x]", None), 8 + 7 + 14);
+        let ledger = DeliveredLedger::new(8);
+        let marks = "%[]".repeat(170);
+        let rows = rules(&[("a", &marks), ("b", &marks), ("c", &marks)]);
+        let mut fit = body("s1", None, "r1");
+        fit["max_bytes"] = json!(2000);
+        fit["rule_max_bytes"] = json!(512);
+        let reply = owed_reply(&fit, "ns", rows, &ledger).unwrap();
+        // Each line is 8 + 1 + 510 * 3 = 1,539 bytes: one fits in 2,000.
+        assert_eq!(ids(&reply, "golden_rules"), vec!["a"], "{reply}");
         assert_eq!(reply["left_out"], json!(["b", "c"]));
+        assert_eq!(reply["golden_rules"][0]["content"], json!(marks), "whole");
     }
 
     #[test]

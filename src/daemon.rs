@@ -3137,8 +3137,8 @@ async fn handle_http_session_event(
 }
 
 /// A tool hook asks which Golden Rules its session (and agent) is still owed
-/// (see `context::owed`): the namespace's current rules, whole, those the
-/// scope has not been shown, within the body's `max_bytes`. What it sends
+/// (see `context::owed`): the namespace's current rules that the scope has
+/// not been shown, fitted to the body's `max_bytes` and `rule_max_bytes`. What it sends
 /// counts once the plugin settles the body's `request_id`. A body without a
 /// tracked session is a 400, a failed store read a 503; either way the
 /// plugin sends the frame's own rules.
