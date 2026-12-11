@@ -16398,8 +16398,18 @@ mod tests {
             handle_guard_validate(args, dyn_store, Arc::new(StubEmbedder), recording_bus().0).await;
         release.await.expect("release task");
 
+        // The idle call is allowed, so matching it means the busy call was
+        // allowed too, not that both rejected for some other reason.
+        let idle_bucket = guard_bucket(&idle);
+        assert!(
+            !matches!(
+                idle_bucket.as_str(),
+                "DeterministicReject" | "SandboxReject"
+            ),
+            "the idle call must be allowed: {idle}"
+        );
         assert!(!reply.contains("busy"), "{reply}");
-        assert_eq!(guard_bucket(&reply), guard_bucket(&idle), "{reply}");
+        assert_eq!(guard_bucket(&reply), idle_bucket, "{reply}");
     }
 
     /// A store that stays busy past the retries still rejects the mutating
