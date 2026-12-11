@@ -342,14 +342,16 @@ async fn _with_watch(
                     },
                     {
                         "name": "neurostrata_get_snapshot",
-                        "description": "Get a pre-computed cognitive snapshot of the most important active rules, facts, procedures, and tasks for a project (whether a pure conversational knowledge base, domain ontology, document workspace, or codebase). Use this immediately upon starting a new task to ground yourself in the project's knowledge and constraints before acting.",
+                        "description": "Get a pre-computed cognitive snapshot of the most important active rules, facts, procedures, and tasks for a project (whether a pure conversational knowledge base, domain ontology, document workspace, or codebase). Use this immediately upon starting a new task to ground yourself in the project's knowledge and constraints before acting. The Golden Rules in the text are whole on every call. With session_id (and agent_id for a subagent), a frequently used memory this session's context already holds whole is left out of the memories array, and a final line `Already in this context: <ids>` names it; neurostrata_get_memory returns one whole.",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
                                 "namespace": { "type": "string", "description": "The exact project name (e.g., 'NeuroStrata') or 'global'." },
                                 "domain": { "type": ["string", "array"], "items": { "type": "string" }, "description": "Optional domain slug(s) to surface in the domain strap, regardless of access_count." },
                                 "project_root": { "type": "string", "description": "Optional absolute path to the project root. Used for git-hook hygiene and cached in the registry row." },
-                                "session_id": { "type": "string", "description": "Optional caller session id. When provided, active-task selection prefers this session's own claim before worktree fallback." },
+                                "session_id": { "type": "string", "description": "Optional caller session id. Active-task selection prefers this session's own claim before worktree fallback, and the frequently used memories this session's context already holds whole since its last start, clear or compact are left out (see the description). Without it, everything is sent." },
+                                "agent_id": { "type": "string", "description": "A subagent's id; a subagent has its own context, so its first snapshot carries everything." },
+                                "stateless": { "type": "boolean", "description": "session_id only picks the active task; nothing is left out or recorded as delivered." },
                                 "include_archived": { "type": "boolean", "description": "Include archived/tombstoned rows in the snapshot (audit escape hatch)." },
                                 "query": { "type": "string", "description": "Optional query string. When provided, procedures whose trigger matches the query are surfaced." },
                                 "task_id": { "type": "string", "description": "Optional task id. When provided, procedures whose trigger matches the task are surfaced." }
@@ -612,7 +614,7 @@ async fn _with_watch(
                     },
                     {
                         "name": "neurostrata_task_create",
-                        "description": "Create a tracked unit of work. Zero-Action Start: no file edits before a task exists and is claimed by this session. Task recognition: a statement of future/deferred work (TODO:, FIXME:, 'we should also', 'later we need to', 'remaining work:', 'defer'/'deferred') is a task, not a note — capture it here instead of letting it evaporate.",
+                        "description": "Create a tracked unit of work. Zero-Action Start: no file edits before a task exists and is claimed by this session. Task recognition: a statement of future/deferred work (TODO:, FIXME:, 'we should also', 'later we need to', 'remaining work:', 'defer'/'deferred') is a task, not a note — capture it here instead of letting it evaporate. With session_id (and agent_id for a subagent), auto_retrieved_context leaves out the memories this session's context already holds since its last start, clear or compact (a Golden Rule whole; any other memory as the shortened snippet a claim or create sends): their ids are in auto_retrieved_context.already_delivered, and neurostrata_get_memory returns one whole. Golden Rules are always sent whole. subagent_prompt_injection is always complete, its Golden Rules whole.",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
@@ -626,6 +628,9 @@ async fn _with_watch(
                                 "blocked_by": { "type": "array", "items": { "type": "string" }, "description": "Ids of tasks this one waits on; a ready task has none unfinished." },
                                 "user_id": { "type": "string", "description": "Optional user identifier for audit receipts." },
                                 "agent_name": { "type": "string", "description": "Optional agent identifier for audit receipts." },
+                                "session_id": { "type": "string", "description": "The caller's session. The reply leaves out memories this session's context already holds (ids in auto_retrieved_context.already_delivered): a Golden Rule it got whole, another memory the snippet it got. It records what it sends now. Without it, everything is sent." },
+                                "agent_id": { "type": "string", "description": "A subagent's id; a subagent has its own context, so its own delivered set." },
+                                "stateless": { "type": "boolean", "description": "session_id only credits the lookup; nothing is left out or recorded as delivered." },
                                 "include_metadata": { "type": "boolean", "description": "Defaults to false: each memory in auto_retrieved_context is one short row (id, memory_type, location, snippet, banners, a code row's symbol string, and a rule or fact's refs entries that name a symbol, as {file, symbol} objects as in the memory's metadata). Pass true to get every memory's full row with its metadata. subagent_prompt_injection is the same either way." },
                             },
                             "required": ["namespace", "title"]
@@ -633,7 +638,7 @@ async fn _with_watch(
                     },
                     {
                         "name": "neurostrata_task_claim",
-                        "description": "Claim a task for this session (open -> in_progress). Refused while another live session holds it; a stale claim (no call from its holder for 60 minutes; for a claim made before claims were recorded, no task update for 60 minutes) is released and taken over. takeover: true with a reason and holder_session_id (the holding session, as the refusal names it) takes a live claim at once: use it only when the owner says the holding session is gone. A subagent of the holding session counts as the holder. A successful claim's reply (a refusal is an error and carries neither) lists the memories tied to the task in task_decisions and recent ruling notes from related tasks in related_rulings, as task_get does.",
+                        "description": "Claim a task for this session (open -> in_progress). Refused while another live session holds it; a stale claim (no call from its holder for 60 minutes; for a claim made before claims were recorded, no task update for 60 minutes) is released and taken over. takeover: true with a reason and holder_session_id (the holding session, as the refusal names it) takes a live claim at once: use it only when the owner says the holding session is gone. A subagent of the holding session counts as the holder. With session_id (and agent_id for a subagent), auto_retrieved_context leaves out the memories this session's context already holds since its last start, clear or compact (a Golden Rule whole; any other memory as the shortened snippet a claim or create sends): their ids are in auto_retrieved_context.already_delivered, and neurostrata_get_memory returns one whole. Golden Rules are always sent whole. subagent_prompt_injection is always complete, its Golden Rules whole. A successful claim's reply (a refusal is an error and carries neither) lists the memories tied to the task in task_decisions and recent ruling notes from related tasks in related_rulings, as task_get does.",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
@@ -649,6 +654,7 @@ async fn _with_watch(
                                 "branch": { "type": "string", "description": "Optional caller git branch for strict push-gate scoping." },
                                 "project_root": { "type": "string", "description": "Optional caller project root path used to capture worktree and branch scope." },
                                 "event_id": { "type": "string", "description": "Optional idempotency event ID for the claim receipt." },
+                                "stateless": { "type": "boolean", "description": "session_id only identifies the holder; nothing is left out of auto_retrieved_context or recorded as delivered." },
                                 "include_metadata": { "type": "boolean", "description": "Defaults to false: each memory in auto_retrieved_context is one short row (id, memory_type, location, snippet, banners, a code row's symbol string, and a rule or fact's refs entries that name a symbol, as {file, symbol} objects as in the memory's metadata). Pass true to get every memory's full row with its metadata. subagent_prompt_injection is the same either way. A repeat claim by the session that already holds the task returns no context." },
                             },
                             "required": ["id", "namespace", "assignee", "session_id"]
@@ -678,13 +684,16 @@ async fn _with_watch(
                     },
                     {
                         "name": "neurostrata_task_get",
-                        "description": "Read one task without claiming it: status, holder (assignee, session_id), branch, worktree, blockers and its latest notes, plus history_count, and task_decisions: the live rules and facts whose waits_on or extracted_from names the task, whole, and related_rulings: notes the ruling detector flags from other tasks sharing a non-blank label or a parent with this one (or its parent or children), retired and archived tasks skipped, last 14 days (a note stamped more than 5 minutes in the future is skipped), newest first, at most 5, each whole with task_id, title, task_status (a done task's ruling is kept and marked done) and at. include_history: true returns every note. Use it to check a task another session holds, a finished task, or a blocker; a claim is a write and cannot stand in for a read.",
+                        "description": "Read one task without claiming it: status, holder (assignee, session_id), branch, worktree, blockers and its latest notes, plus history_count, and task_decisions: the live rules and facts whose waits_on or extracted_from names the task, whole, and related_rulings: notes the ruling detector flags from other tasks sharing a non-blank label or a parent with this one (or its parent or children), retired and archived tasks skipped, last 14 days (a note stamped more than 5 minutes in the future is skipped), newest first, at most 5, each whole with task_id, title, task_status (a done task's ruling is kept and marked done) and at. With session_id (and agent_id for a subagent), a ruling this session's context already holds whole since its last start, clear or compact is left out of related_rulings and named in related_rulings_already_delivered as {task_id, at}; read it back with neurostrata_task_get on that task_id and include_history: true. include_history: true returns every note. Use it to check a task another session holds, a finished task, or a blocker; a claim is a write and cannot stand in for a read.",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
                                 "id": { "type": "string", "description": "The task id, e.g. 'myproj-x7q2'." },
                                 "namespace": { "type": "string", "description": "The exact project name." },
-                                "include_history": { "type": "boolean", "description": "Return every note in the task's history instead of the latest five." }
+                                "include_history": { "type": "boolean", "description": "Return every note in the task's history instead of the latest five." },
+                                "session_id": { "type": "string", "description": "The caller's session. related_rulings leaves out rulings this session's context already holds whole (named in related_rulings_already_delivered) and records what it sends whole now. Without it, every ruling is sent." },
+                                "agent_id": { "type": "string", "description": "A subagent's id; a subagent has its own context, so its own delivered set." },
+                                "stateless": { "type": "boolean", "description": "session_id only identifies the caller; no ruling is left out or recorded as delivered." }
                             },
                             "required": ["id", "namespace"]
                         }
@@ -702,7 +711,7 @@ async fn _with_watch(
                                 "include_done": { "type": "boolean", "description": "Include finished tasks in the unfiltered listing." },
                                 "include_retired": { "type": "boolean", "description": "Include retired rows (superseded or expired) in the listing. They come back labelled retired: true -- history, not work." },
                                 "include_history": { "type": "boolean", "description": "Return each task's full note history instead of history_count. Defaults to false." },
-                                "include_prompt_injection": { "type": "boolean", "description": "Defaults to true: each in_progress row carries subagent_prompt_injection, rebuilt from current memories with one search per task. Pass false when only the rows are needed (which task is active); the listing then runs no search." }
+                                "include_prompt_injection": { "type": "boolean", "description": "Defaults to false: the rows only, with no search. Pass true to have each in_progress row carry subagent_prompt_injection, rebuilt from current memories with one search per task: the way to get a claimed task's brief again (a new subagent, or after a compaction), since a repeat claim and task_get do not return it." }
                             },
                             "required": ["namespace"]
                         }
@@ -1769,7 +1778,13 @@ async fn _with_watch(
                             result_text = handle_get_memory(arguments, store.clone()).await;
                         }
                         "neurostrata_get_snapshot" => {
-                            match handle_get_snapshot(arguments, store.clone()).await {
+                            match handle_get_snapshot_delivered(
+                                arguments,
+                                store.clone(),
+                                &delivered,
+                            )
+                            .await
+                            {
                                 Ok(text) => result_text = text,
                                 Err(msg) => {
                                     // Encoding failures must be JSON-RPC errors with
@@ -1895,12 +1910,17 @@ async fn _with_watch(
                                 arguments,
                                 emb.clone(),
                                 store.clone(),
+                                &delivered,
                             )
                             .await;
                         }
                         "neurostrata_task_claim" => {
-                            result_text =
-                                crate::task::handle_task_claim(arguments, store.clone()).await;
+                            result_text = crate::task::handle_task_claim(
+                                arguments,
+                                store.clone(),
+                                &delivered,
+                            )
+                            .await;
                         }
                         "neurostrata_task_update" => {
                             result_text = crate::task::handle_task_update(
@@ -1912,7 +1932,8 @@ async fn _with_watch(
                         }
                         "neurostrata_task_get" => {
                             result_text =
-                                crate::task::handle_task_get(arguments, store.clone()).await;
+                                crate::task::handle_task_get(arguments, store.clone(), &delivered)
+                                    .await;
                         }
                         "neurostrata_task_list" => {
                             result_text =
@@ -3215,9 +3236,18 @@ async fn file_touch_plan(
     store: &Arc<dyn VectorStore>,
     delivered: &crate::context::delivered::DeliveredLedger,
 ) -> String {
-    use crate::context::delivered::{delivery_key, EpochStart, SessionScope};
+    use crate::context::delivered::delivery_key;
+    use crate::context::send_once::{delivery_from_args, record_sent, split_owed};
     use crate::graph_read::memories_for_file::{
         not_shown_entry, split_whole_within, DEFAULT_LIMIT, DEFAULT_MEMORY_TYPES,
+    };
+    // The id and the text the agent reads: what the ledger keys on, for the
+    // split, the delivery_key field and the record alike.
+    let row_key = |row: &Value| {
+        (
+            row["id"].as_str().unwrap_or_default().to_string(),
+            row["content"].as_str().unwrap_or_default().to_string(),
+        )
     };
     let refuse = |error: String| serde_json::json!({"ok": false, "error": error}).to_string();
     let namespace = arguments
@@ -3231,18 +3261,12 @@ async fn file_touch_plan(
     // reads, and is remembered as, the stored one.
     let resolved_namespace = resolve_namespace(store, namespace).await;
     let namespace = resolved_namespace.as_str();
-    let text_arg = |key: &str| {
-        arguments
-            .get(key)
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-    };
+    let text_arg = |key: &str| crate::context::send_once::text_arg(arguments, key);
     let pending = arguments.get("pending").and_then(Value::as_bool) == Some(true);
-    let request = text_arg("request_id");
     // A pending touch holds its memories back from other touches; without a
     // request id nothing could ever settle or give it back, so it would
     // silently become a settled record (#702). Refuse instead.
-    if pending && request.is_none() {
+    if pending && text_arg("request_id").is_none() {
         return refuse(
             "pending requires request_id: a pending touch holds its memories back, and only a request id lets them be settled or given back"
                 .to_string(),
@@ -3250,33 +3274,7 @@ async fn file_touch_plan(
     }
     // A stateless call names its session only to credit the lookup: the
     // ledger is neither read nor written.
-    let stateless = arguments.get("stateless").and_then(Value::as_bool) == Some(true);
-    let scope = text_arg("session_id")
-        .filter(|_| !stateless)
-        .map(|session_id| SessionScope::new(namespace, session_id, text_arg("agent_id")));
-    let mut epoch = None;
-    if let Some(scope) = &scope {
-        // One request, or several: give-backs that failed earlier are
-        // resent together with the next call.
-        let given_back: Vec<&str> = match arguments.get("forget_request") {
-            Some(Value::String(r)) => vec![r.as_str()],
-            Some(Value::Array(rs)) => rs.iter().filter_map(Value::as_str).collect(),
-            _ => Vec::new(),
-        };
-        for request in given_back.into_iter().filter(|r| !r.is_empty()) {
-            delivered.forget_request(scope, request);
-        }
-        // Pending calls the guard allowed: their keys now count.
-        if let Some(Value::Array(settled)) = arguments.get("settled") {
-            for request in settled.iter().filter_map(Value::as_str) {
-                delivered.settle(scope, request);
-            }
-        }
-        // A new epoch begins with the session's lifecycle report
-        // (POST /session/event); here the epoch is kept, or a session's
-        // first one opened.
-        epoch = Some(delivered.begin_epoch(scope, EpochStart::Resume));
-    }
+    let delivery = delivery_from_args(arguments, namespace, delivered);
     let mut paths: Vec<&str> = Vec::new();
     for path in arguments
         .get("files")
@@ -3353,21 +3351,19 @@ async fn file_touch_plan(
                     text_arg("session_id"),
                 )
                 .await;
-                for hit in &retrieval.hits {
-                    // Keyed on the text the agent reads, so a banner added
-                    // later (deprecated) sends the memory again.
-                    let mut row = presented_memory_value(hit);
-                    let key =
-                        delivery_key(&hit.id, row["content"].as_str().unwrap_or(&hit.content));
-                    if scope
-                        .as_ref()
-                        .is_some_and(|scope| delivered.is_delivered(scope, &key))
-                    {
-                        if !already_delivered.contains(&hit.id) {
-                            already_delivered.push(hit.id.clone());
-                        }
-                        continue;
+                // Keyed on the text the agent reads, so a banner added
+                // later (deprecated) sends the memory again.
+                let presented: Vec<Value> =
+                    retrieval.hits.iter().map(presented_memory_value).collect();
+                let (owed, held) = split_owed(delivery.as_ref(), presented, row_key);
+                for id in held {
+                    if !already_delivered.contains(&id) {
+                        already_delivered.push(id);
                     }
+                }
+                for mut row in owed {
+                    let (id, content) = row_key(&row);
+                    let key = delivery_key(&id, &content);
                     row["delivery_key"] = serde_json::json!(key);
                     rows.push(row);
                 }
@@ -3433,9 +3429,9 @@ async fn file_touch_plan(
     // alone exceed it: a rule the agent cannot see must still be named.
     let (whole, pointers) = split_whole_within(dealt, budget);
     let file_of = |row: &Value| owner[row["id"].as_str().unwrap_or_default()];
-    let mut sent: Vec<String> = Vec::new();
+    let mut sent: Vec<(String, String)> = Vec::new();
     for row in whole {
-        sent.extend(row["delivery_key"].as_str().map(String::from));
+        sent.push(row_key(&row));
         let entry = &mut files[file_of(&row)];
         if let Some(memories) = entry["memories"].as_array_mut() {
             memories.push(row);
@@ -3466,13 +3462,12 @@ async fn file_touch_plan(
             reply["overflow"] = serde_json::json!(cut);
         }
     }
-    if let (Some(scope), Some(epoch)) = (&scope, epoch) {
-        // A caller that gives up waiting names this request in
-        // forget_request, so a reply that never arrived is not recorded.
-        // A call the guard may still deny (pending) holds its keys back
-        // from suppressing other calls until it is settled; it always has
-        // a request id (checked above).
-        delivered.record(scope, Some(epoch), request, pending, &sent);
+    // A caller that gives up waiting names this request in forget_request,
+    // so a reply that never arrived is not recorded. A call the guard may
+    // still deny (pending) holds its keys back from suppressing other calls
+    // until it is settled; it always has a request id (checked above).
+    record_sent(delivery.as_ref(), &sent);
+    if delivery.is_some() {
         reply["already_delivered"] = serde_json::json!(already_delivered);
     }
     reply.to_string()
@@ -7294,13 +7289,42 @@ async fn handle_get_snapshot(
     arguments: Value,
     store: Arc<dyn VectorStore>,
 ) -> Result<String, String> {
-    get_snapshot_reading(arguments, store, SnapshotRead::Narrow).await
+    // No daemon ledger behind this entry point: every memory goes out whole.
+    handle_get_snapshot_delivered(
+        arguments,
+        store,
+        &crate::context::delivered::DeliveredLedger::default(),
+    )
+    .await
+}
+
+async fn handle_get_snapshot_delivered(
+    arguments: Value,
+    store: Arc<dyn VectorStore>,
+    delivered: &crate::context::delivered::DeliveredLedger,
+) -> Result<String, String> {
+    get_snapshot_reading_delivered(arguments, store, SnapshotRead::Narrow, delivered).await
 }
 
 async fn get_snapshot_reading(
     arguments: Value,
     store: Arc<dyn VectorStore>,
     read: SnapshotRead,
+) -> Result<String, String> {
+    get_snapshot_reading_delivered(
+        arguments,
+        store,
+        read,
+        &crate::context::delivered::DeliveredLedger::default(),
+    )
+    .await
+}
+
+async fn get_snapshot_reading_delivered(
+    arguments: Value,
+    store: Arc<dyn VectorStore>,
+    read: SnapshotRead,
+    delivered: &crate::context::delivered::DeliveredLedger,
 ) -> Result<String, String> {
     let namespace = arguments
         .get("namespace")
@@ -8049,16 +8073,34 @@ async fn get_snapshot_reading(
 
     all_memories.truncate(5);
 
+    // The Golden Rules in the text above stay whole on every call (this is
+    // the first call for harnesses without hooks); only these frequently
+    // used memories are named, not resent, once this context holds them.
+    // The key is the content the agent reads below, whole: decorated with
+    // its deprecation or boundary banner as `attach_presentation` renders it,
+    // so a banner added later sends the row again.
+    let presented = |r: &crate::traits::SearchResult| {
+        (
+            r.id.clone(),
+            crate::rdf::provenance::decorate_content(&r.payload.content, &r.payload.metadata),
+        )
+    };
+    let delivery =
+        crate::context::send_once::delivery_from_route_args(&arguments, namespace, delivered);
+    let (owed_rows, held_ids) =
+        crate::context::send_once::split_owed(delivery.as_ref(), all_memories.clone(), presented);
+    let sent_rows: Vec<(String, String)> = owed_rows.iter().map(presented).collect();
+
     let body = if all_memories.is_empty() {
         format!("No active memories found for namespace: {}", namespace)
     } else {
         // Capability C: snapshot rows carry the same structured presentation
         // and prepended banner as search/file/related rows.
-        let mut rows: Vec<serde_json::Value> = all_memories
+        let mut rows: Vec<serde_json::Value> = owed_rows
             .iter()
             .filter_map(|r| serde_json::to_value(r).ok())
             .collect();
-        for (row, source) in rows.iter_mut().zip(all_memories.iter()) {
+        for (row, source) in rows.iter_mut().zip(owed_rows.iter()) {
             if let Some(payload) = row.get_mut("payload") {
                 crate::rdf::provenance::attach_presentation(
                     payload,
@@ -8067,8 +8109,15 @@ async fn get_snapshot_reading(
                 );
             }
         }
-        serde_json::to_string_pretty(&rows)
-            .map_err(|e| format!("Internal serialization error: {}", e))?
+        let mut text = serde_json::to_string_pretty(&rows)
+            .map_err(|e| format!("Internal serialization error: {}", e))?;
+        if !held_ids.is_empty() {
+            text.push_str(&format!(
+                "\nAlready in this context: {}",
+                held_ids.join(", ")
+            ));
+        }
+        text
     };
     // Communities (N) section (§5.6): render when communities exist.
     let communities_section = if communities_rows.is_empty() {
@@ -8317,6 +8366,8 @@ async fn get_snapshot_reading(
         None => snapshot,
     };
 
+    // Nothing below can fail: the reply goes out, so what it carries counts.
+    crate::context::send_once::record_sent(delivery.as_ref(), &sent_rows);
     Ok(
         match project_root
             .as_deref()
@@ -20448,6 +20499,7 @@ mod tests {
                 serde_json::json!({ "namespace": "ns", "title": "a task" }),
                 emb.clone(),
                 store.clone(),
+                &crate::context::delivered::DeliveredLedger::default(),
             )
             .await,
         )
@@ -20462,6 +20514,7 @@ mod tests {
                 "project_root": repo.to_string_lossy(),
             }),
             store.clone(),
+            &crate::context::delivered::DeliveredLedger::default(),
         )
         .await;
         let parsed: Value = serde_json::from_str(&reply).expect("claim json");
@@ -23279,6 +23332,7 @@ mod tests {
             serde_json::json!({ "namespace": "probe", "title": "the work" }),
             Arc::new(StubEmbedder),
             store.clone(),
+            &crate::context::delivered::DeliveredLedger::default(),
         )
         .await;
         let created: Value = serde_json::from_str(&created).expect("create replies with json");
@@ -23286,6 +23340,7 @@ mod tests {
         crate::task::handle_task_claim(
             serde_json::json!({ "namespace": "probe", "id": id, "assignee": "agent-a" }),
             store.clone(),
+            &crate::context::delivered::DeliveredLedger::default(),
         )
         .await;
 
@@ -27999,6 +28054,7 @@ mod tests {
             serde_json::json!({ "namespace": "probe", "title": "the work" }),
             Arc::new(StubEmbedder),
             store.clone(),
+            &crate::context::delivered::DeliveredLedger::default(),
         )
         .await;
         let created: Value = serde_json::from_str(&created).expect("create replies with json");
@@ -28684,6 +28740,7 @@ mod tests {
             serde_json::json!({ "namespace": "probe", "title": "the work" }),
             Arc::new(StubEmbedder),
             store.clone(),
+            &crate::context::delivered::DeliveredLedger::default(),
         )
         .await;
         let created: Value = serde_json::from_str(&created).expect("create replies with json");
@@ -28696,6 +28753,7 @@ mod tests {
                 "session_id": "ses_a"
             }),
             store.clone(),
+            &crate::context::delivered::DeliveredLedger::default(),
         )
         .await;
         assert!(claimed.contains("in_progress"), "claim failed: {}", claimed);
@@ -28872,6 +28930,7 @@ mod tests {
                 serde_json::json!({ "namespace": "probe", "title": "the work" }),
                 Arc::new(StubEmbedder),
                 store.clone(),
+                &crate::context::delivered::DeliveredLedger::default(),
             )
             .await;
             let created: Value = serde_json::from_str(&created).expect("json");
@@ -28885,6 +28944,7 @@ mod tests {
                     "worktree": worktree.path().to_string_lossy(),
                 }),
                 store.clone(),
+                &crate::context::delivered::DeliveredLedger::default(),
             )
             .await;
             assert!(claimed.contains("in_progress"), "claim failed: {claimed}");
@@ -28987,6 +29047,7 @@ mod tests {
             serde_json::json!({ "namespace": "probe", "title": "the work" }),
             Arc::new(StubEmbedder),
             store.clone(),
+            &crate::context::delivered::DeliveredLedger::default(),
         )
         .await;
         let created: Value = serde_json::from_str(&created).expect("create replies with json");
@@ -29000,6 +29061,7 @@ mod tests {
                         "namespace": "probe", "id": id, "assignee": session, "session_id": session
                     }),
                     store,
+                    &crate::context::delivered::DeliveredLedger::default(),
                 )
                 .await
             }
@@ -29052,6 +29114,7 @@ mod tests {
             serde_json::json!({ "namespace": "probe", "title": "the work" }),
             Arc::new(StubEmbedder),
             store.clone(),
+            &crate::context::delivered::DeliveredLedger::default(),
         )
         .await;
         let created: Value = serde_json::from_str(&created).expect("create replies with json");
@@ -29061,6 +29124,7 @@ mod tests {
                 "namespace": "probe", "id": id, "assignee": "ses_b", "session_id": "ses_b"
             }),
             store.clone(),
+            &crate::context::delivered::DeliveredLedger::default(),
         )
         .await;
         assert!(claimed.contains("in_progress"), "claim failed: {claimed}");
@@ -29443,6 +29507,141 @@ mod tests {
     }
 
     // ── Snapshot domain strap (Task 6) ────────────────────────────────
+
+    /// Five frequently used facts with distinct texts, for the send-once tests.
+    async fn hot_snapshot_store() -> Arc<dyn VectorStore> {
+        let store: Arc<dyn VectorStore> = Arc::new(MockStore::new());
+        for i in 0..5 {
+            let mut p = payload(&format!("hot memory text number {i}"));
+            p.memory_type = "fact".to_string();
+            p.metadata = serde_json::json!({ "access_count": 10 });
+            store
+                .upsert("probe", &format!("hot-{i}"), vec![0.1, 0.2, 0.3, 0.4], p)
+                .await
+                .expect("seed hot");
+        }
+        store
+    }
+
+    async fn snapshot_for(
+        store: &Arc<dyn VectorStore>,
+        ledger: &crate::context::delivered::DeliveredLedger,
+        extra: serde_json::Value,
+    ) -> String {
+        let mut args = serde_json::json!({ "namespace": "probe" });
+        args.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        handle_get_snapshot_delivered(args, store.clone(), ledger)
+            .await
+            .expect("snapshot")
+    }
+
+    #[tokio::test]
+    async fn a_second_snapshot_in_one_epoch_lists_hot_memories_by_id() {
+        let store = hot_snapshot_store().await;
+        let ledger = crate::context::delivered::DeliveredLedger::default();
+        let who = serde_json::json!({ "session_id": "s1" });
+        let first = snapshot_for(&store, &ledger, who.clone()).await;
+        for i in 0..5 {
+            assert!(
+                first.contains(&format!("hot memory text number {i}")),
+                "{first}"
+            );
+        }
+        assert!(!first.contains("Already in this context"), "{first}");
+
+        let second = snapshot_for(&store, &ledger, who.clone()).await;
+        assert!(!second.contains("hot memory text number"), "{second}");
+        let line = second
+            .lines()
+            .find(|l| l.starts_with("Already in this context: "))
+            .unwrap_or_else(|| panic!("no already-in-context line: {second}"));
+        for i in 0..5 {
+            assert!(line.contains(&format!("hot-{i}")), "{line}");
+        }
+
+        // A compact empties the context: everything comes whole again.
+        ledger.begin_epoch(
+            &crate::context::delivered::SessionScope::new("probe", "s1", None),
+            crate::context::delivered::EpochStart::Compact,
+        );
+        let third = snapshot_for(&store, &ledger, who).await;
+        assert!(third.contains("hot memory text number 4"), "{third}");
+        assert!(!third.contains("Already in this context"), "{third}");
+    }
+
+    /// The key is the text the agent reads, banner included: a row that
+    /// gains a boundary banner reads differently, so it is sent again.
+    #[tokio::test]
+    async fn a_snapshot_row_whose_banner_changes_is_sent_again() {
+        let store = hot_snapshot_store().await;
+        let ledger = crate::context::delivered::DeliveredLedger::default();
+        let who = serde_json::json!({ "session_id": "s1" });
+        snapshot_for(&store, &ledger, who.clone()).await;
+        let mut p = payload("hot memory text number 0");
+        p.memory_type = "fact".to_string();
+        p.metadata = serde_json::json!({
+            "access_count": 10,
+            "not_definition": "not the retry policy",
+        });
+        store
+            .upsert("probe", "hot-0", vec![0.1, 0.2, 0.3, 0.4], p)
+            .await
+            .expect("reseed hot-0");
+        let second = snapshot_for(&store, &ledger, who).await;
+        assert!(second.contains("hot memory text number 0"), "{second}");
+        assert!(second.contains("not the retry policy"), "{second}");
+    }
+
+    #[tokio::test]
+    async fn a_snapshot_without_session_lists_them_whole() {
+        let store = hot_snapshot_store().await;
+        let ledger = crate::context::delivered::DeliveredLedger::default();
+        for _ in 0..2 {
+            let text = snapshot_for(&store, &ledger, serde_json::json!({})).await;
+            assert!(text.contains("hot memory text number 0"), "{text}");
+            assert!(!text.contains("Already in this context"), "{text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stateless_snapshot_never_records_or_omits() {
+        let store = hot_snapshot_store().await;
+        let ledger = crate::context::delivered::DeliveredLedger::default();
+        let stateless = serde_json::json!({ "session_id": "s1", "stateless": true });
+        for _ in 0..2 {
+            let text = snapshot_for(&store, &ledger, stateless.clone()).await;
+            assert!(text.contains("hot memory text number 0"), "{text}");
+            assert!(!text.contains("Already in this context"), "{text}");
+        }
+        // Nothing was recorded, so a stateful call still gets everything.
+        let text = snapshot_for(&store, &ledger, serde_json::json!({ "session_id": "s1" })).await;
+        assert!(text.contains("hot memory text number 0"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn a_subagents_first_snapshot_gets_every_hot_memory() {
+        let store = hot_snapshot_store().await;
+        let ledger = crate::context::delivered::DeliveredLedger::default();
+        let parent = serde_json::json!({ "session_id": "s1" });
+        snapshot_for(&store, &ledger, parent.clone()).await;
+        let held = snapshot_for(&store, &ledger, parent).await;
+        assert!(!held.contains("hot memory text number"), "{held}");
+
+        // Same session id, its own agent_id: its own context, nothing held.
+        let sub = serde_json::json!({ "session_id": "s1", "agent_id": "sub-1" });
+        let first = snapshot_for(&store, &ledger, sub.clone()).await;
+        for i in 0..5 {
+            assert!(
+                first.contains(&format!("hot memory text number {i}")),
+                "{first}"
+            );
+        }
+        assert!(!first.contains("Already in this context"), "{first}");
+        let again = snapshot_for(&store, &ledger, sub).await;
+        assert!(!again.contains("hot memory text number"), "{again}");
+    }
 
     #[tokio::test]
     async fn the_domain_strap_shows_a_row_the_access_count_cut_would_hide() {

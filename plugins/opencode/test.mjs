@@ -757,11 +757,36 @@ async function registerWorkingSetHooks(root) {
   return { sessionHooks, toolHooks }
 }
 
+/** Changes the stored rule in place, keeping the rest of the session file
+ *  (its per-context rule delivery state too), as a claim refresh does. */
+function setStoredRule(root, rule) {
+  const file = join(root, '.NeuroStrata', 'active_session.json')
+  const session = JSON.parse(readFileSync(file, 'utf8'))
+  session.golden_rules = [rule]
+  writeFileSync(file, JSON.stringify(session))
+}
+
+/**
+ * Points the hook runner at a port nothing listens on. Without it the runner
+ * asks the daemon at the default endpoint, and a daemon that answers decides
+ * which Golden Rules are owed (it does not read the rules in
+ * active_session.json), so a test of the frame's own rules would depend on
+ * whether one runs on the machine.
+ */
+function pinNoDaemon(root) {
+  mkdirSync(join(root, '.NeuroStrata'), { recursive: true })
+  writeFileSync(
+    join(root, '.NeuroStrata', 'neurostrata-plugin.json'),
+    JSON.stringify({ endpoint: 'http://127.0.0.1:1/mcp', requestTimeoutMs: 50 })
+  )
+}
+
 function writeOpenCodeWorkingSetParent(
   root,
   goldenRule = 'always claim first'
 ) {
   writeMarker(root, 'gc-opencode')
+  pinNoDaemon(root)
   writeFileSync(
     join(root, '.NeuroStrata', 'active_session.json'),
     JSON.stringify({
@@ -941,7 +966,7 @@ test('hook runner injects the working-set context at SessionStart', async () => 
   const root = canonicalTempDir('ns-oc-cli-start-')
   try {
     writeMarker(root, 'gc-opencode')
-    mkdirSync(join(root, '.NeuroStrata'), { recursive: true })
+    pinNoDaemon(root)
     writeFileSync(
       join(root, '.NeuroStrata', 'active_session.json'),
       JSON.stringify({
@@ -1009,116 +1034,13 @@ test('hook runner sends Golden Rules once per session start, not on every tool c
     assert.ok(!touch('t1', 'src/a.ts').includes('claim before editing'))
     assert.ok(!touch('t2', 'src/b.ts').includes('claim before editing'))
     assert.match(start(), /claim before editing/)
-    writeOpenCodeWorkingSetParent(root, 'changed opencode rule')
+    setStoredRule(root, 'changed opencode rule')
     assert.match(touch('t3', 'src/c.ts'), /changed opencode rule/)
   } finally {
     rmSync(root, { recursive: true, force: true })
   }
 })
 
-test('hook runner rotates the deferred Golden Rules window on PostToolUse', async () => {
-  const { spawnSync } = await import('node:child_process')
-  const { fileURLToPath } = await import('node:url')
-  const runner = fileURLToPath(new URL('./cli-hook.mjs', import.meta.url))
-  const root = canonicalTempDir('ns-oc-cli-tool-')
-  try {
-    writeMarker(root, 'gc-opencode')
-    mkdirSync(join(root, '.NeuroStrata'), { recursive: true })
-    const projectId = wsProjectId(root)
-    const mkRule = (i) => {
-      const id = `rule:deferred-${i}-${'x'.repeat(900)}`
-      const summary = 's'.repeat(512)
-      const expand = 'neurostrata_get_snapshot'
-      const node = {
-        id,
-        kind: 'golden_rule',
-        label: `r${i}`,
-        summary,
-        governing_ids: [],
-        byte_cost: 0,
-        last_touched_turn: 0,
-        expand_tool: expand
-      }
-      node.byte_cost = Buffer.byteLength(
-        `[Root] ${id} | ${summary} | expand:${expand}\n`
-      )
-      return node
-    }
-    writeFileSync(
-      join(root, '.NeuroStrata', 'active_session.json'),
-      JSON.stringify({
-        namespace: 'gc-opencode',
-        session_id: 'ses-oc-cli',
-        task_id: 'task-oc-cli',
-        status: 'in_progress',
-        working_set: {
-          version: 1,
-          project_id: projectId,
-          namespace: 'gc-opencode',
-          session_id: 'ses-oc-cli',
-          epoch: 0,
-          turn_seq: 0,
-          rule_window_seq: 0,
-          active_turn_id: null,
-          recent_event_ids: [],
-          max_frame_bytes: 4096,
-          max_idle_turns: 3,
-          used_frame_bytes: 0,
-          frame_fingerprint: '0'.repeat(64),
-          last_injected_fingerprint: '0'.repeat(64),
-          roots: Array.from({ length: 5 }, (_, i) => mkRule(i)),
-          young_gen: [],
-          evicted_stubs: [],
-          edges: [],
-          tool_output_stubs: [],
-          tool_output_digests: []
-        }
-      })
-    )
-    const env = { ...process.env }
-    delete env.NEUROSTRATA_NAMESPACE
-    delete env.NEUROSTRATA_HOOK_EVENT
-    const run = (toolUseId) => {
-      const call = spawnSync(process.execPath, [runner], {
-        input: JSON.stringify({
-          hook_event_name: 'PostToolUse',
-          session_id: 'ses-oc-cli',
-          cwd: root,
-          tool_name: 'Bash',
-          tool_input: { command: 'true' },
-          tool_response: 'ok\n',
-          tool_use_id: toolUseId
-        }),
-        cwd: root,
-        env,
-        encoding: 'utf8',
-        timeout: 30000
-      })
-      assert.equal(call.status, 0, call.stderr)
-      return JSON.parse(call.stdout).hookSpecificOutput.additionalContext
-    }
-    const first = run('call-1')
-    const second = run('call-2')
-    assert.match(first, /\[NeuroStrata Golden Rule Manifest\]/)
-    assert.match(second, /\[NeuroStrata Golden Rule Manifest\]/)
-    const deferred = (frame) =>
-      frame.split('\n').find((line) => line.startsWith('  - rule:'))
-    assert.notEqual(
-      deferred(first),
-      deferred(second),
-      'consecutive tool calls must show the next deferred rule'
-    )
-    const saved = JSON.parse(
-      readFileSync(join(root, '.NeuroStrata', 'active_session.json'), 'utf8')
-    )
-    assert.equal(saved.working_set.rule_window_seq, 2)
-    assert.equal(saved.working_set.turn_seq, 0)
-  } finally {
-    rmSync(root, { recursive: true, force: true })
-  }
-})
-
-// ── Task 5: OpenCode V2 3-tier projection, prompt activation, compaction ──
 test('OpenCode V2 context projects tier 0 into system and tier 2 into message tail', async () => {
   const root = canonicalTempDir('ns-opencode-v2-tier-')
   try {
@@ -1414,6 +1336,17 @@ test('opencode reports compaction and deletion of a session it did not see start
               type: 'session.compaction.ended',
               data: { sessionID: 'ses_r', reason: 'auto', location: here }
             },
+            // A subagent's child session compacts: its tool calls are keyed
+            // under its top session with the child as agent, so that scope
+            // is the one reset.
+            {
+              type: 'session.created',
+              data: { sessionID: 'ses_c', parentID: 'ses_r', location: here }
+            },
+            {
+              type: 'session.compaction.ended',
+              data: { sessionID: 'ses_c', location: here }
+            },
             // Another folder's session is still not ours: only its recall
             // epoch starts over.
             {
@@ -1424,18 +1357,20 @@ test('opencode reports compaction and deletion of a session it did not see start
           ])
       }
     })
-    await settle(daemon.reports, 3)
+    await settle(daemon.reports, 4)
     assert.deepEqual(
       daemon.reports.map((r) => [
         r.kind,
         r.session_id,
         r.reason,
-        r.recall_only
+        r.recall_only,
+        r.agent_id
       ]),
       [
-        ['compact', 'ses_r', 'auto', undefined],
-        ['compact', 'ses_x', undefined, true],
-        ['end', 'ses_r', 'deleted', undefined]
+        ['compact', 'ses_r', 'auto', undefined, undefined],
+        ['compact', 'ses_r', undefined, true, 'ses_c'],
+        ['compact', 'ses_x', undefined, true, undefined],
+        ['end', 'ses_r', 'deleted', undefined, undefined]
       ]
     )
   } finally {
@@ -1597,6 +1532,111 @@ test("an OpenCode subagent's task calls carry its top session as session_id and 
       .at(-1)?.arguments
     assert.equal(guard?.session_id, 'ses_top')
     assert.equal(guard?.agent_id, 'ses_grandchild')
+  } finally {
+    server.close()
+    resetModuleState()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test("an OpenCode child's compaction resets the scope its file touches and rules use", async () => {
+  const calls = []
+  const reports = []
+  let entryAtReset
+  const server = http.createServer((req, res) => {
+    let body = ''
+    req.on('data', (c) => (body += c))
+    req.on('end', () => {
+      const rpc = body ? JSON.parse(body) : {}
+      if (req.url === '/session/event') {
+        reports.push(rpc)
+        // Whether the child's entry was still there when the reset arrived.
+        if (rpc.kind === 'compact')
+          entryAtReset = !!JSON.parse(readFileSync(sessionPath, 'utf8'))
+            .rule_delivery?.['ses_top\u0000ses_child']
+      }
+      if (rpc.method === 'tools/call') calls.push(rpc.params)
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(
+        req.url === '/session/event'
+          ? JSON.stringify({ ok: true, did: [], skipped: null })
+          : JSON.stringify({
+              jsonrpc: '2.0',
+              id: rpc.id ?? 1,
+              result: {
+                tools: [{ name: 'neurostrata_context_plan' }],
+                content: [{ type: 'text', text: '{"files":[]}' }]
+              }
+            })
+      )
+    })
+  })
+  await new Promise((done) => server.listen(0, '127.0.0.1', done))
+  const root = canonicalTempDir('ns-opencode-child-compact-')
+  mkdirSync(join(root, '.git'))
+  mkdirSync(join(root, '.NeuroStrata'))
+  const sessionPath = join(root, '.NeuroStrata', 'active_session.json')
+  // What the child and its top session were shown before the compaction.
+  const entry = { settle: [], confirmed: true, at: 1 }
+  writeFileSync(
+    sessionPath,
+    JSON.stringify({
+      rule_delivery: {
+        'ses_top\u0000ses_child': entry,
+        'ses_top\u0000': entry
+      }
+    })
+  )
+  const here = { directory: root }
+  const events = drainedStream([
+    { type: 'session.created', data: { sessionID: 'ses_top', location: here } },
+    {
+      type: 'session.created',
+      data: { sessionID: 'ses_child', parentID: 'ses_top', location: here }
+    },
+    {
+      type: 'session.compaction.ended',
+      data: { sessionID: 'ses_child', location: here }
+    }
+  ])
+  try {
+    let before
+    await plugin.setup({
+      directory: root,
+      config: {
+        endpoint: `http://127.0.0.1:${server.address().port}/mcp`,
+        namespace: 'ChildCompactNs',
+        bearerToken: 't',
+        requestTimeoutMs: 2000
+      },
+      tool: {
+        hook: async (name, cb) => {
+          if (name === 'execute.before') before = cb
+        }
+      },
+      event: { subscribe: () => events }
+    })
+    await events.drained
+    await settle(reports, 2)
+    const compact = reports.find((r) => r.kind === 'compact')
+    assert.equal(compact?.session_id, 'ses_top')
+    assert.equal(compact?.agent_id, 'ses_child')
+    const kept = JSON.parse(readFileSync(sessionPath, 'utf8')).rule_delivery
+    assert.equal(kept['ses_top\u0000ses_child'], undefined, 'child forgotten')
+    assert.equal(entryAtReset, true, 'forgotten only after the daemon reset')
+    assert.ok(kept['ses_top\u0000'], 'its top session keeps its entry')
+    // The child's file touch is keyed as the scope that compaction reset.
+    await before({
+      tool: 'read',
+      args: { filePath: join(root, 'src', 'a.ts') },
+      sessionID: 'ses_child'
+    })
+    const touch = calls
+      .filter((c) => c.name === 'neurostrata_context_plan')
+      .at(-1)?.arguments
+    assert.equal(touch?.trigger, 'file_touch')
+    assert.equal(touch?.session_id, 'ses_top')
+    assert.equal(touch?.agent_id, 'ses_child')
   } finally {
     server.close()
     resetModuleState()

@@ -40,10 +40,14 @@ function asString(value) {
   return typeof value === 'string' && value.length > 0 ? value : undefined
 }
 
-// Subagent hooks share the parent's session id; core keeps them from taking
-// the only copy of a changed Golden Rule.
+// A subagent's hooks carry its agent_id: it gets its own scope, so the daemon
+// owes it the Golden Rules whole once, apart from the parent.
+function agentIdOf(event) {
+  return asString(event?.agent_id) ?? asString(event?.agentId)
+}
+
 function isSubagent(event) {
-  return !!(asString(event?.agent_id) ?? asString(event?.agentId))
+  return !!agentIdOf(event)
 }
 
 // The whole ancestor walk shares one deadline (#672 PR #631 P3-12/P3-19):
@@ -188,16 +192,23 @@ function noOpReply(name) {
   return { hookSpecificOutput: { hookEventName: name } }
 }
 
-async function contextReply(scope, name) {
+// `append` (the start handoffs) goes after the frame: the core builds the
+// whole text, so the Golden Rules count as shown only when all of it fits.
+async function contextReply(scope, name, append = '') {
   const output = { hookSpecificOutput: { hookEventName: name } }
-  if (!scope) return output
+  if (!scope) {
+    if (append) output.hookSpecificOutput.additionalContext = append
+    return output
+  }
   const cycle = await mod.runWorkingSetContextCycle(
     scope,
     contextEventId(currentEvent)
   )
   const text = await mod.workingSetInjection(scope, cycle, {
     sessionStart: name === 'SessionStart',
-    subagent: isSubagent(currentEvent)
+    subagent: isSubagent(currentEvent),
+    agentId: agentIdOf(currentEvent),
+    append
   })
   if (text) {
     output.hookSpecificOutput.additionalContext = text
@@ -212,6 +223,8 @@ async function postToolUseReply(projectDir, event) {
   if (!scope) return output
   const before = await mod.loadWorkingSet(scope)
   const result = textResult(event.tool_response)
+  // Before the frame asks the daemon, so this hook settles the reply.
+  mod.settleHookToolReply?.(scope.projectRoot, event)
   const cycle = await mod.runWorkingSetToolCycle({
     scope,
     turnId: asString(event.turn_id ?? event.turnId),
@@ -220,15 +233,12 @@ async function postToolUseReply(projectDir, event) {
     toolInput: event.tool_input ?? event.toolInput ?? {},
     rawText: result.rawText,
     outputIsText: result.outputIsText,
-    isError:
-      event.is_error === true ||
-      event.isError === true ||
-      event.tool_response?.is_error === true ||
-      event.tool_response?.isError === true,
+    isError: mod.hookToolIsError(event),
     advanceTurn: false
   })
   const text = await mod.workingSetInjection(scope, cycle, {
-    subagent: isSubagent(event)
+    subagent: isSubagent(event),
+    agentId: agentIdOf(event)
   })
   if (text) {
     output.hookSpecificOutput.additionalContext = text
@@ -311,9 +321,20 @@ async function main() {
       ? await mod.lifecycleHookStep(name, event, lifecycleEnv).catch(() => '')
       : ''
   if (name === 'PreToolUse') {
+    // This runner's PostToolUse confirms task replies, so the plugin may
+    // name them: their rules count once the agent got them. Stamp and
+    // settle use the one folder the working set keeps its state in.
+    mod.markRepliesConfirmed?.(
+      event,
+      workingSetScope(projectDir, event)?.projectRoot
+    )
     out = await handler(event)
   } else if (name === 'SessionStart' || name === 'UserPromptSubmit') {
-    out = await contextReply(workingSetScope(projectDir, event), name)
+    out = await contextReply(
+      workingSetScope(projectDir, event),
+      name,
+      name === 'SessionStart' ? lifecycleText : ''
+    )
   } else if (name === 'PostToolUse') {
     out = await postToolUseReply(projectDir, event)
   } else if (name === 'Stop') {
@@ -328,13 +349,6 @@ async function main() {
     }
   } else {
     out = noOpReply(name)
-  }
-  if (lifecycleText && name.toLowerCase() === 'sessionstart') {
-    const target = out.hookSpecificOutput ?? out
-    target.additionalContext = target.additionalContext
-      ? `${target.additionalContext}
-${lifecycleText}`
-      : lifecycleText
   }
   await writeStdout(JSON.stringify(out))
 }

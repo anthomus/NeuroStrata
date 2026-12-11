@@ -57,6 +57,14 @@ pub fn delivery_key(id: &str, content: &str) -> String {
     format!("{id}#{}", &digest[..12])
 }
 
+/// The key of a rule a hook showed cut to its per-rule limit: hooks treat it
+/// as shown and do not show it again, but task replies (claim, create, the
+/// subagent prompt) look only for [`delivery_key`], so they still send the
+/// rule whole once.
+pub fn cut_delivery_key(id: &str, content: &str) -> String {
+    format!("{}~cut", delivery_key(id, content))
+}
+
 /// A pending request's keys (a call the guard may still deny) do not keep
 /// other requests from sending them until the caller settles it, or at the
 /// latest this long after it recorded them: a request that left a rule out
@@ -72,12 +80,25 @@ pub const REQUEST_RETENTION: Duration = Duration::from_secs(60 * 60);
 /// dropped first; far more than a session makes within the retention.
 const MAX_REQUESTS: usize = 4096;
 
+/// How a named request's keys count.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Hold {
+    /// They count at once.
+    Settled,
+    /// The guard may still deny the call: they count once settled, or at the
+    /// latest [`SETTLE_AFTER`] after the record.
+    Guard,
+    /// Text the plugin has not shown yet (a Golden Rule): they count only
+    /// once settled. A request never settled leaves its keys owed, so a
+    /// reply the agent never saw costs a second copy, never a missing rule.
+    UntilShown,
+}
+
 /// A request a caller named: what it recorded, or that the caller gave up
 /// on it before it finished.
 enum Request {
-    /// Its keys, and whether it is still pending (its caller may yet give
-    /// it back because the guard denied the call).
-    Recorded(Vec<String>, bool),
+    /// Its keys, and how they count.
+    Recorded(Vec<String>, Hold),
     GivenUp,
 }
 
@@ -112,13 +133,18 @@ impl ScopeState {
     /// stays delivered, while a still-pending one is taken back rather than
     /// turned into a settled `None` holder it can never give back (#702):
     /// the key is sent again, as every other bound in this design fails. A
-    /// pending request past the settle window already counts as delivered
-    /// (#716): taking its keys back would resend them.
+    /// guard request past the settle window already counts as delivered
+    /// (#716): taking its keys back would resend them. An unshown request
+    /// never counted, so its keys are always taken back.
     fn drop_request(&mut self, request: &str, settle: Duration) {
-        let Some((Request::Recorded(keys, pending), at)) = self.requests.remove(request) else {
+        let Some((Request::Recorded(keys, hold), at)) = self.requests.remove(request) else {
             return;
         };
-        let unsettled = pending && at.elapsed() < settle;
+        let unsettled = match hold {
+            Hold::Settled => false,
+            Hold::Guard => at.elapsed() < settle,
+            Hold::UntilShown => true,
+        };
         let held = Some(request.to_string());
         let mut emptied = Vec::new();
         for k in keys {
@@ -172,7 +198,11 @@ impl ScopeState {
             holders.iter().any(|h| match h {
                 None => true,
                 Some(r) => match self.requests.get(r) {
-                    Some((Request::Recorded(_, pending), at)) => !pending || at.elapsed() >= settle,
+                    Some((Request::Recorded(_, hold), at)) => match hold {
+                        Hold::Settled => true,
+                        Hold::Guard => at.elapsed() >= settle,
+                        Hold::UntilShown => false,
+                    },
                     _ => true,
                 },
             })
@@ -362,11 +392,12 @@ impl DeliveredLedger {
         self.record(scope, None, None, false, keys);
     }
 
-    /// The guard allowed a pending request: its keys now count.
+    /// The guard allowed a pending request, or the plugin showed what it
+    /// sent: its keys now count.
     pub fn settle(&self, scope: &SessionScope, request: &str) {
         if let Some(state) = self.lock().scopes.get_mut(scope) {
-            if let Some((Request::Recorded(_, pending), _)) = state.requests.get_mut(request) {
-                *pending = false;
+            if let Some((Request::Recorded(_, hold), _)) = state.requests.get_mut(request) {
+                *hold = Hold::Settled;
             }
         }
     }
@@ -385,6 +416,24 @@ impl DeliveredLedger {
         pending: bool,
         keys: &[String],
     ) {
+        let hold = if pending { Hold::Guard } else { Hold::Settled };
+        self.record_held(scope, epoch, request, hold, keys);
+    }
+
+    /// [`Self::record`] with the request's [`Hold`]. A [`Hold::UntilShown`]
+    /// record without a request could never be settled, so it records
+    /// nothing: the keys stay owed.
+    pub fn record_held(
+        &self,
+        scope: &SessionScope,
+        epoch: Option<u64>,
+        request: Option<&str>,
+        hold: Hold,
+        keys: &[String],
+    ) {
+        if hold == Hold::UntilShown && request.is_none() {
+            return;
+        }
         let mut inner = self.lock();
         let settle = inner.settle;
         let state = inner.touch(scope);
@@ -405,7 +454,7 @@ impl DeliveredLedger {
                 }
                 None => {}
             }
-            state.remember(request, Request::Recorded(keys.to_vec(), pending), settle);
+            state.remember(request, Request::Recorded(keys.to_vec(), hold), settle);
         }
         let holder = request.map(String::from);
         for k in keys {
@@ -591,6 +640,34 @@ mod tests {
         assert!(settled.is_delivered(&s, "r#a"), "the read still holds it");
         settled.forget_request(&s, "read");
         assert!(!settled.is_delivered(&s, "r#a"));
+    }
+
+    /// An unshown request (a Golden Rule the plugin has not shown) never
+    /// counts by itself: not after the settle window, not past retention.
+    /// Only a settle makes it count.
+    #[test]
+    fn an_unshown_request_counts_only_once_settled() {
+        let l = DeliveredLedger::with_timing(
+            8,
+            SESSION_IDLE_EXPIRY,
+            Duration::ZERO,
+            Duration::from_millis(1),
+        );
+        let s = scope("s1", None);
+        let e = l.begin_epoch(&s, EpochStart::Startup);
+        l.record_held(&s, Some(e), Some("shown"), Hold::UntilShown, &keys("r#a"));
+        assert!(!l.is_delivered(&s, "r#a"), "past the settle window");
+        l.settle(&s, "shown");
+        assert!(l.is_delivered(&s, "r#a"));
+        l.record_held(&s, Some(e), Some("lost"), Hold::UntilShown, &keys("r#b"));
+        std::thread::sleep(Duration::from_millis(5));
+        // Retention drops the never-settled request and takes its key back.
+        l.begin_epoch(&s, EpochStart::Resume);
+        assert!(!l.is_delivered(&s, "r#b"), "past retention");
+        assert!(l.is_delivered(&s, "r#a"), "a settled record stays");
+        // Without a request it could never be settled: nothing is recorded.
+        l.record_held(&s, Some(e), None, Hold::UntilShown, &keys("r#c"));
+        assert!(!l.is_delivered(&s, "r#c"));
     }
 
     /// Many later requests do not push a request out of reach of its

@@ -192,6 +192,12 @@ export declare function isSessionScopedTool(toolName: string): boolean;
  */
 export declare function addSessionWorktree(toolName: string, args: Record<string, unknown>, projectDir: string | undefined): boolean;
 /**
+ * Marks a claim, create, get or snapshot call `stateless: true`: the daemon keeps no
+ * delivery scope for it and sends everything. Changes `args` in place; true
+ * when it did.
+ */
+export declare function withoutDeliveryScope(toolName: string, args: Record<string, unknown>): boolean;
+/**
  * Stamp the harness's own session id on every task-scoped call and graph-first
  * lookup (#433 point 2). A claim records the id, an update carries it even when
  * the agent passed none (a holderless update becomes the caller's claim), a
@@ -283,9 +289,27 @@ export interface SessionEventBody {
     occurred_at?: string;
     /** Only the daemon's recall epoch starts over; nothing else is applied. */
     recall_only?: boolean;
+    /** A subagent of `session_id` whose own context was reset (an OpenCode
+     *  child session's compaction): only its scope starts over. */
+    agent_id?: string;
+    /** Names the Golden Rules a start reply sends: they count as delivered
+     *  only once a later call settles it, after the start frame showed them. */
+    request_id?: string;
+    /** The bytes the start frame's rules block has for rule lines. */
+    rules_max_bytes?: number;
+    /** The bytes of each rule's text the start frame shows (the rest is cut;
+     *  the line's id points to the whole text). */
+    rule_max_bytes?: number;
 }
 /** A hook must finish within the harness budget even when the daemon hangs. */
 export declare const SESSION_EVENT_TIMEOUT_MS = 1500;
+export declare const OWED_RULES_TIMEOUT_MS = 5000;
+/**
+ * The most text one hook reply may carry: Claude Code replaces a hook string
+ * over 10,000 characters with a 2,000-character preview. A reply over it
+ * counts none of its Golden Rules as shown: they stay owed for the next hook.
+ */
+export declare const HOOK_TEXT_MAX_CHARS = 10000;
 /** Reports kept for a retry, oldest dropped first. */
 export declare const SESSION_EVENT_PENDING_MAX = 10;
 /** A report older than this no longer describes the session; it is dropped. */
@@ -295,7 +319,7 @@ export declare const SESSION_EVENT_PENDING_TTL_MS: number;
  *  order, or a small clock step, must not drop a live report — but a
  *  far-future stamp is not live, occupies no slot, and never pairs. */
 export declare const SESSION_EVENT_FUTURE_SKEW_MS: number;
-/** The lifecycle route beside the MCP endpoint: its trailing `/mcp` replaced. */
+/** The lifecycle route beside the MCP endpoint. */
 export declare function sessionEventEndpoint(endpoint: string): string;
 /** A handoff note the daemon shows a starting session. */
 export interface SessionHandoff {
@@ -305,10 +329,22 @@ export interface SessionHandoff {
     reason?: string;
     note?: string;
 }
+/** A Golden Rule as the daemon delivers it, whole. */
+export interface DeliveredRule {
+    id: string;
+    content: string;
+}
 export interface SessionEventResult {
     ok: boolean;
     status: number;
     handoffs?: SessionHandoff[];
+    /** The rules this session is owed (a start or compact report); absent from
+     *  an older daemon, which leaves the frame to render the session file's. */
+    golden_rules?: DeliveredRule[];
+    /** Ids of rules the session's context already holds. */
+    already_delivered?: string[];
+    /** Ids of rules owed that did not fit `rules_max_bytes`. */
+    left_out?: string[];
 }
 /**
  * The handoffs a starting session should read first, one line each; empty
@@ -324,6 +360,12 @@ export declare function sessionEventAuthBinding(endpoint: string, token: string 
  * it again when the report goes out.
  */
 export declare function queuePendingSessionEvent(projectRoot: string, body: SessionEventBody, now?: number, transcriptPath?: string, auth?: string): boolean;
+/** What `/context/owed` answered: the rules sent now, whole, and the ids
+ *  still owed that did not fit. */
+export interface OwedRules {
+    rules: DeliveredRule[];
+    leftOut: string[];
+}
 export declare class NeuroStrataMCPClient {
     private readonly endpoint;
     private readonly token;
@@ -359,6 +401,23 @@ export declare class NeuroStrataMCPClient {
      * of the old epoch.
      */
     recallEpochUnsure(): Promise<boolean>;
+    /**
+     * Asks the daemon which Golden Rules this session (and agent) is owed,
+     * whole, within `max_bytes`. What it sends counts once a later call
+     * settles `request_id` (`settled`), so a reply that never reaches the agent
+     * leaves them owed. `null` when the daemon is away, older, answers oddly,
+     * or may not know yet that the context was emptied (a lifecycle report is
+     * queued or in flight): the caller then sends the frame's own rules.
+     */
+    postOwedRules(body: {
+        namespace: string;
+        session_id: string;
+        agent_id?: string;
+        request_id?: string;
+        settled?: string[];
+        max_bytes: number;
+        rule_max_bytes: number;
+    }): Promise<OwedRules | null>;
     private postSessionEventOnce;
     /**
      * Sends a lifecycle report after any earlier ones still pending for
@@ -689,6 +748,61 @@ export declare function dehydrateRepeatedReadOutput(scopeInput: WorkingSetScope,
     dehydrated: boolean;
     digest?: ToolOutputDigest;
 }>;
+/** The host's id for one tool call, as PreToolUse and PostToolUse give it. */
+export declare function toolCallId(event: Record<string, unknown>): string | undefined;
+/**
+ * Names a claim, create, get or snapshot call that carries a session (after
+ * [stampHarnessSessionId]) with a fresh `request_id`, kept in the session
+ * file under `projectRoot` until [settleToolReply] sees its result. Only a
+ * runner whose PostToolUse settles calls asks for it. When the request
+ * cannot be kept, the call goes without one and counts at once, as before.
+ * Changes `args` in place; true when it did.
+ */
+export declare function stampReplyRequest(toolName: string, args: Record<string, unknown>, projectRoot: string | undefined, callId?: string): boolean;
+/**
+ * PostToolUse of a claim, create, get or snapshot call: the request
+ * [stampReplyRequest] named (by the call's `request_id`, else by the host's
+ * call id) leaves `reply_requests`; with a successful result it joins its
+ * context's requests to settle, so the next `/context/owed` call settles it.
+ * An error result settles nothing, nor does a session reset since the call
+ * (its context was emptied). Never throws.
+ */
+export declare function settleToolReply(input: {
+    projectRoot: string;
+    toolName: string;
+    toolInput: unknown;
+    callId?: string;
+    isError: boolean;
+    /** The reply text the host shows the agent; null when its shape is not
+     *  one known to carry the whole text. */
+    replyText: string | null;
+}): void;
+/**
+ * The largest task reply, in characters, whose PostToolUse counts as proof
+ * the agent read it whole. Claude Code cuts an MCP result past
+ * MAX_MCP_OUTPUT_TOKENS (25,000 tokens by default, about 100,000
+ * characters) or saves it to a file and shows the model a preview; a host
+ * may set a lower limit. 40,000 characters stays well under the default, so
+ * a reply this short reached the agent as it was sent. A longer one is
+ * never settled: its rules go out again.
+ */
+export declare const REPLY_CONFIRM_MAX_CHARS = 40000;
+/** Whether a hook event reports a failed tool call. */
+export declare function hookToolIsError(event: Record<string, unknown>): boolean;
+/**
+ * A runner that confirms task replies marks its PreToolUse event with the
+ * session folder it keeps state in; [handleHookEvent] stamps the call's
+ * request there, and the runner's PostToolUse settles it from the same
+ * folder ([settleHookToolReply]).
+ */
+export declare function markRepliesConfirmed(event: Record<string, unknown>, projectRoot: string | undefined): void;
+/**
+ * The runner side of [settleToolReply] for one PostToolUse event, read from
+ * the event as Claude Code and Codex give it. Only a `PostToolUse` settles;
+ * a failure event never does.
+ */
+export declare function settleHookToolReply(projectRoot: string, event: Record<string, unknown>): void;
+export declare function setRuleDeliveryWriteFaultForTesting(fault: ((kind: 'probe' | 'commit') => boolean) | null): void;
 /** Render one bounded, marker-safe frame; state nodes are never demoted here. */
 export declare function renderWorkingSetFrame(state: WorkingSetState, activeSession: Record<string, unknown>, options?: {
     omitGoldenRules?: boolean;
@@ -791,18 +905,28 @@ export declare function runWorkingSetToolCycle(input: {
     changed: boolean;
 }>;
 /**
- * Decide what a hook appends for the working-set frame. Golden Rule text is
- * sent whole at session start and again only when the rule lines themselves
- * change; every other changed frame omits the rules section.
+ * Decide what a hook appends for the working-set frame, and build the hook's
+ * whole text: `options.append` (a runner's own text, such as the start
+ * handoffs) goes after it. Golden Rules go out as the daemon names them, each
+ * cut to its first WORKING_SET_SUMMARY_MAX_BYTES with its id as the pointer
+ * to the whole text, in a block within WORKING_SET_TIER0_MAX_BYTES: at
+ * session start the rules its report was owed; later, on a changed cycle and
+ * on any cycle while the context has shown rules to settle or has not got
+ * all its rules this epoch, what `fetchOwedRules` says is owed now. Rules
+ * that did not fit go with the next hook. An unchanged cycle with nothing
+ * owed makes no daemon call and sends nothing.
  *
- * A subagent shares its parent's session id, so it must never take the only
- * copy of a changed rule: with `subagent` it gets the full frame on a changed
- * cycle or at its own session start, records nothing, and gets '' otherwise.
- * Rules not yet marked sent go out on the main agent's next call, changed
- * cycle or not.
+ * Rules count as shown only once the whole text is built and within
+ * HOOK_TEXT_MAX_CHARS: the context's entry is written last. With no daemon
+ * answer the frame carries its own rules, once per context and again when
+ * its rule lines change (a frame that holds only a window of the rules
+ * moves it on, so the next hook shows the rules after it); the context
+ * stays unconfirmed, so the next hook asks the daemon again. When the session file cannot hold the entry, the daemon is asked
+ * without a request id (see `unstored` below): every cycle then reads as
+ * changed, so every hook sends the rules again.
  *
  * It never throws: a Stop hook that fails blocks the turn end, so any error
- * falls back to the cycle's own frame, rules included.
+ * falls back to the cycle's own frame, rules included, and records nothing.
  */
 export declare function workingSetInjection(scope: WorkingSetScope, cycle: {
     changed: boolean;
@@ -812,7 +936,19 @@ export declare function workingSetInjection(scope: WorkingSetScope, cycle: {
 }, options?: {
     sessionStart?: boolean;
     subagent?: boolean;
+    agentId?: string;
+    append?: string;
 }): Promise<string>;
+/**
+ * The Golden Rules the daemon says this session (and `agentId`'s context)
+ * is owed, fitted to the hook's rules block (hookRuleLimits); they count
+ * once `settled` names `requestId` on a later call. `null` when it gave no
+ * answer.
+ */
+export declare function fetchOwedRules(scope: WorkingSetScope, agentId: string | undefined, request: {
+    requestId?: string;
+    settled: string[];
+}): Promise<OwedRules | null>;
 export declare function isReadOnlyInspectionTool(name: string): boolean;
 export declare function isSubagentTool(name: string): boolean;
 export declare function isCodeExecTool(name: string): boolean;

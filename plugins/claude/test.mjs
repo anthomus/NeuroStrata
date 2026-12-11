@@ -805,6 +805,14 @@ function writeClaudeWorkingSetParent(
   )
 }
 
+/** Changes the stored rule in place, keeping the rest of the session file. */
+function setStoredRule(root, rule) {
+  const file = join(root, '.NeuroStrata', 'active_session.json')
+  const session = JSON.parse(readFileSync(file, 'utf8'))
+  session.golden_rules = [rule]
+  writeFileSync(file, JSON.stringify(session))
+}
+
 function runClaudeReply(event, root) {
   const run = runFailingRunner(event, root)
   assert.equal(run.status, 0, run.stderr)
@@ -874,7 +882,7 @@ test('working-set GC PostToolUse maps updatedToolOutput and additionalContext', 
   }
 })
 
-test('Golden Rules go out once per session start, not on every tool call', () => {
+test('Golden Rules go out once at session start, not on tool calls', () => {
   const root = canonicalTempDir('ns-claude-gr-once-')
   try {
     writeClaudeWorkingSetParent(root, 'claim before editing')
@@ -923,7 +931,9 @@ test('Golden Rules go out once per session start, not on every tool call', () =>
       compact.hookSpecificOutput.additionalContext,
       /claim before editing/
     )
-    writeClaudeWorkingSetParent(root, 'changed claude rule')
+    // The session file's rule changes in place (as a claim refresh does):
+    // with no daemon to ask, a changed rule line goes out with the frame.
+    setStoredRule(root, 'changed claude rule')
     const c = touch('t3', 'src/c.ts')
     assert.match(c.hookSpecificOutput.additionalContext, /changed claude rule/)
   } finally {
@@ -932,7 +942,7 @@ test('Golden Rules go out once per session start, not on every tool call', () =>
   }
 })
 
-test('a subagent PostToolUse gets a changed rule but the main agent still does too', () => {
+test('with no daemon a subagent gets the frame rules once, the main agent a changed rule line', () => {
   const root = canonicalTempDir('ns-claude-gr-sub-')
   try {
     writeClaudeWorkingSetParent(root, 'claim before editing')
@@ -959,13 +969,15 @@ test('a subagent PostToolUse gets a changed rule but the main agent still does t
         },
         root
       )
-    writeClaudeWorkingSetParent(root, 'subagent-visible rule')
-    const sub = touch('s1', 'src/s.ts', {
-      agent_id: 'agent-1',
-      agent_type: 'general-purpose'
-    })
-    assert.match(
-      sub.hookSpecificOutput.additionalContext,
+    setStoredRule(root, 'subagent-visible rule')
+    const subTouch = (id, file) =>
+      touch(id, file, { agent_id: 'agent-1', agent_type: 'general-purpose' })
+    // A subagent has no start frame: it is never left without rules.
+    const sub = subTouch('s1', 'src/s.ts')
+    assert.match(sub.hookSpecificOutput.additionalContext, /subagent-visible rule/)
+    const again = subTouch('s2', 'src/s2.ts')
+    assert.doesNotMatch(
+      again.hookSpecificOutput.additionalContext ?? '',
       /subagent-visible rule/
     )
     const main = touch('m1', 'src/m.ts')
@@ -1693,5 +1705,173 @@ test("a pending report goes out before the agent's own prefixed MCP call", async
     server.closeAllConnections?.()
     server.close()
     rmSync(base, { recursive: true, force: true })
+  }
+})
+
+test('the daemon decides which sessions and subagents are owed the Golden Rules', async () => {
+  const rule = { id: 'r-1', content: 'Rule one: claim before editing' }
+  // Like the daemon: rules handed out are pending under the call's
+  // request_id and count as delivered only once a later call settles it.
+  const held = new Map()
+  const pending = new Map()
+  const handedOut = []
+  const settledIds = []
+  const owedBodies = []
+  const server = http.createServer((req, res) => {
+    let body = ''
+    req.on('data', (c) => (body += c))
+    req.on('end', () => {
+      const b = body ? JSON.parse(body) : {}
+      const scope = `${b.session_id}|${b.agent_id ?? ''}`
+      const keys = held.get(scope) ?? new Set()
+      held.set(scope, keys)
+      for (const id of Array.isArray(b.settled) ? b.settled : []) {
+        settledIds.push(id)
+        const p = pending.get(id)
+        if (p?.scope === scope) for (const k of p.keys) keys.add(k)
+        pending.delete(id)
+      }
+      const reply = (value) => {
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify(value))
+      }
+      const owedNow = () => {
+        const owed = keys.has(rule.id) ? [] : [rule]
+        // Without a request id nothing is recorded: the rules stay owed.
+        if (owed.length > 0 && b.request_id) {
+          pending.set(b.request_id, { scope, keys: [rule.id] })
+          handedOut.push(b.request_id)
+        }
+        return { golden_rules: owed, already_delivered: [] }
+      }
+      if (req.url === '/session/event')
+        return reply({ ok: true, did: [], skipped: null, ...owedNow() })
+      if (req.url === '/context/owed') {
+        owedBodies.push(b)
+        return reply({ ...owedNow(), epoch: 1 })
+      }
+      res.writeHead(503)
+      res.end()
+    })
+  })
+  await new Promise((done) => server.listen(0, '127.0.0.1', done))
+  const { base, repo } = lifecycleRepo(
+    `http://127.0.0.1:${server.address().port}/mcp`
+  )
+  try {
+    const env = runnerEnv({ CLAUDE_PROJECT_DIR: repo, CLAUDE_PID: '4242' })
+    const hook = async (event) => {
+      const run = await runHookAsync({ cwd: repo, ...event }, repo, env)
+      assert.equal(run.status, 0, run.stderr)
+      return JSON.parse(run.stdout).hookSpecificOutput?.additionalContext ?? ''
+    }
+    const touch = (session, n, extra = {}) =>
+      hook({
+        hook_event_name: 'PostToolUse',
+        session_id: session,
+        tool_name: 'Read',
+        tool_use_id: `${session}-${n}`,
+        tool_input: { file_path: `src/${session}-${n}.ts` },
+        tool_response: 'ok',
+        ...extra
+      })
+    const count = (text) => text.split('Rule one').length - 1
+    for (const session of ['ses-a', 'ses-b']) {
+      const start = await hook({
+        hook_event_name: 'SessionStart',
+        session_id: session,
+        source: 'startup'
+      })
+      assert.equal(count(start), 1, `${session} start: ${start}`)
+    }
+    let toolText = ''
+    for (let n = 0; n < 2; n++)
+      for (const session of ['ses-a', 'ses-b'])
+        toolText += await touch(session, n)
+    assert.equal(count(toolText), 0, toolText)
+    // A subagent has its own context: it is owed the rules once.
+    const sub1 = await touch('ses-a', 'sub1', { agent_id: 'agent-9' })
+    const sub2 = await touch('ses-a', 'sub2', { agent_id: 'agent-9' })
+    assert.equal(count(sub1), 1, sub1)
+    assert.equal(count(sub2), 0, sub2)
+    assert.ok(owedBodies.some((b) => b.agent_id === 'agent-9'))
+    assert.ok(owedBodies.every((b) => b.rules === undefined))
+    // Each request whose rules a hook showed was settled on a later call.
+    assert.equal(handedOut.length, 3, `handed out: ${handedOut}`)
+    for (const id of handedOut)
+      assert.ok(settledIds.includes(id), `${id} never settled: ${settledIds}`)
+  } finally {
+    server.closeAllConnections?.()
+    server.close()
+    rmSync(base, { recursive: true, force: true })
+  }
+})
+
+// A claim reply counts as delivered only once its PostToolUse saw the whole
+// reply: PreToolUse names it, PostToolUse queues it to settle.
+test('claude runner confirms a task reply only on a successful, whole PostToolUse', () => {
+  const root = canonicalTempDir('ns-claude-reply-')
+  try {
+    writeClaudeWorkingSetParent(root)
+    const claim = 'mcp__neurostrata__neurostrata_task_claim'
+    const ok = { content: [{ type: 'text', text: '{"id":"task-1"}' }] }
+    const settleOf = (call, post) => {
+      const pre = runClaudeReply(
+        {
+          hook_event_name: 'PreToolUse',
+          session_id: 'ses-claude-gc',
+          tool_name: claim,
+          tool_use_id: call,
+          tool_input: { id: 'task-1', namespace: 'gc' },
+          cwd: root
+        },
+        root
+      )
+      const input = pre.hookSpecificOutput.updatedInput
+      assert.match(String(input.request_id), /^[0-9a-f-]{36}$/)
+      assert.equal(input.reply_confirmed, true)
+      runClaudeReply(
+        {
+          hook_event_name: 'PostToolUse',
+          session_id: 'ses-claude-gc',
+          tool_name: claim,
+          tool_input: input,
+          tool_response: ok,
+          cwd: root,
+          ...post(input, call)
+        },
+        root
+      )
+      const state = JSON.parse(
+        readFileSync(join(root, '.NeuroStrata', 'active_session.json'), 'utf8')
+      )
+      const entry = state.rule_delivery?.['ses-claude-gc\u0000'] ?? {}
+      return (entry.replies ?? []).includes(input.request_id)
+    }
+    // By the request id the updated input carries, no call id.
+    assert.ok(settleOf('call-a', () => ({})))
+    // By the call id, when the host reports the original input.
+    assert.ok(
+      settleOf('call-b', (_input, call) => ({
+        tool_use_id: call,
+        tool_input: { id: 'task-1', namespace: 'gc' }
+      }))
+    )
+    // Never: an error-shaped result, a failure event, an over-long reply.
+    assert.ok(
+      !settleOf('call-c', () => ({ tool_response: { ...ok, isError: true } }))
+    )
+    assert.ok(
+      !settleOf('call-d', () => ({ hook_event_name: 'PostToolUseFailure' }))
+    )
+    const long = JSON.stringify({ id: 't', pad: 'x'.repeat(50_000) })
+    assert.ok(
+      !settleOf('call-e', () => ({
+        tool_response: { content: [{ type: 'text', text: long }] }
+      }))
+    )
+  } finally {
+    resetModuleState()
+    rmSync(root, { recursive: true, force: true })
   }
 })
