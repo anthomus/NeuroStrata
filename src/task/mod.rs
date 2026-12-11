@@ -209,9 +209,12 @@ const RULING_RELATED_LIMIT: usize = 3;
 const RULING_SEARCH_FETCH: usize = 20;
 /// The widest search round of the ruling nudge.
 const RULING_SEARCH_FETCH_MAX: usize = 1280;
-/// How long the nudge's search and the re-read of its rows may take in all;
-/// rows the search found by then are kept, and a re-read past it names none.
+/// How long the nudge's search may take in all; rows found by then are kept.
 const RULING_SEARCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+/// Minimum budget reserved for the post-search re-read so it is not starved.
+const RULING_REREAD_MIN_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
+/// Max note chars used for embed/lexical search input.
+const RULING_NOTE_MAX_CHARS: usize = 2000;
 /// Characters of each named memory shown in the nudge.
 const RULING_RULE_PREVIEW_CHARS: usize = 120;
 
@@ -223,23 +226,46 @@ struct RulingRelated {
     content: String,
 }
 
+fn capped_note(note: &str) -> &str {
+    match note.char_indices().nth(RULING_NOTE_MAX_CHARS) {
+        Some((idx, _)) => &note[..idx],
+        None => note,
+    }
+}
+
 /// Whether the ruling nudge may name this row: a live rule or fact, not the
-/// namespace registry, not a disputed mesh variant, and not a row another
+/// namespace registry, not a disputed mesh variant, not a row another
 /// instance wrote through the mesh (that row is sovereign: this node must not
-/// supersede it). Like the other task replies (task_decisions,
-/// waiting_memories), it takes no principal: the namespace is the access
-/// boundary.
+/// supersede it), not private, and not empty. Like the other task replies
+/// (task_decisions, waiting_memories), it takes no principal: the namespace is
+/// the access boundary.
 fn ruling_may_name(row: &MemoryPayload, now: i64) -> bool {
     matches!(row.memory_type.as_str(), "rule" | "fact")
         && is_live_memory(row, now)
         && !crate::registry::is_registry_row(&row.metadata)
         && !crate::synaptic_mesh::conflict::is_conflicting(row)
         && !crate::store::ladybug::has_foreign_mesh_origin(&row.metadata)
+        && !row
+            .metadata
+            .get("eligibility")
+            .and_then(|v| v.as_str())
+            .is_some_and(|v| v.eq_ignore_ascii_case("private"))
+        && !row.content.trim().is_empty()
 }
 
-/// The one deadline the ruling nudge's search and re-read share.
+/// The search deadline; the re-read extends it via [`ruling_reread_deadline`]
+/// so a slow search cannot starve the re-read.
 fn ruling_deadline() -> tokio::time::Instant {
     tokio::time::Instant::now() + RULING_SEARCH_TIMEOUT
+}
+
+fn ruling_reread_deadline(search_deadline: tokio::time::Instant) -> tokio::time::Instant {
+    let floor = tokio::time::Instant::now() + RULING_REREAD_MIN_TIMEOUT;
+    if search_deadline > floor {
+        search_deadline
+    } else {
+        floor
+    }
 }
 
 /// One round of the hybrid search on a ruling note.
@@ -273,11 +299,15 @@ async fn ruling_search_round(
     }
 }
 
-/// The rows a ruling note may change: the first [`RULING_RELATED_LIMIT`]
-/// rows of the hybrid search on the note that [`ruling_may_name`] accepts, in
-/// the search's own order. The search widens until it finds that many, runs
-/// out of rows, or reaches [`RULING_SEARCH_FETCH_MAX`]; at `deadline` it
-/// keeps what it found, and with nothing found it is an error.
+/// The rows a ruling note may change: up to four times
+/// [`RULING_RELATED_LIMIT`] rows of the hybrid search on the (capped) note
+/// that [`ruling_may_name`] accepts, in the search's own order, de-duplicated
+/// across widening rounds. The surplus lets the re-read backfill rows a
+/// candidate lost after the search. The search widens until it holds that
+/// many, runs out of rows (a short page or no new hits), or reaches
+/// [`RULING_SEARCH_FETCH_MAX`]; a later round's hard error keeps earlier
+/// rounds' rows, and at `deadline` it likewise keeps what it found, but
+/// with nothing found at all an error or timeout is an error.
 async fn rules_a_ruling_may_change(
     emb: &Arc<dyn Embedder>,
     store: &Arc<dyn VectorStore>,
@@ -285,40 +315,75 @@ async fn rules_a_ruling_may_change(
     note: &str,
     deadline: tokio::time::Instant,
 ) -> anyhow::Result<Vec<RulingRelated>> {
-    let vector = tokio::time::timeout_at(deadline, emb.embed(note))
-        .await
-        .map_err(|_| anyhow::anyhow!("embedding the note timed out"))??;
+    let note = capped_note(note);
+    let emb2 = Arc::clone(emb);
+    let note_owned = note.to_string();
+    let mut embed_handle = tokio::spawn(async move { emb2.embed(&note_owned).await });
+    let vector = match tokio::time::timeout_at(deadline, &mut embed_handle).await {
+        Ok(Ok(Ok(v))) => v,
+        Ok(Ok(Err(e))) => return Err(e),
+        Ok(Err(e)) => return Err(anyhow::anyhow!("embedding the note panicked: {e}")),
+        Err(_) => {
+            // Dropping the handle would detach the worker, leaving a slow
+            // provider call running past the deadline. Abort it instead;
+            // deliberately not awaited, so a blocking embedder cannot
+            // stretch this reply past the deadline either.
+            embed_handle.abort();
+            anyhow::bail!("embedding the note timed out")
+        }
+    };
     let mut fetch = RULING_SEARCH_FETCH;
     let mut previous_hits = 0usize;
     let mut found: Vec<RulingRelated> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
     loop {
-        let round = tokio::time::timeout_at(
-            deadline,
-            ruling_search_round(store, namespace, vector.clone(), note, fetch),
-        )
-        .await;
+        let store2 = Arc::clone(store);
+        let ns = namespace.to_string();
+        let note2 = note.to_string();
+        let vector2 = vector.clone();
+        let search_handle =
+            tokio::spawn(
+                async move { ruling_search_round(&store2, &ns, vector2, &note2, fetch).await },
+            );
+        let round = tokio::time::timeout_at(deadline, search_handle).await;
         let hits = match round {
-            Ok(result) => result?,
+            Ok(Ok(Ok(result))) => result,
+            Ok(Ok(Err(e))) => {
+                if found.is_empty() {
+                    return Err(e);
+                }
+                tracing::warn!(error = %e, "ruling nudge: later search round failed; keeping earlier rows");
+                break;
+            }
+            Ok(Err(e)) => {
+                if found.is_empty() {
+                    return Err(anyhow::anyhow!("ruling search task panicked: {e}"));
+                }
+                tracing::warn!(error = %e, "ruling nudge: later search round panicked; keeping earlier rows");
+                break;
+            }
             Err(_) if found.is_empty() => anyhow::bail!("the rule search timed out"),
             Err(_) => break,
         };
         let hit_count = hits.len();
         let now = chrono::Utc::now().timestamp();
-        let mut seen = HashSet::new();
-        found = hits
-            .into_iter()
-            .filter(|r| ruling_may_name(&r.payload, now))
-            .filter(|r| seen.insert(r.id.clone()))
-            .take(RULING_RELATED_LIMIT)
-            .map(|r| RulingRelated {
-                id: r.id,
-                memory_type: r.payload.memory_type,
-                content: r.payload.content,
-            })
-            .collect();
-        // A wider round that brings no new rows means the search ran out.
-        if found.len() >= RULING_RELATED_LIMIT
+        for r in hits {
+            if ruling_may_name(&r.payload, now) && seen.insert(r.id.clone()) {
+                found.push(RulingRelated {
+                    id: r.id,
+                    memory_type: r.payload.memory_type,
+                    content: r.payload.content,
+                });
+                if found.len() >= RULING_RELATED_LIMIT * 4 {
+                    break;
+                }
+            }
+        }
+        // A wider round that brings no new rows or a short page means the
+        // search ran out; keep accumulated rows and stop.
+        if found.len() >= RULING_RELATED_LIMIT * 4
             || hit_count <= previous_hits
+            || hit_count < fetch
             || fetch >= RULING_SEARCH_FETCH_MAX
         {
             break;
@@ -352,9 +417,12 @@ async fn ruling_candidates(
 }
 
 /// Reads the candidate rows again just before the reply and keeps those that
-/// [`ruling_may_name`] still accepts, with their current text, so a row
-/// superseded or archived while the update ran is not named. A failed read,
-/// or one still running at `deadline`, names none.
+/// [`ruling_may_name`] still accepts, with the preview text the search saw,
+/// so a row superseded, archived, mesh-imported or made private while the
+/// update ran is not named and an edited row is never named with text its
+/// search score never saw. Backfills from the surplus candidates up to
+/// [`RULING_RELATED_LIMIT`]. A failed read, or one still running at
+/// `deadline`, names none.
 async fn ruling_candidates_still_nameable(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
@@ -365,15 +433,20 @@ async fn ruling_candidates_still_nameable(
         return rows;
     }
     let ids: Vec<String> = rows.iter().map(|r| r.id.clone()).collect();
-    let fresh: HashMap<String, MemoryPayload> = match tokio::time::timeout_at(
-        deadline,
-        store.get_many(&[namespace], &ids),
-    )
-    .await
+    let store2 = Arc::clone(store);
+    let ns = namespace.to_string();
+    let ids2 = ids.clone();
+    let read_handle = tokio::spawn(async move { store2.get_many(&[ns.as_str()], &ids2).await });
+    let fresh: HashMap<String, MemoryPayload> = match tokio::time::timeout_at(deadline, read_handle)
+        .await
     {
-        Ok(Ok(found)) => found.into_iter().collect(),
-        Ok(Err(e)) => {
+        Ok(Ok(Ok(found))) => found.into_iter().collect(),
+        Ok(Ok(Err(e))) => {
             tracing::warn!(error = %e, "ruling nudge: re-reading the named rows failed; nudge names no rule");
+            return Vec::new();
+        }
+        Ok(Err(e)) => {
+            tracing::warn!(error = %e, "ruling nudge: re-reading the named rows panicked; nudge names no rule");
             return Vec::new();
         }
         Err(_) => {
@@ -386,13 +459,15 @@ async fn ruling_candidates_still_nameable(
     let now = chrono::Utc::now().timestamp();
     rows.into_iter()
         .filter_map(|r| {
-            let payload = fresh.get(&r.id).filter(|p| ruling_may_name(p, now))?;
+            fresh.get(&r.id).filter(|p| ruling_may_name(p, now))?;
             Some(RulingRelated {
                 id: r.id,
-                memory_type: payload.memory_type.clone(),
-                content: payload.content.clone(),
+                // Keep the searched preview text; liveness is revalidated.
+                memory_type: r.memory_type,
+                content: r.content,
             })
         })
+        .take(RULING_RELATED_LIMIT)
         .collect()
 }
 
@@ -436,8 +511,13 @@ fn ruling_nudge(task_id: &str, note: Option<&str>, related: Option<&[RulingRelat
         } else {
             "the reason"
         };
+        let label = if related.len() == 1 {
+            "affected memory"
+        } else {
+            "affected memories"
+        };
         nudge.push_str(&format!(
-            " This may change {}. If so, supersede that memory with the exception and {reason}; \
+            " This may change one or more of: {}. If so, supersede the {label} with the exception and {reason}; \
              otherwise save the ruling as a new rule or fact with the reason.",
             named.join(", or ")
         ));
@@ -793,6 +873,21 @@ mod session_start_section_tests {
             last,
             format!("  - {}", golden_rules_dropped_notice(dropped))
         );
+    }
+
+    #[test]
+    fn assemble_golden_rules_section_never_ships_past_the_budget() {
+        let header = "### Golden Rules:";
+        let lines = vec!["x".repeat(SESSION_START_SECTION_MAX_BYTES); 3];
+        let notice = "\n  - (+3 more Golden Rules: call neurostrata_get_snapshot)";
+        let section = assemble_golden_rules_section(header, &lines, notice);
+        assert!(
+            section.len() <= SESSION_START_SECTION_MAX_BYTES,
+            "section is {} bytes",
+            section.len()
+        );
+        assert!(section.starts_with(header));
+        assert!(section.ends_with(notice), "the notice survives the trim");
     }
 
     #[test]
@@ -1765,8 +1860,11 @@ pub fn format_golden_rules_section(golden_rules: &[SearchResult]) -> String {
     let header = "### Golden Rules (Global & Pinned — ALWAYS ENFORCED):";
     // J-3: the header and a possible dropped notice share the rule budget.
     // Reserve the notice for the worst case (every rule dropped) so it can
-    // never be appended past the limit or silently lost (J-13, J-21).
-    let notice_reserve = golden_rules_dropped_notice(golden_rules.len()).len() + 5;
+    // never be appended past the limit or silently lost (J-13, J-21). The
+    // reserve is the exact rendered notice, prefix included, not a magic pad.
+    let notice_prefix = "\n  - ";
+    let notice_reserve =
+        notice_prefix.len() + golden_rules_dropped_notice(golden_rules.len()).len();
     let budget = SESSION_START_SECTION_MAX_BYTES
         .saturating_sub(header.len())
         .saturating_sub(notice_reserve);
@@ -1778,15 +1876,42 @@ pub fn format_golden_rules_section(golden_rules: &[SearchResult]) -> String {
             snippet.replace('\n', " ")
         )
     });
+    let notice = if dropped > 0 {
+        format!("{notice_prefix}{}", golden_rules_dropped_notice(dropped))
+    } else {
+        String::new()
+    };
+    assemble_golden_rules_section(header, &lines, &notice)
+}
+
+/// Join the header, packed rule lines and notice under the hard budget.
+/// Packing already reserves the notice, so this normally adds every line; the
+/// final trim is the release-active backstop a `debug_assert!` never was.
+fn assemble_golden_rules_section(header: &str, lines: &[String], notice: &str) -> String {
     let mut out = String::from(header);
     for line in lines {
-        out.push('\n');
-        out.push_str(&line);
+        let addition = format!("\n{line}");
+        if out.len() + addition.len() + notice.len() > SESSION_START_SECTION_MAX_BYTES {
+            break;
+        }
+        out.push_str(&addition);
     }
-    if dropped > 0 {
-        out.push_str(&format!("\n  - {}", golden_rules_dropped_notice(dropped)));
+    out.push_str(notice);
+    if out.len() > SESSION_START_SECTION_MAX_BYTES {
+        // Keep the header and the notice; cut rule lines at a char boundary.
+        let keep = SESSION_START_SECTION_MAX_BYTES.saturating_sub(notice.len());
+        let mut cut = keep;
+        while cut > header.len() && !out.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        if let Some(nl) = out[..cut].rfind('\n') {
+            if nl >= header.len() {
+                cut = nl;
+            }
+        }
+        out.truncate(cut);
+        out.push_str(notice);
     }
-    debug_assert!(out.len() <= SESSION_START_SECTION_MAX_BYTES);
     out
 }
 
@@ -1963,7 +2088,8 @@ fn history_entry_time(entry: &Value) -> Option<chrono::DateTime<chrono::Utc>> {
 /// task rows are skipped: archiving withdraws the row. A done task's notes
 /// stay: finishing the work does not withdraw a ruling made during it, and
 /// each entry carries `task_status` so the reader can weigh it. Newest
-/// first, at most [`RELATED_RULINGS_MAX`], each note whole. Notes are not
+/// first, at most [`RELATED_RULINGS_MAX`]; title and note are bounded, and a
+/// cut field carries `title_truncated`/`note_truncated: true`. Notes are not
 /// searched, so a ruling made under a sibling task would otherwise not reach
 /// the session that picks this one up.
 async fn related_rulings(
@@ -1971,19 +2097,30 @@ async fn related_rulings(
     namespace: &str,
     task_id: &str,
 ) -> Result<Vec<Value>, String> {
-    let rows = store
-        .list(namespace, None, Some("task"))
-        .await
-        .map_err(|e| e.to_string())?;
+    // P2-8: bounded await so a stuck store read cannot stall get/claim replies.
+    let rows = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        store.list(namespace, None, Some("task")),
+    )
+    .await
+    .map_err(|_| "timed out listing tasks for related_rulings".to_string())?
+    .map_err(|e| e.to_string())?;
     let Some(this) = rows.iter().find(|r| r.id == task_id) else {
-        return Ok(Vec::new());
+        // P2-9: missing task is a lookup failure, not an empty ruling set.
+        return Err(format!(
+            "task not found while building related_rulings: {task_id}"
+        ));
     };
     let labels = task_labels(&this.payload);
     let parents = task_parents(&this.payload);
     let now = chrono::Utc::now();
     let since = now - chrono::Duration::days(RELATED_RULINGS_DAYS);
     let until = now + chrono::Duration::seconds(RELATED_RULINGS_SKEW_SECS);
-    let mut found: Vec<(chrono::DateTime<chrono::Utc>, Value)> = Vec::new();
+    let mut found: Vec<(chrono::DateTime<chrono::Utc>, String, String, Value)> = Vec::new();
+    let mut seen: std::collections::HashSet<(String, String, String)> =
+        std::collections::HashSet::new();
+    let mut dropped_unparsed_at: usize = 0;
+    const RELATED_RULINGS_TEXT_MAX_BYTES: usize = 2048;
     for row in &rows {
         if row.id == task_id
             || !gate::is_task(row)
@@ -2011,6 +2148,9 @@ async fn related_rulings(
                 continue;
             };
             let Some(at) = history_entry_time(entry) else {
+                if entry.get("at").is_some() {
+                    dropped_unparsed_at += 1;
+                }
                 continue;
             };
             if at < since
@@ -2019,25 +2159,70 @@ async fn related_rulings(
             {
                 continue;
             }
-            found.push((
-                at,
-                json!({
-                    "task_id": row.id,
-                    "title": row.payload.content,
-                    "task_status": gate::task_status(row).as_str(),
-                    // As stored when a string; an integer stamp as RFC 3339.
-                    "at": match entry.get("at") {
-                        Some(Value::String(s)) => json!(s),
-                        _ => json!(at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
-                    },
-                    "note": note,
-                }),
-            ));
+            let at_rfc3339 = at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+            // P2-2: dedupe identical ruling notes.
+            let dedupe_key = (row.id.clone(), at_rfc3339.clone(), note.to_string());
+            if !seen.insert(dedupe_key) {
+                continue;
+            }
+            let title_raw = row.payload.content.as_str();
+            let title_truncated = title_raw.len() > RELATED_RULINGS_TEXT_MAX_BYTES;
+            let title = if title_truncated {
+                let mut end = RELATED_RULINGS_TEXT_MAX_BYTES;
+                while end > 0 && !title_raw.is_char_boundary(end) {
+                    end -= 1;
+                }
+                title_raw[..end].to_string()
+            } else {
+                title_raw.to_string()
+            };
+            let note_truncated = note.len() > RELATED_RULINGS_TEXT_MAX_BYTES;
+            let note_text = if note_truncated {
+                let mut end = RELATED_RULINGS_TEXT_MAX_BYTES;
+                while end > 0 && !note.is_char_boundary(end) {
+                    end -= 1;
+                }
+                note[..end].to_string()
+            } else {
+                note.to_string()
+            };
+            // P3-2: normalize `at` to RFC3339 regardless of source form.
+            let mut entry = json!({
+                "task_id": row.id.clone(),
+                "title": title,
+                "task_status": gate::task_status(row).as_str(),
+                "at": at_rfc3339,
+                "note": note_text.clone(),
+            });
+            // A bounded field that silently lost text reads as complete; flag it
+            // so the reader knows the ruling was cut.
+            if let Some(obj) = entry.as_object_mut() {
+                if title_truncated {
+                    obj.insert("title_truncated".to_string(), json!(true));
+                }
+                if note_truncated {
+                    obj.insert("note_truncated".to_string(), json!(true));
+                }
+            }
+            found.push((at, row.id.clone(), note_text, entry));
         }
     }
-    found.sort_by(|a, b| b.0.cmp(&a.0));
+    if dropped_unparsed_at > 0 {
+        tracing::debug!(
+            task = task_id,
+            namespace = namespace,
+            dropped_unparsed_at,
+            "related_rulings: skipped notes with unparseable timestamps"
+        );
+    }
+    // P2-3: deterministic tie-break (newest first, then task_id, then note).
+    found.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
     found.truncate(RELATED_RULINGS_MAX);
-    Ok(found.into_iter().map(|(_, v)| v).collect())
+    Ok(found.into_iter().map(|(_, _, _, v)| v).collect())
 }
 
 /// Puts `related_rulings` on a claim or get reply: present (`[]` when none)
@@ -2056,7 +2241,12 @@ async fn add_related_rulings(
     let list = match related_rulings(store, namespace, task_id).await {
         Ok(list) => list,
         Err(e) => {
-            tracing::warn!(task = task_id, error = %e, "related_rulings: could not list tasks");
+            tracing::warn!(
+                task = task_id,
+                namespace = namespace,
+                error = %e,
+                "related_rulings: could not list tasks"
+            );
             return Vec::new();
         }
     };
@@ -2070,6 +2260,12 @@ async fn add_related_rulings(
     let Some(d) = delivery else {
         if let Some(obj) = reply.as_object_mut() {
             obj.insert("related_rulings".to_string(), json!(list));
+        } else {
+            tracing::warn!(
+                task = task_id,
+                namespace = namespace,
+                "related_rulings: reply was not a JSON object; dropping result"
+            );
         }
         return Vec::new();
     };
@@ -6032,8 +6228,11 @@ pub async fn record_tool_receipt(
                         agent_id: None,
                     };
                     let own = resolve::active_task_for(&rows, &caller, is_active);
-                    if let Some(row) = own.filter(|r| resolve::renewal_due(r, &caller, now)) {
-                        resolve::renew_seen_at(store, &ns, &row.id, session_id, now).await;
+                    if let Some(row) = own.filter(|r| resolve::renewal_due(r, &caller, now, true)) {
+                        resolve::renew_seen_at(
+                            store, &ns, &row.id, session_id, now, worktree, true,
+                        )
+                        .await;
                     }
                     own.map(|r| r.id.clone())
                 }
@@ -6796,39 +6995,48 @@ pub(crate) async fn claim_into(
             };
             let clock = claim::clock_name(read.as_ref());
             return Ok(ClaimOutcome::Refused(format!(
-                "ERROR: task {} is claimed by {} (session '{}') and that claim is live ({} was {}s ago). Two live sessions on one task duplicate work: ask them to release it (neurostrata_task_update with status 'open'), or claim it yourself once {} is {} minutes old. Only if the owner says that session is gone, claim it with takeover: true, a reason and holder_session_id '{}'.",
+                "ERROR: task {} is claimed by the current holder and that claim is live ({} was {}s ago). Two live sessions on one task duplicate work: ask them to release it (neurostrata_task_update with status 'open'), or claim it yourself once {} is {} minutes old. Only if the owner says that session is gone, claim it with takeover: true, a reason, and the holder_session_id supplied by the owner (not disclosed here).",
                 task.id,
-                holder_assignee,
-                row_holder,
                 clock,
                 age.unwrap_or(0),
                 clock,
-                gate::STALE_AFTER_SECS / 60,
-                current_holder
+                gate::STALE_AFTER_SECS / 60
             )));
         }
         KernelClaimDecision::RefuseTakeoverWithoutReason => {
             return Ok(ClaimOutcome::Refused(format!(
-                "ERROR: task {} is claimed by {} (session '{}') and that claim is live. A takeover needs a reason, recorded in the claim's history: pass reason, for example what the owner said about that session, and holder_session_id '{}'.",
-                task.id, holder_assignee, current_holder, current_holder
+                "ERROR: task {} is claimed by the current holder and that claim is live. A takeover needs a reason, recorded in the claim's history: pass reason, for example what the owner said about that session, and the holder_session_id supplied by the owner (not disclosed here).",
+                task.id
             )));
         }
         KernelClaimDecision::RefuseTakeoverHolderChanged => {
             let named = takeover.and_then(|t| t.holder).unwrap_or("");
             return Ok(ClaimOutcome::Refused(if named.trim().is_empty() {
                 format!(
-                    "ERROR: task {} is claimed by {} (session '{}') and that claim is live. A takeover names the session it replaces: pass holder_session_id '{}' if that is the session the owner says is gone.",
-                    task.id, holder_assignee, current_holder, current_holder
+                    "ERROR: task {} is claimed by the current holder and that claim is live. A takeover names the session it replaces: pass holder_session_id as supplied by the owner (not disclosed here) if that is the session the owner says is gone.",
+                    task.id
                 )
             } else {
                 format!(
-                    "ERROR: task {} is now held by {} (session '{}'), not by session '{}' that this takeover names: the claim changed hands since. That session is live; ask the owner before taking it over.",
-                    task.id, holder_assignee, current_holder, named
+                    "ERROR: task {} is now held by a different session than the one this takeover names: the claim changed hands since. That session is live; ask the owner before taking it over.",
+                    task.id
                 )
             }));
         }
         KernelClaimDecision::TakeoverStaleHolder | KernelClaimDecision::ExplicitTakeover => {
             let explicit = decision == KernelClaimDecision::ExplicitTakeover;
+            // #672 P1-B: a live-claim takeover requires authenticated
+            // admin/owner authority; caller-supplied args alone are not enough.
+            if explicit {
+                let p = crate::server::current_authenticated_principal();
+                let p = p.trim();
+                if p != "admin" && p != "owner" {
+                    return Ok(ClaimOutcome::Refused(format!(
+                        "ERROR: task {} has a live holder and takeover requires authenticated admin/owner authority (caller-supplied takeover args are not sufficient).",
+                        task.id
+                    )));
+                }
+            }
             let why = takeover.map_or("", |t| t.reason);
             let stale = match (&read, row_holder.is_empty()) {
                 (_, false) => row_holder.clone(),
@@ -7997,20 +8205,20 @@ pub async fn handle_task_update(
         });
     }
     // The ruling nudge's search runs only after the task is saved and its
-    // lock released. A search that outlives its deadline is dropped, but the
-    // query it started can keep the store's read turn until it ends, so any
-    // task read after it could come back busy; with every task read and write
-    // done first, a slow search can only shorten the nudge, never fail or
-    // delay the update. The search and the re-read of its rows share one
-    // deadline, so a client waiting on the reply waits at most that long more.
+    // lock released. Search/embed run in spawned tasks so a timeout drops only
+    // the waiter while the worker completes and releases the store turn. The
+    // search and the re-read share a budget, but the re-read gets a minimum
+    // floor so it is not starved by a slow search.
     let deadline = ruling_deadline();
-    let ruling_rows =
-        match ruling_candidates(&emb, &store, &namespace, note.as_deref(), deadline).await {
-            Some(rows) => {
-                Some(ruling_candidates_still_nameable(&store, &namespace, rows, deadline).await)
-            }
-            None => None,
-        };
+    let ruling_rows = match ruling_candidates(&emb, &store, &namespace, note.as_deref(), deadline)
+        .await
+    {
+        Some(rows) => {
+            let reread_deadline = ruling_reread_deadline(deadline);
+            Some(ruling_candidates_still_nameable(&store, &namespace, rows, reread_deadline).await)
+        }
+        None => None,
+    };
     // Byte-compat: both legacy keys stay on the wire. The nudge is retired
     // (always null) because a legacy `queries[]` stamp can no longer certify
     // graph lookup; receipt-based advisories supersede it in `task_validate`.
@@ -8752,9 +8960,18 @@ pub async fn handle_task_complete(
                 ));
             }
             let now_ts = chrono::Utc::now().timestamp();
-            if gate::is_retired(&payload.metadata, now_ts)
-                || crate::store::ladybug::is_retired_at(&payload.metadata, now_ts)
-            {
+            if gate::is_retired(&payload.metadata, now_ts) {
+                // A non-string superseded_by still retires the row (the
+                // store predicate reads any non-blank value), but there is
+                // no successor id to name - record that shape once in the
+                // log instead of falling through silently.
+                if payload.metadata.get("superseded_by").is_some_and(|v| {
+                    !v.is_null() && v.as_str().map_or(true, |s| s.trim().is_empty())
+                }) {
+                    tracing::warn!(
+                        "Lock 2: retired linked memory carries a non-string superseded_by; no successor to name"
+                    );
+                }
                 let successor = payload
                     .metadata
                     .get("superseded_by")
@@ -8872,15 +9089,16 @@ pub async fn handle_task_complete(
                     )
                 }
             };
-            // Caller-supplied exact_edge_targets must not suppress AC4 precheck.
-            // Only vault-sync sets this on its own rows.
+            // Caller-supplied exact_edge_targets/vault_source must not
+            // suppress AC4 precheck or mint vault provenance (the store
+            // boundary strips both again on commit). Only vault-sync sets
+            // these on its own rows.
             if let Some(obj) = meta.as_object_mut() {
                 obj.remove("exact_edge_targets");
+                obj.remove("vault_source");
             }
             let now_ts = chrono::Utc::now().timestamp();
-            if gate::is_retired(&meta, now_ts)
-                || crate::store::ladybug::is_retired_at(&meta, now_ts)
-            {
+            if gate::is_retired(&meta, now_ts) {
                 return Err(format!(
                     "BLOCKED (Lock 2): inline memory for task '{id}' is already retired or expired and cannot satisfy Lock 2 extraction."
                 ));
@@ -9003,9 +9221,7 @@ pub async fn handle_task_complete(
                     // task now). This differs from explicit link_memory_id (J-8), which
                     // hard-blocks and names the superseded_by successor so the caller
                     // can deliberately relink to the active row they asked for.
-                    if gate::is_retired(&ec.payload.metadata, now_ts)
-                        || crate::store::ladybug::is_retired_at(&ec.payload.metadata, now_ts)
-                    {
+                    if gate::is_retired(&ec.payload.metadata, now_ts) {
                         continue;
                     }
                     // Reuse only a candidate whose canonical identity matches;
@@ -9570,10 +9786,17 @@ pub async fn handle_task_complete(
     // landed while building the completion batch cannot bypass AC4.
     precheck::normalize_and_precheck_namespace(&*store, &namespace).await?;
 
-    // P2-1: AC4 recheck must hold under the write lock at commit time. Assert
-    // existence/activity of every referenced non-task target row as ExpectedHead
-    // guards in the same commit_action_batch so a concurrent retire/delete cannot
-    // slip between precheck and commit.
+    // P2-1: AC4 recheck immediately before the atomic commit. No write lock
+    // is taken here: existence/activity of every referenced own-namespace
+    // target row is asserted as ExpectedHead guards in the same
+    // commit_action_batch, so a concurrent retire/delete that lands after
+    // this scan loses the race at commit instead of slipping between
+    // precheck and commit. (Foreign-namespace targets cannot take a guard
+    // in this namespace's batch; they are retirement/materialization
+    // checked at scan time.)
+    // P3-5 scope: this leg covers only this batch's targets (plus the
+    // retirement the whole-namespace precheck does not check); the precheck
+    // leg above covers the namespace. Complementary, not duplicated.
     {
         let mut ac4_targets: std::collections::BTreeMap<String, Vec<serde_json::Value>> =
             std::collections::BTreeMap::new();
@@ -9587,111 +9810,249 @@ pub async fn handle_task_complete(
                 }
             }
         }
+        // Real source metadata for edges whose source row is not itself a
+        // staged write: fabricating `{}` here would misclassify an exact
+        // (vault) source as an ordinary row and suffix-resolve its target.
+        // Only a genuinely absent source row falls back to empty metadata.
+        let mut fetched_source_metas: std::collections::HashMap<String, serde_json::Value> =
+            std::collections::HashMap::new();
         for edge in &batch_edges {
             if edge.target != id {
-                let src_meta = batch_writes
-                    .iter()
-                    .find(|w| w.id == edge.source)
-                    .map(|w| w.payload.metadata.clone())
-                    .unwrap_or_else(|| json!({}));
+                let src_meta = match batch_writes.iter().find(|w| w.id == edge.source) {
+                    Some(w) => w.payload.metadata.clone(),
+                    None => {
+                        if let Some(cached) = fetched_source_metas.get(&edge.source) {
+                            cached.clone()
+                        } else {
+                            let fetched =
+                                store.get(&namespace, &edge.source).await.map_err(|e| {
+                                    format!(
+                                    "ERROR: could not load AC4 edge source '{}' at commit time: {}",
+                                    edge.source, e
+                                )
+                                })?;
+                            let meta = fetched
+                                .map(|(_, p)| p.metadata)
+                                .unwrap_or_else(|| json!({}));
+                            fetched_source_metas.insert(edge.source.clone(), meta.clone());
+                            meta
+                        }
+                    }
+                };
                 ac4_targets
                     .entry(edge.target.clone())
                     .or_default()
                     .push(src_meta);
             }
         }
-        // Rows this same batch creates (stub file nodes for declared targets)
-        // do not exist in the store yet; they are validated as staged writes,
-        // not as pre-existing heads. A staged id may be qualified while the
-        // declaration is not, so resolve the declaration the same way upsert
-        // does before deciding it is staged.
-        let live_memories = store.list(&namespace, None, None).await.map_err(|e| {
-            format!(
-                "ERROR: could not list namespace '{}' for AC4 commit precheck: {}",
-                namespace, e
-            )
-        })?;
-        let mut all_known_ids: std::collections::BTreeSet<&str> =
-            live_memories.iter().map(|m| m.id.as_str()).collect();
-        for w in &batch_writes {
-            all_known_ids.insert(w.id.as_str());
-        }
-        let known = crate::store::ladybug::KnownIds::new(all_known_ids.into_iter());
-        let staged_ids: std::collections::BTreeSet<&str> =
-            batch_writes.iter().map(|w| w.id.as_str()).collect();
-        let staged_known = crate::store::ladybug::KnownIds::new(staged_ids.iter().copied());
-        for (target, source_metas) in ac4_targets {
-            if target.is_empty() || target == id {
-                continue;
+        // No targets: no namespace scan, so an empty completion can never
+        // fail (or pay for) a whole-namespace list it does not need.
+        if !ac4_targets.is_empty() {
+            // One clock for every retirement decision in this recheck.
+            let now_ts = chrono::Utc::now().timestamp();
+            // Rows this same batch creates (stub file nodes for declared
+            // targets) do not exist in the store yet; they are validated as
+            // staged writes, not as pre-existing heads. A staged id may be
+            // qualified while the declaration is not, so resolve the
+            // declaration the same way upsert does before deciding it is
+            // staged.
+            let live_memories = store.list(&namespace, None, None).await.map_err(|e| {
+                format!(
+                    "ERROR: could not list namespace '{}' for AC4 commit precheck: {}",
+                    namespace, e
+                )
+            })?;
+            let mut all_known_ids: std::collections::BTreeSet<&str> =
+                live_memories.iter().map(|m| m.id.as_str()).collect();
+            for w in &batch_writes {
+                all_known_ids.insert(w.id.as_str());
             }
-            let staged = staged_ids.contains(target.as_str())
-                || staged_known
-                    .resolve(&target)
-                    .is_some_and(|resolved| staged_ids.contains(resolved.as_str()));
-            match store.get(&namespace, &target).await {
-                Ok(Some((_, p))) => {
-                    let now_ts = chrono::Utc::now().timestamp();
-                    if gate::is_retired(&p.metadata, now_ts)
-                        || crate::store::ladybug::is_retired_at(&p.metadata, now_ts)
-                    {
-                        return Err(format!(
-                            "BLOCKED (AC4): completion target '{}' is retired/superseded at commit time; re-run completion after fixing targets.",
-                            target
-                        ));
-                    }
-                    // ActiveRow CAS compares integer metadata.task.updated_at only;
-                    // use RowFingerprint when task.updated_at is absent or non-integer
-                    // so non-task targets and RFC3339-timestamped rows still validate.
-                    if let Some(expected_updated) = p
-                        .metadata
-                        .get("task")
-                        .and_then(|t| t.get("updated_at"))
-                        .and_then(Value::as_i64)
-                    {
-                        expected_heads.push(crate::rdf::action::ExpectedHead::ActiveRow {
-                            row_id: target.clone(),
-                            twin_id: None,
-                            expected_twin_version: None,
-                            expected_task_status: None,
-                            expected_updated_at: Some(expected_updated),
-                        });
-                    } else {
-                        expected_heads.push(crate::rdf::action::ExpectedHead::RowFingerprint {
-                            row_id: target.clone(),
-                            expected_fingerprint: crate::rdf::scenario::fingerprint_live_row(
-                                Some(&p),
-                                0,
-                            ),
-                        });
+            let known = crate::store::ladybug::KnownIds::new(all_known_ids.into_iter());
+            let staged_ids: std::collections::BTreeSet<&str> =
+                batch_writes.iter().map(|w| w.id.as_str()).collect();
+            let staged_known = crate::store::ladybug::KnownIds::new(staged_ids.iter().copied());
+            let mut cas_seen: std::collections::BTreeSet<String> =
+                std::collections::BTreeSet::new();
+            for (target, source_metas) in ac4_targets {
+                if target.is_empty() {
+                    continue;
+                }
+                let resolved_any = known.resolve(&target);
+                let staged_resolved = staged_known.resolve(&target);
+                // Self-target in any spelling: literal, resolved onto the
+                // completing task, or resolved onto its staged write.
+                if target == id
+                    || resolved_any.as_deref() == Some(id.as_str())
+                    || staged_resolved.as_deref() == Some(id.as_str())
+                {
+                    continue;
+                }
+                let is_staged = staged_ids.contains(target.as_str())
+                    || staged_resolved
+                        .as_ref()
+                        .is_some_and(|resolved| staged_ids.contains(resolved.as_str()));
+                // Effective own-namespace row: an exact (vault) source binds
+                // only its literal/stripped spellings, an ordinary source
+                // binds the KnownIds resolution - the same reading classify
+                // and upsert give the declaration.
+                let mut effective: Option<String> = None;
+                for meta in &source_metas {
+                    if crate::store::ladybug::has_exact_edge_targets(meta) {
+                        if let Some(candidate) = crate::parser::ingest::exact_target_match(
+                            &namespace,
+                            &target,
+                            |candidate| known.contains(candidate) || staged_ids.contains(candidate),
+                        ) {
+                            effective = Some(candidate.to_string());
+                            break;
+                        }
+                    } else if let Some(resolved) = &resolved_any {
+                        effective = Some(resolved.clone());
+                        break;
+                    } else if known.contains(&target) {
+                        effective = Some(target.clone());
+                        break;
                     }
                 }
-                Ok(None) => {
-                    if staged {
-                        continue;
+                let mut any_declared_or_materialized = false;
+                for meta in &source_metas {
+                    match crate::diagnostic::classify::classify_target(
+                        &known, &namespace, meta, &target,
+                    ) {
+                        crate::diagnostic::classify::TargetClass::Declared(_)
+                        | crate::diagnostic::classify::TargetClass::Materialized => {
+                            any_declared_or_materialized = true;
+                            break;
+                        }
+                        crate::diagnostic::classify::TargetClass::Orphaned => {}
                     }
-                    // Only reject missing targets that classify_target considers
-                    // resolvable/declared; orphaned targets remain non-blocking
-                    // per classify_unmatched.
-                    let is_resolvable_declared = source_metas.iter().any(|meta| {
-                        matches!(
-                            crate::diagnostic::classify::classify_target(
-                                &known, &namespace, meta, &target
-                            ),
-                            crate::diagnostic::classify::TargetClass::Declared(_)
-                        )
+                }
+                // A target qualified by another namespace names that
+                // namespace's row, not this one's: look it up where it
+                // lives. The batch commits in one namespace, so a foreign
+                // head cannot take a CAS guard here; retirement and
+                // materialization are still checked before commit.
+                let foreign_owner = target
+                    .split_once(crate::domain::NAMESPACE_SEPARATOR)
+                    .and_then(|(prefix, _)| {
+                        if prefix.is_empty()
+                            || prefix.contains('/')
+                            || prefix.eq_ignore_ascii_case(&namespace)
+                        {
+                            None
+                        } else {
+                            Some(prefix.to_string())
+                        }
                     });
-                    if is_resolvable_declared {
+                let effective_is_own = effective.as_ref().is_some_and(|candidate| {
+                    candidate
+                        .split_once(crate::domain::NAMESPACE_SEPARATOR)
+                        .map_or(true, |(prefix, _)| prefix.eq_ignore_ascii_case(&namespace))
+                });
+                if !is_staged && !effective_is_own {
+                    if let Some(owner) = foreign_owner {
+                        match store.get(&owner, &target).await {
+                            Ok(Some((_, p))) => {
+                                if gate::is_retired(&p.metadata, now_ts) {
+                                    return Err(format!(
+                                        "BLOCKED (AC4): completion target '{}' is retired/superseded at commit time; re-run completion after fixing targets.",
+                                        target
+                                    ));
+                                }
+                                continue;
+                            }
+                            Ok(None) => {
+                                if any_declared_or_materialized {
+                                    return Err(format!(
+                                        "BLOCKED (AC4): completion target '{}' is unmaterialized/dirty at commit time; re-run completion after fixing targets.",
+                                        target
+                                    ));
+                                }
+                                continue;
+                            }
+                            Err(e) => {
+                                return Err(format!(
+                                    "ERROR: could not verify AC4 target '{}' at commit time: {}",
+                                    target, e
+                                ));
+                            }
+                        }
+                    }
+                }
+                let Some(effective_id) = effective else {
+                    // Orphaned targets remain non-blocking per
+                    // classify_unmatched; a declared one (resolvable but
+                    // not materialized) still blocks.
+                    if any_declared_or_materialized {
                         return Err(format!(
                             "BLOCKED (AC4): completion target '{}' is unmaterialized/dirty at commit time; re-run completion after fixing targets.",
                             target
                         ));
                     }
+                    continue;
+                };
+                if effective_id == id {
+                    continue;
                 }
-                Err(e) => {
-                    return Err(format!(
-                        "ERROR: could not verify AC4 target '{}' at commit time: {}",
-                        target, e
-                    ));
+                let staged_effective = is_staged || staged_ids.contains(effective_id.as_str());
+                match store.get(&namespace, &effective_id).await {
+                    Ok(Some((_, p))) => {
+                        // Staged symmetry: this batch overwrites the head,
+                        // so its retirement does not block (the replacement
+                        // is what ships); the CAS guard still pins it.
+                        if !staged_effective && gate::is_retired(&p.metadata, now_ts) {
+                            return Err(format!(
+                                "BLOCKED (AC4): completion target '{}' is retired/superseded at commit time; re-run completion after fixing targets.",
+                                target
+                            ));
+                        }
+                        if cas_seen.insert(effective_id.clone()) {
+                            // ActiveRow CAS compares integer
+                            // metadata.task.updated_at only; use
+                            // RowFingerprint when task.updated_at is absent
+                            // or non-integer so non-task targets and
+                            // RFC3339-timestamped rows still validate.
+                            if let Some(expected_updated) = p
+                                .metadata
+                                .get("task")
+                                .and_then(|t| t.get("updated_at"))
+                                .and_then(Value::as_i64)
+                            {
+                                expected_heads.push(crate::rdf::action::ExpectedHead::ActiveRow {
+                                    row_id: effective_id.clone(),
+                                    twin_id: None,
+                                    expected_twin_version: None,
+                                    expected_task_status: None,
+                                    expected_updated_at: Some(expected_updated),
+                                });
+                            } else {
+                                expected_heads.push(
+                                    crate::rdf::action::ExpectedHead::RowFingerprint {
+                                        row_id: effective_id.clone(),
+                                        expected_fingerprint:
+                                            crate::rdf::scenario::fingerprint_live_row(Some(&p), 0),
+                                    },
+                                );
+                            }
+                        }
+                    }
+                    Ok(None) => {
+                        if staged_effective {
+                            continue;
+                        }
+                        if any_declared_or_materialized {
+                            return Err(format!(
+                                "BLOCKED (AC4): completion target '{}' is unmaterialized/dirty at commit time; re-run completion after fixing targets.",
+                                target
+                            ));
+                        }
+                    }
+                    Err(e) => {
+                        return Err(format!(
+                            "ERROR: could not verify AC4 target '{}' at commit time: {}",
+                            target, e
+                        ));
+                    }
                 }
             }
         }
@@ -14718,7 +15079,8 @@ exit 0
             let id = id.clone();
             async move {
                 handle_task_update(
-                    json!({ "namespace": "MyProj", "id": id, "status": "open" }),
+                    json!({ "namespace": "MyProj", "id": id,
+                "session_id": "s-compact", "status": "open" }),
                     emb(),
                     store,
                 )
@@ -16214,7 +16576,8 @@ exit 0
         let id = create_task(&store, "MyProj", "the work", 2).await;
 
         let reply = handle_task_update(
-            json!({ "namespace": "MyProj", "id": id, "status": "done" }),
+            json!({ "namespace": "MyProj", "id": id,
+                "session_id": "ses_a", "status": "done" }),
             emb(),
             store.clone(),
         )
@@ -16233,7 +16596,8 @@ exit 0
         let id = create_task(&store, "MyProj", "the work", 2).await;
 
         let reply = handle_task_update(
-            json!({ "namespace": "MyProj", "id": id, "note": "3 of 5: parser done" }),
+            json!({ "namespace": "MyProj", "id": id,
+                "session_id": "ses_a", "note": "3 of 5: parser done" }),
             emb(),
             store.clone(),
         )
@@ -16256,7 +16620,8 @@ exit 0
         let id = create_task(&store, "MyProj", "the work", 2).await;
 
         let reply = handle_task_update(
-            json!({ "namespace": "MyProj", "id": id, "note": "Owner: reply only, filed #465" }),
+            json!({ "namespace": "MyProj", "id": id,
+                "session_id": "ses_a", "note": "Owner: reply only, filed #465" }),
             emb(),
             store.clone(),
         )
@@ -16275,7 +16640,8 @@ exit 0
         let id = create_task(&store, "MyProj", "the work", 2).await;
 
         let reply = handle_task_update(
-            json!({ "namespace": "MyProj", "id": id, "note": "owner said skip the rerun" }),
+            json!({ "namespace": "MyProj", "id": id,
+                "session_id": "ses_a", "note": "owner said skip the rerun" }),
             emb(),
             store.clone(),
         )
@@ -16315,6 +16681,7 @@ exit 0
             json!({
                 "namespace": "MyProj",
                 "id": id,
+                "session_id": "ses_a",
                 "note": "Owner: no need to wait for fork CI; builds are slow"
             }),
             emb(),
@@ -16327,8 +16694,9 @@ exit 0
             nudge.contains(&format!("rule {rule_id} (Before sending a PR upstream")),
             "{nudge}"
         );
+        assert!(nudge.contains("one or more of:"), "{nudge}");
         assert!(
-            nudge.contains("supersede that memory with the exception"),
+            nudge.contains("supersede the affected") && nudge.contains("with the exception"),
             "{nudge}"
         );
         // The nudge it had before is still all there.
@@ -16360,6 +16728,86 @@ exit 0
         assert!(nudge.contains("neurostrata_add_memory"), "{nudge}");
         assert!(nudge.contains("waits_on"), "{nudge}");
         assert!(!nudge.contains("This may change"), "{nudge}");
+    }
+
+    /// Sets its flag when dropped: a live guard inside a pending embed
+    /// future flips it only when that future is dropped (abort), never
+    /// while a detached worker keeps the provider call running.
+    struct EmbedDropGuard(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+    impl Drop for EmbedDropGuard {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// An embedder that never answers, like a hung remote provider.
+    struct SlowEmbedder {
+        started: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        dropped: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        completed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    #[async_trait::async_trait]
+    impl Embedder for SlowEmbedder {
+        async fn embed(&self, _text: &str) -> anyhow::Result<Vec<f32>> {
+            self.started
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            let _guard = EmbedDropGuard(std::sync::Arc::clone(&self.dropped));
+            std::future::pending::<()>().await;
+            self.completed
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(vec![0.0; 4])
+        }
+        fn dimensions(&self) -> usize {
+            4
+        }
+    }
+
+    #[tokio::test]
+    async fn ruling_nudge_aborts_the_embed_worker_on_timeout() {
+        let store = store_with_namespace("MyProj").await;
+        let started = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let dropped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let completed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let slow: Arc<dyn Embedder> = Arc::new(SlowEmbedder {
+            started: std::sync::Arc::clone(&started),
+            dropped: std::sync::Arc::clone(&dropped),
+            completed: std::sync::Arc::clone(&completed),
+        });
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(250);
+
+        let err = rules_a_ruling_may_change(
+            &slow,
+            &store,
+            "MyProj",
+            "Owner: no need to wait for fork CI; builds are slow",
+            deadline,
+        )
+        .await
+        .expect_err("the embed must time out");
+        assert!(err.to_string().contains("timed out"), "{err}");
+        assert!(
+            started.load(std::sync::atomic::Ordering::SeqCst),
+            "the embed worker must have started before the deadline"
+        );
+        // An aborted task's future is dropped at its next poll; give the
+        // runtime bounded chances to reap it. A detached worker (the old
+        // behavior) would keep this flag false forever.
+        for _ in 0..200 {
+            if dropped.load(std::sync::atomic::Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(
+            dropped.load(std::sync::atomic::Ordering::SeqCst),
+            "timed-out embed worker must be aborted, not detached"
+        );
+        assert!(
+            !completed.load(std::sync::atomic::Ordering::SeqCst),
+            "no provider call may complete after the deadline"
+        );
     }
 
     #[tokio::test]
@@ -16477,6 +16925,323 @@ exit 0
     }
 
     #[tokio::test]
+    async fn ruling_nudge_skips_empty_content_and_private_rows() {
+        let store = store_with_namespace("MyProj").await;
+        let note = "Owner: no need to wait for fork CI; builds are slow";
+        // Empty content row should never be named.
+        let empty_id = seed_ruling_row(&store, "MyProj", "rule", "", json!({})).await;
+        // Private row should never be named.
+        let private_id = seed_ruling_row(
+            &store,
+            "MyProj",
+            "rule",
+            "Before sending a PR upstream, fork CI must be green",
+            json!({ "eligibility": "private" }),
+        )
+        .await;
+        let rows = ruling_candidates(&emb(), &store, "MyProj", Some(note), ruling_deadline())
+            .await
+            .expect("ruling note");
+        let ids: Vec<&str> = rows.iter().map(|r| r.id.as_str()).collect();
+        assert!(
+            !ids.iter().any(|id| *id == empty_id.as_str()),
+            "empty row must not be named: {ids:?}"
+        );
+        assert!(
+            !ids.iter().any(|id| *id == private_id.as_str()),
+            "private row must not be named: {ids:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn ruling_nudge_pluralizes_when_multiple_memories_named() {
+        let rows = vec![
+            RulingRelated {
+                id: "r1".to_string(),
+                memory_type: "rule".to_string(),
+                content: "Rule one".to_string(),
+            },
+            RulingRelated {
+                id: "r2".to_string(),
+                memory_type: "fact".to_string(),
+                content: "Fact two".to_string(),
+            },
+        ];
+        let nudge = ruling_nudge("t-1", Some("owner said skip it"), Some(&rows));
+        let nudge = nudge.as_str().expect("nudge");
+        assert!(nudge.contains("one or more of:"), "{nudge}");
+        assert!(nudge.contains("affected memories"), "{nudge}");
+    }
+
+    #[test]
+    fn ruling_nudge_may_name_rejects_empty_and_private_rows() {
+        let now = chrono::Utc::now().timestamp();
+        let payload = |content: &str, metadata: Value| MemoryPayload {
+            content: content.to_string(),
+            user_id: "kenton".to_string(),
+            memory_type: "rule".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata,
+        };
+        assert!(ruling_may_name(&payload("A real rule", json!({})), now));
+        assert!(!ruling_may_name(&payload("", json!({})), now));
+        assert!(!ruling_may_name(&payload("   ", json!({})), now));
+        assert!(!ruling_may_name(
+            &payload("A real rule", json!({ "eligibility": "private" })),
+            now
+        ));
+        assert!(!ruling_may_name(
+            &payload("A real rule", json!({ "eligibility": "Private" })),
+            now
+        ));
+        assert!(ruling_may_name(
+            &payload("A real rule", json!({ "eligibility": "shareable" })),
+            now
+        ));
+    }
+
+    #[test]
+    fn ruling_nudge_note_cap_counts_chars_not_bytes() {
+        let ascii = "x".repeat(2100);
+        assert_eq!(capped_note(&ascii).chars().count(), RULING_NOTE_MAX_CHARS);
+        let multibyte = "é".repeat(2100);
+        let capped = capped_note(&multibyte);
+        assert_eq!(capped.chars().count(), RULING_NOTE_MAX_CHARS);
+        assert_eq!(capped, "é".repeat(RULING_NOTE_MAX_CHARS).as_str());
+        assert_eq!(capped_note("short note"), "short note");
+    }
+
+    /// Records the char count of every text handed to the embedder.
+    struct RecordingEmbedder {
+        seen: Arc<std::sync::Mutex<Vec<usize>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Embedder for RecordingEmbedder {
+        async fn embed(&self, text: &str) -> anyhow::Result<Vec<f32>> {
+            self.seen
+                .lock()
+                .expect("recording lock")
+                .push(text.chars().count());
+            StubEmbedder.embed(text).await
+        }
+        fn dimensions(&self) -> usize {
+            4
+        }
+    }
+
+    #[tokio::test]
+    async fn ruling_nudge_caps_embed_input_at_2000_chars() {
+        let store = store_with_namespace("MyProj").await;
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorder: Arc<dyn Embedder> = Arc::new(RecordingEmbedder {
+            seen: Arc::clone(&seen),
+        });
+        let note = format!("Owner: no need to wait {}", "é".repeat(3000));
+        let _rows = ruling_candidates(&recorder, &store, "MyProj", Some(&note), ruling_deadline())
+            .await
+            .expect("a ruling note");
+        assert_eq!(*seen.lock().expect("recording lock"), vec![2000]);
+    }
+
+    #[test]
+    fn ruling_nudge_reread_deadline_keeps_minimum_budget() {
+        let before = tokio::time::Instant::now();
+        let floored = ruling_reread_deadline(before - std::time::Duration::from_secs(1));
+        assert!(
+            floored >= before + RULING_REREAD_MIN_TIMEOUT - std::time::Duration::from_millis(50),
+            "re-read floor must reserve the minimum budget"
+        );
+        assert!(
+            floored <= before + RULING_REREAD_MIN_TIMEOUT + std::time::Duration::from_millis(500)
+        );
+        let far = before + std::time::Duration::from_secs(10);
+        assert_eq!(ruling_reread_deadline(far), far);
+    }
+
+    #[tokio::test]
+    async fn ruling_nudge_reread_backfills_and_keeps_searched_preview() {
+        let store = store_with_namespace("MyProj").await;
+        let mut ids = Vec::new();
+        for i in 1..=4 {
+            ids.push(
+                seed_ruling_row(
+                    &store,
+                    "MyProj",
+                    "rule",
+                    &format!("Stored rule text {i}"),
+                    json!({}),
+                )
+                .await,
+            );
+        }
+        let rows: Vec<RulingRelated> = ids
+            .iter()
+            .enumerate()
+            .map(|(i, id)| RulingRelated {
+                id: id.clone(),
+                memory_type: "rule".to_string(),
+                content: format!("Preview as searched {}", i + 1),
+            })
+            .collect();
+        // First candidate retired after the search; second edited after it.
+        store
+            .upsert(
+                "MyProj",
+                &ids[0],
+                StubEmbedder.embed("Stored rule text 1").await.unwrap(),
+                MemoryPayload {
+                    content: "Stored rule text 1".to_string(),
+                    user_id: "kenton".to_string(),
+                    memory_type: "rule".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: json!({ "superseded_by": "newer" }),
+                },
+            )
+            .await
+            .expect("retire the first candidate");
+        store
+            .upsert(
+                "MyProj",
+                &ids[1],
+                StubEmbedder.embed("Edited unseen text").await.unwrap(),
+                MemoryPayload {
+                    content: "Edited unseen text".to_string(),
+                    user_id: "kenton".to_string(),
+                    memory_type: "rule".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: json!({}),
+                },
+            )
+            .await
+            .expect("edit the second candidate");
+        let kept =
+            ruling_candidates_still_nameable(&store, "MyProj", rows, ruling_deadline()).await;
+        let kept_ids: Vec<&str> = kept.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(
+            kept_ids,
+            vec![ids[1].as_str(), ids[2].as_str(), ids[3].as_str()]
+        );
+        assert_eq!(kept[0].content, "Preview as searched 2");
+        assert!(!kept.iter().any(|r| r.content.contains("Edited unseen")));
+    }
+
+    #[tokio::test]
+    async fn ruling_nudge_reread_rejects_mesh_imported_and_private_rows() {
+        let store = store_with_namespace("MyProj").await;
+        let imported = seed_ruling_row(
+            &store,
+            "MyProj",
+            "rule",
+            "Wait for fork CI to pass",
+            json!({ "mesh": { "origin": "mesh-import" } }),
+        )
+        .await;
+        let private = seed_ruling_row(
+            &store,
+            "MyProj",
+            "rule",
+            "Fork CI must pass first",
+            json!({ "eligibility": "private" }),
+        )
+        .await;
+        let local =
+            seed_ruling_row(&store, "MyProj", "rule", "Fork CI has to pass", json!({})).await;
+        let rows = vec![
+            RulingRelated {
+                id: imported.clone(),
+                memory_type: "rule".to_string(),
+                content: "Wait for fork CI to pass".to_string(),
+            },
+            RulingRelated {
+                id: private.clone(),
+                memory_type: "rule".to_string(),
+                content: "Fork CI must pass first".to_string(),
+            },
+            RulingRelated {
+                id: local.clone(),
+                memory_type: "rule".to_string(),
+                content: "Fork CI has to pass".to_string(),
+            },
+        ];
+        let kept =
+            ruling_candidates_still_nameable(&store, "MyProj", rows, ruling_deadline()).await;
+        assert_eq!(
+            kept.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            vec![local.as_str()]
+        );
+    }
+
+    fn canned_ruling_result(id: &str, memory_type: &str, content: &str) -> SearchResult {
+        SearchResult {
+            id: id.to_string(),
+            score: 1.0,
+            payload: MemoryPayload {
+                content: content.to_string(),
+                user_id: "kenton".to_string(),
+                memory_type: memory_type.to_string(),
+                agent_name: None,
+                location: String::new(),
+                location_lines: String::new(),
+                metadata: json!({}),
+            },
+            evidence: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn ruling_nudge_keeps_first_round_rows_when_second_round_fails() {
+        let inner = store_with_namespace("MyProj").await;
+        let mut canned = vec![canned_ruling_result(
+            "rule-1",
+            "rule",
+            "Wait for fork CI to pass",
+        )];
+        for i in 0..(RULING_SEARCH_FETCH - 1) {
+            canned.push(canned_ruling_result(
+                &format!("ctx-{i}"),
+                "context",
+                "filler",
+            ));
+        }
+        let double = HeldTurnSearchStore::new(inner, false, false)
+            .with_canned_search(canned)
+            .failing_on_search_call(2);
+        let calls = Arc::clone(&double.search_calls);
+        let store: Arc<dyn VectorStore> = Arc::new(double);
+        let note = "Owner: no need to wait for fork CI; builds are slow";
+        let rows = ruling_candidates(&emb(), &store, "MyProj", Some(note), ruling_deadline())
+            .await
+            .expect("a ruling note");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert!(rows.iter().any(|r| r.id == "rule-1"), "{rows:?}");
+    }
+
+    #[tokio::test]
+    async fn ruling_nudge_stops_after_a_short_first_page() {
+        let inner = store_with_namespace("MyProj").await;
+        let canned = vec![
+            canned_ruling_result("rule-1", "rule", "Wait for fork CI to pass"),
+            canned_ruling_result("ctx-1", "context", "filler"),
+        ];
+        let double = HeldTurnSearchStore::new(inner, false, false).with_canned_search(canned);
+        let calls = Arc::clone(&double.search_calls);
+        let store: Arc<dyn VectorStore> = Arc::new(double);
+        let note = "Owner: no need to wait for fork CI; builds are slow";
+        let rows = ruling_candidates(&emb(), &store, "MyProj", Some(note), ruling_deadline())
+            .await
+            .expect("a ruling note");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(rows.iter().any(|r| r.id == "rule-1"), "{rows:?}");
+    }
+
+    #[tokio::test]
     async fn ruling_nudge_labels_a_fact_as_a_fact() {
         let store = store_with_namespace("MyProj").await;
         let fact = "Fork CI on the mirror takes about forty minutes per run";
@@ -16563,6 +17328,9 @@ exit 0
         stall_reread: bool,
         fail_search: bool,
         searched: Arc<std::sync::atomic::AtomicBool>,
+        search_calls: Arc<std::sync::atomic::AtomicUsize>,
+        fail_on_search_call: Option<usize>,
+        canned_search: Option<Vec<SearchResult>>,
     }
 
     impl HeldTurnSearchStore {
@@ -16574,11 +17342,24 @@ exit 0
                 stall_reread,
                 fail_search: false,
                 searched: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                search_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                fail_on_search_call: None,
+                canned_search: None,
             }
         }
 
         fn failing_search(mut self) -> Self {
             self.fail_search = true;
+            self
+        }
+
+        fn failing_on_search_call(mut self, call: usize) -> Self {
+            self.fail_on_search_call = Some(call);
+            self
+        }
+
+        fn with_canned_search(mut self, results: Vec<SearchResult>) -> Self {
+            self.canned_search = Some(results);
             self
         }
     }
@@ -16615,11 +17396,18 @@ exit 0
             include_tasks: bool,
             include_archived: bool,
         ) -> anyhow::Result<Vec<SearchResult>> {
-            if self.fail_search {
+            let call = self
+                .search_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                + 1;
+            if self.fail_search || self.fail_on_search_call == Some(call) {
                 anyhow::bail!("injected search failure");
             }
             self.searched
                 .store(true, std::sync::atomic::Ordering::SeqCst);
+            if let Some(canned) = &self.canned_search {
+                return Ok(canned.iter().take(limit).cloned().collect());
+            }
             if self.hold_search {
                 let held = RULING_SEARCH_TIMEOUT + std::time::Duration::from_secs(2);
                 self.busy.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -16728,7 +17516,8 @@ exit 0
         let note = "Owner said skip the rerun; fork CI is enough";
 
         let reply = handle_task_update(
-            json!({ "namespace": "MyProj", "id": id, "note": note }),
+            json!({ "namespace": "MyProj", "id": id,
+                "session_id": "ses_a", "note": note }),
             emb(),
             store,
         )
@@ -16768,7 +17557,8 @@ exit 0
         let reply = tokio::time::timeout(
             RULING_SEARCH_TIMEOUT + std::time::Duration::from_secs(5),
             handle_task_update(
-                json!({ "namespace": "MyProj", "id": id, "note": note }),
+                json!({ "namespace": "MyProj", "id": id,
+                "session_id": "ses_a", "note": note }),
                 emb(),
                 store,
             ),
@@ -16840,7 +17630,8 @@ exit 0
         let id = create_task(&store, "MyProj", "the work", 2).await;
 
         let reply = handle_task_update(
-            json!({ "namespace": "MyProj", "id": id, "note": "3 of 5: parser done" }),
+            json!({ "namespace": "MyProj", "id": id,
+                "session_id": "ses_a", "note": "3 of 5: parser done" }),
             emb(),
             store.clone(),
         )
@@ -16858,7 +17649,8 @@ exit 0
         let id = create_task(&store, "MyProj", "the work", 2).await;
 
         let reply = handle_task_update(
-            json!({ "namespace": "MyProj", "id": id, "note": "still here" }),
+            json!({ "namespace": "MyProj", "id": id,
+                "session_id": "ses_a", "note": "still here" }),
             emb(),
             store.clone(),
         )
@@ -16908,7 +17700,8 @@ exit 0
         let store = store_with_namespace("MyProj").await;
         let id = create_task(&store, "MyProj", "the work", 2).await;
         let reply = handle_task_update(
-            json!({ "namespace": "MyProj", "id": id, "status": "canceled" }),
+            json!({ "namespace": "MyProj", "id": id,
+                "session_id": "ses_a", "status": "canceled" }),
             emb(),
             store.clone(),
         )
@@ -16930,6 +17723,7 @@ exit 0
             json!({
                 "namespace": "MyProj",
                 "id": id,
+                "session_id": "ses_a",
                 "title": "Fix LadybugDB parallel-test mmap flake (smaller test buffer pool)",
             }),
             emb(),
@@ -16986,7 +17780,8 @@ exit 0
         // A rename that skipped the re-embed would leave search matching the
         // old title, so the embedder is on the critical path.
         let reply = handle_task_update(
-            json!({ "namespace": "MyProj", "id": id, "title": "the new words" }),
+            json!({ "namespace": "MyProj", "id": id,
+                "session_id": "ses_a", "title": "the new words" }),
             Arc::new(FailEmbedder),
             store.clone(),
         )
@@ -17004,7 +17799,8 @@ exit 0
 
         // The same call with a working embedder moves the vector too.
         handle_task_update(
-            json!({ "namespace": "MyProj", "id": id, "title": "the new words" }),
+            json!({ "namespace": "MyProj", "id": id,
+                "session_id": "ses_a", "title": "the new words" }),
             emb(),
             store.clone(),
         )
@@ -17022,7 +17818,8 @@ exit 0
 
         for blank in ["", "   ", "\n\t "] {
             let reply = handle_task_update(
-                json!({ "namespace": "MyProj", "id": id, "title": blank }),
+                json!({ "namespace": "MyProj", "id": id,
+                "session_id": "ses_a", "title": blank }),
                 emb(),
                 store.clone(),
             )
@@ -17112,7 +17909,8 @@ exit 0
         let too_long = "x".repeat(MAX_TITLE + 1);
 
         let reply = handle_task_update(
-            json!({ "namespace": "MyProj", "id": id, "title": too_long.clone() }),
+            json!({ "namespace": "MyProj", "id": id,
+                "session_id": "ses_a", "title": too_long.clone() }),
             emb(),
             store.clone(),
         )
@@ -17135,7 +17933,8 @@ exit 0
         // Exactly at the limit is legal on both paths.
         let at_limit = "y".repeat(MAX_TITLE);
         let reply = handle_task_update(
-            json!({ "namespace": "MyProj", "id": id, "title": at_limit.clone() }),
+            json!({ "namespace": "MyProj", "id": id,
+                "session_id": "ses_a", "title": at_limit.clone() }),
             emb(),
             store.clone(),
         )
@@ -17150,7 +17949,8 @@ exit 0
         let store = store_with_namespace("MyProj").await;
         let id = create_task(&store, "MyProj", "the work", 2).await;
         let reply = handle_task_update(
-            json!({ "namespace": "MyProj", "id": id, "title": "the work" }),
+            json!({ "namespace": "MyProj", "id": id,
+                "session_id": "ses_a", "title": "the work" }),
             emb(),
             store.clone(),
         )
@@ -17987,7 +18787,8 @@ exit 0
         };
 
         let reply = handle_task_update(
-            json!({ "namespace": "MyProj", "id": id, "note": format!("Handoff: push with {key}") }),
+            json!({ "namespace": "MyProj", "id": id,
+                "session_id": "ses_a", "note": format!("Handoff: push with {key}") }),
             emb(),
             store.clone(),
         )
@@ -18001,7 +18802,8 @@ exit 0
         assert!(!history().await.contains(key), "no raw secret in history");
 
         let reply = handle_task_update(
-            json!({ "namespace": "MyProj", "id": id, "note": "Handoff: run the suite" }),
+            json!({ "namespace": "MyProj", "id": id,
+                "session_id": "ses_a", "note": "Handoff: run the suite" }),
             emb(),
             store.clone(),
         )
@@ -18101,7 +18903,8 @@ exit 0
 
         // A secret in a rename is redacted; the stored title replaces it.
         let reply = handle_task_update(
-            json!({ "namespace": "MyProj", "id": id, "title": format!("rotate {key} now") }),
+            json!({ "namespace": "MyProj", "id": id,
+                "session_id": "ses_a", "title": format!("rotate {key} now") }),
             emb(),
             store.clone(),
         )
@@ -18119,6 +18922,7 @@ exit 0
             json!({
                 "namespace": "MyProj",
                 "id": id,
+                "session_id": "ses_a",
                 "reason": "rotated",
                 "memory": { "content": "rotate credentials on a schedule" },
                 "follow_up_tasks": [{ "title": "audit", "description": format!("check {key}") }],
@@ -18390,8 +19194,8 @@ exit 0
             "refusal must name the holder"
         );
         assert!(
-            stolen.contains("ses_old"),
-            "refusal must name the holding session id"
+            !stolen.contains("ses_old"),
+            "refusal must not leak the raw holder session id: {stolen}"
         );
 
         // Without the resolution note the unblock is refused: it is the
@@ -18496,7 +19300,16 @@ exit 0
         )
         .await;
         assert!(second.starts_with("ERROR: task"), "{}", second);
-        assert!(second.contains("claimed by agent-a"), "{}", second);
+        assert!(
+            second.contains("claimed by the current holder"),
+            "{}",
+            second
+        );
+        assert!(
+            !second.contains("ses_a"),
+            "must not leak holder session id: {}",
+            second
+        );
         assert!(second.contains("duplicate work"), "{}", second);
 
         let (_, payload) = store.get("MyProj", &id).await.unwrap().unwrap();
@@ -18537,8 +19350,13 @@ exit 0
             .expect("the loser replied");
         assert!(loser.starts_with("ERROR: task"), "{}", loser);
         assert!(
-            loser.contains("claimed by agent-"),
-            "the loser is told who holds the task: {}",
+            loser.contains("claimed by the current holder"),
+            "the loser is told the task is held: {}",
+            loser
+        );
+        assert!(
+            !loser.contains("ses_a") && !loser.contains("ses_b"),
+            "loser must not leak holder session id: {}",
             loser
         );
 
@@ -19074,7 +19892,8 @@ exit 0
     /// Adds `note` to task `id`, dated `days_ago` days back.
     async fn add_dated_note(store: &Arc<dyn VectorStore>, id: &str, note: &str, days_ago: i64) {
         let reply = handle_task_update(
-            json!({ "namespace": "MyProj", "id": id, "note": note }),
+            json!({ "namespace": "MyProj", "id": id,
+                "session_id": "ses_a", "note": note }),
             emb(),
             store.clone(),
         )
@@ -19458,6 +20277,151 @@ exit 0
         );
     }
 
+    /// #672 P2-2/P2-3/P3-2: dedupe identical notes, break timestamp ties
+    /// deterministically, and normalize stored string stamps to RFC3339.
+    #[tokio::test]
+    async fn related_rulings_dedupe_tiebreak_and_normalize_string_at() {
+        let store = store_with_namespace("MyProj").await;
+        let reader = create_related_task(&store, "reader", json!({ "labels": ["y"] })).await;
+        let a = create_related_task(&store, "a-task", json!({ "labels": ["y"] })).await;
+        let b = create_related_task(&store, "b-task", json!({ "labels": ["y"] })).await;
+        let at = (chrono::Utc::now() - chrono::Duration::days(1))
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        // Same timestamp + same note duplicated in task a (dedupe).
+        for id in [&a, &a, &b] {
+            let (vector, mut payload) = store.get("MyProj", id).await.unwrap().unwrap();
+            let history = payload.metadata["task"]["history"].as_array_mut().unwrap();
+            history.push(json!({
+                "at": at,
+                "note": "Owner: decided to keep the old wire format",
+            }));
+            store.upsert("MyProj", id, vector, payload).await.unwrap();
+        }
+        // Same timestamp but different note on task a to exercise tie-break.
+        let (vector, mut payload) = store.get("MyProj", &a).await.unwrap().unwrap();
+        let history = payload.metadata["task"]["history"].as_array_mut().unwrap();
+        history.push(json!({
+            "at": at,
+            "note": "Owner: decided to allow canary rollout",
+        }));
+        store.upsert("MyProj", &a, vector, payload).await.unwrap();
+
+        let read: Value = serde_json::from_str(
+            &handle_task_get(
+                json!({ "id": reader, "namespace": "MyProj" }),
+                store.clone(),
+                &crate::context::delivered::DeliveredLedger::default(),
+            )
+            .await,
+        )
+        .unwrap();
+        let rulings = read["related_rulings"]
+            .as_array()
+            .expect("related_rulings array");
+        // Dedupe removes the duplicate a-task/old-wire entry.
+        assert_eq!(rulings.len(), 3, "{read}");
+        // Tie-break at same timestamp: task_id asc, then note asc.
+        // Generated IDs are random, so derive the expected order from the
+        // actual IDs using the same (task_id, note) ordering.
+        let mut expected = vec![
+            (a.clone(), "Owner: decided to allow canary rollout"),
+            (a.clone(), "Owner: decided to keep the old wire format"),
+            (b.clone(), "Owner: decided to keep the old wire format"),
+        ];
+        expected.sort();
+        for (i, (task_id, note)) in expected.iter().enumerate() {
+            assert_eq!(rulings[i]["task_id"], json!(task_id), "{read}");
+            assert_eq!(rulings[i]["note"], json!(note), "{read}");
+        }
+        // P3-2: string stamp normalized to RFC3339 seconds form.
+        for r in rulings {
+            let at = r["at"].as_str().expect("at string");
+            let parsed = chrono::DateTime::parse_from_rfc3339(at).expect("rfc3339");
+            assert_eq!(
+                at,
+                parsed
+                    .with_timezone(&chrono::Utc)
+                    .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+            );
+        }
+    }
+
+    /// #672 P2-9: missing task is reported as an error (not silent empty list).
+    #[tokio::test]
+    async fn related_rulings_missing_task_is_error() {
+        let store = store_with_namespace("MyProj").await;
+        let err = related_rulings(&store, "MyProj", "no-such-task")
+            .await
+            .expect_err("missing task must error");
+        assert!(err.contains("task not found"), "{err}");
+    }
+
+    /// #672 P3-7: oversized title/note are bounded in the reply.
+    #[tokio::test]
+    async fn related_rulings_caps_oversized_text() {
+        let store = store_with_namespace("MyProj").await;
+        let reader = create_related_task(&store, "reader", json!({ "labels": ["y"] })).await;
+        let big = create_related_task(&store, "big", json!({ "labels": ["y"] })).await;
+        // Inflate stored title/content directly (bypasses create-time title limit).
+        let (vector, mut payload) = store.get("MyProj", &big).await.unwrap().unwrap();
+        payload.content = format!("big {}", "t".repeat(3000));
+        store.upsert("MyProj", &big, vector, payload).await.unwrap();
+        let big_note = format!("Owner: decided {}", "n".repeat(3000));
+        add_dated_note(&store, &big, &big_note, 1).await;
+        let read: Value = serde_json::from_str(
+            &handle_task_get(
+                json!({ "id": reader, "namespace": "MyProj" }),
+                store.clone(),
+                &crate::context::delivered::DeliveredLedger::default(),
+            )
+            .await,
+        )
+        .unwrap();
+        let entry = &read["related_rulings"][0];
+        let title = entry["title"].as_str().unwrap();
+        let note = entry["note"].as_str().unwrap();
+        assert!(title.len() <= 2048, "title len {}", title.len());
+        assert!(note.len() <= 2048, "note len {}", note.len());
+        assert!(title.starts_with("big "));
+        assert!(note.starts_with("Owner: decided "));
+        assert_eq!(
+            entry["title_truncated"], true,
+            "oversized title must be flagged: {entry}"
+        );
+        assert_eq!(
+            entry["note_truncated"], true,
+            "oversized note must be flagged: {entry}"
+        );
+    }
+
+    /// #672: text under the cap carries no truncation signal.
+    #[tokio::test]
+    async fn related_rulings_short_text_has_no_truncation_signal() {
+        let store = store_with_namespace("MyProj").await;
+        let reader = create_related_task(&store, "reader", json!({ "labels": ["y"] })).await;
+        let small = create_related_task(&store, "small", json!({ "labels": ["y"] })).await;
+        add_dated_note(&store, &small, "Owner: decided short", 1).await;
+        let read: Value = serde_json::from_str(
+            &handle_task_get(
+                json!({ "id": reader, "namespace": "MyProj" }),
+                store.clone(),
+                &crate::context::delivered::DeliveredLedger::default(),
+            )
+            .await,
+        )
+        .unwrap();
+        let entry = &read["related_rulings"][0];
+        assert_eq!(entry["note"].as_str(), Some("Owner: decided short"));
+        assert!(
+            entry.get("note_truncated").is_none(),
+            "short note must not be flagged: {entry}"
+        );
+        assert!(
+            entry.get("title_truncated").is_none(),
+            "short title must not be flagged: {entry}"
+        );
+    }
+
     fn decision_ids(reply: &Value) -> Vec<String> {
         reply["task_decisions"]
             .as_array()
@@ -19790,6 +20754,26 @@ exit 0
         for (k, v) in extra.as_object().unwrap() {
             args[k] = v.clone();
         }
+        // F2: sessionless callers cannot bypass a live other-held claim. Default
+        // to the holder session when the test did not specify one. An explicit
+        // null means "no session" (used by sessionless-bypass tests).
+        if args.get("session_id").is_some_and(Value::is_null) {
+            args.as_object_mut().unwrap().remove("session_id");
+        } else if args.get("session_id").is_none() {
+            if let Ok((task, _)) = load_task(store, "MyProj", id).await {
+                if let Some(sid) = task
+                    .payload
+                    .metadata
+                    .get("task")
+                    .and_then(|t| t.get("claim"))
+                    .and_then(|c| c.get("holder"))
+                    .and_then(|h| h.get("session_id"))
+                    .and_then(Value::as_str)
+                {
+                    args["session_id"] = json!(sid);
+                }
+            }
+        }
         handle_task_update(args, emb(), store.clone()).await
     }
 
@@ -19802,6 +20786,26 @@ exit 0
                                "memory": { "content": "the lesson of this work" } });
         for (k, v) in extra.as_object().unwrap() {
             args[k] = v.clone();
+        }
+        // F2: sessionless callers cannot bypass a live other-held claim. Default
+        // to the holder session when the test did not specify one. An explicit
+        // null means "no session" (used by sessionless-bypass tests).
+        if args.get("session_id").is_some_and(Value::is_null) {
+            args.as_object_mut().unwrap().remove("session_id");
+        } else if args.get("session_id").is_none() {
+            if let Ok((task, _)) = load_task(store, "MyProj", id).await {
+                if let Some(sid) = task
+                    .payload
+                    .metadata
+                    .get("task")
+                    .and_then(|t| t.get("claim"))
+                    .and_then(|c| c.get("holder"))
+                    .and_then(|h| h.get("session_id"))
+                    .and_then(Value::as_str)
+                {
+                    args["session_id"] = json!(sid);
+                }
+            }
         }
         handle_task_complete(args, emb(), store.clone(), None, quiet_bus()).await
     }
@@ -19898,6 +20902,13 @@ exit 0
         }
 
         let reason = "owner: session A's process was killed";
+        static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+        let _g = LOCK
+            .get_or_init(|| tokio::sync::Mutex::new(()))
+            .lock()
+            .await;
+        let oldp = std::env::var("NEUROSTRATA_PRINCIPAL").ok();
+        std::env::set_var("NEUROSTRATA_PRINCIPAL", "admin");
         let took = claim_with(
             &store,
             &id,
@@ -19905,6 +20916,11 @@ exit 0
             json!({ "takeover": true, "reason": reason, "holder_session_id": "ses_a" }),
         )
         .await;
+        match oldp {
+            Some(v) => std::env::set_var("NEUROSTRATA_PRINCIPAL", v),
+            None => std::env::remove_var("NEUROSTRATA_PRINCIPAL"),
+        }
+        drop(_g);
         assert!(!took.starts_with("ERROR"), "{took}");
         let task = stored_task(&store, &id).await;
         assert_eq!(task["status"], "in_progress", "{task}");
@@ -19931,6 +20947,98 @@ exit 0
         );
     }
 
+    /// #672 P1-B: caller-supplied takeover args alone do not authorize a
+    /// live-claim takeover; an authenticated admin/owner principal is required.
+    #[tokio::test]
+    async fn live_takeover_requires_authenticated_admin_owner() {
+        static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+        let _g = LOCK
+            .get_or_init(|| tokio::sync::Mutex::new(()))
+            .lock()
+            .await;
+        let oldp = std::env::var("NEUROSTRATA_PRINCIPAL").ok();
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim_as(&store, &id, "ses_a").await;
+
+        // (a) unprivileged caller guessing the holder id is refused.
+        std::env::set_var("NEUROSTRATA_PRINCIPAL", "anonymous");
+        let refused = claim_with(
+            &store,
+            &id,
+            "ses_b",
+            json!({ "takeover": true, "reason": "owner says so", "holder_session_id": "ses_a" }),
+        )
+        .await;
+        assert!(refused.starts_with("ERROR"), "{refused}");
+        assert!(refused.contains("admin/owner authority"), "{refused}");
+        assert!(
+            !refused.contains("ses_a"),
+            "refusal must not leak holder id: {refused}"
+        );
+        let task = stored_task(&store, &id).await;
+        assert_eq!(task["claim"]["holder"]["session_id"], "ses_a", "{task}");
+
+        // (b) authorized principal with the same args succeeds.
+        std::env::set_var("NEUROSTRATA_PRINCIPAL", "admin");
+        let took = claim_with(
+            &store,
+            &id,
+            "ses_b",
+            json!({ "takeover": true, "reason": "owner says so", "holder_session_id": "ses_a" }),
+        )
+        .await;
+        match oldp {
+            Some(v) => std::env::set_var("NEUROSTRATA_PRINCIPAL", v),
+            None => std::env::remove_var("NEUROSTRATA_PRINCIPAL"),
+        }
+        drop(_g);
+        assert!(!took.starts_with("ERROR"), "{took}");
+        let task = stored_task(&store, &id).await;
+        assert_eq!(task["claim"]["holder"]["session_id"], "ses_b", "{task}");
+    }
+
+    /// #672 P1-B / #723: a request delegated as `alice` must not inherit the
+    /// daemon's `admin` base principal for the takeover gate. The MCP entrypoint
+    /// scopes the delegated identity, and `claim_into` must read that scoped
+    /// principal rather than the process/config one.
+    #[tokio::test]
+    async fn delegated_principal_cannot_take_over_a_live_claim() {
+        let _env = crate::rebac::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let oldp = std::env::var("NEUROSTRATA_PRINCIPAL").ok();
+        std::env::set_var("NEUROSTRATA_PRINCIPAL", "admin");
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim_as(&store, &id, "ses_a").await;
+
+        let refused = crate::server::with_authenticated_principal_for_test(
+            "alice",
+            claim_with(
+                &store,
+                &id,
+                "ses_b",
+                json!({ "takeover": true, "reason": "owner says so", "holder_session_id": "ses_a" }),
+            ),
+        )
+        .await;
+
+        match oldp {
+            Some(v) => std::env::set_var("NEUROSTRATA_PRINCIPAL", v),
+            None => std::env::remove_var("NEUROSTRATA_PRINCIPAL"),
+        }
+        drop(_env);
+        assert!(refused.starts_with("ERROR"), "{refused}");
+        assert!(refused.contains("admin/owner authority"), "{refused}");
+        assert!(
+            !refused.contains("ses_a"),
+            "refusal must not leak holder id: {refused}"
+        );
+        let task = stored_task(&store, &id).await;
+        assert_eq!(task["claim"]["holder"]["session_id"], "ses_a", "{task}");
+    }
+
     /// The owner says session A is gone; two takeovers act on that word. The
     /// first replaces A; the second, late or retried, still names A and must
     /// not evict the session that took the claim since.
@@ -19941,7 +21049,13 @@ exit 0
         claim_as(&store, &id, "ses_a").await;
         let replace_a = json!({ "takeover": true, "reason": "owner: A was killed",
                                 "holder_session_id": "ses_a" });
+        let oldp = std::env::var("NEUROSTRATA_PRINCIPAL").ok();
+        std::env::set_var("NEUROSTRATA_PRINCIPAL", "admin");
         let first = claim_with(&store, &id, "ses_b", replace_a.clone()).await;
+        match oldp {
+            Some(v) => std::env::set_var("NEUROSTRATA_PRINCIPAL", v),
+            None => std::env::remove_var("NEUROSTRATA_PRINCIPAL"),
+        }
         assert!(!first.starts_with("ERROR"), "{first}");
         let before = stored_task(&store, &id).await;
         assert_eq!(before["claim"]["holder"]["session_id"], "ses_b", "{before}");
@@ -19949,8 +21063,12 @@ exit 0
         let late = claim_with(&store, &id, "ses_c", replace_a).await;
         assert!(late.starts_with("ERROR"), "{late}");
         assert!(
-            late.contains("ses_b") && late.contains("ses_a"),
-            "names who holds it now and whom the takeover named: {late}"
+            late.contains("claim changed hands"),
+            "refusal explains the takeover names a stale holder: {late}"
+        );
+        assert!(
+            !late.contains("ses_a") && !late.contains("ses_b"),
+            "refusal must not leak holder session ids: {late}"
         );
         let after = stored_task(&store, &id).await;
         assert_eq!(after["claim"], before["claim"], "{after}");
@@ -19964,7 +21082,10 @@ exit 0
         )
         .await;
         assert!(unnamed.starts_with("ERROR"), "{unnamed}");
-        assert!(unnamed.contains("holder_session_id 'ses_b'"), "{unnamed}");
+        assert!(
+            unnamed.contains("holder_session_id") && !unnamed.contains("ses_b"),
+            "refusal asks for holder_session_id but must not leak it: {unnamed}"
+        );
         assert_eq!(stored_task(&store, &id).await["claim"], before["claim"]);
     }
 
@@ -19974,6 +21095,8 @@ exit 0
         let id = create_task(&store, "MyProj", "the work", 2).await;
         claim_as(&store, &id, "ses_a").await;
         let secret = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
+        let oldp = std::env::var("NEUROSTRATA_PRINCIPAL").ok();
+        std::env::set_var("NEUROSTRATA_PRINCIPAL", "admin");
         let took = claim_with(
             &store,
             &id,
@@ -19982,6 +21105,10 @@ exit 0
                     "holder_session_id": "ses_a" }),
         )
         .await;
+        match oldp {
+            Some(v) => std::env::set_var("NEUROSTRATA_PRINCIPAL", v),
+            None => std::env::remove_var("NEUROSTRATA_PRINCIPAL"),
+        }
         assert!(!took.starts_with("ERROR"), "{took}");
         let task = stored_task(&store, &id).await;
         assert!(!task.to_string().contains(secret), "{task}");
@@ -20014,7 +21141,11 @@ exit 0
             )
             .await;
             assert!(refused.starts_with("ERROR"), "expected ERROR refusal");
-            assert!(refused.contains("ses_a"), "names the holder");
+            assert!(refused.contains("is held by"), "names the holder");
+            assert!(
+                !refused.contains("ses_a"),
+                "must not leak holder session id"
+            );
             assert!(refused.contains("last seen"), "names last seen age");
             assert!(
                 refused.contains("stale") && refused.contains("takeover"),
@@ -20077,7 +21208,11 @@ exit 0
         let refused = complete_with(&store, &id, json!({ "session_id": "ses_b" }))
             .await
             .expect_err("another session may not complete");
-        assert!(refused.contains("ses_a"), "names the holder");
+        assert!(refused.contains("is held by"), "names the holder");
+        assert!(
+            !refused.contains("ses_a"),
+            "must not leak holder session id"
+        );
         let task = stored_task(&store, &id).await;
         assert_eq!(task["status"], "in_progress", "{task}");
         assert!(task["claim"]["ended"].is_null(), "{task}");
@@ -20144,11 +21279,18 @@ exit 0
         let refused = complete_with(&store, &id, own_id.clone())
             .await
             .expect_err("under its own id the child is another session");
-        assert!(refused.contains("is held by"), "names holder refusal");
-        // The refusal names the holder's session: a takeover needs it.
         assert!(
-            refused.contains("holder_session_id 'ses_oc_top'"),
-            "names holder_session_id"
+            refused.contains("current holder"),
+            "names holder refusal: {refused}"
+        );
+        // F1: the refusal must not leak the holder session id.
+        assert!(
+            !refused.contains("ses_oc_top"),
+            "refusal must not leak holder session id: {refused}"
+        );
+        assert!(
+            refused.contains("holder_session_id"),
+            "refusal still tells the caller what to supply: {refused}"
         );
         let stamped = json!({ "session_id": "ses_oc_top", "agent_id": "ses_oc_child" });
         complete_with(&store, &id, stamped.clone())
@@ -20164,19 +21306,28 @@ exit 0
             args
         };
         let refused = update_with(&store, &other, with_status(own_id)).await;
-        assert!(refused.contains("is held by"), "names holder refusal");
+        assert!(
+            refused.contains("current holder"),
+            "names holder refusal: {refused}"
+        );
+        assert!(
+            !refused.contains("ses_oc_top"),
+            "refusal must not leak holder session id: {refused}"
+        );
         let blocked = update_with(&store, &other, with_status(stamped)).await;
         assert!(!blocked.starts_with("ERROR"), "expected non-ERROR reply");
         assert_eq!(stored_task(&store, &other).await["status"], "blocked");
     }
 
     #[tokio::test]
-    async fn a_call_without_a_session_is_unchanged() {
+    async fn a_call_without_a_session_cannot_bypass_a_live_holder() {
         let store = store_with_namespace("MyProj").await;
         for session in [None, Some(""), Some("unknown")] {
             let with_session = |mut args: Value| {
-                if let Some(s) = session {
-                    args["session_id"] = json!(s);
+                match session {
+                    Some(s) => args["session_id"] = json!(s),
+                    // explicit null => "no session" (update_with/complete_with strip it)
+                    None => args["session_id"] = Value::Null,
                 }
                 args
             };
@@ -20188,15 +21339,30 @@ exit 0
                 with_session(json!({ "status": "blocked", "note": "waits" })),
             )
             .await;
-            assert!(!blocked.starts_with("ERROR"), "expected non-ERROR reply");
-            assert_eq!(stored_task(&store, &id).await["status"], "blocked");
+            assert!(
+                blocked.contains("current holder") || blocked.contains("is held by"),
+                "sessionless caller must not bypass holder: {blocked}"
+            );
+            assert!(
+                !blocked.contains("ses_a"),
+                "refusal must not leak holder session id: {blocked}"
+            );
+            assert_eq!(stored_task(&store, &id).await["status"], "in_progress");
 
             let id = create_task(&store, "MyProj", "other work", 2).await;
             claim_as(&store, &id, "ses_a").await;
-            complete_with(&store, &id, with_session(json!({})))
+            let err = complete_with(&store, &id, with_session(json!({})))
                 .await
-                .expect("a call without a session completes");
-            assert_eq!(stored_task(&store, &id).await["status"], "done");
+                .expect_err("sessionless caller must not complete another holder's task");
+            assert!(
+                err.contains("current holder") || err.contains("is held by"),
+                "{err}"
+            );
+            assert!(
+                !err.contains("ses_a"),
+                "refusal must not leak holder session id: {err}"
+            );
+            assert_eq!(stored_task(&store, &id).await["status"], "in_progress");
         }
     }
 
@@ -20628,7 +21794,14 @@ exit 0
 
         let refused = claim_as(&store, &id, "ses_b").await;
         assert!(refused.starts_with("ERROR:"), "{refused}");
-        assert!(refused.contains("claimed by agent-a"), "{refused}");
+        assert!(
+            refused.contains("claimed by the current holder"),
+            "{refused}"
+        );
+        assert!(
+            !refused.contains("ses_a"),
+            "must not leak holder session id: {refused}"
+        );
         assert_eq!(stored_task(&store, &id).await, before);
 
         edit_task(&store, &id, |t| t["updated_at"] = stamp_secs_ago(2 * 3600)).await;
@@ -20664,7 +21837,14 @@ exit 0
         .await;
         let refused = claim_as(&store, &id, "ses_b").await;
         assert!(refused.starts_with("ERROR:"), "{refused}");
-        assert!(refused.contains("claimed by agent-c"), "{refused}");
+        assert!(
+            refused.contains("claimed by the current holder"),
+            "{refused}"
+        );
+        assert!(
+            !refused.contains("ses_c"),
+            "must not leak holder session id: {refused}"
+        );
         let repeat: Value = serde_json::from_str(&claim_as(&store, &id, "ses_c").await).unwrap();
         assert_eq!(
             repeat["note"], "already claimed by this session",
@@ -20752,7 +21932,14 @@ exit 0
         let before = stored_task(&store, &id).await;
         let refused = claim_as(&store, &id, "unknown").await;
         assert!(refused.starts_with("ERROR:"), "{refused}");
-        assert!(refused.contains("claimed by agent-ses_a"), "{refused}");
+        assert!(
+            refused.contains("claimed by the current holder"),
+            "{refused}"
+        );
+        assert!(
+            !refused.contains("ses_a"),
+            "must not leak holder session id: {refused}"
+        );
         assert_eq!(stored_task(&store, &id).await, before);
 
         // Another session's note keeps the row fresh, but the lease expired.
@@ -20840,7 +22027,8 @@ exit 0
         let note = "Checked the parser against the fixture; the writer is next. ".repeat(17);
         for step in 0..44 {
             handle_task_update(
-                json!({ "namespace": "MyProj", "id": id, "note": format!("{step}: {note}") }),
+                json!({ "namespace": "MyProj", "id": id,
+                "session_id": "ses_a", "note": format!("{step}: {note}") }),
                 emb(),
                 store.clone(),
             )
@@ -20853,7 +22041,8 @@ exit 0
 
         // task_update: the entry it wrote, and the count.
         let text = handle_task_update(
-            json!({ "namespace": "MyProj", "id": id, "note": format!("44: {note}") }),
+            json!({ "namespace": "MyProj", "id": id,
+                "session_id": "ses_a", "note": format!("44: {note}") }),
             emb(),
             store.clone(),
         )
@@ -20928,7 +22117,7 @@ exit 0
             .await
             .unwrap();
         let text = handle_task_complete(
-            json!({ "namespace": "MyProj", "id": id, "reason": "lesson extracted" }),
+            json!({ "namespace": "MyProj", "id": id, "reason": "lesson extracted", "session_id": "ses_b" }),
             emb(),
             store.clone(),
             None,
@@ -20977,7 +22166,7 @@ exit 0
         };
 
         let noted =
-            update(json!({ "namespace": "MyProj", "id": id, "note": "3 of 5: parser done" })).await;
+            update(json!({ "namespace": "MyProj", "id": id, "session_id": "ses_a", "note": "3 of 5: parser done" })).await;
         let (_, payload) = store.get("MyProj", &id).await.unwrap().unwrap();
         let history = payload.metadata["task"]["history"].as_array().unwrap();
         assert_eq!(noted["appended"], history[1], "the stored entry: {noted}");
@@ -20986,7 +22175,7 @@ exit 0
 
         // A transition writes one entry too.
         let blocked = update(json!({
-            "namespace": "MyProj", "id": id, "status": "blocked", "note": "waiting on review"
+            "namespace": "MyProj", "id": id, "session_id": "ses_a", "status": "blocked", "note": "waiting on review"
         }))
         .await;
         assert_eq!(blocked["appended"]["from"], json!("in_progress"));
@@ -20995,7 +22184,10 @@ exit 0
         assert_eq!(blocked["task"]["history_count"], json!(3));
 
         // A change that writes no history entry says so.
-        let reprioritized = update(json!({ "namespace": "MyProj", "id": id, "priority": 0 })).await;
+        let reprioritized = update(
+            json!({ "namespace": "MyProj", "id": id, "session_id": "ses_a", "priority": 0 }),
+        )
+        .await;
         assert!(
             reprioritized.get("appended") == Some(&Value::Null),
             "{reprioritized}"
@@ -23932,7 +25124,7 @@ exit 0
         claim(&store, &id).await;
 
         let err = handle_task_complete(
-            json!({ "namespace": "MyProj", "id": id }),
+            json!({ "namespace": "MyProj", "id": id, "session_id": "ses_a" }),
             emb(),
             store.clone(),
             None,
@@ -23991,7 +25183,7 @@ exit 0
             .expect("create obligation receipt");
 
         let err = handle_task_complete(
-            json!({ "namespace": "MyProj", "id": id }),
+            json!({ "namespace": "MyProj", "id": id, "session_id": "ses_a" }),
             emb(),
             store.clone(),
             None,
@@ -24111,7 +25303,8 @@ exit 0
             .unwrap();
 
         let reply = handle_task_complete(
-            json!({ "namespace": "MyProj", "id": id, "reason": "lesson extracted" }),
+            json!({ "namespace": "MyProj", "id": id,
+                "session_id": "ses_a", "reason": "lesson extracted" }),
             emb(),
             store.clone(),
             None,
@@ -24144,6 +25337,7 @@ exit 0
             json!({
                 "namespace": "MyProj",
                 "id": id_retired,
+                "session_id": "ses_a",
                 "reason": "done",
                 "link_memory_id": retired_mem
             }),
@@ -24177,6 +25371,7 @@ exit 0
             json!({
                 "namespace": "MyProj",
                 "id": id_superseded,
+                "session_id": "ses_a",
                 "reason": "done",
                 "link_memory_id": superseded_mem
             }),
@@ -24191,8 +25386,58 @@ exit 0
             err.contains("BLOCKED (Lock 2)"),
             "expected Lock 2 block, got: {err}"
         );
+        // P3-15: the successor-naming branch is deliberate (the caller is
+        // told which active row to link instead) and pinned here.
+        assert!(
+            err.contains("superseded by 'mem-newer'"),
+            "successor must be named for relinking, got: {err}"
+        );
+        assert!(
+            err.contains("link the active successor instead"),
+            "relink guidance must follow the successor name, got: {err}"
+        );
         assert_eq!(
             status_of(&store, "MyProj", &id_superseded).await,
+            Status::InProgress
+        );
+
+        // A non-string superseded_by still retires the row, but names no
+        // successor: the generic block applies and the raw value is not
+        // echoed into the error.
+        let id_nonstr = create_task(&store, "MyProj", "work d", 2).await;
+        claim(&store, &id_nonstr).await;
+        let nonstr_mem = put_decision(
+            &store,
+            "fact",
+            "oddly superseded lesson",
+            json!({ "superseded_by": 42 }),
+        )
+        .await;
+        let err = handle_task_complete(
+            json!({
+                "namespace": "MyProj",
+                "id": id_nonstr,
+                "session_id": "ses_a",
+                "reason": "done",
+                "link_memory_id": nonstr_mem
+            }),
+            emb(),
+            store.clone(),
+            None,
+            quiet_bus(),
+        )
+        .await
+        .expect_err("non-string superseded_by must still retire the link");
+        assert!(
+            err.contains("BLOCKED (Lock 2)"),
+            "expected Lock 2 block, got: {err}"
+        );
+        assert!(
+            !err.contains("'42'") && !err.contains("superseded by"),
+            "non-string successor must not be named, got: {err}"
+        );
+        assert_eq!(
+            status_of(&store, "MyProj", &id_nonstr).await,
             Status::InProgress
         );
 
@@ -24203,6 +25448,7 @@ exit 0
             json!({
                 "namespace": "MyProj",
                 "id": id_inline,
+                "session_id": "ses_a",
                 "reason": "done",
                 "memory": {
                     "content": "inline superseded lesson",
@@ -24224,6 +25470,121 @@ exit 0
             status_of(&store, "MyProj", &id_inline).await,
             Status::InProgress
         );
+    }
+
+    /// P2-5/P2-1: the commit-time AC4 recheck resolves a declared path to
+    /// the row upsert would bind, and blocks when that resolved row is
+    /// retired - the declaration never names the retired row literally.
+    #[tokio::test]
+    async fn ac4_commit_blocks_retired_resolved_target() {
+        let store = store_with_namespace("MyProj").await;
+        let vector = StubEmbedder.embed("old module").await.unwrap();
+        store
+            .upsert(
+                "MyProj",
+                "MyProj::src/old.rs",
+                vector,
+                MemoryPayload {
+                    content: "old module".to_string(),
+                    user_id: "auto-ingestor".to_string(),
+                    memory_type: "file".to_string(),
+                    agent_name: None,
+                    location: "src/old.rs".to_string(),
+                    location_lines: String::new(),
+                    metadata: json!({ "valid_to": 1 }),
+                },
+            )
+            .await
+            .unwrap();
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim(&store, &id).await;
+        let err = complete_with(
+            &store,
+            &id,
+            json!({
+                "memory": {
+                    "content": "governs the old module",
+                    "memory_type": "rule",
+                    "metadata": { "governs": ["src/old.rs"] }
+                }
+            }),
+        )
+        .await
+        .expect_err("retired resolved target must block at commit");
+        assert!(
+            err.contains("BLOCKED (AC4)") && err.contains("retired/superseded"),
+            "expected AC4 retired block, got: {err}"
+        );
+        assert_eq!(status_of(&store, "MyProj", &id).await, Status::InProgress);
+    }
+
+    /// P2-9: a target qualified by another namespace is looked up in that
+    /// namespace at commit, not in the completing task's namespace.
+    #[tokio::test]
+    async fn ac4_commit_blocks_retired_cross_namespace_target() {
+        let store = store_with_namespace("MyProj").await;
+        store.init("Other").await.expect("create Other namespace");
+        let vector = StubEmbedder.embed("foreign old module").await.unwrap();
+        store
+            .upsert(
+                "Other",
+                "Other::src/old.rs",
+                vector,
+                MemoryPayload {
+                    content: "foreign old module".to_string(),
+                    user_id: "auto-ingestor".to_string(),
+                    memory_type: "file".to_string(),
+                    agent_name: None,
+                    location: "src/old.rs".to_string(),
+                    location_lines: String::new(),
+                    metadata: json!({ "valid_to": 1 }),
+                },
+            )
+            .await
+            .unwrap();
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim(&store, &id).await;
+        let err = complete_with(
+            &store,
+            &id,
+            json!({
+                "memory": {
+                    "content": "governs the foreign old module",
+                    "memory_type": "rule",
+                    "metadata": { "governs": ["Other::src/old.rs"] }
+                }
+            }),
+        )
+        .await
+        .expect_err("retired cross-namespace target must block at commit");
+        assert!(
+            err.contains("BLOCKED (AC4)") && err.contains("retired/superseded"),
+            "expected AC4 retired block, got: {err}"
+        );
+        assert_eq!(status_of(&store, "MyProj", &id).await, Status::InProgress);
+    }
+
+    /// P2-5 Orphaned leg: a bare governs id matching nothing (and minting
+    /// no stub) is non-blocking at commit, per classify_unmatched.
+    #[tokio::test]
+    async fn ac4_commit_passes_orphaned_bare_target() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim(&store, &id).await;
+        complete_with(
+            &store,
+            &id,
+            json!({
+                "memory": {
+                    "content": "governs a row that does not exist",
+                    "memory_type": "rule",
+                    "metadata": { "governs": ["no-such-row"] }
+                }
+            }),
+        )
+        .await
+        .expect("orphaned target must not block completion");
+        assert_eq!(status_of(&store, "MyProj", &id).await, Status::Done);
     }
 
     /// J-6/J-12: content dedupe skips a retired duplicate and mints a fresh
@@ -24311,11 +25672,25 @@ exit 0
     }
 
     async fn complete_with_lesson(store: &Arc<dyn VectorStore>, id: &str) -> Value {
+        // Complete as the claim holder when present (F2: sessionless callers
+        // cannot bypass a live holder).
+        let (task, _) = load_task(store, "MyProj", id).await.unwrap();
+        let session_id = task
+            .payload
+            .metadata
+            .get("task")
+            .and_then(|t| t.get("claim"))
+            .and_then(|c| c.get("holder"))
+            .and_then(|h| h.get("session_id"))
+            .and_then(Value::as_str)
+            .unwrap_or("ses_test")
+            .to_string();
         let reply = handle_task_complete(
             json!({
                 "namespace": "MyProj",
                 "id": id,
                 "reason": "shipped",
+                "session_id": session_id,
                 "memory": { "content": "the lesson of this work" }
             }),
             emb(),
@@ -24472,6 +25847,7 @@ exit 0
             json!({
                 "namespace": "MyProj",
                 "id": id,
+                "session_id": "ses_a",
                 "link_memory_id": "myproj::lesson-1",
             }),
             emb(),
@@ -24531,7 +25907,8 @@ exit 0
         // FailEmbedder would fail the test if anything re-embedded the task
         // title or the linked memory on this path.
         let reply = handle_task_complete(
-            json!({ "namespace": "MyProj", "id": id, "link_memory_id": mem_id }),
+            json!({ "namespace": "MyProj", "id": id,
+                "session_id": "ses_a", "link_memory_id": mem_id }),
             Arc::new(FailEmbedder),
             store.clone(),
             None,
@@ -24603,7 +25980,7 @@ exit 0
         claim(&store, &link_task).await;
         let link_id = put_decision(&store, "fact", "link target", stamp.clone()).await;
         let reply = handle_task_complete(
-            json!({ "namespace": "MyProj", "id": link_task, "link_memory_id": link_id }),
+            json!({ "namespace": "MyProj", "id": link_task, "session_id": "ses_a", "link_memory_id": link_id }),
             emb(),
             store.clone(),
             None,
@@ -24631,6 +26008,7 @@ exit 0
             json!({
                 "namespace": "MyProj",
                 "id": exact_task,
+                "session_id": "ses_a",
                 "memory": { "content": exact_content }
             }),
             emb(),
@@ -24663,6 +26041,7 @@ exit 0
             json!({
                 "namespace": "MyProj",
                 "id": semantic_task,
+                "session_id": "ses_a",
                 "memory": { "content": "a paraphrased lesson" }
             }),
             emb(),
@@ -24695,6 +26074,7 @@ exit 0
             json!({
                 "namespace": "MyProj",
                 "id": id,
+                "session_id": "ses_a",
                 "reason": "shipped",
                 "memory": { "content": "tasks are memories; done needs an extraction" }
             }),
@@ -24756,6 +26136,7 @@ exit 0
             json!({
                 "namespace": "MyProj",
                 "id": id,
+                "session_id": "ses_a",
                 "memory": {
                     "content": "the lesson the task taught",
                     "memory_type": "rule",
@@ -24810,6 +26191,7 @@ exit 0
             json!({
                 "namespace": "MyProj",
                 "id": id,
+                "session_id": "ses_a",
                 "reason": "shipped",
                 "memory": {
                     "content": "a lesson whose edge is malformed",
@@ -24885,6 +26267,7 @@ exit 0
             json!({
                 "namespace": "MyProj",
                 "id": id,
+                "session_id": "ses_a",
                 "memory": {
                     "content": "the lesson the task taught",
                     "metadata": { "domain": "storage" }
@@ -24927,6 +26310,7 @@ exit 0
             json!({
                 "namespace": "MyProj",
                 "id": id,
+                "session_id": "ses_a",
                 "register_domain": true,
                 "memory": {
                     "content": "the lesson the task taught",
@@ -24962,6 +26346,7 @@ exit 0
             json!({
                 "namespace": "MyProj",
                 "id": id,
+                "session_id": "ses_a",
                 "memory": { "content": "metadata-less lesson" }
             }),
             emb(),
@@ -25007,6 +26392,7 @@ exit 0
             json!({
                 "namespace": "MyProj",
                 "id": id,
+                "session_id": "ses_a",
                 "reason": "shipped",
                 "memory": { "content": "tasks are memories; done needs an extraction" }
             }),
@@ -25398,7 +26784,8 @@ exit 0
         let (bus, seen) = recording_bus();
 
         let err = handle_task_complete(
-            json!({ "namespace": "MyProj", "id": id, "reason": "shipped" }),
+            json!({ "namespace": "MyProj", "id": id,
+                "session_id": "ses_a", "reason": "shipped" }),
             emb(),
             store.clone(),
             None,
@@ -25464,7 +26851,8 @@ exit 0
         let (bus, seen) = recording_bus();
 
         handle_task_complete(
-            json!({ "namespace": "MyProj", "id": id, "link_memory_id": mem_id }),
+            json!({ "namespace": "MyProj", "id": id,
+                "session_id": "ses_a", "link_memory_id": mem_id }),
             emb(),
             store.clone(),
             None,
@@ -25493,6 +26881,7 @@ exit 0
             json!({
                 "namespace": "MyProj",
                 "id": id,
+                "session_id": "ses_a",
                 "memory": { "content": "use ghp_aaaabbbbccccdddd to push" }
             }),
             emb(),
@@ -25570,6 +26959,7 @@ exit 0
             json!({
                 "namespace": "MyProj",
                 "id": id,
+                "session_id": "ses_a",
                 "note": format!("deployed with {token}"),
             }),
             emb(),
@@ -25599,6 +26989,7 @@ exit 0
             json!({
                 "namespace": "MyProj",
                 "id": id,
+                "session_id": "ses_a",
                 "memory": { "content": "a clean lesson worth keeping" },
                 "follow_up_tasks": [
                     { "title": "clean child" },
@@ -25706,6 +27097,7 @@ exit 0
             json!({
                 "namespace": "MyProj",
                 "id": id,
+                "session_id": "ses_a",
                 "blocked_by": [format!("myproj-{token}")],
             }),
             emb(),
@@ -25735,6 +27127,7 @@ exit 0
             json!({
                 "namespace": "MyProj",
                 "id": id,
+                "session_id": "ses_a",
                 "reason": format!("shipped with {token}"),
                 "memory": { "content": "a clean lesson worth keeping" },
             }),
@@ -25811,6 +27204,7 @@ exit 0
             json!({
                 "namespace": "MyProj",
                 "id": id,
+                "session_id": "ses_a",
                 "memory": { "content": "a clean lesson worth keeping", "memory_type": token },
             }),
             emb(),
@@ -25839,6 +27233,7 @@ exit 0
             json!({
                 "namespace": "MyProj",
                 "id": id,
+                "session_id": "ses_a",
                 "memory": { "content": format!("TODO: follow up with {token}") },
             }),
             emb(),
@@ -25921,6 +27316,7 @@ exit 0
             json!({
                 "namespace": "MyProj",
                 "id": id,
+                "session_id": "ses_a",
                 "note": "deployed through the release pipeline",
                 "add_labels": ["release"],
             }),
@@ -25972,6 +27368,7 @@ exit 0
             json!({
                 "namespace": "MyProj",
                 "id": id,
+                "session_id": "ses_a",
                 "reason": "shipped through the release pipeline",
                 "memory": { "content": "clean content passes every task surface" },
                 "follow_up_tasks": [{ "title": "clean follow-up" }],
@@ -26385,6 +27782,7 @@ exit 0
             json!({
                 "namespace": "MyProj",
                 "id": id,
+                "session_id": "ses_a",
                 "memory": { "content": "a clean lesson worth keeping" },
                 "follow_up_tasks": [
                     { "title": "clean child" },
@@ -26630,6 +28028,7 @@ exit 0
             json!({
                 "namespace": "MyProj",
                 "id": parent,
+                "session_id": "ses_a",
                 "memory": { "content": "lesson from the parent" },
                 "follow_up_tasks": [{ "title": "child work" }],
             }),
@@ -26649,6 +28048,7 @@ exit 0
             json!({
                 "namespace": "MyProj",
                 "id": parent,
+                "session_id": "ses_a",
                 "status": "open",
                 "note": "regression: reopened parent",
             }),
@@ -26690,7 +28090,8 @@ exit 0
         let id = create_task(&store, "MyProj", "the work", 2).await;
         claim(&store, &id).await;
         handle_task_complete(
-            json!({ "namespace": "MyProj", "id": id, "memory": { "content": "lesson" } }),
+            json!({ "namespace": "MyProj", "id": id,
+                "session_id": "ses_a", "memory": { "content": "lesson" } }),
             emb(),
             store.clone(),
             None,
@@ -26700,7 +28101,8 @@ exit 0
         .unwrap();
 
         let err = handle_task_complete(
-            json!({ "namespace": "MyProj", "id": id, "memory": { "content": "again" } }),
+            json!({ "namespace": "MyProj", "id": id,
+                "session_id": "ses_a", "memory": { "content": "again" } }),
             emb(),
             store.clone(),
             None,
@@ -27145,7 +28547,8 @@ exit 0
         claim(&store, &id).await;
 
         let reply = handle_task_update(
-            json!({ "namespace": "MyProj", "id": id, "status": "open" }),
+            json!({ "namespace": "MyProj", "id": id,
+                "session_id": "ses_a", "status": "open" }),
             emb(),
             store.clone(),
         )
@@ -27728,7 +29131,8 @@ exit 0
         let mock = Arc::new(crate::guard::testkit::MockStore::new());
         let store: Arc<dyn VectorStore> = mock.clone();
         let reply = handle_task_update(
-            json!({ "namespace": "probe", "id": id, "note": "touch" }),
+            json!({ "namespace": "probe", "id": id,
+                "session_id": "ses_a", "note": "touch" }),
             emb(),
             store,
         )
@@ -29149,6 +30553,7 @@ exit 0
             json!({
                 "namespace": token,
                 "id": id,
+                "session_id": "ses_a",
                 "memory": { "content": "a clean lesson worth keeping" },
             }),
             emb(),
@@ -29173,6 +30578,7 @@ exit 0
             json!({
                 "namespace": "MyProj",
                 "id": id,
+                "session_id": "ses_a",
                 "memory": {
                     "content": "a clean lesson worth keeping",
                     "metadata": { token: "clean value" },
@@ -29285,6 +30691,7 @@ exit 0
             json!({
                 "namespace": "MyProj",
                 "id": parent,
+                "session_id": "ses_a",
                 "memory": { "content": "a lesson worth keeping" },
             }),
             emb(),
@@ -29560,7 +30967,8 @@ exit 0
         let store: Arc<dyn VectorStore> = Arc::new(fault);
 
         let completion = handle_task_complete(
-            json!({ "namespace": "MyProj", "id": id, "link_memory_id": mem_id }),
+            json!({ "namespace": "MyProj", "id": id,
+                "session_id": "ses_a", "link_memory_id": mem_id }),
             emb(),
             store,
             None,
@@ -29611,6 +31019,7 @@ exit 0
             json!({
                 "namespace": "MyProj",
                 "id": id,
+                "session_id": "ses_a",
                 "memory": { "content": "a lesson worth keeping" },
             }),
             emb(),
@@ -29682,7 +31091,7 @@ exit 0
         let canonical_lock = claim_lock(&id);
         let held = canonical_lock.lock().await;
         let mut completion = Box::pin(handle_task_complete(
-            json!({ "namespace": "MyProj", "id": variant, "link_memory_id": mem_id }),
+            json!({ "namespace": "MyProj", "id": variant, "session_id": "ses_a", "link_memory_id": mem_id }),
             emb(),
             store.clone(),
             None,
@@ -29716,6 +31125,7 @@ exit 0
             json!({
                 "namespace": "MyProj",
                 "id": parent,
+                "session_id": "ses_a",
                 "memory": { "content": "a lesson worth keeping" },
             }),
             emb(),
@@ -30282,6 +31692,7 @@ exit 0
             json!({
                 "namespace": "MyProj",
                 "id": parent,
+                "session_id": "ses_a",
                 "memory": { "content": "lesson whose pulse was evicted" },
             }),
             emb(),

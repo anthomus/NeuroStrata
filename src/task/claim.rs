@@ -254,15 +254,35 @@ pub fn scope_of(task: Option<&Value>) -> (Option<String>, Option<String>) {
     let keep = |s: Option<&str>| s.filter(|s| !s.is_empty()).map(str::to_owned);
     let fields = legacy_view_of(task);
     let (branch, worktree) = (keep(fields.branch), keep(fields.worktree));
-    if branch.is_some() || worktree.is_some() {
-        return (branch, worktree);
+    // Per field (#672 PR #631 P2-1): a present compat copy for one field must
+    // not shadow the ended claim's own record of the other.
+    let ended = task
+        .and_then(read_claim)
+        .filter(|c| c.ended.is_some())
+        .map(|c| (c.branch, c.worktree));
+    match ended {
+        Some((c_branch, c_worktree)) => (
+            branch.or_else(|| keep(c_branch.as_deref())),
+            worktree.or_else(|| keep(c_worktree.as_deref())),
+        ),
+        None => (branch, worktree),
     }
-    match task.and_then(read_claim) {
-        Some(c) if !c.legacy && c.ended.is_some() => {
-            (keep(c.branch.as_deref()), keep(c.worktree.as_deref()))
-        }
-        _ => (None, None),
-    }
+}
+
+/// How long after its own session's end a holder's call may still revive its
+/// claim (#672 PR #631 P3-1): revival is the holder's next call after an end
+/// that did not mean to give the claim up, not a resurrection months later.
+pub const REVIVE_MAX_AGE_SECS: i64 = 3600;
+
+/// Whether `claim`'s own-session end is recent enough for its holder's call
+/// to revive it: ended by `SessionEnded` within [`REVIVE_MAX_AGE_SECS`], and
+/// not future-dated.
+pub fn revive_due(claim: &Claim, now: i64) -> bool {
+    claim.ended.as_ref().is_some_and(|e| {
+        e.reason == EndReason::SessionEnded
+            && age_of_timestamp(&e.at, now)
+                .is_some_and(|age| (0..=REVIVE_MAX_AGE_SECS).contains(&age))
+    })
 }
 
 /// Whether `session` names a session: absent, empty and `"unknown"` do not,
@@ -455,8 +475,11 @@ pub fn state(claim: &Claim, task_updated_at: Option<i64>, now: i64) -> KernelCla
         .as_deref()
         .and_then(|t| age_of_timestamp(t, now))
     {
-        // A future stamp reads as age zero, not as a negative age that
-        // stays under the stale bound forever; the next call renews it.
+        // A future stamp reads as age zero for liveness, not as a negative
+        // age that stays under the stale bound forever (above this bound's
+        // worth of future skew it would strand the claim). The holder's
+        // next call repairs the stamp to the daemon clock ([`seen_at_due`]),
+        // after which this clamp ages normally and the claim can go stale.
         Some(a) if a.max(0) <= STALE_AFTER_SECS => KernelClaimState::Live,
         _ => KernelClaimState::Stale,
     }
@@ -501,8 +524,15 @@ pub fn seen_at_due(claim: &Claim, now: i64) -> bool {
         .seen_at
         .as_deref()
         .and_then(|t| age_of_timestamp(t, now))
-        // A future stamp is due at once: otherwise it would read live while
-        // never being renewed, until the wall clock caught up with it.
+        // A future stamp (negative age — clock rollback or a corrupt
+        // clock) is due at once so the holder's next call **repairs** it:
+        // `renew_seen_at` rewrites the stored stamp to the daemon's `now`.
+        // Leaving it in place would strand the claim, because [`state`]
+        // clamps a negative age to zero and keeps reading Live until the
+        // wall clock passes the stored stamp plus the stale window. This
+        // repair is not a revival: a future-dated `SessionEnded` still
+        // fails [`revive_due`]'s `0..=` age range and is refused. (A
+        // missing or unreadable stamp is likewise due at once.)
         .is_none_or(|age| age < 0 || age >= SEEN_AT_REFRESH_SECS)
 }
 
@@ -576,13 +606,10 @@ pub fn refuse_non_holder(task: &Value, caller_session: Option<&str>, now: i64) -
         .and_then(|t| age_of_timestamp(t, now))
         .unwrap_or(0);
     Some(format!(
-        "is held by {}{} (session '{}', last seen {}s ago): only the holder's session may change its status or complete it. A note without a status is open to every session. To go on, wait until the claim goes stale ({} minutes without a call from its holder) and claim it, or, only if the owner says that session is gone, claim it with takeover: true, a reason, and holder_session_id '{}'.",
-        legacy_view(task).assignee.unwrap_or("unknown"),
+        "is held by the current holder{} (last seen {}s ago): only the holder's session may change its status or complete it. A note without a status is open to every session. To go on, wait until the claim goes stale ({} minutes without a call from its holder) and claim it, or, only if the owner says that session is gone, claim it with takeover: true, a reason, and the holder_session_id supplied by the owner (not disclosed here).",
         agent,
-        c.holder.session_id,
         seen,
-        STALE_AFTER_SECS / 60,
-        c.holder.session_id
+        STALE_AFTER_SECS / 60
     ))
 }
 
@@ -813,6 +840,63 @@ mod tests {
         assert_eq!(state(&c, None, NOW), KernelClaimState::EndedOther);
         end_claim(&mut c, EndReason::Released, &ts(5), None, None);
         assert_eq!(state(&c, None, NOW), KernelClaimState::EndedOther);
+    }
+
+    /// P2-1: one compat field present must not discard the ended claim's
+    /// record of the other field.
+    #[test]
+    fn scope_of_merges_each_field_independently() {
+        let mut task = Map::new();
+        let mut c = claim(10);
+        c.branch = Some("feat/x".into());
+        c.worktree = Some("/repo/one".into());
+        end_claim(&mut c, EndReason::SessionEnded, &ts(5), None, None);
+        write_claim(&mut task, &c, Some("A"));
+        // write_claim clears the compat scope of an ended claim; restore one
+        // field as an older daemon would leave it beside the object.
+        task.insert("branch".into(), json!("feat/compat"));
+        assert_eq!(
+            scope_of(Some(&Value::Object(task))),
+            (Some("feat/compat".into()), Some("/repo/one".into()))
+        );
+    }
+
+    #[test]
+    fn revive_due_only_within_the_bound_and_never_for_a_future_end() {
+        let mut c = claim(10);
+        end_claim(&mut c, EndReason::SessionEnded, &ts(10), None, None);
+        assert!(revive_due(&c, NOW));
+        let mut old = claim(10);
+        end_claim(
+            &mut old,
+            EndReason::SessionEnded,
+            &ts(REVIVE_MAX_AGE_SECS + 1),
+            None,
+            None,
+        );
+        assert!(!revive_due(&old, NOW), "an ancient end does not revive");
+        let mut future = claim(10);
+        end_claim(&mut future, EndReason::SessionEnded, &ts(-60), None, None);
+        assert!(
+            !revive_due(&future, NOW),
+            "a future-dated end does not revive"
+        );
+    }
+
+    #[test]
+    fn seen_at_due_repairs_a_future_stamp_and_renews_an_aged_one() {
+        assert!(
+            seen_at_due(&claim(-60), NOW),
+            "a future-dated seen_at is due so the holder's call repairs it to the daemon clock"
+        );
+        assert!(!seen_at_due(&claim(10), NOW), "a fresh seen_at is not due");
+        assert!(
+            seen_at_due(&claim(SEEN_AT_REFRESH_SECS + 1), NOW),
+            "an aged seen_at renews"
+        );
+        let mut missing = claim(10);
+        missing.seen_at = None;
+        assert!(seen_at_due(&missing, NOW), "a missing seen_at renews");
     }
 
     #[test]

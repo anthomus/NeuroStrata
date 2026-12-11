@@ -143,6 +143,22 @@ pub(crate) fn current_authenticated_principal() -> String {
 /// request context is installed, e.g. CLI/tests): server request auth is the
 /// source of truth for request handling; rebac config fallback is only for
 /// non-request contexts.
+/// Test-only seam for the delegated request principal. Production code enters
+/// this same scope inside `process_mcp_request_with_watch_and_principal`, so a
+/// test that needs a delegated identity uses the same path the daemon uses.
+#[cfg(test)]
+pub(crate) async fn with_authenticated_principal_for_test<F>(
+    principal: &str,
+    future: F,
+) -> F::Output
+where
+    F: std::future::Future,
+{
+    REQUEST_AUTHENTICATED_PRINCIPAL
+        .scope(principal.to_string(), future)
+        .await
+}
+
 pub(crate) fn resolve_request_principal(client_requested_principal: Option<&str>) -> String {
     let auth = current_authenticated_principal();
     crate::rebac::resolve_principal(
@@ -668,7 +684,7 @@ async fn _with_watch(
                     },
                     {
                         "name": "neurostrata_task_get",
-                        "description": "Read one task without claiming it: status, holder (assignee, session_id), branch, worktree, blockers and its latest notes, plus history_count, and task_decisions: the live rules and facts whose waits_on or extracted_from names the task, whole, and related_rulings: notes the ruling detector flags from other tasks sharing a non-blank label or a parent with this one (or its parent or children), retired and archived tasks skipped, last 14 days (a note stamped in the future is skipped), newest first, at most 5, each whole with task_id, title, task_status (a done task's ruling is kept and marked done) and at. With session_id (and agent_id for a subagent), a ruling this session's context already holds whole since its last start, clear or compact is left out of related_rulings and named in related_rulings_already_delivered as {task_id, at}; read it back with neurostrata_task_get on that task_id and include_history: true. include_history: true returns every note. Use it to check a task another session holds, a finished task, or a blocker; a claim is a write and cannot stand in for a read.",
+                        "description": "Read one task without claiming it: status, holder (assignee, session_id), branch, worktree, blockers and its latest notes, plus history_count, and task_decisions: the live rules and facts whose waits_on or extracted_from names the task, whole, and related_rulings: notes the ruling detector flags from other tasks sharing a non-blank label or a parent with this one (or its parent or children), retired and archived tasks skipped, last 14 days (a note stamped more than 5 minutes in the future is skipped), newest first, at most 5, each whole with task_id, title, task_status (a done task's ruling is kept and marked done) and at. With session_id (and agent_id for a subagent), a ruling this session's context already holds whole since its last start, clear or compact is left out of related_rulings and named in related_rulings_already_delivered as {task_id, at}; read it back with neurostrata_task_get on that task_id and include_history: true. include_history: true returns every note. Use it to check a task another session holds, a finished task, or a blocker; a claim is a write and cannot stand in for a read.",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
@@ -4549,8 +4565,15 @@ async fn record_graph_query_for_caller_root(
                 agent_id: None,
             };
             let own = crate::task::resolve::active_task_for(&rows, &caller, &is_active);
-            if let Some(row) = own.filter(|r| crate::task::resolve::renewal_due(r, &caller, now)) {
-                crate::task::resolve::renew_seen_at(store, &ns, &row.id, session_id, now).await;
+            // A lookup credited to the holder's task is working on it, so it
+            // may revive (P2-6); the folder binds the renewal (P2-9).
+            if let Some(row) =
+                own.filter(|r| crate::task::resolve::renewal_due(r, &caller, now, true))
+            {
+                crate::task::resolve::renew_seen_at(
+                    store, &ns, &row.id, session_id, now, root, true,
+                )
+                .await;
             }
             own
         }
@@ -7530,14 +7553,6 @@ async fn get_snapshot_reading_delivered(
                     .and_then(|v| v.as_str())
                     == Some("in_progress")
         };
-        if let Some(session) = session_id.as_deref() {
-            let handoffs =
-                crate::task::session_events::handoffs_for(&all_memories, session, root_str);
-            handoffs_line = format!(
-                "handoffs: {}",
-                serde_json::to_string(&handoffs).unwrap_or_else(|_| "[]".to_string())
-            );
-        }
         let active_task = match session_id.as_deref() {
             Some(session) => {
                 let caller = crate::task::resolve::Caller {
@@ -7555,17 +7570,37 @@ async fn get_snapshot_reading_delivered(
                     is_active(m) && crate::task::gate::task_in_worktree(m, root_str)
                 };
                 let own = crate::task::resolve::active_task_for(&all_memories, &caller, here);
+                // A snapshot is a read path: it renews a live lease but never
+                // revives an ended claim (P2-6), and only in its folder (P2-9).
                 if let Some(row) =
-                    own.filter(|r| crate::task::resolve::renewal_due(r, &caller, now))
+                    own.filter(|r| crate::task::resolve::renewal_due(r, &caller, now, false))
                 {
-                    crate::task::resolve::renew_seen_at(&store, namespace, &row.id, session, now)
-                        .await;
+                    crate::task::resolve::renew_seen_at(
+                        &store,
+                        namespace,
+                        &row.id,
+                        session,
+                        now,
+                        Some(root_str),
+                        false,
+                    )
+                    .await;
                 }
                 own.map(|row| row.id.clone())
             }
             None => crate::task::active_task_for_root(&all_memories, root_str, is_active)
                 .map(|m| m.id.clone()),
         };
+        // Computed after the renewal above (P3-16): one reply must not show
+        // a task as both an ended folder claim and the caller's kept claim.
+        if let Some(session) = session_id.as_deref() {
+            let handoffs =
+                crate::task::session_events::handoffs_for(&all_memories, session, root_str, now);
+            handoffs_line = format!(
+                "handoffs: {}",
+                serde_json::to_string(&handoffs).unwrap_or_else(|_| "[]".to_string())
+            );
+        }
         // Serialized with claims and with the cleanup after a task ends; a
         // task is named only if its row is still in progress at write time.
         crate::task::refresh_active_session_file(
@@ -7881,11 +7916,9 @@ async fn get_snapshot_reading_delivered(
                 }
             }
         }
-        let mut missing_samples = targets.orphaned_targets.clone();
-        // The three smallest, so the sample does not depend on which read
-        // the doctor used or the order the store returned its rows.
-        missing_samples.sort();
-        missing_samples.truncate(3);
+        // Snapshot findings carry counts only for target classes: raw
+        // declared spellings are graph-internal spellings and stay out of
+        // caller-facing output (the local `doctor` CLI names them).
         let mut findings: Vec<String> = Vec::new();
         // If version changed, auto-upgrade namespace hygiene.
         if !last_run_version.is_empty() && last_run_version != current_version {
@@ -7916,27 +7949,15 @@ async fn get_snapshot_reading_delivered(
             ));
         }
         if targets.declared > 0 {
-            let mut raw = targets.raw_declared_targets.clone();
-            raw.sort();
-            raw.truncate(3);
-            if raw.is_empty() {
-                findings.push(format!(
-                    "  resolvable declared targets (older form): {}",
-                    targets.declared
-                ));
-            } else {
-                findings.push(format!(
-                    "  resolvable declared targets (older form): {} (e.g. {})",
-                    targets.declared,
-                    raw.join(", ")
-                ));
-            }
+            findings.push(format!(
+                "  resolvable declared targets (older form): {}",
+                targets.declared
+            ));
         }
         if targets.orphaned > 0 {
             findings.push(format!(
-                "  declared targets matching nothing: {} (e.g. {})",
-                targets.orphaned,
-                missing_samples.join(", ")
+                "  declared targets matching nothing: {}",
+                targets.orphaned
             ));
         }
         // Ontology warnings (F21): advisory, never blocks.
@@ -8982,6 +9003,7 @@ async fn handle_export_canonical_rdf(arguments: &Value, store: Arc<dyn VectorSto
                     valid_to,
                     rehearsal_script,
                     None,
+                    None,
                     &Default::default(),
                 );
                 // Honor profile parameter: mesh = canonical N-Quads wire format; local = full MemoryPayload JSON.
@@ -8994,6 +9016,7 @@ async fn handle_export_canonical_rdf(arguments: &Value, store: Arc<dyn VectorSto
                             "format":format,
                             "canonical_hash":digest_str,
                             "quads":nquads_text,
+                            "ordering_metadata":"none",
                         });
                         if format == "trig" {
                             // Group the canonical quads into named-graph TriG
@@ -9024,6 +9047,7 @@ async fn handle_export_canonical_rdf(arguments: &Value, store: Arc<dyn VectorSto
                             "payload":rendered,
                             "format":format,
                             "canonical_hash":digest_str,
+                            "ordering_metadata":"none",
                         })
                     }
                     other => {
@@ -9341,6 +9365,7 @@ async fn handle_validate_canonical_rdf(arguments: &Value, store: Arc<dyn VectorS
                 valid_to,
                 rehearsal_script,
                 None,
+                None,
                 &Default::default(),
             );
             let created_by_str = payload.user_id.clone();
@@ -9397,8 +9422,8 @@ async fn handle_validate_canonical_rdf(arguments: &Value, store: Arc<dyn VectorS
                 quads: nquads_text,
             };
             match validate_canonical_rdf(&record, &rdf_block) {
-                Ok(()) => serde_json::json!({"ok":true,"valid":true,"namespace":namespace,"memory_id":memory_id,"violations":[]}).to_string(),
-                Err(violations) => serde_json::json!({"ok":true,"valid":false,"namespace":namespace,"memory_id":memory_id,"violations":violations}).to_string(),
+                Ok(()) => serde_json::json!({"ok":true,"valid":true,"namespace":namespace,"memory_id":memory_id,"ordering_metadata":"none","violations":[]}).to_string(),
+                Err(violations) => serde_json::json!({"ok":true,"valid":false,"namespace":namespace,"memory_id":memory_id,"ordering_metadata":"none","violations":violations}).to_string(),
             }
         }
         Ok(None) => serde_json::json!({"ok":false,"valid":false,"violations":["memory not found"]})
@@ -12267,23 +12292,29 @@ async fn handle_supersede_memory(
     // marker only for verified vault-synced rows AND only when the caller did
     // not supply new edge targets/locations (a caller retarget supersede must
     // be re-validated, so never carry exact_edge_targets forward then).
-    let caller_supplied_targets = arguments.get("locations").is_some()
-        || arguments.get("related_to").is_some()
-        || arguments.get("contained_by").is_some()
-        || arguments.get("governs").is_some()
-        || arguments.get("depends_on").is_some();
+    // An argument counts as supplied only with a real value: an explicit
+    // `null` retarget is a no-op and must not strip inherited provenance.
+    // `extracted_from` is enumerated too, so a future read of that argument
+    // cannot bypass the strip below.
+    let supplied = |key: &str| arguments.get(key).is_some_and(|value| !value.is_null());
+    let caller_supplied_targets = supplied("locations")
+        || supplied("related_to")
+        || supplied("contained_by")
+        || supplied("governs")
+        || supplied("depends_on")
+        || supplied("extracted_from");
     let preserve_exact_edge_targets = !caller_supplied_targets
         && old_payload
             .metadata
             .get("vault_source")
             .and_then(|v| v.as_bool())
             == Some(true);
-    if let Some(obj) = new_payload.metadata.as_object_mut() {
-        if !preserve_exact_edge_targets {
+    if !preserve_exact_edge_targets {
+        // Both stamps go together: `vault_source` is trusted provenance a
+        // caller must never inject, and an unpreserved exact marker would
+        // suppress AC4 resolution on the replacement.
+        if let Some(obj) = new_payload.metadata.as_object_mut() {
             obj.remove("exact_edge_targets");
-        }
-        // vault_source is trusted provenance; never allow caller to inject it.
-        if !preserve_exact_edge_targets {
             obj.remove("vault_source");
         }
     }
@@ -15103,9 +15134,15 @@ async fn handle_guard_validate(
                     folder: caller_worktree,
                     agent_id: None,
                 };
-                if crate::task::resolve::renewal_due(row, &caller, now) {
+                if crate::task::resolve::renewal_due(row, &caller, now, true) {
                     crate::task::resolve::renew_seen_at(
-                        &store, &namespace, &row.id, session_id, now,
+                        &store,
+                        &namespace,
+                        &row.id,
+                        session_id,
+                        now,
+                        caller_worktree,
+                        true,
                     )
                     .await;
                 }
@@ -18919,7 +18956,11 @@ mod tests {
                             content,
                             user_id: "default".to_string(),
                             memory_type: "fact".to_string(),
-                            agent_name: None,
+                            // Seeds stand in for vault-written rows; only
+                            // the trusted importer keeps vault stamps.
+                            agent_name: Some(
+                                crate::store::ladybug::VAULT_IMPORTER_AGENT.to_string(),
+                            ),
                             location: String::new(),
                             location_lines: String::new(),
                             metadata,
@@ -23083,6 +23124,9 @@ mod tests {
         let (vector, mut seeded) = store.get("probe", &old_id).await.unwrap().unwrap();
         seeded.metadata["vault_source"] = serde_json::json!(true);
         seeded.metadata["exact_edge_targets"] = serde_json::json!(true);
+        // Promotion is a vault write: only the trusted importer keeps its
+        // stamps past the store boundary.
+        seeded.agent_name = Some(crate::store::ladybug::VAULT_IMPORTER_AGENT.to_string());
         store
             .upsert("probe", &old_id, vector, seeded)
             .await
@@ -25306,7 +25350,7 @@ mod tests {
     /// The doctor names the same three missing targets whichever read it used
     /// and whatever order the store returned the rows in.
     #[tokio::test]
-    async fn doctor_samples_are_the_same_whatever_read_or_order() {
+    async fn doctor_counts_are_the_same_whatever_read_or_order() {
         fn row(id: &str, memory_type: &str, metadata: Value) -> (String, MemoryPayload) {
             let mut p = payload(&format!("row {id}"));
             p.memory_type = memory_type.to_string();
@@ -25362,11 +25406,18 @@ mod tests {
                     get_snapshot_reading(serde_json::json!({ "namespace": "probe" }), store, read)
                         .await
                         .expect("snapshot");
+                // P3-12: the caller-facing snapshot reports counts only;
+                // raw target names stay in the local doctor CLI.
                 assert!(
-                    text.contains(
-                        "declared targets matching nothing: 4 (e.g. miss-a, miss-b, miss-c)"
-                    ),
+                    text.contains("declared targets matching nothing: 4"),
                     "{read:?} reversed={reversed}: {text}"
+                );
+                assert!(
+                    !text.contains("miss-a")
+                        && !text.contains("miss-b")
+                        && !text.contains("miss-c")
+                        && !text.contains("miss-d"),
+                    "{read:?} reversed={reversed}: snapshot must not leak raw targets: {text}"
                 );
             }
         }
@@ -28740,7 +28791,7 @@ mod tests {
                     .expect("seed the lesson");
                 let (bus, _seen) = recording_bus();
                 crate::task::handle_task_complete(
-                    serde_json::json!({ "namespace": "probe", "id": id, "link_memory_id": lesson }),
+                    serde_json::json!({ "namespace": "probe", "id": id, "session_id": "ses_a", "link_memory_id": lesson }),
                     Arc::new(StubEmbedder),
                     store.clone(),
                     None,
@@ -28945,7 +28996,7 @@ mod tests {
                     .expect("seed the lesson");
                 let (bus, _seen) = recording_bus();
                 crate::task::handle_task_complete(
-                    serde_json::json!({ "namespace": "probe", "id": id, "link_memory_id": lesson }),
+                    serde_json::json!({ "namespace": "probe", "id": id, "session_id": "ses_a", "link_memory_id": lesson }),
                     Arc::new(StubEmbedder),
                     store.clone(),
                     None,
@@ -29716,10 +29767,12 @@ mod tests {
             .await
             .expect("snapshot");
         assert!(
-            text.contains(
-                "declared targets matching nothing: 1 (e.g. other-ns::src/not-ingested.rs)"
-            ),
-            "the doctor must report the real orphan: {text}"
+            text.contains("declared targets matching nothing: 1"),
+            "the doctor must report the real orphan count: {text}"
+        );
+        assert!(
+            !text.contains("declared targets matching nothing: 1 (e.g."),
+            "P3-12: doctor findings are count-only, with no raw-target samples: {text}"
         );
     }
 

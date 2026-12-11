@@ -750,6 +750,17 @@ const CLAUDE_SESSION_DIRS_KEEP = 20
  * or a real file. A repo-controlled link can point into another project, so
  * SessionStart must not read or write session state through one (#378 F8).
  */
+/**
+ * A preflight `lstat` may miss an entry another writer is deleting right now.
+ * Windows reports that delete-pending entry as `EPERM`, the same busy state
+ * the lock protocol's opens see, so it is not a refusal: acquisition waits it
+ * out and re-checks the path itself. Only a real miss or a lasting denial is
+ * decided here.
+ */
+function preflightMissIsExpected(err: unknown): boolean {
+  return errnoCode(err) === 'ENOENT' || lockEntryIsBusy(err)
+}
+
 function safeProjectStateDir(
   root: string,
   stateDir: string,
@@ -771,7 +782,7 @@ function safeProjectStateDir(
       const st = lstatSync(sessionPath)
       if (st.isSymbolicLink() || !st.isFile()) return false
     } catch (err) {
-      if ((err as { code?: string })?.code !== 'ENOENT') return false
+      if (!preflightMissIsExpected(err)) return false
     }
     // The lock and break markers are written by this protocol only. A linked
     // or non-regular entry would turn a lock into an arbitrary-file
@@ -781,7 +792,7 @@ function safeProjectStateDir(
         const st = lstatSync(`${sessionPath}${suffix}`)
         if (st.isSymbolicLink() || !st.isFile()) return false
       } catch (err) {
-        if ((err as { code?: string })?.code !== 'ENOENT') return false
+        if (!preflightMissIsExpected(err)) return false
       }
     }
     return true
@@ -800,7 +811,25 @@ function safeProjectStateDir(
  * without an external runtime or native addon, so both sides use a file and
  * recover it by age or a provably dead PID.
  */
+// setTimeout clamps delays above 2^31-1 ms to 1 ms; never pass more.
+const MAX_TIMER_DELAY_MS = 2_147_483_647
 const SESSION_LOCK_TIMEOUT_MS = 2500
+
+/** J-19: one normalized wait for every timer. Invalid overrides fall back;
+ *  valid ones are clamped to what setTimeout can represent (above 2^31-1 ms
+ *  Node fires almost immediately, which is the opposite of a long wait). */
+export function wsEffectiveTimeoutMs(
+  requested: number | undefined,
+  fallback: number
+): number {
+  const value =
+    typeof requested === 'number' &&
+    Number.isFinite(requested) &&
+    requested > 0
+      ? requested
+      : fallback
+  return Math.min(value, MAX_TIMER_DELAY_MS)
+}
 /** A lock older than this is stale even when its holder cannot be checked. */
 const SESSION_LOCK_STALE_AGE_MS = 10_000
 /** A fresh lock may be broken only once a provably dead PID is this old. */
@@ -808,6 +837,8 @@ const SESSION_LOCK_DEAD_PID_AGE_MS = 500
 /** Never honor a `.break` marker past the acquisition timeout (10s > 2.5s). */
 const SESSION_LOCK_BREAK_TTL_MS = SESSION_LOCK_STALE_AGE_MS
 const SESSION_LOCK_BACKOFF_MS = [5, 10, 20, 25] as const
+/** How long a release retries a Windows delete-pending (EPERM) entry. */
+const SESSION_LOCK_RELEASE_WAIT_MS = 500
 /** The same 4 KiB payload cap the Rust reader uses. */
 const SESSION_LOCK_PAYLOAD_CAP = 4096
 const SESSION_LOCK_SLEEP = new Int32Array(new SharedArrayBuffer(4))
@@ -1159,28 +1190,57 @@ function writeLockPayload(path: string, token: string): void {
  * already-absent entry.
  */
 function releaseSessionEntry(path: string, token: string): boolean {
-  const entry = readLockEntry(path)
-  if (entry.kind === 'missing') return true
-  if (entry.kind !== 'file') return false
-  if (entry.snapshot.token !== token) return false
-  try {
-    const st = lstatSync(path)
+  const deadline = sessionLockNow() + SESSION_LOCK_RELEASE_WAIT_MS
+  for (let attempt = 0; ; attempt++) {
+    const entry = readLockEntry(path)
+    if (entry.kind === 'missing') return true
+    if (entry.kind === 'busy') {
+      // Windows reports an entry its last holder is deleting as EPERM until
+      // that handle closes. Giving up here would orphan the lock (or break
+      // marker) for every later acquirer, so retry within a short deadline.
+      if (sessionLockNow() >= deadline) {
+        warnSessionFile(
+          `unlock-busy:${path}`,
+          `could not remove the session file lock ${path} (still busy after ${SESSION_LOCK_RELEASE_WAIT_MS}ms)`
+        )
+        return false
+      }
+      sleepLockBackoff(deadline, attempt)
+      continue
+    }
+    if (entry.kind !== 'file' || entry.snapshot.token !== token) return false
+    let st
+    try {
+      st = lstatSync(path)
+    } catch (err) {
+      if (errnoCode(err) === 'ENOENT') return true
+      if (lockEntryIsBusy(err) && sessionLockNow() < deadline) {
+        sleepLockBackoff(deadline, attempt)
+        continue
+      }
+      return false
+    }
     if (st.isSymbolicLink() || !st.isFile()) return false
-  } catch (err) {
-    return errnoCode(err) === 'ENOENT'
-  }
-  try {
-    unlinkSync(path)
-    return true
-  } catch (err) {
-    if (errnoCode(err) === 'ENOENT') return true
-    warnSessionFile(
-      `unlock-error:${path}`,
-      `could not remove the session file lock ${path} (${String(
-        (err as Error)?.message ?? err
-      )})`
-    )
-    return false
+    try {
+      unlinkSync(path)
+      return true
+    } catch (err) {
+      if (errnoCode(err) === 'ENOENT') return true
+      const busy =
+        lockEntryIsBusy(err) ||
+        (process.platform === 'win32' && errnoCode(err) === 'EBUSY')
+      if (busy && sessionLockNow() < deadline) {
+        sleepLockBackoff(deadline, attempt)
+        continue
+      }
+      warnSessionFile(
+        `unlock-error:${path}`,
+        `could not remove the session file lock ${path} (${String(
+          (err as Error)?.message ?? err
+        )})`
+      )
+      return false
+    }
   }
 }
 
@@ -2329,6 +2389,9 @@ export interface SessionEventBody {
   replaces?: string
   replaced_ended?: boolean
   excerpt?: string
+  /** When the event happened (ISO), stamped when the report is queued:
+   *  the daemon's handover grace runs from it, not from a late flush. */
+  occurred_at?: string
   /** Only the daemon's recall epoch starts over; nothing else is applied. */
   recall_only?: boolean
   /** A subagent of `session_id` whose own context was reset (an OpenCode
@@ -2357,6 +2420,11 @@ export const HOOK_TEXT_MAX_CHARS = 10000
 export const SESSION_EVENT_PENDING_MAX = 10
 /** A report older than this no longer describes the session; it is dropped. */
 export const SESSION_EVENT_PENDING_TTL_MS = 10 * 60 * 1000
+/** How far a queued report's stamp may lie ahead of the reader's clock and
+ *  still be live (#672 PR #631 P3-18): two runners re-queueing out of
+ *  order, or a small clock step, must not drop a live report — but a
+ *  far-future stamp is not live, occupies no slot, and never pairs. */
+export const SESSION_EVENT_FUTURE_SKEW_MS = 60 * 1000
 
 /** A daemon route beside the MCP endpoint: its trailing `/mcp` replaced. */
 function daemonRouteEndpoint(endpoint: string, route: string): string {
@@ -2505,21 +2573,59 @@ interface PendingSessionEvent {
   body: SessionEventBody
   /** The transcript the excerpt is read from again when the report goes out. */
   transcript_path?: string
+  /** Binding to the daemon client that queued the report (#672 PR #631
+   *  P2-11): the queue file is shared and writable, so a report is only
+   *  ever flushed with the token (and endpoint) that queued it — never
+   *  under another client's authority. */
+  auth?: string
 }
 
-/** A report no other pending report depends on: a compaction, or a start
- *  that replaces nothing. An end, and a start that takes its claims over,
- *  only work as a pair. */
-function expendablePendingEvent(e: PendingSessionEvent): boolean {
+/** The binding of a daemon client: a hash of its endpoint and token. A
+ *  planter who cannot read the token cannot forge an entry that matches. */
+export function sessionEventAuthBinding(
+  endpoint: string,
+  token: string | null
+): string {
+  return createHash('sha256')
+    .update(`${endpoint}\n${token ?? ''}`, 'utf8')
+    .digest('hex')
+}
+
+/** Whether `a` and `b` are the two halves of one handover: an end of the
+ *  session a queued start replaces (#672 PR #631 P3-20). */
+function pendingPairPartner(
+  a: PendingSessionEvent,
+  b: PendingSessionEvent
+): boolean {
   return (
-    e.body.kind === 'compact' || (e.body.kind === 'start' && !e.body.replaces)
+    (a.body.kind === 'end' &&
+      b.body.kind === 'start' &&
+      b.body.replaces === a.body.session_id) ||
+    (b.body.kind === 'end' &&
+      a.body.kind === 'start' &&
+      a.body.replaces === b.body.session_id)
   )
 }
 
+/** Whether no other pending report depends on this one's delivery: an end
+ *  whose replacing start is queued, or that start itself, is protected —
+ *  per pair, not per entry, so ten orphan starts are all expendable and
+ *  force no compromise (P3-20). Every other report — a compaction, a
+ *  plain start, an orphan start whose end was already delivered, an
+ *  orphan end no start waits on — goes without breaking a pair. */
+function expendablePendingEvent(
+  e: PendingSessionEvent,
+  list: PendingSessionEvent[]
+): boolean {
+  return !list.some((o) => o !== e && pendingPairPartner(e, o))
+}
+
 /** The pending reports still worth sending, oldest first: a report queued
- *  again after a failure must not go out after one queued meanwhile. Past
- *  SESSION_EVENT_PENDING_MAX the oldest expendable report goes first, so an
- *  end is not dropped while the start that replaces it stays. */
+ *  again after a failure must not go out after one queued meanwhile.
+ *  Entries dated beyond the future skew are not live (P3-18). Past
+ *  SESSION_EVENT_PENDING_MAX the oldest expendable report goes first; when
+ *  every report is one half of a pair, the oldest pair goes wholesale —
+ *  never one half of a pair while the other stays (P2-4). */
 function livePendingEvents(raw: unknown, now: number): PendingSessionEvent[] {
   if (!Array.isArray(raw)) return []
   const live = raw
@@ -2534,11 +2640,32 @@ function livePendingEvents(raw: unknown, now: number): PendingSessionEvent[] {
     .map((e, i) =>
       typeof e.id === 'string' && e.id ? e : { ...e, id: `queued-${e.at}-${i}` }
     )
-    .filter((e) => now - e.at <= SESSION_EVENT_PENDING_TTL_MS)
+    .filter(
+      (e) =>
+        e.at - now <= SESSION_EVENT_FUTURE_SKEW_MS &&
+        now - e.at <= SESSION_EVENT_PENDING_TTL_MS
+    )
     .sort((a, b) => a.at - b.at)
   while (live.length > SESSION_EVENT_PENDING_MAX) {
-    const i = live.findIndex(expendablePendingEvent)
-    live.splice(i === -1 ? 0 : i, 1)
+    // The newest entry is never the expendable one dropped here: a pair's
+    // first half is an orphan only until its second half is queued next,
+    // and dropping it now would lose the pair being built.
+    const i = live.findIndex(
+      (e, k) => k < live.length - 1 && expendablePendingEvent(e, live)
+    )
+    if (i >= 0) {
+      live.splice(i, 1)
+      continue
+    }
+    const partner = live.findIndex(
+      (e, k) => k > 0 && pendingPairPartner(live[0], e)
+    )
+    if (partner > 0) {
+      live.splice(partner, 1)
+      live.splice(0, 1)
+      continue
+    }
+    live.pop()
   }
   return live
 }
@@ -2556,11 +2683,17 @@ export function queuePendingSessionEvent(
   projectRoot: string,
   body: SessionEventBody,
   now: number = Date.now(),
-  transcriptPath?: string
+  transcriptPath?: string,
+  auth?: string
 ): boolean {
   const { excerpt: _notKept, ...stored } = body
+  // The event time is stamped at queueing (P2-5): a report flushed much
+  // later still carries when it happened, so the daemon's handover grace
+  // survives the delay. (Direct sends stamp it in sendSessionEvent.)
+  if (!stored.occurred_at) stored.occurred_at = new Date(now).toISOString()
   const entry: PendingSessionEvent = { id: randomUUID(), at: now, body: stored }
   if (transcriptPath) entry.transcript_path = transcriptPath
+  if (auth) entry.auth = auth
   return mutateSessionFileLocked(
     projectRoot,
     sessionStatePath(projectRoot),
@@ -2621,10 +2754,15 @@ function dropPendingSessionEvent(
   )
 }
 
-/** The report as it is sent: its excerpt read again from the transcript. */
+/** The report as it is sent: its excerpt read again from the transcript,
+ *  and (for entries queued before the stamp existed) its event time from
+ *  when it was queued. */
 function pendingBody(e: PendingSessionEvent): SessionEventBody {
   const excerpt = lastAssistantExcerpt(e.transcript_path)
-  return excerpt ? { ...e.body, excerpt } : e.body
+  const body = e.body.occurred_at
+    ? e.body
+    : { ...e.body, occurred_at: new Date(e.at).toISOString() }
+  return excerpt ? { ...body, excerpt } : body
 }
 
 function stringList(value: unknown): string[] {
@@ -2859,13 +2997,25 @@ export class NeuroStrataMCPClient {
    * a second request, so a hook waits for one timeout at most.
    */
   async sendSessionEvent(
-    body: SessionEventBody,
+    rawBody: SessionEventBody,
     projectRoot: string,
     transcriptPath?: string
   ): Promise<SessionEventResult> {
+    // Every report carries its event time, direct or queued: the daemon
+    // tells a replay (stamped when the event happened) from a later real
+    // end (stamped after a revival) by it, and the grace runs from it.
+    const body = rawBody.occurred_at
+      ? rawBody
+      : { ...rawBody, occurred_at: new Date().toISOString() }
     const keep = () => {
       if (
-        queuePendingSessionEvent(projectRoot, body, Date.now(), transcriptPath)
+        queuePendingSessionEvent(
+          projectRoot,
+          body,
+          Date.now(),
+          transcriptPath,
+          sessionEventAuthBinding(this.endpoint, this.token)
+        )
       )
         this.pendingRoot = projectRoot
     }
@@ -2889,7 +3039,13 @@ export class NeuroStrataMCPClient {
     const now = Date.now()
     const pending = readPendingSessionEvents(projectRoot, now)
     this.pendingRoot = null
+    // Only reports queued under this client's authority go out with its
+    // token (P2-11); a planted entry stays on disk until it expires and is
+    // never delivered by a mismatched flusher. Entries queued before the
+    // binding existed carry no auth and are accepted as legacy.
+    const binding = sessionEventAuthBinding(this.endpoint, this.token)
     for (const e of pending) {
+      if (e.auth && e.auth !== binding) continue
       const result = await this.postSessionEvent(pendingBody(e))
       if (!result.ok && sessionEventRetriable(result.status)) {
         this.pendingRoot = projectRoot
@@ -2920,13 +3076,7 @@ export class NeuroStrataMCPClient {
     body: JsonRpcRequest,
     timeoutMs = this.timeoutMs
   ): Promise<JsonRpcResponse> {
-    // J-19: guard invalid timeout overrides (0/negative/NaN/Infinity).
-    const effectiveTimeoutMs =
-      typeof timeoutMs === 'number' &&
-      Number.isFinite(timeoutMs) &&
-      timeoutMs > 0
-        ? timeoutMs
-        : this.timeoutMs
+    const effectiveTimeoutMs = wsEffectiveTimeoutMs(timeoutMs, this.timeoutMs)
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(), effectiveTimeoutMs)
     try {
@@ -3704,8 +3854,10 @@ function wsEscapePointerToken(value: string): string {
   )
 }
 function wsEscapeFrameToken(value: string): string {
+  // J-9: line breaks are escaped too. A frame line is one line: a stored note
+  // carrying "\n[NeuroStrata ...]" must not be able to forge a new frame line.
   return value.replace(
-    /[%\[\]]/gu,
+    /[%\[\]\r\n]/gu,
     (char) => `%${Buffer.from(char).toString('hex').toUpperCase()}`
   )
 }
@@ -5950,11 +6102,10 @@ export function renderWorkingSetFrame(
       // window after the last one. rule_window_seq advances once per tool
       // cycle in runWorkingSetToolCycle (tool cycles are not turns, so
       // turn_seq alone would stall), keeping the renderer pure.
+      // workingLines is provably empty in this branch: only the two arms
+      // above push to it, and neither ran. Do not charge it here.
       const availableBytes =
-        WORKING_SET_MAX_FRAME_BYTES -
-        baseBytes -
-        Buffer.byteLength(manifest) -
-        workingLines.reduce((sum, line) => sum + Buffer.byteLength(line), 0)
+        WORKING_SET_MAX_FRAME_BYTES - baseBytes - Buffer.byteLength(manifest)
       const start =
         golden.length > 0
           ? (state.turn_seq + (state.rule_window_seq ?? 0)) % golden.length
@@ -6680,7 +6831,13 @@ export async function runWorkingSetTurnBoundary(
   const before = await loadWorkingSet(scope)
   const parent = wsActiveParent(scope)
   const state = before
-  if (!wsRememberEvent(state, eventId)) {
+  // A synthetic fallback id is deliberately not recorded by wsRememberEvent
+  // (it is not a stable event identity), so it must not open a turn either:
+  // a repeated fallback id would otherwise advance the turn on every call.
+  const boundaryEventId = isSyntheticFallbackEventId(eventId)
+    ? undefined
+    : eventId
+  if (!wsRememberEvent(state, boundaryEventId)) {
     const rendered = renderWorkingSetFrame(state, parent)
     return {
       frame: rendered.text,
@@ -6692,8 +6849,8 @@ export async function runWorkingSetTurnBoundary(
   }
   const hasTurnId = !!turnId && wsText(turnId, 128)
   const newTurn = hasTurnId && turnId !== state.active_turn_id
-  if (hasTurnId ? !newTurn : !eventId) {
-    if (eventId) {
+  if (hasTurnId ? !newTurn : !boundaryEventId) {
+    if (boundaryEventId) {
       await persistWorkingSet(scope, state)
     }
     const rendered = renderWorkingSetFrame(state, parent)
@@ -9070,6 +9227,7 @@ export function resetState(): void {
 export function resetClientForTesting(): void {
   mcpClient = undefined
   startHandoffsToShow.clear()
+  openCodeSessionsHere.clear()
   resetState()
 }
 
@@ -9766,11 +9924,15 @@ const executeAfterHandler = async (
   const epoch = currentSessionEpoch(sessionId)
   const scope = workingSetHookScope(config, sessionId)
   const resultContent = event?.result?.content
+  // J-22: empty content[] and all-empty text parts are not successful text
+  // output — a blank tool result must not be reported as text to the model.
   const outputIsText = Array.isArray(resultContent)
-    ? resultContent.every(
+    ? resultContent.length > 0 &&
+      resultContent.every(
         (part: any) =>
           part && part.type === 'text' && typeof part.text === 'string'
-      )
+      ) &&
+      resultContent.some((part: any) => part.text !== '')
     : [
         event?.result?.output,
         event?.output,
@@ -10795,6 +10957,15 @@ interface EndingSession {
   at: number
 }
 
+/** A process id usable as a pairing key (P3-7): a plain decimal PID, not
+ *  an arbitrary env string a planter can forge to collide with any key. */
+function pidKey(v: unknown): string | undefined {
+  const s = asString(v)
+  if (!s || !/^\d+$/.test(s)) return undefined
+  const n = Number(s)
+  return Number.isSafeInteger(n) && n > 0 ? String(n) : undefined
+}
+
 /**
  * The session a starting one replaces, from harness facts only:
  * - Claude Code: a `clear` start in the same Claude process (`CLAUDE_PID`)
@@ -10828,12 +10999,16 @@ export function findReplacedSession(
       return undefined
     if (
       maxAge !== undefined &&
-      !(typeof entry.at === 'number' && now - entry.at <= maxAge)
+      !(
+        typeof entry.at === 'number' &&
+        entry.at <= now &&
+        now - entry.at <= maxAge
+      )
     )
       return undefined
     return old
   }
-  const claude = asString(env.CLAUDE_PID)
+  const claude = pidKey(env.CLAUDE_PID)
   const fromClaude = pick('ending_sessions', claude, ENDING_SESSION_MAX_AGE_MS)
   if (claude && fromClaude)
     return {
@@ -10842,7 +11017,7 @@ export function findReplacedSession(
       key: claude,
       map: 'ending_sessions'
     }
-  const harness = asString(env.NEUROSTRATA_HARNESS_PID)
+  const harness = pidKey(env.NEUROSTRATA_HARNESS_PID)
   const fromCodex = pick('harness_sessions', harness)
   if (harness && fromCodex)
     return {
@@ -10895,7 +11070,7 @@ export async function writeSessionHandoff(
     const root = effectiveProjectRoot(config as ResolvedConfig)
     const body = lifecycleBody(event, kind, root)
     if (!body) return undefined
-    const claudePid = asString(env.CLAUDE_PID)
+    const claudePid = pidKey(env.CLAUDE_PID)
     if (kind === 'end' && body.reason === 'clear' && claudePid)
       writeLifecycleEntry(root, 'ending_sessions', claudePid, {
         session_id: body.session_id,
@@ -10962,8 +11137,8 @@ export async function reportSessionStart(
       body.replaces = replaced.sessionId
       if (replaced.replacedEnded) body.replaced_ended = true
     }
-    const harnessPid = asString(env.NEUROSTRATA_HARNESS_PID)
-    if (harnessPid && !asString(env.CLAUDE_PID))
+    const harnessPid = pidKey(env.NEUROSTRATA_HARNESS_PID)
+    if (harnessPid && !pidKey(env.CLAUDE_PID))
       writeLifecycleEntry(root, 'harness_sessions', harnessPid, {
         session_id: body.session_id,
         folder: root,
@@ -11000,6 +11175,13 @@ export async function reportSessionStart(
  * names another folder: a session resumed after the plugin subscribed sends
  * no `session.created`. Plain exit sends no event, so those claims age out.
  */
+/** Sessions this plugin instance has seen rooted in a folder it serves
+ *  (a `session.created` here, or a located lifecycle event here): a
+ *  location-less `compact`/`deleted` is only ours for one of these
+ *  (#672 PR #631 P2-15) — never-seen sessions are reported under no
+ *  folder at all. */
+const openCodeSessionsHere = new Set<string>()
+
 export function openCodeSessionReport(
   event: unknown,
   folder: string,
@@ -11025,9 +11207,11 @@ export function openCodeSessionReport(
       }
       if (!where || elsewhere || parent) {
         notOurs.add(session)
+        openCodeSessionsHere.delete(session)
         return undefined
       }
       notOurs.delete(session)
+      openCodeSessionsHere.add(session)
       return { ...base, kind: 'start' }
     }
     case 'session.compaction.ended': {
@@ -11035,10 +11219,16 @@ export function openCodeSessionReport(
       const report: SessionEventBody = reason
         ? { ...base, kind: 'compact', reason }
         : { ...base, kind: 'compact' }
-      // Not ours (a child, another folder): only its recall epoch starts
-      // over. A child in this folder makes its calls as its top session's
-      // subagent ([callerSession]), so that is the scope reset.
-      if (elsewhere || notOurs.has(session)) {
+      // Not ours (a child, another folder, or a location-less event for a
+      // session never seen here): only its recall epoch starts over. A child
+      // in this folder makes its calls as its top session's subagent
+      // ([callerSession]), so that is the scope reset.
+      if (
+        elsewhere ||
+        notOurs.has(session) ||
+        (!where && !openCodeSessionsHere.has(session))
+      ) {
+        notOurs.add(session)
         const caller = callerSession(session)
         return !elsewhere && caller.agentId
           ? {
@@ -11049,12 +11239,24 @@ export function openCodeSessionReport(
             }
           : { ...report, recall_only: true }
       }
+      openCodeSessionsHere.add(session)
       return report
     }
     case 'session.deleted':
       if (!elsewhere && sessionParents.delete(session))
         keepSessionParent(folder, session, null)
-      if (elsewhere || notOurs.delete(session)) return undefined
+      if (elsewhere || notOurs.delete(session)) {
+        openCodeSessionsHere.delete(session)
+        return undefined
+      }
+      // Location-less and never seen here: not ours to end under this
+      // folder (P2-15). A located end, or one for a session seen here,
+      // still reports.
+      if (!where && !openCodeSessionsHere.has(session)) {
+        notOurs.add(session)
+        return undefined
+      }
+      openCodeSessionsHere.delete(session)
       return { ...base, kind: 'end', reason: 'deleted' }
     default:
       return undefined

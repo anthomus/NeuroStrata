@@ -3096,8 +3096,10 @@ async fn handle_http_insights(
 /// reason instead of failing the hook that sent it.
 async fn handle_http_session_event(
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
     Json(req): Json<serde_json::Value>,
 ) -> impl axum::response::IntoResponse {
+    let principal = request_authenticated_principal(&headers);
     let event = crate::task::session_events::SessionEvent::from_json(&req);
     // The ledger folds the namespace's case, so the raw name reaches the
     // scope a file touch wrote under its resolved name.
@@ -3121,6 +3123,7 @@ async fn handle_http_session_event(
     let mut reply = crate::task::session_events::handle_session_event(
         event.clone(),
         state.vector_store.clone(),
+        &principal,
     )
     .await;
     crate::task::session_events::attach_golden_rules(
@@ -5548,9 +5551,13 @@ mod tests {
             "namespace": "ns", "session_id": "s1", "folder": root.to_string_lossy(),
             "kind": "compact", "reason": "auto"
         });
-        let _ = handle_http_session_event(State(state.clone()), Json(body))
-            .await
-            .into_response();
+        let _ = handle_http_session_event(
+            State(state.clone()),
+            axum::http::HeaderMap::new(),
+            Json(body),
+        )
+        .await
+        .into_response();
         assert!(!state.delivered.is_delivered(&scope("s1", None), "m1#abc"));
         assert!(!state
             .delivered
@@ -5562,9 +5569,13 @@ mod tests {
             "namespace": "ns", "session_id": "s2", "folder": "/elsewhere",
             "kind": "compact", "recall_only": true
         });
-        let reply = handle_http_session_event(State(state.clone()), Json(only))
-            .await
-            .into_response();
+        let reply = handle_http_session_event(
+            State(state.clone()),
+            axum::http::HeaderMap::new(),
+            Json(only),
+        )
+        .await
+        .into_response();
         assert_eq!(reply.status(), axum::http::StatusCode::OK);
         // Nothing shows a recall-only reply: it carries no rules.
         let bytes = axum::body::to_bytes(reply.into_body(), usize::MAX)

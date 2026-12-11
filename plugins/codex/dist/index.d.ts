@@ -101,6 +101,10 @@ export declare function findProjectRoot(startDir?: string, home?: string): strin
 export declare function readHarnessConfig(harness: string, projectDir: string, runnerDir?: string): {
     namespace?: string;
 };
+/** J-19: one normalized wait for every timer. Invalid overrides fall back;
+ *  valid ones are clamped to what setTimeout can represent (above 2^31-1 ms
+ *  Node fires almost immediately, which is the opposite of a long wait). */
+export declare function wsEffectiveTimeoutMs(requested: number | undefined, fallback: number): number;
 interface SessionLockTestHooks {
     afterLockCreated?: (info: {
         lockPath: string;
@@ -280,6 +284,9 @@ export interface SessionEventBody {
     replaces?: string;
     replaced_ended?: boolean;
     excerpt?: string;
+    /** When the event happened (ISO), stamped when the report is queued:
+     *  the daemon's handover grace runs from it, not from a late flush. */
+    occurred_at?: string;
     /** Only the daemon's recall epoch starts over; nothing else is applied. */
     recall_only?: boolean;
     /** A subagent of `session_id` whose own context was reset (an OpenCode
@@ -307,6 +314,11 @@ export declare const HOOK_TEXT_MAX_CHARS = 10000;
 export declare const SESSION_EVENT_PENDING_MAX = 10;
 /** A report older than this no longer describes the session; it is dropped. */
 export declare const SESSION_EVENT_PENDING_TTL_MS: number;
+/** How far a queued report's stamp may lie ahead of the reader's clock and
+ *  still be live (#672 PR #631 P3-18): two runners re-queueing out of
+ *  order, or a small clock step, must not drop a live report — but a
+ *  far-future stamp is not live, occupies no slot, and never pairs. */
+export declare const SESSION_EVENT_FUTURE_SKEW_MS: number;
 /** The lifecycle route beside the MCP endpoint. */
 export declare function sessionEventEndpoint(endpoint: string): string;
 /** A handoff note the daemon shows a starting session. */
@@ -339,12 +351,15 @@ export interface SessionEventResult {
  * when there are none.
  */
 export declare function renderHandoffs(handoffs: SessionHandoff[] | undefined): string;
+/** The binding of a daemon client: a hash of its endpoint and token. A
+ *  planter who cannot read the token cannot forge an entry that matches. */
+export declare function sessionEventAuthBinding(endpoint: string, token: string | null): string;
 /**
  * Keeps a report for a retry in `active_session.json` (#467's lock). Its
  * excerpt is not written: `transcriptPath` is, and the excerpt is read from
  * it again when the report goes out.
  */
-export declare function queuePendingSessionEvent(projectRoot: string, body: SessionEventBody, now?: number, transcriptPath?: string): boolean;
+export declare function queuePendingSessionEvent(projectRoot: string, body: SessionEventBody, now?: number, transcriptPath?: string, auth?: string): boolean;
 /** What `/context/owed` answered: the rules sent now, whole, and the ids
  *  still owed that did not fit. */
 export interface OwedRules {
@@ -411,7 +426,7 @@ export declare class NeuroStrataMCPClient {
      * earlier report finds the daemon still away, this one is queued without
      * a second request, so a hook waits for one timeout at most.
      */
-    sendSessionEvent(body: SessionEventBody, projectRoot: string, transcriptPath?: string): Promise<SessionEventResult>;
+    sendSessionEvent(rawBody: SessionEventBody, projectRoot: string, transcriptPath?: string): Promise<SessionEventResult>;
     /**
      * Sends the reports pending for `projectRoot`, oldest first, removing each
      * from the file once the daemon answers it. Returns false when the daemon
@@ -1160,17 +1175,6 @@ export declare function writeSessionHandoff(event: Record<string, unknown>, env?
  * reply, whose `handoffs` the start frame shows. Never throws.
  */
 export declare function reportSessionStart(event: Record<string, unknown>, env?: Record<string, string | undefined>): Promise<SessionEventResult | undefined>;
-/**
- * Maps one OpenCode event-stream event to a lifecycle report for `folder`,
- * or undefined. `session.created` in the folder reports a start that
- * replaces nothing (`/new` opens a new session beside the old one); a
- * subagent's child session (`parentID`) is not reported; its parent is
- * recorded, so its calls count as the parent's ([callerSession]). `session.compaction.ended` reports `compact`;
- * `session.deleted` reports `end`. Both count for any session but one seen
- * starting in another folder or as a child (`notOurs`), or whose event
- * names another folder: a session resumed after the plugin subscribed sends
- * no `session.created`. Plain exit sends no event, so those claims age out.
- */
 export declare function openCodeSessionReport(event: unknown, folder: string, notOurs: Set<string>): SessionEventBody | undefined;
 /**
  * Reads OpenCode's event stream (`ctx.event.subscribe()` returns an async
