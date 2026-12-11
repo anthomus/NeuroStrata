@@ -183,7 +183,9 @@ impl SemanticEvaluator {
     /// the answer is the same empty list. What the skip also drops is the
     /// per-row "missing required metadata field" warning `rules_from_rows`
     /// logs for each of those rule rows on every call. If the store cannot
-    /// answer, or the query fails, the guard lists as before.
+    /// answer, or the query fails, the guard lists as before. A busy store
+    /// turn that dispatched nothing is returned as an error instead, for the
+    /// validator to retry.
     pub async fn candidate_rules(&self) -> Result<Vec<BehavioralRule>> {
         let namespaces = self.rule_namespaces();
         #[cfg(test)]
@@ -198,6 +200,10 @@ impl SemanticEvaluator {
             {
                 Ok(Some(false)) => return Ok(Vec::new()),
                 Ok(_) => {}
+                // A busy turn would make the listings wait out the same
+                // holder again. Return it so the caller's retry pays one
+                // wait per try, not two.
+                Err(e) if crate::store::ladybug::is_undispatched_store_busy(&e) => return Err(e),
                 Err(e) => {
                     tracing::debug!("guard rule existence check failed, listing instead: {e}");
                 }

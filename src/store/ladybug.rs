@@ -1934,6 +1934,9 @@ pub struct LadybugStore {
     store_identity_write_failure: Arc<std::sync::atomic::AtomicBool>,
     #[cfg(test)]
     form_scans: Arc<FormScanCounts>,
+    /// Test-only: every bounded read that asked for the store turn.
+    #[cfg(test)]
+    read_attempts: Arc<std::sync::atomic::AtomicUsize>,
     #[cfg(test)]
     test_cleanup_dir: Option<TestCleanupDir>,
 }
@@ -7004,6 +7007,8 @@ impl LadybugStore {
             #[cfg(test)]
             form_scans: Arc::default(),
             #[cfg(test)]
+            read_attempts: Arc::default(),
+            #[cfg(test)]
             test_cleanup_dir: None,
         })
     }
@@ -8663,6 +8668,9 @@ impl LadybugStore {
         // writer holds the turn. As in `write_owning_turn`, the guard lives
         // inside the blocking task, so a dropped await cannot release it
         // while a statement is still running.
+        #[cfg(test)]
+        self.read_attempts
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let turn = match self.acquire_write_turn_within(what, budget).await {
             Ok(turn) => turn,
             Err(err) => {
@@ -8722,6 +8730,12 @@ impl LadybugStore {
     {
         self.read_with_turn_within("reading the database", READ_TURN_BUDGET, f)
             .await
+    }
+
+    /// Tests only: take the store turn, as a long read elsewhere would.
+    #[cfg(test)]
+    pub(crate) async fn hold_turn_for_tests(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        Arc::clone(&self.write_lock).lock_owned().await
     }
 }
 
@@ -25335,6 +25349,10 @@ impl LadybugStore {
                 .await
             {
                 Ok(results) => Some(results.into_iter()),
+                // A busy turn is not a query failure. Replaying each form
+                // would queue one more turn per form behind the same holder
+                // and make the contention worse, so report busy instead.
+                Err(error) if is_store_busy(&error) => return Err(error),
                 Err(error) => {
                     tracing::warn!("shared memories_for_file query failed, retrying forms individually: {error}");
                     None
@@ -27682,6 +27700,54 @@ pub fn store_busy_message(err: &anyhow::Error) -> Option<String> {
     }
     err.chain()
         .find_map(|cause| cause.downcast_ref::<StoreBusy>().map(ToString::to_string))
+}
+
+/// Whether this error is a busy store turn that sent nothing to the engine,
+/// so running the same read again is safe.
+pub fn is_undispatched_store_busy(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause
+            .downcast_ref::<StoreBusy>()
+            .is_some_and(|busy| !busy.dispatched)
+    })
+}
+
+/// Tries in total for a read retried by [`retry_undispatched_busy`].
+pub const BUSY_READ_ATTEMPTS: u32 = 3;
+
+/// Runs `read` again when the store turn was busy and nothing was dispatched.
+///
+/// The read turn waits 250 ms. One busy read is often only another caller
+/// holding the turn for a few hundred milliseconds. Callers that must fail
+/// closed on a store error (the guard) use this so a short wait does not
+/// become a refusal. After [`BUSY_READ_ATTEMPTS`] the last error is returned
+/// unchanged, so the caller still fails closed. Any other error, and a busy
+/// error after dispatch, is returned at once.
+///
+/// Worst case with the store held throughout: three 250 ms waits plus two
+/// pauses of 100-300 ms, about 0.95-1.35 s.
+pub async fn retry_undispatched_busy<T, F, Fut>(what: &str, mut read: F) -> Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T>>,
+{
+    let mut attempt = 1;
+    loop {
+        match read().await {
+            Err(err) if attempt < BUSY_READ_ATTEMPTS && is_undispatched_store_busy(&err) => {
+                // Jitter keeps callers queued behind the same holder from
+                // coming back at the same instant.
+                let pause = std::time::Duration::from_millis(rand::random_range(100..=300u64));
+                tracing::debug!(
+                    "{what}: store busy on try {attempt} of {BUSY_READ_ATTEMPTS}, retrying in {} ms",
+                    pause.as_millis()
+                );
+                tokio::time::sleep(pause).await;
+                attempt += 1;
+            }
+            result => return result,
+        }
+    }
 }
 
 /// Fails a future that outstays its deadline, with a typed error that says
@@ -52430,6 +52496,110 @@ eurostrata\src\daemon.rs",
             assert!(
                 Arc::clone(&store.write_lock).try_lock().is_ok(),
                 "the turn is free once the statement has ended"
+            );
+        }
+
+        /// A read that is busy because another caller holds the turn for a
+        /// few hundred milliseconds succeeds on a retry once the turn frees.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_busy_read_is_retried_until_the_turn_frees() {
+            let (_dir, store) = fresh_store().await;
+            let held = Arc::clone(&store.write_lock).lock_owned().await;
+            let release = tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                drop(held);
+            });
+
+            let value = retry_undispatched_busy("probe read", || store.with_conn(|_| Ok(42u64)))
+                .await
+                .expect("the read succeeds once the turn frees");
+            release.await.expect("release task");
+            assert_eq!(value, 42);
+            assert!(
+                store.read_attempts.load(Ordering::Relaxed) >= 2,
+                "the first try was busy, so the value came from a retry"
+            );
+        }
+
+        /// A store that stays busy past every try still fails, with the busy
+        /// error, after exactly `BUSY_READ_ATTEMPTS` tries.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_read_still_busy_after_the_retries_returns_busy() {
+            let (_dir, store) = fresh_store().await;
+            let held = Arc::clone(&store.write_lock).lock_owned().await;
+
+            let started = std::time::Instant::now();
+            let err = retry_undispatched_busy("probe read", || store.with_conn(|_| Ok(42u64)))
+                .await
+                .expect_err("a held turn stays busy");
+            let elapsed = started.elapsed();
+            drop(held);
+
+            assert!(is_undispatched_store_busy(&err), "{err:?}");
+            assert_eq!(
+                store.read_attempts.load(Ordering::Relaxed),
+                BUSY_READ_ATTEMPTS as usize
+            );
+            assert!(
+                elapsed < Duration::from_secs(2),
+                "the retries are bounded, took {elapsed:?}"
+            );
+        }
+
+        /// Only a busy turn that dispatched nothing is retried: a real query
+        /// error and a busy write that may still be running return at once.
+        #[tokio::test]
+        async fn other_errors_are_not_retried() {
+            let dispatched = || -> anyhow::Error {
+                StoreBusy {
+                    operation: "writing a memory".to_string(),
+                    budget: Duration::from_millis(250),
+                    dispatched: true,
+                }
+                .into()
+            };
+            for make in [
+                Box::new(|| anyhow::anyhow!("parser error")) as Box<dyn Fn() -> anyhow::Error>,
+                Box::new(dispatched),
+            ] {
+                let calls = std::sync::atomic::AtomicUsize::new(0);
+                let err = retry_undispatched_busy("probe", || {
+                    calls.fetch_add(1, Ordering::Relaxed);
+                    let err = make();
+                    async move { Err::<(), _>(err) }
+                })
+                .await
+                .expect_err("the error comes back");
+                assert!(!is_undispatched_store_busy(&err), "{err:?}");
+                assert_eq!(calls.load(Ordering::Relaxed), 1, "{err}");
+            }
+        }
+
+        /// A busy shared multi-form read reports busy. It must not replay one
+        /// read per form behind the same holder: that fan-out made contention
+        /// worse while the store was already busy.
+        #[tokio::test]
+        async fn a_busy_shared_form_read_does_not_fan_out_per_form() {
+            let store = retired_test_store().await;
+            super::seed_form_scan_fixture(&store).await;
+            let forms = [
+                super::SCAN_FORM_A.to_string(),
+                super::SCAN_FORM_B.to_string(),
+            ];
+            let held = Arc::clone(&store.write_lock).lock_owned().await;
+            store.read_attempts.store(0, Ordering::Relaxed);
+
+            let err = store
+                .memories_for_file_forms("probe", None, &forms, None, true, &[], &[], 20)
+                .await
+                .expect_err("a held turn is busy");
+            drop(held);
+
+            assert!(is_store_busy(&err), "{err:?}");
+            assert_eq!(
+                store.read_attempts.load(Ordering::Relaxed),
+                1,
+                "one shared read, no per-form replays"
             );
         }
     }

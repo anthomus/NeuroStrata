@@ -150,7 +150,14 @@ impl GuardValidator {
         );
 
         // Step 1: Semantic evaluation - find matching behavioral rules
-        let matching_rules = match self.semantic.candidate_rules().await {
+        // A busy turn that dispatched nothing is retried; a store still busy
+        // after the retries rejects below, as any rule-listing error does.
+        let candidates =
+            crate::store::ladybug::retry_undispatched_busy("guard rule listing", || {
+                self.semantic.candidate_rules()
+            })
+            .await;
+        let matching_rules = match candidates {
             Ok(rules) => rules,
             Err(e) => {
                 tracing::error!("Semantic evaluation failed: {}", e);
