@@ -695,7 +695,7 @@ async fn _with_watch(
                                 "include_done": { "type": "boolean", "description": "Include finished tasks in the unfiltered listing." },
                                 "include_retired": { "type": "boolean", "description": "Include retired rows (superseded or expired) in the listing. They come back labelled retired: true -- history, not work." },
                                 "include_history": { "type": "boolean", "description": "Return each task's full note history instead of history_count. Defaults to false." },
-                                "include_prompt_injection": { "type": "boolean", "description": "Defaults to true: each in_progress row carries subagent_prompt_injection, rebuilt from current memories with one search per task. Pass false when only the rows are needed (which task is active); the listing then runs no search." }
+                                "include_prompt_injection": { "type": "boolean", "description": "Defaults to false: the rows only, with no search. Pass true to have each in_progress row carry subagent_prompt_injection, rebuilt from current memories with one search per task: the way to get a claimed task's brief again (a new subagent, or after a compaction), since a repeat claim and task_get do not return it." }
                             },
                             "required": ["namespace"]
                         }

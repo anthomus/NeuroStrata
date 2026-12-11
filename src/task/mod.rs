@@ -8184,7 +8184,7 @@ pub async fn handle_task_list(args: Value, store: Arc<dyn VectorStore>) -> Strin
     let include_prompt_injection = args
         .get("include_prompt_injection")
         .and_then(|v| v.as_bool())
-        .unwrap_or(true);
+        .unwrap_or(false);
 
     // Task rows only: the listing and the blocker statuses both read tasks and
     // nothing else, and listing the whole namespace grew the daemon ~100 MB per
@@ -10223,6 +10223,7 @@ used only when anchoring to specific files or code symbols; correct outdated
 records via `neurostrata_supersede_memory`; never bulk-delete).
 - **Graph-First Lookup:** Before blind `grep`/`glob` or editing files, query `neurostrata_memories_for_file`, `neurostrata_related`, `neurostrata_trace_call_chain`, `neurostrata_impact_analysis`, `neurostrata_search_memory` (`mode`: `"hybrid"` (default), `include_references`: true), or `neurostrata_sparql_query` for `GOVERNS`, `DEPENDS_ON`, and AST `calls`/`imports` edges.
 - **Subagent Prompt Propagation:** Subagents start with a blank context window. Write the Graph-First rule into your session plan on init, and paste the `subagent_prompt_injection` block returned by `neurostrata_task_claim` into EVERY subagent prompt you spawn.
+- **Task Brief Again:** Need a claimed task's brief again (a new subagent, or after a compaction)? Call `neurostrata_task_list` with `include_prompt_injection: true`.
 - **Zero-Touch Harness Plugin Auto-Install & Hooks:** On init (`neurostrata_bootstrap`, `neurostrata_task_setup`, and `neurostrata_get_snapshot`), NeuroStrata automatically detects the active CLI/terminal agent harness (`opencode`, `openclaw`, `claude`, `hermes`, `codex`, `github-cli`), installs/wires the zero-dependency plugin under `.NeuroStrata/plugins/<harness>/`, and self-heals both `.git/hooks/pre-push` and `.git/hooks/pre-commit`.
 
 ## 5. Task vs procedure (do not confuse)
@@ -17062,7 +17063,7 @@ exit 0
 
         let list_before: Value = serde_json::from_str(
             &handle_task_list(
-                json!({ "namespace": "MyProj", "status": "in_progress" }),
+                json!({ "namespace": "MyProj", "status": "in_progress", "include_prompt_injection": true }),
                 store.clone(),
             )
             .await,
@@ -17087,7 +17088,7 @@ exit 0
 
         let list_after: Value = serde_json::from_str(
             &handle_task_list(
-                json!({ "namespace": "MyProj", "status": "in_progress" }),
+                json!({ "namespace": "MyProj", "status": "in_progress", "include_prompt_injection": true }),
                 store.clone(),
             )
             .await,
@@ -28162,11 +28163,10 @@ exit 0
         );
     }
 
-    /// A caller that only asks which task is active (the plugins' pre-edit
-    /// hook, on every mutating tool call) passes
-    /// `include_prompt_injection: false` and gets the rows without the
-    /// per-task block, so the listing does not search once per in-progress
-    /// task. Without the argument the block is still built.
+    /// A listing leaves out the per-task block unless the caller passes
+    /// `include_prompt_injection: true` (a plugin building a subagent's
+    /// prompt), so it does not search once per in-progress task; an explicit
+    /// `false` (the plugins' pre-edit hook) does the same.
     #[tokio::test]
     async fn task_list_leaves_out_the_prompt_block_when_asked() {
         let store = store_with_namespace("MyProj").await;
@@ -28218,7 +28218,7 @@ exit 0
 
         let full: Value = serde_json::from_str(
             &handle_task_list(
-                json!({ "namespace": "MyProj", "status": "in_progress" }),
+                json!({ "namespace": "MyProj", "status": "in_progress", "include_prompt_injection": true }),
                 counting.clone(),
             )
             .await,
@@ -28226,13 +28226,31 @@ exit 0
         .unwrap();
         assert!(
             searches.load(std::sync::atomic::Ordering::SeqCst) > 0,
-            "the default listing searches to build the block"
+            "a listing that asks for the block searches to build it"
         );
         assert!(
             full["tasks"][0]["subagent_prompt_injection"]
                 .as_str()
                 .is_some_and(|s| s.starts_with("### NeuroStrata Task & Graph Context")),
-            "the default listing still carries the block: {full}"
+            "a listing that asks for the block carries it: {full}"
+        );
+        let before = searches.load(std::sync::atomic::Ordering::SeqCst);
+        let plain: Value = serde_json::from_str(
+            &handle_task_list(
+                json!({ "namespace": "MyProj", "status": "in_progress" }),
+                counting.clone(),
+            )
+            .await,
+        )
+        .unwrap();
+        assert_eq!(
+            searches.load(std::sync::atomic::Ordering::SeqCst),
+            before,
+            "the default listing runs no search"
+        );
+        assert!(
+            plain["tasks"][0].get("subagent_prompt_injection").is_none(),
+            "the default listing leaves the block out: {plain}"
         );
     }
 
@@ -28284,7 +28302,7 @@ exit 0
         // 3. handle_task_list must include the rule id/snippet in the prompt.
         let list_before: Value = serde_json::from_str(
             &handle_task_list(
-                json!({ "namespace": "MyProj", "status": "in_progress" }),
+                json!({ "namespace": "MyProj", "status": "in_progress", "include_prompt_injection": true }),
                 store.clone(),
             )
             .await,
@@ -28321,7 +28339,7 @@ exit 0
         // 5. handle_task_list again: the archived rule must no longer appear.
         let list_after: Value = serde_json::from_str(
             &handle_task_list(
-                json!({ "namespace": "MyProj", "status": "in_progress" }),
+                json!({ "namespace": "MyProj", "status": "in_progress", "include_prompt_injection": true }),
                 store.clone(),
             )
             .await,
@@ -28957,7 +28975,7 @@ exit 0
         .await;
         let list: Value = serde_json::from_str(
             &handle_task_list(
-                json!({ "namespace": "MyProj", "status": "in_progress" }),
+                json!({ "namespace": "MyProj", "status": "in_progress", "include_prompt_injection": true }),
                 store.clone(),
             )
             .await,

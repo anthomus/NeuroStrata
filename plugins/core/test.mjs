@@ -1461,7 +1461,7 @@ describe('resolveActiveTaskFromDaemon', () => {
         tool_input: { prompt: 'do the work' }
       })
       assert.equal(counters.taskList, 2)
-      assert.notEqual(counters.taskListArgs[1].include_prompt_injection, false)
+      assert.equal(counters.taskListArgs[1].include_prompt_injection, true)
       assert.ok(
         out.hookSpecificOutput.updatedInput.prompt.includes(
           '### Injected daemon context'
@@ -1499,7 +1499,7 @@ describe('resolveActiveTaskFromDaemon', () => {
       const subagentInput = { prompt: 'do the work' }
       await beforeExecFn({ tool: 'task', input: subagentInput })
       assert.equal(counters.taskList, 2)
-      assert.notEqual(counters.taskListArgs[1].include_prompt_injection, false)
+      assert.equal(counters.taskListArgs[1].include_prompt_injection, true)
       assert.ok(
         subagentInput.prompt.includes('### Injected daemon context'),
         `subagent prompt must carry the block, got ${subagentInput.prompt}`
