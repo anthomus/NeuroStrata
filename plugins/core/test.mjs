@@ -11835,7 +11835,8 @@ describe('golden rules once per epoch: workingSetInjection', () => {
         if (k.startsWith(`${session}|`)) scopes.delete(k)
     }
     // A rule's line as the hook renders it (the daemon's rule_line_bytes):
-    // trimmed, cut to `per` bytes, `%`, `[` and `]` escaped to three bytes.
+    // trimmed, cut to `per` bytes, `%`, `[`, `]`, CR and LF escaped to three
+    // bytes.
     const lineCost = (r, per) => {
       let text = r.content.replace(/\r\n/g, '\n').trim()
       if (per !== undefined) {
@@ -11849,7 +11850,7 @@ describe('golden rules once per epoch: workingSetInjection', () => {
         }
         text = out
       }
-      const esc = (x) => Buffer.byteLength(x) + 2 * (x.match(/[%[\]]/g) ?? []).length
+      const esc = (x) => Buffer.byteLength(x) + 2 * (x.match(/[%[\]\r\n]/g) ?? []).length
       return 8 + esc(r.id) + esc(text)
     }
     const owedFor = (b, max, per) => {
@@ -12313,6 +12314,35 @@ describe('golden rules once per epoch: workingSetInjection', () => {
         assert.ok(Buffer.byteLength(rulesBlock(t)) <= 2048, `${Buffer.byteLength(rulesBlock(t))}`)
       const all = texts.join('')
       for (const r of marks) assert.equal(count(all, `  - ${r.id} | `), 1, r.id)
+      assert.equal(texts.at(-1), '')
+    } finally {
+      d.server.close()
+      lifecycleReset()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('golden: rules with line breaks stay within the block once escaped', async () => {
+    const { root, scope } = setup('ns-gr-lines-')
+    // Four rules of about 511 bytes, a line break every few characters.
+    const lines = ['p', 'q', 'r', 's'].map((x, i) => ({
+      id: `lines-${i}`,
+      content: `${x} ${'ab\n'.repeat(169)}`
+    }))
+    const d = await owedDaemon({ rules: lines })
+    try {
+      await withDaemon(root, d)
+      const mod = await import('./dist/index.js')
+      const texts = []
+      for (let i = 0; i < 6; i++)
+        texts.push(await mod.workingSetInjection(scope, { changed: false }, {
+          subagent: true,
+          agentId: 'agent-l'
+        }))
+      for (const t of texts)
+        assert.ok(Buffer.byteLength(rulesBlock(t)) <= 2048, `${Buffer.byteLength(rulesBlock(t))}`)
+      const all = texts.join('')
+      for (const r of lines) assert.equal(count(all, `  - ${r.id} | `), 1, r.id)
       assert.equal(texts.at(-1), '')
     } finally {
       d.server.close()

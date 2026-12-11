@@ -152,13 +152,14 @@ fn js_trim(text: &str) -> &str {
     text.trim_matches(|c: char| (c.is_whitespace() && c != '\u{85}') || c == '\u{feff}')
 }
 
-/// The bytes of `text` once the plugin escaped it: it writes each `%`, `[`
-/// and `]` as a three-byte `%XX`, so rule text cannot forge a frame line.
+/// The bytes of `text` once the plugin escaped it: it writes each `%`, `[`,
+/// `]`, CR and LF as a three-byte `%XX` (`wsEscapeFrameToken`), so rule text
+/// cannot forge a frame line.
 fn escaped_len(text: &str) -> usize {
     text.len()
         + 2 * text
             .bytes()
-            .filter(|b| matches!(b, b'%' | b'[' | b']'))
+            .filter(|b| matches!(b, b'%' | b'[' | b']' | b'\r' | b'\n'))
             .count()
 }
 
@@ -445,12 +446,17 @@ mod tests {
             8 + 1 + 512
         );
         assert_eq!(rule_line_bytes("r", &"x".repeat(3000), None), 8 + 1 + 3000);
-        // Trimmed and CRLF made LF before the cut, as the plugin does.
-        assert_eq!(rule_line_bytes("r", "\u{feff} a\r\nb \n", None), 8 + 1 + 3);
+        // Trimmed and CRLF made LF before the cut, as the plugin does; the LF
+        // left inside is then escaped to three bytes.
+        assert_eq!(rule_line_bytes("r", "\u{feff} a\r\nb \n", None), 8 + 1 + 5);
         // A multi-byte character is never split by the cut.
         assert_eq!(rule_line_bytes("r", "aé", Some(2)), 8 + 1 + 1);
         // Escaped: each % [ ] costs three bytes, in the id and the text.
         assert_eq!(rule_line_bytes("[r]", "100% [x]", None), 8 + 7 + 14);
+        // A line break inside a rule is escaped to three bytes too; a lone CR
+        // survives the CRLF step and is escaped the same way.
+        assert_eq!(rule_line_bytes("r", "a\nb", None), 8 + 1 + 5);
+        assert_eq!(rule_line_bytes("r", "a\r\nb\rc", None), 8 + 1 + 9);
         let ledger = DeliveredLedger::new(8);
         let marks = "%[]".repeat(170);
         let rows = rules(&[("a", &marks), ("b", &marks), ("c", &marks)]);
