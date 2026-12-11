@@ -115,16 +115,28 @@ pub fn split_owed<T>(
     rows: Vec<T>,
     key: impl Fn(&T) -> (String, String),
 ) -> (Vec<T>, Vec<String>) {
+    split_owed_keyed(d, rows, |row| {
+        let (id, content) = key(row);
+        let k = delivery_key(&id, &content);
+        (id, k)
+    })
+}
+
+/// [`split_owed`] with the ledger key given directly: `key` returns
+/// `(id, ledger key)`.
+pub fn split_owed_keyed<T>(
+    d: Option<&Delivery>,
+    rows: Vec<T>,
+    key: impl Fn(&T) -> (String, String),
+) -> (Vec<T>, Vec<String>) {
     let Some(d) = d else {
         return (rows, Vec::new());
     };
     let mut owed = Vec::with_capacity(rows.len());
     let mut held: Vec<String> = Vec::new();
     for row in rows {
-        let (id, content) = key(&row);
-        if d.ledger
-            .is_delivered(&d.scope, &delivery_key(&id, &content))
-        {
+        let (id, k) = key(&row);
+        if d.ledger.is_delivered(&d.scope, &k) {
             if !held.contains(&id) {
                 held.push(id);
             }
@@ -137,10 +149,15 @@ pub fn split_owed<T>(
 
 /// Records the `(id, content)` rows that actually went out whole.
 pub fn record_sent(d: Option<&Delivery>, sent: &[(String, String)]) {
-    let Some(d) = d else { return };
     let keys: Vec<String> = sent.iter().map(|(id, c)| delivery_key(id, c)).collect();
+    record_keys(d, &keys);
+}
+
+/// Records ledger `keys` as sent.
+pub fn record_keys(d: Option<&Delivery>, keys: &[String]) {
+    let Some(d) = d else { return };
     d.ledger
-        .record_held(&d.scope, Some(d.epoch), d.request.as_deref(), d.hold, &keys);
+        .record_held(&d.scope, Some(d.epoch), d.request.as_deref(), d.hold, keys);
 }
 
 #[cfg(test)]

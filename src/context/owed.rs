@@ -20,8 +20,8 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-use super::delivered::DeliveredLedger;
-use super::send_once::{record_sent, rules_delivery_from_args, split_owed, Delivery};
+use super::delivered::{cut_delivery_key, delivery_key, DeliveredLedger};
+use super::send_once::{record_keys, rules_delivery_from_args, split_owed_keyed, Delivery};
 
 /// How long a namespace's rules are served from memory. A rule changed in
 /// the store reaches the tool hooks within this time.
@@ -186,6 +186,12 @@ fn rule_line_bytes(id: &str, content: &str, per_rule: Option<usize>) -> usize {
     RULE_LINE_OVERHEAD + escaped_len(id) + escaped_len(shown)
 }
 
+/// Whether a hook shows `content` cut: its trimmed text is longer than the
+/// plugin's per-rule limit, as [`rule_line_bytes`] cuts it.
+fn shown_cut(content: &str, per_rule: Option<usize>) -> bool {
+    per_rule.is_some_and(|max| js_trim(&content.replace("\r\n", "\n")).len() > max)
+}
+
 /// The rules a reply sends now: as many of `owed` as fit the plugin's `fit`,
 /// each costing its line as the hook renders it, in order, skipping one that
 /// does not fit for a later one that does. A rule that does not fit is not
@@ -222,11 +228,33 @@ pub struct RuleReply {
 
 /// Splits `rules` into those the delivery's scope is owed and the ids it
 /// holds, keeps the owed ones that fit `fit`, and records those as sent.
-/// Without a delivery every rule is owed and nothing is recorded.
+/// Without a delivery every rule is owed and nothing is recorded. A rule the
+/// hook shows cut is recorded under [`cut_delivery_key`]: hooks hold it as
+/// shown, while task replies still owe it whole.
 pub fn deliver_rules(delivery: Option<&Delivery>, rules: Rules, fit: Option<RuleFit>) -> RuleReply {
-    let (owed, held) = split_owed(delivery, rules, |r| r.clone());
+    let (owed, mut held) =
+        split_owed_keyed(delivery, rules, |(id, c)| (id.clone(), delivery_key(id, c)));
+    let (owed, held_cut) = split_owed_keyed(delivery, owed, |(id, c)| {
+        (id.clone(), cut_delivery_key(id, c))
+    });
+    for id in held_cut {
+        if !held.contains(&id) {
+            held.push(id);
+        }
+    }
     let (sent, left_out) = fit_rules(owed, fit);
-    record_sent(delivery, &sent);
+    let per_rule = fit.and_then(|f| f.per_rule);
+    let keys: Vec<String> = sent
+        .iter()
+        .map(|(id, c)| {
+            if shown_cut(c, per_rule) {
+                cut_delivery_key(id, c)
+            } else {
+                delivery_key(id, c)
+            }
+        })
+        .collect();
+    record_keys(delivery, &keys);
     RuleReply {
         golden_rules: sent
             .iter()

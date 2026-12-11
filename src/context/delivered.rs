@@ -57,6 +57,14 @@ pub fn delivery_key(id: &str, content: &str) -> String {
     format!("{id}#{}", &digest[..12])
 }
 
+/// The key of a rule a hook showed cut to its per-rule limit: hooks treat it
+/// as shown and do not show it again, but task replies (claim, create, the
+/// subagent prompt) look only for [`delivery_key`], so they still send the
+/// rule whole once.
+pub fn cut_delivery_key(id: &str, content: &str) -> String {
+    format!("{}~cut", delivery_key(id, content))
+}
+
 /// A pending request's keys (a call the guard may still deny) do not keep
 /// other requests from sending them until the caller settles it, or at the
 /// latest this long after it recorded them: a request that left a rule out

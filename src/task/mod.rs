@@ -30499,6 +30499,17 @@ exit 0
             ledger: &crate::context::delivered::DeliveredLedger,
             session: &str,
         ) {
+            so_hook_shows(store, ledger, session, json!({})).await;
+        }
+
+        /// A hook reply the plugin showed, rendered with `limits`
+        /// (`max_bytes`, `rule_max_bytes`); settled at once.
+        async fn so_hook_shows(
+            store: &Arc<dyn VectorStore>,
+            ledger: &crate::context::delivered::DeliveredLedger,
+            session: &str,
+            limits: Value,
+        ) -> Value {
             let rules = crate::context::owed::current_golden_rules(
                 store,
                 &crate::context::owed::GoldenRuleCache::default(),
@@ -30506,13 +30517,20 @@ exit 0
             )
             .await
             .expect("read rules");
-            let body = json!({"namespace": SO_NS, "session_id": session, "request_id": "start"});
-            crate::context::owed::owed_reply(&body, SO_NS, rules, ledger).expect("record rules");
+            let request = uuid::Uuid::new_v4().to_string();
+            let mut body =
+                json!({"namespace": SO_NS, "session_id": session, "request_id": request});
+            for (k, v) in limits.as_object().unwrap() {
+                body[k] = v.clone();
+            }
+            let reply = crate::context::owed::owed_reply(&body, SO_NS, rules, ledger)
+                .expect("record rules");
             // The start frame showed them: the plugin settles the request.
             ledger.settle(
                 &crate::context::delivered::SessionScope::new(SO_NS, session, None),
-                "start",
+                &request,
             );
+            reply
         }
 
         async fn so_claim(
@@ -30576,6 +30594,50 @@ exit 0
             let ledger = crate::context::delivered::DeliveredLedger::default();
             let id = so_task(&store).await;
             so_session_start(&store, &ledger, "s1").await;
+            let reply = so_claim(&store, &ledger, &id, json!({"session_id": "s1"})).await;
+            let ctx = &reply["auto_retrieved_context"];
+            assert!(so_ids(ctx, "golden_rules").is_empty(), "{ctx}");
+            assert!(so_held(ctx).contains(&"rule-1".to_string()), "{ctx}");
+        }
+
+        /// A hook that showed a rule cut to its per-rule limit does not count
+        /// for task replies: the claim still sends the rule whole, and hooks
+        /// do not show it again.
+        #[tokio::test]
+        async fn a_claim_after_a_hook_showed_a_rule_cut_sends_it_whole() {
+            let store = temp_store().await;
+            let text = so_rule_text("v1");
+            so_seed(&store, "rule-1", "rule", &text, true).await;
+            let ledger = crate::context::delivered::DeliveredLedger::default();
+            let id = so_task(&store).await;
+            let limits = json!({"max_bytes": 100_000, "rule_max_bytes": 64});
+            let shown = so_hook_shows(&store, &ledger, "s1", limits.clone()).await;
+            assert_eq!(so_ids(&shown, "golden_rules"), vec!["rule-1".to_string()]);
+            let reply = so_claim(&store, &ledger, &id, json!({"session_id": "s1"})).await;
+            let ctx = &reply["auto_retrieved_context"];
+            let rules = ctx["golden_rules"].as_array().unwrap();
+            assert_eq!(rules.len(), 1, "{ctx}");
+            assert_eq!(rules[0]["id"], "rule-1");
+            assert!(
+                rules[0]["snippet"].as_str().unwrap().contains(&text),
+                "{ctx}"
+            );
+            assert!(!so_held(ctx).contains(&"rule-1".to_string()), "{ctx}");
+            let again = so_hook_shows(&store, &ledger, "s1", limits).await;
+            assert!(so_ids(&again, "golden_rules").is_empty(), "{again}");
+            assert_eq!(again["already_delivered"], json!(["rule-1"]));
+        }
+
+        /// A rule a hook showed whole counts for task replies: the claim
+        /// names it by id.
+        #[tokio::test]
+        async fn a_claim_after_a_hook_showed_a_rule_whole_lists_it_by_id() {
+            let store = temp_store().await;
+            so_seed(&store, "rule-1", "rule", &so_rule_text("v1"), true).await;
+            let ledger = crate::context::delivered::DeliveredLedger::default();
+            let id = so_task(&store).await;
+            let limits = json!({"max_bytes": 100_000, "rule_max_bytes": 4096});
+            so_hook_shows(&store, &ledger, "s1", limits).await;
             let reply = so_claim(&store, &ledger, &id, json!({"session_id": "s1"})).await;
             let ctx = &reply["auto_retrieved_context"];
             assert!(so_ids(ctx, "golden_rules").is_empty(), "{ctx}");
