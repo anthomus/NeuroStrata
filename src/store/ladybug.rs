@@ -2151,9 +2151,12 @@ impl StoreCaller {
     /// goes back to that caller, so another namespace's name is left out:
     /// it names someone else's project, not anything the waiter asked about.
     fn as_seen_by(&self, viewer: Option<&StoreCaller>) -> String {
+        let viewer_ns = viewer.and_then(|v| v.namespace.as_deref());
         match &self.namespace {
             None => self.label.clone(),
-            Some(ns) if viewer.and_then(|v| v.namespace.as_deref()) == Some(ns.as_str()) => {
+            Some(ns)
+                if viewer_ns.is_some_and(|v| crate::context::source::same_namespace(v, ns)) =>
+            {
                 format!("{} ns={ns}", self.label)
             }
             Some(_) => format!("{}, another namespace", self.label),
@@ -52855,6 +52858,27 @@ mod turn_holder_tests {
         let logs = crate::util::CapturedLogs::default();
         tracing::dispatcher::with_default(&logs.warn_dispatch(), || drop(mark));
         assert_eq!(logs.text(), "");
+    }
+
+    #[test]
+    fn a_differently_cased_namespace_does_not_see_the_holder_namespace() {
+        let slot = slot();
+        let _mark = HolderMark::claim(
+            &slot,
+            "writing a memory",
+            std::panic::Location::caller(),
+            caller("subscriber:guard_event_log", Some("Alpha")),
+        );
+        let mut err = busy_reading();
+        let viewer = caller("mcp:neurostrata_search_memory", Some("alpha"));
+        annotate_store_busy(&mut err, &slot, viewer.as_ref());
+        let text = store_busy_message(&err).expect("still a busy error");
+        assert!(text.starts_with("the database is busy: "), "{text}");
+        assert!(
+            text.contains("(subscriber:guard_event_log, another namespace) for "),
+            "{text}"
+        );
+        assert!(!text.contains("Alpha"), "{text}");
     }
 
     #[test]
