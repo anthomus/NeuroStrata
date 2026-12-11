@@ -2916,6 +2916,8 @@ export const WORKING_SET_STRIDE_MESSAGES = 8;
 export const WORKING_SET_HOT_TAIL_MESSAGES = 12;
 export const WORKING_SET_TIER0_OPEN = '[NeuroStrata Golden Rules — IMMORTAL PREFIX]';
 export const WORKING_SET_TIER0_CLOSE = '[NeuroStrata End Immortal Prefix]';
+/** Opens the manifest line a frame carries when its rules do not fit. */
+const GOLDEN_RULE_MANIFEST_TAG = '[NeuroStrata Golden Rule Manifest]';
 export const WORKING_SET_STRIDE_MARKER = '[NeuroStrata Quantized History Stride ';
 const U32_MAX = 0xffffffff;
 const HEX64 = /^[0-9a-f]{64}$/;
@@ -4865,13 +4867,14 @@ export function renderWorkingSetFrame(state, activeSession, options) {
                 .map((node) => node.id)
                 .sort()
                 .join('\n'));
-            const manifest = `[NeuroStrata Golden Rule Manifest] count=${golden.length} | ids_sha256=${idsHash} | expand:neurostrata_get_snapshot\n`;
+            const manifest = `${GOLDEN_RULE_MANIFEST_TAG} count=${golden.length} | ids_sha256=${idsHash} | expand:neurostrata_get_snapshot\n`;
             goldenLines.push(manifest);
             goldenMarkLines.push(manifest);
-            // Rules the frame could not hold still arrive: each call renders the
-            // window after the last one. rule_window_seq advances once per tool
-            // cycle in runWorkingSetToolCycle (tool cycles are not turns, so
-            // turn_seq alone would stall), keeping the renderer pure.
+            // Rules the frame could not hold still arrive: the window moves on
+            // with each turn (turn_seq) and, while the daemon does not answer,
+            // with each hook that sent this frame's rules (rule_window_seq,
+            // advanced by advanceRuleWindow), keeping the renderer pure. With an
+            // answer the daemon owes the rules whole and the window stays put.
             // workingLines is provably empty in this branch: only the two arms
             // above push to it, and neither ran. Do not charge it here.
             const availableBytes = WORKING_SET_MAX_FRAME_BYTES - baseBytes - Buffer.byteLength(manifest);
@@ -4949,7 +4952,7 @@ export function renderWorkingSetTier0Prefix(state, activeSession) {
             .map((rule) => rule.id)
             .sort()
             .join('\n'));
-        const manifest = `[NeuroStrata Golden Rule Manifest] count=${rules.length} | ids_sha256=${idsHash} | expand:neurostrata_get_snapshot\n`;
+        const manifest = `${GOLDEN_RULE_MANIFEST_TAG} count=${rules.length} | ids_sha256=${idsHash} | expand:neurostrata_get_snapshot\n`;
         let handoffLine = handoff;
         body = manifest + handoffLine;
         while (Buffer.byteLength(open + body + close) > WORKING_SET_TIER0_MAX_BYTES &&
@@ -5804,9 +5807,11 @@ export async function runWorkingSetToolCycle(input) {
     const state = await loadWorkingSet(scope);
     const parent = wsActiveParent(scope);
     // Tool cycles are not turns, so they leave turn_seq (the TTL clock) alone.
-    // They do not advance the rule window either: their frames carry no
-    // renderer rules (the daemon owes those whole), so a rotating window would
-    // only change the frame on every call.
+    // They do not advance the rule window either: with a daemon answer their
+    // frames carry no renderer rules (the daemon owes those whole), so a
+    // rotating window would only change the frame on every call. A hook that
+    // sends the frame's own rules for lack of an answer advances it
+    // (advanceRuleWindow).
     const final = wsFinalize(state, scope, parent);
     const changed = input.advanceTurn
         ? final.fingerprint !== beforeFingerprint &&
@@ -5842,8 +5847,9 @@ export async function runWorkingSetToolCycle(input) {
  * Rules count as shown only once the whole text is built and within
  * HOOK_TEXT_MAX_CHARS: the context's entry is written last. With no daemon
  * answer the frame carries its own rules, once per context and again when
- * its rule lines change; the context stays unconfirmed, so the next hook
- * asks the daemon again. When the session file cannot hold the entry, the daemon is asked
+ * its rule lines change (a frame that holds only a window of the rules
+ * moves it on, so the next hook shows the rules after it); the context
+ * stays unconfirmed, so the next hook asks the daemon again. When the session file cannot hold the entry, the daemon is asked
  * without a request id (see `unstored` below): every cycle then reads as
  * changed, so every hook sends the rules again.
  *
@@ -5873,6 +5879,26 @@ export async function workingSetInjection(scope, cycle, options) {
         catch {
             return '';
         }
+    }
+}
+/**
+ * After a hook sent `frame`'s own rules for lack of a daemon answer: when
+ * the frame shows only a window of the rules (the manifest form), move the
+ * window on, so the next hook's frame carries the rules after it and every
+ * rule is shown in turn while the daemon stays away. Never throws: a window
+ * not moved only repeats one.
+ */
+async function advanceRuleWindow(scope, frame) {
+    if (!frame.includes(GOLDEN_RULE_MANIFEST_TAG))
+        return;
+    try {
+        const state = await loadWorkingSet(scope);
+        state.rule_window_seq =
+            state.rule_window_seq === U32_MAX ? 0 : state.rule_window_seq + 1;
+        await persistWorkingSet(scope, state);
+    }
+    catch {
+        // The next hook shows the same window again.
     }
 }
 /** A hook's text and a runner's text after it, as one reply. */
@@ -5921,8 +5947,10 @@ async function workingSetInjectionInner(scope, cycle, options) {
         // gets a frame without rules, and the rest of the frame is unchanged.
         const owed = takeStartRules(active.sessionId);
         if (subagent) {
-            if (owed === undefined)
+            if (owed === undefined) {
+                await advanceRuleWindow(active, fullText);
                 return { text: fullText };
+            }
             return {
                 text: withRulesBlock(bareFrame(), deliveredRulesBlock(owed.rules).block)
             };
@@ -5934,6 +5962,7 @@ async function workingSetInjectionInner(scope, cycle, options) {
         if (owed === undefined) {
             // No daemon answer: the frame's own rules, the context unconfirmed so
             // the next hook asks the daemon.
+            await advanceRuleWindow(active, fullText);
             return {
                 text: fullText,
                 ...(read.stored
@@ -5978,8 +6007,10 @@ async function workingSetInjectionInner(scope, cycle, options) {
         if (!cycle.changed && got)
             return { text: '' };
         const answer = await fetchOwedRules(active, agentId, { settled: [] });
-        if (answer === null)
+        if (answer === null) {
+            await advanceRuleWindow(active, fullText);
             return { text: fullText };
+        }
         const shown = deliveredRulesBlock(answer.rules).block;
         const pointers = leftOutRulesLine(answer.leftOut);
         const block = shown === '' && pointers !== '' ? RULES_HEADING + pointers : shown + pointers;
@@ -6017,6 +6048,7 @@ async function workingSetInjectionInner(scope, cycle, options) {
         const noAnswer = { applied: [], confirmed: false };
         if (read.entry.frameRules === frameRules)
             return { text: bare, commit: commitFor(read, noAnswer) };
+        await advanceRuleWindow(active, fullText);
         return {
             text: fullText,
             commit: commitFor(read, { ...noAnswer, frameRules })

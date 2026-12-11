@@ -12063,6 +12063,42 @@ describe('golden rules once per epoch: workingSetInjection', () => {
     }
   })
 
+  it('golden: with no daemon answer and rules too many for the frame, tool hooks show every rule in turn', async () => {
+    const rules = Array.from({ length: 5 }, (_, i) =>
+      wsNode(`rule:window-${i}-${'x'.repeat(900)}`, 'golden_rule', {
+        label: `r${i}`,
+        summary: 's'.repeat(512)
+      })
+    )
+    const { root, scope } = setup('ns-gr-down-window-', rules)
+    const d = await owedDaemon({ status: 503 })
+    try {
+      await withDaemon(root, d)
+      const mod = await import('./dist/index.js')
+      const seen = new Set()
+      const shown = (text) => {
+        for (const line of text.split('\n')) {
+          const m = line.match(/^ {2}- (rule:window-\d)/)
+          if (m) seen.add(m[1])
+        }
+      }
+      const start = await mod.workingSetInjection(
+        scope,
+        { changed: true },
+        { sessionStart: true }
+      )
+      assert.match(start, /\[NeuroStrata Golden Rule Manifest\]/)
+      shown(start)
+      for (let n = 0; n < rules.length && seen.size < rules.length; n++)
+        shown(await mod.workingSetInjection(scope, await toolCycle(scope, `w${n}`)))
+      assert.equal(seen.size, rules.length, `shown: ${[...seen]}`)
+    } finally {
+      d.server.close()
+      lifecycleReset()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
   it('golden: a reworded rule is sent once more', async () => {
     const { root, scope } = setup('ns-gr-reword-')
     const d = await owedDaemon()

@@ -865,8 +865,9 @@ export declare function runWorkingSetToolCycle(input: {
  * Rules count as shown only once the whole text is built and within
  * HOOK_TEXT_MAX_CHARS: the context's entry is written last. With no daemon
  * answer the frame carries its own rules, once per context and again when
- * its rule lines change; the context stays unconfirmed, so the next hook
- * asks the daemon again. When the session file cannot hold the entry, the daemon is asked
+ * its rule lines change (a frame that holds only a window of the rules
+ * moves it on, so the next hook shows the rules after it); the context
+ * stays unconfirmed, so the next hook asks the daemon again. When the session file cannot hold the entry, the daemon is asked
  * without a request id (see `unstored` below): every cycle then reads as
  * changed, so every hook sends the rules again.
  *
