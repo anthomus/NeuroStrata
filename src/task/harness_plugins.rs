@@ -4823,6 +4823,11 @@ mod tests {
         })
     }
 
+    /// The hook entries a Claude Code install writes, the PostToolUse that
+    /// confirms a claim, create, get or snapshot reply
+    /// (`REPLY_CONFIRM_MATCHER`) included.
+    const CLAUDE_HOOK_COUNT: usize = 8;
+
     fn hook_commands(cfg: &Path) -> Vec<String> {
         let doc: Value =
             serde_json::from_str(&std::fs::read_to_string(cfg).expect("read settings"))
@@ -4887,7 +4892,7 @@ mod tests {
             .expect("cli_hook_runner");
         let want = format!("node \"{abs_runner}\"");
         let commands = hook_commands(&cfg);
-        assert_eq!(commands.len(), 7, "{commands:?}");
+        assert_eq!(commands.len(), CLAUDE_HOOK_COUNT, "{commands:?}");
         assert!(
             commands.iter().all(|c| *c == want),
             "missing runner not repaired: {commands:?}"
@@ -4919,7 +4924,7 @@ mod tests {
             json!({"id": "neurostrata-claude", "namespace": "example-project"})
         );
         let commands = hook_commands(&tmp.path().join(".claude/settings.local.json"));
-        assert_eq!(commands.len(), 7, "{commands:?}");
+        assert_eq!(commands.len(), CLAUDE_HOOK_COUNT, "{commands:?}");
         let want = format!("node \"{abs_runner}\"");
         assert!(commands.iter().all(|c| *c == want), "{commands:?}");
         assert_eq!(
@@ -4968,7 +4973,7 @@ mod tests {
         assert_eq!(claude_config(&dir)["namespace"], "example-project");
         let want = format!("node \"{abs_runner}\"");
         let commands = hook_commands(&cfg);
-        assert_eq!(commands.len(), 7, "{commands:?}");
+        assert_eq!(commands.len(), CLAUDE_HOOK_COUNT, "{commands:?}");
         assert!(commands.iter().all(|c| *c == want), "{commands:?}");
     }
 
@@ -5020,7 +5025,7 @@ mod tests {
             .as_str()
             .unwrap();
         let commands = hook_commands(&cfg);
-        assert_eq!(commands.len(), 7, "{commands:?}");
+        assert_eq!(commands.len(), CLAUDE_HOOK_COUNT, "{commands:?}");
         assert!(
             commands
                 .iter()
@@ -5056,7 +5061,7 @@ mod tests {
             .as_str()
             .unwrap();
         let commands = hook_commands(&cfg);
-        assert_eq!(commands.len(), 7, "{commands:?}");
+        assert_eq!(commands.len(), CLAUDE_HOOK_COUNT, "{commands:?}");
         assert!(
             commands
                 .iter()
@@ -5285,7 +5290,7 @@ mod tests {
         );
         let want = format!("node \"{abs_runner}\"");
         let commands = hook_commands(&cfg);
-        assert_eq!(commands.len(), 7, "{commands:?}");
+        assert_eq!(commands.len(), CLAUDE_HOOK_COUNT, "{commands:?}");
         assert!(
             commands.iter().all(|c| *c == want),
             "own verbatim runner not repaired: {commands:?}"
@@ -5332,7 +5337,7 @@ mod tests {
         );
         let want = format!("node \"{abs_runner}\"");
         let commands = hook_commands(&cfg);
-        assert_eq!(commands.len(), 7, "{commands:?}");
+        assert_eq!(commands.len(), CLAUDE_HOOK_COUNT, "{commands:?}");
         assert!(
             commands.iter().all(|c| *c == want),
             "own runner in other case not repaired: {commands:?}"
