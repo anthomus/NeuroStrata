@@ -8779,10 +8779,9 @@ impl LadybugStore {
             }
         })
         .await;
-        let mut outcome = outcome;
-        if let Err(err) = outcome.as_mut() {
-            annotate_store_busy(err, &self.turn_holder, caller.as_ref());
-        }
+        // Not annotated: this caller held the turn, and its own mark is still
+        // in the blocking task, so a holder named here would be itself (or
+        // whoever took the turn next). Only the queue wait above names one.
 
         let refused = cap_refused.load(std::sync::atomic::Ordering::Relaxed);
         if outcome.is_err() && !refused {
@@ -53030,6 +53029,40 @@ mod turn_holder_tests {
         );
         assert!(text.contains("(http:/ingest)"), "{text}");
         drop(held);
+    }
+
+    /// A write that got the turn and then ran out of time holds the turn
+    /// itself; its busy error must not name itself as the holder.
+    #[tokio::test]
+    async fn a_write_that_times_out_holding_the_turn_does_not_name_itself() {
+        let store = holder_test_store().await;
+        let err = with_store_caller(
+            "mcp:slow_write".to_string(),
+            None,
+            store.write_with_deadline_admitted(
+                "a slow write",
+                None,
+                false,
+                Duration::from_millis(50),
+                std::panic::Location::caller(),
+                |_conn| {
+                    std::thread::sleep(Duration::from_millis(400));
+                    Ok(())
+                },
+            ),
+        )
+        .await
+        .expect_err("the statement outlives its budget");
+        let text = store_busy_message(&err).expect("busy");
+        assert!(text.contains("a slow write did not finish"), "{text}");
+        assert!(!text.contains("Turn held by"), "{text}");
+
+        // Let the statement finish so the turn is free before cleanup.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while Arc::clone(&store.write_lock).try_lock_owned().is_err() {
+            assert!(std::time::Instant::now() < deadline, "turn never released");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     }
 
     #[tokio::test]
