@@ -111,6 +111,30 @@ On OpenCode, the delta frame and each folded stub are messages built with the ho
 
 `sessionPromptHandler` registers as `ctx.session.hook("prompt")` and the Claude runner handles `UserPromptSubmit`: `runWorkingSetPromptCycle` extracts `file:`, `symbol:`, `mem:`, and project-relative path anchors with a linear tokenizer, then applies deterministic 1-hop (`GOVERNS`/`EXTRACTED_FROM`/`CONCEPTUAL_BRIDGE`) and 2-hop (structural edge → `GOVERNS`) spreading activation before the model call. Cyclic edges terminate via a visited key; page-faulted stub neighbors are promoted through the existing ReBAC-filtered expansion callback. `sessionCompactionHandler` replaces the lossy host LLM summary with `event.result = { summary }` from `renderWorkingSetCompactionSummary`, preserving Golden Rules, active task, roots, edges, and stub restore pointers in a deterministic bounded payload. Older v1 snapshots with no `working_set.edges` load with `edges: []`.
 
+## Measuring NeuroStrata context use
+
+The scripts in `scripts/measure/` read Claude Code transcripts and change nothing. They use only the Python standard library. Run them before and after a change to compare. Tests: `python -I -m unittest discover -s scripts/measure`.
+
+`context_repeats.py` reports how many tokens NeuroStrata put into the context, per surface (each hook event, and each `mcp__neurostrata__*` tool reply). It also reports how much of that text the same session had already received since the last `/clear` or compaction, the tokens per tool call, the tokens in the first turn, the tokens per session hour, and context growth per API call.
+
+```
+python -I scripts/measure/context_repeats.py 2026-12-10T00:00:00Z 2026-12-11T00:00:00Z path/to/session.jsonl
+```
+
+The first two arguments are the start and end of the window (ISO timestamps), followed by one or more transcript files. Only the main chain is counted. Hook text counts only when it carries a `[NeuroStrata` marker. A line counts as repeated when it is at least 20 characters and the session already received the identical line, also when it received it before the window starts. Tokens are estimated at 2.24 characters per token. First turn is the NeuroStrata text received before the session's first API call with usage inside the window, summed across sessions. Per session hour is the total tokens divided by the first-to-last in-window event span of each session, idle gaps included. The table columns are `surface`, `n` (messages), `tokens`, `repeat` (tokens), `rep%`, `tok/n`, and `tok/call` (the surface's tokens over all tool calls in the window).
+
+`claim_golden_rules.py` checks each `neurostrata_task_claim` and `neurostrata_task_create` reply: had the session already received every Golden Rule the reply lists, from a hook, a `neurostrata_get_snapshot` reply, an earlier claim or create reply, or its prompt? It prints the share of replies in each case.
+
+```
+python -I scripts/measure/claim_golden_rules.py path/to/projects-dir [name-filter]
+```
+
+`claim_history_use.py` checks whether agents use `claim.history` in `neurostrata_task_get` and `neurostrata_task_claim` replies: it counts the replies whose history-only values the agent quotes later in the same transcript. A zero count is a floor, not proof of non-use, because it sees only values quoted verbatim.
+
+```
+python -I scripts/measure/claim_history_use.py path/to/projects-dir [name-filter]
+```
+
 ## Implementing a New Harness Adapter
 
 To add a new harness adapter:
