@@ -748,6 +748,32 @@ export declare function dehydrateRepeatedReadOutput(scopeInput: WorkingSetScope,
     dehydrated: boolean;
     digest?: ToolOutputDigest;
 }>;
+/** The host's id for one tool call, as PreToolUse and PostToolUse give it. */
+export declare function toolCallId(event: Record<string, unknown>): string | undefined;
+/**
+ * Names a claim, create, get or snapshot call that carries a session (after
+ * [stampHarnessSessionId]) with a fresh `request_id`, kept in the session
+ * file under `projectRoot` until [settleToolReply] sees its result. Only a
+ * runner whose PostToolUse settles calls asks for it. When the request
+ * cannot be kept, the call goes without one and counts at once, as before.
+ * Changes `args` in place; true when it did.
+ */
+export declare function stampReplyRequest(toolName: string, args: Record<string, unknown>, projectRoot: string | undefined, callId?: string): boolean;
+/**
+ * PostToolUse of a claim, create, get or snapshot call: the request
+ * [stampReplyRequest] named (by the call's `request_id`, else by the host's
+ * call id) leaves `reply_requests`; with a successful result it joins its
+ * context's requests to settle, so the next `/context/owed` call settles it.
+ * An error result settles nothing, nor does a session reset since the call
+ * (its context was emptied). Never throws.
+ */
+export declare function settleToolReply(input: {
+    projectRoot: string;
+    toolName: string;
+    toolInput: unknown;
+    callId?: string;
+    isError: boolean;
+}): void;
 export declare function setRuleDeliveryWriteFaultForTesting(fault: ((kind: 'probe' | 'commit') => boolean) | null): void;
 /** Render one bounded, marker-safe frame; state nodes are never demoted here. */
 export declare function renderWorkingSetFrame(state: WorkingSetState, activeSession: Record<string, unknown>, options?: {

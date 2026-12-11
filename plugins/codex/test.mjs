@@ -989,3 +989,57 @@ test('hook runner replies in the shape of the failing event (#400)', async () =>
     rmSync(base, { recursive: true, force: true })
   }
 })
+
+// A claim reply counts as delivered only once its PostToolUse saw a
+// successful result: PreToolUse names it, PostToolUse queues it to settle.
+const codexReply = (event, root) => runCodexReply(event, root).reply
+
+test('codex runner confirms a task reply only on a successful PostToolUse', () => {
+  const root = canonicalTempDir('ns-codex-reply-')
+  try {
+    writeCodexWorkingSetParent(root)
+    const claim = 'mcp__neurostrata__neurostrata_task_claim'
+    const settleOf = (call, isError) => {
+      const pre = codexReply(
+        {
+          hook_event_name: 'PreToolUse',
+          session_id: 'ses-codex-gc',
+          tool_name: claim,
+          tool_use_id: call,
+          tool_input: { id: 'task-1', namespace: 'gc' },
+          cwd: root
+        },
+        root
+      )
+      const input = pre.hookSpecificOutput.updatedInput
+      assert.match(String(input.request_id), /^[0-9a-f-]{36}$/)
+      codexReply(
+        {
+          hook_event_name: 'PostToolUse',
+          session_id: 'ses-codex-gc',
+          tool_name: claim,
+          tool_use_id: call,
+          tool_input: input,
+          tool_response: { content: [{ type: 'text', text: '{}' }] },
+          ...(isError ? { is_error: true } : {}),
+          cwd: root
+        },
+        root
+      )
+      const state = JSON.parse(
+        readFileSync(join(root, '.NeuroStrata', 'active_session.json'), 'utf8')
+      )
+      assert.equal(state.reply_requests, undefined)
+      const entry = state.rule_delivery?.['ses-codex-gc\u0000'] ?? { settle: [] }
+      return { request: input.request_id, settle: entry.settle }
+    }
+    const failed = settleOf('call-err', true)
+    assert.ok(!failed.settle.includes(failed.request))
+    const ok = settleOf('call-ok', false)
+    assert.ok(ok.settle.includes(ok.request), JSON.stringify(ok))
+    assert.ok(!ok.settle.includes(failed.request))
+  } finally {
+    resetModuleState()
+    rmSync(root, { recursive: true, force: true })
+  }
+})

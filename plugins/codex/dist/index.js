@@ -4681,25 +4681,145 @@ function writeRuleDelivery(scope, agentId, read, change, kind) {
             refused = true;
             return undefined;
         }
-        const all = ruleDeliveries(current);
-        const settle = (all[key]?.settle ?? []).filter((r) => !change.applied.includes(r));
-        if (change.shown)
-            settle.push(change.shown);
-        const frameRules = change.frameRules ?? all[key]?.frameRules;
-        all[key] = {
-            settle: settle.slice(-RULE_DELIVERY_SETTLE_MAX),
-            confirmed: change.confirmed,
-            ...(frameRules ? { frameRules } : {}),
-            at: Date.now()
-        };
-        return {
-            ...(current ?? {}),
-            [RULE_DELIVERY_KEY]: storedRuleDeliveries(all)
-        };
+        return withRuleDeliveryChange(current, key, change);
     });
     if (refused)
         return 'refused';
     return ran ? 'stored' : 'failed';
+}
+/** `current` with `change` applied to the entry under `key`; `confirmed`
+ *  left out keeps the entry's own. */
+function withRuleDeliveryChange(current, key, change) {
+    const all = ruleDeliveries(current);
+    const settle = (all[key]?.settle ?? []).filter((r) => !change.applied.includes(r));
+    if (change.shown)
+        settle.push(change.shown);
+    const frameRules = change.frameRules ?? all[key]?.frameRules;
+    all[key] = {
+        settle: settle.slice(-RULE_DELIVERY_SETTLE_MAX),
+        confirmed: change.confirmed ?? all[key]?.confirmed ?? false,
+        ...(frameRules ? { frameRules } : {}),
+        at: Date.now()
+    };
+    return {
+        ...(current ?? {}),
+        [RULE_DELIVERY_KEY]: storedRuleDeliveries(all)
+    };
+}
+const REPLY_REQUESTS_KEY = 'reply_requests';
+const REPLY_REQUESTS_MAX = 64;
+function replyRequests(current) {
+    const out = {};
+    for (const [request, raw] of Object.entries(asRecord(current?.[REPLY_REQUESTS_KEY]))) {
+        const rec = asRecord(raw);
+        const key = asString(rec.key);
+        const session = asString(rec.session);
+        if (!key || !session)
+            continue;
+        const call = asString(rec.call);
+        out[request] = {
+            key,
+            session,
+            reset: asString(rec.reset) ?? '',
+            ...(call ? { call } : {}),
+            at: typeof rec.at === 'number' ? rec.at : 0
+        };
+    }
+    return out;
+}
+function withReplyRequests(current, all) {
+    const kept = Object.entries(all)
+        .sort((a, b) => a[1].at - b[1].at)
+        .slice(-REPLY_REQUESTS_MAX);
+    const rest = { ...(current ?? {}) };
+    delete rest[REPLY_REQUESTS_KEY];
+    return kept.length > 0
+        ? { ...rest, [REPLY_REQUESTS_KEY]: Object.fromEntries(kept) }
+        : rest;
+}
+/** The host's id for one tool call, as PreToolUse and PostToolUse give it. */
+export function toolCallId(event) {
+    return (asString(event?.tool_use_id) ??
+        asString(event?.toolUseId) ??
+        asString(event?.tool_call_id) ??
+        asString(event?.toolCallId));
+}
+/**
+ * Names a claim, create, get or snapshot call that carries a session (after
+ * [stampHarnessSessionId]) with a fresh `request_id`, kept in the session
+ * file under `projectRoot` until [settleToolReply] sees its result. Only a
+ * runner whose PostToolUse settles calls asks for it. When the request
+ * cannot be kept, the call goes without one and counts at once, as before.
+ * Changes `args` in place; true when it did.
+ */
+export function stampReplyRequest(toolName, args, projectRoot, callId) {
+    if (args === null || typeof args !== 'object' || Array.isArray(args))
+        return false;
+    if (!DELIVERY_SCOPED_TOOLS.includes(canonicalToolName(toolName)))
+        return false;
+    // A request id the agent made up could never be settled.
+    delete args.request_id;
+    const session = asString(args.session_id);
+    if (!projectRoot || !session || args.stateless === true)
+        return false;
+    const request = randomUUID();
+    let kept = false;
+    try {
+        kept = mutateSessionFileLocked(projectRoot, sessionStatePath(projectRoot), (current) => {
+            const all = replyRequests(current);
+            all[request] = {
+                key: ruleDeliveryKey(session, asString(args.agent_id)),
+                session,
+                reset: ruleDeliveryResets(current)[session]?.token ?? '',
+                ...(callId ? { call: callId } : {}),
+                at: Date.now()
+            };
+            return withReplyRequests(current, all);
+        });
+    }
+    catch {
+        kept = false;
+    }
+    if (!kept)
+        return false;
+    args.request_id = request;
+    return true;
+}
+/**
+ * PostToolUse of a claim, create, get or snapshot call: the request
+ * [stampReplyRequest] named (by the call's `request_id`, else by the host's
+ * call id) leaves `reply_requests`; with a successful result it joins its
+ * context's requests to settle, so the next `/context/owed` call settles it.
+ * An error result settles nothing, nor does a session reset since the call
+ * (its context was emptied). Never throws.
+ */
+export function settleToolReply(input) {
+    try {
+        if (!DELIVERY_SCOPED_TOOLS.includes(canonicalToolName(input.toolName)))
+            return;
+        const named = asString(asRecord(input.toolInput)?.request_id);
+        mutateSessionFileLocked(input.projectRoot, sessionStatePath(input.projectRoot), (current) => {
+            const all = replyRequests(current);
+            const request = named && all[named]
+                ? named
+                : Object.keys(all).find((r) => !!input.callId && all[r].call === input.callId);
+            if (!request)
+                return undefined;
+            const entry = all[request];
+            delete all[request];
+            const next = withReplyRequests(current, all);
+            const reset = ruleDeliveryResets(current)[entry.session]?.token ?? '';
+            if (input.isError || reset !== entry.reset)
+                return next;
+            return withRuleDeliveryChange(next, entry.key, {
+                applied: [],
+                shown: request
+            });
+        });
+    }
+    catch {
+        // Not settled: the reply's rules go out again.
+    }
 }
 /** Tests force a rule-delivery write to fail (`kind`: the probe before an
  *  ask, or the commit after the text is built) on every platform. */
@@ -8622,6 +8742,10 @@ export async function handleHookEvent(event) {
         // The same agent id every spelling the file-touch scope reads: a runner
         // that sends `agentId` must not look like its parent's own call.
         stampHarnessSessionId(toolNameRaw, toolInput, eventSessionId, touchSession.agentId);
+        // A runner whose PostToolUse confirms task replies names them, so what
+        // they send counts only once the agent got the reply.
+        if (event.confirms_replies === true)
+            stampReplyRequest(toolNameRaw, toolInput, effectiveProjectRoot(config), toolCallId(event));
         // Track native task mutation tools (claim/update/complete) for state bookkeeping.
         trackNativeTaskToolCall(toolNameRaw, firstRecord(toolInput), asRecord(event), asString(event.cwd) ?? effectiveProjectRoot(config));
         // Code execution: inspect OpenCode V2 Code Mode to update task/session state.

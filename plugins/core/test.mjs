@@ -12242,6 +12242,153 @@ describe('golden rules once per epoch: workingSetInjection', () => {
     }
   })
 
+  // A task reply (claim, create, get, snapshot) a runner confirms: the
+  // PreToolUse names it, and only a successful PostToolUse makes the next
+  // /context/owed call settle it.
+  const CLAIM = 'mcp__neurostrata__neurostrata_task_claim'
+  const preToolUse = (mod, scope, tool, callId) =>
+    mod.handleHookEvent({
+      hook_event_name: 'PreToolUse',
+      tool_name: tool,
+      tool_input: { id: 'task-1', namespace: 'NeuroStrata' },
+      session_id: scope.sessionId,
+      tool_use_id: callId,
+      confirms_replies: true
+    })
+  const settledIn = (calls) => calls.flatMap((c) => c.settled ?? [])
+
+  it('golden: PreToolUse names the four task replies with a request id when the runner confirms them', async () => {
+    const { root, scope } = setup('ns-gr-reply-stamp-')
+    const d = await owedDaemon()
+    try {
+      await withDaemon(root, d)
+      const mod = await import('./dist/index.js')
+      const ids = new Set()
+      for (const tool of [
+        'task_claim',
+        'task_create',
+        'task_get',
+        'get_snapshot'
+      ]) {
+        const out = await preToolUse(
+          mod,
+          scope,
+          `mcp__neurostrata__neurostrata_${tool}`,
+          `call-${tool}`
+        )
+        const input = out.hookSpecificOutput.updatedInput
+        assert.equal(input.session_id, scope.sessionId, tool)
+        assert.match(String(input.request_id), /^[0-9a-f-]{36}$/, tool)
+        ids.add(input.request_id)
+      }
+      assert.equal(ids.size, 4)
+      const kept = sessionFile(root).reply_requests
+      assert.deepEqual(Object.keys(kept).sort(), [...ids].sort())
+      // Other tools, and a runner that cannot confirm, get none.
+      const update = await preToolUse(
+        mod,
+        scope,
+        'mcp__neurostrata__neurostrata_task_update',
+        'call-u'
+      )
+      assert.equal(update.hookSpecificOutput.updatedInput.request_id, undefined)
+      const plain = await mod.handleHookEvent({
+        hook_event_name: 'PreToolUse',
+        tool_name: CLAIM,
+        tool_input: { id: 'task-1', namespace: 'NeuroStrata' },
+        session_id: scope.sessionId
+      })
+      assert.equal(plain.hookSpecificOutput.updatedInput.request_id, undefined)
+    } finally {
+      d.server.close()
+      lifecycleReset()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('golden: a successful PostToolUse settles the task reply on the next daemon call', async () => {
+    const { root, scope } = setup('ns-gr-reply-settle-')
+    const d = await owedDaemon()
+    try {
+      await withDaemon(root, d)
+      const mod = await import('./dist/index.js')
+      const out = await preToolUse(mod, scope, CLAIM, 'call-1')
+      const input = out.hookSpecificOutput.updatedInput
+      // A harness that reports the original input: found by the call id.
+      mod.settleToolReply({
+        projectRoot: root,
+        toolName: CLAIM,
+        toolInput: { id: 'task-1' },
+        callId: 'call-1',
+        isError: false
+      })
+      const state = sessionFile(root)
+      assert.equal(state.reply_requests, undefined, 'taken out')
+      await mod.workingSetInjection(scope, { changed: false })
+      assert.ok(settledIn(d.calls).includes(input.request_id), JSON.stringify(d.calls))
+    } finally {
+      d.server.close()
+      lifecycleReset()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('golden: an error result, a lost reply or a reset leaves the task reply unsettled', async () => {
+    const { root, scope } = setup('ns-gr-reply-owed-')
+    const d = await owedDaemon()
+    try {
+      await withDaemon(root, d)
+      const mod = await import('./dist/index.js')
+      const stamp = async (call) =>
+        (await preToolUse(mod, scope, CLAIM, call)).hookSpecificOutput
+          .updatedInput
+      const failed = await stamp('call-err')
+      mod.settleToolReply({
+        projectRoot: root,
+        toolName: CLAIM,
+        toolInput: failed,
+        callId: 'call-err',
+        isError: true
+      })
+      // No PostToolUse at all: a timeout or a cancelled call.
+      const lost = await stamp('call-lost')
+      const reset = await stamp('call-reset')
+      await mod.writeSessionHandoff(
+        { session_id: scope.sessionId, hook_event_name: 'PreCompact' },
+        {}
+      )
+      mod.settleToolReply({
+        projectRoot: root,
+        toolName: CLAIM,
+        toolInput: reset,
+        callId: 'call-reset',
+        isError: false
+      })
+      await mod.workingSetInjection(scope, { changed: false })
+      await mod.workingSetInjection(scope, await changingCycle(scope, 'c1'))
+      const settled = settledIn(d.calls)
+      for (const r of [failed, lost, reset])
+        assert.ok(!settled.includes(r.request_id), JSON.stringify(d.calls))
+      // The next claim is named anew; the lost one is never settled.
+      const next = await stamp('call-next')
+      assert.notEqual(next.request_id, lost.request_id)
+      mod.settleToolReply({
+        projectRoot: root,
+        toolName: CLAIM,
+        toolInput: next,
+        isError: false
+      })
+      await mod.workingSetInjection(scope, { changed: false })
+      const after = settledIn(d.calls)
+      assert.ok(after.includes(next.request_id), JSON.stringify(d.calls))
+      assert.ok(!after.includes(lost.request_id))
+    } finally {
+      d.server.close()
+      lifecycleReset()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
   const RULES_OPEN = '[NeuroStrata Golden Rules — ALWAYS ENFORCED]\n'
   // The rules block of a hook text: its heading up to the working set.
   const rulesBlock = (text) => {

@@ -6500,7 +6500,8 @@ pub async fn handle_task_create(
                     json!(subagent_prompt),
                 );
             }
-            // The reply below always goes out, so what it carries counts as sent.
+            // The reply below always goes out: what it carries is recorded,
+            // and counts once the plugin settles its request_id, if it gave one.
             crate::context::send_once::record_keys(delivery.as_ref(), &sent);
             let hits_json = if wants_metadata(&args) {
                 hits_json
@@ -32143,6 +32144,57 @@ exit 0
             assert_eq!(rules.len(), 1, "{reply}");
             assert_eq!(rules[0]["id"], "rule-1");
             assert_eq!(rules[0]["snippet"].as_str().unwrap(), text);
+        }
+
+        /// A claim named by `request_id` counts only once the plugin settles
+        /// it (the agent got the reply): a claim whose reply was lost sends
+        /// the rules whole again, and a settled one makes the next claim
+        /// name them by id.
+        #[tokio::test]
+        async fn a_claim_reply_counts_only_once_its_request_is_settled() {
+            let store = temp_store().await;
+            let text = so_rule_text("v1");
+            so_seed(&store, "rule-1", "rule", &text, true).await;
+            let ledger = crate::context::delivered::DeliveredLedger::default();
+            // A repeat claim of one task carries no context: one task each.
+            let (first, second, third) = (
+                so_task(&store).await,
+                so_task(&store).await,
+                so_task(&store).await,
+            );
+            let whole = |reply: &Value| {
+                let ctx = &reply["auto_retrieved_context"];
+                let rules = ctx["golden_rules"].as_array().cloned().unwrap_or_default();
+                rules.len() == 1
+                    && rules[0]["snippet"].as_str() == Some(text.as_str())
+                    && !so_held(ctx).contains(&"rule-1".to_string())
+            };
+            let lost = json!({"session_id": "s1", "request_id": "claim-1"});
+            assert!(whole(&so_claim(&store, &ledger, &first, lost).await));
+            let scope = crate::context::delivered::SessionScope::new(SO_NS, "s1", None);
+            let key = crate::context::delivered::delivery_key("rule-1", &text);
+            assert!(!ledger.is_delivered(&scope, &key), "pending, not delivered");
+            // Never settled: the next claim sends the rules whole again.
+            let got = json!({"session_id": "s1", "request_id": "claim-2"});
+            let reply = so_claim(&store, &ledger, &second, got).await;
+            assert!(whole(&reply), "{reply}");
+            // The plugin settles the second one on its next call.
+            let rules = crate::context::owed::current_golden_rules(
+                &store,
+                &crate::context::owed::GoldenRuleCache::default(),
+                SO_NS,
+            )
+            .await
+            .expect("read rules");
+            let body = json!({"namespace": SO_NS, "session_id": "s1", "settled": ["claim-2"]});
+            let owed =
+                crate::context::owed::owed_reply(&body, SO_NS, rules, &ledger).expect("owed reply");
+            assert!(so_ids(&owed, "golden_rules").is_empty(), "{owed}");
+            assert!(ledger.is_delivered(&scope, &key));
+            let reply = so_claim(&store, &ledger, &third, json!({"session_id": "s1"})).await;
+            let ctx = &reply["auto_retrieved_context"];
+            assert!(so_ids(ctx, "golden_rules").is_empty(), "{ctx}");
+            assert!(so_held(ctx).contains(&"rule-1".to_string()), "{ctx}");
         }
 
         #[tokio::test]

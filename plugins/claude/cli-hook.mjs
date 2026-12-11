@@ -186,6 +186,20 @@ async function postToolUseReply(projectDir, event) {
   if (!scope) return output
   const before = await mod.loadWorkingSet(scope)
   const result = textResult(event.tool_response)
+  const isError =
+    event.is_error === true ||
+    event.isError === true ||
+    event.tool_response?.is_error === true ||
+    event.tool_response?.isError === true
+  // Before the frame asks the daemon, so this hook settles the reply.
+  if (typeof mod.settleToolReply === 'function')
+    mod.settleToolReply({
+      projectRoot: scope.projectRoot,
+      toolName: asString(event.tool_name ?? event.toolName) ?? '',
+      toolInput: event.tool_input ?? event.toolInput ?? {},
+      callId: mod.toolCallId?.(event),
+      isError
+    })
   const cycle = await mod.runWorkingSetToolCycle({
     scope,
     turnId: asString(event.turn_id ?? event.turnId),
@@ -194,11 +208,7 @@ async function postToolUseReply(projectDir, event) {
     toolInput: event.tool_input ?? event.toolInput ?? {},
     rawText: result.rawText,
     outputIsText: result.outputIsText,
-    isError:
-      event.is_error === true ||
-      event.isError === true ||
-      event.tool_response?.is_error === true ||
-      event.tool_response?.isError === true,
+    isError,
     advanceTurn: false
   })
   if (cycle.replacementText !== null) {
@@ -296,6 +306,9 @@ async function main() {
       ? await mod.lifecycleHookStep(name, event, process.env).catch(() => '')
       : ''
   if (name === 'PreToolUse') {
+    // This runner's PostToolUse confirms task replies (settleToolReply), so
+    // the plugin may name them: their rules count once the agent got them.
+    event.confirms_replies = true
     out = await handler(event)
   } else if (name === 'SessionStart') {
     out = await contextReply(

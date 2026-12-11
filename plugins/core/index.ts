@@ -5832,26 +5832,200 @@ function writeRuleDelivery(
         refused = true
         return undefined
       }
-      const all = ruleDeliveries(current)
-      const settle = (all[key]?.settle ?? []).filter(
-        (r) => !change.applied.includes(r)
-      )
-      if (change.shown) settle.push(change.shown)
-      const frameRules = change.frameRules ?? all[key]?.frameRules
-      all[key] = {
-        settle: settle.slice(-RULE_DELIVERY_SETTLE_MAX),
-        confirmed: change.confirmed,
-        ...(frameRules ? { frameRules } : {}),
-        at: Date.now()
-      }
-      return {
-        ...(current ?? {}),
-        [RULE_DELIVERY_KEY]: storedRuleDeliveries(all)
-      }
+      return withRuleDeliveryChange(current, key, change)
     }
   )
   if (refused) return 'refused'
   return ran ? 'stored' : 'failed'
+}
+
+/** `current` with `change` applied to the entry under `key`; `confirmed`
+ *  left out keeps the entry's own. */
+function withRuleDeliveryChange(
+  current: Record<string, unknown> | null,
+  key: string,
+  change: Omit<RuleDeliveryChange, 'confirmed'> & { confirmed?: boolean }
+): Record<string, unknown> {
+  const all = ruleDeliveries(current)
+  const settle = (all[key]?.settle ?? []).filter(
+    (r) => !change.applied.includes(r)
+  )
+  if (change.shown) settle.push(change.shown)
+  const frameRules = change.frameRules ?? all[key]?.frameRules
+  all[key] = {
+    settle: settle.slice(-RULE_DELIVERY_SETTLE_MAX),
+    confirmed: change.confirmed ?? all[key]?.confirmed ?? false,
+    ...(frameRules ? { frameRules } : {}),
+    at: Date.now()
+  }
+  return {
+    ...(current ?? {}),
+    [RULE_DELIVERY_KEY]: storedRuleDeliveries(all)
+  }
+}
+
+/**
+ * The task replies (claim, create, get, snapshot) a hook runner confirms.
+ * What they send counts as delivered only once the agent got the reply:
+ * PreToolUse names the call with a fresh `request_id` ([stampReplyRequest]),
+ * kept here under `reply_requests` with its context, the session's reset
+ * stamp and the host's call id; PostToolUse with a successful result moves
+ * it to that context's requests to settle ([settleToolReply]), and the next
+ * `/context/owed` call settles it, as it does a hook's. A call with an error
+ * result, or with no PostToolUse (a timeout, a cancelled call), is never
+ * settled: what its reply carried stays owed and goes out again.
+ */
+interface ReplyRequest {
+  key: string
+  session: string
+  reset: string
+  call?: string
+  at: number
+}
+
+const REPLY_REQUESTS_KEY = 'reply_requests'
+const REPLY_REQUESTS_MAX = 64
+
+function replyRequests(
+  current: Record<string, unknown> | null
+): Record<string, ReplyRequest> {
+  const out: Record<string, ReplyRequest> = {}
+  for (const [request, raw] of Object.entries(
+    asRecord(current?.[REPLY_REQUESTS_KEY])
+  )) {
+    const rec = asRecord(raw)
+    const key = asString(rec.key)
+    const session = asString(rec.session)
+    if (!key || !session) continue
+    const call = asString(rec.call)
+    out[request] = {
+      key,
+      session,
+      reset: asString(rec.reset) ?? '',
+      ...(call ? { call } : {}),
+      at: typeof rec.at === 'number' ? rec.at : 0
+    }
+  }
+  return out
+}
+
+function withReplyRequests(
+  current: Record<string, unknown> | null,
+  all: Record<string, ReplyRequest>
+): Record<string, unknown> {
+  const kept = Object.entries(all)
+    .sort((a, b) => a[1].at - b[1].at)
+    .slice(-REPLY_REQUESTS_MAX)
+  const rest: Record<string, unknown> = { ...(current ?? {}) }
+  delete rest[REPLY_REQUESTS_KEY]
+  return kept.length > 0
+    ? { ...rest, [REPLY_REQUESTS_KEY]: Object.fromEntries(kept) }
+    : rest
+}
+
+/** The host's id for one tool call, as PreToolUse and PostToolUse give it. */
+export function toolCallId(event: Record<string, unknown>): string | undefined {
+  return (
+    asString(event?.tool_use_id) ??
+    asString(event?.toolUseId) ??
+    asString(event?.tool_call_id) ??
+    asString(event?.toolCallId)
+  )
+}
+
+/**
+ * Names a claim, create, get or snapshot call that carries a session (after
+ * [stampHarnessSessionId]) with a fresh `request_id`, kept in the session
+ * file under `projectRoot` until [settleToolReply] sees its result. Only a
+ * runner whose PostToolUse settles calls asks for it. When the request
+ * cannot be kept, the call goes without one and counts at once, as before.
+ * Changes `args` in place; true when it did.
+ */
+export function stampReplyRequest(
+  toolName: string,
+  args: Record<string, unknown>,
+  projectRoot: string | undefined,
+  callId?: string
+): boolean {
+  if (args === null || typeof args !== 'object' || Array.isArray(args))
+    return false
+  if (!DELIVERY_SCOPED_TOOLS.includes(canonicalToolName(toolName)))
+    return false
+  // A request id the agent made up could never be settled.
+  delete args.request_id
+  const session = asString(args.session_id)
+  if (!projectRoot || !session || args.stateless === true) return false
+  const request = randomUUID()
+  let kept = false
+  try {
+    kept = mutateSessionFileLocked(
+      projectRoot,
+      sessionStatePath(projectRoot),
+      (current) => {
+        const all = replyRequests(current)
+        all[request] = {
+          key: ruleDeliveryKey(session, asString(args.agent_id)),
+          session,
+          reset: ruleDeliveryResets(current)[session]?.token ?? '',
+          ...(callId ? { call: callId } : {}),
+          at: Date.now()
+        }
+        return withReplyRequests(current, all)
+      }
+    )
+  } catch {
+    kept = false
+  }
+  if (!kept) return false
+  args.request_id = request
+  return true
+}
+
+/**
+ * PostToolUse of a claim, create, get or snapshot call: the request
+ * [stampReplyRequest] named (by the call's `request_id`, else by the host's
+ * call id) leaves `reply_requests`; with a successful result it joins its
+ * context's requests to settle, so the next `/context/owed` call settles it.
+ * An error result settles nothing, nor does a session reset since the call
+ * (its context was emptied). Never throws.
+ */
+export function settleToolReply(input: {
+  projectRoot: string
+  toolName: string
+  toolInput: unknown
+  callId?: string
+  isError: boolean
+}): void {
+  try {
+    if (!DELIVERY_SCOPED_TOOLS.includes(canonicalToolName(input.toolName)))
+      return
+    const named = asString(asRecord(input.toolInput)?.request_id)
+    mutateSessionFileLocked(
+      input.projectRoot,
+      sessionStatePath(input.projectRoot),
+      (current) => {
+        const all = replyRequests(current)
+        const request =
+          named && all[named]
+            ? named
+            : Object.keys(all).find(
+                (r) => !!input.callId && all[r].call === input.callId
+              )
+        if (!request) return undefined
+        const entry = all[request]
+        delete all[request]
+        const next = withReplyRequests(current, all)
+        const reset = ruleDeliveryResets(current)[entry.session]?.token ?? ''
+        if (input.isError || reset !== entry.reset) return next
+        return withRuleDeliveryChange(next, entry.key, {
+          applied: [],
+          shown: request
+        })
+      }
+    )
+  } catch {
+    // Not settled: the reply's rules go out again.
+  }
 }
 
 /** Tests force a rule-delivery write to fail (`kind`: the probe before an
@@ -10630,6 +10804,15 @@ export async function handleHookEvent(
       eventSessionId,
       touchSession.agentId
     )
+    // A runner whose PostToolUse confirms task replies names them, so what
+    // they send counts only once the agent got the reply.
+    if (event.confirms_replies === true)
+      stampReplyRequest(
+        toolNameRaw,
+        toolInput,
+        effectiveProjectRoot(config),
+        toolCallId(event)
+      )
     // Track native task mutation tools (claim/update/complete) for state bookkeeping.
     trackNativeTaskToolCall(
       toolNameRaw,

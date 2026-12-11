@@ -90,9 +90,13 @@ pub fn rules_delivery_from_args<'a>(
 }
 
 /// The delivery for an MCP reply the agent reads directly (claim, create,
-/// get, snapshot): no guard step and nothing to settle, so the give-back and
-/// settlement fields would change the ledger in ways those callers never
-/// meant; they are dropped before parsing.
+/// get, snapshot). A plugin that can tell the agent got the reply names it
+/// with `request_id`: what it sends then counts only once the plugin settles
+/// that request on a later call (`/context/owed`), so a reply lost to a
+/// timeout or a cancelled call leaves its rules and memories owed. Without
+/// one, what it sends counts at once. The give-back, settlement and guard
+/// fields would change the ledger in ways these callers never meant; they
+/// are dropped before parsing.
 pub fn delivery_from_route_args<'a>(
     args: &Value,
     namespace: &str,
@@ -100,11 +104,15 @@ pub fn delivery_from_route_args<'a>(
 ) -> Option<Delivery<'a>> {
     let mut args = args.clone();
     if let Some(map) = args.as_object_mut() {
-        for key in ["forget_request", "settled", "request_id", "pending"] {
+        for key in ["forget_request", "settled", "pending"] {
             map.remove(key);
         }
     }
-    delivery_from_args(&args, namespace, ledger)
+    let mut d = delivery_from_args(&args, namespace, ledger)?;
+    if d.request.is_some() {
+        d.hold = Hold::UntilShown;
+    }
+    Some(d)
 }
 
 /// Splits `rows` into those owed whole and the ids already delivered
@@ -272,6 +280,44 @@ mod tests {
             &sent,
         );
         assert!(held(other).is_empty(), "no request id: nothing recorded");
+    }
+
+    /// A task reply named by `request_id` counts only once a later call
+    /// settles it; one never settled stays owed. Without a request id it
+    /// counts at once, and the give-back and settlement fields it carries
+    /// change nothing.
+    #[test]
+    fn a_route_reply_with_a_request_counts_once_settled() {
+        let ledger = DeliveredLedger::new(8);
+        let sent = [row("a", "rule")];
+        let held = |a: Value| {
+            let d = delivery_from_args(&a, "ns", &ledger);
+            split_owed(d.as_ref(), sent.to_vec(), |r| r.clone()).1
+        };
+        let first = json!({"session_id": "s1", "request_id": "r1"});
+        record_sent(
+            delivery_from_route_args(&first, "ns", &ledger).as_ref(),
+            &sent,
+        );
+        assert!(held(json!({"session_id": "s1"})).is_empty(), "not got yet");
+        let lost = json!({"session_id": "s1", "request_id": "r2", "settled": ["r1"]});
+        let d = delivery_from_route_args(&lost, "ns", &ledger);
+        assert!(
+            split_owed(d.as_ref(), sent.to_vec(), |r| r.clone())
+                .1
+                .is_empty(),
+            "a route reply settles nothing"
+        );
+        assert_eq!(
+            held(json!({"session_id": "s1", "settled": ["r1"]})),
+            vec!["a".to_string()]
+        );
+        let plain = json!({"session_id": "s2", "pending": true});
+        record_sent(
+            delivery_from_route_args(&plain, "ns", &ledger).as_ref(),
+            &sent,
+        );
+        assert_eq!(held(json!({"session_id": "s2"})), vec!["a".to_string()]);
     }
 
     #[test]
