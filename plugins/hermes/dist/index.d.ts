@@ -288,24 +288,21 @@ export interface SessionEventBody {
     /** Names the Golden Rules a start reply sends: they count as delivered
      *  only once a later call settles it, after the start frame showed them. */
     request_id?: string;
-    /** The bytes of rule text the start frame has room for. */
+    /** The bytes the start frame's rules block has for rule lines. */
     rules_max_bytes?: number;
+    /** The bytes of each rule's text the start frame shows (the rest is cut;
+     *  the line's id points to the whole text). */
+    rule_max_bytes?: number;
 }
 /** A hook must finish within the harness budget even when the daemon hangs. */
 export declare const SESSION_EVENT_TIMEOUT_MS = 1500;
 export declare const OWED_RULES_TIMEOUT_MS = 5000;
 /**
- * The most text one hook reply carries: Claude Code replaces a hook string
- * over 10,000 characters with a 2,000-character preview. The daemon sends
- * whole rules within what is left of it; the rest stay owed and go out whole
- * with the next hook.
+ * The most text one hook reply may carry: Claude Code replaces a hook string
+ * over 10,000 characters with a 2,000-character preview. A reply over it
+ * counts none of its Golden Rules as shown: they stay owed for the next hook.
  */
-export declare const HOOK_TEXT_MAX_CHARS = 9500;
-/**
- * The rule text a start report asks for. The start reply also carries the
- * frame (at most 4,096 bytes) and the handoffs, within HOOK_TEXT_MAX_CHARS.
- */
-export declare const START_RULES_MAX_BYTES = 4000;
+export declare const HOOK_TEXT_MAX_CHARS = 10000;
 /** Reports kept for a retry, oldest dropped first. */
 export declare const SESSION_EVENT_PENDING_MAX = 10;
 /** A report older than this no longer describes the session; it is dropped. */
@@ -404,6 +401,7 @@ export declare class NeuroStrataMCPClient {
         request_id: string;
         settled?: string[];
         max_bytes: number;
+        rule_max_bytes: number;
     }): Promise<OwedRules | null>;
     private postSessionEventOnce;
     /**
@@ -837,18 +835,26 @@ export declare function runWorkingSetToolCycle(input: {
     changed: boolean;
 }>;
 /**
- * Decide what a hook appends for the working-set frame. Golden Rule text is
- * sent whole at session start (the rules the daemon named). Later hooks ask
- * the daemon what this session, or `agentId`'s context, is owed now
- * (`fetchOwedRules`) on a changed cycle, and on any cycle while the context
- * has shown rules to settle or has not got all its rules this epoch; the
- * rules owed go out whole, within HOOK_TEXT_MAX_CHARS. An unchanged cycle
- * with nothing owed makes no daemon call and sends nothing. With no daemon
- * answer the frame carries its own rules, as before the daemon kept a
- * ledger.
+ * Decide what a hook appends for the working-set frame, and build the hook's
+ * whole text: `options.append` (a runner's own text, such as the start
+ * handoffs) goes after it. Golden Rules go out as the daemon names them, each
+ * cut to its first WORKING_SET_SUMMARY_MAX_BYTES with its id as the pointer
+ * to the whole text, in a block within WORKING_SET_TIER0_MAX_BYTES: at
+ * session start the rules its report was owed; later, on a changed cycle and
+ * on any cycle while the context has shown rules to settle or has not got
+ * all its rules this epoch, what `fetchOwedRules` says is owed now. Rules
+ * that did not fit go with the next hook. An unchanged cycle with nothing
+ * owed makes no daemon call and sends nothing.
+ *
+ * Rules count as shown only once the whole text is built and within
+ * HOOK_TEXT_MAX_CHARS: the context's entry is written last. With no daemon
+ * answer the frame carries its own rules, once per context and again when
+ * its rule lines change; the context stays unconfirmed, so the next hook
+ * asks the daemon again. When the session file cannot hold the entry, the
+ * frame carries its own rules on a changed cycle and the daemon is not asked.
  *
  * It never throws: a Stop hook that fails blocks the turn end, so any error
- * falls back to the cycle's own frame, rules included.
+ * falls back to the cycle's own frame, rules included, and records nothing.
  */
 export declare function workingSetInjection(scope: WorkingSetScope, cycle: {
     changed: boolean;
@@ -859,16 +865,17 @@ export declare function workingSetInjection(scope: WorkingSetScope, cycle: {
     sessionStart?: boolean;
     subagent?: boolean;
     agentId?: string;
+    append?: string;
 }): Promise<string>;
 /**
  * The Golden Rules the daemon says this session (and `agentId`'s context)
- * is owed, whole, within `maxBytes`; they count once `settled` names
- * `requestId` on a later call. `null` when it gave no answer.
+ * is owed, fitted to the hook's rules block (hookRuleLimits); they count
+ * once `settled` names `requestId` on a later call. `null` when it gave no
+ * answer.
  */
 export declare function fetchOwedRules(scope: WorkingSetScope, agentId: string | undefined, request: {
     requestId: string;
     settled: string[];
-    maxBytes: number;
 }): Promise<OwedRules | null>;
 export declare function isReadOnlyInspectionTool(name: string): boolean;
 export declare function isSubagentTool(name: string): boolean;

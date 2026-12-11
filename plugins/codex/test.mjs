@@ -685,7 +685,7 @@ test('Golden Rules go out once at session start, not on tool calls', () => {
       /claim before editing/
     )
     setStoredRule(root, 'changed codex rule')
-    assert.doesNotMatch(
+    assert.match(
       touch('t3', 'src/c.ts').hookSpecificOutput.additionalContext,
       /changed codex rule/
     )
@@ -695,7 +695,7 @@ test('Golden Rules go out once at session start, not on tool calls', () => {
   }
 })
 
-test('with no daemon a Codex subagent gets the frame rules once, the main agent keeps its own', () => {
+test('with no daemon a Codex subagent gets the frame rules once, the main agent a changed rule line', () => {
   const root = canonicalTempDir('ns-codex-gr-sub-')
   try {
     writeCodexWorkingSetParent(root, 'claim before editing')
@@ -733,7 +733,7 @@ test('with no daemon a Codex subagent gets the frame rules once, the main agent 
       /subagent-visible rule/
     )
     const main = touch('m1', 'src/m.ts')
-    assert.doesNotMatch(
+    assert.match(
       main.hookSpecificOutput.additionalContext,
       /subagent-visible rule/
     )
@@ -787,7 +787,7 @@ test('working-set GC SessionStart UserPromptSubmit and Stop emit native shapes',
       root
     ).reply
     assert.equal(prompt.hookSpecificOutput.hookEventName, 'UserPromptSubmit')
-    assert.doesNotMatch(
+    assert.match(
       prompt.hookSpecificOutput.additionalContext,
       /changed codex rule/
     )

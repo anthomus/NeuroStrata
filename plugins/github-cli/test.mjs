@@ -656,7 +656,7 @@ test('Golden Rules go out once at session start, not on tool calls', () => {
     assert.ok(!ctx(touch('t2', 'src/b.ts')).includes('claim before editing'))
     assert.match(ctx(start()), /claim before editing/)
     setStoredRule(root, 'changed github rule')
-    assert.doesNotMatch(ctx(touch('t3', 'src/c.ts')), /changed github rule/)
+    assert.match(ctx(touch('t3', 'src/c.ts')), /changed github rule/)
   } finally {
     resetModuleState()
     rmSync(root, { recursive: true, force: true })

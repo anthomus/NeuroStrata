@@ -11734,6 +11734,7 @@ describe('golden rules once per epoch: workingSetInjection', () => {
    */
   const owedDaemon = async ({ status = 200, rules = [R1, R2], lose = 0 } = {}) => {
     let current = rules
+    let hold = null
     const scopes = new Map()
     const calls = []
     const key = (r) => `${r.id}\0${r.content}`
@@ -11746,7 +11747,25 @@ describe('golden rules once per epoch: workingSetInjection', () => {
       for (const k of [...scopes.keys()])
         if (k.startsWith(`${session}|`)) scopes.delete(k)
     }
-    const owedFor = (b, max) => {
+    // A rule's line as the hook renders it (the daemon's rule_line_bytes):
+    // trimmed, cut to `per` bytes, `%`, `[` and `]` escaped to three bytes.
+    const lineCost = (r, per) => {
+      let text = r.content.replace(/\r\n/g, '\n').trim()
+      if (per !== undefined) {
+        let out = ''
+        let used = 0
+        for (const c of text) {
+          const n = Buffer.byteLength(c)
+          if (used + n > per) break
+          out += c
+          used += n
+        }
+        text = out
+      }
+      const esc = (x) => Buffer.byteLength(x) + 2 * (x.match(/[%[\]]/g) ?? []).length
+      return 8 + esc(r.id) + esc(text)
+    }
+    const owedFor = (b, max, per) => {
       const sc = scopeOf(b.session_id, b.agent_id)
       for (const r of b.settled ?? []) {
         for (const k of sc.pending.get(r) ?? []) sc.held.add(k)
@@ -11756,8 +11775,8 @@ describe('golden rules once per epoch: workingSetInjection', () => {
       const leftOut = []
       let used = 0
       for (const r of current.filter((r) => !sc.held.has(key(r)))) {
-        const cost = r.id.length + r.content.length + 8
-        if (sent.length === 0 || max === undefined || used + cost <= max) {
+        const cost = lineCost(r, per)
+        if (max === undefined || used + cost <= max) {
           used += cost
           sent.push(r)
         } else leftOut.push(r.id)
@@ -11774,7 +11793,7 @@ describe('golden rules once per epoch: workingSetInjection', () => {
     const server = http.createServer((req, res) => {
       let body = ''
       req.on('data', (c) => (body += c))
-      req.on('end', () => {
+      req.on('end', async () => {
         const b = body ? JSON.parse(body) : {}
         const reply = (code, value) => {
           res.writeHead(code, { 'Content-Type': 'application/json' })
@@ -11788,14 +11807,15 @@ describe('golden rules once per epoch: workingSetInjection', () => {
             did: [],
             skipped: null,
             ...(status === 200 && b.kind === 'start'
-              ? owedFor(b, b.rules_max_bytes)
+              ? owedFor(b, b.rules_max_bytes, b.rule_max_bytes)
               : {})
           })
         }
         if (req.url !== '/context/owed') return reply(404, {})
         calls.push(b)
+        if (hold) await hold
         if (status !== 200) return reply(status, {})
-        const owed = owedFor(b, b.max_bytes)
+        const owed = owedFor(b, b.max_bytes, b.rule_max_bytes)
         if (lose > 0) {
           lose--
           return reply(503, {})
@@ -11808,6 +11828,16 @@ describe('golden rules once per epoch: workingSetInjection', () => {
       server,
       calls,
       setRules: (next) => (current = next),
+      setStatus: (next) => (status = next),
+      // Holds /context/owed replies until the returned release is called.
+      hold: () => {
+        let release
+        hold = new Promise((r) => (release = r))
+        return () => {
+          hold = null
+          release()
+        }
+      },
       endpoint: `http://127.0.0.1:${server.address().port}/mcp`
     }
   }
@@ -12087,7 +12117,20 @@ describe('golden rules once per epoch: workingSetInjection', () => {
     }
   })
 
-  it('golden: a rule set over the hook limit goes out whole across hooks', async () => {
+  const RULES_OPEN = '[NeuroStrata Golden Rules — ALWAYS ENFORCED]\n'
+  // The rules block of a hook text: its heading up to the working set.
+  const rulesBlock = (text) => {
+    const at = text.indexOf(RULES_OPEN)
+    if (at < 0) return ''
+    const end = text.indexOf('[NeuroStrata Working Set]', at)
+    return end < 0 ? text.slice(at) : text.slice(at, end)
+  }
+  const sessionFile = (root) =>
+    JSON.parse(
+      readFileSync(join(root, '.NeuroStrata', 'active_session.json'), 'utf8')
+    )
+
+  it('golden: hook rules are cut to 512 bytes each, within a 2,048-byte block, the rest on the next hook', async () => {
     const { root, scope } = setup('ns-gr-oversize-')
     const big = ['a', 'b', 'c', 'd', 'e'].map((x, i) => ({
       id: `big-${i}`,
@@ -12101,16 +12144,222 @@ describe('golden rules once per epoch: workingSetInjection', () => {
       const texts = [
         await mod.workingSetInjection(scope, { changed: true }, { sessionStart: true })
       ]
-      for (let i = 0; i < 6; i++)
+      for (let i = 0; i < 4; i++)
         texts.push(await mod.workingSetInjection(scope, { changed: false }))
-      for (const t of texts)
-        assert.ok(t.length < 10000, `hook text of ${t.length} chars`)
+      // The plugin names the limits it renders with; the daemon fits to them.
+      assert.equal(d.calls[0].rule_max_bytes, 512)
+      assert.equal(d.calls[0].max_bytes + Buffer.byteLength(RULES_OPEN), 2048)
+      for (const t of texts) {
+        assert.ok(Buffer.byteLength(rulesBlock(t)) <= 2048, rulesBlock(t))
+        assert.ok(!t.includes('a'.repeat(600)), 'cut to 512 bytes')
+      }
       const all = texts.join('')
-      for (const r of big) assert.equal(count(all, r.content), 1, r.id)
-      // Each reply settled only what it showed: the last asks sent nothing.
+      for (const r of big) {
+        assert.equal(count(all, `  - ${r.id} | `), 1, r.id)
+        assert.ok(all.includes(r.content.slice(0, 512)), `${r.id} shown cut`)
+      }
+      // Three fit the first block, the other two the next hook's.
+      assert.equal(count(texts[0], '  - big-'), 3)
+      assert.equal(count(texts[1], '  - big-'), 2)
       assert.equal(texts.at(-1), '')
-      assert.ok(texts.filter((t) => t !== '').length >= 3, 'split over hooks')
     } finally {
+      d.server.close()
+      lifecycleReset()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('golden: rules full of % [ ] stay within the block once escaped', async () => {
+    const { root, scope } = setup('ns-gr-escaped-')
+    const marks = ['x', 'y', 'z'].map((x, i) => ({
+      id: `mark-${i}`,
+      content: `${x} ${'%[]'.repeat(400)}`
+    }))
+    const d = await owedDaemon({ rules: marks })
+    try {
+      await withDaemon(root, d)
+      const mod = await import('./dist/index.js')
+      const texts = []
+      for (let i = 0; i < 5; i++)
+        texts.push(await mod.workingSetInjection(scope, { changed: false }, {
+          subagent: true,
+          agentId: 'agent-m'
+        }))
+      for (const t of texts)
+        assert.ok(Buffer.byteLength(rulesBlock(t)) <= 2048, `${Buffer.byteLength(rulesBlock(t))}`)
+      const all = texts.join('')
+      for (const r of marks) assert.equal(count(all, `  - ${r.id} | `), 1, r.id)
+      assert.equal(texts.at(-1), '')
+    } finally {
+      d.server.close()
+      lifecycleReset()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('golden: a start whose whole text passes 10,000 characters settles nothing', async () => {
+    const { root, scope } = setup('ns-gr-longstart-')
+    const d = await owedDaemon()
+    try {
+      await withDaemon(root, d)
+      const mod = await import('./dist/index.js')
+      await reportSessionStart({ session_id: scope.sessionId }, {})
+      const handoffs = `[NeuroStrata Handoffs] ${'h'.repeat(10000)}`
+      const start = await mod.workingSetInjection(
+        scope,
+        { changed: true },
+        { sessionStart: true, append: handoffs }
+      )
+      assert.ok(start.length > 10000)
+      assert.match(start, /Rule one: always claim first/)
+      assert.ok(start.endsWith(handoffs), 'the handoffs come last')
+      // Claude Code showed a preview: the rules stay owed.
+      const next = await mod.workingSetInjection(scope, { changed: false })
+      assert.equal(d.calls[0].settled, undefined, 'nothing to settle')
+      assert.match(next, /Rule one: always claim first/)
+      assert.match(next, /Rule two: never skip the gate/)
+    } finally {
+      d.server.close()
+      lifecycleReset()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('golden: an error after the text is rendered leaves nothing marked shown', async () => {
+    const { root, scope } = setup('ns-gr-late-throw-')
+    const d = await owedDaemon()
+    try {
+      await withDaemon(root, d)
+      const mod = await import('./dist/index.js')
+      await reportSessionStart({ session_id: scope.sessionId }, {})
+      const append = {
+        toString() {
+          throw new Error('late')
+        }
+      }
+      await mod.workingSetInjection(
+        scope,
+        { changed: true },
+        { sessionStart: true, append }
+      )
+      const entries = Object.values(sessionFile(root).rule_delivery ?? {})
+      assert.ok(entries.every((e) => e.settle.length === 0), JSON.stringify(entries))
+      const next = await mod.workingSetInjection(scope, { changed: false })
+      assert.equal(d.calls[0].settled, undefined)
+      assert.match(next, /Rule one: always claim first/)
+    } finally {
+      d.server.close()
+      lifecycleReset()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('golden: with no daemon answer a context gets the frame rules once and stays unconfirmed', async () => {
+    const { root, scope } = setup('ns-gr-nodaemon-')
+    const d = await owedDaemon({ status: 503 })
+    const sub = () =>
+      mod.workingSetInjection(scope, { changed: false }, {
+        subagent: true,
+        agentId: 'agent-7'
+      })
+    let mod
+    try {
+      await withDaemon(root, d)
+      mod = await import('./dist/index.js')
+      assert.match(await sub(), /always claim first/)
+      // Not again while the daemon is away, but each hook asks it.
+      assert.equal(await sub(), '')
+      assert.equal(d.calls.length, 2)
+      const entry = sessionFile(root).rule_delivery[`${scope.sessionId}\u0000agent-7`]
+      assert.equal(entry.confirmed, false)
+      // The daemon is back: the context gets what it is owed.
+      d.setStatus(200)
+      const owed = await sub()
+      assert.match(owed, /Rule one: always claim first/)
+      assert.equal(await sub(), '')
+      // Away again, and a rule line in the frame changed: the frame's rules
+      // go out again.
+      d.setStatus(503)
+      const file = sessionFile(root)
+      file.golden_rules = ['always claim first, reworded']
+      writeFileSync(
+        join(root, '.NeuroStrata', 'active_session.json'),
+        JSON.stringify(file)
+      )
+      const changed = await mod.workingSetInjection(scope, { changed: true }, {
+        subagent: true,
+        agentId: 'agent-7'
+      })
+      assert.match(changed, /always claim first, reworded/)
+      assert.equal(
+        await mod.workingSetInjection(scope, { changed: true }, {
+          subagent: true,
+          agentId: 'agent-7'
+        }).then((t) => t.includes('reworded')),
+        false
+      )
+    } finally {
+      d.server.close()
+      lifecycleReset()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('golden: a hook that read before a compaction cannot write its entry back', async () => {
+    const { root, scope } = setup('ns-gr-late-hook-')
+    const d = await owedDaemon()
+    try {
+      await withDaemon(root, d)
+      const mod = await import('./dist/index.js')
+      const release = d.hold()
+      const late = mod.workingSetInjection(scope, { changed: false }, {
+        subagent: true,
+        agentId: 'agent-8'
+      })
+      for (let i = 0; i < 100 && d.calls.length === 0; i++)
+        await new Promise((r) => setTimeout(r, 10))
+      assert.equal(d.calls.length, 1)
+      await mod.writeSessionHandoff(
+        { session_id: scope.sessionId, hook_event_name: 'PreCompact' },
+        {}
+      )
+      release()
+      await late
+      const entries = sessionFile(root).rule_delivery ?? {}
+      assert.equal(entries[`${scope.sessionId}\u0000agent-8`], undefined)
+      // The emptied context asks again and gets its rules.
+      const next = await mod.workingSetInjection(scope, { changed: false }, {
+        subagent: true,
+        agentId: 'agent-8'
+      })
+      assert.match(next, /Rule one: always claim first/)
+    } finally {
+      d.server.close()
+      lifecycleReset()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('golden: an unreadable session file sends no rules on an unchanged cycle and warns once', async () => {
+    const { root, scope } = setup('ns-gr-unwritable-')
+    const d = await owedDaemon()
+    const errors = []
+    const error = console.error
+    console.error = (...args) => errors.push(args.join(' '))
+    try {
+      await withDaemon(root, d)
+      const mod = await import('./dist/index.js')
+      writeFileSync(join(root, '.NeuroStrata', 'active_session.json'), '{not json')
+      for (let i = 0; i < 3; i++)
+        assert.equal(await mod.workingSetInjection(scope, { changed: false }), '')
+      assert.equal(d.calls.length, 0, 'no daemon call it could not settle')
+      assert.equal(
+        errors.filter((e) => e.includes('Golden Rule delivery')).length,
+        1,
+        errors.join('\n')
+      )
+    } finally {
+      console.error = error
       d.server.close()
       lifecycleReset()
       rmSync(root, { recursive: true, force: true })
@@ -13278,7 +13527,9 @@ describe('session start, end and compaction reports', () => {
       }
     })
 
-    it('shows long rules whole, past the per-rule and frame caps', async () => {
+    it('cuts long rules to 512 bytes and shows none past the 2,048-byte block', async () => {
+      // A daemon that sends more than the block holds: the plugin shows what
+      // fits, each cut, and counts none of them shown.
       const rules = Array.from({ length: 6 }, (_, i) => ({
         id: `long-${i}`,
         content: `Rule ${i}: ${'x'.repeat(900)} END${i}`
@@ -13290,9 +13541,17 @@ describe('session start, end and compaction reports', () => {
       try {
         await reportSessionStart({ session_id: 'ses-s', source: 'startup' }, {})
         const text = await frame(scope)
-        assert.ok(Buffer.byteLength(text) > 4096, 'past the frame cap')
-        for (const r of rules) assert.ok(text.includes(`END${r.id.slice(-1)}`))
-        assert.ok(text.includes('x'.repeat(900)))
+        const open = text.indexOf('[NeuroStrata Golden Rules')
+        const block = text.slice(open, text.indexOf('[NeuroStrata Working Set]'))
+        assert.ok(Buffer.byteLength(block) <= 2048, `${Buffer.byteLength(block)}`)
+        assert.ok(!text.includes('END'), 'each rule cut')
+        assert.ok(text.includes(`long-0 | Rule 0: ${'x'.repeat(400)}`))
+        assert.equal(block.split('  - long-').length - 1, 3)
+        const entry = JSON.parse(
+          readFileSync(join(root, '.NeuroStrata', 'active_session.json'), 'utf8')
+        ).rule_delivery['ses-s\u0000']
+        assert.deepEqual(entry.settle, [])
+        assert.equal(entry.confirmed, false)
         assert.match(text, /\[NeuroStrata Working Set\]/)
       } finally {
         d.server.close()

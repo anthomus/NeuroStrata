@@ -177,9 +177,14 @@ function noOpReply(name) {
   return { hookSpecificOutput: { hookEventName: name } }
 }
 
-async function contextReply(scope, name) {
+// `append` (the start handoffs) goes after the frame: the core builds the
+// whole text, so the Golden Rules count as shown only when all of it fits.
+async function contextReply(scope, name, append = '') {
   const output = { hookSpecificOutput: { hookEventName: name } }
-  if (!scope) return output
+  if (!scope) {
+    if (append) output.hookSpecificOutput.additionalContext = append
+    return output
+  }
   const cycle = await mod.runWorkingSetContextCycle(
     scope,
     contextEventId(currentEvent)
@@ -187,7 +192,8 @@ async function contextReply(scope, name) {
   const text = await mod.workingSetInjection(scope, cycle, {
     sessionStart: name === 'SessionStart',
     subagent: isSubagent(currentEvent),
-    agentId: agentIdOf(currentEvent)
+    agentId: agentIdOf(currentEvent),
+    append
   })
   if (text) {
     output.hookSpecificOutput.additionalContext = text
@@ -304,7 +310,11 @@ async function main() {
   if (name === 'PreToolUse') {
     out = await handler(event)
   } else if (name === 'SessionStart' || name === 'UserPromptSubmit') {
-    out = await contextReply(workingSetScope(projectDir, event), name)
+    out = await contextReply(
+      workingSetScope(projectDir, event),
+      name,
+      name === 'SessionStart' ? lifecycleText : ''
+    )
   } else if (name === 'PostToolUse') {
     out = await postToolUseReply(projectDir, event)
   } else if (name === 'Stop') {
@@ -319,13 +329,6 @@ async function main() {
     }
   } else {
     out = noOpReply(name)
-  }
-  if (lifecycleText && name.toLowerCase() === 'sessionstart') {
-    const target = out.hookSpecificOutput ?? out
-    target.additionalContext = target.additionalContext
-      ? `${target.additionalContext}
-${lifecycleText}`
-      : lifecycleText
   }
   await writeStdout(JSON.stringify(out))
 }

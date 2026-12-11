@@ -155,9 +155,14 @@ function stopReply(reply) {
   return out
 }
 
-async function contextReply(scope, name, nativeId) {
+// `append` (the start handoffs) goes after the frame: the core builds the
+// whole text, so the Golden Rules count as shown only when all of it fits.
+async function contextReply(scope, name, nativeId, append = '') {
   const output = { hookSpecificOutput: { hookEventName: name } }
-  if (!scope) return output
+  if (!scope) {
+    if (append) output.hookSpecificOutput.additionalContext = append
+    return output
+  }
   const cycle = await mod.runWorkingSetContextCycle(
     scope,
     canonicalEventId(name, nativeId)
@@ -165,7 +170,8 @@ async function contextReply(scope, name, nativeId) {
   const text = await mod.workingSetInjection(scope, cycle, {
     sessionStart: name === 'SessionStart',
     subagent: isSubagent(currentEvent),
-    agentId: agentIdOf(currentEvent)
+    agentId: agentIdOf(currentEvent),
+    append
   })
   if (text) {
     output.hookSpecificOutput.additionalContext = text
@@ -295,7 +301,8 @@ async function main() {
     out = await contextReply(
       workingSetScope(projectDir, event),
       name,
-      event.event_id ?? event.eventId ?? event.id
+      event.event_id ?? event.eventId ?? event.id,
+      lifecycleText
     )
   } else if (name === 'UserPromptSubmit') {
     const scope = workingSetScope(projectDir, event)
@@ -340,13 +347,6 @@ async function main() {
     out = await handler(event)
   } else {
     out = noOpReply(name)
-  }
-  if (lifecycleText && name.toLowerCase() === 'sessionstart') {
-    const target = out.hookSpecificOutput ?? out
-    target.additionalContext = target.additionalContext
-      ? `${target.additionalContext}
-${lifecycleText}`
-      : lifecycleText
   }
   await writeStdout(JSON.stringify(out))
 }

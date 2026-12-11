@@ -932,18 +932,17 @@ test('Golden Rules go out once at session start, not on tool calls', () => {
       /claim before editing/
     )
     // The session file's rule changes in place (as a claim refresh does):
-    // with no daemon to ask, the context already shown its rules this epoch
-    // gets the frame alone.
+    // with no daemon to ask, a changed rule line goes out with the frame.
     setStoredRule(root, 'changed claude rule')
     const c = touch('t3', 'src/c.ts')
-    assert.doesNotMatch(c.hookSpecificOutput.additionalContext, /changed claude rule/)
+    assert.match(c.hookSpecificOutput.additionalContext, /changed claude rule/)
   } finally {
     resetModuleState()
     rmSync(root, { recursive: true, force: true })
   }
 })
 
-test('with no daemon a subagent gets the frame rules once, the main agent keeps its own', () => {
+test('with no daemon a subagent gets the frame rules once, the main agent a changed rule line', () => {
   const root = canonicalTempDir('ns-claude-gr-sub-')
   try {
     writeClaudeWorkingSetParent(root, 'claim before editing')
@@ -982,7 +981,7 @@ test('with no daemon a subagent gets the frame rules once, the main agent keeps 
       /subagent-visible rule/
     )
     const main = touch('m1', 'src/m.ts')
-    assert.doesNotMatch(
+    assert.match(
       main.hookSpecificOutput.additionalContext,
       /subagent-visible rule/
     )
@@ -1049,7 +1048,7 @@ test('working-set GC SessionStart and Stop emit native shapes', () => {
       },
       root
     )
-    assert.doesNotMatch(
+    assert.match(
       next.hookSpecificOutput.additionalContext ?? '',
       /changed claude rule/
     )
@@ -1096,7 +1095,7 @@ test('working-set GC SessionStart and Stop emit native shapes', () => {
       },
       root
     )
-    assert.doesNotMatch(
+    assert.match(
       nextAfterTurnStop.hookSpecificOutput.additionalContext ?? '',
       /second changed claude rule/
     )

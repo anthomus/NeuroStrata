@@ -1019,7 +1019,7 @@ test('hook runner sends Golden Rules once per session start, not on every tool c
     assert.ok(!touch('t2', 'src/b.ts').includes('claim before editing'))
     assert.match(start(), /claim before editing/)
     setStoredRule(root, 'changed opencode rule')
-    assert.doesNotMatch(touch('t3', 'src/c.ts'), /changed opencode rule/)
+    assert.match(touch('t3', 'src/c.ts'), /changed opencode rule/)
   } finally {
     rmSync(root, { recursive: true, force: true })
   }
@@ -1466,6 +1466,103 @@ test("an OpenCode subagent's task calls carry its top session as session_id and 
       .at(-1)?.arguments
     assert.equal(guard?.session_id, 'ses_top')
     assert.equal(guard?.agent_id, 'ses_grandchild')
+  } finally {
+    server.close()
+    resetModuleState()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test("an OpenCode child's compaction resets the scope its file touches and rules use", async () => {
+  const calls = []
+  const reports = []
+  const server = http.createServer((req, res) => {
+    let body = ''
+    req.on('data', (c) => (body += c))
+    req.on('end', () => {
+      const rpc = body ? JSON.parse(body) : {}
+      if (req.url === '/session/event') reports.push(rpc)
+      if (rpc.method === 'tools/call') calls.push(rpc.params)
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(
+        req.url === '/session/event'
+          ? JSON.stringify({ ok: true, did: [], skipped: null })
+          : JSON.stringify({
+              jsonrpc: '2.0',
+              id: rpc.id ?? 1,
+              result: {
+                tools: [{ name: 'neurostrata_context_plan' }],
+                content: [{ type: 'text', text: '{"files":[]}' }]
+              }
+            })
+      )
+    })
+  })
+  await new Promise((done) => server.listen(0, '127.0.0.1', done))
+  const root = canonicalTempDir('ns-opencode-child-compact-')
+  mkdirSync(join(root, '.git'))
+  mkdirSync(join(root, '.NeuroStrata'))
+  const sessionPath = join(root, '.NeuroStrata', 'active_session.json')
+  // What the child and its top session were shown before the compaction.
+  const entry = { settle: [], confirmed: true, at: 1 }
+  writeFileSync(
+    sessionPath,
+    JSON.stringify({
+      rule_delivery: {
+        'ses_top\u0000ses_child': entry,
+        'ses_top\u0000': entry
+      }
+    })
+  )
+  const here = { directory: root }
+  const events = drainedStream([
+    { type: 'session.created', data: { sessionID: 'ses_top', location: here } },
+    {
+      type: 'session.created',
+      data: { sessionID: 'ses_child', parentID: 'ses_top', location: here }
+    },
+    {
+      type: 'session.compaction.ended',
+      data: { sessionID: 'ses_child', location: here }
+    }
+  ])
+  try {
+    let before
+    await plugin.setup({
+      directory: root,
+      config: {
+        endpoint: `http://127.0.0.1:${server.address().port}/mcp`,
+        namespace: 'ChildCompactNs',
+        bearerToken: 't',
+        requestTimeoutMs: 2000
+      },
+      tool: {
+        hook: async (name, cb) => {
+          if (name === 'execute.before') before = cb
+        }
+      },
+      event: { subscribe: () => events }
+    })
+    await events.drained
+    await settle(reports, 2)
+    const compact = reports.find((r) => r.kind === 'compact')
+    assert.equal(compact?.session_id, 'ses_top')
+    assert.equal(compact?.agent_id, 'ses_child')
+    const kept = JSON.parse(readFileSync(sessionPath, 'utf8')).rule_delivery
+    assert.equal(kept['ses_top\u0000ses_child'], undefined, 'child forgotten')
+    assert.ok(kept['ses_top\u0000'], 'its top session keeps its entry')
+    // The child's file touch is keyed as the scope that compaction reset.
+    await before({
+      tool: 'read',
+      args: { filePath: join(root, 'src', 'a.ts') },
+      sessionID: 'ses_child'
+    })
+    const touch = calls
+      .filter((c) => c.name === 'neurostrata_context_plan')
+      .at(-1)?.arguments
+    assert.equal(touch?.trigger, 'file_touch')
+    assert.equal(touch?.session_id, 'ses_top')
+    assert.equal(touch?.agent_id, 'ses_child')
   } finally {
     server.close()
     resetModuleState()
