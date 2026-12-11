@@ -352,7 +352,6 @@ async fn _with_watch(
                                 "session_id": { "type": "string", "description": "Optional caller session id. Active-task selection prefers this session's own claim before worktree fallback, and the frequently used memories this session's context already holds whole since its last start, clear or compact are left out (see the description). Without it, everything is sent." },
                                 "agent_id": { "type": "string", "description": "A subagent's id; a subagent has its own context, so its first snapshot carries everything." },
                                 "stateless": { "type": "boolean", "description": "session_id only picks the active task; nothing is left out or recorded as delivered." },
-                                "request_id": { "type": "string", "description": "Set by a harness plugin that can tell the agent got the reply: what this reply sends counts as delivered only once a later call settles this request, so a reply that never arrived leaves it owed. Without it, what the reply sends counts at once." },
                                 "include_archived": { "type": "boolean", "description": "Include archived/tombstoned rows in the snapshot (audit escape hatch)." },
                                 "query": { "type": "string", "description": "Optional query string. When provided, procedures whose trigger matches the query are surfaced." },
                                 "task_id": { "type": "string", "description": "Optional task id. When provided, procedures whose trigger matches the task are surfaced." }
@@ -632,7 +631,6 @@ async fn _with_watch(
                                 "session_id": { "type": "string", "description": "The caller's session. The reply leaves out memories this session's context already holds (ids in auto_retrieved_context.already_delivered): a Golden Rule it got whole, another memory the snippet it got. It records what it sends now. Without it, everything is sent." },
                                 "agent_id": { "type": "string", "description": "A subagent's id; a subagent has its own context, so its own delivered set." },
                                 "stateless": { "type": "boolean", "description": "session_id only credits the lookup; nothing is left out or recorded as delivered." },
-                                "request_id": { "type": "string", "description": "Set by a harness plugin that can tell the agent got the reply: what this reply sends counts as delivered only once a later call settles this request, so a reply that never arrived leaves it owed. Without it, what the reply sends counts at once." },
                                 "include_metadata": { "type": "boolean", "description": "Defaults to false: each memory in auto_retrieved_context is one short row (id, memory_type, location, snippet, banners, a code row's symbol string, and a rule or fact's refs entries that name a symbol, as {file, symbol} objects as in the memory's metadata). Pass true to get every memory's full row with its metadata. subagent_prompt_injection is the same either way." },
                             },
                             "required": ["namespace", "title"]
@@ -657,7 +655,6 @@ async fn _with_watch(
                                 "project_root": { "type": "string", "description": "Optional caller project root path used to capture worktree and branch scope." },
                                 "event_id": { "type": "string", "description": "Optional idempotency event ID for the claim receipt." },
                                 "stateless": { "type": "boolean", "description": "session_id only identifies the holder; nothing is left out of auto_retrieved_context or recorded as delivered." },
-                                "request_id": { "type": "string", "description": "Set by a harness plugin that can tell the agent got the reply: what this reply sends counts as delivered only once a later call settles this request, so a reply that never arrived leaves it owed. Without it, what the reply sends counts at once." },
                                 "include_metadata": { "type": "boolean", "description": "Defaults to false: each memory in auto_retrieved_context is one short row (id, memory_type, location, snippet, banners, a code row's symbol string, and a rule or fact's refs entries that name a symbol, as {file, symbol} objects as in the memory's metadata). Pass true to get every memory's full row with its metadata. subagent_prompt_injection is the same either way. A repeat claim by the session that already holds the task returns no context." },
                             },
                             "required": ["id", "namespace", "assignee", "session_id"]
@@ -696,8 +693,7 @@ async fn _with_watch(
                                 "include_history": { "type": "boolean", "description": "Return every note in the task's history instead of the latest five." },
                                 "session_id": { "type": "string", "description": "The caller's session. related_rulings leaves out rulings this session's context already holds whole (named in related_rulings_already_delivered) and records what it sends whole now. Without it, every ruling is sent." },
                                 "agent_id": { "type": "string", "description": "A subagent's id; a subagent has its own context, so its own delivered set." },
-                                "stateless": { "type": "boolean", "description": "session_id only identifies the caller; no ruling is left out or recorded as delivered." },
-                                "request_id": { "type": "string", "description": "Set by a harness plugin that can tell the agent got the reply: what this reply sends counts as delivered only once a later call settles this request, so a reply that never arrived leaves it owed. Without it, what the reply sends counts at once." }
+                                "stateless": { "type": "boolean", "description": "session_id only identifies the caller; no ruling is left out or recorded as delivered." }
                             },
                             "required": ["id", "namespace"]
                         }

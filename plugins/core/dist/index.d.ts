@@ -773,7 +773,35 @@ export declare function settleToolReply(input: {
     toolInput: unknown;
     callId?: string;
     isError: boolean;
+    /** The reply text the host shows the agent; null when its shape is not
+     *  one known to carry the whole text. */
+    replyText: string | null;
 }): void;
+/**
+ * The largest task reply, in characters, whose PostToolUse counts as proof
+ * the agent read it whole. Claude Code cuts an MCP result past
+ * MAX_MCP_OUTPUT_TOKENS (25,000 tokens by default, about 100,000
+ * characters) or saves it to a file and shows the model a preview; a host
+ * may set a lower limit. 40,000 characters stays well under the default, so
+ * a reply this short reached the agent as it was sent. A longer one is
+ * never settled: its rules go out again.
+ */
+export declare const REPLY_CONFIRM_MAX_CHARS = 40000;
+/** Whether a hook event reports a failed tool call. */
+export declare function hookToolIsError(event: Record<string, unknown>): boolean;
+/**
+ * A runner that confirms task replies marks its PreToolUse event with the
+ * session folder it keeps state in; [handleHookEvent] stamps the call's
+ * request there, and the runner's PostToolUse settles it from the same
+ * folder ([settleHookToolReply]).
+ */
+export declare function markRepliesConfirmed(event: Record<string, unknown>, projectRoot: string | undefined): void;
+/**
+ * The runner side of [settleToolReply] for one PostToolUse event, read from
+ * the event as Claude Code and Codex give it. Only a `PostToolUse` settles;
+ * a failure event never does.
+ */
+export declare function settleHookToolReply(projectRoot: string, event: Record<string, unknown>): void;
 export declare function setRuleDeliveryWriteFaultForTesting(fault: ((kind: 'probe' | 'commit') => boolean) | null): void;
 /** Render one bounded, marker-safe frame; state nodes are never demoted here. */
 export declare function renderWorkingSetFrame(state: WorkingSetState, activeSession: Record<string, unknown>, options?: {

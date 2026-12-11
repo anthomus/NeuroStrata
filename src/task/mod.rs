@@ -32169,13 +32169,14 @@ exit 0
                     && rules[0]["snippet"].as_str() == Some(text.as_str())
                     && !so_held(ctx).contains(&"rule-1".to_string())
             };
-            let lost = json!({"session_id": "s1", "request_id": "claim-1"});
+            let lost =
+                json!({"session_id": "s1", "request_id": "claim-1", "reply_confirmed": true});
             assert!(whole(&so_claim(&store, &ledger, &first, lost).await));
             let scope = crate::context::delivered::SessionScope::new(SO_NS, "s1", None);
             let key = crate::context::delivered::delivery_key("rule-1", &text);
             assert!(!ledger.is_delivered(&scope, &key), "pending, not delivered");
             // Never settled: the next claim sends the rules whole again.
-            let got = json!({"session_id": "s1", "request_id": "claim-2"});
+            let got = json!({"session_id": "s1", "request_id": "claim-2", "reply_confirmed": true});
             let reply = so_claim(&store, &ledger, &second, got).await;
             assert!(whole(&reply), "{reply}");
             // The plugin settles the second one on its next call.
@@ -32192,6 +32193,22 @@ exit 0
             assert!(so_ids(&owed, "golden_rules").is_empty(), "{owed}");
             assert!(ledger.is_delivered(&scope, &key));
             let reply = so_claim(&store, &ledger, &third, json!({"session_id": "s1"})).await;
+            let ctx = &reply["auto_retrieved_context"];
+            assert!(so_ids(ctx, "golden_rules").is_empty(), "{ctx}");
+            assert!(so_held(ctx).contains(&"rule-1".to_string()), "{ctx}");
+        }
+
+        /// A request id the plugin did not mark is dropped: the claim counts
+        /// at once, as a claim without one does.
+        #[tokio::test]
+        async fn an_unmarked_request_id_counts_at_once() {
+            let store = temp_store().await;
+            so_seed(&store, "rule-1", "rule", &so_rule_text("v1"), true).await;
+            let ledger = crate::context::delivered::DeliveredLedger::default();
+            let (first, second) = (so_task(&store).await, so_task(&store).await);
+            let made_up = json!({"session_id": "s1", "request_id": "agent-made"});
+            so_claim(&store, &ledger, &first, made_up).await;
+            let reply = so_claim(&store, &ledger, &second, json!({"session_id": "s1"})).await;
             let ctx = &reply["auto_retrieved_context"];
             assert!(so_ids(ctx, "golden_rules").is_empty(), "{ctx}");
             assert!(so_held(ctx).contains(&"rule-1".to_string()), "{ctx}");

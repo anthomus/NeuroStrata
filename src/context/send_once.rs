@@ -90,22 +90,28 @@ pub fn rules_delivery_from_args<'a>(
 }
 
 /// The delivery for an MCP reply the agent reads directly (claim, create,
-/// get, snapshot). A plugin that can tell the agent got the reply names it
-/// with `request_id`: what it sends then counts only once the plugin settles
-/// that request on a later call (`/context/owed`), so a reply lost to a
-/// timeout or a cancelled call leaves its rules and memories owed. Without
-/// one, what it sends counts at once. The give-back, settlement and guard
-/// fields would change the ledger in ways these callers never meant; they
-/// are dropped before parsing.
+/// get, snapshot). A harness plugin that can tell the agent got the reply
+/// names it with `request_id` and marks the call `reply_confirmed: true`:
+/// what it sends then counts only once the plugin settles that request on a
+/// later call (`/context/owed`), so a reply lost to a timeout or a cancelled
+/// call leaves its rules and memories owed. Without the mark the request id
+/// is dropped and what the reply sends counts at once, as before: an id an
+/// agent made up could never be settled. The give-back, settlement and
+/// guard fields would change the ledger in ways these callers never meant;
+/// they are dropped before parsing.
 pub fn delivery_from_route_args<'a>(
     args: &Value,
     namespace: &str,
     ledger: &'a DeliveredLedger,
 ) -> Option<Delivery<'a>> {
     let mut args = args.clone();
+    let confirmed = args.get("reply_confirmed").and_then(Value::as_bool) == Some(true);
     if let Some(map) = args.as_object_mut() {
         for key in ["forget_request", "settled", "pending"] {
             map.remove(key);
+        }
+        if !confirmed {
+            map.remove("request_id");
         }
     }
     let mut d = delivery_from_args(&args, namespace, ledger)?;
@@ -294,13 +300,13 @@ mod tests {
             let d = delivery_from_args(&a, "ns", &ledger);
             split_owed(d.as_ref(), sent.to_vec(), |r| r.clone()).1
         };
-        let first = json!({"session_id": "s1", "request_id": "r1"});
+        let first = json!({"session_id": "s1", "request_id": "r1", "reply_confirmed": true});
         record_sent(
             delivery_from_route_args(&first, "ns", &ledger).as_ref(),
             &sent,
         );
         assert!(held(json!({"session_id": "s1"})).is_empty(), "not got yet");
-        let lost = json!({"session_id": "s1", "request_id": "r2", "settled": ["r1"]});
+        let lost = json!({"session_id": "s1", "request_id": "r2", "reply_confirmed": true, "settled": ["r1"]});
         let d = delivery_from_route_args(&lost, "ns", &ledger);
         assert!(
             split_owed(d.as_ref(), sent.to_vec(), |r| r.clone())
@@ -312,6 +318,13 @@ mod tests {
             held(json!({"session_id": "s1", "settled": ["r1"]})),
             vec!["a".to_string()]
         );
+        // Without the plugin's mark the request id is dropped: counts at once.
+        let unmarked = json!({"session_id": "s3", "request_id": "r3"});
+        record_sent(
+            delivery_from_route_args(&unmarked, "ns", &ledger).as_ref(),
+            &sent,
+        );
+        assert_eq!(held(json!({"session_id": "s3"})), vec!["a".to_string()]);
         let plain = json!({"session_id": "s2", "pending": true});
         record_sent(
             delivery_from_route_args(&plain, "ns", &ledger).as_ref(),

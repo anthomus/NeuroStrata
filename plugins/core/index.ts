@@ -5694,6 +5694,10 @@ function withRulesBlock(frame: string, block: string): string {
  */
 interface RuleDelivery {
   settle: string[]
+  /** Task replies (claim, create, get, snapshot) the agent got, to settle
+   *  with the next daemon call. Kept apart from `settle`: a task reply is
+   *  no hook rules block, so it never shows the context got its rules. */
+  replies: string[]
   confirmed: boolean
   frameRules?: string
   at: number
@@ -5735,6 +5739,7 @@ function ruleDeliveries(
     const frameRules = asString(rec.frame_rules)
     out[key] = {
       settle: stringList(rec.settle),
+      replies: stringList(rec.replies),
       confirmed: rec.confirmed === true,
       ...(frameRules ? { frameRules } : {}),
       at: typeof rec.at === 'number' ? rec.at : 0
@@ -5769,6 +5774,7 @@ function storedRuleDeliveries(
         key,
         {
           settle: e.settle,
+          ...(e.replies.length > 0 ? { replies: e.replies } : {}),
           confirmed: e.confirmed,
           ...(e.frameRules ? { frame_rules: e.frameRules } : {}),
           at: e.at
@@ -5797,6 +5803,7 @@ function readRuleDelivery(
   return {
     entry: (stored ? found : undefined) ?? {
       settle: [],
+      replies: [],
       confirmed: false,
       at: 0
     },
@@ -5844,16 +5851,25 @@ function writeRuleDelivery(
 function withRuleDeliveryChange(
   current: Record<string, unknown> | null,
   key: string,
-  change: Omit<RuleDeliveryChange, 'confirmed'> & { confirmed?: boolean }
+  change: Omit<RuleDeliveryChange, 'confirmed'> & {
+    confirmed?: boolean
+    /** A task reply the agent got, to settle with the next daemon call. */
+    reply?: string
+  }
 ): Record<string, unknown> {
   const all = ruleDeliveries(current)
   const settle = (all[key]?.settle ?? []).filter(
     (r) => !change.applied.includes(r)
   )
   if (change.shown) settle.push(change.shown)
+  const replies = (all[key]?.replies ?? []).filter(
+    (r) => !change.applied.includes(r)
+  )
+  if (change.reply) replies.push(change.reply)
   const frameRules = change.frameRules ?? all[key]?.frameRules
   all[key] = {
     settle: settle.slice(-RULE_DELIVERY_SETTLE_MAX),
+    replies: replies.slice(-RULE_DELIVERY_SETTLE_MAX),
     confirmed: change.confirmed ?? all[key]?.confirmed ?? false,
     ...(frameRules ? { frameRules } : {}),
     at: Date.now()
@@ -5951,8 +5967,9 @@ export function stampReplyRequest(
     return false
   if (!DELIVERY_SCOPED_TOOLS.includes(canonicalToolName(toolName)))
     return false
-  // A request id the agent made up could never be settled.
+  // A request id or mark the agent made up could never be settled.
   delete args.request_id
+  delete args.reply_confirmed
   const session = asString(args.session_id)
   if (!projectRoot || !session || args.stateless === true) return false
   const request = randomUUID()
@@ -5978,6 +5995,8 @@ export function stampReplyRequest(
   }
   if (!kept) return false
   args.request_id = request
+  // The daemon honors request_id on these routes only with this mark.
+  args.reply_confirmed = true
   return true
 }
 
@@ -5995,10 +6014,14 @@ export function settleToolReply(input: {
   toolInput: unknown
   callId?: string
   isError: boolean
+  /** The reply text the host shows the agent; null when its shape is not
+   *  one known to carry the whole text. */
+  replyText: string | null
 }): void {
   try {
     if (!DELIVERY_SCOPED_TOOLS.includes(canonicalToolName(input.toolName)))
       return
+    const whole = replyShownWhole(input.toolName, input.replyText)
     const named = asString(asRecord(input.toolInput)?.request_id)
     mutateSessionFileLocked(
       input.projectRoot,
@@ -6016,16 +6039,117 @@ export function settleToolReply(input: {
         delete all[request]
         const next = withReplyRequests(current, all)
         const reset = ruleDeliveryResets(current)[entry.session]?.token ?? ''
-        if (input.isError || reset !== entry.reset) return next
+        if (input.isError || !whole || reset !== entry.reset) return next
         return withRuleDeliveryChange(next, entry.key, {
           applied: [],
-          shown: request
+          reply: request
         })
       }
     )
   } catch {
     // Not settled: the reply's rules go out again.
   }
+}
+
+/**
+ * The largest task reply, in characters, whose PostToolUse counts as proof
+ * the agent read it whole. Claude Code cuts an MCP result past
+ * MAX_MCP_OUTPUT_TOKENS (25,000 tokens by default, about 100,000
+ * characters) or saves it to a file and shows the model a preview; a host
+ * may set a lower limit. 40,000 characters stays well under the default, so
+ * a reply this short reached the agent as it was sent. A longer one is
+ * never settled: its rules go out again.
+ */
+export const REPLY_CONFIRM_MAX_CHARS = 40_000
+
+/** Words a host puts in a result it cut or saved elsewhere. */
+const CUT_REPLY_MARKERS = /truncated|too large|saved to|exceeds maximum/i
+
+/**
+ * Whether `text` is a task reply the agent saw whole: within
+ * [REPLY_CONFIRM_MAX_CHARS], with no cut marker, and for claim, create and
+ * get (JSON replies) one whole JSON object. Unknown shapes (null) are not.
+ */
+function replyShownWhole(toolName: string, text: string | null): boolean {
+  if (typeof text !== 'string' || text === '') return false
+  if (text.length > REPLY_CONFIRM_MAX_CHARS) return false
+  if (canonicalToolName(toolName) === 'neurostrata_get_snapshot')
+    return !CUT_REPLY_MARKERS.test(text)
+  try {
+    const parsed = JSON.parse(text)
+    return parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)
+  } catch {
+    return false
+  }
+}
+
+/**
+ * The text of a hook's `tool_response` when its shape is one known to carry
+ * the whole result: a string, an array of text parts, or `{content: [text
+ * parts]}` (an MCP result). Anything else is null.
+ */
+function hookReplyText(value: unknown): string | null {
+  if (typeof value === 'string') return value
+  const parts = Array.isArray(value)
+    ? value
+    : Array.isArray(asRecord(value)?.content)
+      ? (asRecord(value).content as unknown[])
+      : null
+  if (
+    parts === null ||
+    parts.length === 0 ||
+    !parts.every(
+      (p) => asRecord(p)?.type === 'text' && typeof asRecord(p).text === 'string'
+    )
+  )
+    return null
+  return parts.map((p) => asRecord(p).text as string).join('\n')
+}
+
+/** Whether a hook event reports a failed tool call. */
+export function hookToolIsError(event: Record<string, unknown>): boolean {
+  const response = asRecord(event?.tool_response)
+  return (
+    event?.is_error === true ||
+    event?.isError === true ||
+    response?.is_error === true ||
+    response?.isError === true ||
+    (response?.error !== undefined && response?.error !== null)
+  )
+}
+
+/**
+ * A runner that confirms task replies marks its PreToolUse event with the
+ * session folder it keeps state in; [handleHookEvent] stamps the call's
+ * request there, and the runner's PostToolUse settles it from the same
+ * folder ([settleHookToolReply]).
+ */
+export function markRepliesConfirmed(
+  event: Record<string, unknown>,
+  projectRoot: string | undefined
+): void {
+  if (projectRoot) event.confirms_replies = projectRoot
+}
+
+/**
+ * The runner side of [settleToolReply] for one PostToolUse event, read from
+ * the event as Claude Code and Codex give it. Only a `PostToolUse` settles;
+ * a failure event never does.
+ */
+export function settleHookToolReply(
+  projectRoot: string,
+  event: Record<string, unknown>
+): void {
+  const name = asString(event?.hook_event_name) ?? asString(event?.eventName)
+  if (name !== undefined && name !== 'PostToolUse') return
+  settleToolReply({
+    projectRoot,
+    toolName: asString(event?.tool_name) ?? asString(event?.toolName) ?? '',
+    toolInput: event?.tool_input ?? event?.toolInput ?? {},
+    callId: toolCallId(event),
+    isError: hookToolIsError(event),
+    replyText: hookReplyText(event?.tool_response)
+  })
 }
 
 /** Tests force a rule-delivery write to fail (`kind`: the probe before an
@@ -7671,7 +7795,12 @@ async function workingSetInjectionInner(
   let read = readRuleDelivery(active, agentId)
   if (!read.stored) return unstored(false)
   const marker = read.entry
-  if (!cycle.changed && marker.confirmed && marker.settle.length === 0)
+  if (
+    !cycle.changed &&
+    marker.confirmed &&
+    marker.settle.length === 0 &&
+    marker.replies.length === 0
+  )
     return { text: '' }
   // The entry must be writable before a request is recorded: otherwise its
   // rules would never be settled.
@@ -7694,7 +7823,7 @@ async function workingSetInjectionInner(
     )
   }
   if (probe !== 'stored') return unstored(gotRules(read.entry))
-  const settled = read.entry.settle
+  const settled = [...read.entry.settle, ...read.entry.replies]
   const bare = cycle.changed ? bareFrame() : ''
   const requestId = randomUUID()
   const answer = await fetchOwedRules(active, agentId, { requestId, settled })
@@ -10806,13 +10935,9 @@ export async function handleHookEvent(
     )
     // A runner whose PostToolUse confirms task replies names them, so what
     // they send counts only once the agent got the reply.
-    if (event.confirms_replies === true)
-      stampReplyRequest(
-        toolNameRaw,
-        toolInput,
-        effectiveProjectRoot(config),
-        toolCallId(event)
-      )
+    const replyRoot = asString(event.confirms_replies)
+    if (replyRoot)
+      stampReplyRequest(toolNameRaw, toolInput, replyRoot, toolCallId(event))
     // Track native task mutation tools (claim/update/complete) for state bookkeeping.
     trackNativeTaskToolCall(
       toolNameRaw,

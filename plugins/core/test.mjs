@@ -12246,15 +12246,17 @@ describe('golden rules once per epoch: workingSetInjection', () => {
   // PreToolUse names it, and only a successful PostToolUse makes the next
   // /context/owed call settle it.
   const CLAIM = 'mcp__neurostrata__neurostrata_task_claim'
-  const preToolUse = (mod, scope, tool, callId) =>
+  const preToolUse = (mod, scope, tool, callId, extra = {}) =>
     mod.handleHookEvent({
       hook_event_name: 'PreToolUse',
       tool_name: tool,
       tool_input: { id: 'task-1', namespace: 'NeuroStrata' },
       session_id: scope.sessionId,
       tool_use_id: callId,
-      confirms_replies: true
+      confirms_replies: scope.projectRoot,
+      ...extra
     })
+  const OK = JSON.stringify({ id: 'task-1', claimed: true })
   const settledIn = (calls) => calls.flatMap((c) => c.settled ?? [])
 
   it('golden: PreToolUse names the four task replies with a request id when the runner confirms them', async () => {
@@ -12279,6 +12281,7 @@ describe('golden rules once per epoch: workingSetInjection', () => {
         const input = out.hookSpecificOutput.updatedInput
         assert.equal(input.session_id, scope.sessionId, tool)
         assert.match(String(input.request_id), /^[0-9a-f-]{36}$/, tool)
+        assert.equal(input.reply_confirmed, true, tool)
         ids.add(input.request_id)
       }
       assert.equal(ids.size, 4)
@@ -12292,6 +12295,7 @@ describe('golden rules once per epoch: workingSetInjection', () => {
         'call-u'
       )
       assert.equal(update.hookSpecificOutput.updatedInput.request_id, undefined)
+      assert.equal(update.hookSpecificOutput.updatedInput.reply_confirmed, undefined)
       const plain = await mod.handleHookEvent({
         hook_event_name: 'PreToolUse',
         tool_name: CLAIM,
@@ -12320,7 +12324,8 @@ describe('golden rules once per epoch: workingSetInjection', () => {
         toolName: CLAIM,
         toolInput: { id: 'task-1' },
         callId: 'call-1',
-        isError: false
+        isError: false,
+        replyText: OK
       })
       const state = sessionFile(root)
       assert.equal(state.reply_requests, undefined, 'taken out')
@@ -12348,7 +12353,8 @@ describe('golden rules once per epoch: workingSetInjection', () => {
         toolName: CLAIM,
         toolInput: failed,
         callId: 'call-err',
-        isError: true
+        isError: true,
+        replyText: OK
       })
       // No PostToolUse at all: a timeout or a cancelled call.
       const lost = await stamp('call-lost')
@@ -12362,7 +12368,8 @@ describe('golden rules once per epoch: workingSetInjection', () => {
         toolName: CLAIM,
         toolInput: reset,
         callId: 'call-reset',
-        isError: false
+        isError: false,
+        replyText: OK
       })
       await mod.workingSetInjection(scope, { changed: false })
       await mod.workingSetInjection(scope, await changingCycle(scope, 'c1'))
@@ -12376,7 +12383,8 @@ describe('golden rules once per epoch: workingSetInjection', () => {
         projectRoot: root,
         toolName: CLAIM,
         toolInput: next,
-        isError: false
+        isError: false,
+        replyText: OK
       })
       await mod.workingSetInjection(scope, { changed: false })
       const after = settledIn(d.calls)
@@ -12386,6 +12394,141 @@ describe('golden rules once per epoch: workingSetInjection', () => {
       d.server.close()
       lifecycleReset()
       rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('golden: a task reply too long to be shown whole, or of an unknown shape, is never settled', async () => {
+    const { root, scope } = setup('ns-gr-reply-long-')
+    const d = await owedDaemon()
+    try {
+      await withDaemon(root, d)
+      const mod = await import('./dist/index.js')
+      const cases = [
+        // Past the limit: the host may cut it or show only a preview.
+        JSON.stringify({ id: 't', pad: 'x'.repeat(mod.REPLY_CONFIRM_MAX_CHARS) }),
+        // A cut JSON reply, and a shape not known to carry the whole text.
+        '{"id": "t", "auto_retrieved',
+        null
+      ]
+      const requests = []
+      for (const [i, replyText] of cases.entries()) {
+        const input = (await preToolUse(mod, scope, CLAIM, `call-${i}`))
+          .hookSpecificOutput.updatedInput
+        requests.push(input.request_id)
+        mod.settleToolReply({
+          projectRoot: root,
+          toolName: CLAIM,
+          toolInput: input,
+          isError: false,
+          replyText
+        })
+      }
+      await mod.workingSetInjection(scope, await changingCycle(scope, 'c1'))
+      const settled = settledIn(d.calls)
+      for (const r of requests) assert.ok(!settled.includes(r), JSON.stringify(d.calls))
+    } finally {
+      d.server.close()
+      lifecycleReset()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it("golden: a subagent's task reply settles in its own context only", async () => {
+    const { root, scope } = setup('ns-gr-reply-sub-')
+    const d = await owedDaemon()
+    try {
+      await withDaemon(root, d)
+      const mod = await import('./dist/index.js')
+      const input = (
+        await preToolUse(mod, scope, CLAIM, 'call-sub', { agent_id: 'sub-1' })
+      ).hookSpecificOutput.updatedInput
+      assert.equal(input.agent_id, 'sub-1')
+      mod.settleToolReply({
+        projectRoot: root,
+        toolName: CLAIM,
+        toolInput: input,
+        isError: false,
+        replyText: OK
+      })
+      const entry = sessionFile(root).rule_delivery[`${scope.sessionId}\u0000sub-1`]
+      assert.deepEqual(entry.replies, [input.request_id])
+      await mod.workingSetInjection(scope, { changed: false })
+      const main = d.calls.filter((c) => !c.agent_id)
+      assert.ok(!settledIn(main).includes(input.request_id), JSON.stringify(d.calls))
+      await mod.workingSetInjection(scope, { changed: false }, {
+        subagent: true,
+        agentId: 'sub-1'
+      })
+      const sub = d.calls.filter((c) => c.agent_id === 'sub-1')
+      assert.ok(settledIn(sub).includes(input.request_id), JSON.stringify(d.calls))
+    } finally {
+      d.server.close()
+      lifecycleReset()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('golden: a fresh subagent whose only settle is a task reply still gets the rules when its entry cannot be stored', async () => {
+    const { root, scope } = setup('ns-gr-reply-unstored-')
+    const d = await owedDaemon()
+    try {
+      await withDaemon(root, d)
+      const mod = await import('./dist/index.js')
+      const input = (
+        await preToolUse(mod, scope, 'mcp__neurostrata__neurostrata_task_get', 'call-get', {
+          agent_id: 'sub-2'
+        })
+      ).hookSpecificOutput.updatedInput
+      mod.settleToolReply({
+        projectRoot: root,
+        toolName: 'mcp__neurostrata__neurostrata_task_get',
+        toolInput: input,
+        isError: false,
+        replyText: OK
+      })
+      mod.setRuleDeliveryWriteFaultForTesting((kind) => kind === 'probe')
+      const text = await mod.workingSetInjection(scope, { changed: false }, {
+        subagent: true,
+        agentId: 'sub-2'
+      })
+      assert.match(text, /Rule one: always claim first/)
+    } finally {
+      ;(await import('./dist/index.js')).setRuleDeliveryWriteFaultForTesting(null)
+      d.server.close()
+      lifecycleReset()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('golden: stamp and settle use the folder the runner names, not the config root', async () => {
+    const { root, scope } = setup('ns-gr-reply-root-')
+    const other = setup('ns-gr-reply-root-b-')
+    const d = await owedDaemon()
+    try {
+      // The plugin's config root is `root`; the runner keeps state in `other`.
+      await withDaemon(root, d)
+      const mod = await import('./dist/index.js')
+      const input = (
+        await preToolUse(mod, scope, CLAIM, 'call-root', {
+          confirms_replies: other.root
+        })
+      ).hookSpecificOutput.updatedInput
+      assert.ok(sessionFile(other.root).reply_requests[input.request_id])
+      assert.equal(sessionFile(root).reply_requests, undefined)
+      mod.settleHookToolReply(other.root, {
+        hook_event_name: 'PostToolUse',
+        tool_name: CLAIM,
+        tool_input: input,
+        tool_use_id: 'call-root',
+        tool_response: { content: [{ type: 'text', text: OK }] }
+      })
+      const entry = sessionFile(other.root).rule_delivery[`${scope.sessionId}\u0000`]
+      assert.deepEqual(entry.replies, [input.request_id])
+    } finally {
+      d.server.close()
+      lifecycleReset()
+      rmSync(root, { recursive: true, force: true })
+      rmSync(other.root, { recursive: true, force: true })
     }
   })
 
