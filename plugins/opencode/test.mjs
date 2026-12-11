@@ -2,6 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import http from 'node:http'
 import {
+  existsSync,
   mkdtempSync,
   readFileSync,
   rmSync,
@@ -1000,7 +1001,7 @@ test('hook runner injects the working-set context at SessionStart', async () => 
   }
 })
 
-test('hook runner sends Golden Rules once per session start, not on every tool call', async () => {
+test('hook runner with no daemon carries the frame rules on every hook', async () => {
   const { spawnSync } = await import('node:child_process')
   const { fileURLToPath } = await import('node:url')
   const runner = fileURLToPath(new URL('./cli-hook.mjs', import.meta.url))
@@ -1031,8 +1032,9 @@ test('hook runner sends Golden Rules once per session start, not on every tool c
         tool_response: 'ok'
       })
     assert.match(start(), /claim before editing/)
-    assert.ok(!touch('t1', 'src/a.ts').includes('claim before editing'))
-    assert.ok(!touch('t2', 'src/b.ts').includes('claim before editing'))
+    // A duplicate on each hook while the daemon is away; never a missing rule.
+    assert.match(touch('t1', 'src/a.ts'), /claim before editing/)
+    assert.match(touch('t2', 'src/b.ts'), /claim before editing/)
     assert.match(start(), /claim before editing/)
     setStoredRule(root, 'changed opencode rule')
     assert.match(touch('t3', 'src/c.ts'), /changed opencode rule/)
@@ -1542,19 +1544,12 @@ test("an OpenCode subagent's task calls carry its top session as session_id and 
 test("an OpenCode child's compaction resets the scope its file touches and rules use", async () => {
   const calls = []
   const reports = []
-  let entryAtReset
   const server = http.createServer((req, res) => {
     let body = ''
     req.on('data', (c) => (body += c))
     req.on('end', () => {
       const rpc = body ? JSON.parse(body) : {}
-      if (req.url === '/session/event') {
-        reports.push(rpc)
-        // Whether the child's entry was still there when the reset arrived.
-        if (rpc.kind === 'compact')
-          entryAtReset = !!JSON.parse(readFileSync(sessionPath, 'utf8'))
-            .rule_delivery?.['ses_top\u0000ses_child']
-      }
+      if (req.url === '/session/event') reports.push(rpc)
       if (rpc.method === 'tools/call') calls.push(rpc.params)
       res.writeHead(200, { 'Content-Type': 'application/json' })
       res.end(
@@ -1576,17 +1571,6 @@ test("an OpenCode child's compaction resets the scope its file touches and rules
   mkdirSync(join(root, '.git'))
   mkdirSync(join(root, '.NeuroStrata'))
   const sessionPath = join(root, '.NeuroStrata', 'active_session.json')
-  // What the child and its top session were shown before the compaction.
-  const entry = { settle: [], confirmed: true, at: 1 }
-  writeFileSync(
-    sessionPath,
-    JSON.stringify({
-      rule_delivery: {
-        'ses_top\u0000ses_child': entry,
-        'ses_top\u0000': entry
-      }
-    })
-  )
   const here = { directory: root }
   const events = drainedStream([
     { type: 'session.created', data: { sessionID: 'ses_top', location: here } },
@@ -1621,10 +1605,12 @@ test("an OpenCode child's compaction resets the scope its file touches and rules
     const compact = reports.find((r) => r.kind === 'compact')
     assert.equal(compact?.session_id, 'ses_top')
     assert.equal(compact?.agent_id, 'ses_child')
-    const kept = JSON.parse(readFileSync(sessionPath, 'utf8')).rule_delivery
-    assert.equal(kept['ses_top\u0000ses_child'], undefined, 'child forgotten')
-    assert.equal(entryAtReset, true, 'forgotten only after the daemon reset')
-    assert.ok(kept['ses_top\u0000'], 'its top session keeps its entry')
+    // The daemon resets that scope; the plugin keeps no delivery state.
+    if (existsSync(sessionPath))
+      assert.equal(
+        JSON.parse(readFileSync(sessionPath, 'utf8')).rule_delivery,
+        undefined
+      )
     // The child's file touch is keyed as the scope that compaction reset.
     await before({
       tool: 'read',

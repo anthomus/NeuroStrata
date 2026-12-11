@@ -632,8 +632,8 @@ test('working-set GC postToolUse normalizes camelCase and replaces textResultFor
   }
 })
 
-test('Golden Rules go out once at session start, not on tool calls', () => {
-  const root = canonicalTempDir('ns-github-gr-once-')
+test('with no daemon every hook carries the frame rules', () => {
+  const root = canonicalTempDir('ns-github-gr-down-')
   try {
     writeGithubWorkingSetParent(root)
     const ctx = (reply) => reply.additionalContext ?? ''
@@ -652,8 +652,9 @@ test('Golden Rules go out once at session start, not on tool calls', () => {
         root
       ).reply
     assert.match(ctx(start()), /claim before editing/)
-    assert.ok(!ctx(touch('t1', 'src/a.ts')).includes('claim before editing'))
-    assert.ok(!ctx(touch('t2', 'src/b.ts')).includes('claim before editing'))
+    // A duplicate on each hook while the daemon is away; never a missing rule.
+    assert.match(ctx(touch('t1', 'src/a.ts')), /claim before editing/)
+    assert.match(ctx(touch('t2', 'src/b.ts')), /claim before editing/)
     assert.match(ctx(start()), /claim before editing/)
     setStoredRule(root, 'changed github rule')
     assert.match(ctx(touch('t3', 'src/c.ts')), /changed github rule/)

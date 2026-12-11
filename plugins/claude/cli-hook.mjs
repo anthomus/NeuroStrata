@@ -182,12 +182,13 @@ async function contextReply(scope, name, nativeId, append = '') {
 async function postToolUseReply(projectDir, event) {
   const name = 'PostToolUse'
   const output = { hookSpecificOutput: { hookEventName: name } }
+  // The agent already has a task reply: confirm it before the frame asks
+  // the daemon, so this hook does not resend the rules the reply carried.
+  await mod.confirmHookToolReply?.(event)
   const scope = workingSetScope(projectDir, event)
   if (!scope) return output
   const before = await mod.loadWorkingSet(scope)
   const result = textResult(event.tool_response)
-  // Before the frame asks the daemon, so this hook settles the reply.
-  mod.settleHookToolReply?.(scope.projectRoot, event)
   const cycle = await mod.runWorkingSetToolCycle({
     scope,
     turnId: asString(event.turn_id ?? event.turnId),
@@ -295,12 +296,8 @@ async function main() {
       : ''
   if (name === 'PreToolUse') {
     // This runner's PostToolUse confirms task replies, so the plugin may
-    // name them: their rules count once the agent got them. Stamp and
-    // settle use the one folder the working set keeps its state in.
-    mod.markRepliesConfirmed?.(
-      event,
-      workingSetScope(projectDir, event)?.projectRoot
-    )
+    // name them: their rules count once the agent got them.
+    mod.markRepliesConfirmed?.(event)
     out = await handler(event)
   } else if (name === 'SessionStart') {
     out = await contextReply(
@@ -354,6 +351,8 @@ async function main() {
     out = noOpReply(name)
   }
   await writeStdout(JSON.stringify(out))
+  // Only now did the rules this reply carries reach the harness.
+  await mod.reportShown?.()
 }
 main().catch(async (err) => {
   const reason = String(err)

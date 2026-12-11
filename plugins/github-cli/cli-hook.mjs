@@ -295,6 +295,8 @@ async function main() {
     if (lifecycleText) out.additionalContext = lifecycleText
   }
   await writeStdout(JSON.stringify(out))
+  // Only now did the rules this reply carries reach the harness.
+  await mod.reportShown?.()
 }
 main().catch(async (err) => {
   const reason = String(err)

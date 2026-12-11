@@ -1,7 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import http from 'node:http'
-import { spawnSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import { spawn, spawnSync } from 'node:child_process'
 import {
   mkdtempSync,
   mkdirSync,
@@ -646,8 +647,8 @@ test('working-set GC PostToolUse records context without unsupported fields', ()
   }
 })
 
-test('Golden Rules go out once at session start, not on tool calls', () => {
-  const root = canonicalTempDir('ns-codex-gr-once-')
+test('with no daemon every hook carries the frame rules', () => {
+  const root = canonicalTempDir('ns-codex-gr-down-')
   try {
     writeCodexWorkingSetParent(root, 'claim before editing')
     const session = () =>
@@ -659,54 +660,6 @@ test('Golden Rules go out once at session start, not on tool calls', () => {
         },
         root
       ).reply
-    const touch = (id, file) =>
-      runCodexReply(
-        {
-          hook_event_name: 'PostToolUse',
-          session_id: 'ses-codex-gc',
-          tool_name: 'Read',
-          tool_use_id: id,
-          tool_input: { file_path: file },
-          tool_response: 'ok',
-          cwd: root
-        },
-        root
-      ).reply
-    assert.match(
-      session().hookSpecificOutput.additionalContext,
-      /claim before editing/
-    )
-    for (const r of [touch('t1', 'src/a.ts'), touch('t2', 'src/b.ts')]) {
-      const ctx = r.hookSpecificOutput.additionalContext ?? ''
-      assert.ok(!ctx.includes('claim before editing'))
-    }
-    assert.match(
-      session().hookSpecificOutput.additionalContext,
-      /claim before editing/
-    )
-    setStoredRule(root, 'changed codex rule')
-    assert.match(
-      touch('t3', 'src/c.ts').hookSpecificOutput.additionalContext,
-      /changed codex rule/
-    )
-  } finally {
-    resetModuleState()
-    rmSync(root, { recursive: true, force: true })
-  }
-})
-
-test('with no daemon a Codex subagent gets the frame rules once, the main agent a changed rule line', () => {
-  const root = canonicalTempDir('ns-codex-gr-sub-')
-  try {
-    writeCodexWorkingSetParent(root, 'claim before editing')
-    runCodexReply(
-      {
-        hook_event_name: 'SessionStart',
-        session_id: 'ses-codex-gc',
-        cwd: root
-      },
-      root
-    )
     // Codex 0.170 sends a spawned agent's hooks with the parent session id
     // plus agent_id (seen in a live run).
     const touch = (id, file, extra = {}) =>
@@ -723,19 +676,23 @@ test('with no daemon a Codex subagent gets the frame rules once, the main agent 
         },
         root
       ).reply
-    setStoredRule(root, 'subagent-visible rule')
-    // A subagent has no start frame: it is never left without rules.
-    const sub = touch('s1', 'src/s.ts', { agent_id: 'agent-1' })
-    assert.match(sub.hookSpecificOutput.additionalContext, /subagent-visible rule/)
-    const again = touch('s2', 'src/s2.ts', { agent_id: 'agent-1' })
-    assert.doesNotMatch(
-      again.hookSpecificOutput.additionalContext ?? '',
-      /subagent-visible rule/
-    )
-    const main = touch('m1', 'src/m.ts')
     assert.match(
-      main.hookSpecificOutput.additionalContext,
-      /subagent-visible rule/
+      session().hookSpecificOutput.additionalContext,
+      /claim before editing/
+    )
+    // A duplicate on each hook while the daemon is away; never a missing rule.
+    for (const r of [touch('t1', 'src/a.ts'), touch('t2', 'src/b.ts')])
+      assert.match(r.hookSpecificOutput.additionalContext, /claim before editing/)
+    setStoredRule(root, 'changed codex rule')
+    assert.match(
+      touch('t3', 'src/c.ts').hookSpecificOutput.additionalContext,
+      /changed codex rule/
+    )
+    // A subagent has no start frame: it gets them too.
+    assert.match(
+      touch('s1', 'src/s.ts', { agent_id: 'agent-1' }).hookSpecificOutput
+        .additionalContext,
+      /changed codex rule/
     )
   } finally {
     resetModuleState()
@@ -774,7 +731,10 @@ test('working-set GC SessionStart UserPromptSubmit and Stop emit native shapes',
       },
       root
     ).reply
-    assert.equal(repeat.hookSpecificOutput.additionalContext, undefined)
+    // An unchanged cycle with no daemon to ask: the frame's rules alone.
+    const again = repeat.hookSpecificOutput.additionalContext
+    assert.ok(again.startsWith('[NeuroStrata Golden Rules'), again)
+    assert.ok(!again.includes('task:task-codex-gc'), again)
 
     setStoredRule(root, 'changed codex rule')
     const prompt = runCodexReply(
@@ -992,16 +952,64 @@ test('hook runner replies in the shape of the failing event (#400)', async () =>
 
 const codexReply = (event, root) => runCodexReply(event, root).reply
 
-// A claim reply counts as delivered only once its PostToolUse saw the whole
-// reply: PreToolUse names it, PostToolUse queues it to settle.
-test('codex runner confirms a task reply only on a successful, whole PostToolUse', () => {
+/** Runs the Codex runner without blocking this process, so a daemon
+ *  stand-in here can answer it. */
+function runCodexAsync(event, root) {
+  const env = { ...process.env }
+  delete env.NEUROSTRATA_NAMESPACE
+  delete env.CLAUDE_PROJECT_DIR
+  return new Promise((done) => {
+    const child = spawn(process.execPath, [CODEX_RUNNER], { cwd: root, env })
+    let stdout = ''
+    let stderr = ''
+    child.stdout.on('data', (c) => (stdout += c))
+    child.stderr.on('data', (c) => (stderr += c))
+    child.on('close', (status) => {
+      assert.equal(status, 0, stderr)
+      done(JSON.parse(stdout))
+    })
+    child.stdin.end(JSON.stringify(event))
+  })
+}
+
+// A task reply counts as delivered only once its PostToolUse reported it
+// shown: PreToolUse names it by the host's call id, PostToolUse sends the
+// hash of the reply the hook got, before the frame asks for owed rules.
+test('codex runner confirms a task reply only on a successful PostToolUse', async () => {
   const root = canonicalTempDir('ns-codex-reply-')
+  const log = []
+  const server = http.createServer((req, res) => {
+    let body = ''
+    req.on('data', (c) => (body += c))
+    req.on('end', () => {
+      log.push({ url: req.url, body: body ? JSON.parse(body) : {} })
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(
+        JSON.stringify(
+          req.url === '/context/owed'
+            ? { rules_block: '', golden_rules: [], already_delivered: [], left_out: [], epoch: 1 }
+            : req.url === '/context/shown'
+              ? { settled: true }
+              : { ok: true }
+        )
+      )
+    })
+  })
+  await new Promise((done) => server.listen(0, '127.0.0.1', done))
   try {
     writeCodexWorkingSetParent(root)
+    writeFileSync(
+      join(root, '.NeuroStrata', 'neurostrata-plugin.json'),
+      JSON.stringify({
+        endpoint: `http://127.0.0.1:${server.address().port}/mcp`
+      })
+    )
     const claim = 'mcp__neurostrata__neurostrata_task_claim'
-    const ok = { content: [{ type: 'text', text: '{"id":"task-1"}' }] }
-    const settleOf = (call, post) => {
-      const pre = codexReply(
+    const text = '{"id":"task-1"}'
+    const ok = { content: [{ type: 'text', text }] }
+    const sha = createHash('sha256').update(text, 'utf8').digest('hex')
+    const shownFor = async (call, post) => {
+      const pre = await runCodexAsync(
         {
           hook_event_name: 'PreToolUse',
           session_id: 'ses-codex-gc',
@@ -1013,9 +1021,10 @@ test('codex runner confirms a task reply only on a successful, whole PostToolUse
         root
       )
       const input = pre.hookSpecificOutput.updatedInput
-      assert.match(String(input.request_id), /^[0-9a-f-]{36}$/)
+      assert.equal(input.request_id, `reply:${call}`)
       assert.equal(input.reply_confirmed, true)
-      codexReply(
+      const from = log.length
+      await runCodexAsync(
         {
           hook_event_name: 'PostToolUse',
           session_id: 'ses-codex-gc',
@@ -1027,35 +1036,45 @@ test('codex runner confirms a task reply only on a successful, whole PostToolUse
         },
         root
       )
-      const state = JSON.parse(
-        readFileSync(join(root, '.NeuroStrata', 'active_session.json'), 'utf8')
+      const after = log.slice(from)
+      const shown = after.findIndex(
+        (l) => l.url === '/context/shown' && l.body.request_id === `reply:${call}`
       )
-      const entry = state.rule_delivery?.['ses-codex-gc\u0000'] ?? {}
-      return (entry.replies ?? []).includes(input.request_id)
+      if (shown < 0) return null
+      const owedAt = after.findIndex((l) => l.url === '/context/owed')
+      assert.ok(owedAt < 0 || shown < owedAt, JSON.stringify(after))
+      return after[shown].body
     }
     // By the request id the updated input carries, no call id.
-    assert.ok(settleOf('call-a', () => ({})))
+    assert.deepEqual(await shownFor('call-a', () => ({})), {
+      request_id: 'reply:call-a',
+      reply_sha256: sha,
+      shown_max_chars: 40000
+    })
     // By the call id, when the host reports the original input.
     assert.ok(
-      settleOf('call-b', (_input, call) => ({
+      await shownFor('call-b', (_input, call) => ({
         tool_use_id: call,
         tool_input: { id: 'task-1', namespace: 'gc' }
       }))
     )
-    // Never: an error-shaped result, a failure event, an over-long reply.
-    assert.ok(
-      !settleOf('call-c', () => ({ tool_response: { ...ok, isError: true } }))
+    // Never: an error-shaped result or a failure event.
+    assert.equal(
+      await shownFor('call-c', () => ({ tool_response: { ...ok, isError: true } })),
+      null
     )
-    assert.ok(
-      !settleOf('call-d', () => ({ hook_event_name: 'PostToolUseFailure' }))
+    assert.equal(
+      await shownFor('call-d', () => ({ hook_event_name: 'PostToolUseFailure' })),
+      null
     )
-    const long = JSON.stringify({ id: 't', pad: 'x'.repeat(50_000) })
-    assert.ok(
-      !settleOf('call-e', () => ({
-        tool_response: { content: [{ type: 'text', text: long }] }
-      }))
+    const state = JSON.parse(
+      readFileSync(join(root, '.NeuroStrata', 'active_session.json'), 'utf8')
     )
+    for (const gone of ['reply_requests', 'rule_delivery'])
+      assert.equal(state[gone], undefined, gone)
   } finally {
+    server.closeAllConnections?.()
+    server.close()
     resetModuleState()
     rmSync(root, { recursive: true, force: true })
   }
