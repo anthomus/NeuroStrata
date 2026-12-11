@@ -2267,32 +2267,64 @@ impl HolderMark {
     }
 }
 
-impl Drop for HolderMark {
-    fn drop(&mut self) {
-        let released = {
-            let mut slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
-            if slot.as_ref().is_some_and(|h| h.token == self.token) {
-                slot.take()
-            } else {
-                None
-            }
-        };
-        if let Some(holder) = released {
-            let held = holder.since.elapsed();
-            if held > LONG_TURN_WARN {
-                tracing::warn!("long store turn: {}", holder.describe_full());
-            }
+impl HolderMark {
+    /// Clears the slot if it still names this mark and returns what it held.
+    /// Later calls (and the drop) do nothing: tokens start at 1, so 0 means
+    /// already released.
+    fn release(&mut self) -> Option<TurnHolder> {
+        let token = std::mem::take(&mut self.token);
+        if token == 0 {
+            return None;
+        }
+        let mut slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.as_ref().is_some_and(|h| h.token == token) {
+            slot.take()
+        } else {
+            None
         }
     }
 }
 
-/// The store turn plus its holder mark. Fields drop in declaration order, so
-/// the mark clears the slot before the next waiter can take the turn. The
-/// pair travels together into the blocking task, so a caller that stops
-/// waiting cannot clear the slot while its statement still runs.
+fn warn_if_long_turn(released: Option<TurnHolder>) {
+    if let Some(holder) = released {
+        if holder.since.elapsed() > LONG_TURN_WARN {
+            tracing::warn!("long store turn: {}", holder.describe_full());
+        }
+    }
+}
+
+impl Drop for HolderMark {
+    fn drop(&mut self) {
+        warn_if_long_turn(self.release());
+    }
+}
+
+/// The store turn plus its holder mark. The pair travels together into the
+/// blocking task, so a caller that stops waiting cannot clear the slot while
+/// its statement still runs.
 struct StoreTurn {
-    _mark: HolderMark,
-    _guard: tokio::sync::OwnedMutexGuard<()>,
+    mark: HolderMark,
+    guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+impl StoreTurn {
+    fn new(mark: HolderMark, guard: tokio::sync::OwnedMutexGuard<()>) -> Self {
+        Self {
+            mark,
+            guard: Some(guard),
+        }
+    }
+}
+
+impl Drop for StoreTurn {
+    /// The slot is cleared before the turn is released, so the next holder's
+    /// mark is never overwritten; the long-turn warning is written after the
+    /// release, so a slow log sink does not hold the turn.
+    fn drop(&mut self) {
+        let released = self.mark.release();
+        drop(self.guard.take());
+        warn_if_long_turn(released);
+    }
 }
 
 /// Puts the current holder into a [`StoreBusy`] that `viewer` gave up with
@@ -8650,10 +8682,10 @@ impl LadybugStore {
                 return Err(err);
             }
         };
-        let mut turn = StoreTurn {
-            _mark: HolderMark::claim(&self.turn_holder, what, site, caller.clone()),
-            _guard: guard,
-        };
+        let mut turn = StoreTurn::new(
+            HolderMark::claim(&self.turn_holder, what, site, caller.clone()),
+            guard,
+        );
         write_generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 
         // MEDIUM 4822961524: pass the *remaining* time from the execution
@@ -8878,10 +8910,10 @@ impl LadybugStore {
         let holder_caller = caller.clone();
         let mut outcome = bounded(what, budget, false, async move {
             let guard = write_lock.lock_owned().await;
-            Ok(StoreTurn {
-                _mark: HolderMark::claim(&turn_holder, what, site, holder_caller),
-                _guard: guard,
-            })
+            Ok(StoreTurn::new(
+                HolderMark::claim(&turn_holder, what, site, holder_caller),
+                guard,
+            ))
         })
         .await;
         if let Err(err) = outcome.as_mut() {
@@ -52881,6 +52913,42 @@ mod turn_holder_tests {
         );
     }
 
+    /// The slot clears before the turn is released, but the long-turn line
+    /// is written after it, so a slow log sink never holds the turn.
+    #[test]
+    fn a_long_turn_is_logged_after_the_turn_is_released() {
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        let slot = slot();
+        let guard = Arc::clone(&lock)
+            .try_lock_owned()
+            .expect("the turn is free");
+        let turn = StoreTurn::new(
+            HolderMark::claim(&slot, "a long write", std::panic::Location::caller(), None),
+            guard,
+        );
+        {
+            let mut held = slot.lock().unwrap();
+            let holder = held.as_mut().expect("held");
+            holder.since = std::time::Instant::now()
+                .checked_sub(LONG_TURN_WARN + Duration::from_secs(1))
+                .expect("the clock is past three seconds");
+        }
+        let turn_free_when_logged = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (seen, probe) = (Arc::clone(&turn_free_when_logged), Arc::clone(&lock));
+        let dispatch = tracing::Dispatch::new(
+            tracing_subscriber::fmt()
+                .with_writer(move || {
+                    seen.lock().unwrap().push(probe.try_lock().is_ok());
+                    std::io::sink()
+                })
+                .with_max_level(tracing::Level::WARN)
+                .finish(),
+        );
+        tracing::dispatcher::with_default(&dispatch, || drop(turn));
+        assert_eq!(*turn_free_when_logged.lock().unwrap(), vec![true]);
+        assert!(read_holder(&slot).is_none());
+    }
+
     #[test]
     fn a_short_turn_is_not_logged() {
         let slot = slot();
@@ -53110,7 +53178,7 @@ mod turn_holder_tests {
             );
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        // The mark drops just before the turn guard, so the turn follows shortly.
+        // The slot clears just before the turn guard drops, so the turn follows shortly.
         while Arc::clone(&store.write_lock).try_lock_owned().is_err() {
             assert!(
                 std::time::Instant::now() < deadline,
