@@ -632,14 +632,6 @@ const CLAUDE_FILE_TOOLS_MATCHER: &str = "Read|Write|Edit|MultiEdit|Bash|Task";
 /// 0.170: `McpHandler::hook_tool_name_for`, which also accepts an
 /// `updatedInput` rewrite of MCP arguments).
 const SESSION_SCOPE_MATCHER: &str = "mcp__.*__neurostrata_(task_claim|task_create|task_get|task_update|task_complete|get_snapshot|memories_for_file|related|search_memory|sparql_query|retrieve_context|get_memory|get_neighborhood)";
-/// The NeuroStrata MCP tools whose replies a Claude Code PostToolUse
-/// confirms: what a claim, create, get or snapshot reply sends counts as
-/// delivered only once its PostToolUse saw a successful result
-/// (`settleToolReply` in plugins/core/index.ts, `DELIVERY_SCOPED_TOOLS`
-/// there). Without this entry the reply is never confirmed, so its rules go
-/// out again on the next one.
-const REPLY_CONFIRM_MATCHER: &str =
-    "mcp__.*__neurostrata_(task_claim|task_create|task_get|get_snapshot)";
 /// The session-scope matchers older installers wrote: before task_update was
 /// in it, before every stamped tool was, and before task_create and task_get
 /// were stamped.
@@ -3172,17 +3164,7 @@ fn wire_harness_config(
                                     h_obj,
                                     "PostToolUse",
                                     Some(CLAUDE_PRE_TOOL_USE_MATCHER),
-                                    |m| m != Some(REPLY_CONFIRM_MATCHER),
-                                    &cmd,
-                                    &runs,
-                                );
-                                // A claim, create, get or snapshot reply counts
-                                // as delivered once its PostToolUse saw it.
-                                ensure_claude_hook(
-                                    h_obj,
-                                    "PostToolUse",
-                                    Some(REPLY_CONFIRM_MATCHER),
-                                    |m| m == Some(REPLY_CONFIRM_MATCHER),
+                                    |_| true,
                                     &cmd,
                                     &runs,
                                 );
@@ -4823,11 +4805,6 @@ mod tests {
         })
     }
 
-    /// The hook entries a Claude Code install writes, the PostToolUse that
-    /// confirms a claim, create, get or snapshot reply
-    /// (`REPLY_CONFIRM_MATCHER`) included.
-    const CLAUDE_HOOK_COUNT: usize = 8;
-
     fn hook_commands(cfg: &Path) -> Vec<String> {
         let doc: Value =
             serde_json::from_str(&std::fs::read_to_string(cfg).expect("read settings"))
@@ -4892,7 +4869,7 @@ mod tests {
             .expect("cli_hook_runner");
         let want = format!("node \"{abs_runner}\"");
         let commands = hook_commands(&cfg);
-        assert_eq!(commands.len(), CLAUDE_HOOK_COUNT, "{commands:?}");
+        assert_eq!(commands.len(), 7, "{commands:?}");
         assert!(
             commands.iter().all(|c| *c == want),
             "missing runner not repaired: {commands:?}"
@@ -4924,7 +4901,7 @@ mod tests {
             json!({"id": "neurostrata-claude", "namespace": "example-project"})
         );
         let commands = hook_commands(&tmp.path().join(".claude/settings.local.json"));
-        assert_eq!(commands.len(), CLAUDE_HOOK_COUNT, "{commands:?}");
+        assert_eq!(commands.len(), 7, "{commands:?}");
         let want = format!("node \"{abs_runner}\"");
         assert!(commands.iter().all(|c| *c == want), "{commands:?}");
         assert_eq!(
@@ -4973,7 +4950,7 @@ mod tests {
         assert_eq!(claude_config(&dir)["namespace"], "example-project");
         let want = format!("node \"{abs_runner}\"");
         let commands = hook_commands(&cfg);
-        assert_eq!(commands.len(), CLAUDE_HOOK_COUNT, "{commands:?}");
+        assert_eq!(commands.len(), 7, "{commands:?}");
         assert!(commands.iter().all(|c| *c == want), "{commands:?}");
     }
 
@@ -5025,7 +5002,7 @@ mod tests {
             .as_str()
             .unwrap();
         let commands = hook_commands(&cfg);
-        assert_eq!(commands.len(), CLAUDE_HOOK_COUNT, "{commands:?}");
+        assert_eq!(commands.len(), 7, "{commands:?}");
         assert!(
             commands
                 .iter()
@@ -5061,7 +5038,7 @@ mod tests {
             .as_str()
             .unwrap();
         let commands = hook_commands(&cfg);
-        assert_eq!(commands.len(), CLAUDE_HOOK_COUNT, "{commands:?}");
+        assert_eq!(commands.len(), 7, "{commands:?}");
         assert!(
             commands
                 .iter()
@@ -5290,7 +5267,7 @@ mod tests {
         );
         let want = format!("node \"{abs_runner}\"");
         let commands = hook_commands(&cfg);
-        assert_eq!(commands.len(), CLAUDE_HOOK_COUNT, "{commands:?}");
+        assert_eq!(commands.len(), 7, "{commands:?}");
         assert!(
             commands.iter().all(|c| *c == want),
             "own verbatim runner not repaired: {commands:?}"
@@ -5337,7 +5314,7 @@ mod tests {
         );
         let want = format!("node \"{abs_runner}\"");
         let commands = hook_commands(&cfg);
-        assert_eq!(commands.len(), CLAUDE_HOOK_COUNT, "{commands:?}");
+        assert_eq!(commands.len(), 7, "{commands:?}");
         assert!(
             commands.iter().all(|c| *c == want),
             "own runner in other case not repaired: {commands:?}"
@@ -7264,53 +7241,29 @@ export default {};
     /// The runner rewrites exactly the calls the core plugin stamps with the
     /// session id: the installed matcher names every tool in
     /// `SESSION_STAMPED_TOOLS` (plugins/core/index.ts) and no other.
-    /// The tools of a `const <name> = [...]` list in plugins/core/index.ts,
-    /// without their `neurostrata_` prefix.
-    fn core_tool_list(name: &str) -> Vec<String> {
+    #[test]
+    fn the_session_scope_matcher_lists_every_stamped_tool() {
         let core = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("plugins/core/index.ts");
         let src = std::fs::read_to_string(&core).expect("plugins/core/index.ts");
         let decl = src
-            .find(&format!("const {name} = ["))
-            .unwrap_or_else(|| panic!("{name} in plugins/core/index.ts"));
+            .find("const SESSION_STAMPED_TOOLS = [")
+            .expect("SESSION_STAMPED_TOOLS in plugins/core/index.ts");
         let rest = &src[decl..];
         let open = rest.find('[').expect("array start") + 1;
         let close = open + rest[open..].find(']').expect("array end");
-        rest[open..close]
+        let stamped: Vec<&str> = rest[open..close]
             .split(',')
             .map(|item| item.trim().trim_matches(|c| c == '\'' || c == '"'))
             .filter(|item| !item.is_empty())
-            .map(|item| item.strip_prefix("neurostrata_").expect(item).to_string())
-            .collect()
-    }
-
-    /// The tools a `mcp__.*__neurostrata_(a|b)` matcher names.
-    fn matcher_tools(matcher: &str) -> Vec<String> {
-        matcher
+            .map(|item| item.strip_prefix("neurostrata_").expect(item))
+            .collect();
+        let listed: Vec<&str> = SESSION_SCOPE_MATCHER
             .strip_prefix("mcp__.*__neurostrata_(")
             .and_then(|s| s.strip_suffix(')'))
             .expect("matcher shape")
             .split('|')
-            .map(String::from)
-            .collect()
-    }
-
-    /// A task reply is confirmed by its PostToolUse exactly when the core
-    /// plugin names it with a request id: the Claude Code PostToolUse
-    /// matcher names every tool in `DELIVERY_SCOPED_TOOLS` and no other.
-    #[test]
-    fn the_reply_confirm_matcher_lists_every_delivery_scoped_tool() {
-        assert_eq!(
-            matcher_tools(REPLY_CONFIRM_MATCHER),
-            core_tool_list("DELIVERY_SCOPED_TOOLS")
-        );
-    }
-
-    #[test]
-    fn the_session_scope_matcher_lists_every_stamped_tool() {
-        assert_eq!(
-            matcher_tools(SESSION_SCOPE_MATCHER),
-            core_tool_list("SESSION_STAMPED_TOOLS")
-        );
+            .collect();
+        assert_eq!(listed, stamped);
         let matcher = regex::Regex::new(SESSION_SCOPE_MATCHER).unwrap();
         for other in ["add_memory", "task_list", "append_log"] {
             let name = format!("mcp__neurostrata__neurostrata_{other}");
@@ -7608,14 +7561,11 @@ export default {};
             );
             assert_eq!(doc["permissions"]["allow"], json!(["Read"]));
             let post = doc["hooks"]["PostToolUse"].as_array().unwrap();
-            assert_eq!(post.len(), 3);
+            assert_eq!(post.len(), 2);
             assert_eq!(post[0], foreign);
             assert_eq!(post[1]["matcher"], json!(CLAUDE_PRE_TOOL_USE_MATCHER));
             assert_eq!(post[1]["hooks"][0]["command"], json!(command));
-            // Task replies are confirmed by their own PostToolUse.
-            assert_eq!(post[2]["matcher"], json!(REPLY_CONFIRM_MATCHER));
-            assert_eq!(post[2]["hooks"][0]["command"], json!(command));
-            assert_eq!(command_count(&doc, "PostToolUse", &command), 2);
+            assert_eq!(command_count(&doc, "PostToolUse", &command), 1);
             assert_eq!(
                 report["installed_plugins"][0]["config_wired"],
                 json!(path.to_string_lossy())
