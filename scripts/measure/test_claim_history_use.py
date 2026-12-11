@@ -122,6 +122,22 @@ class ClaimHistoryUse(unittest.TestCase):
                           self.tool("Bash", {"command": "for f in " + tid + "; do cat $f.jsonl; done"})])
         self.assertEqual(s["used"], 0)
 
+    def test_an_id_on_its_own_line_is_use_even_if_another_line_names_a_jsonl(self):
+        tid = "8cdcc034-f877-4363-9e7f-52ca78a244e3"
+        cmd = "git log --grep " + tid + "\ncat notes.jsonl"
+        s = self.measure([call("1"), result("1", reply(past(tid))),
+                          self.tool("Bash", {"command": cmd})])
+        self.assertEqual(s["used"], 1)
+
+    def test_parent_sidechain_events_are_skipped(self):
+        side = says("It was held by " + PAST)
+        side["isSidechain"] = True
+        s = self.measure([call("1"), result("1", reply(past(PAST))), side])
+        self.assertEqual((s["with history"], s["used"]), (1, 0))
+
+    def test_plain_strips_terminal_control_characters(self):
+        self.assertEqual(ch.plain("a\x1b]0;x\x07b"), "a]0;xb")
+
     def test_repeated_identical_history_counts_once(self):
         s = self.measure([call("1"), result("1", reply(past(PAST))),
                           call("2"), result("2", reply(past(PAST))),

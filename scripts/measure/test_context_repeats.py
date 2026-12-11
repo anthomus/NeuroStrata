@@ -152,5 +152,40 @@ class WindowTimes(unittest.TestCase):
         self.assertEqual(r["count"]["hook PostToolUse"], 2)
 
 
+class Findings(unittest.TestCase):
+    def write(self, lines):
+        fd, path = tempfile.mkstemp(suffix=".jsonl")
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write("\n".join(lines) + "\n")
+        self.addCleanup(os.remove, path)
+        return path
+
+    def test_a_partly_written_line_is_skipped(self):
+        path = self.write([json.dumps(hook("2026-12-10T10:00:00Z", RULE)), '{"type": "att'])
+        r = cr.run("2026-12-10T00:00:00Z", "2026-12-11T00:00:00Z", [path])
+        self.assertEqual(r["count"]["hook PostToolUse"], 1)
+
+    def test_growth_restarts_after_a_compaction(self):
+        def api(ts, mid, size):
+            return json.dumps({"type": "assistant", "timestamp": ts, "message": {
+                "id": mid, "content": [], "usage": {"input_tokens": size}}})
+        path = self.write([
+            api("2026-12-10T10:00:00Z", "a", 100000),
+            json.dumps({"type": "system", "subtype": "compact_boundary",
+                        "timestamp": "2026-12-10T10:01:00Z"}),
+            api("2026-12-10T10:02:00Z", "b", 70000),
+            api("2026-12-10T10:03:00Z", "c", 71000),
+        ])
+        r = cr.run("2026-12-10T00:00:00Z", "2026-12-11T00:00:00Z", [path])
+        # without the reset, 70,000 would count as growth of -30,000
+        self.assertEqual(r["growth"], [1000])
+
+    def test_render_strips_terminal_control_characters(self):
+        path = self.write([json.dumps(hook("2026-12-10T10:00:00Z", RULE + "\x1b[2J")),
+                           json.dumps(hook("2026-12-10T10:01:00Z", RULE + "\x1b[2J"))])
+        r = cr.run("2026-12-10T00:00:00Z", "2026-12-11T00:00:00Z", [path])
+        self.assertNotIn("\x1b", cr.render(r))
+
+
 if __name__ == "__main__":
     unittest.main()

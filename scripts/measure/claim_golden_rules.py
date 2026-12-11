@@ -10,9 +10,11 @@ Usage: python -I scripts/measure/claim_golden_rules.py <projects-dir> [name-filt
 Read-only. Walks the *.jsonl transcripts of every project folder whose name
 contains name-filter (default "neurostrata"), subagent transcripts included.
 A rule counts as already received when its id appeared earlier in the same
-transcript in hook text, a get_snapshot reply, an earlier claim/create reply,
-or a prompt the agent was given, since the last compaction. Each reply lands
-in one row: all ids via hooks, all via hooks or snapshot, or missing, split by
+transcript in hook text, a get_snapshot reply (also one in the same message),
+an earlier claim/create reply, or a prompt the agent was given, since the last
+compaction. Only replies that list Golden Rules are counted. Claude Code
+starts a new transcript file on /clear, so a file never spans one. Each reply lands
+in one row: all ids via hooks, all via hooks or other earlier text, or missing, split by
 where the session stood (subagent, after compact, no SessionStart hook, main
 session with SessionStart). Up to three examples per missing kind are printed.
 """
@@ -54,8 +56,30 @@ def golden_ids(reply_text):
     return ids
 
 
+VIA_HOOK = "all via hook"
+VIA_EARLIER = "all via hook, snapshot, prompt or claim"
+CONTROL = dict.fromkeys(i for i in range(32) if i not in (9, 10))
+CONTROL.update({127: None})
+
+
+def plain(text):
+    """Transcript text without terminal control characters."""
+    return str(text).translate(CONTROL)
+
+
+def is_boundary(d):
+    """A compaction: the context the session had is gone."""
+    return bool(d.get("isCompactSummary")) or (
+        d.get("type") == "system" and d.get("subtype") == "compact_boundary")
+
+
+def received(rule_id, texts):
+    # Substring, not a UUID scan: rule ids need not be UUID-shaped.
+    return any(rule_id in t for t in texts)
+
+
 def scan(path, stats, examples):
-    seen_hook, seen_snap = set(), set()
+    hook_texts, other_texts = [], []
     names = {}
     had_session_start = False
     compacted = False
@@ -63,63 +87,69 @@ def scan(path, stats, examples):
     for line in path.open(encoding="utf-8", errors="replace"):
         try:
             d = json.loads(line)
-        except Exception:
+        except ValueError:
             continue
-        t = d.get("type")
-        if t == "system" and d.get("subtype") == "compact_boundary":
+        if not isinstance(d, dict):
+            continue
+        # A parent transcript's sidechain events belong to a subagent.
+        if d.get("isSidechain") and not subagent:
+            continue
+        if is_boundary(d):
             compacted = True
-            seen_hook.clear()
-            seen_snap.clear()
+            hook_texts.clear()
+            other_texts.clear()
+        t = d.get("type")
         att = d.get("attachment") or {}
         if t == "attachment" and att.get("type") in ("hook_additional_context", "hook_success"):
             if att.get("hookEvent") == "SessionStart":
                 had_session_start = True
-            seen_hook.update(UUID.findall(json.dumps(att)))
+            hook_texts.append(json.dumps(att))
             continue
         msg = d.get("message") or {}
         content = msg.get("content")
         if t == "user" and msg.get("role") == "user":
             # A prompt the agent was given (a pasted subagent_prompt_injection).
-            prompt = content if isinstance(content, str) else "".join(
-                c.get("text", "") for c in content or [] if isinstance(c, dict) and c.get("type") == "text"
-            )
-            seen_prompt = UUID.findall(prompt)
-            seen_snap.update(seen_prompt)
+            other_texts.append(content if isinstance(content, str) else "".join(
+                c.get("text", "") for c in content or []
+                if isinstance(c, dict) and c.get("type") == "text"))
         if not isinstance(content, list):
             continue
+        results = []
         for c in content:
             if not isinstance(c, dict):
                 continue
             if c.get("type") == "tool_use":
                 names[c.get("id")] = c.get("name", "")
             elif c.get("type") == "tool_result":
-                name = names.get(c.get("tool_use_id"), "")
-                body = text_of(c.get("content"))
-                if name.endswith("get_snapshot"):
-                    seen_snap.update(UUID.findall(body))
-                elif name.endswith(("task_claim", "task_create")):
-                    ids = golden_ids(body)
-                    if not ids:
-                        continue
-                    stats["replies"] += 1
-                    if ids <= seen_hook:
-                        stats["all via hook"] += 1
-                    elif ids <= seen_hook | seen_snap:
-                        stats["all via hook or snapshot"] += 1
-                    else:
-                        kind = (
-                            "subagent" if subagent
-                            else "after compact" if compacted
-                            else "no SessionStart hook" if not had_session_start
-                            else "main session with SessionStart"
-                        )
-                        stats["missing: " + kind] += 1
-                        if len(examples[kind]) < 3:
-                            missing = ids - seen_hook - seen_snap
-                            examples[kind].append(f"{path.name} {name.split('__')[-1]} missing {len(missing)}/{len(ids)}")
-                # rules a claim reply itself delivered count as seen later
-                if name.endswith(("task_claim", "task_create")):
-                    seen_snap.update(golden_ids(body) or ())
+                results.append((names.get(c.get("tool_use_id"), ""), text_of(c.get("content"))))
+        # Results of one message land together: a snapshot beside a claim
+        # reply is in the context with it, whatever their order.
+        other_texts.extend(body for name, body in results if name.endswith("get_snapshot"))
+        for name, body in results:
+            if not name.endswith(("task_claim", "task_create")):
+                continue
+            ids = golden_ids(body)
+            if ids:
+                stats["replies"] += 1
+                if all(received(i, hook_texts) for i in ids):
+                    stats[VIA_HOOK] += 1
+                elif all(received(i, hook_texts) or received(i, other_texts) for i in ids):
+                    stats[VIA_EARLIER] += 1
+                else:
+                    kind = (
+                        "subagent" if subagent
+                        else "after compact" if compacted
+                        else "no SessionStart hook" if not had_session_start
+                        else "main session with SessionStart"
+                    )
+                    stats["missing: " + kind] += 1
+                    if len(examples[kind]) < 3:
+                        missing = {i for i in ids
+                                   if not received(i, hook_texts) and not received(i, other_texts)}
+                        examples[kind].append(
+                            f"{path.name} {name.split('__')[-1]} missing {len(missing)}/{len(ids)}")
+            # rules a claim reply itself delivered count as received later
+            other_texts.append(body)
 
 
 def run(root, flt="neurostrata"):
@@ -143,7 +173,7 @@ def main(argv):
     for k, ex in examples.items():
         print(f"\n{k}:")
         for e in ex:
-            print("  ", e)
+            print("  ", plain(e))
     return 0
 
 

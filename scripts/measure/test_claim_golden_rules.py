@@ -45,7 +45,7 @@ class ClaimGoldenRules(unittest.TestCase):
                                *claim("t1", [RULE_A, RULE_B])])
         stats, _ = cg.run(self.root.name)
         self.assertEqual(stats["replies"], 1)
-        self.assertEqual(stats["all via hook"], 1)
+        self.assertEqual(stats[cg.VIA_HOOK], 1)
 
     def test_a_compaction_forgets_what_the_hook_sent(self):
         self.write("a.jsonl", [hook("SessionStart", RULE_A),
@@ -61,7 +61,7 @@ class ClaimGoldenRules(unittest.TestCase):
         stats, _ = cg.run(self.root.name)
         self.assertEqual(stats["replies"], 2)
         self.assertEqual(stats["missing: main session with SessionStart"], 1)
-        self.assertEqual(stats["all via hook or snapshot"], 1)
+        self.assertEqual(stats[cg.VIA_EARLIER], 1)
 
     def test_folders_outside_the_filter_are_skipped(self):
         other = os.path.join(self.root.name, "C--src-other")
@@ -70,6 +70,45 @@ class ClaimGoldenRules(unittest.TestCase):
             fh.write("\n".join(json.dumps(e) for e in claim("t1", [RULE_A])) + "\n")
         stats, _ = cg.run(self.root.name)
         self.assertEqual(stats["replies"], 0)
+
+    def test_a_compact_summary_also_forgets(self):
+        self.write("a.jsonl", [hook("SessionStart", RULE_A),
+                               {"type": "user", "isCompactSummary": True,
+                                "message": {"role": "user", "content": "summary"}},
+                               *claim("t1", [RULE_A])])
+        stats, _ = cg.run(self.root.name)
+        self.assertEqual(stats["missing: after compact"], 1)
+
+    def test_rule_ids_need_not_be_uuids(self):
+        rid = "rule-honest-status-lines"
+        self.write("a.jsonl", [hook("SessionStart", rid), *claim("t1", [rid])])
+        stats, _ = cg.run(self.root.name)
+        self.assertEqual(stats[cg.VIA_HOOK], 1)
+
+    def test_a_snapshot_in_the_same_message_counts_whatever_its_order(self):
+        use, res = claim("t1", [RULE_A])
+        use["message"]["content"].append(
+            {"type": "tool_use", "id": "s1", "name": "mcp__neurostrata__neurostrata_get_snapshot"})
+        res["message"]["content"].append(
+            {"type": "tool_result", "tool_use_id": "s1", "content": RULE_A})
+        self.write("a.jsonl", [hook("SessionStart", "none"), use, res])
+        stats, _ = cg.run(self.root.name)
+        self.assertEqual(stats[cg.VIA_EARLIER], 1)
+
+    def test_parent_sidechain_events_are_skipped(self):
+        side = hook("SessionStart", RULE_A)
+        side["isSidechain"] = True
+        self.write("a.jsonl", [side, *claim("t1", [RULE_A])])
+        stats, _ = cg.run(self.root.name)
+        self.assertEqual(stats["missing: no SessionStart hook"], 1)
+
+    def test_malformed_lines_are_skipped(self):
+        path = os.path.join(self.proj, "a.jsonl")
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(hook("SessionStart", RULE_A)) + "\n{\"type\": \"us\n")
+            fh.write("\n".join(json.dumps(e) for e in claim("t1", [RULE_A])) + "\n")
+        stats, _ = cg.run(self.root.name)
+        self.assertEqual(stats[cg.VIA_HOOK], 1)
 
 
 if __name__ == "__main__":

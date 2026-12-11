@@ -110,7 +110,12 @@ def analyze(since, until, paths):
             for line in fh:
                 if not line.strip():
                     continue
-                e = json.loads(line)
+                try:
+                    e = json.loads(line)
+                except ValueError:
+                    continue  # a partly written last line of a live session
+                if not isinstance(e, dict):
+                    continue
                 dt = _parse(e.get("timestamp") or "")
                 if e.get("isSidechain"):
                     continue
@@ -118,6 +123,7 @@ def analyze(since, until, paths):
                     continue
                 if _is_boundary(e):
                     seen = set()
+                    prev = None  # growth restarts from the compacted size
                 if dt is None or dt < since:
                     # Text the session already holds when the window starts:
                     # a repeat of it inside the window is a repeat, but it is
@@ -182,6 +188,15 @@ def run(since, until, paths):
     return analyze(since, until, paths)
 
 
+CONTROL = dict.fromkeys(i for i in range(32) if i not in (9, 10))
+CONTROL[127] = None
+
+
+def plain(text):
+    """Transcript text without terminal control characters."""
+    return str(text).translate(CONTROL)
+
+
 def render(r):
     total, rep, count = r["total"], r["rep"], r["count"]
     T = sum(total.values())
@@ -202,12 +217,12 @@ def render(r):
     out.append(f'{"surface":<26}{"n":>6}{"tokens":>10}{"repeat":>9}{"rep%":>6}'
                f'{"tok/n":>8}{"tok/call":>10}')
     for s, v in sorted(total.items(), key=lambda x: -x[1])[:14]:
-        out.append(f'{s:<26}{count[s]:>6}{v/CPT:>10,.0f}{rep[s]/CPT:>9,.0f}'
+        out.append(f'{plain(s):<26}{count[s]:>6}{v/CPT:>10,.0f}{rep[s]/CPT:>9,.0f}'
                    f'{100*rep[s]/max(v,1):>5.0f}%{v/CPT/count[s]:>8,.0f}'
                    f'{v/CPT/max(tools,1):>10.1f}')
     out.append("top repeated lines (tokens):")
     for (s, k), v in r["top"].most_common(8):
-        out.append(f'  {v/CPT:>7,.0f}  {s:<18} {k}')
+        out.append(f'  {v/CPT:>7,.0f}  {plain(s):<18} {plain(k)}')
     return "\n".join(out)
 
 

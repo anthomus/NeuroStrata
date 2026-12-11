@@ -26,6 +26,15 @@ from pathlib import Path
 REPLY_TOOLS = ("task_get", "task_claim")
 
 
+CONTROL = dict.fromkeys(i for i in range(32) if i not in (9, 10))
+CONTROL[127] = None
+
+
+def plain(text):
+    """Transcript text without terminal control characters."""
+    return str(text).translate(CONTROL)
+
+
 def text_of(content):
     if isinstance(content, str):
         return content
@@ -76,6 +85,12 @@ JSONL_PATH = re.compile(r"[^\s\"'=]*\.jsonl")
 SHELL_TOOLS = ("Bash", "PowerShell")
 
 
+def _only_beside_jsonl(token, text):
+    """Every line of the command that names `token` also names a .jsonl."""
+    lines = [ln for ln in re.split(r"\\n|\n", text) if token in ln]
+    return bool(lines) and all(".jsonl" in ln for ln in lines)
+
+
 def uses_of(token, written_blocks, excluded=None):
     """Where an agent used `token`, ignoring transcript paths and file names."""
     found = []
@@ -86,8 +101,8 @@ def uses_of(token, written_blocks, excluded=None):
             text = text.replace("\\\\", "/")
             # A shell loop names transcripts by bare id and adds .jsonl later.
             # Only shell tools: an MCP call naming a transcript may still use it.
-            if (name in SHELL_TOOLS and ".jsonl" in text
-                    and UUID.fullmatch(token)):
+            if (name in SHELL_TOOLS and UUID.fullmatch(token)
+                    and _only_beside_jsonl(token, text)):
                 if excluded is not None:
                     excluded.append(token)
                 continue
@@ -109,6 +124,11 @@ def scan(path, stats, hits=None, excluded=None):
         try:
             d = json.loads(line)
         except ValueError:
+            continue
+        if not isinstance(d, dict):
+            continue
+        # A parent transcript's sidechain events belong to a subagent.
+        if d.get("isSidechain") and path.parent.name != "subagents":
             continue
         content = (d.get("message") or {}).get("content")
         if not isinstance(content, list):
@@ -189,11 +209,11 @@ def main(argv):
     stats = run(argv[1], argv[2] if len(argv) > 2 else "neurostrata", hits,
                 excluded)
     for transcript, reply_no, value in excluded:
-        print(f"EXCLUDED transcript={transcript} reply#{reply_no} "
-              f"value={value} (uuid beside .jsonl in a shell call)")
+        print(f"EXCLUDED transcript={plain(transcript)} reply#{reply_no} "
+              f"value={plain(value)} (uuid beside .jsonl in a shell call)")
     for transcript, reply_no, value, where in hits:
-        print(f"HIT transcript={transcript} reply#{reply_no} "
-              f"value={value} used_in={where}")
+        print(f"HIT transcript={plain(transcript)} reply#{reply_no} "
+              f"value={plain(value)} used_in={where}")
     print(render(stats))
     return 0
 
