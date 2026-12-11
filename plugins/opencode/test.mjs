@@ -1476,12 +1476,19 @@ test("an OpenCode subagent's task calls carry its top session as session_id and 
 test("an OpenCode child's compaction resets the scope its file touches and rules use", async () => {
   const calls = []
   const reports = []
+  let entryAtReset
   const server = http.createServer((req, res) => {
     let body = ''
     req.on('data', (c) => (body += c))
     req.on('end', () => {
       const rpc = body ? JSON.parse(body) : {}
-      if (req.url === '/session/event') reports.push(rpc)
+      if (req.url === '/session/event') {
+        reports.push(rpc)
+        // Whether the child's entry was still there when the reset arrived.
+        if (rpc.kind === 'compact')
+          entryAtReset = !!JSON.parse(readFileSync(sessionPath, 'utf8'))
+            .rule_delivery?.['ses_top\u0000ses_child']
+      }
       if (rpc.method === 'tools/call') calls.push(rpc.params)
       res.writeHead(200, { 'Content-Type': 'application/json' })
       res.end(
@@ -1550,6 +1557,7 @@ test("an OpenCode child's compaction resets the scope its file touches and rules
     assert.equal(compact?.agent_id, 'ses_child')
     const kept = JSON.parse(readFileSync(sessionPath, 'utf8')).rule_delivery
     assert.equal(kept['ses_top\u0000ses_child'], undefined, 'child forgotten')
+    assert.equal(entryAtReset, true, 'forgotten only after the daemon reset')
     assert.ok(kept['ses_top\u0000'], 'its top session keeps its entry')
     // The child's file touch is keyed as the scope that compaction reset.
     await before({

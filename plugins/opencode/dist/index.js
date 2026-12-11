@@ -4473,6 +4473,12 @@ function withRulesBlock(frame, block) {
         return frame;
     return frame.slice(0, at) + block + frame.slice(at);
 }
+/**
+ * How long a context whose daemon call got no answer skips the daemon on
+ * unchanged cycles, so a hung daemon does not cost every hook its timeout.
+ * The daemon's own rule cache lives as long (GOLDEN_RULES_TTL).
+ */
+export const OWED_RULES_RETRY_MS = 60 * 1000;
 const RULE_DELIVERY_KEY = 'rule_delivery';
 const RULE_DELIVERY_RESETS_KEY = 'rule_delivery_resets';
 const RULE_DELIVERY_MAX = 64;
@@ -4485,10 +4491,12 @@ function ruleDeliveries(current) {
     for (const [key, raw] of Object.entries(asRecord(current?.[RULE_DELIVERY_KEY]))) {
         const rec = asRecord(raw);
         const frameRules = asString(rec.frame_rules);
+        const noAnswerAt = typeof rec.no_answer_at === 'number' ? rec.no_answer_at : undefined;
         out[key] = {
             settle: stringList(rec.settle),
             confirmed: rec.confirmed === true,
             ...(frameRules ? { frameRules } : {}),
+            ...(noAnswerAt !== undefined ? { noAnswerAt } : {}),
             at: typeof rec.at === 'number' ? rec.at : 0
         };
     }
@@ -4514,6 +4522,7 @@ function storedRuleDeliveries(all) {
             settle: e.settle,
             confirmed: e.confirmed,
             ...(e.frameRules ? { frame_rules: e.frameRules } : {}),
+            ...(e.noAnswerAt !== undefined ? { no_answer_at: e.noAnswerAt } : {}),
             at: e.at
         }
     ]));
@@ -4560,10 +4569,14 @@ function writeRuleDelivery(scope, agentId, read, change) {
         if (change.shown)
             settle.push(change.shown);
         const frameRules = change.frameRules ?? all[key]?.frameRules;
+        const noAnswerAt = change.noAnswerAt === undefined
+            ? all[key]?.noAnswerAt
+            : (change.noAnswerAt ?? undefined);
         all[key] = {
             settle: settle.slice(-RULE_DELIVERY_SETTLE_MAX),
             confirmed: change.confirmed,
             ...(frameRules ? { frameRules } : {}),
+            ...(noAnswerAt !== undefined ? { noAnswerAt } : {}),
             at: Date.now()
         };
         return {
@@ -5740,9 +5753,10 @@ function joinHookText(text, append) {
         return text;
     return text ? `${text}\n${append}` : `${append}`;
 }
-/** One warning per session when its rule delivery cannot be stored. */
+/** One warning per hook process and session when its rule delivery cannot
+ *  be stored (nothing can persist a mark: the session file is what failed). */
 function warnRuleDelivery(scope) {
-    warnSessionFile(`ruleDelivery:${scope.projectRoot}:${scope.sessionId}`, `Golden Rule delivery for session ${scope.sessionId} could not be stored in ${sessionStatePath(scope.projectRoot)}; the frame carries its own rules when it changes.`);
+    warnSessionFile(`ruleDelivery:${scope.projectRoot}:${scope.sessionId}`, `Golden Rule delivery for session ${scope.sessionId} could not be stored in ${sessionStatePath(scope.projectRoot)}; changed cycles get the rules the daemon owes, unrecorded.`);
 }
 async function workingSetInjectionInner(scope, cycle, options) {
     const active = wsScope(scope);
@@ -5822,40 +5836,74 @@ async function workingSetInjectionInner(scope, cycle, options) {
                 : {})
         };
     }
-    const read = readRuleDelivery(active, agentId);
-    if (!read.stored) {
-        // Nothing can be stored: asking the daemon would record rules no later
-        // hook settles. The frame carries its own rules when it changes.
+    // The context's entry cannot be stored (the session file cannot be read
+    // or written). A request no later hook can settle would be sent again on
+    // every hook, so the daemon is asked without a request id: it records
+    // nothing and answers every rule owed. A changed cycle shows them (a
+    // resend, never a loss); without an answer, the frame's own.
+    const unstored = async () => {
         warnRuleDelivery(active);
-        return { text: cycle.changed ? fullText : '' };
-    }
+        if (!cycle.changed)
+            return { text: '' };
+        const answer = await fetchOwedRules(active, agentId, { settled: [] });
+        if (answer === null)
+            return { text: fullText };
+        return {
+            text: withRulesBlock(bareFrame(), deliveredRulesBlock(answer.rules).block)
+        };
+    };
+    let read = readRuleDelivery(active, agentId);
+    if (!read.stored)
+        return unstored();
     const marker = read.entry;
     if (!cycle.changed && marker.confirmed && marker.settle.length === 0)
         return { text: '' };
+    // A daemon that gave no answer lately is not asked on an unchanged cycle.
+    if (!cycle.changed &&
+        marker.noAnswerAt !== undefined &&
+        Date.now() - marker.noAnswerAt < OWED_RULES_RETRY_MS)
+        return { text: '' };
+    // The entry must be writable before a request is recorded: otherwise its
+    // rules would never be settled.
+    let probe = writeRuleDelivery(active, agentId, read, {
+        applied: [],
+        confirmed: marker.confirmed
+    });
+    if (probe === 'refused') {
+        read = readRuleDelivery(active, agentId);
+        if (!read.stored)
+            return unstored();
+        probe = writeRuleDelivery(active, agentId, read, {
+            applied: [],
+            confirmed: read.entry.confirmed
+        });
+    }
+    if (probe !== 'stored')
+        return unstored();
+    const settled = read.entry.settle;
     const bare = cycle.changed ? bareFrame() : '';
     const requestId = randomUUID();
-    const answer = await fetchOwedRules(active, agentId, {
-        requestId,
-        settled: marker.settle
-    });
+    const answer = await fetchOwedRules(active, agentId, { requestId, settled });
     if (answer === null) {
         // No answer (daemon away, older, a store error). The frame carries its
         // own rules to a context that has not got these rule lines (a fresh
         // subagent, a lost start, a changed rule), once; the context stays
-        // unconfirmed, so the next hook asks again.
-        if (marker.frameRules === frameRules)
-            return { text: bare };
+        // unconfirmed, so a later hook asks again.
+        const noAnswer = { applied: [], confirmed: false, noAnswerAt: Date.now() };
+        if (read.entry.frameRules === frameRules)
+            return { text: bare, commit: commitFor(read, noAnswer) };
         return {
             text: fullText,
-            commit: commitFor(read, { applied: [], confirmed: false, frameRules })
+            commit: commitFor(read, { ...noAnswer, frameRules })
         };
     }
     const shown = deliveredRulesBlock(answer.rules);
     const change = {
-        applied: marker.settle,
+        applied: settled,
         ...(answer.rules.length > 0 && shown.complete ? { shown: requestId } : {}),
         confirmed: answer.leftOut.length === 0 && shown.complete,
-        frameRules
+        frameRules,
+        noAnswerAt: null
     };
     const text = cycle.changed ? withRulesBlock(bare, shown.block) : shown.block;
     return { text, commit: commitFor(read, change) };
@@ -5874,7 +5922,7 @@ export async function fetchOwedRules(scope, agentId, request) {
         namespace: scope.namespace,
         session_id: scope.sessionId,
         ...(agentId ? { agent_id: agentId } : {}),
-        request_id: request.requestId,
+        ...(request.requestId ? { request_id: request.requestId } : {}),
         ...(request.settled.length > 0 ? { settled: request.settled } : {}),
         max_bytes: limits.rules_max_bytes,
         rule_max_bytes: limits.rule_max_bytes
@@ -8794,15 +8842,21 @@ export async function writeSessionHandoff(event, env = process.env) {
             });
         if (kind === 'end')
             startRulesToShow.delete(body.session_id);
-        // A compaction empties the context: what it was shown is gone. The start
-        // after it, or the next tool hook, gets the rules again.
-        if (kind === 'compact')
-            forgetRuleDeliveries(root, body.session_id);
         const transcript = asString(event.transcript_path ?? event.transcriptPath);
         const excerpt = lastAssistantExcerpt(transcript);
         if (excerpt)
             body.excerpt = excerpt;
-        return await mcpClient.sendSessionEvent(body, root, transcript);
+        try {
+            return await mcpClient.sendSessionEvent(body, root, transcript);
+        }
+        finally {
+            // A compaction empties the context: what it was shown is gone. Forget
+            // only once the daemon reset its scopes (or failed to): a hook in
+            // between that asked the daemon before its reset could otherwise mark
+            // the emptied context as having its rules.
+            if (kind === 'compact')
+                forgetRuleDeliveries(root, body.session_id);
+        }
     }
     catch {
         return undefined;
@@ -8836,10 +8890,6 @@ export async function reportSessionStart(event, env = process.env) {
             return undefined;
         body.request_id = randomUUID();
         Object.assign(body, hookRuleLimits());
-        // A start that empties the context: what its contexts were shown is
-        // gone, as the daemon starts their scopes over.
-        if (body.reason !== 'resume')
-            forgetRuleDeliveries(root, body.session_id);
         const replaced = findReplacedSession(event, env, readLifecycleState(root), root);
         if (replaced) {
             body.replaces = replaced.sessionId;
@@ -8853,7 +8903,17 @@ export async function reportSessionStart(event, env = process.env) {
                 folder: root,
                 at: Date.now()
             });
-        const result = await mcpClient.sendSessionEvent(body, root);
+        let result;
+        try {
+            result = await mcpClient.sendSessionEvent(body, root);
+        }
+        finally {
+            // A start that empties the context: what its contexts were shown is
+            // gone. Forget only once the daemon started their scopes over (or
+            // failed to), so no hook in between keeps a pre-reset entry.
+            if (body.reason !== 'resume')
+                forgetRuleDeliveries(root, body.session_id);
+        }
         if (result.ok && result.golden_rules)
             keepDeliveredRules(body, result);
         // The Claude pairing is kept until the daemon took the start, so a retry
@@ -8957,11 +9017,18 @@ export async function watchOpenCodeSessions(stream, folder) {
                 continue;
             sending = sending
                 .then(async () => {
-                // A compaction emptied the context (a child session's, the
-                // subagent scope alone): what it was shown is gone.
-                if (body.kind === 'compact')
-                    forgetRuleDeliveries(folder, body.session_id, body.agent_id);
-                const result = await client.sendSessionEvent(body, folder);
+                let result;
+                try {
+                    result = await client.sendSessionEvent(body, folder);
+                }
+                finally {
+                    // A compaction emptied the context (a child session's, the
+                    // subagent scope alone): what it was shown is gone. Forget only
+                    // after the daemon's reset, so no hook in between keeps a
+                    // pre-reset entry.
+                    if (body.kind === 'compact')
+                        forgetRuleDeliveries(folder, body.session_id, body.agent_id);
+                }
                 // After a compaction or an end the handoffs are history; a
                 // subagent's compaction leaves its top session's alone.
                 if (body.kind !== 'start' && !body.agent_id)

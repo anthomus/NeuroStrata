@@ -16,6 +16,7 @@ import {
   statSync,
   utimesSync,
   readdirSync,
+  chmodSync,
   realpathSync
 } from 'node:fs'
 import { tmpdir, homedir } from 'node:os'
@@ -11732,7 +11733,12 @@ describe('golden rules once per epoch: workingSetInjection', () => {
    * scopes over. `lose` answers that many owed calls with 503 after
    * recording them (a reply the plugin never gets).
    */
-  const owedDaemon = async ({ status = 200, rules = [R1, R2], lose = 0 } = {}) => {
+  const owedDaemon = async ({
+    status = 200,
+    rules = [R1, R2],
+    lose = 0,
+    onEvent
+  } = {}) => {
     let current = rules
     let hold = null
     const scopes = new Map()
@@ -11800,6 +11806,7 @@ describe('golden rules once per epoch: workingSetInjection', () => {
           res.end(JSON.stringify(value))
         }
         if (req.url === '/session/event') {
+          onEvent?.(b)
           if (b.kind === 'compact' || (b.kind === 'start' && b.reason !== 'resume'))
             reset(b.session_id)
           return reply(200, {
@@ -12254,31 +12261,40 @@ describe('golden rules once per epoch: workingSetInjection', () => {
     }
   })
 
-  it('golden: with no daemon answer a context gets the frame rules once and stays unconfirmed', async () => {
+  it('golden: with no daemon answer a context gets the frame rules once, stays unconfirmed and backs off', async () => {
     const { root, scope } = setup('ns-gr-nodaemon-')
     const d = await owedDaemon({ status: 503 })
-    const sub = () =>
-      mod.workingSetInjection(scope, { changed: false }, {
+    let mod
+    const sub = (changed = false) =>
+      mod.workingSetInjection(scope, { changed }, {
         subagent: true,
         agentId: 'agent-7'
       })
-    let mod
     try {
       await withDaemon(root, d)
       mod = await import('./dist/index.js')
       assert.match(await sub(), /always claim first/)
-      // Not again while the daemon is away, but each hook asks it.
-      assert.equal(await sub(), '')
-      assert.equal(d.calls.length, 2)
       const entry = sessionFile(root).rule_delivery[`${scope.sessionId}\u0000agent-7`]
       assert.equal(entry.confirmed, false)
-      // The daemon is back: the context gets what it is owed.
+      assert.equal(typeof entry.no_answer_at, 'number')
+      // Backed off: an unchanged cycle does not wait on the daemon again.
+      assert.equal(await sub(), '')
+      assert.equal(d.calls.length, 1)
+      // A changed cycle still asks; the frame's rules are not sent twice.
+      assert.ok(!(await sub(true)).includes('always claim first'))
+      assert.equal(d.calls.length, 2)
+      // The daemon is back: the next changed cycle gets what it is owed, and
+      // the back-off ends.
       d.setStatus(200)
-      const owed = await sub()
-      assert.match(owed, /Rule one: always claim first/)
+      assert.match(await sub(true), /Rule one: always claim first/)
+      assert.equal(
+        sessionFile(root).rule_delivery[`${scope.sessionId}\u0000agent-7`]
+          .no_answer_at,
+        undefined
+      )
       assert.equal(await sub(), '')
       // Away again, and a rule line in the frame changed: the frame's rules
-      // go out again.
+      // go out again, once.
       d.setStatus(503)
       const file = sessionFile(root)
       file.golden_rules = ['always claim first, reworded']
@@ -12286,18 +12302,8 @@ describe('golden rules once per epoch: workingSetInjection', () => {
         join(root, '.NeuroStrata', 'active_session.json'),
         JSON.stringify(file)
       )
-      const changed = await mod.workingSetInjection(scope, { changed: true }, {
-        subagent: true,
-        agentId: 'agent-7'
-      })
-      assert.match(changed, /always claim first, reworded/)
-      assert.equal(
-        await mod.workingSetInjection(scope, { changed: true }, {
-          subagent: true,
-          agentId: 'agent-7'
-        }).then((t) => t.includes('reworded')),
-        false
-      )
+      assert.match(await sub(true), /always claim first, reworded/)
+      assert.ok(!(await sub(true)).includes('reworded'))
     } finally {
       d.server.close()
       lifecycleReset()
@@ -12340,8 +12346,8 @@ describe('golden rules once per epoch: workingSetInjection', () => {
     }
   })
 
-  it('golden: an unreadable session file sends no rules on an unchanged cycle and warns once', async () => {
-    const { root, scope } = setup('ns-gr-unwritable-')
+  it('golden: an unreadable session file still gets the owed rules on a changed cycle, unrecorded', async () => {
+    const { root, scope } = setup('ns-gr-unreadable-')
     const d = await owedDaemon()
     const errors = []
     const error = console.error
@@ -12350,9 +12356,18 @@ describe('golden rules once per epoch: workingSetInjection', () => {
       await withDaemon(root, d)
       const mod = await import('./dist/index.js')
       writeFileSync(join(root, '.NeuroStrata', 'active_session.json'), '{not json')
-      for (let i = 0; i < 3; i++)
-        assert.equal(await mod.workingSetInjection(scope, { changed: false }), '')
-      assert.equal(d.calls.length, 0, 'no daemon call it could not settle')
+      const sub = (changed) =>
+        mod.workingSetInjection(scope, { changed }, {
+          subagent: true,
+          agentId: 'agent-u'
+        })
+      // The frame has no rules (they live in the same file): the daemon's.
+      assert.match(await sub(true), /Rule one: always claim first/)
+      assert.equal(d.calls[0].request_id, undefined, 'nothing recorded')
+      // Nothing was recorded, so a later changed cycle sends them again.
+      assert.match(await sub(true), /Rule one: always claim first/)
+      assert.equal(await sub(false), '')
+      assert.equal(d.calls.length, 2)
       assert.equal(
         errors.filter((e) => e.includes('Golden Rule delivery')).length,
         1,
@@ -12360,6 +12375,82 @@ describe('golden rules once per epoch: workingSetInjection', () => {
       )
     } finally {
       console.error = error
+      d.server.close()
+      lifecycleReset()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it(
+    'golden: a readable but unwritable session file records no request and repeats nothing unchanged',
+    {
+      skip:
+        process.platform !== 'win32' &&
+        'only Windows refuses to replace a read-only file'
+    },
+    async () => {
+      const { root, scope, path } = setup('ns-gr-readonly-')
+      const d = await owedDaemon()
+      try {
+        await withDaemon(root, d)
+        const mod = await import('./dist/index.js')
+        chmodSync(path, 0o444)
+        const sub = (changed) =>
+          mod.workingSetInjection(scope, { changed }, {
+            subagent: true,
+            agentId: 'agent-r'
+          })
+        assert.match(await sub(true), /Rule one: always claim first/)
+        assert.equal(d.calls[0].request_id, undefined, 'nothing recorded')
+        for (let i = 0; i < 3; i++) assert.equal(await sub(false), '')
+        assert.equal(d.calls.length, 1)
+      } finally {
+        chmodSync(path, 0o644)
+        d.server.close()
+        lifecycleReset()
+        rmSync(root, { recursive: true, force: true })
+      }
+    }
+  )
+
+  it('golden: a start or compaction forgets the delivery entries only after the daemon reset', async () => {
+    const { root, scope } = setup('ns-gr-reset-order-')
+    const seen = []
+    const childKey = `${scope.sessionId}\u0000agent-o`
+    const d = await owedDaemon({
+      onEvent: (b) =>
+        seen.push([b.kind, !!(sessionFile(root).rule_delivery ?? {})[childKey]])
+    })
+    try {
+      await withDaemon(root, d)
+      const mod = await import('./dist/index.js')
+      const sub = () =>
+        mod.workingSetInjection(scope, { changed: false }, {
+          subagent: true,
+          agentId: 'agent-o'
+        })
+      await sub()
+      await sub()
+      await mod.writeSessionHandoff(
+        { session_id: scope.sessionId, hook_event_name: 'PreCompact' },
+        {}
+      )
+      assert.equal((sessionFile(root).rule_delivery ?? {})[childKey], undefined)
+      await sub()
+      await sub()
+      await reportSessionStart(
+        { session_id: scope.sessionId, source: 'clear' },
+        {}
+      )
+      assert.equal((sessionFile(root).rule_delivery ?? {})[childKey], undefined)
+      // The entry was still there when each report reached the daemon.
+      assert.deepEqual(seen, [
+        ['compact', true],
+        ['start', true]
+      ])
+      // The emptied context asks again and gets its rules.
+      assert.match(await sub(), /Rule one: always claim first/)
+    } finally {
       d.server.close()
       lifecycleReset()
       rmSync(root, { recursive: true, force: true })

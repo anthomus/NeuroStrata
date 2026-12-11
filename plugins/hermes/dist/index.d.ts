@@ -398,7 +398,7 @@ export declare class NeuroStrataMCPClient {
         namespace: string;
         session_id: string;
         agent_id?: string;
-        request_id: string;
+        request_id?: string;
         settled?: string[];
         max_bytes: number;
         rule_max_bytes: number;
@@ -733,6 +733,12 @@ export declare function dehydrateRepeatedReadOutput(scopeInput: WorkingSetScope,
     dehydrated: boolean;
     digest?: ToolOutputDigest;
 }>;
+/**
+ * How long a context whose daemon call got no answer skips the daemon on
+ * unchanged cycles, so a hung daemon does not cost every hook its timeout.
+ * The daemon's own rule cache lives as long (GOLDEN_RULES_TTL).
+ */
+export declare const OWED_RULES_RETRY_MS: number;
 /** Render one bounded, marker-safe frame; state nodes are never demoted here. */
 export declare function renderWorkingSetFrame(state: WorkingSetState, activeSession: Record<string, unknown>, options?: {
     omitGoldenRules?: boolean;
@@ -874,7 +880,7 @@ export declare function workingSetInjection(scope: WorkingSetScope, cycle: {
  * answer.
  */
 export declare function fetchOwedRules(scope: WorkingSetScope, agentId: string | undefined, request: {
-    requestId: string;
+    requestId?: string;
     settled: string[];
 }): Promise<OwedRules | null>;
 export declare function isReadOnlyInspectionTool(name: string): boolean;
