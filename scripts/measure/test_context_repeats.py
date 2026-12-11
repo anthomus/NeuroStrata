@@ -108,6 +108,28 @@ class ContextRepeats(unittest.TestCase):
         # The call itself is outside the window: it is not counted.
         self.assertEqual(r["tools"], 0)
 
+    def test_text_sent_before_the_window_makes_a_repeat_inside_it(self):
+        path = self.write([
+            hook("2026-12-10T09:00:00Z", RULE),
+            hook("2026-12-10T10:00:00Z", RULE),
+        ])
+        r = cr.run("2026-12-10T09:30:00Z", "2026-12-11T00:00:00Z", [path])
+        # Only the in-window block counts, and it repeats the earlier one.
+        self.assertEqual(r["count"]["hook PostToolUse"], 1)
+        self.assertEqual(r["total"]["hook PostToolUse"], len(RULE))
+        self.assertEqual(r["rep"]["hook PostToolUse"], len(RULE))
+        self.assertEqual(r["first_turn"], len(RULE))
+
+    def test_a_compaction_before_the_window_forgets_earlier_text(self):
+        path = self.write([
+            hook("2026-12-10T09:00:00Z", RULE),
+            {"type": "system", "subtype": "compact_boundary",
+             "timestamp": "2026-12-10T09:10:00Z"},
+            hook("2026-12-10T10:00:00Z", RULE),
+        ])
+        r = cr.run("2026-12-10T09:30:00Z", "2026-12-11T00:00:00Z", [path])
+        self.assertEqual(r["rep"]["hook PostToolUse"], 0)
+
     def test_single_event_session_has_zero_per_hour(self):
         path = self.write([hook("2026-12-10T10:00:00Z", RULE)])
         r = cr.run("2026-12-10T00:00:00Z", "2026-12-11T00:00:00Z", [path])

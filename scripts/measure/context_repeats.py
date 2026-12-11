@@ -4,7 +4,8 @@ Usage: python -I scripts/measure/context_repeats.py <since ISO> <until ISO> <tra
 
 Main chain only. A line counts as repeated when the same session already
 received the identical line (stripped, >= 20 chars) on any NeuroStrata surface
-since the last /clear or compaction boundary. Surfaces: hook events whose text
+since the last /clear or compaction boundary, also when it received it before
+the window starts (that earlier text is not counted itself). Surfaces: hook events whose text
 carries a NeuroStrata marker ("[NeuroStrata"; other plugins' hook text is not
 counted), and the replies of mcp__neurostrata__* tools by tool name, also a
 reply inside the window to a call made just before it. Text is converted to
@@ -46,6 +47,35 @@ def text_of(c):
     return json.dumps(c) if c is not None else ""
 
 
+def _is_boundary(e):
+    """A compaction: the context the session had is gone."""
+    return bool(e.get("isCompactSummary")) or (
+        e.get("type") == "system" and e.get("subtype") == "compact_boundary")
+
+
+def _ns_texts(e, ns_ids):
+    """(surface, text) of the NeuroStrata text a main-chain event delivers:
+    a hook block carrying the marker, or replies to NeuroStrata tool calls
+    (named in `ns_ids`). An assistant event adds its NeuroStrata calls to
+    `ns_ids`."""
+    t = e.get("type")
+    if t == "attachment":
+        a = e.get("attachment", {})
+        if a.get("type") in ("hook_additional_context", "hook_system_message"):
+            text = text_of(a.get("content"))
+            if MARKER in text:
+                yield "hook " + str(a.get("hookEvent")), text
+    elif t == "assistant":
+        ns_ids.update(ns_calls(e["message"]))
+    elif t == "user":
+        c = e["message"].get("content")
+        if isinstance(c, list):
+            for b in c:
+                if (isinstance(b, dict) and b.get("type") == "tool_result"
+                        and b.get("tool_use_id") in ns_ids):
+                    yield ns_ids[b["tool_use_id"]], text_of(b.get("content"))
+
+
 def _parse(ts):
     try:
         return datetime.fromisoformat(ts.replace("Z", "+00:00"))
@@ -77,36 +107,31 @@ def analyze(since, until, paths):
                 ts = e.get("timestamp") or ""
                 if e.get("isSidechain"):
                     continue
-                if not (since <= ts < until):
-                    # A call made just before the window names the reply
-                    # that lands inside it.
-                    if e.get("type") == "assistant":
-                        ns_ids.update(ns_calls(e["message"]))
+                if ts >= until:
+                    continue
+                if _is_boundary(e):
+                    seen = set()
+                if ts < since:
+                    # Text the session already holds when the window starts:
+                    # a repeat of it inside the window is a repeat, but it is
+                    # not counted itself. A call made just before the window
+                    # names the reply that lands inside it.
+                    for _, body in _ns_texts(e, ns_ids):
+                        _remember(body, seen)
                     continue
                 dt = _parse(ts)
                 if dt:
                     first_ts = first_ts or dt
                     last_ts = dt
-                if e.get("isCompactSummary") or (
-                    e.get("type") == "system" and e.get("subtype") == "compact_boundary"
-                ):
-                    seen = set()
-                t = e.get("type")
-                surface = None
-                body = ""
-                if t == "attachment":
-                    a = e.get("attachment", {})
-                    if a.get("type") in ("hook_additional_context", "hook_system_message"):
-                        text = text_of(a.get("content"))
-                        if MARKER in text:
-                            surface = "hook " + str(a.get("hookEvent"))
-                            body = text
-                elif t == "assistant":
+                for surface, body in _ns_texts(e, ns_ids):
+                    _tally(surface, body, seen, total, rep, count, top)
+                    if not first_seen:
+                        first_turn += len(body)
+                if e.get("type") == "assistant":
                     m = e["message"]
                     for b in m.get("content") or []:
                         if b.get("type") == "tool_use":
                             tool_ids.add(b["id"])
-                    ns_ids.update(ns_calls(m))
                     u = m.get("usage") or {}
                     c = (u.get("input_tokens", 0) + u.get("cache_read_input_tokens", 0)
                          + u.get("cache_creation_input_tokens", 0))
@@ -118,22 +143,6 @@ def analyze(since, until, paths):
                         if prev and c > prev * 0.6:
                             growth.append(c - prev)
                         prev = c
-                elif t == "user":
-                    c = e["message"].get("content")
-                    if isinstance(c, list):
-                        for b in c:
-                            if (isinstance(b, dict) and b.get("type") == "tool_result"
-                                    and b.get("tool_use_id") in ns_ids):
-                                surface = ns_ids[b["tool_use_id"]]
-                                body = text_of(b.get("content"))
-                                _tally(surface, body, seen, total, rep, count, top)
-                                if not first_seen:
-                                    first_turn += len(body)
-                                surface = None
-                if surface:
-                    _tally(surface, body, seen, total, rep, count, top)
-                    if not first_seen:
-                        first_turn += len(body)
         sessions += used
         if first_ts and last_ts:
             session_hours += (last_ts - first_ts).total_seconds() / 3600
@@ -142,6 +151,13 @@ def analyze(since, until, paths):
         "tools": len(tool_ids), "growth": growth, "first_turn": first_turn,
         "hours": session_hours, "sessions": sessions, "api_calls": api_calls,
     }
+
+
+def _remember(body, seen):
+    for ln in body.splitlines():
+        k = ln.strip()
+        if len(k) >= MIN_LINE:
+            seen.add(k)
 
 
 def _tally(surface, body, seen, total, rep, count, top):
