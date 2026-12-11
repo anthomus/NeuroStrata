@@ -5,7 +5,7 @@
 
 use serde_json::Value;
 
-use super::delivered::{delivery_key, DeliveredLedger, EpochStart, Hold, SessionScope};
+use super::delivered::{delivery_key, DeliveredLedger, EpochStart, SessionScope};
 
 /// A session's delivery state for one reply. Absent (`None` at the call
 /// sites) means fail open: send everything.
@@ -16,9 +16,9 @@ pub struct Delivery<'a> {
     /// makes the record a no-op.
     pub epoch: u64,
     pub request: Option<String>,
-    /// How what the reply records counts: at once, once the guard allowed
-    /// the call (`pending`), or once the plugin showed it (Golden Rules).
-    pub hold: Hold,
+    /// The guard may still deny the call: what the reply records counts
+    /// once settled, or after the settle window.
+    pub pending: bool,
 }
 
 pub(crate) fn text_arg<'v>(args: &'v Value, key: &str) -> Option<&'v str> {
@@ -65,20 +65,14 @@ pub fn delivery_from_args<'a>(
         scope,
         epoch,
         request: text_arg(args, "request_id").map(String::from),
-        hold: if args.get("pending").and_then(Value::as_bool) == Some(true) {
-            Hold::Guard
-        } else {
-            Hold::Settled
-        },
+        pending: args.get("pending").and_then(Value::as_bool) == Some(true),
     })
 }
 
 /// The delivery for Golden Rules a plugin shows in a hook reply (session
 /// start, `/context/owed`): the scope (`session_id`, `agent_id`; none when
 /// `stateless`) and its epoch. Request ids, settlements and give-backs the
-/// body carries are ignored: the daemon mints the request
-/// ([`crate::context::owed::deliver_rules`]) and the plugin reports it
-/// shown through `POST /context/shown`.
+/// body carries are ignored: what the daemon answers counts at once.
 pub fn rules_delivery_from_args<'a>(
     args: &Value,
     namespace: &str,
@@ -95,42 +89,27 @@ pub fn rules_delivery_from_args<'a>(
         scope,
         epoch,
         request: None,
-        hold: Hold::UntilShown,
+        pending: false,
     })
 }
 
 /// The delivery for an MCP reply the agent reads directly (claim, create,
-/// get, snapshot). A harness plugin that can tell the agent got the reply
-/// names it with `request_id` and marks the call `reply_confirmed: true`:
-/// what it sends then counts only once the plugin reports that request
-/// shown with the hash of the reply it got (`POST /context/shown`; the
-/// tool dispatch records the hash of the text it emitted), so a reply lost
-/// to a timeout, cut or cancelled leaves its rules and memories owed.
-/// Without the mark the request id
-/// is dropped and what the reply sends counts at once, as before: an id an
-/// agent made up could never be settled. The give-back, settlement and
-/// guard fields would change the ledger in ways these callers never meant;
-/// they are dropped before parsing.
+/// get, snapshot): what it sends counts at once. No guard step and nothing
+/// to settle, so the request, give-back, settlement and guard fields would
+/// change the ledger in ways those callers never meant; they are dropped
+/// before parsing.
 pub fn delivery_from_route_args<'a>(
     args: &Value,
     namespace: &str,
     ledger: &'a DeliveredLedger,
 ) -> Option<Delivery<'a>> {
     let mut args = args.clone();
-    let confirmed = args.get("reply_confirmed").and_then(Value::as_bool) == Some(true);
     if let Some(map) = args.as_object_mut() {
-        for key in ["forget_request", "settled", "pending"] {
+        for key in ["forget_request", "settled", "request_id", "pending"] {
             map.remove(key);
         }
-        if !confirmed {
-            map.remove("request_id");
-        }
     }
-    let mut d = delivery_from_args(&args, namespace, ledger)?;
-    if d.request.is_some() {
-        d.hold = Hold::UntilShown;
-    }
-    Some(d)
+    delivery_from_args(&args, namespace, ledger)
 }
 
 /// Splits `rows` into those owed whole and the ids already delivered
@@ -182,8 +161,13 @@ pub fn record_sent(d: Option<&Delivery>, sent: &[(String, String)]) {
 /// Records ledger `keys` as sent.
 pub fn record_keys(d: Option<&Delivery>, keys: &[String]) {
     let Some(d) = d else { return };
-    d.ledger
-        .record_held(&d.scope, Some(d.epoch), d.request.as_deref(), d.hold, keys);
+    d.ledger.record(
+        &d.scope,
+        Some(d.epoch),
+        d.request.as_deref(),
+        d.pending,
+        keys,
+    );
 }
 
 #[cfg(test)]
@@ -270,68 +254,52 @@ mod tests {
     }
 
     /// A rules delivery names the scope only: the request ids, settlements
-    /// and give-backs a body carries are ignored, so a rules record it makes
-    /// directly (no request) could never be settled and records nothing.
+    /// and give-backs a body carries are ignored, and what it records
+    /// counts at once.
     #[test]
     fn a_rules_delivery_ignores_plugin_requests() {
         let ledger = DeliveredLedger::new(8);
         let sent = [row("a", "rule")];
-        let first = json!({"session_id": "s1", "request_id": "r1"});
+        let first = json!({"session_id": "s1", "request_id": "r1", "pending": true});
         let d = rules_delivery_from_args(&first, "ns", &ledger).unwrap();
         assert!(d.request.is_none());
-        assert_eq!(d.hold, Hold::UntilShown);
+        assert!(!d.pending);
         record_sent(Some(&d), &sent);
-        let settle = json!({"session_id": "s1", "settled": ["r1"]});
-        let d = rules_delivery_from_args(&settle, "ns", &ledger);
-        assert!(split_owed(d.as_ref(), sent.to_vec(), |r| r.clone())
-            .1
-            .is_empty());
+        let forget = json!({"session_id": "s1", "forget_request": ["r1"]});
+        let d = rules_delivery_from_args(&forget, "ns", &ledger);
+        assert_eq!(
+            split_owed(d.as_ref(), sent.to_vec(), |r| r.clone()).1,
+            vec!["a".to_string()]
+        );
         let stateless = json!({"session_id": "s1", "stateless": true});
         assert!(rules_delivery_from_args(&stateless, "ns", &ledger).is_none());
         assert!(rules_delivery_from_args(&json!({}), "ns", &ledger).is_none());
     }
 
-    /// A task reply named by `request_id` counts only once the plugin
-    /// reports it shown; one never reported stays owed. Without a request
-    /// id it counts at once, and the give-back and settlement fields it
-    /// carries change nothing.
+    /// A task reply counts at once: the request, give-back, settlement and
+    /// guard fields it carries change nothing, `reply_confirmed` included.
     #[test]
-    fn a_route_reply_with_a_request_counts_once_settled() {
+    fn a_route_reply_counts_at_once() {
         let ledger = DeliveredLedger::new(8);
         let sent = [row("a", "rule")];
         let held = |a: Value| {
             let d = delivery_from_args(&a, "ns", &ledger);
             split_owed(d.as_ref(), sent.to_vec(), |r| r.clone()).1
         };
-        let first = json!({"session_id": "s1", "request_id": "r1", "reply_confirmed": true});
-        record_sent(
-            delivery_from_route_args(&first, "ns", &ledger).as_ref(),
-            &sent,
-        );
-        assert!(held(json!({"session_id": "s1"})).is_empty(), "not got yet");
-        let lost = json!({"session_id": "s1", "request_id": "r2", "reply_confirmed": true, "settled": ["r1"]});
-        let d = delivery_from_route_args(&lost, "ns", &ledger);
-        assert!(
-            split_owed(d.as_ref(), sent.to_vec(), |r| r.clone())
-                .1
-                .is_empty(),
-            "a route reply settles nothing"
-        );
-        assert!(ledger.shown("r1", None, None));
-        assert_eq!(held(json!({"session_id": "s1"})), vec!["a".to_string()]);
-        // Without the plugin's mark the request id is dropped: counts at once.
-        let unmarked = json!({"session_id": "s3", "request_id": "r3"});
-        record_sent(
-            delivery_from_route_args(&unmarked, "ns", &ledger).as_ref(),
-            &sent,
-        );
-        assert_eq!(held(json!({"session_id": "s3"})), vec!["a".to_string()]);
-        let plain = json!({"session_id": "s2", "pending": true});
-        record_sent(
-            delivery_from_route_args(&plain, "ns", &ledger).as_ref(),
-            &sent,
-        );
-        assert_eq!(held(json!({"session_id": "s2"})), vec!["a".to_string()]);
+        for (session, extra) in [
+            ("s1", json!({"request_id": "r1", "reply_confirmed": true})),
+            ("s2", json!({"request_id": "r2", "pending": true})),
+            ("s3", json!({"forget_request": ["r9"], "settled": ["r9"]})),
+        ] {
+            let mut args = json!({"session_id": session});
+            for (k, v) in extra.as_object().unwrap() {
+                args[k] = v.clone();
+            }
+            let d = delivery_from_route_args(&args, "ns", &ledger).unwrap();
+            assert!(d.request.is_none() && !d.pending, "{args}");
+            record_sent(Some(&d), &sent);
+            assert_eq!(held(json!({"session_id": session})), vec!["a".to_string()]);
+        }
     }
 
     #[test]

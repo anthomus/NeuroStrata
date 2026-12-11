@@ -6,11 +6,8 @@
 //! scope once. The daemon renders the block; the plugin only inserts it into
 //! its frame.
 //!
-//! A rule counts as delivered only once the plugin showed it: what a block
-//! carries is recorded under a request id the daemon mints, held until the
-//! plugin reports it shown (`POST /context/shown`, see
-//! [`DeliveredLedger::shown`]). A request never reported (a lost reply, a
-//! timeout, a hook that failed) leaves its rules owed.
+//! What a block carries is recorded when the daemon answers: a reply the
+//! plugin never shows (a timeout, a hook that failed) is not taken back.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -19,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-use super::delivered::{cut_delivery_key, delivery_key, DeliveredLedger, Hold};
+use super::delivered::{cut_delivery_key, delivery_key, DeliveredLedger};
 use super::send_once::{rules_delivery_from_args, split_owed_keyed, Delivery};
 
 /// How long a namespace's rules are served from memory. A rule changed in
@@ -254,25 +251,20 @@ fn fit_block(owed: Rules, budget_chars: Option<usize>) -> (String, Vec<Shown>, V
 }
 
 /// The rules a reply carries: `rules_block` (rendered, `""` when it carries
-/// none), `request_id` (minted when the block carries a rule; report it
-/// shown to make them count), `golden_rules` (`[{id, content}]`, the whole
+/// none), `golden_rules` (`[{id, content}]`, the whole
 /// text of each rule in the block), `already_delivered` (ids the scope
 /// holds) and `left_out` (ids still owed that did not fit).
 pub struct RuleReply {
     pub rules_block: String,
-    pub request_id: Option<String>,
     pub golden_rules: Vec<Value>,
     pub already_delivered: Vec<String>,
     pub left_out: Vec<String>,
 }
 
 impl RuleReply {
-    /// Sets the reply's fields on `reply` (`request_id` only when minted).
+    /// Sets the reply's fields on `reply`.
     pub fn write_into(self, reply: &mut Value) {
         reply["rules_block"] = json!(self.rules_block);
-        if let Some(request) = self.request_id {
-            reply["request_id"] = json!(request);
-        }
         reply["golden_rules"] = json!(self.golden_rules);
         reply["already_delivered"] = json!(self.already_delivered);
         reply["left_out"] = json!(self.left_out);
@@ -281,8 +273,7 @@ impl RuleReply {
 
 /// Splits `rules` into those the delivery's scope is owed and the ids it
 /// holds, renders the owed ones that fit into a rules block, and records
-/// those under a new request id, held until the plugin reports it shown.
-/// Without a delivery every rule is owed and nothing is recorded. A rule the
+/// those as delivered. Without a delivery every rule is owed and nothing is recorded. A rule the
 /// block shows cut is recorded under [`cut_delivery_key`]: hooks hold it as
 /// shown, while task replies still owe it whole.
 pub fn deliver_rules(
@@ -301,33 +292,21 @@ pub fn deliver_rules(
         }
     }
     let (rules_block, shown, left_out) = fit_block(owed, budget_chars);
-    let request_id = match delivery {
-        Some(d) if !shown.is_empty() => {
-            let request = uuid::Uuid::new_v4().to_string();
-            let keys: Vec<String> = shown
-                .iter()
-                .map(|s| {
-                    if s.cut {
-                        cut_delivery_key(&s.id, &s.content)
-                    } else {
-                        delivery_key(&s.id, &s.content)
-                    }
-                })
-                .collect();
-            d.ledger.record_held(
-                &d.scope,
-                Some(d.epoch),
-                Some(&request),
-                Hold::UntilShown,
-                &keys,
-            );
-            Some(request)
-        }
-        _ => None,
-    };
+    if let Some(d) = delivery {
+        let keys: Vec<String> = shown
+            .iter()
+            .map(|s| {
+                if s.cut {
+                    cut_delivery_key(&s.id, &s.content)
+                } else {
+                    delivery_key(&s.id, &s.content)
+                }
+            })
+            .collect();
+        d.ledger.record(&d.scope, Some(d.epoch), None, false, &keys);
+    }
     RuleReply {
         rules_block,
-        request_id,
         golden_rules: shown
             .iter()
             .map(|s| json!({ "id": s.id, "content": s.content }))
@@ -345,10 +324,10 @@ fn budget_arg(body: &Value) -> Option<usize> {
 }
 
 /// `{namespace, session_id, agent_id?, budget_chars?}` in; the reply of
-/// `/context/owed` out: `{rules_block, request_id?, golden_rules: [{id,
-/// content}], already_delivered: [id], left_out: [id], epoch}`. `namespace`
-/// is the resolved one and `rules` its current rules. What the block
-/// carries counts once the plugin reports `request_id` shown. `Err` is a
+/// `/context/owed` out: `{rules_block, golden_rules: [{id, content}],
+/// already_delivered: [id], left_out: [id], epoch}`. `namespace` names the
+/// scope and `rules` are its current rules. What the block carries counts
+/// as delivered once answered. `Err` is a
 /// body that names no tracked session; the plugin then sends the frame's
 /// own rules.
 pub fn owed_reply(
@@ -398,14 +377,7 @@ mod tests {
         body
     }
 
-    /// The plugin showed the block: it reports the request shown.
-    fn show(ledger: &DeliveredLedger, reply: &Value) {
-        if let Some(request) = reply["request_id"].as_str() {
-            assert!(ledger.shown(request, None, None), "{reply}");
-        }
-    }
-
-    /// One hook call whose block the plugin showed: the ids it got.
+    /// One hook call: the ids it got.
     fn call(
         ledger: &DeliveredLedger,
         session: &str,
@@ -413,7 +385,6 @@ mod tests {
         rows: &[(&str, &str)],
     ) -> Vec<String> {
         let reply = owed_reply(&body(session, agent), "ns", rules(rows), ledger).unwrap();
-        show(ledger, &reply);
         ids(&reply, "golden_rules")
     }
 
@@ -451,12 +422,10 @@ mod tests {
             reply["golden_rules"],
             json!([{"id": "a", "content": "one, reworded in full"}])
         );
-        show(&ledger, &reply);
         let again = owed_reply(&body("s1", None), "ns", v2, &ledger).unwrap();
         assert_eq!(again["golden_rules"], json!([]));
         assert_eq!(again["already_delivered"], json!(["a"]));
         assert_eq!(again["rules_block"], json!(""));
-        assert!(again.get("request_id").is_none(), "{again}");
     }
 
     #[test]
@@ -470,31 +439,26 @@ mod tests {
         assert!(call(&ledger, "s1", None, &rows).is_empty());
     }
 
-    /// The daemon mints the request; its rules count only once reported
-    /// shown. A block never reported (it timed out, the hook failed) is
-    /// owed again. A request id or `settled` the plugin sends is ignored.
+    /// What a reply carries counts once the daemon answers; the reply has
+    /// no request id, and a request id, `settled` or `forget_request` the
+    /// plugin sends changes nothing.
     #[test]
-    fn owed_mints_a_request_held_until_shown() {
+    fn owed_counts_what_it_answered_at_once() {
         let ledger = DeliveredLedger::new(8);
         let rows = rules(&[("a", "one")]);
         let mut sent = body("s1", None);
         sent["request_id"] = json!("plugin-made");
-        let lost = owed_reply(&sent, "ns", rows.clone(), &ledger).unwrap();
-        let minted = lost["request_id"].as_str().unwrap().to_string();
-        assert_ne!(minted, "plugin-made");
-        assert!(uuid::Uuid::parse_str(&minted).is_ok(), "{minted}");
-        assert!(!ledger.shown("plugin-made", None, None));
-        // Never reported shown: the next call gets the rule again.
-        let mut settle = body("s1", None);
-        settle["settled"] = json!([minted]);
-        let next = owed_reply(&settle, "ns", rows.clone(), &ledger).unwrap();
-        assert_eq!(ids(&next, "golden_rules"), vec!["a"], "{next}");
-        assert_ne!(next["request_id"], json!(minted));
-        show(&ledger, &next);
-        let after = owed_reply(&body("s1", None), "ns", rows, &ledger).unwrap();
-        assert!(ids(&after, "golden_rules").is_empty(), "{after}");
+        let first = owed_reply(&sent, "ns", rows.clone(), &ledger).unwrap();
+        assert_eq!(ids(&first, "golden_rules"), vec!["a"], "{first}");
+        assert!(first.get("request_id").is_none(), "{first}");
         let scope = SessionScope::new("ns", "s1", None);
         assert!(ledger.is_delivered(&scope, &delivery_key("a", "one")));
+        let mut forget = body("s1", None);
+        forget["forget_request"] = json!(["plugin-made"]);
+        forget["settled"] = json!(["plugin-made"]);
+        let next = owed_reply(&forget, "ns", rows, &ledger).unwrap();
+        assert!(ids(&next, "golden_rules").is_empty(), "{next}");
+        assert_eq!(next["already_delivered"], json!(["a"]));
     }
 
     /// The block is the heading and one escaped line per rule, within the
@@ -522,7 +486,6 @@ mod tests {
         assert_eq!(ids(&reply, "golden_rules"), vec!["a", "b"]);
         assert_eq!(reply["golden_rules"][0]["content"], json!(a), "whole");
         assert_eq!(reply["left_out"], json!(["c"]));
-        show(&ledger, &reply);
         let reply = ask("s1", budget, &rows);
         assert_eq!(ids(&reply, "golden_rules"), vec!["c"], "{reply}");
         assert_eq!(reply["left_out"], json!([]));
@@ -531,7 +494,6 @@ mod tests {
         for tiny in [0, HEADING_CHARS + 108] {
             let reply = ask("s2", tiny, &rows);
             assert_eq!(reply["rules_block"], json!(""), "{reply}");
-            assert!(reply.get("request_id").is_none(), "{reply}");
             assert!(ids(&reply, "golden_rules").is_empty(), "{reply}");
             assert_eq!(reply["left_out"], json!(["a", "b", "c"]));
         }
@@ -595,7 +557,6 @@ mod tests {
         let long = "x".repeat(3000);
         let reply = owed_reply(&body("s1", None), "ns", rules(&[("a", &long)]), &ledger).unwrap();
         assert_eq!(reply["golden_rules"][0]["content"], json!(long), "whole");
-        show(&ledger, &reply);
         let scope = SessionScope::new("ns", "s1", None);
         assert!(ledger.is_delivered(&scope, &cut_delivery_key("a", &long)));
         assert!(!ledger.is_delivered(&scope, &delivery_key("a", &long)));

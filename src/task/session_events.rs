@@ -185,11 +185,10 @@ pub fn begin_recall_epoch(
 /// the context owes them again while a resume owes only what it has not been
 /// shown. The reply gains the fields of
 /// [`crate::context::owed::RuleReply`]: `rules_block` (rendered by the
-/// daemon, at most 2,048 bytes), `request_id` (minted when the block carries
-/// a rule), `golden_rules: [{id, content}]` (whole text), `already_delivered:
-/// [id]` and `left_out: [id]` (owed, for the next hook). They count only
-/// once the plugin reports `request_id` shown (`POST /context/shown`), after
-/// its start frame showed them. A compaction gets none: its hook reply is not shown, and the start after it
+/// daemon, at most 2,048 bytes), `golden_rules: [{id, content}]` (whole
+/// text), `already_delivered: [id]` and `left_out: [id]` (owed, for the next
+/// hook). What the block carries counts as delivered once answered. A
+/// compaction gets none: its hook reply is not shown, and the start after it
 /// (or the next tool hook) gets them. Nothing is added for another kind, a
 /// report the daemon skipped or failed (its sender sends it again), or
 /// without a session: the plugin then renders as it did before. The rules
@@ -1303,13 +1302,8 @@ mod tests {
         );
         assert_eq!(first["already_delivered"], json!([]));
         assert_eq!(first["left_out"], json!([]));
-        // Not shown yet (the plugin has not reported the start shown): a
-        // resume owes the rule again.
-        let resumed = run(report("resume")).await;
-        assert_eq!(resumed["golden_rules"][0]["id"], json!("r-1"), "{resumed}");
-        // The start frame showed it: the plugin reports the request shown.
-        let request = resumed["request_id"].as_str().unwrap();
-        assert!(ledger.shown(request, None, None), "{resumed}");
+        assert!(first.get("request_id").is_none(), "{first}");
+        // Counted once answered: a resume keeps the context and owes nothing.
         let resumed = run(report("resume")).await;
         assert_eq!(resumed["golden_rules"], json!([]), "{resumed}");
         assert_eq!(resumed["already_delivered"], json!(["r-1"]));
@@ -1322,14 +1316,6 @@ mod tests {
         assert!(compacted.get("golden_rules").is_none(), "{compacted}");
         let after = run(report("compact")).await;
         assert_eq!(after["golden_rules"][0]["id"], json!("r-1"), "{after}");
-        // A start the plugin never reports shown (an older plugin, a lost
-        // reply) leaves the rules owed.
-        let mut old = event("start", "ses-b", &f.root());
-        old["reason"] = json!("startup");
-        run(SessionEvent::from_json(&old)).await;
-        old["reason"] = json!("resume");
-        let again = run(SessionEvent::from_json(&old)).await;
-        assert_eq!(again["golden_rules"][0]["id"], json!("r-1"), "{again}");
         // An end report carries no rules.
         let mut end = send(&f, event("end", "ses-a", &f.root()), NOW).await;
         attach_golden_rules(
@@ -1344,8 +1330,8 @@ mod tests {
     }
 
     /// A start reply carries the rules block the daemon rendered (heading,
-    /// one escaped line per rule, text cut to 512 bytes) and the request it
-    /// minted; a request id or rule limits the report sends are ignored.
+    /// one escaped line per rule, text cut to 512 bytes) and no request id;
+    /// a request id or rule limits the report sends are ignored.
     #[tokio::test]
     async fn start_reply_carries_a_rendered_block() {
         use crate::context::delivered::DeliveredLedger;
@@ -1388,10 +1374,7 @@ mod tests {
             "{reply}"
         );
         assert_eq!(reply["golden_rules"][0]["content"], json!(long));
-        let request = reply["request_id"].as_str().unwrap();
-        assert_ne!(request, "plugin-made");
-        assert!(!ledger.shown("plugin-made", None, None));
-        assert!(ledger.shown(request, None, None));
+        assert!(reply.get("request_id").is_none(), "{reply}");
     }
 
     /// A store that cannot list the rules: the read fails, nothing is cached

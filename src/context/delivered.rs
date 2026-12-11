@@ -80,35 +80,13 @@ pub const REQUEST_RETENTION: Duration = Duration::from_secs(60 * 60);
 /// dropped first; far more than a session makes within the retention.
 const MAX_REQUESTS: usize = 4096;
 
-/// How a named request's keys count.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Hold {
-    /// They count at once.
-    Settled,
-    /// The guard may still deny the call: they count once settled, or at the
-    /// latest [`SETTLE_AFTER`] after the record.
-    Guard,
-    /// Text the plugin has not shown yet (a Golden Rule): they count only
-    /// once settled. A request never settled leaves its keys owed, so a
-    /// reply the agent never saw costs a second copy, never a missing rule.
-    UntilShown,
-}
-
 /// A request a caller named: what it recorded, or that the caller gave up
 /// on it before it finished.
 enum Request {
-    /// Its keys, and how they count.
-    Recorded(Vec<String>, Hold),
+    /// Its keys, and whether it is still pending (its caller may yet give
+    /// it back because the guard denied the call).
+    Recorded(Vec<String>, bool),
     GivenUp,
-}
-
-/// The text a task reply sent, as `/context/shown` must prove the agent got
-/// it: the SHA-256 (lowercase hex) of its UTF-8 bytes and its length in
-/// UTF-16 code units.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct ExpectedReply {
-    sha256: String,
-    utf16_len: usize,
 }
 
 #[derive(Default)]
@@ -118,9 +96,6 @@ struct ScopeState {
     /// record with no request, settled at once.
     delivered: HashMap<String, HashSet<Option<String>>>,
     requests: HashMap<String, (Request, Instant)>,
-    /// Task-reply requests: the text the reply carried. Such a request
-    /// settles only on proof the agent got that text whole.
-    replies: HashMap<String, ExpectedReply>,
     last_used: Option<Instant>,
 }
 
@@ -145,19 +120,13 @@ impl ScopeState {
     /// stays delivered, while a still-pending one is taken back rather than
     /// turned into a settled `None` holder it can never give back (#702):
     /// the key is sent again, as every other bound in this design fails. A
-    /// guard request past the settle window already counts as delivered
-    /// (#716): taking its keys back would resend them. An unshown request
-    /// never counted, so its keys are always taken back.
+    /// pending request past the settle window already counts as delivered
+    /// (#716): taking its keys back would resend them.
     fn drop_request(&mut self, request: &str, settle: Duration) {
-        self.replies.remove(request);
-        let Some((Request::Recorded(keys, hold), at)) = self.requests.remove(request) else {
+        let Some((Request::Recorded(keys, pending), at)) = self.requests.remove(request) else {
             return;
         };
-        let unsettled = match hold {
-            Hold::Settled => false,
-            Hold::Guard => at.elapsed() < settle,
-            Hold::UntilShown => true,
-        };
+        let unsettled = pending && at.elapsed() < settle;
         let held = Some(request.to_string());
         let mut emptied = Vec::new();
         for k in keys {
@@ -211,11 +180,7 @@ impl ScopeState {
             holders.iter().any(|h| match h {
                 None => true,
                 Some(r) => match self.requests.get(r) {
-                    Some((Request::Recorded(_, hold), at)) => match hold {
-                        Hold::Settled => true,
-                        Hold::Guard => at.elapsed() >= settle,
-                        Hold::UntilShown => false,
-                    },
+                    Some((Request::Recorded(_, pending), at)) => !pending || at.elapsed() >= settle,
                     _ => true,
                 },
             })
@@ -228,7 +193,6 @@ impl ScopeState {
     fn reset(&mut self, epoch: u64) {
         self.epoch = epoch;
         self.delivered.clear();
-        self.replies.clear();
         self.requests
             .retain(|_, (r, _)| matches!(r, Request::GivenUp));
     }
@@ -406,12 +370,11 @@ impl DeliveredLedger {
         self.record(scope, None, None, false, keys);
     }
 
-    /// The guard allowed a pending request, or the plugin showed what it
-    /// sent: its keys now count.
+    /// The guard allowed a pending request: its keys now count.
     pub fn settle(&self, scope: &SessionScope, request: &str) {
         if let Some(state) = self.lock().scopes.get_mut(scope) {
-            if let Some((Request::Recorded(_, hold), _)) = state.requests.get_mut(request) {
-                *hold = Hold::Settled;
+            if let Some((Request::Recorded(_, pending), _)) = state.requests.get_mut(request) {
+                *pending = false;
             }
         }
     }
@@ -430,24 +393,6 @@ impl DeliveredLedger {
         pending: bool,
         keys: &[String],
     ) {
-        let hold = if pending { Hold::Guard } else { Hold::Settled };
-        self.record_held(scope, epoch, request, hold, keys);
-    }
-
-    /// [`Self::record`] with the request's [`Hold`]. A [`Hold::UntilShown`]
-    /// record without a request could never be settled, so it records
-    /// nothing: the keys stay owed.
-    pub fn record_held(
-        &self,
-        scope: &SessionScope,
-        epoch: Option<u64>,
-        request: Option<&str>,
-        hold: Hold,
-        keys: &[String],
-    ) {
-        if hold == Hold::UntilShown && request.is_none() {
-            return;
-        }
         let mut inner = self.lock();
         let settle = inner.settle;
         let state = inner.touch(scope);
@@ -455,7 +400,6 @@ impl DeliveredLedger {
             return;
         }
         if let Some(request) = request {
-            state.replies.remove(request);
             match state.requests.get(request) {
                 Some((Request::GivenUp, _)) => {
                     state.requests.remove(request);
@@ -469,7 +413,7 @@ impl DeliveredLedger {
                 }
                 None => {}
             }
-            state.remember(request, Request::Recorded(keys.to_vec(), hold), settle);
+            state.remember(request, Request::Recorded(keys.to_vec(), pending), settle);
         }
         let holder = request.map(String::from);
         for k in keys {
@@ -498,74 +442,6 @@ impl DeliveredLedger {
             None => state.remember(request, Request::GivenUp, settle),
         }
     }
-
-    /// A task reply named by `request` is final: the agent got it only if
-    /// the hook saw text with this SHA-256 (lowercase hex of its UTF-8
-    /// bytes) and the harness showed `utf16_len` code units whole. Applies
-    /// to each scope whose open request has that id; a request nothing
-    /// recorded is left alone (nothing to settle).
-    pub fn expect_reply(&self, request: &str, sha256_hex: &str, utf16_len: usize) {
-        let mut inner = self.lock();
-        for state in inner.scopes.values_mut() {
-            if matches!(
-                state.requests.get(request),
-                Some((Request::Recorded(..), _))
-            ) {
-                state.replies.insert(
-                    request.to_string(),
-                    ExpectedReply {
-                        sha256: sha256_hex.to_ascii_lowercase(),
-                        utf16_len,
-                    },
-                );
-            }
-        }
-    }
-
-    /// The plugin showed what `request` sent (`POST /context/shown`); the
-    /// daemon finds the scope itself. A hook's rules request settles when
-    /// no `reply_sha256` is given. A task reply settles only when
-    /// `reply_sha256` is the hash of the text the daemon emitted and that
-    /// text's UTF-16 length is within `shown_max_chars`. Returns whether a
-    /// request settled; an unknown request, one a new epoch dropped, one
-    /// past retention or a failed proof is `false` and stays owed.
-    pub fn shown(
-        &self,
-        request: &str,
-        reply_sha256: Option<&str>,
-        shown_max_chars: Option<u64>,
-    ) -> bool {
-        let mut inner = self.lock();
-        let retention = inner.retention;
-        let mut settled = false;
-        for state in inner.scopes.values_mut() {
-            let Some((Request::Recorded(_, hold), at)) = state.requests.get_mut(request) else {
-                continue;
-            };
-            if *hold == Hold::Guard || at.elapsed() > retention {
-                continue;
-            }
-            let proven = match (state.replies.get(request), reply_sha256) {
-                (None, None) => true,
-                (None, Some(_)) | (Some(_), None) => false,
-                (Some(want), Some(got)) => {
-                    want.sha256.eq_ignore_ascii_case(got)
-                        && shown_max_chars.is_some_and(|max| want.utf16_len as u64 <= max)
-                }
-            };
-            if proven {
-                *hold = Hold::Settled;
-                settled = true;
-            }
-        }
-        settled
-    }
-}
-
-/// The SHA-256 of `text`'s UTF-8 bytes as lowercase hex, the form
-/// `/context/shown` compares.
-pub fn reply_sha256(text: &str) -> String {
-    hex::encode(Sha256::digest(text.as_bytes()))
 }
 
 #[cfg(test)]
@@ -725,34 +601,6 @@ mod tests {
         assert!(!settled.is_delivered(&s, "r#a"));
     }
 
-    /// An unshown request (a Golden Rule the plugin has not shown) never
-    /// counts by itself: not after the settle window, not past retention.
-    /// Only a settle makes it count.
-    #[test]
-    fn an_unshown_request_counts_only_once_settled() {
-        let l = DeliveredLedger::with_timing(
-            8,
-            SESSION_IDLE_EXPIRY,
-            Duration::ZERO,
-            Duration::from_millis(1),
-        );
-        let s = scope("s1", None);
-        let e = l.begin_epoch(&s, EpochStart::Startup);
-        l.record_held(&s, Some(e), Some("shown"), Hold::UntilShown, &keys("r#a"));
-        assert!(!l.is_delivered(&s, "r#a"), "past the settle window");
-        l.settle(&s, "shown");
-        assert!(l.is_delivered(&s, "r#a"));
-        l.record_held(&s, Some(e), Some("lost"), Hold::UntilShown, &keys("r#b"));
-        std::thread::sleep(Duration::from_millis(5));
-        // Retention drops the never-settled request and takes its key back.
-        l.begin_epoch(&s, EpochStart::Resume);
-        assert!(!l.is_delivered(&s, "r#b"), "past retention");
-        assert!(l.is_delivered(&s, "r#a"), "a settled record stays");
-        // Without a request it could never be settled: nothing is recorded.
-        l.record_held(&s, Some(e), None, Hold::UntilShown, &keys("r#c"));
-        assert!(!l.is_delivered(&s, "r#c"));
-    }
-
     /// Many later requests do not push a request out of reach of its
     /// give-back.
     #[test]
@@ -898,107 +746,6 @@ mod tests {
         assert!(!l.is_delivered(&main, "r#a"));
         assert!(!l.is_delivered(&sub, "r#a"));
         assert!(l.is_delivered(&other, "r#a"));
-    }
-
-    /// `/context/shown` names only the request: the ledger finds its scope.
-    /// A hook's rules request settles without a hash; a second call is
-    /// idempotent; an unknown request settles nothing.
-    #[test]
-    fn shown_settles_an_until_shown_request() {
-        let (l, s) = (DeliveredLedger::new(8), scope("s1", Some("a1")));
-        let e = l.begin_epoch(&s, EpochStart::Startup);
-        l.record_held(&s, Some(e), Some("hook-1"), Hold::UntilShown, &keys("r#a"));
-        assert!(!l.is_delivered(&s, "r#a"));
-        assert!(!l.shown("hook-1", Some(&reply_sha256("x")), None), "a hash");
-        assert!(!l.is_delivered(&s, "r#a"));
-        assert!(l.shown("hook-1", None, None));
-        assert!(l.is_delivered(&s, "r#a"));
-        assert!(l.shown("hook-1", None, None), "idempotent");
-        assert!(!l.shown("nope", None, None));
-        // A guard request is not the plugin's to settle this way.
-        l.record(&s, Some(e), Some("edit"), true, &keys("r#b"));
-        assert!(!l.shown("edit", None, None));
-        assert!(!l.is_delivered(&s, "r#b"));
-    }
-
-    /// A clear or compact drops the request: a late shown settles nothing,
-    /// and the new context is owed the rule.
-    #[test]
-    fn shown_after_a_new_epoch_is_a_no_op() {
-        let (l, s) = (DeliveredLedger::new(8), scope("s1", None));
-        let e = l.begin_epoch(&s, EpochStart::Startup);
-        l.record_held(&s, Some(e), Some("hook-1"), Hold::UntilShown, &keys("r#a"));
-        l.begin_epoch(&s, EpochStart::Compact);
-        assert!(!l.shown("hook-1", None, None));
-        assert!(!l.is_delivered(&s, "r#a"));
-    }
-
-    /// A request no shown call reached leaves its keys owed.
-    #[test]
-    fn an_unshown_request_is_owed_again() {
-        let l = DeliveredLedger::with_timing(
-            8,
-            SESSION_IDLE_EXPIRY,
-            Duration::ZERO,
-            Duration::from_millis(1),
-        );
-        let s = scope("s1", None);
-        let e = l.begin_epoch(&s, EpochStart::Startup);
-        l.record_held(&s, Some(e), Some("lost"), Hold::UntilShown, &keys("r#a"));
-        assert!(!l.is_delivered(&s, "r#a"));
-        std::thread::sleep(Duration::from_millis(5));
-        assert!(!l.shown("lost", None, None), "past retention");
-        l.begin_epoch(&s, EpochStart::Resume);
-        assert!(!l.is_delivered(&s, "r#a"));
-    }
-
-    /// A task reply settles only on the hash of the text the daemon sent,
-    /// with the harness limit given.
-    #[test]
-    fn reply_settles_only_on_matching_hash() {
-        let (l, s) = (DeliveredLedger::new(8), scope("s1", None));
-        let e = l.begin_epoch(&s, EpochStart::Startup);
-        let text = "{\"id\":\"t-1\"} é";
-        l.record_held(
-            &s,
-            Some(e),
-            Some("reply:c1"),
-            Hold::UntilShown,
-            &keys("r#a"),
-        );
-        l.expect_reply("reply:c1", &reply_sha256(text), text.encode_utf16().count());
-        assert!(!l.shown("reply:c1", None, Some(10_000)), "no hash");
-        assert!(!l.shown("reply:c1", Some(&reply_sha256("other")), Some(10_000)));
-        assert!(
-            !l.shown("reply:c1", Some(&reply_sha256(text)), None),
-            "no limit"
-        );
-        assert!(!l.is_delivered(&s, "r#a"));
-        let upper = reply_sha256(text).to_uppercase();
-        assert!(l.shown("reply:c1", Some(&upper), Some(10_000)));
-        assert!(l.is_delivered(&s, "r#a"));
-        // A reply nothing recorded has no expectation to meet.
-        l.expect_reply("reply:none", &reply_sha256(text), 1);
-        assert!(!l.shown("reply:none", Some(&reply_sha256(text)), Some(10)));
-    }
-
-    /// A reply longer than the harness shows whole never settles.
-    #[test]
-    fn reply_over_the_harness_limit_never_settles() {
-        let (l, s) = (DeliveredLedger::new(8), scope("s1", None));
-        let e = l.begin_epoch(&s, EpochStart::Startup);
-        let text = "x".repeat(101);
-        l.record_held(
-            &s,
-            Some(e),
-            Some("reply:c1"),
-            Hold::UntilShown,
-            &keys("r#a"),
-        );
-        l.expect_reply("reply:c1", &reply_sha256(&text), 101);
-        assert!(!l.shown("reply:c1", Some(&reply_sha256(&text)), Some(100)));
-        assert!(!l.is_delivered(&s, "r#a"));
-        assert!(l.shown("reply:c1", Some(&reply_sha256(&text)), Some(101)));
     }
 
     /// A read counts at once; a pending edit counts once its caller settles

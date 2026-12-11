@@ -1489,7 +1489,6 @@ pub(crate) async fn start_daemon_on(
         .route("/mcp", post(handle_mcp))
         .route("/session/event", post(handle_http_session_event))
         .route("/context/owed", post(handle_http_context_owed))
-        .route("/context/shown", post(handle_http_context_shown))
         .route("/backup", post(handle_backup))
         .route("/export-graph", post(handle_export_graph))
         .route("/tasks/import", post(handle_tasks_import))
@@ -3143,8 +3142,8 @@ async fn handle_http_session_event(
 /// A tool hook asks which Golden Rules its session (and agent) is still owed
 /// (see `context::owed`): the namespace's current rules that the scope has
 /// not been shown, rendered as a rules block within the body's
-/// `budget_chars`. What the block carries counts once the plugin reports the
-/// reply's `request_id` shown (`/context/shown`). A body without a tracked
+/// `budget_chars`. What the block carries counts as delivered once answered.
+/// A body without a tracked
 /// session is a 400, a failed store read a 503; either way the plugin sends
 /// the frame's own rules.
 async fn handle_http_context_owed(
@@ -3181,38 +3180,6 @@ async fn handle_http_context_owed(
         Ok(body) => (StatusCode::OK, axum::Json(body)),
         Err(error) => failed(StatusCode::BAD_REQUEST, error),
     }
-}
-
-/// The plugin showed what a request sent: a rules block it wrote in its
-/// hook output (no `reply_sha256`), or a task reply the hook saw
-/// (`reply_sha256` of the text and the harness's `shown_max_chars`). The
-/// ledger finds the request's scope; `{settled}` says whether it settled.
-/// Memory only, no store access. 400 only without a `request_id`.
-async fn handle_http_context_shown(
-    State(state): State<AppState>,
-    Json(req): Json<serde_json::Value>,
-) -> impl axum::response::IntoResponse {
-    use axum::http::StatusCode;
-    use serde_json::Value;
-    let Some(request) = req
-        .get("request_id")
-        .and_then(Value::as_str)
-        .filter(|r| !r.is_empty())
-    else {
-        return (
-            StatusCode::BAD_REQUEST,
-            axum::Json(serde_json::json!({ "error": "a request_id is required" })),
-        );
-    };
-    let settled = state.delivered.shown(
-        request,
-        req.get("reply_sha256").and_then(Value::as_str),
-        req.get("shown_max_chars").and_then(Value::as_u64),
-    );
-    (
-        StatusCode::OK,
-        axum::Json(serde_json::json!({ "settled": settled })),
-    )
 }
 
 async fn handle_http_taxonomy(
@@ -5660,13 +5627,13 @@ mod tests {
         (status, serde_json::from_slice(&bytes).unwrap())
     }
 
-    /// `/context/owed` renders the block and mints the request; the rules
-    /// stay owed until `/context/shown` names that request, after which the
-    /// scope is owed nothing. A plugin-sent `settled` changes nothing.
+    /// `/context/owed` renders the block and counts what it answered at
+    /// once: the next call for the scope is owed nothing. The reply has no
+    /// request id, and a plugin-sent `settled` changes nothing.
     #[tokio::test]
-    async fn context_owed_and_shown_routes_deliver_each_rule_once() {
+    async fn context_owed_route_delivers_each_rule_once() {
         use axum::response::IntoResponse;
-        let root = scratch_root("context-owed-shown");
+        let root = scratch_root("context-owed-once");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let store = store_with_rules(&root, 2).await;
@@ -5676,17 +5643,6 @@ mod tests {
             async move {
                 json_of(
                     handle_http_context_owed(State(state), Json(body))
-                        .await
-                        .into_response(),
-                )
-                .await
-            }
-        };
-        let shown = |body: serde_json::Value| {
-            let state = state.clone();
-            async move {
-                json_of(
-                    handle_http_context_shown(State(state), Json(body))
                         .await
                         .into_response(),
                 )
@@ -5703,17 +5659,11 @@ mod tests {
         );
         assert!(block.contains("short %5Band%5D plain."), "{first}");
         assert_eq!(first["golden_rules"].as_array().unwrap().len(), 2);
-        let request = first["request_id"].as_str().unwrap().to_string();
-        // Not reported shown: owed again, even with a plugin `settled`.
+        assert!(first.get("request_id").is_none(), "{first}");
         let mut settle = ask.clone();
-        settle["settled"] = serde_json::json!([request]);
-        let (_, again) = owed(settle).await;
-        assert_eq!(again["golden_rules"].as_array().unwrap().len(), 2);
-        let (status, done) = shown(serde_json::json!({"request_id": request})).await;
-        assert_eq!((status, done), (200, serde_json::json!({"settled": true})));
-        let (_, after) = owed(ask.clone()).await;
+        settle["settled"] = serde_json::json!(["anything"]);
+        let (_, after) = owed(settle).await;
         assert_eq!(after["rules_block"], serde_json::json!(""), "{after}");
-        assert!(after.get("request_id").is_none(), "{after}");
         assert_eq!(after["already_delivered"].as_array().unwrap().len(), 2);
         // A budget too small for one line: nothing goes out, all stay owed.
         let tight = serde_json::json!({"namespace": "ns", "session_id": "s2", "budget_chars": 10});
@@ -5724,29 +5674,48 @@ mod tests {
         assert_eq!(status, 400);
         let (status, _) = owed(serde_json::json!({"session_id": "s1"})).await;
         assert_eq!(status, 400);
-        let (status, unknown) = shown(serde_json::json!({"request_id": "nope"})).await;
-        assert_eq!(
-            (status, unknown),
-            (200, serde_json::json!({"settled": false}))
-        );
-        let (status, _) = shown(serde_json::json!({"request_id": ""})).await;
-        assert_eq!(status, 400);
-        let (status, _) = shown(serde_json::json!({})).await;
-        assert_eq!(status, 400);
     }
 
-    /// A start report's reply carries the rendered block and a minted
-    /// request; `/context/shown` settles it.
+    /// A start report's reply carries the rendered block and no request id;
+    /// what it carries counts at once, so `/context/owed` then owes nothing.
     #[tokio::test]
-    async fn a_start_report_reply_carries_a_block_settled_by_shown() {
+    async fn a_start_report_reply_carries_a_block_counted_at_once() {
         use axum::response::IntoResponse;
-        let root = scratch_root("start-block-shown");
+        let _env = crate::daemon::project_root_env_test_lock();
+        let root = scratch_root("start-block-once");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let store = store_with_rules(&root, 1).await;
+        // The report's folder must be the namespace's checkout.
+        let repo = tempfile::tempdir().unwrap();
+        for args in [
+            &["init", "-q"][..],
+            &[
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "user.name=test",
+                "commit",
+                "--allow-empty",
+                "-q",
+                "-m",
+                "init",
+            ][..],
+        ] {
+            let ok = std::process::Command::new("git")
+                .args(args)
+                .current_dir(repo.path())
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok, "git {args:?}");
+        }
+        let dyn_store: Arc<dyn crate::traits::VectorStore> = store.clone();
+        crate::registry::cache_project_root(&dyn_store, None, "ns", &repo.path().to_string_lossy())
+            .await;
         let state = state_with_store(&root, vec![], store).await;
         let body = serde_json::json!({
-            "namespace": "ns", "session_id": "s1", "folder": root.to_string_lossy(),
+            "namespace": "ns", "session_id": "s1", "folder": repo.path().to_string_lossy(),
             "kind": "start", "reason": "startup", "request_id": "plugin-made",
         });
         let (_, reply) = json_of(
@@ -5761,9 +5730,7 @@ mod tests {
         .await;
         let block = reply["rules_block"].as_str().unwrap_or_default();
         assert!(block.contains("  - rule-0 | Rule 0:"), "{reply}");
-        let request = reply["request_id"].as_str().unwrap();
-        assert_ne!(request, "plugin-made");
-        assert!(state.delivered.shown(request, None, None));
+        assert!(reply.get("request_id").is_none(), "{reply}");
         let (_, owed) = json_of(
             handle_http_context_owed(
                 State(state.clone()),
@@ -5777,9 +5744,8 @@ mod tests {
     }
 
     /// `/context/owed` reads no store on a warm cache: it answers at once
-    /// while another caller holds the store's turn, and `/context/shown`
-    /// does too. A cold cache waits for the turn instead of failing at the
-    /// read budget, then answers.
+    /// while another caller holds the store's turn. A cold cache waits for
+    /// the turn instead of failing at the read budget, then answers.
     #[tokio::test(flavor = "multi_thread")]
     async fn context_owed_answers_while_the_store_turn_is_held() {
         use axum::response::IntoResponse;
@@ -5814,18 +5780,6 @@ mod tests {
             "a warm cache must not wait for the store: {:?}",
             started.elapsed()
         );
-        let request = warm["request_id"].as_str().unwrap().to_string();
-        let (status, done) = json_of(
-            handle_http_context_shown(
-                State(state.clone()),
-                Json(serde_json::json!({"request_id": request})),
-            )
-            .await
-            .into_response(),
-        )
-        .await;
-        assert_eq!((status, done), (200, serde_json::json!({"settled": true})));
-
         // Another namespace is a cache miss: it waits past the 250 ms read
         // budget for the turn rather than answering 503.
         let cold = tokio::spawn(owed(ask("other", "s2")));
@@ -5849,17 +5803,76 @@ mod tests {
         )
     }
 
-    /// Latency of `/context/owed` and `/context/shown` over real HTTP on the
-    /// daemon's own router (auth included), with 7 Golden Rules: 1,000
-    /// owed calls on a warm cache where nothing is owed, 1,000 where every
-    /// rule is owed (a new session each), and 1,000 shown calls. Run on
-    /// demand: `-- --ignored bench_owed --nocapture`.
+    /// The plugin's per-call timeout for `/context/owed`
+    /// (`OWED_RULES_TIMEOUT_MS`): a slower answer is a no-answer to it.
+    const PLUGIN_OWED_TIMEOUT_MS: f64 = 5000.0;
+
+    /// `count` concurrent `/context/owed` calls, one session each: their
+    /// latencies, the calls with no answer (an error or a non-200), and the
+    /// calls slower than the plugin's timeout.
+    async fn owed_burst(
+        client: &reqwest::Client,
+        base: &str,
+        namespace: &str,
+        tag: &str,
+        workers: usize,
+        per_worker: usize,
+    ) -> (Vec<f64>, usize, usize) {
+        let mut tasks = Vec::new();
+        for w in 0..workers {
+            let (client, url) = (client.clone(), format!("{base}/context/owed"));
+            let (namespace, tag) = (namespace.to_string(), tag.to_string());
+            tasks.push(tokio::spawn(async move {
+                let mut out = Vec::new();
+                for n in 0..per_worker {
+                    let body = serde_json::json!({
+                        "namespace": namespace, "session_id": format!("{tag}-{w}-{n}"),
+                    });
+                    let started = std::time::Instant::now();
+                    let answered = match client.post(&url).json(&body).send().await {
+                        Ok(r) if r.status().is_success() => {
+                            r.json::<serde_json::Value>().await.is_ok()
+                        }
+                        _ => false,
+                    };
+                    out.push((started.elapsed().as_secs_f64() * 1000.0, answered));
+                }
+                out
+            }));
+        }
+        let (mut ms, mut no_answer) = (Vec::new(), 0);
+        for t in tasks {
+            for (t, answered) in t.await.unwrap() {
+                ms.push(t);
+                no_answer += usize::from(!answered);
+            }
+        }
+        let slow = ms.iter().filter(|&&t| t > PLUGIN_OWED_TIMEOUT_MS).count();
+        (ms, no_answer, slow)
+    }
+
+    fn burst_line(label: &str, (ms, no_answer, slow): (Vec<f64>, usize, usize)) {
+        let n = ms.len();
+        println!(
+            "{label}: {}; no answer {no_answer} of {n} ({:.2}%); over 5,000 ms {slow} of {n} ({:.2}%)",
+            percentiles(ms),
+            100.0 * no_answer as f64 / n as f64,
+            100.0 * slow as f64 / n as f64,
+        );
+    }
+
+    /// Latency of `/context/owed` over real HTTP on the daemon's own router
+    /// (auth included), with 7 Golden Rules: a cold call, 1,000 calls on a
+    /// warm cache where nothing is owed, 1,000 where every rule is owed (a
+    /// new session each), then 64-way concurrent load while the store's turn
+    /// is held 300 ms of every 320, and a cold cache while the turn is held
+    /// 1 s and 6 s. Run on demand: `-- --ignored bench_owed --nocapture`.
     #[tokio::test(flavor = "multi_thread")]
     #[ignore]
-    async fn bench_owed_and_shown_latency() {
+    async fn bench_owed_latency() {
         let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _credential_guard = credential_file_test_lock();
-        let root = scratch_root("bench-owed-shown");
+        let root = scratch_root("bench-owed");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let store = store_with_rules(&root, 7).await;
@@ -5879,12 +5892,14 @@ mod tests {
         let token = std::fs::read_to_string(token_config_dir().join("daemon.token")).unwrap();
         let mut headers = reqwest::header::HeaderMap::new();
         headers.insert(reqwest::header::AUTHORIZATION, bearer(token.trim()));
+        // Long enough that a slow answer is measured, not cut off.
         let client = reqwest::Client::builder()
             .default_headers(headers)
+            .timeout(std::time::Duration::from_secs(60))
             .build()
             .unwrap();
-        let post = |path: &str, body: serde_json::Value| {
-            let (client, url) = (client.clone(), format!("{base}{path}"));
+        let post = |body: serde_json::Value| {
+            let (client, url) = (client.clone(), format!("{base}/context/owed"));
             async move {
                 let started = std::time::Instant::now();
                 let reply: serde_json::Value = client
@@ -5901,37 +5916,26 @@ mod tests {
         };
         let ask = |session: &str| serde_json::json!({"namespace": "ns", "session_id": session});
 
-        let (cold_ms, cold) = post("/context/owed", ask("warm")).await;
+        let (cold_ms, cold) = post(ask("warm")).await;
         assert_eq!(cold["golden_rules"].as_array().unwrap().len(), 7, "{cold}");
-        let request = cold["request_id"].as_str().unwrap().to_string();
-        let (_, done) = post("/context/shown", serde_json::json!({"request_id": request})).await;
-        assert_eq!(done["settled"], serde_json::json!(true));
-
         let mut warm = Vec::new();
         for _ in 0..1000 {
-            let (ms, reply) = post("/context/owed", ask("warm")).await;
+            let (ms, reply) = post(ask("warm")).await;
             assert_eq!(reply["rules_block"], serde_json::json!(""));
             warm.push(ms);
         }
-        let (mut owed, mut shown) = (Vec::new(), Vec::new());
+        let mut owed = Vec::new();
         for n in 0..1000 {
-            let (ms, reply) = post("/context/owed", ask(&format!("owed-{n}"))).await;
+            let (ms, reply) = post(ask(&format!("owed-{n}"))).await;
             assert_eq!(reply["golden_rules"].as_array().unwrap().len(), 7);
             owed.push(ms);
-            let request = reply["request_id"].as_str().unwrap().to_string();
-            let (ms, done) =
-                post("/context/shown", serde_json::json!({"request_id": request})).await;
-            assert_eq!(done["settled"], serde_json::json!(true));
-            shown.push(ms);
         }
         println!("cold /context/owed (store read): {cold_ms:.2} ms");
         println!("warm /context/owed, nothing owed: {}", percentiles(warm));
         println!("/context/owed, 7 rules owed: {}", percentiles(owed));
-        println!("/context/shown: {}", percentiles(shown));
 
-        // Concurrent load while another caller holds the store's turn now
-        // and then (as a long write would): 64 workers, each 32 owed + shown
-        // pairs. A no-answer is anything but a 200 within the plugin's 5 s.
+        // Warm cache, 64 workers x 32 calls, while another caller holds the
+        // store's turn 300 ms of every 320 (as long writes would).
         let holder = {
             let store = store.clone();
             tokio::spawn(async move {
@@ -5943,65 +5947,25 @@ mod tests {
                 }
             })
         };
-        let timed = reqwest::Client::builder()
-            .default_headers({
-                let mut h = reqwest::header::HeaderMap::new();
-                h.insert(reqwest::header::AUTHORIZATION, bearer(token.trim()));
-                h
-            })
-            .timeout(std::time::Duration::from_secs(5))
-            .build()
-            .unwrap();
-        let no_answer = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let mut workers = Vec::new();
-        for w in 0..64 {
-            let (client, base, no_answer) = (timed.clone(), base.clone(), no_answer.clone());
-            workers.push(tokio::spawn(async move {
-                let mut ms = Vec::new();
-                let call = |path: &str, body: serde_json::Value| {
-                    let (client, url) = (client.clone(), format!("{base}{path}"));
-                    async move {
-                        let started = std::time::Instant::now();
-                        let reply = match client.post(url).json(&body).send().await {
-                            Ok(r) if r.status().is_success() => r.json::<serde_json::Value>().await.ok(),
-                            _ => None,
-                        };
-                        (started.elapsed().as_secs_f64() * 1000.0, reply)
-                    }
-                };
-                for n in 0..32 {
-                    let body = serde_json::json!({"namespace": "ns", "session_id": format!("load-{w}-{n}")});
-                    let (t, reply) = call("/context/owed", body).await;
-                    ms.push(t);
-                    let Some(reply) = reply else {
-                        no_answer.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        continue;
-                    };
-                    let Some(request) = reply["request_id"].as_str() else {
-                        continue;
-                    };
-                    let body = serde_json::json!({"request_id": request});
-                    if call("/context/shown", body).await.1.is_none() {
-                        no_answer.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    }
-                }
-                ms
-            }));
-        }
-        let mut loaded = Vec::new();
-        for w in workers {
-            loaded.extend(w.await.unwrap());
-        }
+        let loaded = owed_burst(&client, &base, "ns", "load", 64, 32).await;
         holder.await.unwrap();
-        let calls = 64 * 32 * 2;
-        println!(
-            "/context/owed under 64-way load, store turn held 300 ms of every 320: {}",
-            percentiles(loaded)
+        burst_line(
+            "warm, 64-way load, store turn held 300 ms of every 320",
+            loaded,
         );
-        println!(
-            "no answer (non-200 or > 5 s): {} of {calls} calls",
-            no_answer.load(std::sync::atomic::Ordering::Relaxed)
-        );
+
+        // Cold cache (a namespace not read yet), 64 concurrent calls, while
+        // the turn is held for `hold`: each call waits for the store.
+        for (hold, namespace) in [(1000u64, "cold-one"), (6000, "cold-six")] {
+            let turn = store.hold_turn_for_test().await;
+            let release = tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(hold)).await;
+                drop(turn);
+            });
+            let burst = owed_burst(&client, &base, namespace, namespace, 64, 1).await;
+            release.await.unwrap();
+            burst_line(&format!("cold, 64 calls, store turn held {hold} ms"), burst);
+        }
         stop_daemon(&client, &base, daemon).await;
     }
 

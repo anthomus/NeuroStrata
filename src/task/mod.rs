@@ -32069,8 +32069,7 @@ exit 0
             so_hook_shows(store, ledger, session).await;
         }
 
-        /// A hook block the daemon rendered and the plugin showed: the
-        /// plugin reports its request shown at once.
+        /// A hook block the daemon rendered, counted once answered.
         async fn so_hook_shows(
             store: &Arc<dyn VectorStore>,
             ledger: &crate::context::delivered::DeliveredLedger,
@@ -32084,12 +32083,7 @@ exit 0
             .await
             .expect("read rules");
             let body = json!({"namespace": SO_NS, "session_id": session});
-            let reply = crate::context::owed::owed_reply(&body, SO_NS, rules, ledger)
-                .expect("record rules");
-            if let Some(request) = reply["request_id"].as_str() {
-                assert!(ledger.shown(request, None, None), "{reply}");
-            }
-            reply
+            crate::context::owed::owed_reply(&body, SO_NS, rules, ledger).expect("record rules")
         }
 
         async fn so_claim(
@@ -32244,65 +32238,31 @@ exit 0
             assert_eq!(rules[0]["snippet"].as_str().unwrap(), text);
         }
 
-        /// A claim named by `request_id` counts only once the plugin settles
-        /// it (the agent got the reply): a claim whose reply was lost sends
-        /// the rules whole again, and a settled one makes the next claim
-        /// name them by id.
+        /// A claim reply counts at once: a request id it carries is dropped,
+        /// `reply_confirmed` or not, so the next claim names the rules by id.
         #[tokio::test]
-        async fn a_claim_reply_counts_only_once_its_request_is_settled() {
-            let store = temp_store().await;
-            let text = so_rule_text("v1");
-            so_seed(&store, "rule-1", "rule", &text, true).await;
-            let ledger = crate::context::delivered::DeliveredLedger::default();
-            // A repeat claim of one task carries no context: one task each.
-            let (first, second, third) = (
-                so_task(&store).await,
-                so_task(&store).await,
-                so_task(&store).await,
-            );
-            let whole = |reply: &Value| {
-                let ctx = &reply["auto_retrieved_context"];
-                let rules = ctx["golden_rules"].as_array().cloned().unwrap_or_default();
-                rules.len() == 1
-                    && rules[0]["snippet"].as_str() == Some(text.as_str())
-                    && !so_held(ctx).contains(&"rule-1".to_string())
-            };
-            let lost =
-                json!({"session_id": "s1", "request_id": "claim-1", "reply_confirmed": true});
-            assert!(whole(&so_claim(&store, &ledger, &first, lost).await));
-            let scope = crate::context::delivered::SessionScope::new(SO_NS, "s1", None);
-            let key = crate::context::delivered::delivery_key("rule-1", &text);
-            assert!(!ledger.is_delivered(&scope, &key), "pending, not delivered");
-            // Never settled: the next claim sends the rules whole again.
-            let got = json!({"session_id": "s1", "request_id": "claim-2", "reply_confirmed": true});
-            let reply = so_claim(&store, &ledger, &second, got).await;
-            assert!(whole(&reply), "{reply}");
-            // The plugin reports the second one shown (no expected text was
-            // recorded outside the MCP dispatch, so no hash is asked for).
-            assert!(ledger.shown("claim-2", None, None));
-            assert!(ledger.is_delivered(&scope, &key));
-            let owed = so_hook_shows(&store, &ledger, "s1").await;
-            assert!(so_ids(&owed, "golden_rules").is_empty(), "{owed}");
-            let reply = so_claim(&store, &ledger, &third, json!({"session_id": "s1"})).await;
-            let ctx = &reply["auto_retrieved_context"];
-            assert!(so_ids(ctx, "golden_rules").is_empty(), "{ctx}");
-            assert!(so_held(ctx).contains(&"rule-1".to_string()), "{ctx}");
-        }
-
-        /// A request id the plugin did not mark is dropped: the claim counts
-        /// at once, as a claim without one does.
-        #[tokio::test]
-        async fn an_unmarked_request_id_counts_at_once() {
+        async fn a_claim_reply_counts_at_once_whatever_request_it_names() {
             let store = temp_store().await;
             so_seed(&store, "rule-1", "rule", &so_rule_text("v1"), true).await;
-            let ledger = crate::context::delivered::DeliveredLedger::default();
-            let (first, second) = (so_task(&store).await, so_task(&store).await);
-            let made_up = json!({"session_id": "s1", "request_id": "agent-made"});
-            so_claim(&store, &ledger, &first, made_up).await;
-            let reply = so_claim(&store, &ledger, &second, json!({"session_id": "s1"})).await;
-            let ctx = &reply["auto_retrieved_context"];
-            assert!(so_ids(ctx, "golden_rules").is_empty(), "{ctx}");
-            assert!(so_held(ctx).contains(&"rule-1".to_string()), "{ctx}");
+            for extra in [
+                json!({"request_id": "agent-made"}),
+                json!({"request_id": "claim-1", "reply_confirmed": true}),
+            ] {
+                let ledger = crate::context::delivered::DeliveredLedger::default();
+                let (first, second) = (so_task(&store).await, so_task(&store).await);
+                let mut args = json!({"session_id": "s1"});
+                for (k, v) in extra.as_object().unwrap() {
+                    args[k] = v.clone();
+                }
+                so_claim(&store, &ledger, &first, args).await;
+                let reply = so_claim(&store, &ledger, &second, json!({"session_id": "s1"})).await;
+                let ctx = &reply["auto_retrieved_context"];
+                assert!(so_ids(ctx, "golden_rules").is_empty(), "{extra}: {ctx}");
+                assert!(
+                    so_held(ctx).contains(&"rule-1".to_string()),
+                    "{extra}: {ctx}"
+                );
+            }
         }
 
         #[tokio::test]
