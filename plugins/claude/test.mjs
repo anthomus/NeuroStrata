@@ -1710,7 +1710,12 @@ test("a pending report goes out before the agent's own prefixed MCP call", async
 
 test('the daemon decides which sessions and subagents are owed the Golden Rules', async () => {
   const rule = { id: 'r-1', content: 'Rule one: claim before editing' }
+  // Like the daemon: rules handed out are pending under the call's
+  // request_id and count as delivered only once a later call settles it.
   const held = new Map()
+  const pending = new Map()
+  const handedOut = []
+  const settledIds = []
   const owedBodies = []
   const server = http.createServer((req, res) => {
     let body = ''
@@ -1720,13 +1725,23 @@ test('the daemon decides which sessions and subagents are owed the Golden Rules'
       const scope = `${b.session_id}|${b.agent_id ?? ''}`
       const keys = held.get(scope) ?? new Set()
       held.set(scope, keys)
+      for (const id of Array.isArray(b.settled) ? b.settled : []) {
+        settledIds.push(id)
+        const p = pending.get(id)
+        if (p?.scope === scope) for (const k of p.keys) keys.add(k)
+        pending.delete(id)
+      }
       const reply = (value) => {
         res.writeHead(200, { 'Content-Type': 'application/json' })
         res.end(JSON.stringify(value))
       }
       const owedNow = () => {
         const owed = keys.has(rule.id) ? [] : [rule]
-        keys.add(rule.id)
+        // Without a request id nothing is recorded: the rules stay owed.
+        if (owed.length > 0 && b.request_id) {
+          pending.set(b.request_id, { scope, keys: [rule.id] })
+          handedOut.push(b.request_id)
+        }
         return { golden_rules: owed, already_delivered: [] }
       }
       if (req.url === '/session/event')
@@ -1781,6 +1796,10 @@ test('the daemon decides which sessions and subagents are owed the Golden Rules'
     assert.equal(count(sub2), 0, sub2)
     assert.ok(owedBodies.some((b) => b.agent_id === 'agent-9'))
     assert.ok(owedBodies.every((b) => b.rules === undefined))
+    // Each request whose rules a hook showed was settled on a later call.
+    assert.equal(handedOut.length, 3, `handed out: ${handedOut}`)
+    for (const id of handedOut)
+      assert.ok(settledIds.includes(id), `${id} never settled: ${settledIds}`)
   } finally {
     server.closeAllConnections?.()
     server.close()
