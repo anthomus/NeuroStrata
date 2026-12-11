@@ -183,7 +183,8 @@ impl SemanticEvaluator {
     /// the answer is the same empty list. What the skip also drops is the
     /// per-row "missing required metadata field" warning `rules_from_rows`
     /// logs for each of those rule rows on every call. If the store cannot
-    /// answer, or the query fails, the guard lists as before.
+    /// answer, or the query fails for a reason other than a busy turn, the
+    /// guard lists as before.
     ///
     /// A busy store turn that dispatched nothing is retried a few times
     /// (`retry_undispatched_busy`), here, so validation and
@@ -212,9 +213,10 @@ impl SemanticEvaluator {
                 Ok(Some(false)) => return Ok(Vec::new()),
                 Ok(_) => {}
                 // A busy turn would make the listings wait out the same
-                // holder again. Return it so the retry pays one wait per
-                // try, not two.
-                Err(e) if crate::store::ladybug::is_undispatched_store_busy(&e) => return Err(e),
+                // holder again. Return it so a try pays one wait, not two.
+                // `candidate_rules` retries it only when nothing was
+                // dispatched.
+                Err(e) if crate::store::ladybug::is_store_busy(&e) => return Err(e),
                 Err(e) => {
                     tracing::debug!("guard rule existence check failed, listing instead: {e}");
                 }
@@ -244,7 +246,10 @@ impl SemanticEvaluator {
             for memory_type in RULE_MEMORY_TYPES {
                 let listed = match self.store.list(namespace, None, Some(memory_type)).await {
                     Ok(listed) => listed,
-                    Err(e) if namespace == own => {
+                    // A busy store is an error for every namespace, not a
+                    // missing namespace: skipping it would drop that
+                    // namespace's blocking rules from this evaluation.
+                    Err(e) if namespace == own || crate::store::ladybug::is_store_busy(&e) => {
                         return Err(e.context(format!(
                             "could not list {memory_type} rows in '{namespace}'"
                         )));
@@ -776,6 +781,32 @@ mod tests {
         }
         let err = listed.expect_err("listing a busy store fails");
         assert!(err.contains("busy"), "{err}");
+    }
+
+    /// A busy `global` listing rejects like a busy listing of the guard's own
+    /// namespace. Skipping it, as other `global` listing errors are skipped,
+    /// would drop global blocking rules while the store is contended.
+    #[tokio::test]
+    async fn a_busy_global_rule_listing_fails_closed() {
+        use crate::guard::testkit::{MockStore, StubEmbedder};
+        let mock = Arc::new(MockStore::new());
+        let store: Arc<dyn VectorStore> = mock.clone();
+        seed(
+            &store,
+            "guard",
+            "seeded-rule",
+            "rule",
+            guard_fields("seeded-rule", "docker"),
+        )
+        .await;
+        mock.set_list_busy_in("global");
+        let evaluator = SemanticEvaluator::new(store, Arc::new(StubEmbedder), "guard");
+
+        let err = evaluator
+            .candidate_rules()
+            .await
+            .expect_err("a busy global listing must not pass with fewer rules");
+        assert!(crate::store::ladybug::is_store_busy(&err), "{err:#}");
     }
 
     /// Concurrent firings of the same rule must not lose increments: the
