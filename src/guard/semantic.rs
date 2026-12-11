@@ -183,10 +183,21 @@ impl SemanticEvaluator {
     /// the answer is the same empty list. What the skip also drops is the
     /// per-row "missing required metadata field" warning `rules_from_rows`
     /// logs for each of those rule rows on every call. If the store cannot
-    /// answer, or the query fails, the guard lists as before. A busy store
-    /// turn that dispatched nothing is returned as an error instead, for the
-    /// validator to retry.
+    /// answer, or the query fails, the guard lists as before.
+    ///
+    /// A busy store turn that dispatched nothing is retried a few times
+    /// (`retry_undispatched_busy`), here, so validation and
+    /// `neurostrata_guard_list_rules` both get it. Still busy after the last
+    /// try is an error: the validator rejects on it.
     pub async fn candidate_rules(&self) -> Result<Vec<BehavioralRule>> {
+        crate::store::ladybug::retry_undispatched_busy("guard rule listing", || {
+            self.candidate_rules_once()
+        })
+        .await
+    }
+
+    /// One try of `candidate_rules`.
+    async fn candidate_rules_once(&self) -> Result<Vec<BehavioralRule>> {
         let namespaces = self.rule_namespaces();
         #[cfg(test)]
         let probe = !self.list_only;
@@ -201,8 +212,8 @@ impl SemanticEvaluator {
                 Ok(Some(false)) => return Ok(Vec::new()),
                 Ok(_) => {}
                 // A busy turn would make the listings wait out the same
-                // holder again. Return it so the caller's retry pays one
-                // wait per try, not two.
+                // holder again. Return it so the retry pays one wait per
+                // try, not two.
                 Err(e) if crate::store::ladybug::is_undispatched_store_busy(&e) => return Err(e),
                 Err(e) => {
                     tracing::debug!("guard rule existence check failed, listing instead: {e}");
@@ -683,6 +694,88 @@ mod tests {
             .collect();
         let err = rules_within_cap("probe", rows).expect_err("over the cap must refuse");
         assert!(err.to_string().contains("exceed the"), "{err}");
+    }
+
+    /// A store with one blocking guard rule triggered by `docker`.
+    async fn store_with_blocking_rule() -> (
+        Arc<crate::store::ladybug::LadybugStore>,
+        crate::guard::GuardValidator,
+        tempfile::TempDir,
+    ) {
+        use crate::guard::testkit::StubEmbedder;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = Arc::new(
+            crate::store::ladybug::LadybugStore::for_testing(dir.path().join("db"), 4)
+                .expect("open temp database"),
+        );
+        store.init("guard").await.expect("init");
+        store
+            .upsert(
+                "guard",
+                "rule-docker",
+                vec![0.0; 4],
+                rule_row("rule-docker", 1.0, "guard_rule").payload,
+            )
+            .await
+            .expect("seed the rule");
+        let dyn_store: Arc<dyn VectorStore> = store.clone();
+        let validator =
+            crate::guard::GuardValidator::new(dyn_store, Arc::new(StubEmbedder), "guard").await;
+        (store, validator, dir)
+    }
+
+    /// Another caller holds the store turn past the 250 ms read wait while
+    /// the guard loads its rules. The listing is retried, and the blocking
+    /// rule is still enforced once the turn frees.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn rule_loading_waits_out_a_briefly_busy_store() {
+        use crate::guard::models::ValidateVerdict;
+        let (store, validator, _dir) = store_with_blocking_rule().await;
+
+        let held = store.hold_turn_for_tests().await;
+        let release = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+            drop(held);
+        });
+        let (verdict, fired) = validator
+            .validate("bash", "docker run alpine", "", false)
+            .await;
+        release.await.expect("release task");
+
+        match verdict {
+            ValidateVerdict::DeterministicReject { reasons, .. } => assert!(
+                reasons.iter().any(|r| r.contains("Action violates rule")),
+                "{reasons:?}"
+            ),
+            other => panic!("the blocking rule must fire after the retry: {other:?}"),
+        }
+        assert_eq!(fired, vec!["rule-docker".to_string()]);
+    }
+
+    /// A store still busy after every try rejects the action with the rule
+    /// loading error, and the rule listing tool reports busy: neither passes
+    /// with fewer rules than exist.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn rule_loading_fails_closed_when_the_store_stays_busy() {
+        use crate::guard::models::ValidateVerdict;
+        let (store, validator, _dir) = store_with_blocking_rule().await;
+
+        let held = store.hold_turn_for_tests().await;
+        let (verdict, _) = validator.validate("bash", "echo hi", "", false).await;
+        let listed = validator.list_rules().await;
+        drop(held);
+
+        match verdict {
+            ValidateVerdict::DeterministicReject { reasons, .. } => assert!(
+                reasons
+                    .iter()
+                    .any(|r| r.contains("Semantic evaluation error") && r.contains("busy")),
+                "{reasons:?}"
+            ),
+            other => panic!("a busy store must reject, got {other:?}"),
+        }
+        let err = listed.expect_err("listing a busy store fails");
+        assert!(err.contains("busy"), "{err}");
     }
 
     /// Concurrent firings of the same rule must not lose increments: the
