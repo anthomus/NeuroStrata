@@ -2890,8 +2890,8 @@ fn persist_session_file_dropping_stale(
 
 /// The single rendered prompt used for BOTH the budget measurement and the
 /// final output, so a prompt that measures under 3,500 chars cannot grow past
-/// it in the copy that is actually emitted. Golden Rule ids/never dropped:
-/// shedding only tightens their snippet after hits/bridges/taxonomy are gone.
+/// it in the copy that is actually emitted. Golden Rules are never dropped
+/// nor cut: shedding removes hits, bridges and taxonomy only.
 fn render_subagent_prompt(
     namespace: &str,
     task_id: &str,
@@ -2924,14 +2924,14 @@ fn render_subagent_prompt(
     )
 }
 
-/// Rebuild the Golden Rule prompt lines at a shorter snippet length. Every
-/// rule keeps its id and its line — only the snippet shrinks (240 -> 60 min).
-fn golden_prompt_lines(golden_rules: &[SearchResult], snippet_len: usize) -> Vec<String> {
+/// The Golden Rule prompt lines, each rule whole: the block is pasted into a
+/// blank subagent, which has no other copy of the rules.
+fn golden_prompt_lines(golden_rules: &[SearchResult]) -> Vec<String> {
     golden_rules
         .iter()
         .map(|r| {
-            let snippet: String = r.payload.content.chars().take(snippet_len).collect();
-            let presented = crate::rdf::provenance::decorate_content(&snippet, &r.payload.metadata);
+            let presented =
+                crate::rdf::provenance::decorate_content(&r.payload.content, &r.payload.metadata);
             format!(
                 "  - [GOLDEN {}] `{}`: {}",
                 r.payload.memory_type,
@@ -4891,15 +4891,31 @@ pub async fn build_task_graph_context(
     payload: &MemoryPayload,
 ) -> (Value, String) {
     let golden_rules = collect_golden_rules(store, namespace, None).await;
+    build_task_graph_context_with_rules(store, namespace, task_id, vector, payload, &golden_rules)
+        .await
+}
+
+/// [`build_task_graph_context`] with the Golden Rules already read, so a
+/// claim or create reads them once and the context and the send-once filter
+/// (and, on claim, the session file) all see the same list.
+pub async fn build_task_graph_context_with_rules(
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+    task_id: &str,
+    vector: &[f32],
+    payload: &MemoryPayload,
+    golden_rules: &[SearchResult],
+) -> (Value, String) {
     let mut golden_json = Vec::new();
-    let mut golden_lines = golden_prompt_lines(&golden_rules, 240);
-    let mut golden_snippet_len = 240usize;
+    let golden_lines = golden_prompt_lines(golden_rules);
     let mut seen_ids: HashSet<String> = HashSet::new();
 
-    for r in &golden_rules {
+    // A Golden Rule is never cut: its "snippet" is the whole rule, also on a
+    // stateless call that keeps no delivery state.
+    for r in golden_rules {
         seen_ids.insert(r.id.clone());
-        let snippet: String = r.payload.content.chars().take(240).collect();
-        let presented = crate::rdf::provenance::decorate_content(&snippet, &r.payload.metadata);
+        let presented =
+            crate::rdf::provenance::decorate_content(&r.payload.content, &r.payload.metadata);
         let mut entry = json!({
             "id": r.id,
             "memory_type": r.payload.memory_type,
@@ -5184,7 +5200,9 @@ pub async fn build_task_graph_context(
         .unwrap_or_default();
 
     // Full-prompt budget enforcement (Task 13 P1-9): one renderer for both
-    // measuring and output. Cap the Goal line, then shed in R2.4 order.
+    // measuring and output. Cap the Goal line, then shed in R2.4 order. The
+    // Golden Rules are never shed nor cut, so a rule load larger than the
+    // budget makes the prompt longer than 3,500 chars by that much.
     let goal: String = payload.content.chars().take(240).collect();
     loop {
         let candidate = render_subagent_prompt(
@@ -5205,14 +5223,11 @@ pub async fn build_task_graph_context(
             bridges_prompt = String::new();
         } else if !taxonomy_prompt.is_empty() {
             taxonomy_prompt = String::new();
-        } else if golden_snippet_len > 60 {
-            golden_snippet_len = std::cmp::max(60, golden_snippet_len.saturating_sub(30));
-            golden_lines = golden_prompt_lines(&golden_rules, golden_snippet_len);
         } else {
             break;
         }
     }
-    let mut subagent_prompt = render_subagent_prompt(
+    let subagent_prompt = render_subagent_prompt(
         namespace,
         task_id,
         &goal,
@@ -5221,18 +5236,135 @@ pub async fn build_task_graph_context(
         &bridges_prompt,
         &taxonomy_prompt,
     );
-    // Review IMPORTANT-3: an extreme Golden Rule load can still exceed 3,500
-    // after every shed stage. Golden Rule ids/lines are emitted first in the
-    // hits block, so a char-boundary-safe prefix cap keeps as many as fit and
-    // never splits a UTF-8 scalar. The assert below stays as a postcondition.
-    if subagent_prompt.chars().count() > 3500 {
-        subagent_prompt = subagent_prompt.chars().take(3500).collect();
-    }
-    assert!(
-        subagent_prompt.chars().count() <= 3500,
-        "rendered subagent prompt exceeded the 3,500-char bound"
-    );
     (auto_retrieved_context, subagent_prompt)
+}
+
+/// Send-once for the graph context of a claim or create: a memory the
+/// session's context already holds this epoch is named in `already_delivered`
+/// instead of sent again. Golden Rules are keyed on the same whole text the
+/// session hooks record (`current_golden_rules`) and, when owed, go out whole,
+/// never as a snippet. A failed rule read (`rules_failed`) sends the context
+/// as built. Returns the context and the ledger keys of the rows that went
+/// out; the caller records them (`record_keys`) only once the reply is
+/// certain, so a failed save never marks text as delivered. Items are keyed
+/// on the snippet the agent reads, on purpose: keying on the whole content
+/// would mark text delivered that the agent never saw.
+///
+/// `full_rows` (the caller passed `include_metadata: true`) asks for every
+/// row with its metadata, which a lean reply never sent: such a reply looks
+/// for the row's [`full_row_key`], so a row an earlier lean reply or a hook
+/// already delivered still goes out in full once. It records both keys.
+fn send_owed_context(
+    mut context: Value,
+    golden: &[SearchResult],
+    rules_failed: bool,
+    full_rows: bool,
+    delivery: Option<&crate::context::send_once::Delivery<'_>>,
+) -> (Value, Vec<String>) {
+    use crate::context::delivered::delivery_key;
+    use crate::context::send_once::split_owed_keyed;
+    let mut sent: Vec<String> = Vec::new();
+    let Some(d) = delivery else {
+        return (context, sent);
+    };
+    let lookup_key = |id: &str, content: &str| {
+        if full_rows {
+            full_row_key(id, content)
+        } else {
+            delivery_key(id, content)
+        }
+    };
+    let record = |sent: &mut Vec<String>, id: &str, content: &str| {
+        sent.push(delivery_key(id, content));
+        if full_rows {
+            sent.push(full_row_key(id, content));
+        }
+    };
+    let row_id = |r: &Value| {
+        r.get("id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string()
+    };
+    let snippet = |r: &Value| {
+        r.get("snippet")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string()
+    };
+    let mut held: Vec<String> = Vec::new();
+    let mut held_items: Vec<String> = Vec::new();
+    let rules: Option<HashMap<String, String>> = (!rules_failed).then(|| {
+        golden
+            .iter()
+            .map(|r| (r.id.clone(), r.payload.content.clone()))
+            .collect()
+    });
+    let list = |context: &mut Value, key: &str| -> Vec<Value> {
+        match context.get_mut(key).map(Value::take) {
+            Some(Value::Array(rows)) => rows,
+            _ => Vec::new(),
+        }
+    };
+    if let Some(rules) = rules {
+        let entries = list(&mut context, "golden_rules");
+        let (mut owed, h) = split_owed_keyed(Some(d), entries, |r| {
+            let id = row_id(r);
+            let content = rules.get(&id).cloned().unwrap_or_else(|| snippet(r));
+            let key = lookup_key(&id, &content);
+            (id, key)
+        });
+        for entry in owed.iter_mut() {
+            let id = row_id(entry);
+            if let Some(content) = rules.get(&id) {
+                let metadata = entry.get("metadata").cloned().unwrap_or(Value::Null);
+                entry["snippet"] =
+                    json!(crate::rdf::provenance::decorate_content(content, &metadata));
+                record(&mut sent, &id, content);
+            } else {
+                record(&mut sent, &id, &snippet(entry));
+            }
+        }
+        held = h;
+        context["golden_rules"] = Value::Array(owed);
+    }
+    let items = list(&mut context, "items");
+    let (owed_items, h) = split_owed_keyed(Some(d), items, |r| {
+        let id = row_id(r);
+        let key = lookup_key(&id, &snippet(r));
+        (id, key)
+    });
+    held_items.extend(h);
+    for r in &owed_items {
+        record(&mut sent, &row_id(r), &snippet(r));
+    }
+    // These two lists repeat rows of `items`.
+    for key in ["normative_memories", "structural_anchors"] {
+        let rows = list(&mut context, key);
+        let kept: Vec<Value> = rows
+            .into_iter()
+            .filter(|r| !held_items.contains(&row_id(r)))
+            .collect();
+        context[key] = Value::Array(kept);
+    }
+    context["items"] = Value::Array(owed_items);
+    for id in held_items {
+        if !held.contains(&id) {
+            held.push(id);
+        }
+    }
+    context["already_delivered"] = json!(held);
+    (context, sent)
+}
+
+/// The ledger key of a row sent in full, with its metadata
+/// (`include_metadata: true`). A lean reply or a hook sends only the text,
+/// so a later call that asks for metadata must not find the row delivered.
+fn full_row_key(id: &str, content: &str) -> String {
+    format!(
+        "{}~meta",
+        crate::context::delivered::delivery_key(id, content)
+    )
 }
 
 /// The memory lists in `auto_retrieved_context` whose rows carry each memory's
@@ -5250,7 +5382,7 @@ const CONTEXT_MEMORY_LISTS: [&str; 4] = [
 /// golden rule can live in `global`. A repeat claim by the session that holds
 /// the task returns no context at all, so `include_metadata` only helps on
 /// create or on the claim that takes the task.
-const TRIMMED_CONTEXT_NOTE: &str = "rows are trimmed to a snippet. One memory's whole text: neurostrata_get_memory with id and namespace (this task's namespace; a golden rule not found there is in global). Every row's details: pass include_metadata: true to neurostrata_task_create, or to the neurostrata_task_claim call that takes the task (a repeat claim by the same session returns no context)";
+const TRIMMED_CONTEXT_NOTE: &str = "rows are trimmed to a snippet (golden_rules rows carry the whole rule). One memory's whole text: neurostrata_get_memory with id and namespace (this task's namespace; a golden rule not found there is in global). Every row's details: pass include_metadata: true to neurostrata_task_create, or to the neurostrata_task_claim call that takes the task (a repeat claim by the same session returns no context)";
 
 /// The context `task_claim` and `task_create` answer with by default: the
 /// same keys, each memory row cut to id, type, location and snippet (plus a
@@ -6159,6 +6291,7 @@ pub async fn handle_task_create(
     args: Value,
     emb: Arc<dyn Embedder>,
     store: Arc<dyn VectorStore>,
+    delivered: &crate::context::delivered::DeliveredLedger,
 ) -> String {
     let namespace = match required_str(&args, "namespace") {
         Ok(n) => n,
@@ -6316,8 +6449,21 @@ pub async fn handle_task_create(
     {
         Ok((id, mut payload)) => {
             let vector = emb.embed(&payload.content).await.unwrap_or_default();
-            let (hits_json, subagent_prompt) =
-                build_task_graph_context(&store, &namespace, &id, &vector, &payload).await;
+            let (golden, rules_failed) =
+                collect_golden_rules_checked(&store, &namespace, None).await;
+            let (hits_json, subagent_prompt) = build_task_graph_context_with_rules(
+                &store, &namespace, &id, &vector, &payload, &golden,
+            )
+            .await;
+            let delivery =
+                crate::context::send_once::delivery_from_route_args(&args, &namespace, delivered);
+            let (hits_json, sent) = send_owed_context(
+                hits_json,
+                &golden,
+                rules_failed,
+                wants_metadata(&args),
+                delivery.as_ref(),
+            );
             // Re-read the freshest row under the task claim lock so a
             // concurrent create/update cannot be overwritten mid-context-build.
             let claim_mutex = claim_lock(&id);
@@ -6339,6 +6485,9 @@ pub async fn handle_task_create(
                     json!(subagent_prompt),
                 );
             }
+            // The reply below always goes out: what it carries is recorded,
+            // and counts once the plugin settles its request_id, if it gave one.
+            crate::context::send_once::record_keys(delivery.as_ref(), &sent);
             let hits_json = if wants_metadata(&args) {
                 hits_json
             } else {
@@ -7243,7 +7392,11 @@ pub(crate) fn caller_session_id(supplied: Option<&str>) -> Option<String> {
         .map(str::to_string)
 }
 
-pub async fn handle_task_claim(args: Value, store: Arc<dyn VectorStore>) -> String {
+pub async fn handle_task_claim(
+    args: Value,
+    store: Arc<dyn VectorStore>,
+    delivered: &crate::context::delivered::DeliveredLedger,
+) -> String {
     let id = match required_str(&args, "id") {
         Ok(v) => v.to_string(),
         Err(e) => return e,
@@ -7463,8 +7616,25 @@ pub async fn handle_task_claim(args: Value, store: Arc<dyn VectorStore>) -> Stri
     // BEFORE the single save, while _claim_guard is still held, so a
     // concurrent claim cannot observe a row without the injection.
 
-    let (hits_json, subagent_prompt) =
-        build_task_graph_context(&store, &namespace, &id, &vector, &task.payload).await;
+    let (golden, rules_failed) = collect_golden_rules_checked(&store, &namespace, None).await;
+    let (hits_json, subagent_prompt) = build_task_graph_context_with_rules(
+        &store,
+        &namespace,
+        &id,
+        &vector,
+        &task.payload,
+        &golden,
+    )
+    .await;
+    let delivery =
+        crate::context::send_once::delivery_from_route_args(&args, &namespace, delivered);
+    let (hits_json, sent) = send_owed_context(
+        hits_json,
+        &golden,
+        rules_failed,
+        wants_metadata(&args),
+        delivery.as_ref(),
+    );
     {
         let obj = task_obj_mut(&mut task.payload);
         obj.insert(
@@ -7516,7 +7686,6 @@ pub async fn handle_task_claim(args: Value, store: Arc<dyn VectorStore>) -> Stri
                 "refusing to write the session file into a root that does not belong to this namespace"
             );
         } else {
-            let golden = collect_golden_rules(&store, &namespace, None).await;
             refresh_active_session_file(
                 &store,
                 &root,
@@ -7576,7 +7745,13 @@ pub async fn handle_task_claim(args: Value, store: Arc<dyn VectorStore>) -> Stri
     {
         reply["root_hint"] = json!(hint);
     }
-    encode(&reply)
+    let text = encode(&reply);
+    // Nothing is awaited past here: the reply goes out, so the agent sees
+    // what it carries. Recorded no earlier: a call that timed out on the work
+    // above would leave rules marked sent that no one read, and the repeat
+    // claim that follows carries no context.
+    crate::context::send_once::record_keys(delivery.as_ref(), &sent);
+    text
 }
 
 // ── tool: neurostrata_task_update ──────────────────────────────────────────
@@ -13717,6 +13892,13 @@ mod tests {
         store
     }
 
+    fn spawn_claim(args: Value, store: Arc<dyn VectorStore>) -> tokio::task::JoinHandle<String> {
+        tokio::spawn(async move {
+            let ledger = crate::context::delivered::DeliveredLedger::default();
+            handle_task_claim(args, store, &ledger).await
+        })
+    }
+
     fn emb() -> Arc<dyn Embedder> {
         Arc::new(StubEmbedder)
     }
@@ -14733,7 +14915,13 @@ exit 0
         priority: i64,
     ) -> String {
         let args = json!({ "namespace": namespace, "title": title, "priority": priority });
-        let reply = handle_task_create(args, emb(), store.clone()).await;
+        let reply = handle_task_create(
+            args,
+            emb(),
+            store.clone(),
+            &crate::context::delivered::DeliveredLedger::default(),
+        )
+        .await;
         let parsed: Value = serde_json::from_str(&reply)
             .unwrap_or_else(|e| panic!("create failed: {} -- {}", reply, e));
         parsed["id"].as_str().expect("id").to_string()
@@ -14899,8 +15087,16 @@ exit 0
         let create_reply = |args: Value| {
             let store = store.clone();
             async move {
-                serde_json::from_str::<Value>(&handle_task_create(args, emb(), store).await)
-                    .unwrap()
+                serde_json::from_str::<Value>(
+                    &handle_task_create(
+                        args,
+                        emb(),
+                        store,
+                        &crate::context::delivered::DeliveredLedger::default(),
+                    )
+                    .await,
+                )
+                .unwrap()
             }
         };
         let created = create_reply(json!({
@@ -14938,7 +15134,15 @@ exit 0
                 if let Some(m) = include_metadata {
                     args["include_metadata"] = json!(m);
                 }
-                serde_json::from_str::<Value>(&handle_task_claim(args, store).await).unwrap()
+                serde_json::from_str::<Value>(
+                    &handle_task_claim(
+                        args,
+                        store,
+                        &crate::context::delivered::DeliveredLedger::default(),
+                    )
+                    .await,
+                )
+                .unwrap()
             }
         };
         let release = || {
@@ -16305,6 +16509,7 @@ exit 0
             json!({ "namespace": "NewProj", "title": "first" }),
             emb(),
             store.clone(),
+            &crate::context::delivered::DeliveredLedger::default(),
         )
         .await;
         assert!(
@@ -16335,6 +16540,7 @@ exit 0
             }),
             emb(),
             store.clone(),
+            &crate::context::delivered::DeliveredLedger::default(),
         )
         .await;
         assert!(
@@ -16383,6 +16589,7 @@ exit 0
             json!({ "namespace": "MyProj", "title": "subtask", "parent_id": parent }),
             emb(),
             store.clone(),
+            &crate::context::delivered::DeliveredLedger::default(),
         )
         .await;
         let child: Value = serde_json::from_str(&reply).expect("json reply");
@@ -16421,6 +16628,7 @@ exit 0
             }),
             emb(),
             store.clone(),
+            &crate::context::delivered::DeliveredLedger::default(),
         )
         .await;
         let child: Value = serde_json::from_str(&reply).expect("json reply");
@@ -17717,6 +17925,7 @@ exit 0
                 "session_id": "sess-rename"
             }),
             store.clone(),
+            &crate::context::delivered::DeliveredLedger::default(),
         )
         .await;
 
@@ -17787,6 +17996,7 @@ exit 0
             json!({ "namespace": "MyProj", "title": too_long }),
             emb(),
             store.clone(),
+            &crate::context::delivered::DeliveredLedger::default(),
         )
         .await;
         assert!(reply.contains("the maximum is"), "{}", reply);
@@ -17856,7 +18066,7 @@ exit 0
 
             let reply = handle_task_claim(
                 json!({ "namespace": "MyProj", "id": id, "assignee": "agent-a", "session_id": "ses_a" }),
-                store.clone(),
+                store.clone(), &crate::context::delivered::DeliveredLedger::default(),
             )
             .await;
             assert!(reply.contains("\"status\": \"in_progress\""), "{}", reply);
@@ -17917,6 +18127,7 @@ exit 0
                 "session_id": "ses_mcp"
             }),
             store.clone(),
+            &crate::context::delivered::DeliveredLedger::default(),
         )
         .await;
         std::env::remove_var("NEUROSTRATA_PROJECT_ROOT");
@@ -18020,7 +18231,12 @@ exit 0
                 if let (Some(args), Some(extra)) = (args.as_object_mut(), extra.as_object()) {
                     args.extend(extra.clone());
                 }
-                let reply = handle_task_claim(args, store).await;
+                let reply = handle_task_claim(
+                    args,
+                    store,
+                    &crate::context::delivered::DeliveredLedger::default(),
+                )
+                .await;
                 assert!(reply.contains("\"status\": \"in_progress\""), "{}", reply);
             }
         };
@@ -18106,6 +18322,7 @@ exit 0
                 "project_root": linked.to_string_lossy(),
             }),
             store.clone(),
+            &crate::context::delivered::DeliveredLedger::default(),
         )
         .await;
         std::env::remove_var("NEUROSTRATA_PROJECT_ROOT");
@@ -18485,6 +18702,7 @@ exit 0
                 "worktree": home.to_string_lossy(),
             }),
             store.clone(),
+            &crate::context::delivered::DeliveredLedger::default(),
         )
         .await;
         std::env::remove_var("NEUROSTRATA_PROJECT_ROOT");
@@ -18545,6 +18763,7 @@ exit 0
                 "cwd": dir_b.path().to_string_lossy().to_string(),
             }),
             store.clone(),
+            &crate::context::delivered::DeliveredLedger::default(),
         )
         .await;
 
@@ -18602,6 +18821,7 @@ exit 0
                 "cwd": nested_cwd.to_string_lossy().to_string(),
             }),
             store.clone(),
+            &crate::context::delivered::DeliveredLedger::default(),
         )
         .await;
         let root_session = wt_dir
@@ -18690,6 +18910,7 @@ exit 0
             }),
             emb(),
             store.clone(),
+            &crate::context::delivered::DeliveredLedger::default(),
         )
         .await;
         let secret_create: Value = serde_json::from_str(&reply).expect(&reply);
@@ -18713,6 +18934,7 @@ exit 0
             }),
             emb(),
             store.clone(),
+            &crate::context::delivered::DeliveredLedger::default(),
         )
         .await;
         let parsed: Value = serde_json::from_str(&reply).expect("json reply");
@@ -18733,6 +18955,7 @@ exit 0
             json!({ "namespace": "MyProj", "title": near_limit }),
             emb(),
             store.clone(),
+            &crate::context::delivered::DeliveredLedger::default(),
         )
         .await;
         let parsed: Value = serde_json::from_str(&reply).expect(&reply);
@@ -18744,6 +18967,7 @@ exit 0
             json!({ "namespace": "MyProj", "title": over_limit }),
             emb(),
             store.clone(),
+            &crate::context::delivered::DeliveredLedger::default(),
         )
         .await;
         assert!(reply.contains("ERROR"), "{reply}");
@@ -19136,14 +19360,14 @@ exit 0
 
         let first = handle_task_claim(
             json!({ "namespace": "MyProj", "id": id, "assignee": "agent-a", "session_id": "ses_a" }),
-            store.clone(),
+            store.clone(), &crate::context::delivered::DeliveredLedger::default(),
         )
         .await;
         assert!(first.contains("\"status\": \"in_progress\""), "{}", first);
 
         let second = handle_task_claim(
             json!({ "namespace": "MyProj", "id": id, "assignee": "agent-b", "session_id": "ses_b" }),
-            store.clone(),
+            store.clone(), &crate::context::delivered::DeliveredLedger::default(),
         )
         .await;
         assert!(second.starts_with("ERROR: task"), "{}", second);
@@ -19173,14 +19397,14 @@ exit 0
         let store: Arc<dyn VectorStore> = Arc::new(SlowGetStore {
             inner: real.clone(),
         });
-        let a = tokio::spawn(handle_task_claim(
+        let a = spawn_claim(
             json!({ "namespace": "MyProj", "id": id, "assignee": "agent-a", "session_id": "ses_a" }),
             store.clone(),
-        ));
-        let b = tokio::spawn(handle_task_claim(
+        );
+        let b = spawn_claim(
             json!({ "namespace": "MyProj", "id": id, "assignee": "agent-b", "session_id": "ses_b" }),
             store.clone(),
-        ));
+        );
         let replies = [a.await.unwrap(), b.await.unwrap()];
         let wins = replies
             .iter()
@@ -19243,7 +19467,7 @@ exit 0
         let store: Arc<dyn VectorStore> = Arc::new(SlowGetStore {
             inner: real.clone(),
         });
-        let a = tokio::spawn(handle_task_claim(
+        let a = spawn_claim(
             json!({
                 "namespace": "MyProj",
                 "id": "MyProj::task-1",
@@ -19251,8 +19475,8 @@ exit 0
                 "session_id": "ses_a"
             }),
             store.clone(),
-        ));
-        let b = tokio::spawn(handle_task_claim(
+        );
+        let b = spawn_claim(
             json!({
                 "namespace": "MyProj",
                 "id": "myproj::task-1",
@@ -19260,7 +19484,7 @@ exit 0
                 "session_id": "ses_b"
             }),
             store.clone(),
-        ));
+        );
         let replies = [a.await.unwrap(), b.await.unwrap()];
         assert_eq!(
             replies
@@ -19296,7 +19520,12 @@ exit 0
             json!({ "namespace": "MyProj", "id": id, "assignee": "agent-a", "session_id": "" }),
             json!({ "namespace": "MyProj", "id": id, "assignee": "agent-a", "session_id": "   " }),
         ] {
-            let reply = handle_task_claim(args, store.clone()).await;
+            let reply = handle_task_claim(
+                args,
+                store.clone(),
+                &crate::context::delivered::DeliveredLedger::default(),
+            )
+            .await;
             assert!(reply.starts_with("ERROR:"), "{}", reply);
             assert!(
                 reply.contains("session_id"),
@@ -19345,7 +19574,7 @@ exit 0
         let warm = create_task(&store, "MyProj", "warm-up", 2).await;
         let _ = handle_task_claim(
             json!({ "namespace": "MyProj", "id": warm, "assignee": "agent-w", "session_id": "ses_w" }),
-            store.clone(),
+            store.clone(), &crate::context::delivered::DeliveredLedger::default(),
         )
         .await;
         let id = create_task(&store, "MyProj", "the work", 2).await;
@@ -19354,7 +19583,7 @@ exit 0
         std::env::set_var("NEUROSTRATA_SESSION_ID", "ses_a");
         let reply = handle_task_claim(
             json!({ "namespace": "MyProj", "id": id, "assignee": "agent-b", "session_id": "ses_b" }),
-            store.clone(),
+            store.clone(), &crate::context::delivered::DeliveredLedger::default(),
         )
         .await;
         drop(_restore);
@@ -19375,8 +19604,18 @@ exit 0
         let id = create_task(&store, "MyProj", "the work", 2).await;
         let args = json!({ "namespace": "MyProj", "id": id, "assignee": "agent-a", "session_id": "ses_a" });
 
-        handle_task_claim(args.clone(), store.clone()).await;
-        let again = handle_task_claim(args, store.clone()).await;
+        handle_task_claim(
+            args.clone(),
+            store.clone(),
+            &crate::context::delivered::DeliveredLedger::default(),
+        )
+        .await;
+        let again = handle_task_claim(
+            args,
+            store.clone(),
+            &crate::context::delivered::DeliveredLedger::default(),
+        )
+        .await;
         assert!(
             again.contains("already claimed by this session"),
             "{}",
@@ -19402,7 +19641,7 @@ exit 0
             let id = create_task(&store, "MyProj", "the work", 2).await;
             let args = json!({ "namespace": "MyProj", "id": id, "assignee": "agent-a", "session_id": "ses_a" });
 
-            handle_task_claim(args.clone(), store.clone()).await;
+            handle_task_claim(args.clone(), store.clone(), &crate::context::delivered::DeliveredLedger::default()).await;
 
             // Simulate a legacy row: attribution dropped, claim intact.
             let expected = gate::GateScope::capture(&crate::daemon::resolve_project_root());
@@ -19417,7 +19656,7 @@ exit 0
                 .remove("worktree");
             store.upsert("MyProj", &id, vector, payload).await.unwrap();
 
-            let backfill = handle_task_claim(args.clone(), store.clone()).await;
+            let backfill = handle_task_claim(args.clone(), store.clone(), &crate::context::delivered::DeliveredLedger::default()).await;
             assert!(
                 backfill.contains("already claimed by this session"),
                 "{}",
@@ -19442,7 +19681,7 @@ exit 0
             payload.metadata["task"]["worktree"] = json!("/legacy/worktree");
             store.upsert("MyProj", &id, vector, payload).await.unwrap();
 
-            let again = handle_task_claim(args, store.clone()).await;
+            let again = handle_task_claim(args, store.clone(), &crate::context::delivered::DeliveredLedger::default()).await;
             assert!(
                 again.contains("already claimed by this session"),
                 "{}",
@@ -19496,7 +19735,7 @@ exit 0
         let id = create_task(&store, "MyProj", "the work", 2).await;
         handle_task_claim(
             json!({ "namespace": "MyProj", "id": id, "assignee": "agent-a", "session_id": "ses_a" }),
-            store.clone(),
+            store.clone(), &crate::context::delivered::DeliveredLedger::default(),
         )
         .await;
         for n in 0..7 {
@@ -19680,7 +19919,13 @@ exit 0
         args.as_object_mut()
             .unwrap()
             .extend(extra.as_object().unwrap().clone());
-        let reply = handle_task_create(args, emb(), store.clone()).await;
+        let reply = handle_task_create(
+            args,
+            emb(),
+            store.clone(),
+            &crate::context::delivered::DeliveredLedger::default(),
+        )
+        .await;
         let parsed: Value = serde_json::from_str(&reply)
             .unwrap_or_else(|e| panic!("create failed: {reply} -- {e}"));
         parsed["id"].as_str().expect("id").to_string()
@@ -19739,7 +19984,7 @@ exit 0
         let claimed: Value = serde_json::from_str(
             &handle_task_claim(
                 json!({ "namespace": "MyProj", "id": b, "assignee": "agent-b", "session_id": "ses_b" }),
-                store.clone(),
+                store.clone(), &crate::context::delivered::DeliveredLedger::default(),
             )
             .await,
         )
@@ -19749,7 +19994,7 @@ exit 0
         let again: Value = serde_json::from_str(
             &handle_task_claim(
                 json!({ "namespace": "MyProj", "id": b, "assignee": "agent-b", "session_id": "ses_b" }),
-                store.clone(),
+                store.clone(), &crate::context::delivered::DeliveredLedger::default(),
             )
             .await,
         )
@@ -19868,6 +20113,7 @@ exit 0
             &handle_task_claim(
                 json!({"id": b, "namespace":"MyProj","session_id":"ses-a","assignee":"a"}),
                 store.clone(),
+                &crate::context::delivered::DeliveredLedger::default(),
             )
             .await,
         )
@@ -19876,6 +20122,7 @@ exit 0
         let refused = handle_task_claim(
             json!({"id": b, "namespace":"MyProj","session_id":"ses-b","assignee":"b"}),
             store.clone(),
+            &crate::context::delivered::DeliveredLedger::default(),
         )
         .await;
         assert!(
@@ -20209,8 +20456,15 @@ exit 0
         )
         .await;
         let args = json!({ "namespace": "MyProj", "id": id, "assignee": "agent-a", "session_id": "ses_a" });
-        let fresh: Value =
-            serde_json::from_str(&handle_task_claim(args.clone(), store.clone()).await).unwrap();
+        let fresh: Value = serde_json::from_str(
+            &handle_task_claim(
+                args.clone(),
+                store.clone(),
+                &crate::context::delivered::DeliveredLedger::default(),
+            )
+            .await,
+        )
+        .unwrap();
         assert_eq!(fresh["transition"]["to"], json!("in_progress"), "{fresh}");
         assert_eq!(decision_ids(&fresh), ["d1"], "{fresh}");
         assert_eq!(
@@ -20226,8 +20480,15 @@ exit 0
             json!({ "extracted_from": id }),
         )
         .await;
-        let repeat: Value =
-            serde_json::from_str(&handle_task_claim(args, store.clone()).await).unwrap();
+        let repeat: Value = serde_json::from_str(
+            &handle_task_claim(
+                args,
+                store.clone(),
+                &crate::context::delivered::DeliveredLedger::default(),
+            )
+            .await,
+        )
+        .unwrap();
         assert_eq!(
             repeat["note"],
             json!("already claimed by this session"),
@@ -20249,7 +20510,7 @@ exit 0
         let claimed: Value = serde_json::from_str(
             &handle_task_claim(
                 json!({ "namespace": "MyProj", "id": id, "assignee": "agent-a", "session_id": "ses_a" }),
-                store,
+                store, &crate::context::delivered::DeliveredLedger::default(),
             )
             .await,
         )
@@ -20264,7 +20525,7 @@ exit 0
         let id = create_task(&store, "MyProj", "the work", 2).await;
         handle_task_claim(
             json!({ "namespace": "MyProj", "id": id, "assignee": "agent-a", "session_id": "ses_a" }),
-            store.clone(),
+            store.clone(), &crate::context::delivered::DeliveredLedger::default(),
         )
         .await;
 
@@ -20272,7 +20533,7 @@ exit 0
 
         let takeover = handle_task_claim(
             json!({ "namespace": "MyProj", "id": id, "assignee": "agent-b", "session_id": "ses_b" }),
-            store.clone(),
+            store.clone(), &crate::context::delivered::DeliveredLedger::default(),
         )
         .await;
         assert!(
@@ -20359,6 +20620,7 @@ exit 0
             json!({ "namespace": "MyProj", "id": id, "assignee": format!("agent-{session}"),
                     "session_id": session }),
             store.clone(),
+            &crate::context::delivered::DeliveredLedger::default(),
         )
         .await
     }
@@ -20375,7 +20637,12 @@ exit 0
         for (k, v) in extra.as_object().unwrap() {
             args[k] = v.clone();
         }
-        handle_task_claim(args, store.clone()).await
+        handle_task_claim(
+            args,
+            store.clone(),
+            &crate::context::delivered::DeliveredLedger::default(),
+        )
+        .await
     }
 
     async fn update_with(store: &Arc<dyn VectorStore>, id: &str, extra: Value) -> String {
@@ -21070,6 +21337,7 @@ exit 0
                 json!({ "namespace": "MyProj", "id": id, "assignee": "agent-a",
                         "session_id": "ses_a", "branch": "feat/lease" }),
                 store.clone(),
+                &crate::context::delivered::DeliveredLedger::default(),
             )
             .await,
         )
@@ -21574,7 +21842,7 @@ exit 0
         let id = create_task(&store, "MyProj", "the work", 2).await;
         handle_task_claim(
             json!({ "namespace": "MyProj", "id": id, "assignee": "agent-a", "session_id": "unknown" }),
-            store.clone(),
+            store.clone(), &crate::context::delivered::DeliveredLedger::default(),
         )
         .await;
         let task = stored_task(&store, &id).await;
@@ -21676,6 +21944,7 @@ exit 0
                 json!({ "namespace": "MyProj", "title": "long running work" }),
                 emb(),
                 store.clone(),
+                &crate::context::delivered::DeliveredLedger::default(),
             )
             .await,
         )
@@ -21684,7 +21953,12 @@ exit 0
         assert_eq!(created["task"]["history_count"], json!(0));
         let id = created["id"].as_str().unwrap().to_string();
         let holder = json!({ "namespace": "MyProj", "id": id, "assignee": "agent-a", "session_id": "ses_a" });
-        handle_task_claim(holder.clone(), store.clone()).await;
+        handle_task_claim(
+            holder.clone(),
+            store.clone(),
+            &crate::context::delivered::DeliveredLedger::default(),
+        )
+        .await;
         let note = "Checked the parser against the fixture; the writer is next. ".repeat(17);
         for step in 0..44 {
             handle_task_update(
@@ -21717,7 +21991,12 @@ exit 0
         let update_sizes = (text.len(), size_with_history(&update, &history));
 
         // A repeat claim by the holder: the count.
-        let text = handle_task_claim(holder.clone(), store.clone()).await;
+        let text = handle_task_claim(
+            holder.clone(),
+            store.clone(),
+            &crate::context::delivered::DeliveredLedger::default(),
+        )
+        .await;
         let again: Value = serde_json::from_str(&text).unwrap();
         assert_eq!(again["note"], json!("already claimed by this session"));
         assert!(again["task"].get("history").is_none(), "{text}");
@@ -21743,7 +22022,7 @@ exit 0
         age_claim(&store, &id).await;
         let text = handle_task_claim(
             json!({ "namespace": "MyProj", "id": id, "assignee": "agent-b", "session_id": "ses_b" }),
-            store.clone(),
+            store.clone(), &crate::context::delivered::DeliveredLedger::default(),
         )
         .await;
         let fresh: Value = serde_json::from_str(&text).unwrap();
@@ -21809,7 +22088,7 @@ exit 0
         let id = create_task(&store, "MyProj", "the work", 2).await;
         handle_task_claim(
             json!({ "namespace": "MyProj", "id": id, "assignee": "agent-a", "session_id": "ses_a" }),
-            store.clone(),
+            store.clone(), &crate::context::delivered::DeliveredLedger::default(),
         )
         .await;
         let update = |args: Value| {
@@ -21874,13 +22153,19 @@ exit 0
             serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
         };
         let claim = |session_id: &str, dir: &tempfile::TempDir| {
-            handle_task_claim(
-                json!({
-                    "namespace": "MyProj", "id": id, "assignee": session_id,
-                    "session_id": session_id, "worktree": dir.path().to_string_lossy()
-                }),
-                store.clone(),
-            )
+            let args = json!({
+                "namespace": "MyProj", "id": id, "assignee": session_id,
+                "session_id": session_id, "worktree": dir.path().to_string_lossy()
+            });
+            let store = store.clone();
+            async move {
+                handle_task_claim(
+                    args,
+                    store,
+                    &crate::context::delivered::DeliveredLedger::default(),
+                )
+                .await
+            }
         };
         claim("ses_a", &old).await;
         assert_eq!(session(&old)["task_id"], json!(id), "{}", session(&old));
@@ -21952,7 +22237,12 @@ exit 0
             "namespace": "MyProj", "id": id, "assignee": session,
             "session_id": session, "cwd": root.to_string_lossy()
         });
-        let reply = handle_task_claim(args, store.clone()).await;
+        let reply = handle_task_claim(
+            args,
+            store.clone(),
+            &crate::context::delivered::DeliveredLedger::default(),
+        )
+        .await;
         assert!(reply.contains("in_progress"), "claim failed: {reply}");
         reply
     }
@@ -22881,6 +23171,7 @@ exit 0
                 "session_id": "ses_a", "cwd": foreign_marked.path().to_string_lossy()
             }),
             store.clone(),
+            &crate::context::delivered::DeliveredLedger::default(),
         )
         .await;
         assert!(!reply.starts_with("ERROR"), "{reply}");
@@ -22921,6 +23212,7 @@ exit 0
                 "session_id": "ses_c", "cwd": foreign_state.path().to_string_lossy()
             }),
             store.clone(),
+            &crate::context::delivered::DeliveredLedger::default(),
         )
         .await;
         let file = stored_session(foreign_state.path());
@@ -22943,6 +23235,7 @@ exit 0
                 "session_id": "ses_d", "cwd": repo_b.path().to_string_lossy()
             }),
             store.clone(),
+            &crate::context::delivered::DeliveredLedger::default(),
         )
         .await;
         assert!(
@@ -23067,6 +23360,7 @@ exit 0
                 "session_id": "ses_r", "worktree": worktree.to_string_lossy()
             }),
             store.clone(),
+            &crate::context::delivered::DeliveredLedger::default(),
         )
         .await;
         assert!(!reply.starts_with("ERROR"), "{reply}");
@@ -23122,6 +23416,7 @@ exit 0
                 "cwd": claim_root.path().to_string_lossy()
             }),
             store.clone(),
+            &crate::context::delivered::DeliveredLedger::default(),
         )
         .await;
         assert!(!reply.starts_with("ERROR"), "{reply}");
@@ -23170,6 +23465,7 @@ exit 0
                 "session_id": "ses_race", "worktree": root.path().to_string_lossy()
             }),
             base.clone(),
+            &crate::context::delivered::DeliveredLedger::default(),
         )
         .await;
         let payload = seed_filterable_injection(&base, &id, "race the claim").await;
@@ -23250,6 +23546,7 @@ exit 0
                     "session_id": "ses_race", "worktree": root.path().to_string_lossy()
                 }),
                 base.clone(),
+                &crate::context::delivered::DeliveredLedger::default(),
             )
             .await;
             seed_filterable_injection(&base, &id, "race the snapshot").await;
@@ -23314,6 +23611,7 @@ exit 0
                 "session_id": "ses_churn", "worktree": root.path().to_string_lossy()
             }),
             base.clone(),
+            &crate::context::delivered::DeliveredLedger::default(),
         )
         .await;
         seed_filterable_injection(&base, &id, "churn A").await;
@@ -23420,6 +23718,7 @@ exit 0
                             "cwd": root.to_string_lossy()
                         }),
                         store,
+                        &crate::context::delivered::DeliveredLedger::default(),
                     )
                     .await
                 })
@@ -24735,7 +25034,7 @@ exit 0
 
         let reply = handle_task_claim(
             json!({ "namespace": "MyProj", "id": id, "assignee": "agent-a", "session_id": "ses_a" }),
-            store.clone(),
+            store.clone(), &crate::context::delivered::DeliveredLedger::default(),
         )
         .await;
         assert!(reply.contains("done -> in_progress"), "{}", reply);
@@ -24747,7 +25046,7 @@ exit 0
     async fn claim(store: &Arc<dyn VectorStore>, id: &str) {
         let reply = handle_task_claim(
             json!({ "namespace": "MyProj", "id": id, "assignee": "agent-a", "session_id": "ses_a" }),
-            store.clone(),
+            store.clone(), &crate::context::delivered::DeliveredLedger::default(),
         )
         .await;
         assert!(reply.contains("in_progress"), "claim failed: {}", reply);
@@ -26563,6 +26862,7 @@ exit 0
             }),
             emb(),
             store.clone(),
+            &crate::context::delivered::DeliveredLedger::default(),
         )
         .await;
         let parsed: Value = serde_json::from_str(&reply).expect(&reply);
@@ -26718,6 +27018,7 @@ exit 0
             }),
             emb(),
             store.clone(),
+            &crate::context::delivered::DeliveredLedger::default(),
         )
         .await;
         assert_security_refusal(&reply);
@@ -26901,6 +27202,7 @@ exit 0
                 "session_id": "ses_a",
             }),
             store.clone(),
+            &crate::context::delivered::DeliveredLedger::default(),
         )
         .await;
         assert_security_refusal(&reply);
@@ -26913,6 +27215,7 @@ exit 0
                 "session_id": token,
             }),
             store.clone(),
+            &crate::context::delivered::DeliveredLedger::default(),
         )
         .await;
         assert_security_refusal(&reply);
@@ -26938,6 +27241,7 @@ exit 0
             }),
             emb(),
             store.clone(),
+            &crate::context::delivered::DeliveredLedger::default(),
         )
         .await;
         let created: Value = serde_json::from_str(&reply).expect("clean create succeeds");
@@ -26990,6 +27294,7 @@ exit 0
                 "session_id": "ses_a",
             }),
             store.clone(),
+            &crate::context::delivered::DeliveredLedger::default(),
         )
         .await;
         assert!(reply.contains("in_progress"), "{}", reply);
@@ -27053,7 +27358,13 @@ exit 0
                 "title": "wire the release",
             });
             args[field] = json!(token);
-            let reply = handle_task_create(args, emb(), store.clone()).await;
+            let reply = handle_task_create(
+                args,
+                emb(),
+                store.clone(),
+                &crate::context::delivered::DeliveredLedger::default(),
+            )
+            .await;
             assert_security_refusal(&reply);
             assert_eq!(
                 store.list("MyProj", None, None).await.unwrap().len(),
@@ -27082,6 +27393,7 @@ exit 0
                 "branch": token,
             }),
             store.clone(),
+            &crate::context::delivered::DeliveredLedger::default(),
         )
         .await;
         assert_security_refusal(&reply);
@@ -27104,6 +27416,7 @@ exit 0
                 "worktree": token,
             }),
             store.clone(),
+            &crate::context::delivered::DeliveredLedger::default(),
         )
         .await;
         assert_security_refusal(&reply);
@@ -27126,6 +27439,7 @@ exit 0
                 "event_id": token,
             }),
             store.clone(),
+            &crate::context::delivered::DeliveredLedger::default(),
         )
         .await;
         assert_security_refusal(&reply);
@@ -27548,6 +27862,7 @@ exit 0
         let reply = handle_task_claim(
             json!({ "namespace": "MyProj", "id": child, "session_id": "other-session" }),
             store.clone(),
+            &crate::context::delivered::DeliveredLedger::default(),
         )
         .await;
         assert!(
@@ -27581,6 +27896,7 @@ exit 0
                 "session_id": "ses_x",
             }),
             store.clone(),
+            &crate::context::delivered::DeliveredLedger::default(),
         )
         .await;
         assert_security_refusal(&reply);
@@ -27693,6 +28009,7 @@ exit 0
         let claimed = handle_task_claim(
             json!({ "namespace": "MyProj", "id": child, "session_id": "ses_child" }),
             store.clone(),
+            &crate::context::delivered::DeliveredLedger::default(),
         )
         .await;
         assert!(
@@ -28674,6 +28991,7 @@ exit 0
                 json!({ "namespace": illegal, "title": "probe task" }),
                 emb(),
                 store.clone(),
+                &crate::context::delivered::DeliveredLedger::default(),
             )
             .await;
             assert!(
@@ -28695,6 +29013,7 @@ exit 0
             json!({ "namespace": "team:proj", "title": "probe task" }),
             emb(),
             store,
+            &crate::context::delivered::DeliveredLedger::default(),
         )
         .await;
         assert!(reply.starts_with("ERROR [NAMESPACE]"), "{reply}");
@@ -28717,6 +29036,7 @@ exit 0
             }),
             emb(),
             store,
+            &crate::context::delivered::DeliveredLedger::default(),
         )
         .await;
         assert!(reply.starts_with("ERROR [ID]"), "{reply}");
@@ -28736,6 +29056,7 @@ exit 0
         let reply = handle_task_claim(
             json!({ "namespace": "probe", "id": id, "session_id": "s-1" }),
             store,
+            &crate::context::delivered::DeliveredLedger::default(),
         )
         .await;
         assert!(reply.contains("names namespace"), "claim: {reply}");
@@ -29193,6 +29514,7 @@ exit 0
                 "session_id": "ses_lean"
             }),
             store.clone(),
+            &crate::context::delivered::DeliveredLedger::default(),
         )
         .await;
 
@@ -29290,6 +29612,7 @@ exit 0
                 "session_id": "ses_rule"
             }),
             store.clone(),
+            &crate::context::delivered::DeliveredLedger::default(),
         )
         .await;
 
@@ -29777,8 +30100,9 @@ exit 0
         assert!(!golden.is_empty(), "golden_rules must remain present");
     }
 
-    // Task 13 P1-9: a 2,500-char goal + many golden rules still renders under
-    // 3,500 chars with every Golden Rule id preserved.
+    // Task 13 P1-9: a 2,500-char goal + many golden rules: the goal is cut,
+    // every Golden Rule arrives whole (the block goes to a blank subagent),
+    // and the rules alone may take the prompt past 3,500 chars.
     #[tokio::test]
     async fn subagent_prompt_bounded_with_long_goal_and_many_golden_rules() {
         let store = temp_store().await;
@@ -29814,21 +30138,25 @@ exit 0
             location_lines: String::new(),
             metadata: json!({}),
         };
-        let (_ctx, prompt) =
+        let (ctx, prompt) =
             build_task_graph_context(&store, "probe", "task-bound", &[0.5f32; 4], &payload).await;
-        assert!(
-            prompt.chars().count() <= 3500,
-            "prompt too long: {}",
-            prompt.chars().count()
-        );
-        for id in &ids {
-            assert!(prompt.contains(id), "golden rule id {id} was dropped");
+        assert!(!prompt.contains(&"G".repeat(241)), "the goal is cut");
+        for (i, id) in ids.iter().enumerate() {
+            let whole = format!("rule {i}: {}", "g".repeat(200));
+            assert!(
+                prompt.contains(&format!("`{id}`: {whole}")),
+                "golden rule {id} was cut or dropped"
+            );
+        }
+        // The stateless context carries them whole as well.
+        for row in ctx["golden_rules"].as_array().expect("golden_rules") {
+            let snippet = row["snippet"].as_str().unwrap();
+            assert!(snippet.ends_with(&"g".repeat(200)), "{snippet}");
         }
     }
 
-    // Review IMPORTANT-3: a pathological golden-rule load that still exceeds
-    // 3,500 after every shed stage must hard-cap gracefully (no assert panic),
-    // keeping the early Golden Rule ids and a valid UTF-8 boundary.
+    // Review IMPORTANT-3: a golden-rule load over 3,500 chars after every
+    // shed stage no longer panics nor cuts: every rule arrives whole.
     #[tokio::test]
     async fn subagent_prompt_hard_caps_with_pathological_golden_rules() {
         let store = temp_store().await;
@@ -29867,17 +30195,14 @@ exit 0
         let (_ctx, prompt) =
             build_task_graph_context(&store, "probe", "task-pathological", &[0.5f32; 4], &payload)
                 .await;
-        assert!(
-            prompt.chars().count() <= 3500,
-            "hard cap failed: {}",
-            prompt.chars().count()
-        );
-        for id in ids.iter().take(4) {
-            assert!(prompt.contains(id), "early golden rule id {id} was dropped");
+        for (i, id) in ids.iter().enumerate() {
+            let whole = format!("rule {i}: {}", "p".repeat(600));
+            assert!(
+                prompt.contains(&format!("`{id}`: {whole}")),
+                "golden rule {id} was cut or dropped"
+            );
         }
-        // A truncated tail must still be valid UTF-8 (String guarantees this),
-        // and the bound must be exactly respected, not merely approximated.
-        assert_eq!(prompt.chars().count(), prompt.chars().take(3500).count());
+        assert!(prompt.chars().count() > 28 * 600, "nothing was cut");
     }
 
     // ── Capability C: task views + task_validate production surfaces ──────
@@ -29962,6 +30287,7 @@ exit 0
                 "session_id": "ses-capc-view"
             }),
             store.clone(),
+            &crate::context::delivered::DeliveredLedger::default(),
         )
         .await;
         let list: Value = serde_json::from_str(
@@ -31036,6 +31362,7 @@ exit 0
                     "assignee": "tester"
                 }),
                 inner.clone(),
+                &crate::context::delivered::DeliveredLedger::default(),
             )
             .await;
             assert!(
@@ -31327,6 +31654,611 @@ exit 0
                 .is_none(),
             "event_outbox row must be cleared once replay delivery is confirmed"
         );
+    }
+
+    /// Wraps a real store and, while armed, fails the save of a claimed task
+    /// row (the one carrying the prompt injection), so a claim that errors
+    /// after its context was built can be tested.
+    struct ClaimSaveFailingStore {
+        inner: Arc<dyn VectorStore>,
+        armed: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    #[async_trait::async_trait]
+    impl VectorStore for ClaimSaveFailingStore {
+        async fn init(&self, namespace: &str) -> anyhow::Result<()> {
+            self.inner.init(namespace).await
+        }
+        async fn upsert(
+            &self,
+            namespace: &str,
+            id: &str,
+            vector: Vec<f32>,
+            payload: MemoryPayload,
+        ) -> anyhow::Result<crate::traits::UpsertReport> {
+            let carries_injection = payload
+                .metadata
+                .get("task")
+                .and_then(|t| t.get("subagent_prompt_injection"))
+                .is_some();
+            if carries_injection && self.armed.load(std::sync::atomic::Ordering::SeqCst) {
+                anyhow::bail!("injected claim save failure");
+            }
+            self.inner.upsert(namespace, id, vector, payload).await
+        }
+        async fn commit_action_batch(
+            &self,
+            namespace: &str,
+            batch: crate::rdf::action::ActionWriteSet,
+        ) -> std::result::Result<(), crate::rdf::action::ActionError> {
+            self.inner.commit_action_batch(namespace, batch).await
+        }
+        async fn search(
+            &self,
+            namespace: &str,
+            vector: Vec<f32>,
+            limit: usize,
+            include_tasks: bool,
+            include_archived: bool,
+        ) -> anyhow::Result<Vec<SearchResult>> {
+            self.inner
+                .search(namespace, vector, limit, include_tasks, include_archived)
+                .await
+        }
+        async fn delete(&self, namespace: &str, id: &str) -> anyhow::Result<()> {
+            self.inner.delete(namespace, id).await
+        }
+        async fn clear_ingested(&self, namespace: &str) -> anyhow::Result<()> {
+            self.inner.clear_ingested(namespace).await
+        }
+        async fn relink_edges(&self, namespace: &str, source_key: &str) -> anyhow::Result<usize> {
+            self.inner.relink_edges(namespace, source_key).await
+        }
+        async fn list(
+            &self,
+            namespace: &str,
+            user_id: Option<&str>,
+            memory_type: Option<&str>,
+        ) -> anyhow::Result<Vec<SearchResult>> {
+            self.inner.list(namespace, user_id, memory_type).await
+        }
+        async fn get(
+            &self,
+            namespace: &str,
+            id: &str,
+        ) -> anyhow::Result<Option<(Vec<f32>, MemoryPayload)>> {
+            self.inner.get(namespace, id).await
+        }
+        async fn relocate(
+            &self,
+            id: &str,
+            from: &str,
+            to: &str,
+        ) -> anyhow::Result<crate::traits::RelocateOutcome> {
+            self.inner.relocate(id, from, to).await
+        }
+        async fn list_namespaces(&self) -> anyhow::Result<Vec<String>> {
+            self.inner.list_namespaces().await
+        }
+        async fn export_graph(
+            &self,
+            include_retired: bool,
+            include_archived: bool,
+            project_contexts: &std::collections::HashMap<String, std::path::PathBuf>,
+            anchor_override: Option<&crate::source_context::ScopedAnchorOverride>,
+        ) -> anyhow::Result<serde_json::Value> {
+            self.inner
+                .export_graph(
+                    include_retired,
+                    include_archived,
+                    project_contexts,
+                    anchor_override,
+                )
+                .await
+        }
+        async fn increment_access_count(&self, namespace: &str, id: &str) -> anyhow::Result<()> {
+            self.inner.increment_access_count(namespace, id).await
+        }
+        async fn export_database(&self, dir: &str) -> anyhow::Result<()> {
+            self.inner.export_database(dir).await
+        }
+        async fn checkpoint(&self) -> anyhow::Result<()> {
+            self.inner.checkpoint().await
+        }
+
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    impl crate::traits::AsAny for ClaimSaveFailingStore {
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    // ── send each memory once per session context ──────────────────────────
+    mod send_once_claims {
+        use super::*;
+
+        const SO_NS: &str = "SendOnceNs";
+
+        fn so_rule_text(version: &str) -> String {
+            format!(
+                "{version}: {}",
+                "keep every reply short and plain. ".repeat(12)
+            )
+        }
+
+        async fn so_seed(
+            store: &Arc<dyn VectorStore>,
+            id: &str,
+            mt: &str,
+            text: &str,
+            pinned: bool,
+        ) {
+            store.init(SO_NS).await.expect("init namespace");
+            store
+                .upsert(
+                    SO_NS,
+                    id,
+                    vec![0.5f32; 4],
+                    MemoryPayload {
+                        content: text.to_string(),
+                        user_id: "owner".to_string(),
+                        memory_type: mt.to_string(),
+                        agent_name: None,
+                        location: String::new(),
+                        location_lines: String::new(),
+                        metadata: json!({"pinned": pinned, "access_count": 0}),
+                    },
+                )
+                .await
+                .expect("seed memory");
+        }
+
+        /// What the session-start hook does: every current rule recorded whole.
+        async fn so_session_start(
+            store: &Arc<dyn VectorStore>,
+            ledger: &crate::context::delivered::DeliveredLedger,
+            session: &str,
+        ) {
+            so_hook_shows(store, ledger, session).await;
+        }
+
+        /// The bytes a hook shows of one rule; a longer rule is shown cut.
+        const SO_HOOK_TEXT_MAX_BYTES: usize = 512;
+
+        /// A hook showing the rules this session is owed, recorded straight
+        /// into the ledger the way the daemon records an answered block: a
+        /// rule shown cut under its cut key, every other rule under its key.
+        async fn so_hook_shows(
+            store: &Arc<dyn VectorStore>,
+            ledger: &crate::context::delivered::DeliveredLedger,
+            session: &str,
+        ) -> Value {
+            use crate::context::delivered::{cut_delivery_key, delivery_key};
+            let rules = collect_golden_rules(store, SO_NS, None).await;
+            let args = json!({"namespace": SO_NS, "session_id": session});
+            let delivery =
+                crate::context::send_once::rules_delivery_from_args(&args, SO_NS, ledger)
+                    .expect("a tracked session");
+            let mut shown = Vec::new();
+            let mut keys = Vec::new();
+            for rule in &rules {
+                let whole = delivery_key(&rule.id, &rule.payload.content);
+                let cut = cut_delivery_key(&rule.id, &rule.payload.content);
+                if ledger.is_delivered(&delivery.scope, &whole)
+                    || ledger.is_delivered(&delivery.scope, &cut)
+                {
+                    continue;
+                }
+                keys.push(if rule.payload.content.len() > SO_HOOK_TEXT_MAX_BYTES {
+                    cut
+                } else {
+                    whole
+                });
+                shown.push(json!({"id": rule.id, "content": rule.payload.content}));
+            }
+            crate::context::send_once::record_keys(Some(&delivery), &keys);
+            json!({ "golden_rules": shown })
+        }
+
+        async fn so_claim(
+            store: &Arc<dyn VectorStore>,
+            ledger: &crate::context::delivered::DeliveredLedger,
+            id: &str,
+            extra: Value,
+        ) -> Value {
+            let mut args = json!({"namespace": SO_NS, "id": id, "assignee": "agent"});
+            for (k, v) in extra.as_object().unwrap() {
+                args[k] = v.clone();
+            }
+            let reply = handle_task_claim(args, store.clone(), ledger).await;
+            serde_json::from_str(&reply).unwrap_or_else(|_| panic!("not JSON: {reply}"))
+        }
+
+        async fn so_create(
+            store: &Arc<dyn VectorStore>,
+            ledger: &crate::context::delivered::DeliveredLedger,
+            extra: Value,
+        ) -> Value {
+            let mut args = json!({"namespace": SO_NS, "title": "send once fixture work"});
+            for (k, v) in extra.as_object().unwrap() {
+                args[k] = v.clone();
+            }
+            let reply = handle_task_create(args, emb(), store.clone(), ledger).await;
+            serde_json::from_str(&reply).unwrap_or_else(|_| panic!("not JSON: {reply}"))
+        }
+
+        fn so_ids(ctx: &Value, key: &str) -> Vec<String> {
+            ctx[key]
+                .as_array()
+                .map(|rows| {
+                    rows.iter()
+                        .filter_map(|r| r["id"].as_str().map(String::from))
+                        .collect()
+                })
+                .unwrap_or_default()
+        }
+
+        fn so_held(ctx: &Value) -> Vec<String> {
+            ctx["already_delivered"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_str().map(String::from))
+                        .collect()
+                })
+                .unwrap_or_default()
+        }
+
+        async fn so_task(store: &Arc<dyn VectorStore>) -> String {
+            let created = so_create(store, &Default::default(), json!({})).await;
+            created["id"].as_str().expect("task id").to_string()
+        }
+
+        #[tokio::test]
+        async fn a_claim_after_session_start_lists_the_rules_by_id() {
+            let store = temp_store().await;
+            so_seed(&store, "rule-1", "rule", &so_rule_text("v1"), true).await;
+            let ledger = crate::context::delivered::DeliveredLedger::default();
+            let id = so_task(&store).await;
+            so_session_start(&store, &ledger, "s1").await;
+            let reply = so_claim(&store, &ledger, &id, json!({"session_id": "s1"})).await;
+            let ctx = &reply["auto_retrieved_context"];
+            assert!(so_ids(ctx, "golden_rules").is_empty(), "{ctx}");
+            assert!(so_held(ctx).contains(&"rule-1".to_string()), "{ctx}");
+        }
+
+        /// A hook that showed a rule cut to 512 bytes does not count for
+        /// task replies: the claim still sends the rule whole, and hooks do
+        /// not show it again.
+        #[tokio::test]
+        async fn a_claim_after_a_hook_showed_a_rule_cut_sends_it_whole() {
+            let store = temp_store().await;
+            let text = so_rule_text("v1").repeat(2);
+            assert!(text.len() > SO_HOOK_TEXT_MAX_BYTES);
+            so_seed(&store, "rule-1", "rule", &text, true).await;
+            let ledger = crate::context::delivered::DeliveredLedger::default();
+            let id = so_task(&store).await;
+            let shown = so_hook_shows(&store, &ledger, "s1").await;
+            assert_eq!(so_ids(&shown, "golden_rules"), vec!["rule-1".to_string()]);
+            let reply = so_claim(&store, &ledger, &id, json!({"session_id": "s1"})).await;
+            let ctx = &reply["auto_retrieved_context"];
+            let rules = ctx["golden_rules"].as_array().unwrap();
+            assert_eq!(rules.len(), 1, "{ctx}");
+            assert_eq!(rules[0]["id"], "rule-1");
+            assert!(
+                rules[0]["snippet"].as_str().unwrap().contains(&text),
+                "{ctx}"
+            );
+            assert!(!so_held(ctx).contains(&"rule-1".to_string()), "{ctx}");
+            let again = so_hook_shows(&store, &ledger, "s1").await;
+            assert!(so_ids(&again, "golden_rules").is_empty(), "{again}");
+            assert_eq!(again["already_delivered"], json!(["rule-1"]));
+        }
+
+        /// A rule a hook showed whole counts for task replies: the claim
+        /// names it by id.
+        #[tokio::test]
+        async fn a_claim_after_a_hook_showed_a_rule_whole_lists_it_by_id() {
+            let store = temp_store().await;
+            so_seed(&store, "rule-1", "rule", &so_rule_text("v1"), true).await;
+            let ledger = crate::context::delivered::DeliveredLedger::default();
+            let id = so_task(&store).await;
+            so_hook_shows(&store, &ledger, "s1").await;
+            let reply = so_claim(&store, &ledger, &id, json!({"session_id": "s1"})).await;
+            let ctx = &reply["auto_retrieved_context"];
+            assert!(so_ids(ctx, "golden_rules").is_empty(), "{ctx}");
+            assert!(so_held(ctx).contains(&"rule-1".to_string()), "{ctx}");
+        }
+
+        #[tokio::test]
+        async fn a_subagent_claim_gets_the_rules_whole() {
+            let store = temp_store().await;
+            let text = so_rule_text("v1");
+            so_seed(&store, "rule-1", "rule", &text, true).await;
+            let ledger = crate::context::delivered::DeliveredLedger::default();
+            let id = so_task(&store).await;
+            so_session_start(&store, &ledger, "s1").await;
+            let reply = so_claim(
+                &store,
+                &ledger,
+                &id,
+                json!({"session_id": "s1", "agent_id": "sub-1", "include_metadata": false}),
+            )
+            .await;
+            let rules = reply["auto_retrieved_context"]["golden_rules"]
+                .as_array()
+                .unwrap();
+            assert_eq!(rules.len(), 1, "{reply}");
+            assert_eq!(rules[0]["snippet"].as_str().unwrap(), text);
+            assert!(!so_held(&reply["auto_retrieved_context"]).contains(&"rule-1".to_string()));
+        }
+
+        #[tokio::test]
+        async fn a_claim_after_compact_gets_the_rules_whole() {
+            let store = temp_store().await;
+            let text = so_rule_text("v1");
+            so_seed(&store, "rule-1", "rule", &text, true).await;
+            let ledger = crate::context::delivered::DeliveredLedger::default();
+            let id = so_task(&store).await;
+            so_session_start(&store, &ledger, "s1").await;
+            let scope = crate::context::delivered::SessionScope::new(SO_NS, "s1", None);
+            ledger.begin_session_epoch(&scope, crate::context::delivered::EpochStart::Compact);
+            let reply = so_claim(&store, &ledger, &id, json!({"session_id": "s1"})).await;
+            let rules = reply["auto_retrieved_context"]["golden_rules"]
+                .as_array()
+                .unwrap();
+            assert_eq!(rules.len(), 1, "{reply}");
+            assert_eq!(rules[0]["id"], "rule-1");
+            assert_eq!(rules[0]["snippet"].as_str().unwrap(), text);
+        }
+
+        /// A claim reply counts at once: a request id it carries is dropped,
+        /// `reply_confirmed` or not, so the next claim names the rules by id.
+        #[tokio::test]
+        async fn a_claim_reply_counts_at_once_whatever_request_it_names() {
+            let store = temp_store().await;
+            so_seed(&store, "rule-1", "rule", &so_rule_text("v1"), true).await;
+            for extra in [
+                json!({"request_id": "agent-made"}),
+                json!({"request_id": "claim-1", "reply_confirmed": true}),
+            ] {
+                let ledger = crate::context::delivered::DeliveredLedger::default();
+                let (first, second) = (so_task(&store).await, so_task(&store).await);
+                let mut args = json!({"session_id": "s1"});
+                for (k, v) in extra.as_object().unwrap() {
+                    args[k] = v.clone();
+                }
+                so_claim(&store, &ledger, &first, args).await;
+                let reply = so_claim(&store, &ledger, &second, json!({"session_id": "s1"})).await;
+                let ctx = &reply["auto_retrieved_context"];
+                assert!(so_ids(ctx, "golden_rules").is_empty(), "{extra}: {ctx}");
+                assert!(
+                    so_held(ctx).contains(&"rule-1".to_string()),
+                    "{extra}: {ctx}"
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn create_then_claim_sends_each_item_once() {
+            let store = temp_store().await;
+            so_seed(&store, "rule-1", "rule", &so_rule_text("v1"), true).await;
+            so_seed(
+                &store,
+                "fact-1",
+                "fact",
+                "send once fixture work detail",
+                false,
+            )
+            .await;
+            let ledger = crate::context::delivered::DeliveredLedger::default();
+            let created = so_create(&store, &ledger, json!({"session_id": "s1"})).await;
+            let first = so_ids(&created["auto_retrieved_context"], "items");
+            assert!(first.contains(&"fact-1".to_string()), "{created}");
+            let id = created["id"].as_str().unwrap().to_string();
+            let reply = so_claim(&store, &ledger, &id, json!({"session_id": "s1"})).await;
+            let ctx = &reply["auto_retrieved_context"];
+            let again = so_ids(ctx, "items");
+            assert!(first.iter().all(|i| !again.contains(i)), "{ctx}");
+            assert!(so_held(ctx).contains(&"fact-1".to_string()), "{ctx}");
+            assert!(so_held(ctx).contains(&"rule-1".to_string()), "{ctx}");
+            for key in ["normative_memories", "structural_anchors"] {
+                assert!(
+                    !so_ids(ctx, key).contains(&"fact-1".to_string()),
+                    "{key}: {ctx}"
+                );
+            }
+        }
+
+        /// A lean create sends only snippets, so a claim in the same session
+        /// that asks for metadata still gets every row in full, Golden Rules
+        /// included. Once full rows went out, a later full reply names them.
+        #[tokio::test]
+        async fn a_claim_with_metadata_after_a_lean_create_sends_full_rows() {
+            let store = temp_store().await;
+            so_seed(&store, "rule-1", "rule", &so_rule_text("v1"), true).await;
+            so_seed(
+                &store,
+                "fact-1",
+                "fact",
+                "send once fixture work detail",
+                false,
+            )
+            .await;
+            let ledger = crate::context::delivered::DeliveredLedger::default();
+            let created = so_create(&store, &ledger, json!({"session_id": "s1"})).await;
+            let lean = &created["auto_retrieved_context"];
+            assert!(
+                so_ids(lean, "items").contains(&"fact-1".to_string()),
+                "{lean}"
+            );
+            let id = created["id"].as_str().unwrap().to_string();
+            let reply = so_claim(
+                &store,
+                &ledger,
+                &id,
+                json!({"session_id": "s1", "include_metadata": true}),
+            )
+            .await;
+            let ctx = &reply["auto_retrieved_context"];
+            assert!(so_held(ctx).is_empty(), "{ctx}");
+            for (key, want) in [("items", "fact-1"), ("golden_rules", "rule-1")] {
+                let row = ctx[key]
+                    .as_array()
+                    .and_then(|rows| rows.iter().find(|r| r["id"] == want))
+                    .unwrap_or_else(|| panic!("{want} missing from {key}: {ctx}"));
+                assert!(row.get("metadata").is_some(), "{key}: {ctx}");
+            }
+            // Full rows went out: a second full reply names them by id.
+            let full = so_create(
+                &store,
+                &ledger,
+                json!({"session_id": "s1", "include_metadata": true}),
+            )
+            .await;
+            let ctx = &full["auto_retrieved_context"];
+            assert!(so_held(ctx).contains(&"fact-1".to_string()), "{ctx}");
+            assert!(so_held(ctx).contains(&"rule-1".to_string()), "{ctx}");
+        }
+
+        #[tokio::test]
+        async fn a_create_without_a_session_sends_everything() {
+            let store = temp_store().await;
+            so_seed(&store, "rule-1", "rule", &so_rule_text("v1"), true).await;
+            so_seed(
+                &store,
+                "fact-1",
+                "fact",
+                "send once fixture work detail",
+                false,
+            )
+            .await;
+            let ledger = crate::context::delivered::DeliveredLedger::default();
+            for _ in 0..2 {
+                let created = so_create(&store, &ledger, json!({})).await;
+                let ctx = &created["auto_retrieved_context"];
+                assert_eq!(so_ids(ctx, "golden_rules"), vec!["rule-1".to_string()]);
+                assert!(
+                    so_ids(ctx, "items").contains(&"fact-1".to_string()),
+                    "{ctx}"
+                );
+                assert!(ctx.get("already_delivered").is_none(), "{ctx}");
+            }
+        }
+
+        #[tokio::test]
+        async fn a_failed_claim_save_does_not_mark_the_rules_delivered() {
+            let inner = temp_store().await;
+            let text = so_rule_text("v1");
+            so_seed(&inner, "rule-1", "rule", &text, true).await;
+            let ledger = crate::context::delivered::DeliveredLedger::default();
+            let id = so_task(&inner).await;
+            let armed = Arc::new(std::sync::atomic::AtomicBool::new(true));
+            let store: Arc<dyn VectorStore> = Arc::new(ClaimSaveFailingStore {
+                inner: inner.clone(),
+                armed: armed.clone(),
+            });
+            let args = json!({
+                "namespace": SO_NS, "id": id, "assignee": "agent",
+                "session_id": "s1", "agent_id": "sub-1",
+            });
+            let failed = handle_task_claim(args.clone(), store.clone(), &ledger).await;
+            assert!(failed.contains("injected claim save failure"), "{failed}");
+            armed.store(false, std::sync::atomic::Ordering::SeqCst);
+            let retry = handle_task_claim(args, store.clone(), &ledger).await;
+            let retry: Value = serde_json::from_str(&retry).expect("JSON");
+            let rules = retry["auto_retrieved_context"]["golden_rules"]
+                .as_array()
+                .unwrap();
+            assert_eq!(rules.len(), 1, "{retry}");
+            assert_eq!(rules[0]["snippet"].as_str().unwrap(), text);
+            assert!(
+                so_held(&retry["auto_retrieved_context"]).is_empty(),
+                "{retry}"
+            );
+        }
+
+        #[tokio::test]
+        async fn the_prompt_injection_always_carries_every_rule() {
+            let store = temp_store().await;
+            let text = so_rule_text("v1");
+            so_seed(&store, "rule-1", "rule", &text, true).await;
+            let ledger = crate::context::delivered::DeliveredLedger::default();
+            let held_task = so_task(&store).await;
+            let plain_task = so_task(&store).await;
+            so_session_start(&store, &ledger, "s1").await;
+            let held = so_claim(&store, &ledger, &held_task, json!({"session_id": "s1"})).await;
+            let plain = so_claim(
+                &store,
+                &ledger,
+                &plain_task,
+                json!({"session_id": "s2", "stateless": true}),
+            )
+            .await;
+            let held = held["subagent_prompt_injection"].as_str().unwrap();
+            let plain = plain["subagent_prompt_injection"].as_str().unwrap();
+            // Whole, never the old 240-char cut: the block is pasted into a
+            // blank subagent.
+            let line = format!("`rule-1`: {}", text.replace('\n', " "));
+            assert!(held.contains(&line), "{held}");
+            // Held or not, the injection is the same text for the same rules.
+            assert_eq!(
+                held.replace(&held_task, "T"),
+                plain.replace(&plain_task, "T")
+            );
+        }
+
+        #[tokio::test]
+        async fn a_claim_without_session_sends_everything() {
+            let store = temp_store().await;
+            so_seed(&store, "rule-1", "rule", &so_rule_text("v1"), true).await;
+            let ledger = crate::context::delivered::DeliveredLedger::default();
+            let id = so_task(&store).await;
+            so_session_start(&store, &ledger, "s1").await;
+            // The claim handler requires a session id; a stateless call names it
+            // only to credit the lookup.
+            let reply = so_claim(
+                &store,
+                &ledger,
+                &id,
+                json!({"session_id": "s1", "stateless": true}),
+            )
+            .await;
+            let ctx = &reply["auto_retrieved_context"];
+            assert_eq!(
+                so_ids(ctx, "golden_rules"),
+                vec!["rule-1".to_string()],
+                "{ctx}"
+            );
+            assert!(ctx.get("already_delivered").is_none(), "{ctx}");
+            // Stateless, the rule still arrives whole.
+            assert_eq!(
+                ctx["golden_rules"][0]["snippet"].as_str().unwrap(),
+                so_rule_text("v1"),
+                "{ctx}"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_claim_after_a_rule_changes_sends_it_whole() {
+            let store = temp_store().await;
+            so_seed(&store, "rule-1", "rule", &so_rule_text("v1"), true).await;
+            let ledger = crate::context::delivered::DeliveredLedger::default();
+            let id = so_task(&store).await;
+            so_session_start(&store, &ledger, "s1").await;
+            let v2 = so_rule_text("v2");
+            so_seed(&store, "rule-1", "rule", &v2, true).await;
+            let reply = so_claim(&store, &ledger, &id, json!({"session_id": "s1"})).await;
+            let rules = reply["auto_retrieved_context"]["golden_rules"]
+                .as_array()
+                .unwrap();
+            assert_eq!(rules.len(), 1, "{reply}");
+            assert_eq!(rules[0]["snippet"].as_str().unwrap(), v2);
+        }
     }
 
     /// #699: a forged/untrusted outbox row (wrong id, non-system author,
