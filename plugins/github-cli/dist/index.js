@@ -4465,6 +4465,15 @@ function deliveredRulesBlock(rules) {
         complete: lines.length === rules.length
     };
 }
+/** The ids of owed rules that did not fit, as one pointer line after the
+ *  rules block; '' when none. Used where nothing records them for a later
+ *  hook (the entry cannot be stored), so no rule goes unnamed. */
+function leftOutRulesLine(leftOut) {
+    if (leftOut.length === 0)
+        return '';
+    const ids = leftOut.map((id) => wsEscapeFrameToken(id)).join(', ');
+    return `(+${leftOut.length} more Golden Rules: ${ids}; read each with neurostrata_get_memory)\n`;
+}
 /** `frame` with `block` as its rules section, before the working set. */
 function withRulesBlock(frame, block) {
     const workingHeading = '[NeuroStrata Working Set]\n';
@@ -4473,12 +4482,6 @@ function withRulesBlock(frame, block) {
         return frame;
     return frame.slice(0, at) + block + frame.slice(at);
 }
-/**
- * How long a context whose daemon call got no answer skips the daemon on
- * unchanged cycles, so a hung daemon does not cost every hook its timeout.
- * The daemon's own rule cache lives as long (GOLDEN_RULES_TTL).
- */
-export const OWED_RULES_RETRY_MS = 60 * 1000;
 const RULE_DELIVERY_KEY = 'rule_delivery';
 const RULE_DELIVERY_RESETS_KEY = 'rule_delivery_resets';
 const RULE_DELIVERY_MAX = 64;
@@ -4491,12 +4494,10 @@ function ruleDeliveries(current) {
     for (const [key, raw] of Object.entries(asRecord(current?.[RULE_DELIVERY_KEY]))) {
         const rec = asRecord(raw);
         const frameRules = asString(rec.frame_rules);
-        const noAnswerAt = typeof rec.no_answer_at === 'number' ? rec.no_answer_at : undefined;
         out[key] = {
             settle: stringList(rec.settle),
             confirmed: rec.confirmed === true,
             ...(frameRules ? { frameRules } : {}),
-            ...(noAnswerAt !== undefined ? { noAnswerAt } : {}),
             at: typeof rec.at === 'number' ? rec.at : 0
         };
     }
@@ -4522,7 +4523,6 @@ function storedRuleDeliveries(all) {
             settle: e.settle,
             confirmed: e.confirmed,
             ...(e.frameRules ? { frame_rules: e.frameRules } : {}),
-            ...(e.noAnswerAt !== undefined ? { no_answer_at: e.noAnswerAt } : {}),
             at: e.at
         }
     ]));
@@ -4555,7 +4555,9 @@ function readRuleDelivery(scope, agentId) {
  * the session is refused: its context was emptied since. 'failed' when
  * the session file could not be written.
  */
-function writeRuleDelivery(scope, agentId, read, change) {
+function writeRuleDelivery(scope, agentId, read, change, kind) {
+    if (ruleDeliveryWriteFault?.(kind))
+        return 'failed';
     const key = ruleDeliveryKey(scope.sessionId, agentId);
     let refused = false;
     const ran = mutateSessionFileLocked(scope.projectRoot, sessionStatePath(scope.projectRoot), (current) => {
@@ -4569,14 +4571,10 @@ function writeRuleDelivery(scope, agentId, read, change) {
         if (change.shown)
             settle.push(change.shown);
         const frameRules = change.frameRules ?? all[key]?.frameRules;
-        const noAnswerAt = change.noAnswerAt === undefined
-            ? all[key]?.noAnswerAt
-            : (change.noAnswerAt ?? undefined);
         all[key] = {
             settle: settle.slice(-RULE_DELIVERY_SETTLE_MAX),
             confirmed: change.confirmed,
             ...(frameRules ? { frameRules } : {}),
-            ...(noAnswerAt !== undefined ? { noAnswerAt } : {}),
             at: Date.now()
         };
         return {
@@ -4587,6 +4585,17 @@ function writeRuleDelivery(scope, agentId, read, change) {
     if (refused)
         return 'refused';
     return ran ? 'stored' : 'failed';
+}
+/** Tests force a rule-delivery write to fail (`kind`: the probe before an
+ *  ask, or the commit after the text is built) on every platform. */
+let ruleDeliveryWriteFault = null;
+export function setRuleDeliveryWriteFaultForTesting(fault) {
+    ruleDeliveryWriteFault = fault;
+}
+/** Whether a context's entry shows it got Golden Rules: confirmed, rules
+ *  shown and not yet settled, or the frame's own rules sent. */
+function gotRules(entry) {
+    return (entry.confirmed || entry.settle.length > 0 || entry.frameRules !== undefined);
 }
 /**
  * Forgets the entries of `sessionId` and its subagents (or of `agentId`'s
@@ -5716,8 +5725,9 @@ export async function runWorkingSetToolCycle(input) {
  * HOOK_TEXT_MAX_CHARS: the context's entry is written last. With no daemon
  * answer the frame carries its own rules, once per context and again when
  * its rule lines change; the context stays unconfirmed, so the next hook
- * asks the daemon again. When the session file cannot hold the entry, the
- * frame carries its own rules on a changed cycle and the daemon is not asked.
+ * asks the daemon again. When the session file cannot hold the entry, the daemon is asked
+ * without a request id (see `unstored` below): every cycle then reads as
+ * changed, so every hook sends the rules again.
  *
  * It never throws: a Stop hook that fails blocks the turn end, so any error
  * falls back to the cycle's own frame, rules included, and records nothing.
@@ -5785,7 +5795,7 @@ async function workingSetInjectionInner(scope, cycle, options) {
             ? change
             : { applied: change.applied, confirmed: false };
         // A refused write (the context was reset since) is no failure.
-        if (writeRuleDelivery(active, agentId, read, written) === 'failed')
+        if (writeRuleDelivery(active, agentId, read, written, 'commit') === 'failed')
             warnRuleDelivery(active);
     };
     if (sessionStart) {
@@ -5839,47 +5849,43 @@ async function workingSetInjectionInner(scope, cycle, options) {
     // The context's entry cannot be stored (the session file cannot be read
     // or written). A request no later hook can settle would be sent again on
     // every hook, so the daemon is asked without a request id: it records
-    // nothing and answers every rule owed. A changed cycle shows them (a
-    // resend, never a loss); without an answer, the frame's own.
-    const unstored = async () => {
+    // nothing and answers the rules owed that fit, plus the ids of the rest,
+    // as pointers. It asks on a changed cycle, and on any cycle while no
+    // readable entry shows the context got rules (a fresh subagent). When the
+    // file cannot be written, the frame's fingerprint cannot be kept either,
+    // so every cycle reads as changed and every hook sends the rules again:
+    // a resend, never a loss. Without an answer, the frame's own rules.
+    const unstored = async (got) => {
         warnRuleDelivery(active);
-        if (!cycle.changed)
+        if (!cycle.changed && got)
             return { text: '' };
         const answer = await fetchOwedRules(active, agentId, { settled: [] });
         if (answer === null)
             return { text: fullText };
+        const shown = deliveredRulesBlock(answer.rules).block;
+        const pointers = leftOutRulesLine(answer.leftOut);
+        const block = shown === '' && pointers !== '' ? RULES_HEADING + pointers : shown + pointers;
         return {
-            text: withRulesBlock(bareFrame(), deliveredRulesBlock(answer.rules).block)
+            text: cycle.changed ? withRulesBlock(bareFrame(), block) : block
         };
     };
     let read = readRuleDelivery(active, agentId);
     if (!read.stored)
-        return unstored();
+        return unstored(false);
     const marker = read.entry;
     if (!cycle.changed && marker.confirmed && marker.settle.length === 0)
         return { text: '' };
-    // A daemon that gave no answer lately is not asked on an unchanged cycle.
-    if (!cycle.changed &&
-        marker.noAnswerAt !== undefined &&
-        Date.now() - marker.noAnswerAt < OWED_RULES_RETRY_MS)
-        return { text: '' };
     // The entry must be writable before a request is recorded: otherwise its
     // rules would never be settled.
-    let probe = writeRuleDelivery(active, agentId, read, {
-        applied: [],
-        confirmed: marker.confirmed
-    });
+    let probe = writeRuleDelivery(active, agentId, read, { applied: [], confirmed: marker.confirmed }, 'probe');
     if (probe === 'refused') {
         read = readRuleDelivery(active, agentId);
         if (!read.stored)
-            return unstored();
-        probe = writeRuleDelivery(active, agentId, read, {
-            applied: [],
-            confirmed: read.entry.confirmed
-        });
+            return unstored(false);
+        probe = writeRuleDelivery(active, agentId, read, { applied: [], confirmed: read.entry.confirmed }, 'probe');
     }
     if (probe !== 'stored')
-        return unstored();
+        return unstored(gotRules(read.entry));
     const settled = read.entry.settle;
     const bare = cycle.changed ? bareFrame() : '';
     const requestId = randomUUID();
@@ -5888,8 +5894,9 @@ async function workingSetInjectionInner(scope, cycle, options) {
         // No answer (daemon away, older, a store error). The frame carries its
         // own rules to a context that has not got these rule lines (a fresh
         // subagent, a lost start, a changed rule), once; the context stays
-        // unconfirmed, so a later hook asks again.
-        const noAnswer = { applied: [], confirmed: false, noAnswerAt: Date.now() };
+        // unconfirmed, so the next hook asks again. A hung daemon is named by
+        // the slow-call check, not absorbed here.
+        const noAnswer = { applied: [], confirmed: false };
         if (read.entry.frameRules === frameRules)
             return { text: bare, commit: commitFor(read, noAnswer) };
         return {
@@ -5902,8 +5909,7 @@ async function workingSetInjectionInner(scope, cycle, options) {
         applied: settled,
         ...(answer.rules.length > 0 && shown.complete ? { shown: requestId } : {}),
         confirmed: answer.leftOut.length === 0 && shown.complete,
-        frameRules,
-        noAnswerAt: null
+        frameRules
     };
     const text = cycle.changed ? withRulesBlock(bare, shown.block) : shown.block;
     return { text, commit: commitFor(read, change) };
@@ -7658,14 +7664,20 @@ export async function sessionCompactionHandler(event, config) {
     // hook reports it instead.
     if (!openCodeSessionStream && sessionId && mcpClient && config.namespace) {
         const folder = effectiveProjectRoot(config);
-        await mcpClient
-            .sendSessionEvent({
-            namespace: config.namespace,
-            session_id: sessionId,
-            folder,
-            kind: 'compact'
-        }, folder)
-            .catch(() => undefined);
+        try {
+            await mcpClient
+                .sendSessionEvent({
+                namespace: config.namespace,
+                session_id: sessionId,
+                folder,
+                kind: 'compact'
+            }, folder)
+                .catch(() => undefined);
+        }
+        finally {
+            // After the report, so a hook cannot settle against the old epoch.
+            forgetRuleDeliveries(folder, sessionId);
+        }
     }
     const scope = workingSetHookScope(config, sessionId);
     if (!scope || wsReadParent(scope).status !== 'valid')

@@ -733,12 +733,7 @@ export declare function dehydrateRepeatedReadOutput(scopeInput: WorkingSetScope,
     dehydrated: boolean;
     digest?: ToolOutputDigest;
 }>;
-/**
- * How long a context whose daemon call got no answer skips the daemon on
- * unchanged cycles, so a hung daemon does not cost every hook its timeout.
- * The daemon's own rule cache lives as long (GOLDEN_RULES_TTL).
- */
-export declare const OWED_RULES_RETRY_MS: number;
+export declare function setRuleDeliveryWriteFaultForTesting(fault: ((kind: 'probe' | 'commit') => boolean) | null): void;
 /** Render one bounded, marker-safe frame; state nodes are never demoted here. */
 export declare function renderWorkingSetFrame(state: WorkingSetState, activeSession: Record<string, unknown>, options?: {
     omitGoldenRules?: boolean;
@@ -856,8 +851,9 @@ export declare function runWorkingSetToolCycle(input: {
  * HOOK_TEXT_MAX_CHARS: the context's entry is written last. With no daemon
  * answer the frame carries its own rules, once per context and again when
  * its rule lines change; the context stays unconfirmed, so the next hook
- * asks the daemon again. When the session file cannot hold the entry, the
- * frame carries its own rules on a changed cycle and the daemon is not asked.
+ * asks the daemon again. When the session file cannot hold the entry, the daemon is asked
+ * without a request id (see `unstored` below): every cycle then reads as
+ * changed, so every hook sends the rules again.
  *
  * It never throws: a Stop hook that fails blocks the turn end, so any error
  * falls back to the cycle's own frame, rules included, and records nothing.

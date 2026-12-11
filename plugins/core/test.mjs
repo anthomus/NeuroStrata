@@ -12261,7 +12261,7 @@ describe('golden rules once per epoch: workingSetInjection', () => {
     }
   })
 
-  it('golden: with no daemon answer a context gets the frame rules once, stays unconfirmed and backs off', async () => {
+  it('golden: with no daemon answer a context gets the frame rules once and stays unconfirmed, asking every hook', async () => {
     const { root, scope } = setup('ns-gr-nodaemon-')
     const d = await owedDaemon({ status: 503 })
     let mod
@@ -12276,22 +12276,14 @@ describe('golden rules once per epoch: workingSetInjection', () => {
       assert.match(await sub(), /always claim first/)
       const entry = sessionFile(root).rule_delivery[`${scope.sessionId}\u0000agent-7`]
       assert.equal(entry.confirmed, false)
-      assert.equal(typeof entry.no_answer_at, 'number')
-      // Backed off: an unchanged cycle does not wait on the daemon again.
+      // An unchanged cycle asks again; the frame's rules are not sent twice.
       assert.equal(await sub(), '')
-      assert.equal(d.calls.length, 1)
-      // A changed cycle still asks; the frame's rules are not sent twice.
-      assert.ok(!(await sub(true)).includes('always claim first'))
       assert.equal(d.calls.length, 2)
-      // The daemon is back: the next changed cycle gets what it is owed, and
-      // the back-off ends.
+      assert.ok(!(await sub(true)).includes('always claim first'))
+      assert.equal(d.calls.length, 3)
+      // The daemon is back: the next changed cycle gets what it is owed.
       d.setStatus(200)
       assert.match(await sub(true), /Rule one: always claim first/)
-      assert.equal(
-        sessionFile(root).rule_delivery[`${scope.sessionId}\u0000agent-7`]
-          .no_answer_at,
-        undefined
-      )
       assert.equal(await sub(), '')
       // Away again, and a rule line in the frame changed: the frame's rules
       // go out again, once.
@@ -12364,10 +12356,11 @@ describe('golden rules once per epoch: workingSetInjection', () => {
       // The frame has no rules (they live in the same file): the daemon's.
       assert.match(await sub(true), /Rule one: always claim first/)
       assert.equal(d.calls[0].request_id, undefined, 'nothing recorded')
-      // Nothing was recorded, so a later changed cycle sends them again.
+      // Nothing was recorded, so a later changed cycle sends them again, and
+      // with no readable entry an unchanged one does too: a resend, no loss.
       assert.match(await sub(true), /Rule one: always claim first/)
-      assert.equal(await sub(false), '')
-      assert.equal(d.calls.length, 2)
+      assert.match(await sub(false), /Rule one: always claim first/)
+      assert.equal(d.calls.length, 3)
       assert.equal(
         errors.filter((e) => e.includes('Golden Rule delivery')).length,
         1,
@@ -12382,7 +12375,7 @@ describe('golden rules once per epoch: workingSetInjection', () => {
   })
 
   it(
-    'golden: a readable but unwritable session file records no request and repeats nothing unchanged',
+    'golden: a readable but unwritable session file records no request and still reaches a fresh subagent',
     {
       skip:
         process.platform !== 'win32' &&
@@ -12402,8 +12395,10 @@ describe('golden rules once per epoch: workingSetInjection', () => {
           })
         assert.match(await sub(true), /Rule one: always claim first/)
         assert.equal(d.calls[0].request_id, undefined, 'nothing recorded')
-        for (let i = 0; i < 3; i++) assert.equal(await sub(false), '')
-        assert.equal(d.calls.length, 1)
+        // No entry shows the context got rules, so unchanged cycles ask and
+        // show them too: a resend each hook, never a loss.
+        assert.match(await sub(false), /Rule one: always claim first/)
+        assert.equal(d.calls.length, 2)
       } finally {
         chmodSync(path, 0o644)
         d.server.close()
@@ -12412,6 +12407,55 @@ describe('golden rules once per epoch: workingSetInjection', () => {
       }
     }
   )
+
+  it('golden: a failed probe asks unrecorded; a failed commit asks again next hook (any platform)', async () => {
+    const { root, scope } = setup('ns-gr-writefault-')
+    const big = ['a', 'b', 'c', 'd', 'e'].map((x, i) => ({
+      id: `big-${i}`,
+      content: `Rule ${x}: ${x.repeat(3000)}`
+    }))
+    const d = await owedDaemon()
+    let mod
+    const sub = (agentId, changed) =>
+      mod.workingSetInjection(scope, { changed }, { subagent: true, agentId })
+    try {
+      await withDaemon(root, d)
+      mod = await import('./dist/index.js')
+      // The probe fails: the daemon is asked without a request id.
+      mod.setRuleDeliveryWriteFaultForTesting((kind) => kind === 'probe')
+      assert.match(await sub('agent-p', true), /Rule one: always claim first/)
+      assert.equal(d.calls.at(-1).request_id, undefined, 'nothing recorded')
+      // A fresh subagent on an unchanged cycle still gets them.
+      assert.match(await sub('agent-q', false), /Rule one: always claim first/)
+      // Unstored with no daemon answer: the frame's own rules.
+      d.setStatus(503)
+      assert.match(await sub('agent-p', true), /always claim first/)
+      d.setStatus(200)
+      // Rules past the block are named by id, as pointers.
+      d.setRules(big)
+      const text = await sub('agent-b', true)
+      assert.equal(count(text, '  - big-'), 3)
+      assert.match(
+        text,
+        /\(\+2 more Golden Rules: big-3, big-4; read each with neurostrata_get_memory\)\n/
+      )
+      assert.ok(text.length <= 10000)
+      d.setRules([R1, R2])
+      // The probe works but the commit fails: the request is never settled,
+      // so the next hook asks again and gets the same rules.
+      mod.setRuleDeliveryWriteFaultForTesting((kind) => kind === 'commit')
+      assert.match(await sub('agent-c', true), /Rule one: always claim first/)
+      assert.equal(typeof d.calls.at(-1).request_id, 'string')
+      mod.setRuleDeliveryWriteFaultForTesting(null)
+      assert.match(await sub('agent-c', false), /Rule one: always claim first/)
+      assert.equal(await sub('agent-c', false), '')
+    } finally {
+      mod?.setRuleDeliveryWriteFaultForTesting(null)
+      d.server.close()
+      lifecycleReset()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
 
   it('golden: a start or compaction forgets the delivery entries only after the daemon reset', async () => {
     const { root, scope } = setup('ns-gr-reset-order-')
@@ -12443,10 +12487,19 @@ describe('golden rules once per epoch: workingSetInjection', () => {
         {}
       )
       assert.equal((sessionFile(root).rule_delivery ?? {})[childKey], undefined)
+      // OpenCode's compaction hook, with no event stream, reports and forgets.
+      await sub()
+      await sub()
+      await mod.sessionCompactionHandler(
+        { sessionID: scope.sessionId },
+        { projectRoot: root, namespace: 'NeuroStrata' }
+      )
+      assert.equal((sessionFile(root).rule_delivery ?? {})[childKey], undefined)
       // The entry was still there when each report reached the daemon.
       assert.deepEqual(seen, [
         ['compact', true],
-        ['start', true]
+        ['start', true],
+        ['compact', true]
       ])
       // The emptied context asks again and gets its rules.
       assert.match(await sub(), /Rule one: always claim first/)
