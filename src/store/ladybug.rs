@@ -1791,9 +1791,18 @@ pub struct LadybugStore {
     /// checkpoint deliberately does NOT take this lock: it waits for
     /// transactions to drain, so holding writers out for its duration would
     /// recreate the stall it was moved out of the request path to avoid.
-    write_lock: Arc<tokio::sync::Mutex<()>>,
+    ///
+    /// Writers take the write side and exclude everyone; readers take the
+    /// read side and share it with other readers, never with a writer (see
+    /// `read_with_turn_within`). tokio's RwLock is fair, so a queued writer
+    /// is not starved by a stream of readers.
+    store_turn: Arc<tokio::sync::RwLock<()>>,
+    /// Bounds how many reads are inside the engine at once (see
+    /// [`MAX_CONCURRENT_READS`]). Shared by every handle on one database,
+    /// like `store_turn`, because the buffer pool belongs to the database.
+    read_permits: Arc<tokio::sync::Semaphore>,
     /// Monotonic count of writes dispatched on this database, shared by every
-    /// handle opened on the same file (it lives beside `write_lock`). The
+    /// handle opened on the same file (it lives beside `store_turn`). The
     /// row-identity audit samples it around its keyset walk: a balanced
     /// insert+delete leaves COUNT(*) unchanged, but it cannot hide a moved
     /// write generation (#579).
@@ -2114,11 +2123,12 @@ fn read_store_state_for_path(path: &std::path::Path) -> crate::model_choice::Sto
 /// opens would let a stale classification survive a changed embedder
 /// configuration.
 struct DbAliasState {
-    write_lock: Arc<tokio::sync::Mutex<()>>,
+    store_turn: Arc<tokio::sync::RwLock<()>>,
+    read_permits: Arc<tokio::sync::Semaphore>,
     /// Bumped by every write turn on this database, so an observer (the
     /// row-identity audit) can witness writes that leave row counts
     /// unchanged. Shared across this process's handles exactly like
-    /// `write_lock` (#579). It is an in-process witness, not a cross-process
+    /// `store_turn` (#579). It is an in-process witness, not a cross-process
     /// one: a writer in another process is serialized by the engine's own
     /// file lock, which this counter cannot observe.
     write_generation: Arc<std::sync::atomic::AtomicU64>,
@@ -2135,7 +2145,8 @@ fn db_alias_state(path: &std::path::Path) -> Arc<DbAliasState> {
         .entry(key)
         .or_insert_with(|| {
             Arc::new(DbAliasState {
-                write_lock: Arc::new(tokio::sync::Mutex::new(())),
+                store_turn: Arc::new(tokio::sync::RwLock::new(())),
+                read_permits: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_READS)),
                 write_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             })
         })
@@ -6960,7 +6971,8 @@ impl LadybugStore {
             db: Arc::new(db),
             dirty: Arc::new(Dirty::default()),
             checkpoints,
-            write_lock: Arc::clone(&alias_state.write_lock),
+            store_turn: Arc::clone(&alias_state.store_turn),
+            read_permits: Arc::clone(&alias_state.read_permits),
             write_generation: Arc::clone(&alias_state.write_generation),
             schema_ready: std::sync::atomic::AtomicBool::new(false),
             ontology: Arc::new(arc_swap::ArcSwap::from_pointee(
@@ -7907,7 +7919,7 @@ impl LadybugStore {
     /// under that instance's writer's turn; a write landing after it
     /// — from a primed non-canonical writer in this instance, or,
     /// needing no priming at all, from a second `LadybugStore`
-    /// instance on the same database, whose `write_lock` is a
+    /// instance on the same database, whose `store_turn` is a
     /// different per-Self lock — must never be stamped over as if
     /// the store were pristine. An earlier shape of this step
     /// re-attested inside a fresh writer's turn but executed the
@@ -7922,7 +7934,7 @@ impl LadybugStore {
     /// writer turn of this instance ends between the attestation and
     /// the stamp, and the stamp is never consumed from a result
     /// parked across the turn boundary. That guarantee is scoped to
-    /// writers sharing this instance's turn: `write_lock` is
+    /// writers sharing this instance's turn: `store_turn` is
     /// per-`Self`, so a second `LadybugStore` instance co-open on
     /// the same database is outside it. Whether co-open is possible
     /// at all is unproven in-tree; the cross-instance residual is
@@ -8385,7 +8397,7 @@ impl LadybugStore {
         T: Send + 'static,
         F: Fn(&Connection) -> Result<T> + Clone + Send + 'static,
     {
-        let write_lock = Arc::clone(&self.write_lock);
+        let store_turn = Arc::clone(&self.store_turn);
         let write_generation = Arc::clone(&self.write_generation);
         let db = self.db.clone();
         let latch = self.checkpoints.clone();
@@ -8414,7 +8426,7 @@ impl LadybugStore {
         let queue_wait_budget = write_queue_wait_budget();
         write_generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let mut turn = bounded(what, queue_wait_budget, false, async {
-            Ok(write_lock.lock_owned().await)
+            Ok(store_turn.write_owned().await)
         })
         .await?;
         write_generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -8573,10 +8585,10 @@ impl LadybugStore {
         db: Arc<Database>,
         latch: CheckpointLatch,
         dirty: Option<Arc<Dirty>>,
-        turn: tokio::sync::OwnedMutexGuard<()>,
+        turn: tokio::sync::OwnedRwLockWriteGuard<()>,
         cap_guard: Option<Arc<std::fs::File>>,
         f: F,
-    ) -> Result<(tokio::sync::OwnedMutexGuard<()>, Result<T>)>
+    ) -> Result<(tokio::sync::OwnedRwLockWriteGuard<()>, Result<T>)>
     where
         T: Send + 'static,
         F: FnOnce(&Connection) -> Result<T> + Send + 'static,
@@ -8630,10 +8642,39 @@ impl LadybugStore {
         &self,
         what: &'static str,
         budget: std::time::Duration,
-    ) -> Result<tokio::sync::OwnedMutexGuard<()>> {
-        let write_lock = Arc::clone(&self.write_lock);
+    ) -> Result<tokio::sync::OwnedRwLockWriteGuard<()>> {
+        let store_turn = Arc::clone(&self.store_turn);
         bounded(what, budget, false, async move {
-            Ok(write_lock.lock_owned().await)
+            Ok(store_turn.write_owned().await)
+        })
+        .await
+    }
+
+    /// Waits for a read turn: a read permit (see [`MAX_CONCURRENT_READS`])
+    /// and then the shared side of the store turn, both inside one bounded
+    /// budget, so time spent waiting for a permit counts against the same
+    /// deadline as waiting out a writer.
+    ///
+    /// The permit is taken first so a reader queued for a permit does not
+    /// already hold the read side and keep a waiting writer out. Nothing is
+    /// dispatched here, so giving up leaks nothing.
+    async fn acquire_read_turn_within(
+        &self,
+        what: &'static str,
+        budget: std::time::Duration,
+    ) -> Result<ReadTurn> {
+        let read_permits = Arc::clone(&self.read_permits);
+        let store_turn = Arc::clone(&self.store_turn);
+        bounded(what, budget, false, async move {
+            let permit = read_permits
+                .acquire_owned()
+                .await
+                .map_err(|e| anyhow::anyhow!("the read permits were closed: {e}"))?;
+            let shared = store_turn.read_owned().await;
+            Ok(ReadTurn {
+                _shared: shared,
+                _permit: permit,
+            })
         })
         .await
     }
@@ -8656,14 +8697,17 @@ impl LadybugStore {
     {
         let db = self.db.clone();
         let latch = self.checkpoints.clone();
-        // Held across the engine call on purpose: lbug's C++
-        // DictionaryColumn::scan / BufferManager::optimisticRead segfaults
-        // when a read Connection races a concurrent write Connection on the
-        // same Database, so a reader must not enter the engine while a
-        // writer holds the turn. As in `write_owning_turn`, the guard lives
-        // inside the blocking task, so a dropped await cannot release it
-        // while a statement is still running.
-        let turn = match self.acquire_write_turn_within(what, budget).await {
+        // Reads share the turn, writes exclude it. Commit 76be834a made every
+        // read take the turn across the engine call because lbug 0.20.4
+        // segfaulted in DictionaryColumn::scan / BufferManager::optimisticRead
+        // when a read Connection raced a concurrent write Connection on the
+        // same Database. That rule stands: a reader never enters the engine
+        // while a writer holds the turn. Readers no longer queue behind each
+        // other, only behind writers, and at most MAX_CONCURRENT_READS of
+        // them are inside the engine at once. As in `write_owning_turn`, the
+        // guard lives inside the blocking task, so a dropped await cannot
+        // release it while a statement is still running.
+        let turn = match self.acquire_read_turn_within(what, budget).await {
             Ok(turn) => turn,
             Err(err) => {
                 if is_store_busy(&err) {
@@ -8692,7 +8736,7 @@ impl LadybugStore {
                 }
                 result
             })()
-            .map_err(explain_engine_error);
+            .map_err(|e| read_pool_full_as_busy(what, budget, explain_engine_error(e)));
             // Counted here rather than after the await: the await is what a
             // deadline drops, and the whole question is whether the work
             // outlives the caller that stopped waiting for it.
@@ -19599,7 +19643,7 @@ impl VectorStore for LadybugStore {
             // stamp — from a primed non-canonical writer in this
             // instance, or, with no priming at all, from a second
             // LadybugStore instance on the same database, whose
-            // per-Self `write_lock` shares no turn with this one —
+            // per-Self `store_turn` shares no turn with this one —
             // and the stamp alone re-checks only cached state and
             // serving == configured, so it would record a pristine
             // identity over live data (overseer panel condition 3,
@@ -21572,7 +21616,7 @@ impl VectorStore for LadybugStore {
         // The turn is held across the CHECKPOINT and every file copy, so a
         // writer of this process cannot interleave a write between the
         // flush and the copies (issue #95). It cannot travel through
-        // `with_conn`: that takes `write_lock` itself, and tokio's Mutex
+        // `with_conn`: that takes `store_turn` itself, and tokio's RwLock
         // is not reentrant — so the turn is acquired here, handed to the
         // blocking task through `write_owning_turn`, and kept for the
         // copies below. An external writer (another process, or the same
@@ -27367,6 +27411,45 @@ pub fn engine_stats() -> String {
     )
 }
 
+/// How many reads may be inside the engine at once. Reads share the store
+/// turn, but every read scan pins pages in the one buffer pool: on lbug
+/// 0.23.1, 8 concurrent readers on a 1.27 GB copy of a real store
+/// (768-wide vectors) with a 512 MiB buffer pool failed some reads with
+/// "buffer pool is full" even with no writer. 4 keeps reads concurrent
+/// without that. A read that still runs out of pool is reported busy
+/// ([`read_pool_full_as_busy`]), so its caller retries.
+const MAX_CONCURRENT_READS: usize = 4;
+
+/// A reader's turn: the shared side of the store turn plus one read permit.
+/// Moved into the blocking task with the statement, like a writer's turn.
+struct ReadTurn {
+    _shared: tokio::sync::OwnedRwLockReadGuard<()>,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+/// A read that ran out of buffer pool is the store being busy, not broken:
+/// other reads hold the pages it needed, and the same read succeeds once they
+/// finish. It is reported as [`StoreBusy`] so callers retry it like any busy
+/// store. A read changes nothing, so retrying is safe. Any other error passes
+/// through unchanged.
+fn read_pool_full_as_busy(
+    what: &str,
+    budget: std::time::Duration,
+    e: anyhow::Error,
+) -> anyhow::Error {
+    let text = e.to_string();
+    if !text.contains("buffer pool is full") {
+        return e;
+    }
+    StoreBusy {
+        operation: what.to_string(),
+        budget,
+        dispatched: true,
+        reason: Some(text),
+    }
+    .into()
+}
+
 /// How long a read may wait for the store's one turn before it is told the
 /// database is busy. Reads are milliseconds once they hold the turn, so a
 /// quarter second of queueing means a statement is genuinely stuck; waiting
@@ -27645,6 +27728,10 @@ pub struct StoreBusy {
     /// that only failed to acquire the turn must not be told a statement may
     /// still be running: nothing was sent to the engine.
     dispatched: bool,
+    /// Why the store was busy when it was not a timeout: a read that ran out
+    /// of buffer pool while other reads held it ([`read_pool_full_as_busy`]).
+    /// `None` means the turn or the statement outstayed `budget`.
+    reason: Option<String>,
 }
 
 impl std::fmt::Display for StoreBusy {
@@ -27654,6 +27741,14 @@ impl std::fmt::Display for StoreBusy {
         } else {
             format!("{}ms", self.budget.as_millis())
         };
+        if let Some(reason) = &self.reason {
+            return write!(
+                f,
+                "the database is busy: {} ran out of buffer pool while other reads held it ({}). \
+                 A read changes nothing, so retrying is safe.",
+                self.operation, reason
+            );
+        }
         let recovery = if self.dispatched {
             "The statement may still be running, so read the record back before retrying."
         } else {
@@ -27698,6 +27793,7 @@ async fn bounded<T>(
             operation: what.to_string(),
             budget: limit,
             dispatched,
+            reason: None,
         }
         .into()),
     }
@@ -28273,7 +28369,7 @@ eurostrata\src\daemon.rs",
 
         // A caller that gave up while queued dispatched nothing, so it must
         // not mark the store dirty for a checkpoint to flush.
-        let held = Arc::clone(&store.write_lock).lock_owned().await;
+        let held = Arc::clone(&store.store_turn).write_owned().await;
         let queued = store.with_ontobug_catalog(|_| Ok::<(), ontobug::Error>(()));
         let timed_out = tokio::time::timeout(std::time::Duration::from_millis(20), queued).await;
         assert!(timed_out.is_err(), "a held turn must not be acquired");
@@ -36620,7 +36716,7 @@ eurostrata\src\daemon.rs",
         // Hold the writer turn so the audit is mid-walk when the replacement
         // is submitted, then release it. The replacement keeps COUNT(*)
         // equal, so only the write generation can witness it.
-        let held = Arc::clone(&store.write_lock).lock_owned().await;
+        let held = Arc::clone(&store.store_turn).write_owned().await;
         let audit_fut = store.audit_row_identity_at_init();
         let write_fut = store.put_record(
             "probe",
@@ -41380,7 +41476,7 @@ eurostrata\src\daemon.rs",
             "the successful refresh seeds the cache"
         );
 
-        let held = Arc::clone(&store.write_lock).lock_owned().await;
+        let held = Arc::clone(&store.store_turn).write_owned().await;
         store.refresh_ontology("probe").await;
         drop(held);
 
@@ -44808,7 +44904,7 @@ eurostrata\src\daemon.rs",
 
         // One row lands through a second LadybugStore instance on
         // the same database — the cross-instance shape (N1): that
-        // instance's per-Self write_lock shares no turn with the
+        // instance's per-Self store_turn shares no turn with the
         // instance that will run the stamp step. The fixtures
         // support sequential handles only, so the writer is dropped
         // before the stamping instance opens; the state the stamp
@@ -49225,7 +49321,7 @@ eurostrata\src\daemon.rs",
         let shared = db_alias_state(&database);
         let first_state = std::sync::Arc::clone(&first.store_state);
         assert!(
-            Arc::ptr_eq(&first.write_lock, &shared.write_lock),
+            Arc::ptr_eq(&first.store_turn, &shared.store_turn),
             "the constructor must assign the shared writer to each handle"
         );
         assert!(
@@ -49247,7 +49343,7 @@ eurostrata\src\daemon.rs",
         );
         let second = LadybugStore::for_testing(&alias, 4).unwrap();
         assert!(
-            Arc::ptr_eq(&second.write_lock, &shared.write_lock),
+            Arc::ptr_eq(&second.store_turn, &shared.store_turn),
             "a store opened through the alias must inherit the same writer"
         );
         assert!(
@@ -52045,7 +52141,7 @@ eurostrata\src\daemon.rs",
         #[tokio::test]
         async fn a_turn_wait_past_its_budget_returns_typed_store_busy() {
             let (_dir, store) = fresh_store().await;
-            let held = Arc::clone(&store.write_lock).lock_owned().await;
+            let held = Arc::clone(&store.store_turn).write_owned().await;
 
             let err = match store
                 .acquire_write_turn_within("writing a memory", Duration::from_millis(20))
@@ -52067,7 +52163,7 @@ eurostrata\src\daemon.rs",
         #[tokio::test]
         async fn store_busy_is_recoverable_in_under_five_seconds() {
             let (_dir, store) = fresh_store().await;
-            let held = Arc::clone(&store.write_lock).lock_owned().await;
+            let held = Arc::clone(&store.store_turn).write_owned().await;
 
             let busy = match store
                 .read_with_turn_within("reading a memory", Duration::from_millis(20), |_| Ok(7u8))
@@ -52093,7 +52189,7 @@ eurostrata\src\daemon.rs",
         #[tokio::test]
         async fn a_read_behind_a_held_turn_reports_busy_not_empty() {
             let (_dir, store) = fresh_store().await;
-            let held = Arc::clone(&store.write_lock).lock_owned().await;
+            let held = Arc::clone(&store.store_turn).write_owned().await;
             let busy_before = READ_TURNS_BUSY.load(Ordering::Relaxed);
 
             let err = match store
@@ -52124,7 +52220,7 @@ eurostrata\src\daemon.rs",
         #[tokio::test]
         async fn active_generations_behind_a_held_turn_report_busy() {
             let (_dir, store) = fresh_store().await;
-            let held = Arc::clone(&store.write_lock).lock_owned().await;
+            let held = Arc::clone(&store.store_turn).write_owned().await;
 
             let err = match store.active_generations_public("probe").await {
                 Ok(gens) => panic!("a held turn returned generations {gens:?}"),
@@ -52138,7 +52234,7 @@ eurostrata\src\daemon.rs",
         #[tokio::test]
         async fn mention_symbol_ids_behind_a_held_turn_report_busy() {
             let (_dir, store) = fresh_store().await;
-            let held = Arc::clone(&store.write_lock).lock_owned().await;
+            let held = Arc::clone(&store.store_turn).write_owned().await;
 
             let err = match store.mention_symbol_ids("probe").await {
                 Ok(ids) => panic!("a held turn returned symbol ids {ids:?}"),
@@ -52152,7 +52248,7 @@ eurostrata\src\daemon.rs",
         #[tokio::test]
         async fn shape_warnings_behind_a_held_turn_report_busy() {
             let (_dir, store) = fresh_store().await;
-            let held = Arc::clone(&store.write_lock).lock_owned().await;
+            let held = Arc::clone(&store.store_turn).write_owned().await;
 
             let err = match store.shape_warnings("probe").await {
                 Ok(warnings) => panic!("a held turn returned shape warnings {warnings:?}"),
@@ -52179,6 +52275,7 @@ eurostrata\src\daemon.rs",
                 operation: "reading a memory".to_string(),
                 budget: Duration::from_secs(3),
                 dispatched: true,
+                reason: None,
             })
             .context("outer context");
             assert!(is_store_busy(&wrapped), "{wrapped:?}");
@@ -52221,7 +52318,7 @@ eurostrata\src\daemon.rs",
                 "the seeded cache must hold the symbol"
             );
 
-            let held = Arc::clone(&store.write_lock).lock_owned().await;
+            let held = Arc::clone(&store.store_turn).write_owned().await;
             let err = store
                 .mention_symbol_ids("probe")
                 .await
@@ -52256,7 +52353,7 @@ eurostrata\src\daemon.rs",
         #[tokio::test]
         async fn get_behind_a_held_turn_reports_busy_not_a_missing_row() {
             let (_dir, store) = fresh_store().await;
-            let held = Arc::clone(&store.write_lock).lock_owned().await;
+            let held = Arc::clone(&store.store_turn).write_owned().await;
 
             let err = store
                 .get("probe", "missing-row")
@@ -52272,7 +52369,7 @@ eurostrata\src\daemon.rs",
         #[tokio::test]
         async fn write_with_deadline_behind_a_held_turn_reports_busy() {
             let (_dir, store) = fresh_store().await;
-            let held = Arc::clone(&store.write_lock).lock_owned().await;
+            let held = Arc::clone(&store.store_turn).write_owned().await;
             let _timeout_guard = WriteTimeoutEnvGuard::set("1");
 
             let outcome = store
@@ -52293,7 +52390,7 @@ eurostrata\src\daemon.rs",
         #[tokio::test]
         async fn reads_recover_once_the_turn_is_released() {
             let (_dir, store) = fresh_store().await;
-            let held = Arc::clone(&store.write_lock).lock_owned().await;
+            let held = Arc::clone(&store.store_turn).write_owned().await;
 
             let busy = match store
                 .read_with_turn_within("reading a memory", Duration::from_millis(20), |_| Ok(42u64))
@@ -52310,6 +52407,157 @@ eurostrata\src\daemon.rs",
                 .await
                 .expect("the read recovers once the turn is released");
             assert_eq!(value, 42);
+        }
+
+        /// Starts a read whose statement stays inside the engine, holding its
+        /// read turn, until the returned sender fires (or five seconds pass).
+        /// Returns once the statement is running.
+        async fn start_held_read(
+            store: &Arc<LadybugStore>,
+        ) -> (mpsc::Sender<()>, tokio::task::JoinHandle<Result<u8>>) {
+            let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+            let (release_tx, release_rx) = mpsc::channel::<()>();
+            let reader = Arc::clone(store);
+            let handle = tokio::spawn(async move {
+                reader
+                    .read_with_turn_within("holding a read", Duration::from_secs(5), move |_| {
+                        let _ = started_tx.send(());
+                        let _ = release_rx.recv_timeout(Duration::from_secs(5));
+                        Ok(1u8)
+                    })
+                    .await
+            });
+            tokio::time::timeout(Duration::from_secs(5), started_rx.recv())
+                .await
+                .expect("the held read starts")
+                .expect("the held read signals its start");
+            (release_tx, handle)
+        }
+
+        /// Reads share the turn: a read whose statement is still inside the
+        /// engine does not make a second read wait.
+        #[tokio::test]
+        async fn a_read_does_not_wait_for_another_read() {
+            let (_dir, store) = fresh_store().await;
+            let store = Arc::new(store);
+            let (release, first) = start_held_read(&store).await;
+
+            let value = store
+                .read_with_turn_within("reading a memory", Duration::from_millis(20), |_| Ok(9u8))
+                .await
+                .expect("a second read runs while the first is still in the engine");
+            assert_eq!(value, 9);
+
+            release.send(()).expect("release the first read");
+            assert_eq!(first.await.expect("join").expect("first read"), 1);
+        }
+
+        /// Writes still exclude reads, both ways: a read waits while a
+        /// writer holds the turn, and a write waits while a read holds it.
+        #[tokio::test]
+        async fn reads_and_writes_exclude_each_other() {
+            let (_dir, store) = fresh_store().await;
+            let store = Arc::new(store);
+
+            let writer = Arc::clone(&store.store_turn).write_owned().await;
+            let err = store
+                .read_with_turn_within("reading a memory", Duration::from_millis(20), |_| Ok(0u8))
+                .await
+                .expect_err("a read must wait while a writer holds the turn");
+            assert!(is_store_busy(&err), "{err:?}");
+            drop(writer);
+
+            let (release, reader) = start_held_read(&store).await;
+            let err = match store
+                .acquire_write_turn_within("writing a memory", Duration::from_millis(20))
+                .await
+            {
+                Ok(_) => panic!("a write must wait while a read holds the turn"),
+                Err(e) => e,
+            };
+            assert!(is_store_busy(&err), "{err:?}");
+            assert!(
+                Arc::clone(&store.store_turn).try_write().is_err(),
+                "the read still holds its share of the turn"
+            );
+
+            release.send(()).expect("release the read");
+            assert_eq!(reader.await.expect("join").expect("held read"), 1);
+            store
+                .acquire_write_turn_within("writing a memory", Duration::from_secs(5))
+                .await
+                .expect("the write gets the turn once the read has ended");
+        }
+
+        /// At most MAX_CONCURRENT_READS reads are inside the engine at once;
+        /// the next one waits for a permit within its own budget.
+        #[tokio::test]
+        async fn a_read_past_the_cap_waits_for_a_permit() {
+            assert_eq!(MAX_CONCURRENT_READS, 4);
+            let (_dir, store) = fresh_store().await;
+            let store = Arc::new(store);
+            let mut held = Vec::new();
+            for _ in 0..MAX_CONCURRENT_READS {
+                held.push(start_held_read(&store).await);
+            }
+            let busy_before = READ_TURNS_BUSY.load(Ordering::Relaxed);
+
+            let err = store
+                .read_with_turn_within("reading a memory", Duration::from_millis(20), |_| Ok(0u8))
+                .await
+                .expect_err("the read past the cap must wait for a permit");
+            assert!(is_store_busy(&err), "{err:?}");
+            assert!(
+                READ_TURNS_BUSY.load(Ordering::Relaxed) > busy_before,
+                "waiting for a permit is read contention and must be counted"
+            );
+
+            let (release, first) = held.remove(0);
+            release.send(()).expect("release one read");
+            assert_eq!(first.await.expect("join").expect("held read"), 1);
+            let value = store
+                .read_with_turn_within("reading a memory", Duration::from_secs(5), |_| Ok(5u8))
+                .await
+                .expect("a freed permit lets the waiting read in");
+            assert_eq!(value, 5);
+
+            for (release, handle) in held {
+                release.send(()).expect("release a read");
+                assert_eq!(handle.await.expect("join").expect("held read"), 1);
+            }
+        }
+
+        /// A read that ran out of buffer pool is busy, so callers retry it;
+        /// any other read failure is not.
+        #[tokio::test]
+        async fn a_read_that_runs_out_of_buffer_pool_reports_busy() {
+            let (_dir, store) = fresh_store().await;
+
+            let err = store
+                .read_with_turn_within("reading a memory", Duration::from_millis(250), |_| {
+                    Err::<u8, _>(anyhow::anyhow!(
+                        "Buffer manager exception: Unable to allocate memory! The buffer pool is \
+                         full and no memory could be freed!"
+                    ))
+                })
+                .await
+                .expect_err("the read failed");
+            assert!(is_store_busy(&err), "{err:?}");
+            let message = store_busy_message(&err).expect("busy message");
+            assert!(
+                message.starts_with("the database is busy: reading a memory ran out of buffer pool"),
+                "{message}"
+            );
+            assert!(message.contains("The buffer pool is full"), "{message}");
+            assert!(message.contains("retrying is safe"), "{message}");
+
+            let ordinary = store
+                .read_with_turn_within("reading a memory", Duration::from_millis(250), |_| {
+                    Err::<u8, _>(anyhow::anyhow!("Binder exception: no such table"))
+                })
+                .await
+                .expect_err("the read failed");
+            assert!(!is_store_busy(&ordinary), "{ordinary:?}");
         }
 
         /// Runs `write_with_deadline` until its blocking statement has started,
@@ -52377,7 +52625,7 @@ eurostrata\src\daemon.rs",
         #[tokio::test]
         async fn a_write_cancelled_before_dispatch_neither_dispatches_nor_marks_dirty() {
             let (_dir, store) = fresh_store().await;
-            let held = Arc::clone(&store.write_lock).lock_owned().await;
+            let held = Arc::clone(&store.store_turn).write_owned().await;
             let dispatched = Arc::new(AtomicBool::new(false));
             let flag = Arc::clone(&dispatched);
 
@@ -52417,18 +52665,18 @@ eurostrata\src\daemon.rs",
             // The caller is gone, but the statement is still running and must
             // keep the turn until it actually finishes.
             assert!(
-                Arc::clone(&store.write_lock).try_lock().is_err(),
+                Arc::clone(&store.store_turn).try_write().is_err(),
                 "the turn was released while the statement was still running"
             );
 
             release_tx.send(()).expect("release the statement");
             wait_until(
-                || Arc::clone(&store.write_lock).try_lock().is_ok(),
+                || Arc::clone(&store.store_turn).try_write().is_ok(),
                 Duration::from_secs(2),
             )
             .await;
             assert!(
-                Arc::clone(&store.write_lock).try_lock().is_ok(),
+                Arc::clone(&store.store_turn).try_write().is_ok(),
                 "the turn is free once the statement has ended"
             );
         }
@@ -54782,7 +55030,7 @@ mod wal_preservation {
 impl LadybugStore {
     /// Returns the ontobug catalog registered for this store's database.
     ///
-    /// Acquires `write_lock` while initializing the schema tables (`SchemaEntry`, `OntologyClass`,
+    /// Acquires `store_turn` while initializing the schema tables (`SchemaEntry`, `OntologyClass`,
     /// `OntologyProperty`, `ShaclShape`, `ShaclProperty`, `Namespace`, `RdfNode`, `Statement`),
     /// and returns `ontobug::Catalog::from_database(self.db.clone(), &self.local_path)`.
     pub async fn ontobug_catalog(&self) -> anyhow::Result<ontobug::Catalog> {
@@ -54793,7 +55041,7 @@ impl LadybugStore {
             .map_err(|e| anyhow::anyhow!(e))
     }
 
-    /// Executes `f` against an `ontobug::Catalog` while holding `self.write_lock`
+    /// Executes `f` against an `ontobug::Catalog` while holding `self.store_turn`
     /// across both schema initialization and the caller's catalog operation.
     pub async fn with_ontobug_catalog<F, R>(&self, f: F) -> anyhow::Result<R>
     where
@@ -61244,7 +61492,7 @@ mod store_migration {
         let store = open(&db);
         store.init("ns").await.expect("init store");
 
-        let _held = store.write_lock.clone().lock_owned().await;
+        let _held = store.store_turn.clone().write_owned().await;
         let start = std::time::Instant::now();
         let err = store
             .write_with_deadline_migration("held migration", |_conn| Ok(()))
@@ -61277,7 +61525,7 @@ mod store_migration {
         let store = open(&db);
         store.init("ns").await.expect("init store");
 
-        let held = store.write_lock.clone().lock_owned().await;
+        let held = store.store_turn.clone().write_owned().await;
         let releaser = tokio::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_millis(150)).await;
             drop(held);
