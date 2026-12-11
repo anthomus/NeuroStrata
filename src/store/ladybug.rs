@@ -27612,7 +27612,10 @@ pub static WRITE_COLLISIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::A
 /// Reads that gave up waiting for the store turn before an engine call began.
 pub static READ_TURNS_BUSY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Held by every test that makes a read give up busy, so the test that
-/// counts [`READ_TURNS_BUSY`] sees only its own increment.
+/// counts [`READ_TURNS_BUSY`] sees only its own increment. A std mutex held
+/// across awaits on purpose (hence `clippy::await_holding_lock` on those
+/// tests): each `#[tokio::test]` runs on its own runtime and thread, so a
+/// holder never blocks a task it waits on.
 #[cfg(test)]
 pub(crate) static READ_TURNS_BUSY_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -41665,6 +41668,7 @@ eurostrata\src\daemon.rs",
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn refresh_ontology_keeps_the_cached_index_when_the_store_is_busy() {
         let _busy_count = READ_TURNS_BUSY_TEST_LOCK
             .lock()
@@ -52387,6 +52391,7 @@ eurostrata\src\daemon.rs",
         }
 
         #[tokio::test]
+        #[allow(clippy::await_holding_lock)]
         async fn store_busy_is_recoverable_in_under_five_seconds() {
             let _busy_count = READ_TURNS_BUSY_TEST_LOCK
                 .lock()
@@ -52416,6 +52421,7 @@ eurostrata\src\daemon.rs",
         }
 
         #[tokio::test]
+        #[allow(clippy::await_holding_lock)]
         async fn a_read_behind_a_held_turn_reports_busy_not_empty() {
             let _busy_count = READ_TURNS_BUSY_TEST_LOCK
                 .lock()
@@ -52450,6 +52456,7 @@ eurostrata\src\daemon.rs",
         }
 
         #[tokio::test]
+        #[allow(clippy::await_holding_lock)]
         async fn active_generations_behind_a_held_turn_report_busy() {
             let _busy_count = READ_TURNS_BUSY_TEST_LOCK
                 .lock()
@@ -52467,6 +52474,7 @@ eurostrata\src\daemon.rs",
         }
 
         #[tokio::test]
+        #[allow(clippy::await_holding_lock)]
         async fn mention_symbol_ids_behind_a_held_turn_report_busy() {
             let _busy_count = READ_TURNS_BUSY_TEST_LOCK
                 .lock()
@@ -52484,6 +52492,7 @@ eurostrata\src\daemon.rs",
         }
 
         #[tokio::test]
+        #[allow(clippy::await_holding_lock)]
         async fn shape_warnings_behind_a_held_turn_report_busy() {
             let _busy_count = READ_TURNS_BUSY_TEST_LOCK
                 .lock()
@@ -52532,6 +52541,7 @@ eurostrata\src\daemon.rs",
         /// A busy refresh must leave the last good list in place: an empty list
         /// cached here would silently drop every mention the caller checks.
         #[tokio::test]
+        #[allow(clippy::await_holding_lock)]
         async fn mention_symbol_ids_keep_their_cache_when_a_refresh_is_busy() {
             let _busy_count = READ_TURNS_BUSY_TEST_LOCK
                 .lock()
@@ -52595,6 +52605,7 @@ eurostrata\src\daemon.rs",
         /// `get` is a direct read: behind a held turn it must say busy, never
         /// report the row as absent.
         #[tokio::test]
+        #[allow(clippy::await_holding_lock)]
         async fn get_behind_a_held_turn_reports_busy_not_a_missing_row() {
             let _busy_count = READ_TURNS_BUSY_TEST_LOCK
                 .lock()
@@ -52635,6 +52646,7 @@ eurostrata\src\daemon.rs",
         }
 
         #[tokio::test]
+        #[allow(clippy::await_holding_lock)]
         async fn reads_recover_once_the_turn_is_released() {
             let _busy_count = READ_TURNS_BUSY_TEST_LOCK
                 .lock()
@@ -53019,6 +53031,7 @@ mod turn_holder_tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn a_reader_behind_a_held_turn_hears_who_holds_it() {
         let _busy_count = READ_TURNS_BUSY_TEST_LOCK
             .lock()
