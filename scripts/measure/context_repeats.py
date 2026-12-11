@@ -23,7 +23,7 @@ import collections
 import json
 import statistics
 import sys
-from datetime import datetime
+from datetime import datetime, timezone
 
 CPT = 2.24
 MIN_LINE = 20
@@ -78,13 +78,19 @@ def _ns_texts(e, ns_ids):
 
 
 def _parse(ts):
+    """An aware datetime (a time without an offset is UTC), or None."""
     try:
-        return datetime.fromisoformat(ts.replace("Z", "+00:00"))
-    except ValueError:
+        dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+    except (TypeError, ValueError):
         return None
+    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
 
 
 def analyze(since, until, paths):
+    # Compare times, not strings: "10:00:00.500Z" sorts before "10:00:00Z".
+    since, until = _parse(since), _parse(until)
+    if since is None or until is None:
+        raise ValueError("since and until must be ISO timestamps")
     total, rep, count, top = (collections.Counter() for _ in range(4))
     tool_ids = set()
     growth = []
@@ -105,14 +111,14 @@ def analyze(since, until, paths):
                 if not line.strip():
                     continue
                 e = json.loads(line)
-                ts = e.get("timestamp") or ""
+                dt = _parse(e.get("timestamp") or "")
                 if e.get("isSidechain"):
                     continue
-                if ts >= until:
+                if dt is not None and dt >= until:
                     continue
                 if _is_boundary(e):
                     seen = set()
-                if ts < since:
+                if dt is None or dt < since:
                     # Text the session already holds when the window starts:
                     # a repeat of it inside the window is a repeat, but it is
                     # not counted itself. A call made just before the window
@@ -120,7 +126,6 @@ def analyze(since, until, paths):
                     for _, body in _ns_texts(e, ns_ids):
                         _remember(body, seen)
                     continue
-                dt = _parse(ts)
                 if dt:
                     first_ts = first_ts or dt
                     last_ts = dt

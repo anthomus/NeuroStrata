@@ -139,5 +139,18 @@ class ContextRepeats(unittest.TestCase):
         self.assertIn("per session hour 0 tok", cr.render(r))
 
 
+class WindowTimes(unittest.TestCase):
+    def test_window_compares_times_not_strings(self):
+        fd, path = tempfile.mkstemp(suffix=".jsonl")
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(hook("2026-12-10T10:00:00.500Z", RULE)) + "\n")
+            fh.write(json.dumps(hook("2026-12-10T12:30:00+02:00", RULE)) + "\n")
+        self.addCleanup(os.remove, path)
+        r = cr.run("2026-12-10T10:00:00Z", "2026-12-10T10:31", [path])
+        # fractional seconds after the start, and an offset time equal to
+        # 10:30Z, both fall inside the window
+        self.assertEqual(r["count"]["hook PostToolUse"], 2)
+
+
 if __name__ == "__main__":
     unittest.main()
