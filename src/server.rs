@@ -264,6 +264,46 @@ fn mcp_store_caller(request: &JsonRpcRequest) -> (String, Option<String>) {
     (format!("mcp:{tool}"), namespace)
 }
 
+#[cfg(test)]
+mod store_caller_tests {
+    use super::*;
+
+    fn caller_of(request: Value) -> (String, Option<String>) {
+        let request: JsonRpcRequest = serde_json::from_value(request).expect("a request");
+        mcp_store_caller(&request)
+    }
+
+    #[test]
+    fn a_tool_call_is_tagged_with_its_tool_and_namespace_argument() {
+        let (label, namespace) = caller_of(serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": { "name": "neurostrata_search_memory",
+                        "arguments": { "namespace": "alpha", "query": "x" } }
+        }));
+        assert_eq!(label, "mcp:neurostrata_search_memory");
+        assert_eq!(namespace.as_deref(), Some("alpha"));
+    }
+
+    #[test]
+    fn a_tool_call_without_a_namespace_argument_has_none() {
+        let (label, namespace) = caller_of(serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": { "name": "neurostrata_get_snapshot", "arguments": {} }
+        }));
+        assert_eq!(label, "mcp:neurostrata_get_snapshot");
+        assert_eq!(namespace, None);
+    }
+
+    #[test]
+    fn another_method_is_tagged_with_the_method() {
+        let (label, namespace) = caller_of(serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/list"
+        }));
+        assert_eq!(label, "mcp:tools/list");
+        assert_eq!(namespace, None);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn _with_watch(
     request: JsonRpcRequest,

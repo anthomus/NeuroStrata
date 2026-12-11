@@ -2140,7 +2140,7 @@ pub(crate) struct StoreCaller {
 
 impl StoreCaller {
     /// The full tag, for the daemon log only.
-    fn full(&self) -> String {
+    pub(crate) fn full(&self) -> String {
         match &self.namespace {
             Some(ns) => format!("{} ns={ns}", self.label),
             None => self.label.clone(),
@@ -2181,7 +2181,7 @@ pub(crate) async fn with_store_caller<F: std::future::Future>(
         .await
 }
 
-fn current_store_caller() -> Option<StoreCaller> {
+pub(crate) fn current_store_caller() -> Option<StoreCaller> {
     STORE_CALLER.try_with(StoreCaller::clone).ok()
 }
 

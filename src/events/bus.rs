@@ -1740,6 +1740,53 @@ mod tests {
         }
     }
 
+    /// Records the store caller its handler runs under.
+    struct CallerProbe {
+        seen: Arc<Mutex<Vec<String>>>,
+    }
+
+    #[async_trait]
+    impl MemorySubscriber for CallerProbe {
+        fn name(&self) -> &'static str {
+            "caller_probe"
+        }
+
+        async fn handle(
+            &self,
+            _event: &ThalamicPulse,
+            _token: &RecursionToken,
+            _ctx: &SubscriberContext<'_>,
+        ) -> Result<(), SubscriberError> {
+            let tag = crate::store::ladybug::current_store_caller()
+                .map_or_else(|| "untagged".to_string(), |c| c.full());
+            self.seen.lock().expect("probe log poisoned").push(tag);
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_subscriber_runs_as_a_store_caller_in_the_pulse_namespace() {
+        let bus = ThalamicBus::new(4);
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        bus.register(Box::new(CallerProbe { seen: seen.clone() }));
+        bus.emit(
+            ThalamicPulse::Archived {
+                id: "m1".into(),
+                namespace: "alpha".into(),
+            },
+            &RecursionToken::root(),
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while seen.lock().unwrap().is_empty() {
+            assert!(std::time::Instant::now() < deadline, "never dispatched");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec!["subscriber:caller_probe ns=alpha".to_string()]
+        );
+    }
+
     #[tokio::test]
     async fn emit_drops_oldest_when_queue_full() {
         let bus = ThalamicBus::new(2);
