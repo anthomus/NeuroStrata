@@ -52805,7 +52805,56 @@ mod turn_holder_tests {
             text.contains("(subscriber:guard_event_log ns=alpha) for "),
             "{text}"
         );
-        assert!(text.ends_with("s."), "{text}");
+        // The held time is the holder's elapsed time, with one decimal.
+        let held = text
+            .rsplit_once(" for ")
+            .and_then(|(_, rest)| rest.strip_suffix("s."))
+            .expect("ends with the held time");
+        assert_eq!(
+            held.split_once('.').map(|(_, d)| d.len()),
+            Some(1),
+            "{text}"
+        );
+        let held: f64 = held.parse().expect("held time is a number");
+        assert!((0.0..5.0).contains(&held), "{text}");
+    }
+
+    #[test]
+    fn a_long_turn_is_logged_with_its_namespace() {
+        let slot = slot();
+        let mark = HolderMark::claim(
+            &slot,
+            "reading the database",
+            std::panic::Location::caller(),
+            caller("mcp:neurostrata_context_plan", Some("other-project")),
+        );
+        {
+            let mut held = slot.lock().unwrap();
+            let holder = held.as_mut().expect("held");
+            holder.since = std::time::Instant::now()
+                .checked_sub(LONG_TURN_WARN + Duration::from_secs(1))
+                .expect("the clock is past three seconds");
+        }
+        let logs = crate::util::CapturedLogs::default();
+        tracing::dispatcher::with_default(&logs.warn_dispatch(), || drop(mark));
+        let text = logs.text();
+        assert!(
+            text.contains("long store turn: reading the database at "),
+            "{text}"
+        );
+        assert!(
+            text.contains("(mcp:neurostrata_context_plan ns=other-project) for "),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_short_turn_is_not_logged() {
+        let slot = slot();
+        let mark = HolderMark::claim(&slot, "a quick read", std::panic::Location::caller(), None);
+        let logs = crate::util::CapturedLogs::default();
+        tracing::dispatcher::with_default(&logs.warn_dispatch(), || drop(mark));
+        assert_eq!(logs.text(), "");
     }
 
     #[test]
@@ -52831,10 +52880,11 @@ mod turn_holder_tests {
             );
             assert!(!text.contains("other-project"), "{viewer:?}: {text}");
         }
-        // The daemon log keeps the namespace.
+        // The daemon log keeps the namespace (the logged line itself is
+        // checked in a_long_turn_is_logged_with_its_namespace).
         assert!(
             described(&slot).expect("held").contains("ns=other-project"),
-            "the log line names the namespace"
+            "the log text names the namespace"
         );
     }
 
