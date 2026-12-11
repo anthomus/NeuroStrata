@@ -33047,7 +33047,12 @@ exit 0
         let store: Arc<dyn VectorStore> = Arc::new(fault);
 
         let read: Value = serde_json::from_str(
-            &handle_task_get(json!({ "id": b, "namespace": "MyProj" }), store).await,
+            &handle_task_get(
+                json!({ "id": b, "namespace": "MyProj" }),
+                store,
+                &crate::context::delivered::DeliveredLedger::default(),
+            )
+            .await,
         )
         .unwrap();
         assert!(
