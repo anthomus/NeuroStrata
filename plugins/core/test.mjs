@@ -11815,6 +11815,7 @@ describe('golden rules once per epoch: workingSetInjection', () => {
    */
   const owedDaemon = async ({ status = 200, rules = [R1, R2], onEvent } = {}) => {
     let current = rules
+    let eventsDown = false
     const scopes = new Map()
     const calls = []
     const blocks = []
@@ -11864,6 +11865,7 @@ describe('golden rules once per epoch: workingSetInjection', () => {
           res.end(JSON.stringify(value))
         }
         if (req.url === '/session/event') {
+          if (eventsDown) return reply(503, {})
           onEvent?.(b)
           if (b.kind === 'compact' || (b.kind === 'start' && b.reason !== 'resume'))
             reset(b.session_id)
@@ -11887,6 +11889,7 @@ describe('golden rules once per epoch: workingSetInjection', () => {
       blocks,
       setRules: (next) => (current = next),
       setStatus: (next) => (status = next),
+      setEventsDown: (next) => (eventsDown = next),
       stop: () => {
         server.closeAllConnections?.()
         server.close()
@@ -11965,6 +11968,32 @@ describe('golden rules once per epoch: workingSetInjection', () => {
         await hook(mod, scope, { changed: false }, { subagent: true, agentId: 'agent-9' }),
         ''
       )
+    } finally {
+      d.stop()
+      lifecycleReset()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('golden: rules a replayed start was answered with reach the next hook', async () => {
+    const { root, scope } = setup('ns-gr-replayed-start-')
+    const d = await owedDaemon()
+    try {
+      await withDaemon(root, d)
+      const mod = await import('./dist/index.js')
+      d.setEventsDown(true)
+      const started = await reportSessionStart({ session_id: scope.sessionId }, {})
+      assert.equal(started.ok, false)
+      await hook(mod, scope, { changed: true }, { sessionStart: true })
+      d.setEventsDown(false)
+      // The queued start goes out first and the daemon counts both rules
+      // delivered with it; this hook is where the agent sees them.
+      const text = await hook(mod, scope, await changingCycle(scope, 'c1'))
+      assert.equal(count(text, 'always claim first'), 1, text)
+      assert.equal(count(text, 'never skip the gate'), 1, text)
+      assert.equal(d.blocks.at(-1), '')
+      const next = await hook(mod, scope, await changingCycle(scope, 'c2'))
+      assert.ok(!next.includes('Rule one'), next)
     } finally {
       d.stop()
       lifecycleReset()

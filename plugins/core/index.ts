@@ -2487,6 +2487,26 @@ function rememberStartHandoffs(
  *  start frame the same runner process builds next. */
 const startRulesToShow = new Map<string, string>()
 
+/** The block a replayed start report was answered with, by session id. The
+ *  daemon counted those rules delivered when it answered, and the start frame
+ *  had already gone out, so the next hook that reaches the daemon shows it. */
+const replayedStartRules = new Map<string, string>()
+
+function rememberReplayedStartRules(
+  body: SessionEventBody,
+  result: SessionEventResult
+): void {
+  if (body.kind !== 'start' || !result.ok) return
+  if (typeof result.rules_block === 'string' && result.rules_block !== '')
+    replayedStartRules.set(body.session_id, result.rules_block)
+}
+
+function takeReplayedStartRules(sessionId: string): string {
+  const rules = replayedStartRules.get(sessionId) ?? ''
+  replayedStartRules.delete(sessionId)
+  return rules
+}
+
 function takeStartRules(sessionId: string | undefined): string | undefined {
   if (!sessionId) return undefined
   const rules = startRulesToShow.get(sessionId)
@@ -2969,6 +2989,7 @@ export class NeuroStrataMCPClient {
       }
       dropPendingSessionEvent(projectRoot, e.id, now)
       rememberStartHandoffs(e.body, result)
+      rememberReplayedStartRules(e.body, result)
     }
     return true
   }
@@ -6999,7 +7020,9 @@ async function workingSetInjectionInner(
       })
     : null
   if (answer === null) return ownRules()
-  return cycle.changed ? withRulesBlock(bare, answer) : answer
+  const replayed = takeReplayedStartRules(active.sessionId)
+  const owedNow = replayed ? joinHookText(replayed, answer) : answer
+  return cycle.changed ? withRulesBlock(bare, owedNow) : owedNow
 }
 
 /**
@@ -10533,7 +10556,10 @@ export async function writeSessionHandoff(
         folder: root,
         at: Date.now()
       })
-    if (kind === 'end') startRulesToShow.delete(body.session_id)
+    if (kind === 'end') {
+      startRulesToShow.delete(body.session_id)
+      replayedStartRules.delete(body.session_id)
+    }
     const transcript = asString(event.transcript_path ?? event.transcriptPath)
     const excerpt = lastAssistantExcerpt(transcript)
     if (excerpt) body.excerpt = excerpt

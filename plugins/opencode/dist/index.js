@@ -2131,6 +2131,21 @@ function rememberStartHandoffs(body, result) {
 /** The block a start reply owed ('' when none), by session id, for the
  *  start frame the same runner process builds next. */
 const startRulesToShow = new Map();
+/** The block a replayed start report was answered with, by session id. The
+ *  daemon counted those rules delivered when it answered, and the start frame
+ *  had already gone out, so the next hook that reaches the daemon shows it. */
+const replayedStartRules = new Map();
+function rememberReplayedStartRules(body, result) {
+    if (body.kind !== 'start' || !result.ok)
+        return;
+    if (typeof result.rules_block === 'string' && result.rules_block !== '')
+        replayedStartRules.set(body.session_id, result.rules_block);
+}
+function takeReplayedStartRules(sessionId) {
+    const rules = replayedStartRules.get(sessionId) ?? '';
+    replayedStartRules.delete(sessionId);
+    return rules;
+}
 function takeStartRules(sessionId) {
     if (!sessionId)
         return undefined;
@@ -2505,6 +2520,7 @@ export class NeuroStrataMCPClient {
             }
             dropPendingSessionEvent(projectRoot, e.id, now);
             rememberStartHandoffs(e.body, result);
+            rememberReplayedStartRules(e.body, result);
         }
         return true;
     }
@@ -5664,7 +5680,9 @@ async function workingSetInjectionInner(scope, cycle, options) {
         : null;
     if (answer === null)
         return ownRules();
-    return cycle.changed ? withRulesBlock(bare, answer) : answer;
+    const replayed = takeReplayedStartRules(active.sessionId);
+    const owedNow = replayed ? joinHookText(replayed, answer) : answer;
+    return cycle.changed ? withRulesBlock(bare, owedNow) : owedNow;
 }
 /**
  * Write only the injection fingerprints inside the session file lock, so a
@@ -8592,8 +8610,10 @@ export async function writeSessionHandoff(event, env = process.env) {
                 folder: root,
                 at: Date.now()
             });
-        if (kind === 'end')
+        if (kind === 'end') {
             startRulesToShow.delete(body.session_id);
+            replayedStartRules.delete(body.session_id);
+        }
         const transcript = asString(event.transcript_path ?? event.transcriptPath);
         const excerpt = lastAssistantExcerpt(transcript);
         if (excerpt)
