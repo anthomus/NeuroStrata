@@ -2200,7 +2200,8 @@ function sessionStatePath(projectRoot) {
 /**
  * Keeps a report for a retry in `active_session.json` (#467's lock). Its
  * excerpt is not written: `transcriptPath` is, and the excerpt is read from
- * it again when the report goes out.
+ * it again when the report goes out. Returns the report's id, or undefined
+ * when the file could not be written.
  */
 export function queuePendingSessionEvent(projectRoot, body, now = Date.now(), transcriptPath, auth) {
     const { excerpt: _notKept, ...stored } = body;
@@ -2214,7 +2215,7 @@ export function queuePendingSessionEvent(projectRoot, body, now = Date.now(), tr
         entry.transcript_path = transcriptPath;
     if (auth)
         entry.auth = auth;
-    return mutateSessionFileLocked(projectRoot, sessionStatePath(projectRoot), (current) => {
+    const written = mutateSessionFileLocked(projectRoot, sessionStatePath(projectRoot), (current) => {
         const state = current ?? {};
         return {
             ...state,
@@ -2226,6 +2227,7 @@ export function queuePendingSessionEvent(projectRoot, body, now = Date.now(), tr
             ], now)
         };
     });
+    return written ? entry.id : undefined;
 }
 /** The live pending reports, oldest first; the file keeps them until the
  *  daemon takes each one, so a runner killed mid-send loses none. */
@@ -2383,6 +2385,12 @@ export class NeuroStrataMCPClient {
      * kept for a retry before this session's next NeuroStrata call. When an
      * earlier report finds the daemon still away, this one is queued without
      * a second request, so a hook waits for one timeout at most.
+     *
+     * An `end` is queued before any request: the harness may stop the hook of
+     * an ending session at any moment, and without its end the next session
+     * cannot take the claims over. The other kinds are queued only after a
+     * failure: their session goes on, and the daemon epoch a `compact` starts
+     * must not start twice.
      */
     async sendSessionEvent(rawBody, projectRoot, transcriptPath) {
         // Every report carries its event time, direct or queued: the daemon
@@ -2391,17 +2399,22 @@ export class NeuroStrataMCPClient {
         const body = rawBody.occurred_at
             ? rawBody
             : { ...rawBody, occurred_at: new Date().toISOString() };
+        const queue = () => queuePendingSessionEvent(projectRoot, body, Date.now(), transcriptPath, sessionEventAuthBinding(this.endpoint, this.token));
+        let queued = body.kind === 'end' ? queue() : undefined;
         const keep = () => {
-            if (queuePendingSessionEvent(projectRoot, body, Date.now(), transcriptPath, sessionEventAuthBinding(this.endpoint, this.token)))
+            queued ??= queue();
+            if (queued)
                 this.pendingRoot = projectRoot;
         };
-        if (!(await this.flushSessionEvents(projectRoot))) {
+        if (!(await this.flushSessionEvents(projectRoot, queued))) {
             keep();
             return { ok: false, status: 0 };
         }
         const result = await this.postSessionEvent(body);
         if (!result.ok && sessionEventRetriable(result.status))
             keep();
+        else if (queued)
+            dropPendingSessionEvent(projectRoot, queued, Date.now());
         return result;
     }
     /**
@@ -2409,9 +2422,10 @@ export class NeuroStrataMCPClient {
      * from the file once the daemon answers it. Returns false when the daemon
      * is away; that report and the later ones stay. Two runners may send the
      * same report: the daemon applies a replay as a no-op (an end finds the
-     * claim already ended, a start finds it already moved).
+     * claim already ended, a start finds it already moved). `before` names a
+     * queued report its caller sends itself: only the ones ahead of it go out.
      */
-    async flushSessionEvents(projectRoot) {
+    async flushSessionEvents(projectRoot, before) {
         const now = Date.now();
         const pending = readPendingSessionEvents(projectRoot, now);
         this.pendingRoot = null;
@@ -2421,6 +2435,11 @@ export class NeuroStrataMCPClient {
         // binding existed carry no auth and are accepted as legacy.
         const binding = sessionEventAuthBinding(this.endpoint, this.token);
         for (const e of pending) {
+            if (before !== undefined && e.id === before) {
+                if (e !== pending.at(-1))
+                    this.pendingRoot = projectRoot;
+                break;
+            }
             if (e.auth && e.auth !== binding)
                 continue;
             const result = await this.postSessionEvent(pendingBody(e));
@@ -8013,7 +8032,10 @@ export async function initialize(ctx) {
     if (ctx?.hooks?.onTurnEnd && typeof ctx.hooks.onTurnEnd === 'function') {
         await ctx.hooks.onTurnEnd(onTurnEnd);
     }
-    await negotiateCapabilities();
+    // A SessionEnd runner passes false: its hook may be stopped at any moment,
+    // so nothing is asked of the daemon before the end is queued.
+    if (ctx?.capabilityCheck !== false)
+        await negotiateCapabilities();
     console.error('[NeuroStrata] plugin initialized', {
         namespace: config.namespace,
         endpoint: config.endpoint,
