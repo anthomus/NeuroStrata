@@ -2248,25 +2248,19 @@ async fn related_rulings(
 
 /// Puts `related_rulings` on a claim or get reply: present (`[]` when none)
 /// when the task rows could be read; left out, with a warning logged, when
-/// they could not, so the reply itself never fails on it.
+/// they could not, so the reply itself never fails on it. With a delivery, a
+/// ruling the session's context already holds this epoch is left out and named
+/// in `related_rulings_already_delivered` (`{task_id, at}`); the rulings that
+/// went out are returned for the caller to record once the reply is certain.
 async fn add_related_rulings(
     reply: &mut Value,
     store: &Arc<dyn VectorStore>,
     namespace: &str,
     task_id: &str,
-) {
-    match related_rulings(store, namespace, task_id).await {
-        Ok(list) => {
-            if let Some(obj) = reply.as_object_mut() {
-                obj.insert("related_rulings".to_string(), json!(list));
-            } else {
-                tracing::warn!(
-                    task = task_id,
-                    namespace = namespace,
-                    "related_rulings: reply was not a JSON object; dropping result"
-                );
-            }
-        }
+    delivery: Option<&crate::context::send_once::Delivery<'_>>,
+) -> Vec<(String, String)> {
+    let list = match related_rulings(store, namespace, task_id).await {
+        Ok(list) => list,
         Err(e) => {
             tracing::warn!(
                 task = task_id,
@@ -2274,8 +2268,50 @@ async fn add_related_rulings(
                 error = %e,
                 "related_rulings: could not list tasks"
             );
+            return Vec::new();
         }
+    };
+    let field = |r: &Value, k: &str| r.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+    let key = |r: &Value| {
+        (
+            format!("ruling:{}@{}", field(r, "task_id"), field(r, "at")),
+            field(r, "note"),
+        )
+    };
+    let Some(d) = delivery else {
+        if let Some(obj) = reply.as_object_mut() {
+            obj.insert("related_rulings".to_string(), json!(list));
+        } else {
+            tracing::warn!(
+                task = task_id,
+                namespace = namespace,
+                "related_rulings: reply was not a JSON object; dropping result"
+            );
+        }
+        return Vec::new();
+    };
+    let named: HashMap<String, Value> = list
+        .iter()
+        .map(|r| {
+            (
+                key(r).0,
+                json!({"task_id": field(r, "task_id"), "at": field(r, "at")}),
+            )
+        })
+        .collect();
+    let (owed, held) = crate::context::send_once::split_owed(Some(d), list, key);
+    let sent: Vec<(String, String)> = owed.iter().map(key).collect();
+    if let Some(obj) = reply.as_object_mut() {
+        obj.insert("related_rulings".to_string(), json!(owed));
+        obj.insert(
+            "related_rulings_already_delivered".to_string(),
+            json!(held
+                .iter()
+                .filter_map(|id| named.get(id))
+                .collect::<Vec<_>>()),
+        );
     }
+    sent
 }
 
 /// The active task's payload with the entries of its cached
@@ -7443,7 +7479,7 @@ pub async fn handle_task_claim(args: Value, store: Arc<dyn VectorStore>) -> Stri
             // read: other claims need not wait for it.
             drop(_claim_guard);
             add_task_decisions(&mut body, &store, &namespace, &id).await;
-            add_related_rulings(&mut body, &store, &namespace, &id).await;
+            add_related_rulings(&mut body, &store, &namespace, &id, None).await;
             return encode(&body);
         }
         Ok(ClaimOutcome::Claimed {
@@ -7569,7 +7605,7 @@ pub async fn handle_task_claim(args: Value, store: Arc<dyn VectorStore>) -> Stri
     });
     drop(_claim_guard);
     add_task_decisions(&mut reply, &store, &namespace, &id).await;
-    add_related_rulings(&mut reply, &store, &namespace, &id).await;
+    add_related_rulings(&mut reply, &store, &namespace, &id, None).await;
     if let Some(hint) = hint_root
         .as_deref()
         .and_then(|root| crate::root_marker::root_hint(&namespace, root))
@@ -8174,7 +8210,11 @@ const TASK_GET_RECENT_NOTES: usize = 5;
 /// the latest notes and `history_count`; `include_history: true` returns every
 /// note. A retired or archived row is still returned, labelled as
 /// [`label_history_row`] says.
-pub async fn handle_task_get(args: Value, store: Arc<dyn VectorStore>) -> String {
+pub async fn handle_task_get(
+    args: Value,
+    store: Arc<dyn VectorStore>,
+    delivered: &crate::context::delivered::DeliveredLedger,
+) -> String {
     let id = match required_str(&args, "id") {
         Ok(v) => v.to_string(),
         Err(e) => return e,
@@ -8192,6 +8232,10 @@ pub async fn handle_task_get(args: Value, store: Arc<dyn VectorStore>) -> String
         return e.to_string();
     }
     let namespace = crate::server::resolve_namespace(&store, namespace).await;
+    // The epoch is taken when the request begins: a clear or compact during
+    // the work below ends it, so this reply records nothing in the new one.
+    let delivery =
+        crate::context::send_once::delivery_from_route_args(&args, &namespace, delivered);
     if let Err(e) = crate::domain::validate_id_for_namespace(&id, &namespace) {
         return e.to_string();
     }
@@ -8227,8 +8271,11 @@ pub async fn handle_task_get(args: Value, store: Arc<dyn VectorStore>) -> String
     );
     let mut reply = json!({ "id": id, "namespace": namespace, "task": summary, "claim": lease });
     add_task_decisions(&mut reply, &store, &namespace, &id).await;
-    add_related_rulings(&mut reply, &store, &namespace, &id).await;
-    encode(&reply)
+    let sent = add_related_rulings(&mut reply, &store, &namespace, &id, delivery.as_ref()).await;
+    let text = encode(&reply);
+    // The reply is built: now the agent will see what was sent.
+    crate::context::send_once::record_sent(delivery.as_ref(), &sent);
+    text
 }
 
 pub async fn handle_task_list(args: Value, store: Arc<dyn VectorStore>) -> String {
@@ -19465,7 +19512,12 @@ exit 0
         // would still pass if resolve_namespace had listed the catalog first.
         let mock = Arc::new(crate::guard::testkit::MockStore::new());
         let store: Arc<dyn VectorStore> = mock.clone();
-        let bad_id = handle_task_get(json!({ "id": "bad/id", "namespace": "MyProj" }), store).await;
+        let bad_id = handle_task_get(
+            json!({ "id": "bad/id", "namespace": "MyProj" }),
+            store,
+            &crate::context::delivered::DeliveredLedger::default(),
+        )
+        .await;
         assert!(bad_id.starts_with("ERROR [ID]:"), "{bad_id}");
         assert!(bad_id.contains("bad/id"), "{bad_id}");
         assert_eq!(
@@ -19479,6 +19531,7 @@ exit 0
         let bad_ns = handle_task_get(
             json!({ "id": "myproj-abc", "namespace": "team:proj" }),
             store,
+            &crate::context::delivered::DeliveredLedger::default(),
         )
         .await;
         assert!(bad_ns.starts_with("ERROR [NAMESPACE]:"), "{bad_ns}");
@@ -19510,7 +19563,12 @@ exit 0
         let (_, before) = store.get("MyProj", &id).await.unwrap().unwrap();
 
         let reply: Value = serde_json::from_str(
-            &handle_task_get(json!({ "id": id, "namespace": "MyProj" }), store.clone()).await,
+            &handle_task_get(
+                json!({ "id": id, "namespace": "MyProj" }),
+                store.clone(),
+                &crate::context::delivered::DeliveredLedger::default(),
+            )
+            .await,
         )
         .expect("task_get replies with json");
         let task = &reply["task"];
@@ -19527,6 +19585,7 @@ exit 0
             &handle_task_get(
                 json!({ "id": id, "namespace": "MyProj", "include_history": true }),
                 store.clone(),
+                &crate::context::delivered::DeliveredLedger::default(),
             )
             .await,
         )
@@ -19546,7 +19605,12 @@ exit 0
         payload.metadata["task"]["status"] = json!("done");
         store.upsert("MyProj", &id, vector, payload).await.unwrap();
         let reply: Value = serde_json::from_str(
-            &handle_task_get(json!({ "id": id, "namespace": "MyProj" }), store.clone()).await,
+            &handle_task_get(
+                json!({ "id": id, "namespace": "MyProj" }),
+                store.clone(),
+                &crate::context::delivered::DeliveredLedger::default(),
+            )
+            .await,
         )
         .expect("task_get replies with json");
         assert_eq!(reply["task"]["status"], json!("done"), "{reply}");
@@ -19573,6 +19637,7 @@ exit 0
         let not_a_task = handle_task_get(
             json!({ "id": rule_id, "namespace": "MyProj" }),
             store.clone(),
+            &crate::context::delivered::DeliveredLedger::default(),
         )
         .await;
         assert!(
@@ -19580,8 +19645,12 @@ exit 0
             "{not_a_task}"
         );
 
-        let missing =
-            handle_task_get(json!({ "id": "myproj-zzzz", "namespace": "MyProj" }), store).await;
+        let missing = handle_task_get(
+            json!({ "id": "myproj-zzzz", "namespace": "MyProj" }),
+            store,
+            &crate::context::delivered::DeliveredLedger::default(),
+        )
+        .await;
         assert!(missing.starts_with("ERROR: no task with id"), "{missing}");
     }
 
@@ -19609,7 +19678,12 @@ exit 0
         let mut read = Vec::new();
         for id in [&expired, &shelved] {
             let reply: Value = serde_json::from_str(
-                &handle_task_get(json!({ "id": id, "namespace": "MyProj" }), store.clone()).await,
+                &handle_task_get(
+                    json!({ "id": id, "namespace": "MyProj" }),
+                    store.clone(),
+                    &crate::context::delivered::DeliveredLedger::default(),
+                )
+                .await,
             )
             .expect("task_get replies with json");
             read.push(reply);
@@ -19670,6 +19744,8 @@ exit 0
     }
 
     const SLOW_CI_RULING: &str = "Owner: go upstream without waiting for fork CI; builds are slow";
+    const SLOW_CI_RULING_EDITED: &str =
+        "Owner: go upstream without waiting for fork CI; builds are very slow";
 
     async fn create_related_task(
         store: &Arc<dyn VectorStore>,
@@ -19727,7 +19803,12 @@ exit 0
         add_dated_note(&store, &other, "Owner: decided to squash merge commits", 0).await;
 
         let read: Value = serde_json::from_str(
-            &handle_task_get(json!({ "id": b, "namespace": "MyProj" }), store.clone()).await,
+            &handle_task_get(
+                json!({ "id": b, "namespace": "MyProj" }),
+                store.clone(),
+                &crate::context::delivered::DeliveredLedger::default(),
+            )
+            .await,
         )
         .unwrap();
         assert_eq!(ruling_notes(&read), [SLOW_CI_RULING], "{read}");
@@ -19768,7 +19849,12 @@ exit 0
         add_dated_note(&store, &parent, SLOW_CI_RULING, 2).await;
         add_dated_note(&store, &c2, "Owner: decided to keep the old wire format", 1).await;
         let read: Value = serde_json::from_str(
-            &handle_task_get(json!({ "id": c1, "namespace": "MyProj" }), store.clone()).await,
+            &handle_task_get(
+                json!({ "id": c1, "namespace": "MyProj" }),
+                store.clone(),
+                &crate::context::delivered::DeliveredLedger::default(),
+            )
+            .await,
         )
         .unwrap();
         assert_eq!(
@@ -19783,6 +19869,7 @@ exit 0
             &handle_task_get(
                 json!({ "id": parent, "namespace": "MyProj" }),
                 store.clone(),
+                &crate::context::delivered::DeliveredLedger::default(),
             )
             .await,
         )
@@ -19792,6 +19879,112 @@ exit 0
             ["Owner: decided to keep the old wire format"],
             "parent should see child ruling"
         );
+    }
+
+    /// Reading two sibling tasks in one session sends their shared ruling
+    /// whole once; the second read names it in
+    /// `related_rulings_already_delivered`. A call without a session, or a
+    /// stateless one, still gets every ruling.
+    #[tokio::test]
+    async fn reading_two_sibling_tasks_sends_a_shared_ruling_once() {
+        let store = store_with_namespace("MyProj").await;
+        let a = create_related_task(&store, "task a", json!({ "labels": ["y"] })).await;
+        let b = create_related_task(&store, "task b", json!({ "labels": ["y"] })).await;
+        let c = create_related_task(&store, "task c", json!({ "labels": ["y"] })).await;
+        add_dated_note(&store, &a, SLOW_CI_RULING, 1).await;
+        let ledger = crate::context::delivered::DeliveredLedger::default();
+        let get = |id: String, extra: Value| {
+            let store = store.clone();
+            let ledger = &ledger;
+            async move {
+                let mut args = json!({ "id": id, "namespace": "MyProj" });
+                for (k, v) in extra.as_object().unwrap() {
+                    args[k] = v.clone();
+                }
+                serde_json::from_str::<Value>(&handle_task_get(args, store, ledger).await).unwrap()
+            }
+        };
+        let session = json!({ "session_id": "ses_one" });
+        let first = get(b.clone(), session.clone()).await;
+        assert_eq!(ruling_notes(&first), [SLOW_CI_RULING], "{first}");
+        assert_eq!(
+            first["related_rulings_already_delivered"],
+            json!([]),
+            "{first}"
+        );
+        let second = get(c.clone(), session.clone()).await;
+        assert!(ruling_notes(&second).is_empty(), "{second}");
+        let held = second["related_rulings_already_delivered"]
+            .as_array()
+            .unwrap();
+        assert_eq!(held.len(), 1, "{second}");
+        assert_eq!(held[0]["task_id"], json!(a));
+        assert!(held[0]["at"].is_string(), "{second}");
+        // Another session, a stateless call and a call without a session
+        // each get the ruling whole.
+        for extra in [
+            json!({ "session_id": "ses_two" }),
+            json!({ "session_id": "ses_one", "stateless": true }),
+            json!({}),
+        ] {
+            let reply = get(c.clone(), extra.clone()).await;
+            assert_eq!(ruling_notes(&reply), [SLOW_CI_RULING], "{extra}: {reply}");
+            if extra.get("session_id").is_none() || extra.get("stateless").is_some() {
+                assert!(
+                    reply.get("related_rulings_already_delivered").is_none(),
+                    "{extra}: {reply}"
+                );
+            }
+        }
+        // A subagent of the same session has its own scope: whole.
+        let sub = get(
+            c.clone(),
+            json!({ "session_id": "ses_one", "agent_id": "agent_a" }),
+        )
+        .await;
+        assert_eq!(ruling_notes(&sub), [SLOW_CI_RULING], "{sub}");
+        // The same note edited in place (same `at`, new text) goes out again.
+        let (vector, mut payload) = store.get("MyProj", &a).await.unwrap().unwrap();
+        let history = payload.metadata["task"]["history"].as_array_mut().unwrap();
+        history.last_mut().unwrap()["note"] = json!(SLOW_CI_RULING_EDITED);
+        store.upsert("MyProj", &a, vector, payload).await.unwrap();
+        let edited = get(c.clone(), session.clone()).await;
+        assert_eq!(ruling_notes(&edited), [SLOW_CI_RULING_EDITED], "{edited}");
+        let held = get(c.clone(), session.clone()).await;
+        assert!(ruling_notes(&held).is_empty(), "{held}");
+        // A new note is a new ruling: it goes out once even in the old session.
+        add_dated_note(&store, &a, "Owner: decided to keep the old wire format", 0).await;
+        let third = get(c, session).await;
+        assert_eq!(
+            ruling_notes(&third),
+            ["Owner: decided to keep the old wire format"],
+            "{third}"
+        );
+    }
+
+    /// A compact or clear opens a new epoch: the ruling the old context held
+    /// is sent again.
+    #[tokio::test]
+    async fn a_new_epoch_sends_rulings_again() {
+        let store = store_with_namespace("MyProj").await;
+        let a = create_related_task(&store, "task a", json!({ "labels": ["y"] })).await;
+        let b = create_related_task(&store, "task b", json!({ "labels": ["y"] })).await;
+        add_dated_note(&store, &a, SLOW_CI_RULING, 1).await;
+        let ledger = crate::context::delivered::DeliveredLedger::default();
+        let args = json!({ "id": b, "namespace": "MyProj", "session_id": "ses_one" });
+        let first: Value =
+            serde_json::from_str(&handle_task_get(args.clone(), store.clone(), &ledger).await)
+                .unwrap();
+        assert_eq!(ruling_notes(&first), [SLOW_CI_RULING], "{first}");
+        let again: Value =
+            serde_json::from_str(&handle_task_get(args.clone(), store.clone(), &ledger).await)
+                .unwrap();
+        assert!(ruling_notes(&again).is_empty(), "{again}");
+        let scope = crate::context::delivered::SessionScope::new("MyProj", "ses_one", None);
+        ledger.begin_session_epoch(&scope, crate::context::delivered::EpochStart::Compact);
+        let after: Value =
+            serde_json::from_str(&handle_task_get(args, store.clone(), &ledger).await).unwrap();
+        assert_eq!(ruling_notes(&after), [SLOW_CI_RULING], "{after}");
     }
 
     /// Only the last 14 days count, a note stamped in the future does not,
@@ -19804,7 +19997,12 @@ exit 0
         add_dated_note(&store, &a, "Owner: old ruling, decided long ago", 15).await;
         add_dated_note(&store, &a, "Owner: future ruling, decided tomorrow", -1).await;
         let empty: Value = serde_json::from_str(
-            &handle_task_get(json!({ "id": b, "namespace": "MyProj" }), store.clone()).await,
+            &handle_task_get(
+                json!({ "id": b, "namespace": "MyProj" }),
+                store.clone(),
+                &crate::context::delivered::DeliveredLedger::default(),
+            )
+            .await,
         )
         .unwrap();
         assert_eq!(ruling_notes(&empty), Vec::<String>::new(), "{empty}");
@@ -19820,7 +20018,12 @@ exit 0
             .await;
         }
         let read: Value = serde_json::from_str(
-            &handle_task_get(json!({ "id": b, "namespace": "MyProj" }), store.clone()).await,
+            &handle_task_get(
+                json!({ "id": b, "namespace": "MyProj" }),
+                store.clone(),
+                &crate::context::delivered::DeliveredLedger::default(),
+            )
+            .await,
         )
         .unwrap();
         let expected: Vec<String> = (1..=5)
@@ -19846,6 +20049,7 @@ exit 0
             &handle_task_get(
                 json!({ "id": reader, "namespace": "MyProj" }),
                 store.clone(),
+                &crate::context::delivered::DeliveredLedger::default(),
             )
             .await,
         )
@@ -19925,6 +20129,7 @@ exit 0
             &handle_task_get(
                 json!({ "id": reader, "namespace": "MyProj" }),
                 store.clone(),
+                &crate::context::delivered::DeliveredLedger::default(),
             )
             .await,
         )
@@ -19976,6 +20181,7 @@ exit 0
             &handle_task_get(
                 json!({ "id": reader, "namespace": "MyProj" }),
                 store.clone(),
+                &crate::context::delivered::DeliveredLedger::default(),
             )
             .await,
         )
@@ -20037,6 +20243,7 @@ exit 0
             &handle_task_get(
                 json!({ "id": reader, "namespace": "MyProj" }),
                 store.clone(),
+                &crate::context::delivered::DeliveredLedger::default(),
             )
             .await,
         )
@@ -20069,6 +20276,7 @@ exit 0
             &handle_task_get(
                 json!({ "id": reader, "namespace": "MyProj" }),
                 store.clone(),
+                &crate::context::delivered::DeliveredLedger::default(),
             )
             .await,
         )
@@ -20180,7 +20388,12 @@ exit 0
         }
 
         let reply: Value = serde_json::from_str(
-            &handle_task_get(json!({ "id": id, "namespace": "MyProj" }), store.clone()).await,
+            &handle_task_get(
+                json!({ "id": id, "namespace": "MyProj" }),
+                store.clone(),
+                &crate::context::delivered::DeliveredLedger::default(),
+            )
+            .await,
         )
         .expect("task_get replies with json");
         assert_eq!(decision_ids(&reply), ["d1", "d2", "d3", "d4"], "{reply}");
@@ -20241,7 +20454,12 @@ exit 0
         let store = store_with_namespace("MyProj").await;
         let id = create_task(&store, "MyProj", "the work", 2).await;
         let read: Value = serde_json::from_str(
-            &handle_task_get(json!({ "id": id, "namespace": "MyProj" }), store.clone()).await,
+            &handle_task_get(
+                json!({ "id": id, "namespace": "MyProj" }),
+                store.clone(),
+                &crate::context::delivered::DeliveredLedger::default(),
+            )
+            .await,
         )
         .unwrap();
         assert_eq!(read["task_decisions"], json!([]), "{read}");
@@ -20349,8 +20567,12 @@ exit 0
     }
 
     async fn read_task(store: &Arc<dyn VectorStore>, id: &str) -> Value {
-        let reply =
-            handle_task_get(json!({ "id": id, "namespace": "MyProj" }), store.clone()).await;
+        let reply = handle_task_get(
+            json!({ "id": id, "namespace": "MyProj" }),
+            store.clone(),
+            &crate::context::delivered::DeliveredLedger::default(),
+        )
+        .await;
         serde_json::from_str(&reply).unwrap()
     }
 
@@ -28757,7 +28979,12 @@ exit 0
 
         let mock = Arc::new(crate::guard::testkit::MockStore::new());
         let store: Arc<dyn VectorStore> = mock.clone();
-        let reply = handle_task_get(json!({ "namespace": "probe", "id": id }), store).await;
+        let reply = handle_task_get(
+            json!({ "namespace": "probe", "id": id }),
+            store,
+            &crate::context::delivered::DeliveredLedger::default(),
+        )
+        .await;
         assert!(reply.contains("names namespace"), "get: {reply}");
         assert_eq!(mock.get_calls(), 0, "get read the store");
 
@@ -31858,7 +32085,12 @@ exit 0
         let store: Arc<dyn VectorStore> = Arc::new(fault);
 
         let read: Value = serde_json::from_str(
-            &handle_task_get(json!({ "id": b, "namespace": "MyProj" }), store).await,
+            &handle_task_get(
+                json!({ "id": b, "namespace": "MyProj" }),
+                store,
+                &crate::context::delivered::DeliveredLedger::default(),
+            )
+            .await,
         )
         .unwrap();
         assert!(
