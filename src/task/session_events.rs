@@ -214,13 +214,15 @@ pub async fn attach_golden_rules(
     if failed || skipped || super::check_namespace(raw_ns).is_err() {
         return;
     }
+    // The epoch is taken before the rules are read: a clear or compact
+    // meanwhile ends it, so this reply records nothing in the new one.
+    let args = json!({ "session_id": session });
+    let delivery = rules_delivery_from_args(&args, raw_ns, ledger);
     // A failed read attaches nothing: the plugin renders from its own file.
     // The cache resolves the namespace on a miss; the scope folds case.
     let Ok(rules) = current_golden_rules(store, cache, raw_ns).await else {
         return;
     };
-    let args = json!({ "session_id": session });
-    let delivery = rules_delivery_from_args(&args, raw_ns, ledger);
     deliver_rules(delivery.as_ref(), rules, None).write_into(reply);
 }
 

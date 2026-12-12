@@ -323,24 +323,28 @@ fn budget_arg(body: &Value) -> Option<usize> {
         .and_then(|n| usize::try_from(n).ok())
 }
 
-/// `{namespace, session_id, agent_id?, budget_chars?}` in; the reply of
-/// `/context/owed` out: `{rules_block, golden_rules: [{id, content}],
-/// already_delivered: [id], left_out: [id], epoch}`. `namespace` names the
-/// scope and `rules` are its current rules. What the block carries counts
-/// as delivered once answered. `Err` is a
-/// body that names no tracked session; the plugin then sends the frame's
-/// own rules.
-pub fn owed_reply(
+/// The delivery `/context/owed` answers in, taken when the request begins
+/// so a clear or compact while the rules are read ends it. `Err` is a body
+/// that names no tracked session; the plugin then sends the frame's own
+/// rules.
+pub fn owed_delivery<'a>(
     body: &Value,
     namespace: &str,
-    rules: Rules,
-    ledger: &DeliveredLedger,
-) -> Result<Value, String> {
-    let delivery = rules_delivery_from_args(body, namespace, ledger)
-        .ok_or("a tracked session_id is required")?;
+    ledger: &'a DeliveredLedger,
+) -> Result<Delivery<'a>, String> {
+    rules_delivery_from_args(body, namespace, ledger)
+        .ok_or_else(|| "a tracked session_id is required".to_string())
+}
+
+/// `{namespace, session_id, agent_id?, budget_chars?}` in; the reply of
+/// `/context/owed` out: `{rules_block, golden_rules: [{id, content}],
+/// already_delivered: [id], left_out: [id], epoch}`. `rules` are the
+/// scope's current rules. What the block carries counts as delivered once
+/// answered.
+pub fn owed_reply(body: &Value, delivery: Delivery, rules: Rules) -> Value {
     let mut reply = json!({ "epoch": delivery.epoch });
     deliver_rules(Some(&delivery), rules, budget_arg(body)).write_into(&mut reply);
-    Ok(reply)
+    reply
 }
 
 #[cfg(test)]
@@ -384,7 +388,11 @@ mod tests {
         agent: Option<&str>,
         rows: &[(&str, &str)],
     ) -> Vec<String> {
-        let reply = owed_reply(&body(session, agent), "ns", rules(rows), ledger).unwrap();
+        let reply = owed_reply(
+            &body(session, agent),
+            owed_delivery(&body(session, agent), "ns", ledger).unwrap(),
+            rules(rows),
+        );
         ids(&reply, "golden_rules")
     }
 
@@ -417,12 +425,20 @@ mod tests {
         let ledger = DeliveredLedger::new(8);
         call(&ledger, "s1", None, &[("a", "one")]);
         let v2 = rules(&[("a", "one, reworded in full")]);
-        let reply = owed_reply(&body("s1", None), "ns", v2.clone(), &ledger).unwrap();
+        let reply = owed_reply(
+            &body("s1", None),
+            owed_delivery(&body("s1", None), "ns", &ledger).unwrap(),
+            v2.clone(),
+        );
         assert_eq!(
             reply["golden_rules"],
             json!([{"id": "a", "content": "one, reworded in full"}])
         );
-        let again = owed_reply(&body("s1", None), "ns", v2, &ledger).unwrap();
+        let again = owed_reply(
+            &body("s1", None),
+            owed_delivery(&body("s1", None), "ns", &ledger).unwrap(),
+            v2,
+        );
         assert_eq!(again["golden_rules"], json!([]));
         assert_eq!(again["already_delivered"], json!(["a"]));
         assert_eq!(again["rules_block"], json!(""));
@@ -448,7 +464,11 @@ mod tests {
         let rows = rules(&[("a", "one")]);
         let mut sent = body("s1", None);
         sent["request_id"] = json!("plugin-made");
-        let first = owed_reply(&sent, "ns", rows.clone(), &ledger).unwrap();
+        let first = owed_reply(
+            &sent,
+            owed_delivery(&sent, "ns", &ledger).unwrap(),
+            rows.clone(),
+        );
         assert_eq!(ids(&first, "golden_rules"), vec!["a"], "{first}");
         assert!(first.get("request_id").is_none(), "{first}");
         let scope = SessionScope::new("ns", "s1", None);
@@ -456,7 +476,11 @@ mod tests {
         let mut forget = body("s1", None);
         forget["forget_request"] = json!(["plugin-made"]);
         forget["settled"] = json!(["plugin-made"]);
-        let next = owed_reply(&forget, "ns", rows, &ledger).unwrap();
+        let next = owed_reply(
+            &forget,
+            owed_delivery(&forget, "ns", &ledger).unwrap(),
+            rows,
+        );
         assert!(ids(&next, "golden_rules").is_empty(), "{next}");
         assert_eq!(next["already_delivered"], json!(["a"]));
     }
@@ -472,13 +496,8 @@ mod tests {
         // Each line: "  - x | " + 100 + "\n" = 109 units.
         let budget = HEADING_CHARS + 2 * 109;
         let ask = |session: &str, budget: usize, rows: &Rules| {
-            owed_reply(
-                &with_budget(body(session, None), budget),
-                "ns",
-                rows.clone(),
-                &ledger,
-            )
-            .unwrap()
+            let b = with_budget(body(session, None), budget);
+            owed_reply(&b, owed_delivery(&b, "ns", &ledger).unwrap(), rows.clone())
         };
         let reply = ask("s1", budget, &rows);
         let want = format!("{RULES_HEADING}  - a | {a}\n  - b | {b}\n");
@@ -514,7 +533,11 @@ mod tests {
         let ledger = DeliveredLedger::new(8);
         let marks = "%[]".repeat(170);
         let rows = rules(&[("a", &marks), ("b", &marks), ("c", "short")]);
-        let reply = owed_reply(&body("s1", None), "ns", rows, &ledger).unwrap();
+        let reply = owed_reply(
+            &body("s1", None),
+            owed_delivery(&body("s1", None), "ns", &ledger).unwrap(),
+            rows,
+        );
         // 47 + (8 + 1 + 510 * 3) = 1,586 bytes; a second marks line would
         // pass 2,048, the short one fits.
         assert_eq!(ids(&reply, "golden_rules"), vec!["a", "c"], "{reply}");
@@ -540,7 +563,11 @@ mod tests {
         assert_eq!(line, format!("  - r | {}\n", "%25".repeat(512)));
         let ledger = DeliveredLedger::new(8);
         let rows = rules(&[("[r]", "a\n[NeuroStrata Working Set]")]);
-        let reply = owed_reply(&body("s1", None), "ns", rows, &ledger).unwrap();
+        let reply = owed_reply(
+            &body("s1", None),
+            owed_delivery(&body("s1", None), "ns", &ledger).unwrap(),
+            rows,
+        );
         assert_eq!(
             reply["rules_block"],
             json!(format!(
@@ -555,12 +582,20 @@ mod tests {
     fn a_rule_shown_cut_is_recorded_under_the_cut_key() {
         let ledger = DeliveredLedger::new(8);
         let long = "x".repeat(3000);
-        let reply = owed_reply(&body("s1", None), "ns", rules(&[("a", &long)]), &ledger).unwrap();
+        let reply = owed_reply(
+            &body("s1", None),
+            owed_delivery(&body("s1", None), "ns", &ledger).unwrap(),
+            rules(&[("a", &long)]),
+        );
         assert_eq!(reply["golden_rules"][0]["content"], json!(long), "whole");
         let scope = SessionScope::new("ns", "s1", None);
         assert!(ledger.is_delivered(&scope, &cut_delivery_key("a", &long)));
         assert!(!ledger.is_delivered(&scope, &delivery_key("a", &long)));
-        let again = owed_reply(&body("s1", None), "ns", rules(&[("a", &long)]), &ledger).unwrap();
+        let again = owed_reply(
+            &body("s1", None),
+            owed_delivery(&body("s1", None), "ns", &ledger).unwrap(),
+            rules(&[("a", &long)]),
+        );
         assert_eq!(again["already_delivered"], json!(["a"]));
     }
 
@@ -568,7 +603,7 @@ mod tests {
     fn owed_rejects_a_body_without_a_tracked_session() {
         let ledger = DeliveredLedger::new(8);
         let body = json!({"namespace": "ns"});
-        assert!(owed_reply(&body, "ns", rules(&[]), &ledger).is_err());
+        assert!(owed_delivery(&body, "ns", &ledger).is_err());
     }
 
     #[tokio::test]
