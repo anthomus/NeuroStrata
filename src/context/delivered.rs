@@ -72,8 +72,8 @@ pub struct OnceOnlyPlan<'a> {
 }
 
 /// What one reply records once it is built: the ledger keys it sent, and how
-/// many memories it sent whole or held back. The keys are not the count: one
-/// memory can have several.
+/// many memory rows it sent or held back, in the form the reply gives them (a
+/// snippet may be cut). The keys are not the count: one memory can have several.
 #[derive(Debug, Default)]
 pub struct ReplyRows {
     pub keys: Vec<String>,
@@ -343,7 +343,7 @@ pub const MAX_SESSIONS: usize = 512;
 /// next used, so its memories are sent again.
 pub const SESSION_IDLE_EXPIRY: Duration = Duration::from_secs(24 * 60 * 60);
 
-/// Memories sent whole and held back, over every reply that had a delivery
+/// Memory rows sent and held back, over every reply that had a delivery
 /// scope. Kept on the ledger, not in statics: the daemon has one ledger, and
 /// each test has its own.
 #[derive(Default)]

@@ -5528,6 +5528,23 @@ mod tests {
         assert!(!state.delivered.is_delivered(&scope("s2", None), "m1#abc"));
     }
 
+    /// The route reads the ledger the tools count on, not one of its own.
+    #[tokio::test]
+    async fn the_bus_metrics_route_reports_the_daemons_own_send_once_counts() {
+        use axum::response::IntoResponse;
+        let root = scratch_root("bus-metrics-send-once");
+        std::fs::create_dir_all(&root).unwrap();
+        let state = caller_path_state(&root, vec![]).await;
+        state.delivered.count_rows(5, 3);
+        let reply = handle_bus_metrics(State(state)).await.into_response();
+        let body = axum::body::to_bytes(reply.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let want = serde_json::json!({"rows_sent": 5, "rows_held": 3});
+        assert_eq!(body["send_once"], want, "{body}");
+    }
+
     /// F-10 wiring pin: `auth_middleware` creates the memory guard for
     /// an authenticated non-/mcp route (a guard is in flight inside the
     /// handler), and for nothing else at this layer — /health returns
