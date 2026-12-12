@@ -7103,6 +7103,18 @@ fn snapshot_visible_rows(rows: &mut Vec<SearchResult>, include_archived: bool) -
     registered_domains
 }
 
+/// Take the memories `principal` may not read out of `rows` and return them:
+/// a Golden Rule hidden from the caller must not come back as a frequently
+/// used memory, a due procedure or a stale row. Tasks stay.
+fn take_unreadable_rows(rows: &mut Vec<SearchResult>, principal: &str) -> Vec<SearchResult> {
+    let (readable, hidden) = std::mem::take(rows).into_iter().partition(|r| {
+        r.payload.memory_type == "task"
+            || crate::rebac::can_read_memory(principal, &r.payload.user_id, &r.payload.metadata)
+    });
+    *rows = readable;
+    hidden
+}
+
 /// Whether a row is still live at `now`, by the same retirement check search
 /// uses (`valid_to`, or a replacement named in `superseded_by`).
 fn snapshot_row_live(r: &SearchResult, now: i64) -> bool {
@@ -7311,6 +7323,7 @@ async fn get_snapshot_reading(
     }
     let namespace = resolve_namespace(&store, namespace).await;
     let namespace = namespace.as_str();
+    let principal = current_authenticated_principal();
     let session_id =
         crate::task::caller_session_id(arguments.get("session_id").and_then(|v| v.as_str()));
 
@@ -7428,6 +7441,7 @@ async fn get_snapshot_reading(
     // view too (same rationale as search_memory). The registry row is
     // metadata, not knowledge: never serve it (its domains are kept).
     let mut registered_domains = snapshot_visible_rows(&mut all_memories, include_archived);
+    let mut hidden_rows = take_unreadable_rows(&mut all_memories, &principal);
 
     let now = chrono::Utc::now().timestamp();
 
@@ -7458,6 +7472,7 @@ async fn get_snapshot_reading(
         (all_memories, registered_domains) =
             snapshot_full_rows(&store, namespace, include_archived).await?;
         all_memories.sort_by(|a, b| a.id.cmp(&b.id));
+        hidden_rows = take_unreadable_rows(&mut all_memories, &principal);
         full_read = true;
     }
 
@@ -7513,7 +7528,7 @@ async fn get_snapshot_reading(
     // Computed off the pre-truncation list too: global and pinned Golden Rules
     // must surface regardless of whether they made the top-5 by access_count.
     let golden_rules =
-        crate::task::collect_golden_rules(&store, namespace, Some(&all_memories)).await;
+        crate::task::collect_golden_rules(&store, &principal, namespace, Some(&all_memories)).await;
     let golden_section = crate::task::format_golden_rules_section(&golden_rules);
     // A session is shown where its own work stopped: the latest handoff of
     // the tasks it holds (one it inherited on `/clear` included) and of the
@@ -7581,6 +7596,7 @@ async fn get_snapshot_reading(
         // task is named only if its row is still in progress at write time.
         crate::task::refresh_active_session_file(
             &store,
+            &principal,
             std::path::Path::new(root_str),
             namespace,
             &golden_rules,
@@ -7865,7 +7881,13 @@ async fn get_snapshot_reading(
     // delta) does not depend on generation classification, so an unstable
     // bracket must skip its own section rather than the whole report (#714).
     if trigger {
-        let rows: Option<&[SearchResult]> = if full_read {
+        // The doctor only counts, and keeps its state for every caller, so it
+        // also needs the rows this one may not read.
+        hidden_rows.retain(|r| snapshot_row_live(r, now));
+        if full_read && !hidden_rows.is_empty() {
+            doctor_rows_vec = Some(all_memories.iter().cloned().chain(hidden_rows).collect());
+        }
+        let rows: Option<&[SearchResult]> = if full_read && doctor_rows_vec.is_none() {
             Some(all_memories.as_slice())
         } else {
             doctor_rows_vec.as_deref()
@@ -29062,8 +29084,16 @@ mod tests {
         assert_eq!(after["session_id"], serde_json::json!("ses_b"), "{after}");
 
         // A snapshot that saw no task in progress before the claim landed.
-        crate::task::refresh_active_session_file(&store, &proj_root, "probe", &[], None, None)
-            .await;
+        crate::task::refresh_active_session_file(
+            &store,
+            "admin",
+            &proj_root,
+            "probe",
+            &[],
+            None,
+            None,
+        )
+        .await;
         let after = read_session();
         assert_eq!(
             after["task_id"],
@@ -29125,7 +29155,16 @@ mod tests {
         );
 
         std::fs::write(&session_file, stale.to_string()).unwrap();
-        crate::task::refresh_active_session_file(&store, &old_root, "probe", &[], None, None).await;
+        crate::task::refresh_active_session_file(
+            &store,
+            "admin",
+            &old_root,
+            "probe",
+            &[],
+            None,
+            None,
+        )
+        .await;
         assert!(
             read_session().get("task_id").is_none(),
             "snapshot: {}",
@@ -33036,6 +33075,110 @@ mod context_plan_tests {
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 
+    /// `probe` with a pinned rule anyone may read and one only `alice` (and
+    /// its owner) may, both frequently used.
+    async fn store_with_a_restricted_golden_rule(
+        dir: &std::path::Path,
+    ) -> Arc<dyn crate::traits::VectorStore> {
+        let store: Arc<dyn crate::traits::VectorStore> =
+            Arc::new(crate::store::LadybugStore::for_testing(dir.join("db"), 4).expect("open"));
+        store.init("global").await.unwrap();
+        store.init("probe").await.unwrap();
+        for (id, content, acl) in [
+            (
+                "open-rule",
+                "Keep every reply short.",
+                serde_json::json!([]),
+            ),
+            (
+                "vault-rule",
+                "Rotate the vault key.",
+                serde_json::json!(["alice"]),
+            ),
+        ] {
+            store
+                .upsert(
+                    "probe",
+                    id,
+                    vec![0.1f32; 4],
+                    crate::traits::MemoryPayload {
+                        content: content.to_string(),
+                        user_id: "owner".to_string(),
+                        memory_type: "rule".to_string(),
+                        agent_name: None,
+                        location: String::new(),
+                        location_lines: String::new(),
+                        metadata: serde_json::json!({
+                            "pinned": true, "access_count": 50, "visible_to": acl,
+                        }),
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        store
+    }
+
+    /// A rule with `visible_to` reaches its owner, an allowed principal and an
+    /// admin; for anyone else neither the Golden Rules, the memories nor the
+    /// session file carry it.
+    #[tokio::test]
+    async fn snapshot_shows_a_restricted_rule_only_to_those_who_may_read_it() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().join("repo");
+        std::fs::create_dir_all(root.join(".NeuroStrata")).unwrap();
+        let store = store_with_a_restricted_golden_rule(tmp.path()).await;
+        for (principal, may_read) in [
+            ("owner", true),
+            ("alice", true),
+            ("admin", true),
+            ("bob", false),
+        ] {
+            let text = crate::server::with_authenticated_principal_for_test(
+                principal,
+                handle_get_snapshot(
+                    serde_json::json!({
+                        "namespace": "probe", "project_root": root.to_string_lossy(),
+                    }),
+                    store.clone(),
+                ),
+            )
+            .await
+            .expect("snapshot");
+            let file =
+                std::fs::read_to_string(root.join(".NeuroStrata").join("active_session.json"))
+                    .expect("session file");
+            assert!(text.contains("open-rule"), "{principal}: {text}");
+            assert!(file.contains("Keep every reply short."), "{principal}");
+            assert_eq!(text.contains("vault-rule"), may_read, "{principal}: {text}");
+            assert_eq!(
+                file.contains("Rotate the vault key."),
+                may_read,
+                "{principal}: {file}"
+            );
+        }
+    }
+
+    /// With no principal configured a local caller is not an admin: it gets
+    /// the rules without `visible_to` and not the ones that name others.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn snapshot_for_the_default_local_principal_leaves_out_a_restricted_rule() {
+        let _lock = crate::rebac::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _home = crate::rebac::tests::HomeGuard::empty();
+        let _p = crate::rebac::tests::EnvGuard::unset("NEUROSTRATA_PRINCIPAL");
+        let _s = crate::rebac::tests::EnvGuard::unset("NEUROSTRATA_STRICT_REBAC");
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = store_with_a_restricted_golden_rule(tmp.path()).await;
+        let text = handle_get_snapshot(serde_json::json!({ "namespace": "probe" }), store)
+            .await
+            .expect("snapshot");
+        assert!(text.contains("open-rule"), "{text}");
+        assert!(!text.contains("vault-rule"), "{text}");
+    }
+
     /// A session that holds no task is shown none: the folder's latest task
     /// is another session's, and no line offers it as a fallback.
     #[tokio::test]
@@ -33364,9 +33507,15 @@ mod context_plan_tests {
                 "worktree": proj_root_str,
             } }),
         );
-        let (_hits, cached) =
-            crate::task::build_task_graph_context(&store, "probe", "probe-t1", &[0.1f32; 4], &task)
-                .await;
+        let (_hits, cached) = crate::task::build_task_graph_context(
+            &store,
+            "admin",
+            "probe",
+            "probe-t1",
+            &[0.1f32; 4],
+            &task,
+        )
+        .await;
         for id in [
             "rule-old-deploy",
             "rule-old-release",
@@ -34954,7 +35103,7 @@ mod snapshot_narrow_read_tests {
                 timed!("list_edges", store.list_edges(ns).await);
                 timed!(
                     "golden_global",
-                    crate::task::collect_golden_rules(&store, ns, Some(&[])).await
+                    crate::task::collect_golden_rules(&store, "admin", ns, Some(&[])).await
                 );
                 timed!(
                     "registry_get",

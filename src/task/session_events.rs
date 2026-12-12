@@ -382,7 +382,7 @@ pub(crate) async fn handle_session_event_at(
                     .await;
                 }
                 replace_session(
-                    &store, &namespace, &root, old, session, &reason, &ev, now, &mut did,
+                    &store, principal, &namespace, &root, old, session, &reason, &ev, now, &mut did,
                 )
                 .await;
             }
@@ -431,6 +431,7 @@ pub(crate) async fn handle_session_event_at(
 #[allow(clippy::too_many_arguments)]
 async fn replace_session(
     store: &Arc<dyn VectorStore>,
+    principal: &str,
     namespace: &str,
     root: &Path,
     old: &str,
@@ -445,7 +446,7 @@ async fn replace_session(
     if moved.is_empty() && elsewhere.is_empty() {
         return;
     }
-    let golden = super::collect_golden_rules(store, namespace, None).await;
+    let golden = super::collect_golden_rules(store, principal, namespace, None).await;
     // Another folder's session file may still map `old` to a claim that
     // moved: a refresh there drops that stale entry. It adds none for `new`,
     // whose session file is the start folder's. A folder with no session
@@ -472,7 +473,8 @@ async fn replace_session(
             );
             continue;
         }
-        super::refresh_active_session_file(store, other, namespace, &golden, None, None).await;
+        super::refresh_active_session_file(store, principal, other, namespace, &golden, None, None)
+            .await;
     }
     if moved.is_empty() {
         return;
@@ -492,6 +494,7 @@ async fn replace_session(
     for row in first.into_iter().chain(last) {
         super::refresh_active_session_file(
             store,
+            principal,
             root,
             namespace,
             &golden,
@@ -1674,6 +1677,65 @@ mod tests {
         // folder's session file (AC4).
         let ids = session_file_ids(f.repo.path(), "ses-c");
         assert!(ids.contains(&"t-sub".to_string()), "{ids:?}");
+    }
+
+    /// The session file a handover writes holds the rules the reporting
+    /// principal may read, not every rule.
+    #[tokio::test]
+    async fn a_handover_writes_only_rules_the_caller_may_read() {
+        for (principal, may_read) in [
+            ("owner", true),
+            ("alice", true),
+            ("admin", true),
+            ("bob", false),
+        ] {
+            let f = fixture().await;
+            let (vector, mut rule) = {
+                seed(&f.store, "t-1", ("ses-a", None), "", NOW).await;
+                f.store.get(NS, "t-1").await.unwrap().expect("task row")
+            };
+            rule.memory_type = "rule".into();
+            rule.user_id = "owner".into();
+            for (id, text, metadata) in [
+                ("open", "An open rule.", json!({ "pinned": true })),
+                (
+                    "vault",
+                    "A vault rule.",
+                    json!({ "pinned": true, "visible_to": ["alice"] }),
+                ),
+            ] {
+                rule.content = text.into();
+                rule.metadata = metadata;
+                f.store
+                    .upsert(NS, id, vector.clone(), rule.clone())
+                    .await
+                    .unwrap();
+            }
+            send(&f, event("end", "ses-a", &f.root()), NOW).await;
+            let mut ev = event("start", "ses-c", &f.root());
+            ev["replaces"] = json!("ses-a");
+            let reply = handle_session_event_at(
+                SessionEvent::from_json(&ev),
+                f.store.clone(),
+                principal,
+                NOW + 5,
+            )
+            .await;
+            assert_eq!(reply["ok"], json!(true), "{reply}");
+            let file = std::fs::read_to_string(
+                f.repo
+                    .path()
+                    .join(".NeuroStrata")
+                    .join("active_session.json"),
+            )
+            .expect("session file");
+            assert!(file.contains("An open rule."), "{principal}: {file}");
+            assert_eq!(
+                file.contains("A vault rule."),
+                may_read,
+                "{principal}: {file}"
+            );
+        }
     }
 
     /// A claim stored with an empty worktree string recorded no folder: the
