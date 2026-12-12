@@ -2533,11 +2533,15 @@ function expendablePendingEvent(
 
 /** The pending reports still worth sending, oldest first: a report queued
  *  again after a failure must not go out after one queued meanwhile.
- *  Entries dated beyond the future skew are not live (P3-18). Past
- *  SESSION_EVENT_PENDING_MAX the oldest expendable report goes first; when
- *  every report is one half of a pair, the oldest pair goes wholesale —
- *  never one half of a pair while the other stays (P2-4). */
-function livePendingEvents(raw: unknown, now: number): PendingSessionEvent[] {
+ *  Entries dated beyond the future skew are not live (P3-18). Past `max`
+ *  the oldest expendable report goes first; when every report is one half
+ *  of a pair, the oldest pair goes wholesale — never one half of a pair
+ *  while the other stays (P2-4). */
+function livePendingEvents(
+  raw: unknown,
+  now: number,
+  max: number
+): PendingSessionEvent[] {
   if (!Array.isArray(raw)) return []
   const live = raw
     .filter(
@@ -2557,7 +2561,7 @@ function livePendingEvents(raw: unknown, now: number): PendingSessionEvent[] {
         now - e.at <= SESSION_EVENT_PENDING_TTL_MS
     )
     .sort((a, b) => a.at - b.at)
-  while (live.length > SESSION_EVENT_PENDING_MAX) {
+  while (live.length > max) {
     // The newest entry is never the expendable one dropped here: a pair's
     // first half is an orphan only until its second half is queued next,
     // and dropping it now would lose the pair being built.
@@ -2588,15 +2592,16 @@ function sessionStatePath(projectRoot: string): string {
 /**
  * Keeps a report for a retry in `active_session.json` (#467's lock). Its
  * excerpt is not written: `transcriptPath` is, and the excerpt is read from
- * it again when the report goes out. Returns the report's id, or undefined
- * when the file could not be written.
+ * it again when the report goes out. Past `max` older ones go. Returns the
+ * report's id, or undefined when the file could not be written.
  */
 export function queuePendingSessionEvent(
   projectRoot: string,
   body: SessionEventBody,
   now: number = Date.now(),
   transcriptPath?: string,
-  auth?: string
+  auth?: string,
+  max: number = SESSION_EVENT_PENDING_MAX
 ): string | undefined {
   const { excerpt: _notKept, ...stored } = body
   // The event time is stamped at queueing (P2-5): a report flushed much
@@ -2620,7 +2625,8 @@ export function queuePendingSessionEvent(
               : []),
             entry
           ],
-          now
+          now,
+          max
         )
       }
     }
@@ -2639,7 +2645,11 @@ function readPendingSessionEvents(
     projectRoot,
     sessionStatePath(projectRoot),
     (current) => {
-      pending = livePendingEvents(current?.pending_events, now)
+      pending = livePendingEvents(
+        current?.pending_events,
+        now,
+        SESSION_EVENT_PENDING_MAX + 1
+      )
       return undefined
     }
   )
@@ -2657,12 +2667,32 @@ function dropPendingSessionEvent(
     sessionStatePath(projectRoot),
     (current) => {
       if (current === null || !('pending_events' in current)) return undefined
-      const rest = livePendingEvents(current.pending_events, now).filter(
-        (e) => e.id !== id
-      )
+      const rest = livePendingEvents(
+        current.pending_events,
+        now,
+        SESSION_EVENT_PENDING_MAX + 1
+      ).filter((e) => e.id !== id)
       if (rest.length > 0) return { ...current, pending_events: rest }
       const { pending_events: _done, ...state } = current
       return state
+    }
+  )
+}
+
+/** Applies SESSION_EVENT_PENDING_MAX once an end queued over it (see
+ *  `sendSessionEvent`) could not be sent. */
+function capPendingSessionEvents(projectRoot: string, now: number): void {
+  mutateSessionFileLocked(
+    projectRoot,
+    sessionStatePath(projectRoot),
+    (current) => {
+      const raw = current?.pending_events
+      if (!Array.isArray(raw) || raw.length <= SESSION_EVENT_PENDING_MAX)
+        return undefined
+      return {
+        ...current,
+        pending_events: livePendingEvents(raw, now, SESSION_EVENT_PENDING_MAX)
+      }
     }
   )
 }
@@ -2825,7 +2855,8 @@ export class NeuroStrataMCPClient {
    * an ending session at any moment, and without its end the next session
    * cannot take the claims over. The other kinds are queued only after a
    * failure: their session goes on, and the daemon epoch a `compact` starts
-   * must not start twice.
+   * must not start twice. The end may go one over the queue's limit until
+   * its request fails: the reports ahead of it may be about to go out.
    */
   async sendSessionEvent(
     rawBody: SessionEventBody,
@@ -2838,17 +2869,20 @@ export class NeuroStrataMCPClient {
     const body = rawBody.occurred_at
       ? rawBody
       : { ...rawBody, occurred_at: new Date().toISOString() }
-    const queue = () =>
+    const queue = (max: number) =>
       queuePendingSessionEvent(
         projectRoot,
         body,
         Date.now(),
         transcriptPath,
-        sessionEventAuthBinding(this.endpoint, this.token)
+        sessionEventAuthBinding(this.endpoint, this.token),
+        max
       )
-    let queued = body.kind === 'end' ? queue() : undefined
+    let queued =
+      body.kind === 'end' ? queue(SESSION_EVENT_PENDING_MAX + 1) : undefined
     const keep = () => {
-      queued ??= queue()
+      if (queued) capPendingSessionEvents(projectRoot, Date.now())
+      else queued = queue(SESSION_EVENT_PENDING_MAX)
       if (queued) this.pendingRoot = projectRoot
     }
     if (!(await this.flushSessionEvents(projectRoot, queued))) {

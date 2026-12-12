@@ -1683,9 +1683,13 @@ test('an end hook stopped mid-request still reports the end on the next start', 
         const child = spawnAsync(process.execPath, [runner], {
           cwd: repo,
           env,
-          stdio: ['pipe', 'ignore', 'ignore']
+          stdio: ['pipe', 'ignore', 'pipe']
         })
-        const closed = new Promise((done) => child.on('close', done))
+        let stderr = ''
+        child.stderr.on('data', (c) => (stderr += c))
+        const closed = new Promise((done) =>
+          child.on('close', (code) => done(`exit ${code}: ${stderr}`))
+        )
         child.stdin.end(JSON.stringify({ cwd: repo, ...event }))
         return { child, closed }
       }
@@ -1694,7 +1698,10 @@ test('an end hook stopped mid-request still reports the end on the next start', 
         session_id: 'ses-a',
         reason: 'clear'
       })
-      assert.equal(await firstRequest, '/session/event', kind)
+      const limit = setTimeout(() => end.child.kill(), 20000)
+      const first = await Promise.race([firstRequest, end.closed])
+      clearTimeout(limit)
+      assert.equal(first, '/session/event', kind)
       end.child.kill()
       await end.closed
       const file = JSON.parse(

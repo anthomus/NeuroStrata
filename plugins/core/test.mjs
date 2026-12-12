@@ -6504,6 +6504,11 @@ export default { handleHookEvent };
         0
       ],
       [
+        { copilot: 'sessionEnd', flags: ['HANDLERS', 'CHECKED'] },
+        { ran: 'checked: false' },
+        0
+      ],
+      [
         { named: 'PreCompact', flags: ['HANDLERS', 'CHECKED'] },
         { ran: 'checked: true' },
         0
@@ -13430,6 +13435,39 @@ describe('pending lifecycle reports stay until the daemon takes them', () => {
         assert.equal(d.reports.length, 1, `${status}: sent once`)
         assert.equal(d.reports[0].excerpt, 'Wrote the parser.')
         assert.deepEqual(pendingOf(root), [], `${status}: nothing queued`)
+      } finally {
+        d.close()
+        rmSync(root, { recursive: true, force: true })
+      }
+    }
+  })
+
+  it('an end pushes no report out of a full queue unless the daemon is away', async () => {
+    const older = Array.from({ length: 10 }, (_, i) => `ses-${i}`)
+    for (const status of [200, 503]) {
+      const d = await daemon(status)
+      const root = folder()
+      try {
+        const now = Date.now()
+        older.forEach((id, i) =>
+          queuePendingSessionEvent(root, report('end', id), now - 10000 + i)
+        )
+        const client = new LifecycleClient({
+          endpoint: d.endpoint,
+          token: null,
+          timeoutMs: 5000
+        })
+        await client.sendSessionEvent(report('end', 'ses-last'), root)
+        const left = pendingOf(root).map((e) => e.body.session_id)
+        if (status === 200) {
+          assert.deepEqual(
+            d.reports.map((r) => r.session_id),
+            [...older, 'ses-last']
+          )
+          assert.deepEqual(left, [])
+        } else {
+          assert.deepEqual(left, [...older.slice(1), 'ses-last'])
+        }
       } finally {
         d.close()
         rmSync(root, { recursive: true, force: true })

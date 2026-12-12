@@ -321,10 +321,10 @@ export declare function sessionEventAuthBinding(endpoint: string, token: string 
 /**
  * Keeps a report for a retry in `active_session.json` (#467's lock). Its
  * excerpt is not written: `transcriptPath` is, and the excerpt is read from
- * it again when the report goes out. Returns the report's id, or undefined
- * when the file could not be written.
+ * it again when the report goes out. Past `max` older ones go. Returns the
+ * report's id, or undefined when the file could not be written.
  */
-export declare function queuePendingSessionEvent(projectRoot: string, body: SessionEventBody, now?: number, transcriptPath?: string, auth?: string): string | undefined;
+export declare function queuePendingSessionEvent(projectRoot: string, body: SessionEventBody, now?: number, transcriptPath?: string, auth?: string, max?: number): string | undefined;
 export declare class NeuroStrataMCPClient {
     private readonly endpoint;
     private readonly token;
@@ -372,7 +372,8 @@ export declare class NeuroStrataMCPClient {
      * an ending session at any moment, and without its end the next session
      * cannot take the claims over. The other kinds are queued only after a
      * failure: their session goes on, and the daemon epoch a `compact` starts
-     * must not start twice.
+     * must not start twice. The end may go one over the queue's limit until
+     * its request fails: the reports ahead of it may be about to go out.
      */
     sendSessionEvent(rawBody: SessionEventBody, projectRoot: string, transcriptPath?: string): Promise<SessionEventResult>;
     /**
