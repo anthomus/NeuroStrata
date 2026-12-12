@@ -5260,7 +5260,7 @@ const CONTEXT_REPEATED_KEYS: [&str; 3] = ["normative_memories", "structural_anch
 /// golden rule can live in `global`. A repeat claim by the session that holds
 /// the task returns no context at all, so `include_metadata` only helps on
 /// create or on the claim that takes the task.
-const TRIMMED_CONTEXT_NOTE: &str = "each memory is sent once: a golden rule whole, an items row trimmed to a snippet. An items row carries the graph edges found from it (edges_out, edges_in) and its cross-domain bridges (bridges; one whose text is already in this reply has only id and via). Edges and bridges of a memory that is not in items, such as one in already_delivered, are in related_edges and conceptual_bridges. One memory's whole text: neurostrata_get_memory with id and namespace (this task's namespace; a golden rule not found there is in global). Every row's details, the flat edge list, normative_memories, structural_anchors and every next_hop_calls entry: pass include_metadata: true to neurostrata_task_create, or to the neurostrata_task_claim call that takes the task (a repeat claim by the same session returns no context)";
+const TRIMMED_CONTEXT_NOTE: &str = "each memory is sent once: a golden rule whole, an items row trimmed to a snippet. An items row carries the graph edges found from it (edges_out, edges_in) and its cross-domain bridges (bridges; one whose text is already in this reply has only id and via). An edge between two items is only on its source, in edges_out. Edges and bridges of a memory that is not in items, such as one in already_delivered, are in related_edges and conceptual_bridges. One memory's whole text: neurostrata_get_memory with id and namespace (this task's namespace; a golden rule not found there is in global). Every row's details, the flat edge list, normative_memories, structural_anchors and every next_hop_calls entry: pass include_metadata: true to neurostrata_task_create, or to the neurostrata_task_claim call that takes the task (a repeat claim by the same session returns no context)";
 
 /// One memory row as [`trimmed_graph_context`] sends it.
 fn slim_row(row: &Value) -> Value {
@@ -5581,7 +5581,11 @@ fn bridge_move(
     out.insert("via".to_string(), json!(via));
     let text = bridge["content"].as_str().unwrap_or_default();
     // A cut bridge text ends in an ellipsis the memory itself does not have.
-    let text = text.strip_suffix('\u{2026}').unwrap_or(text);
+    let cut = text.chars().count() > crate::graph_read::related::SNIPPET_CHARS;
+    let text = text
+        .strip_suffix('\u{2026}')
+        .filter(|_| cut)
+        .unwrap_or(text);
     if !sent.get(id).is_some_and(|snippet| snippet.contains(text)) {
         for (key, value) in bridge.as_object()? {
             if key != "id" && key != "why_connected" {
@@ -15280,13 +15284,18 @@ exit 0
         let cut: String = rule.chars().take(140).collect();
         let shown = crate::graph_read::related::snippet_of(&rule, 200);
         assert!(shown.ends_with('\u{2026}'));
+        // This rule's own last character is an ellipsis, just past the cut.
+        let trailing = format!("{cut}\u{2026}");
         let bridge = |id: &str, text: &str| json!({ "id": id, "memory_type": "rule", "content": text, "why_connected": format!("a1 -> v1 -> {id}") });
         let row = |id: &str, text: &str| json!({ "id": id, "memory_type": "rule", "location": "", "snippet": text });
         let trimmed = trimmed_graph_context(&json!({
             "golden_rules": [row("g1", &rule)],
-            "items": [row("a1", "seed"), row("r1", &cut), row("s1", "a short rule")],
+            "items": [
+                row("a1", "seed"), row("r1", &cut), row("s1", "a short rule"), row("e1", &cut)
+            ],
             "conceptual_bridges": [
-                bridge("r1", &shown), bridge("s1", "a short rule"), bridge("g1", &shown)
+                bridge("r1", &shown), bridge("s1", "a short rule"), bridge("g1", &shown),
+                bridge("e1", &trailing)
             ],
         }));
         assert_eq!(
@@ -15294,7 +15303,8 @@ exit 0
             json!([
                 { "id": "r1", "via": "v1", "memory_type": "rule", "content": shown },
                 { "id": "s1", "via": "v1" },
-                { "id": "g1", "via": "v1" }
+                { "id": "g1", "via": "v1" },
+                { "id": "e1", "via": "v1", "memory_type": "rule", "content": trailing }
             ]),
             "only the text no row shows is sent with the bridge"
         );
@@ -30186,6 +30196,21 @@ exit 0
                 .and_then(|v| v.as_str())
                 .is_some(),
             "bridge carries why_connected: {bridge:?}"
+        );
+
+        // The trimmed context reads the seed and via from the builder's own
+        // `why_connected`, so the bridge sits on file B's row.
+        let trimmed = trimmed_graph_context(&ctx);
+        assert!(trimmed.get("conceptual_bridges").is_none(), "{trimmed}");
+        let file_b = trimmed["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == "mem-file-b")
+            .expect("file B is an item");
+        assert_eq!(
+            file_b["bridges"],
+            json!([{ "id": "mem-rule-m1", "via": "mem-via" }])
         );
 
         assert!(
