@@ -7324,6 +7324,10 @@ async fn get_snapshot_reading_delivered(
     let namespace = namespace.as_str();
     let session_id =
         crate::task::caller_session_id(arguments.get("session_id").and_then(|v| v.as_str()));
+    // The epoch is taken when the request begins: a clear or compact during
+    // the reads below ends it, so this reply records nothing in the new one.
+    let delivery =
+        crate::context::send_once::delivery_from_route_args(&arguments, namespace, delivered);
 
     // project_root: prefer explicit arg, fall back to cached registry value.
     let project_root_arg = arguments
@@ -8072,8 +8076,6 @@ async fn get_snapshot_reading_delivered(
             crate::rdf::provenance::decorate_content(&r.payload.content, &r.payload.metadata),
         )
     };
-    let delivery =
-        crate::context::send_once::delivery_from_route_args(&arguments, namespace, delivered);
     let (owed_rows, held_ids) =
         crate::context::send_once::split_owed(delivery.as_ref(), all_memories.clone(), presented);
     let sent_rows: Vec<(String, String)> = owed_rows.iter().map(presented).collect();
