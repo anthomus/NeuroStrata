@@ -430,6 +430,12 @@ jobs:
         shell: bash
         run: bash scripts/test-task-coverage-gate.sh
 
+      # The measuring scripts read transcripts and write nothing; their tests
+      # use synthetic transcripts only.
+      - name: Measuring script tests
+        shell: bash
+        run: python3 -I -m unittest discover -s scripts/measure -p 'test_*.py'
+
       # The version-sync checker is bash + jq + awk: the root Cargo.toml
       # version is the one version fact, and the synced manifests must match.
       - name: Version sync check
