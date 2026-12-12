@@ -3,6 +3,7 @@
 //! In memory only: losing it on restart only means sending again.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -68,6 +69,26 @@ pub struct OnceOnlyPlan<'a> {
     pub show: Vec<&'a DeliveryItem>,
     pub omitted: Vec<&'a DeliveryItem>,
     pub keys: Vec<String>,
+}
+
+/// What one reply records once it is built: the ledger keys it sent, and how
+/// many memories it sent whole or held back. The keys are not the count: one
+/// memory can have several.
+#[derive(Debug, Default)]
+pub struct ReplyRows {
+    pub keys: Vec<String>,
+    pub sent: usize,
+    pub held: usize,
+}
+
+impl From<OnceOnlyPlan<'_>> for ReplyRows {
+    fn from(plan: OnceOnlyPlan<'_>) -> Self {
+        Self {
+            sent: plan.show.len(),
+            held: plan.omitted.len(),
+            keys: plan.keys,
+        }
+    }
 }
 
 /// Plans which items to show once per context epoch.
@@ -322,10 +343,20 @@ pub const MAX_SESSIONS: usize = 512;
 /// next used, so its memories are sent again.
 pub const SESSION_IDLE_EXPIRY: Duration = Duration::from_secs(24 * 60 * 60);
 
+/// Memories sent whole and held back, over every reply that had a delivery
+/// scope. Kept on the ledger, not in statics: the daemon has one ledger, and
+/// each test has its own.
+#[derive(Default)]
+struct RowCounters {
+    sent: AtomicU64,
+    held: AtomicU64,
+}
+
 #[derive(Clone)]
 pub struct DeliveredLedger {
     inner: Arc<Mutex<Inner>>,
     reply_turn: Arc<Mutex<()>>,
+    rows: Arc<RowCounters>,
 }
 
 impl Default for DeliveredLedger {
@@ -362,6 +393,7 @@ impl DeliveredLedger {
                 order: VecDeque::new(),
             })),
             reply_turn: Arc::default(),
+            rows: Arc::default(),
         }
     }
 
@@ -467,6 +499,29 @@ impl DeliveredLedger {
             .scopes
             .get(scope)
             .is_some_and(|s| s.is_delivered(key, settle))
+    }
+
+    /// Counts one reply's memories. Call it once per reply, when the reply is
+    /// built, and only for a reply that had a scope: one without a scope is
+    /// sent everything, so it says nothing about what send-once saves.
+    pub fn count_rows(&self, sent: usize, held: usize) {
+        self.rows.sent.fetch_add(sent as u64, Ordering::Relaxed);
+        self.rows.held.fetch_add(held as u64, Ordering::Relaxed);
+    }
+
+    /// The counters `/bus/metrics` shows under `send_once`. Takes no lock.
+    pub fn rows_snapshot(&self) -> serde_json::Value {
+        serde_json::json!({
+            "rows_sent": self.rows.sent.load(Ordering::Relaxed),
+            "rows_held": self.rows.held.load(Ordering::Relaxed),
+        })
+    }
+
+    /// Counts a reply's rows and records its keys. A reply whose epoch ended
+    /// meanwhile still went out, so it is counted though it records nothing.
+    pub fn record_reply(&self, scope: &SessionScope, epoch: u64, rows: &ReplyRows) {
+        self.count_rows(rows.sent, rows.held);
+        self.record(scope, Some(epoch), None, false, &rows.keys);
     }
 
     pub fn mark_delivered(&self, scope: &SessionScope, keys: &[String]) {
@@ -932,6 +987,32 @@ mod tests {
         assert_eq!(omitted2, ["a", "b"]);
         assert!(!show2.contains(&"d"));
         assert!(!omitted2.contains(&"d"));
+    }
+
+    #[test]
+    fn a_reply_is_counted_once_by_memory_even_when_its_epoch_ended() {
+        let (l, s) = (DeliveredLedger::new(8), scope("s1", None));
+        let item = |id: &str| DeliveryItem {
+            id: id.into(),
+            content: "text".into(),
+        };
+        let items = [item("a"), item("b"), item("b")];
+        let epoch = l.begin_epoch(&s, EpochStart::Startup);
+        l.mark_delivered(&s, &[delivery_key("a", "text")]);
+        let counted = |sent: u64, held: u64| {
+            let want = serde_json::json!({"rows_sent": sent, "rows_held": held});
+            assert_eq!(l.rows_snapshot(), want);
+        };
+        let mut rows: ReplyRows = plan_once(&l, Some(&s), &items, usize::MAX).into();
+        counted(0, 0);
+        // A second key for the same memory is not a second memory.
+        rows.keys.push(delivery_key("b", "other form"));
+        l.record_reply(&s, epoch, &rows);
+        counted(1, 1);
+        l.begin_epoch(&s, EpochStart::Clear);
+        l.record_reply(&s, epoch, &rows);
+        counted(2, 2);
+        assert!(!l.is_delivered(&s, &delivery_key("b", "text")));
     }
 
     #[test]

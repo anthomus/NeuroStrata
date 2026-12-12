@@ -4,6 +4,7 @@
 //! `neurostrata-mcp bus-metrics` cannot drift into two different answers about
 //! the same bus.
 
+use crate::context::delivered::DeliveredLedger;
 use crate::events::ThalamicBus;
 use std::sync::Arc;
 
@@ -18,7 +19,7 @@ use std::sync::Arc;
 /// The serialization cannot fail in practice -- `BusMetrics` is a flat struct
 /// of counters and one flag -- so an `expect` here is a statement about that,
 /// not a swallowed error.
-pub async fn handle_bus_metrics(bus: Arc<ThalamicBus>) -> String {
+pub async fn handle_bus_metrics(bus: Arc<ThalamicBus>, delivered: &DeliveredLedger) -> String {
     let mut value = serde_json::to_value(bus.metrics())
         .expect("BusMetrics is a flat counter struct and always serializes");
     if let Some(obj) = value.as_object_mut() {
@@ -30,6 +31,7 @@ pub async fn handle_bus_metrics(bus: Arc<ThalamicBus>) -> String {
             "recall".to_string(),
             crate::recall_metrics::recall_snapshot(),
         );
+        obj.insert("send_once".to_string(), delivered.rows_snapshot());
     } else {
         tracing::warn!("bus.metrics() did not serialize to a JSON object");
     }
@@ -57,7 +59,7 @@ mod tests {
             );
         }
 
-        let body = handle_bus_metrics(bus.clone()).await;
+        let body = handle_bus_metrics(bus.clone(), &DeliveredLedger::default()).await;
         let snapshot: serde_json::Value = serde_json::from_str(&body)
             .expect("the body is the metrics object, not prose about it");
         assert_eq!(
@@ -97,7 +99,9 @@ mod tests {
     async fn the_metrics_body_carries_the_bus_counters_and_the_new_sections() {
         let _guard = crate::recall_metrics::acquire_test_lock();
         let bus = Arc::new(ThalamicBus::new(64));
-        let body = handle_bus_metrics(bus.clone()).await;
+        let delivered = DeliveredLedger::default();
+        delivered.count_rows(5, 3);
+        let body = handle_bus_metrics(bus.clone(), &delivered).await;
         let snapshot: serde_json::Value = serde_json::from_str(&body)
             .expect("the body is the metrics object, not prose about it");
 
@@ -143,5 +147,11 @@ mod tests {
                 "{key} must be a number: {body}"
             );
         }
+
+        assert_eq!(
+            snapshot["send_once"],
+            serde_json::json!({"rows_sent": 5, "rows_held": 3}),
+            "the ledger's own counters: {body}"
+        );
     }
 }

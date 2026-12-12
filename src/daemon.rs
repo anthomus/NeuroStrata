@@ -2602,7 +2602,7 @@ async fn handle_info(State(state): State<AppState>) -> Json<serde_json::Value> {
 async fn handle_bus_metrics(State(state): State<AppState>) -> impl axum::response::IntoResponse {
     (
         [(axum::http::header::CONTENT_TYPE, "application/json")],
-        crate::handlers::bus_metrics::handle_bus_metrics(state.bus.clone()).await,
+        crate::handlers::bus_metrics::handle_bus_metrics(state.bus.clone(), &state.delivered).await,
     )
 }
 
@@ -4773,7 +4773,11 @@ mod tests {
         let from_route: serde_json::Value =
             serde_json::from_str(&body).expect("the route body is the metrics object");
         let from_handler: serde_json::Value = serde_json::from_str(
-            &crate::handlers::bus_metrics::handle_bus_metrics(Arc::new(ThalamicBus::new(8))).await,
+            &crate::handlers::bus_metrics::handle_bus_metrics(
+                Arc::new(ThalamicBus::new(8)),
+                &Default::default(),
+            )
+            .await,
         )
         .expect("the handler body is the metrics object");
 
