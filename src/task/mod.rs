@@ -18308,7 +18308,7 @@ exit 0
         };
         let mut first = context(json!([row("a1")]));
         let keys = leave_out_delivered(&mut first, false, &ledger, &scope);
-        ledger.record(&scope, None, None, false, &keys);
+        ledger.record(&scope, None, None, false, &keys.keys);
         let first = trimmed_graph_context(&first);
         assert_eq!(
             first["items"][0]["edges_out"],
