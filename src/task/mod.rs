@@ -6329,6 +6329,10 @@ pub async fn handle_task_create(
         }
     };
     let namespace = crate::server::resolve_namespace(&store, namespace).await;
+    // The epoch is taken when the request begins: a clear or compact during
+    // the work below ends it, so this reply records nothing in the new one.
+    let delivery =
+        crate::context::send_once::delivery_from_route_args(&args, &namespace, delivered);
     if let Some(parent) = &parent_id {
         if let Err(e) = crate::domain::validate_id_for_namespace(parent, &namespace) {
             return e.to_string();
@@ -6455,8 +6459,6 @@ pub async fn handle_task_create(
                 &store, &namespace, &id, &vector, &payload, &golden,
             )
             .await;
-            let delivery =
-                crate::context::send_once::delivery_from_route_args(&args, &namespace, delivered);
             let (hits_json, sent) = send_owed_context(
                 hits_json,
                 &golden,
@@ -7429,6 +7431,10 @@ pub async fn handle_task_claim(
         return rejection;
     }
     let namespace = crate::server::resolve_namespace(&store, namespace).await;
+    // The epoch is taken when the request begins: a clear or compact during
+    // the work below ends it, so this reply records nothing in the new one.
+    let delivery =
+        crate::context::send_once::delivery_from_route_args(&args, &namespace, delivered);
     // A qualified task id names its owner; a foreign prefix must not load or
     // claim a row through this namespace.
     if let Err(e) = crate::domain::validate_id_for_namespace(&id, &namespace) {
@@ -7626,8 +7632,6 @@ pub async fn handle_task_claim(
         &golden,
     )
     .await;
-    let delivery =
-        crate::context::send_once::delivery_from_route_args(&args, &namespace, delivered);
     let (hits_json, sent) = send_owed_context(
         hits_json,
         &golden,
