@@ -2540,20 +2540,23 @@ pub(crate) async fn file_touch_plan(
             )
             .is_recorded()
         {
+            // A pointer counts as neither: its text was not sent, nor held.
+            delivered.count_rows(sent.len(), already_delivered.len());
             reply["already_delivered"] = serde_json::json!(already_delivered);
         } else {
             // The context was cleared or compacted after the lookup, or a
             // wildcard recovery landed while it was in flight: nothing in it
             // is held, so render every row again and record nothing.
-            reply = file_touch_render(
+            let (rendered, resent) = file_touch_render(
                 &files,
                 &per_file,
                 &not_looked_up,
                 &suppressed_keys,
                 max_chars,
                 false,
-            )
-            .0;
+            );
+            delivered.count_rows(resent.len(), 0);
+            reply = rendered;
         }
     }
     if let Some(scope) = &scope {
@@ -9612,6 +9615,9 @@ async fn get_snapshot_reading_with_delivery(
                 );
             }
         }
+    }
+    if reply_lease.is_some() {
+        delivered.count_rows(delivery_plan.show.len(), delivery_plan.omitted.len());
     }
 
     // Exclude both shown and already-delivered omitted rows from the strap so
@@ -30617,10 +30623,20 @@ mod tests {
             !first.contains("Already delivered"),
             "first has no already delivered: {first}"
         );
+        let counted = serde_json::json!({"rows_sent": 5, "rows_held": 0});
+        assert_eq!(delivered.rows_snapshot(), counted);
 
-        let second = get_snapshot_with_delivery(args, store, delivered)
+        let second = get_snapshot_with_delivery(args, store.clone(), delivered.clone())
             .await
             .expect("second snapshot");
+        // The backfilled row is sent, the five before it are held back.
+        let counted = serde_json::json!({"rows_sent": 6, "rows_held": 5});
+        assert_eq!(delivered.rows_snapshot(), counted, "{second}");
+        let stateless = serde_json::json!({ "namespace": "probe" });
+        get_snapshot_with_delivery(stateless, store, delivered.clone())
+            .await
+            .expect("stateless snapshot");
+        assert_eq!(delivered.rows_snapshot(), counted, "stateless is uncounted");
         assert!(
             second.contains("\"id\": \"6\""),
             "second should backfill id 6: {second}"
@@ -40293,6 +40309,9 @@ mod context_plan_tests {
         assert!(touched_ids(&second, 0, "memories").is_empty(), "{second}");
         assert_ids(&second, "not_shown", &["rule:big"]);
         assert_eq!(second["already_delivered"], json!(["rule:a"]), "{second}");
+        // rule:big went out only as a pointer: it counts as neither.
+        let counted = json!({"rows_sent": 1, "rows_held": 1});
+        assert_eq!(ledger.rows_snapshot(), counted);
         ledger.begin_epoch(&touch_scope("s1"), EpochStart::Resume);
         let resumed = touch(&store, &ledger, &["src/one.rs"], s1.clone()).await;
         assert!(touched_ids(&resumed, 0, "memories").is_empty(), "{resumed}");

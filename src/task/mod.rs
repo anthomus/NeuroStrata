@@ -2700,6 +2700,30 @@ fn restore_ruling_sections(reply: &mut Value, before: [Option<Value>; 3]) {
     }
 }
 
+/// Counts at `/bus/metrics` what a built claim or create reply's context
+/// sends whole and holds back: each memory id in its lists once, however many
+/// lists show it, and the ids it names in `already_delivered`. Call it once
+/// per reply that had a delivery scope, on the context as sent.
+fn count_context_rows(delivered: &crate::context::delivered::DeliveredLedger, context: &Value) {
+    let sent: HashSet<&str> = CONTEXT_MEMORY_LISTS
+        .iter()
+        .filter_map(|list| context[*list].as_array())
+        .flatten()
+        .filter_map(|row| row["id"].as_str())
+        .collect();
+    let held = context["already_delivered"].as_array().map_or(0, Vec::len);
+    delivered.count_rows(sent.len(), held);
+}
+
+/// The same count for a reply's related rulings, as sent.
+fn count_ruling_rows(delivered: &crate::context::delivered::DeliveredLedger, reply: &Value) {
+    let sent = reply["related_rulings"].as_array().map_or(0, Vec::len);
+    let held = reply["related_rulings_already_delivered"]
+        .as_array()
+        .map_or(0, Vec::len);
+    delivered.count_rows(sent, held);
+}
+
 /// [`leave_out_delivered_rulings`] followed by the record of what it sent, as
 /// one step: when the record is refused (stale epoch, wildcard recovery, or a
 /// request the caller already gave up on), the omitted rulings are put back
@@ -2727,9 +2751,11 @@ fn leave_out_and_record_rulings(
         )
         .is_recorded()
     {
+        count_ruling_rows(delivered, reply);
         return true;
     }
     restore_ruling_sections(reply, before);
+    count_ruling_rows(delivered, reply);
     false
 }
 
@@ -9614,6 +9640,7 @@ pub async fn task_create_with_delivery(
             // No await from planning through record: hold turn so overlapping replies
             // cannot plan against the same undelivered keys.
             let _turn = delivered.reply_turn();
+            let scoped = reply_scope.is_some();
             let mut keys = reply_scope
                 .as_ref()
                 .map(|rc| leave_out_delivered(&mut hits_json, full_rows, delivered, &rc.scope));
@@ -9739,6 +9766,9 @@ pub async fn task_create_with_delivery(
                         obj.remove("held_golden_rules_snapshot");
                     }
                 }
+            }
+            if scoped {
+                count_context_rows(delivered, &hits_for_reply);
             }
             let mut reply = json!({
                 "id": id,
@@ -11299,6 +11329,7 @@ pub async fn task_claim_with_delivery(
     // No await from planning through record: hold turn so overlapping replies
     // cannot plan against the same undelivered keys.
     let _turn = delivered.reply_turn();
+    let scoped = reply_scope.is_some();
     let mut keys = reply_scope
         .as_ref()
         .map(|rc| leave_out_delivered(&mut hits_json, full_rows, delivered, &rc.scope));
@@ -11433,6 +11464,10 @@ pub async fn task_claim_with_delivery(
                 obj.remove("held_golden_rules_snapshot");
             }
         }
+    }
+    if scoped {
+        count_context_rows(delivered, &ctx);
+        count_ruling_rows(delivered, &reply);
     }
     reply["auto_retrieved_context"] = ctx;
     encode_task_reply(reply)
@@ -27231,8 +27266,13 @@ mod tests {
                     .is_none()
             );
         }
+        // Of these calls only the main session's could leave a ruling out.
+        let counted = json!({"rows_sent": 1, "rows_held": 0});
+        assert_eq!(ledger.rows_snapshot(), counted);
         let again = read(main.clone()).await;
         assert!(ruling_notes(&again).is_empty(), "{again}");
+        let counted = json!({"rows_sent": 1, "rows_held": 1});
+        assert_eq!(ledger.rows_snapshot(), counted);
         let note = again["related_rulings_already_delivered_note"].as_str();
         assert!(note.unwrap().contains("notes_before"), "{again}");
         let held = &again["related_rulings_already_delivered"];
@@ -48617,6 +48657,12 @@ mod tests {
 
     const BOTH: [&str; 2] = ["fact-1", "rule-1"];
 
+    /// Asserts what the ledger has counted so far.
+    fn assert_counted(ledger: &crate::context::delivered::DeliveredLedger, sent: u64, held: u64) {
+        let want = json!({"rows_sent": sent, "rows_held": held});
+        assert_eq!(ledger.rows_snapshot(), want);
+    }
+
     #[tokio::test]
     async fn task_create_restores_full_context_when_epoch_changes_before_finalize() {
         let store = once_store().await;
@@ -49014,6 +49060,8 @@ mod tests {
         let main = json!({"session_id": "s1"});
         let created = once_call(&store, &ledger, None, main.clone()).await;
         assert_eq!(sent_and_held(&created), (BOTH.to_vec(), vec![]));
+        // A memory shown in two lists counts once.
+        assert_counted(&ledger, 2, 0);
         let rule = &created["auto_retrieved_context"]["golden_rules"][0]["snippet"];
         assert_eq!(rule, &json!(long_rule("v1")), "a rule arrives whole");
         // A file touch keys a memory on its text: it holds the rule too.
@@ -49023,6 +49071,7 @@ mod tests {
         let id = created["id"].as_str().unwrap();
         let claimed = once_call(&store, &ledger, Some(id), main.clone()).await;
         assert_eq!(sent_and_held(&claimed), (vec![], BOTH.to_vec()));
+        assert_counted(&ledger, 2, 2);
         // The block for a subagent, which holds nothing, stays complete.
         assert_eq!(
             claimed["subagent_prompt_injection"],
@@ -49036,12 +49085,15 @@ mod tests {
             let reply = once_call(&store, &ledger, None, sub.clone()).await;
             assert_eq!(sent_and_held(&reply), (BOTH.to_vec(), vec![]));
         }
+        // Nothing could be held back from them, so they are not counted.
+        assert_counted(&ledger, 2, 2);
 
         // A reworded rule is sent again, the unchanged fact is not.
         let pinned = json!({"pinned": true});
         seed_once(&store, "rule-1", "rule", &long_rule("v2"), pinned).await;
         let reply = once_call(&store, &ledger, None, main.clone()).await;
         assert_eq!(sent_and_held(&reply), (vec!["rule-1"], vec!["fact-1"]));
+        assert_counted(&ledger, 3, 3);
 
         // After a compact the context is empty.
         let scope = crate::context::delivered::SessionScope::new("OnceNs", "s1", None);

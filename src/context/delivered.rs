@@ -3,6 +3,7 @@
 //! In memory only: losing it on restart only means sending again.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -575,10 +576,20 @@ pub const MAX_SESSIONS: usize = 512;
 /// next used, so its memories are sent again.
 pub const SESSION_IDLE_EXPIRY: Duration = Duration::from_secs(24 * 60 * 60);
 
+/// Memories sent whole and held back, over every reply that had a delivery
+/// scope. Kept on the ledger, not in statics: the daemon has one ledger, and
+/// each test has its own.
+#[derive(Default)]
+struct RowCounters {
+    sent: AtomicU64,
+    held: AtomicU64,
+}
+
 #[derive(Clone)]
 pub struct DeliveredLedger {
     inner: Arc<Mutex<Inner>>,
     reply_turn: Arc<Mutex<()>>,
+    rows: Arc<RowCounters>,
 }
 
 impl Default for DeliveredLedger {
@@ -628,6 +639,7 @@ impl DeliveredLedger {
                 order: VecDeque::new(),
             })),
             reply_turn: Arc::default(),
+            rows: Arc::default(),
         }
     }
 
@@ -892,6 +904,24 @@ impl DeliveredLedger {
     }
 
     #[cfg(test)]
+    /// Counts one reply's memories for `/bus/metrics`: those sent whole and
+    /// those held back as already delivered. Call it once per reply, when the
+    /// reply is built, and only for a reply that had a delivery scope: one
+    /// without a scope is sent everything, so it says nothing about what
+    /// send-once saves.
+    pub fn count_rows(&self, sent: usize, held: usize) {
+        self.rows.sent.fetch_add(sent as u64, Ordering::Relaxed);
+        self.rows.held.fetch_add(held as u64, Ordering::Relaxed);
+    }
+
+    /// The counters `/bus/metrics` shows under `send_once`. Takes no lock.
+    pub fn rows_snapshot(&self) -> serde_json::Value {
+        serde_json::json!({
+            "rows_sent": self.rows.sent.load(Ordering::Relaxed),
+            "rows_held": self.rows.held.load(Ordering::Relaxed),
+        })
+    }
+
     pub fn mark_delivered(&self, scope: &SessionScope, keys: &[String]) {
         let _ = self.record(scope, None, None, false, keys);
     }
@@ -2005,6 +2035,24 @@ mod tests {
         assert_eq!(omitted2, ["a", "b"]);
         assert!(!show2.contains(&"d"));
         assert!(!omitted2.contains(&"d"));
+    }
+
+    #[test]
+    fn counted_rows_add_up_and_do_not_touch_the_ledger() {
+        let (l, s) = (DeliveredLedger::new(8), scope("s1", None));
+        let counted = |sent: u64, held: u64| {
+            let want = serde_json::json!({"rows_sent": sent, "rows_held": held});
+            assert_eq!(l.rows_snapshot(), want);
+        };
+        counted(0, 0);
+        l.count_rows(2, 1);
+        l.count_rows(1, 0);
+        counted(3, 1);
+        // Counting records nothing: the ledger holds no key for it.
+        assert!(!l.is_delivered(&s, &delivery_key("a", "text")));
+        // A clone shares the counters, as the daemon's handlers do.
+        l.clone().count_rows(0, 2);
+        counted(3, 3);
     }
 
     #[test]
