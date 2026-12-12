@@ -150,6 +150,8 @@ impl GuardValidator {
         );
 
         // Step 1: Semantic evaluation - find matching behavioral rules
+        // `candidate_rules` retries a busy store turn itself; a store still
+        // busy after its tries rejects below, as any rule-listing error does.
         let matching_rules = match self.semantic.candidate_rules().await {
             Ok(rules) => rules,
             Err(e) => {

@@ -37,6 +37,8 @@ pub struct MockStore {
     search_fails: Mutex<bool>,
     /// Toggle to make `get` return an error.
     get_fails: Mutex<bool>,
+    /// A namespace whose `list` answers the store's busy error.
+    list_busy_in: Mutex<Option<String>>,
     /// Track which (namespace, id) pairs have had increment_access_count called.
     incremented_ids: Mutex<Vec<(String, String)>>,
     /// How many times `list_namespaces` was called. Handlers that must reject
@@ -70,6 +72,7 @@ impl MockStore {
             rows: Mutex::new(Vec::new()),
             search_fails: Mutex::new(false),
             get_fails: Mutex::new(false),
+            list_busy_in: Mutex::new(None),
             incremented_ids: Mutex::new(Vec::new()),
             list_namespaces_calls: AtomicUsize::new(0),
             upsert_calls: AtomicUsize::new(0),
@@ -163,6 +166,11 @@ impl MockStore {
 
     /// Configure whether `search` and `search_with_domain` should fail.
     /// Used by tests to exercise error paths.
+    /// Make `list` in `namespace` fail as a busy store turn would.
+    pub(crate) fn set_list_busy_in(&self, namespace: &str) {
+        *self.list_busy_in.lock().expect("mock store lock") = Some(namespace.to_string());
+    }
+
     pub(crate) fn set_search_fails(&self, fails: bool) {
         *self.search_fails.lock().expect("mock store lock") = fails;
     }
@@ -416,6 +424,18 @@ impl VectorStore for MockStore {
         memory_type: Option<&str>,
     ) -> Result<Vec<SearchResult>> {
         self.list_calls.fetch_add(1, Ordering::SeqCst);
+        if self
+            .list_busy_in
+            .lock()
+            .expect("mock store lock")
+            .as_deref()
+            == Some(namespace)
+        {
+            return Err(crate::store::ladybug::StoreBusy::for_tests(
+                "listing rows",
+                false,
+            ));
+        }
         let rows = self.rows.lock().expect("mock store lock");
         Ok(rows
             .iter()

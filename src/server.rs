@@ -15044,12 +15044,18 @@ async fn handle_guard_validate(
         // matter here, so the type filter goes into the query: listing the
         // whole namespace (every AST symbol and doc section, with vectors)
         // on each mutating call grew the daemon by hundreds of MB and made
-        // the pre-edit hook time out.
-        let memories = match store.list(&namespace, None, Some("task")).await {
+        // the pre-edit hook time out. A busy turn that dispatched nothing is
+        // retried a few times first, so a short wait is not a refusal.
+        let listed = crate::store::ladybug::retry_undispatched_busy("guard task list", || {
+            store.list(&namespace, None, Some("task"))
+        })
+        .await;
+        let memories = match listed {
             Ok(memories) => memories,
             Err(e) => {
                 // Fail closed: a store read error must never silently
-                // bypass Zero-Action Start for a mutating action.
+                // bypass Zero-Action Start for a mutating action. That
+                // includes a store still busy after the retries.
                 let trace_id = format!(
                     "guard-validate-{}-{}",
                     std::process::id(),
@@ -16396,6 +16402,116 @@ mod tests {
         assert!(
             reply.contains("Unpreflighted: claim task") && !reply.contains("task-A"),
             "an unrelated worktree's task must not satisfy the preflight: {reply}"
+        );
+    }
+
+    /// A store with one rule and one in_progress task for `ses_A` in `/wt/a`,
+    /// plus guard arguments for a write from that session.
+    async fn guard_store_with_claimed_task() -> (
+        Arc<crate::store::ladybug::LadybugStore>,
+        serde_json::Value,
+        tempfile::TempDir,
+    ) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = Arc::new(
+            crate::store::ladybug::LadybugStore::for_testing(dir.path().join("db"), 4)
+                .expect("open temp database"),
+        );
+        store.init("probe").await.expect("create the schema");
+        let vector = StubEmbedder.embed("always use podman").await.unwrap();
+        store
+            .upsert(
+                "probe",
+                "rule-1",
+                vector.clone(),
+                payload("always use podman"),
+            )
+            .await
+            .expect("seed the rule");
+        let mut task = payload("task-A");
+        task.memory_type = "task".to_string();
+        task.metadata = serde_json::json!({
+            "task": { "status": "in_progress", "session_id": "ses_A", "worktree": "/wt/a" }
+        });
+        store
+            .upsert("probe", "task-A", vector, task)
+            .await
+            .expect("seed the task");
+        let args = serde_json::json!({
+            "namespace": "probe",
+            "action_type": "write",
+            "payload": "/tmp/scratch.txt",
+            "cwd": "/wt/a",
+            "session_id": "ses_A",
+            "worktree": "/wt/a",
+            "mutations_since_note": 0
+        });
+        (store, args, dir)
+    }
+
+    fn guard_bucket(reply: &str) -> String {
+        let body: Value = serde_json::from_str(reply.splitn(3, '\n').nth(2).expect("json body"))
+            .expect("the body is json");
+        body["verdict"]["bucket"]
+            .as_str()
+            .expect("a verdict bucket")
+            .to_string()
+    }
+
+    /// Another caller holds the store turn past the 250 ms read wait. The
+    /// guard retries the busy read and gives the verdict it gives on an idle
+    /// store, instead of refusing the tool call.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn guard_validate_waits_out_a_briefly_busy_store() {
+        let (store, args, _dir) = guard_store_with_claimed_task().await;
+        let dyn_store: Arc<dyn VectorStore> = store.clone();
+        let idle = handle_guard_validate(
+            args.clone(),
+            dyn_store.clone(),
+            Arc::new(StubEmbedder),
+            recording_bus().0,
+        )
+        .await;
+
+        let held = store.hold_turn_for_tests().await;
+        let release = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+            drop(held);
+        });
+        let reply =
+            handle_guard_validate(args, dyn_store, Arc::new(StubEmbedder), recording_bus().0).await;
+        release.await.expect("release task");
+
+        // The idle call is allowed, so matching it means the busy call was
+        // allowed too, not that both rejected for some other reason.
+        let idle_bucket = guard_bucket(&idle);
+        assert!(
+            !matches!(
+                idle_bucket.as_str(),
+                "DeterministicReject" | "SandboxReject"
+            ),
+            "the idle call must be allowed: {idle}"
+        );
+        assert!(!reply.contains("busy"), "{reply}");
+        assert_eq!(guard_bucket(&reply), idle_bucket, "{reply}");
+    }
+
+    /// A store that stays busy past the retries still rejects the mutating
+    /// call: a store read error never bypasses Zero-Action Start.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn guard_validate_fails_closed_when_the_store_stays_busy() {
+        let (store, args, _dir) = guard_store_with_claimed_task().await;
+        let dyn_store: Arc<dyn VectorStore> = store.clone();
+
+        let held = store.hold_turn_for_tests().await;
+        let reply =
+            handle_guard_validate(args, dyn_store, Arc::new(StubEmbedder), recording_bus().0).await;
+        drop(held);
+
+        assert_eq!(guard_bucket(&reply), "DeterministicReject", "{reply}");
+        assert!(
+            reply.contains("Zero-Action Start check failed") && reply.contains("busy"),
+            "{reply}"
         );
     }
 
