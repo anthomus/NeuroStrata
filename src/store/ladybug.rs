@@ -8621,6 +8621,13 @@ impl LadybugStore {
         .map_err(|e| anyhow::anyhow!("the database thread did not finish: {}", e))
     }
 
+    /// Holds the one store turn until the guard drops: tests outside this
+    /// module use it to make every read wait as behind a long write.
+    #[cfg(test)]
+    pub(crate) async fn hold_turn_for_test(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        Arc::clone(&self.write_lock).lock_owned().await
+    }
+
     /// Waits for the one store turn with a bounded budget.
     ///
     /// A caller that cannot get the turn hears that the store is busy with a
@@ -27376,7 +27383,7 @@ const READ_TURN_BUDGET: std::time::Duration = std::time::Duration::from_millis(2
 /// How long a write may wait for the turn and run its statement. One budget
 /// covers both, so a caller cannot spend the whole deadline queueing and then
 /// be told the statement is fine.
-fn write_turn_budget() -> std::time::Duration {
+pub(crate) fn write_turn_budget() -> std::time::Duration {
     write_timeout()
 }
 
