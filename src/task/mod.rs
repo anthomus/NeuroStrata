@@ -5241,9 +5241,7 @@ pub async fn build_task_graph_context(
     (auto_retrieved_context, subagent_prompt)
 }
 
-/// The memory lists in `auto_retrieved_context` whose rows carry each memory's
-/// full metadata. `normative_memories` and `structural_anchors` repeat rows
-/// of `items`.
+/// Every memory list of the full context. The last two repeat rows of `items`.
 const CONTEXT_MEMORY_LISTS: [&str; 4] = [
     "golden_rules",
     "items",
@@ -5251,12 +5249,18 @@ const CONTEXT_MEMORY_LISTS: [&str; 4] = [
     "structural_anchors",
 ];
 
+/// Keys of the full context the trimmed one leaves out because the same reply
+/// already carries what they hold: `normative_memories` and
+/// `structural_anchors` are copies of `items` rows (every row has its
+/// `memory_type`), and `query` is the task title the reply's `task` carries.
+const CONTEXT_REPEATED_KEYS: [&str; 3] = ["normative_memories", "structural_anchors", "query"];
+
 /// What the trimmed context says in its `note` field: how to get more, and
 /// only routes that work. `neurostrata_get_memory` needs the namespace, and a
 /// golden rule can live in `global`. A repeat claim by the session that holds
 /// the task returns no context at all, so `include_metadata` only helps on
 /// create or on the claim that takes the task.
-const TRIMMED_CONTEXT_NOTE: &str = "rows are trimmed to a snippet. One memory's whole text: neurostrata_get_memory with id and namespace (this task's namespace; a golden rule not found there is in global). Every row's details: pass include_metadata: true to neurostrata_task_create, or to the neurostrata_task_claim call that takes the task (a repeat claim by the same session returns no context)";
+const TRIMMED_CONTEXT_NOTE: &str = "each memory is sent once: a golden rule whole, an items row trimmed to a snippet. An items row carries the graph edges found from it (edges_out, edges_in) and its cross-domain bridges (bridges; one whose text is already in this reply has only id and via). An edge between two items is only on its source, in edges_out. Edges and bridges of a memory that is not in items, such as one in already_delivered, are in related_edges and conceptual_bridges. One memory's whole text: neurostrata_get_memory with id and namespace (this task's namespace; a golden rule not found there is in global). Every row's details, the flat edge list, normative_memories, structural_anchors and every next_hop_calls entry: pass include_metadata: true to neurostrata_task_create, or to the neurostrata_task_claim call that takes the task (a repeat claim by the same session returns no context)";
 
 /// One memory row as [`trimmed_graph_context`] sends it.
 fn slim_row(row: &Value) -> Value {
@@ -5302,8 +5306,10 @@ fn slim_row(row: &Value) -> Value {
     Value::Object(out)
 }
 
-/// The context `task_claim` and `task_create` answer with by default: the
-/// same keys, each memory row cut to id, type, location and snippet (plus a
+/// The context `task_claim` and `task_create` answer with by default: each
+/// memory sent once (the keys in `CONTEXT_REPEATED_KEYS` left out, edges and
+/// bridges hung on their item, see `nest_under_items`), each memory row cut
+/// to id, type, location and snippet (plus a
 /// deprecation or not-definition banner when the row has one), and, when
 /// anything was cut, a `note` saying how to get more. The symbol names agents
 /// were seen using keep the field names and shapes the memory's metadata
@@ -5317,6 +5323,9 @@ fn trimmed_graph_context(context: &Value) -> Value {
     let mut out = context.clone();
     if let Some(obj) = out.as_object_mut() {
         let mut trimmed = false;
+        for key in CONTEXT_REPEATED_KEYS {
+            trimmed |= obj.remove(key).is_some();
+        }
         for key in CONTEXT_MEMORY_LISTS {
             if let Some(rows) = obj.get(key).and_then(Value::as_array) {
                 let slimmed: Vec<Value> = rows.iter().map(slim_row).collect();
@@ -5324,6 +5333,8 @@ fn trimmed_graph_context(context: &Value) -> Value {
                 obj.insert(key.to_string(), Value::Array(slimmed));
             }
         }
+        trimmed |= drop_item_next_hops(obj);
+        trimmed |= nest_under_items(obj);
         // The note says how to get what was cut; nothing cut, no note.
         if trimmed {
             obj.insert("note".to_string(), json!(TRIMMED_CONTEXT_NOTE));
@@ -5403,6 +5414,186 @@ fn full_row_text(row: &Value) -> String {
         obj.remove("access_count");
     }
     crate::did::canonicalize_json_value(&json!([slim_row(row), metadata])).to_string()
+}
+
+/// Leaves out each `next_hop_calls` entry that names an `items` row: over 590
+/// claim and create replies in Claude Code transcripts, none of the 807 calls
+/// suggested was made. An entry that names no item, such as the taxonomy
+/// briefing, stays. Returns whether anything was left out.
+fn drop_item_next_hops(obj: &mut serde_json::Map<String, Value>) -> bool {
+    let Some(calls) = obj.get("next_hop_calls").and_then(Value::as_array) else {
+        return false;
+    };
+    let items = obj.get("items").and_then(Value::as_array);
+    let names_item = |call: &Value| {
+        call["args"]["id"]
+            .as_str()
+            .is_some_and(|id| items.is_some_and(|rows| rows.iter().any(|row| row["id"] == id)))
+    };
+    let kept: Vec<Value> = calls.iter().filter(|c| !names_item(c)).cloned().collect();
+    let dropped = kept.len() < calls.len();
+    if kept.is_empty() {
+        obj.remove("next_hop_calls");
+    } else {
+        obj.insert("next_hop_calls".to_string(), Value::Array(kept));
+    }
+    dropped
+}
+
+/// Hangs each related edge and conceptual bridge on the `items` row it was
+/// found from, so the row's id is not sent again per edge. Every edge the
+/// context collects touches an item, so `related_edges` and
+/// `conceptual_bridges` keep only entries whose item was left out as already
+/// delivered, and are left out when nothing is left. An edge between two
+/// items goes on its source. A bridge whose text a row of this reply (an item
+/// or a golden rule) already shows keeps only `id` and `via`: the path is new,
+/// the text is not. Returns whether anything moved.
+fn nest_under_items(obj: &mut serde_json::Map<String, Value>) -> bool {
+    let index: HashMap<String, usize> = obj
+        .get("items")
+        .and_then(Value::as_array)
+        .map(|rows| {
+            rows.iter()
+                .enumerate()
+                .filter_map(|(i, r)| {
+                    r.get("id")
+                        .and_then(Value::as_str)
+                        .map(|id| (id.to_string(), i))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let sent: HashMap<String, String> = ["golden_rules", "items"]
+        .iter()
+        .filter_map(|list| obj.get(*list).and_then(Value::as_array))
+        .flatten()
+        .filter_map(|r| {
+            Some((
+                r["id"].as_str()?.to_string(),
+                r["snippet"].as_str()?.to_string(),
+            ))
+        })
+        .collect();
+    // (item index, field, relation or None for bridges, value)
+    let mut moves: Vec<(usize, &'static str, Option<String>, Value)> = Vec::new();
+    let mut moved = false;
+    for (key, is_bridge) in [("related_edges", false), ("conceptual_bridges", true)] {
+        let Some(list) = obj.get(key).and_then(Value::as_array).cloned() else {
+            continue;
+        };
+        if list.is_empty() {
+            obj.remove(key);
+            continue;
+        }
+        let list_len = list.len();
+        let mut left = Vec::new();
+        for entry in list {
+            let placed = if is_bridge {
+                bridge_move(&entry, &index, &sent)
+            } else {
+                edge_move(&entry, &index)
+            };
+            match placed {
+                Some(m) => moves.push(m),
+                None => left.push(entry),
+            }
+        }
+        moved |= left.len() < list_len;
+        if left.is_empty() {
+            obj.remove(key);
+        } else {
+            obj.insert(key.to_string(), Value::Array(left));
+        }
+    }
+    if let Some(items) = obj.get_mut("items").and_then(Value::as_array_mut) {
+        for (i, field, relation, value) in moves {
+            let Some(row) = items.get_mut(i).and_then(Value::as_object_mut) else {
+                continue;
+            };
+            let slot = row
+                .entry(field.to_string())
+                .or_insert_with(|| match relation {
+                    Some(_) => json!({}),
+                    None => json!([]),
+                });
+            match relation {
+                Some(rel) => {
+                    if let Some(map) = slot.as_object_mut() {
+                        if let Some(arr) =
+                            map.entry(rel).or_insert_with(|| json!([])).as_array_mut()
+                        {
+                            arr.push(value);
+                        }
+                    }
+                }
+                None => {
+                    if let Some(arr) = slot.as_array_mut() {
+                        arr.push(value);
+                    }
+                }
+            }
+        }
+    }
+    moved
+}
+
+/// Where a `{source, relation, target}` edge goes: the source item's
+/// `edges_out`, else the target item's `edges_in`.
+fn edge_move(
+    edge: &Value,
+    index: &HashMap<String, usize>,
+) -> Option<(usize, &'static str, Option<String>, Value)> {
+    let source = edge.get("source").and_then(Value::as_str)?;
+    let target = edge.get("target").and_then(Value::as_str)?;
+    let relation = edge.get("relation").and_then(Value::as_str)?.to_string();
+    if let Some(&i) = index.get(source) {
+        return Some((i, "edges_out", Some(relation), json!(target)));
+    }
+    index
+        .get(target)
+        .map(|&i| (i, "edges_in", Some(relation), json!(source)))
+}
+
+/// Where a bridge goes: its seed item's `bridges`, as `{id, via}` plus the
+/// target's type and text unless a row of this reply (`sent`, id to snippet)
+/// shows that text: an item's snippet can be cut shorter than the bridge's.
+/// The seed and via come from `why_connected` (`seed -> via -> target`).
+fn bridge_move(
+    bridge: &Value,
+    index: &HashMap<String, usize>,
+    sent: &HashMap<String, String>,
+) -> Option<(usize, &'static str, Option<String>, Value)> {
+    let id = bridge.get("id").and_then(Value::as_str)?;
+    let path: Vec<&str> = bridge
+        .get("why_connected")
+        .and_then(Value::as_str)?
+        .split(" -> ")
+        .collect();
+    let [seed, via, target] = path.as_slice() else {
+        return None;
+    };
+    if *target != id {
+        return None;
+    }
+    let &i = index.get(*seed)?;
+    let mut out = serde_json::Map::new();
+    out.insert("id".to_string(), json!(id));
+    out.insert("via".to_string(), json!(via));
+    let text = bridge["content"].as_str().unwrap_or_default();
+    // A cut bridge text ends in an ellipsis the memory itself does not have.
+    let cut = text.chars().count() > crate::graph_read::related::SNIPPET_CHARS;
+    let text = text
+        .strip_suffix('\u{2026}')
+        .filter(|_| cut)
+        .unwrap_or(text);
+    if !sent.get(id).is_some_and(|snippet| snippet.contains(text)) {
+        for (key, value) in bridge.as_object()? {
+            if key != "id" && key != "why_connected" {
+                out.insert(key.clone(), value.clone());
+            }
+        }
+    }
+    Some((i, "bridges", None, Value::Object(out)))
 }
 
 /// Full rows only when the caller passes `include_metadata: true`.
@@ -14896,7 +15087,7 @@ exit 0
     /// type, location and snippet (plus a banner and a symbol when the row
     /// has one), leaves the other keys as they were, and says how to get more.
     #[test]
-    fn trimmed_context_keeps_the_keys_and_drops_the_per_item_metadata() {
+    fn trimmed_context_drops_the_repeats_and_the_per_item_metadata() {
         let big = json!({ "edge_sources": vec!["x".repeat(500); 20], "mentions": ["a", "b"] });
         let item = json!({
             "id": "m1", "memory_type": "fact", "location": "src/a.rs", "snippet": "text",
@@ -14936,10 +15127,15 @@ exit 0
             k.sort();
             k
         };
-        let mut expected = keys(&full);
+        // The repeats are left out, the one edge hangs on its item, and the
+        // next hop and the bridge that name no item stay where they were.
+        let mut expected: Vec<String> = keys(&full)
+            .into_iter()
+            .filter(|k| !CONTEXT_REPEATED_KEYS.contains(&k.as_str()) && k != "related_edges")
+            .collect();
         expected.push("note".to_string());
         expected.sort();
-        assert_eq!(keys(&trimmed), expected, "same keys plus the note");
+        assert_eq!(keys(&trimmed), expected, "repeats left out, plus the note");
         assert!(trimmed.get("compact").is_none(), "no compact key");
         let note = trimmed["note"]
             .as_str()
@@ -14952,8 +15148,6 @@ exit 0
             "{note}"
         );
         for key in [
-            "query",
-            "related_edges",
             "next_hop_calls",
             "expansion_error",
             "conceptual_bridges",
@@ -14962,9 +15156,11 @@ exit 0
         ] {
             assert_eq!(trimmed[key], full[key], "`{key}` passes through");
         }
+        // Every fixture item has id m1, so the edge lands on the last of them.
+        assert_eq!(trimmed["items"][3]["edges_out"], json!({ "calls": ["f"] }));
         let slim =
             json!({"id": "m1", "memory_type": "fact", "location": "src/a.rs", "snippet": "text"});
-        for key in CONTEXT_MEMORY_LISTS {
+        for key in ["golden_rules", "items"] {
             assert_eq!(trimmed[key][0], slim, "`{key}` rows are slim");
         }
         assert_eq!(trimmed["items"].as_array().unwrap().len(), 4);
@@ -14985,6 +15181,7 @@ exit 0
         );
         assert!(trimmed["items"][3].get("symbol").is_none());
         assert!(trimmed["items"][3].get("metadata").is_none());
+        assert_eq!(trimmed["items"][0], slim, "an item with no edge stays slim");
         assert!(
             serde_json::to_string(&trimmed).unwrap().len() * 5
                 < serde_json::to_string(&full).unwrap().len(),
@@ -14998,8 +15195,182 @@ exit 0
     fn trimmed_context_adds_the_note_only_when_something_was_cut() {
         let slim =
             json!({"id": "m1", "memory_type": "fact", "location": "src/a.rs", "snippet": "text"});
-        let context = json!({ "query": "q", "items": [slim], "golden_rules": [] });
+        let context = json!({ "items": [slim], "golden_rules": [] });
         assert_eq!(trimmed_graph_context(&context), context);
+    }
+
+    /// Edges and bridges hang on the item they were found from, so an item's
+    /// id and a memory's text are sent once; what names no item stays put.
+    #[test]
+    fn trimmed_context_hangs_edges_and_bridges_on_their_item() {
+        let a = "NeuroStrata::3::src/a.rs#functions:run@0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let row = |id: &str, t: &str| json!({ "id": id, "memory_type": t, "location": "", "snippet": format!("text of {}", if id.len() > 8 { "a" } else { id }) });
+        let full = json!({
+            "query": "the task title",
+            "golden_rules": [row("g1", "rule")],
+            "items": [row(a, "code_ast"), row("b1", "fact")],
+            "normative_memories": [row("b1", "fact")],
+            "structural_anchors": [row(a, "code_ast")],
+            "next_hop_calls": [{ "tool": "neurostrata_related", "args": { "id": a } }],
+            "related_edges": [
+                { "source": a, "relation": "GOVERNS", "target": "src/a.rs" },
+                { "source": a, "relation": "GOVERNS", "target": "src/b.rs" },
+                { "source": a, "relation": "CONTAINS", "target": "b1" },
+                { "source": "x1", "relation": "RELATES_TO", "target": "b1" },
+                { "source": "y1", "relation": "RELATES_TO", "target": "z1" }
+            ],
+            "conceptual_bridges": [
+                { "id": "g1", "memory_type": "rule", "content": "text of g1", "why_connected": format!("{a} -> v1 -> g1") },
+                { "id": "t1", "memory_type": "rule", "content": "text of t1", "why_connected": "b1 -> v2 -> t1" },
+                { "id": "t2", "memory_type": "rule", "content": "text of t2", "why_connected": "q1 -> v3 -> t2" }
+            ],
+        });
+        let trimmed = trimmed_graph_context(&full);
+        for key in CONTEXT_REPEATED_KEYS {
+            assert!(trimmed.get(key).is_none(), "`{key}` left out: {trimmed}");
+        }
+        assert!(trimmed.get("next_hop_calls").is_none(), "{trimmed}");
+        assert_eq!(
+            trimmed["items"][0]["edges_out"],
+            json!({ "GOVERNS": ["src/a.rs", "src/b.rs"], "CONTAINS": ["b1"] })
+        );
+        assert_eq!(
+            trimmed["items"][1]["edges_in"],
+            json!({ "RELATES_TO": ["x1"] })
+        );
+        assert_eq!(
+            trimmed["related_edges"],
+            json!([{ "source": "y1", "relation": "RELATES_TO", "target": "z1" }]),
+            "an edge that names no item stays in the list"
+        );
+        assert_eq!(
+            trimmed["items"][0]["bridges"],
+            json!([{ "id": "g1", "via": "v1" }]),
+            "a bridge to a golden rule already in the reply sends only the path"
+        );
+        assert_eq!(
+            trimmed["items"][1]["bridges"],
+            json!([{ "id": "t1", "via": "v2", "memory_type": "rule", "content": "text of t1" }])
+        );
+        assert_eq!(
+            trimmed["conceptual_bridges"],
+            json!([full["conceptual_bridges"][2]]),
+            "a bridge whose seed is no item stays whole"
+        );
+        let text = serde_json::to_string(&trimmed).unwrap();
+        assert_eq!(text.matches(a).count(), 1, "{text}");
+        assert_eq!(text.matches("text of g1").count(), 1, "{text}");
+        assert_eq!(text.matches("text of b1").count(), 1, "{text}");
+        assert!(!text.contains("the task title"), "{text}");
+        assert!(trimmed["note"].as_str().unwrap().contains("edges_out"));
+
+        // Nothing touches an item: the lists stay, and empty ones go.
+        let lone = json!({
+            "items": [],
+            "related_edges": [{ "source": "y1", "relation": "RELATES_TO", "target": "z1" }],
+            "conceptual_bridges": [],
+        });
+        let kept = trimmed_graph_context(&lone);
+        assert_eq!(kept["related_edges"], lone["related_edges"]);
+        assert!(kept.get("conceptual_bridges").is_none());
+        assert!(kept.get("note").is_none(), "nothing was cut: {kept}");
+    }
+
+    /// A bridge's text is left out only when a row of the reply shows all of
+    /// it: an item's snippet is cut at 140 characters, a bridge's text at 200.
+    #[test]
+    fn trimmed_context_keeps_bridge_text_the_item_snippet_cuts() {
+        let rule = "never drop the end of a rule. ".repeat(10);
+        let cut: String = rule.chars().take(140).collect();
+        let shown = crate::graph_read::related::snippet_of(&rule, 200);
+        assert!(shown.ends_with('\u{2026}'));
+        // This rule's own last character is an ellipsis, just past the cut.
+        let trailing = format!("{cut}\u{2026}");
+        let bridge = |id: &str, text: &str| json!({ "id": id, "memory_type": "rule", "content": text, "why_connected": format!("a1 -> v1 -> {id}") });
+        let row = |id: &str, text: &str| json!({ "id": id, "memory_type": "rule", "location": "", "snippet": text });
+        let trimmed = trimmed_graph_context(&json!({
+            "golden_rules": [row("g1", &rule)],
+            "items": [
+                row("a1", "seed"), row("r1", &cut), row("s1", "a short rule"), row("e1", &cut)
+            ],
+            "conceptual_bridges": [
+                bridge("r1", &shown), bridge("s1", "a short rule"), bridge("g1", &shown),
+                bridge("e1", &trailing)
+            ],
+        }));
+        assert_eq!(
+            trimmed["items"][0]["bridges"],
+            json!([
+                { "id": "r1", "via": "v1", "memory_type": "rule", "content": shown },
+                { "id": "s1", "via": "v1" },
+                { "id": "g1", "via": "v1" },
+                { "id": "e1", "via": "v1", "memory_type": "rule", "content": trailing }
+            ]),
+            "only the text no row shows is sent with the bridge"
+        );
+    }
+
+    /// A next hop that names an item is left out; the taxonomy briefing names
+    /// no memory, so it stays.
+    #[test]
+    fn trimmed_context_keeps_a_next_hop_that_names_no_item() {
+        let edges = [json!({ "source": "a1", "relation": "GOVERNS", "target": "src/a.rs" })];
+        let seeds = ["a1".to_string()];
+        let mut calls = seed_expand_next_hops("ns", &seeds, &edges);
+        assert_eq!(calls.len(), 1);
+        for route in task_routing_triggers("ns", &json!({"task_type": "feature"})) {
+            calls.push(crate::task::routing::next_action(&route, &seeds));
+        }
+        let hint = calls[1].clone();
+        assert_eq!(hint["trigger_id"], "T_DOMAIN_NEW");
+        let item = json!({ "id": "a1", "memory_type": "fact", "location": "", "snippet": "t" });
+        let trimmed = trimmed_graph_context(&json!({ "items": [item], "next_hop_calls": calls }));
+        assert_eq!(trimmed["next_hop_calls"], json!([hint]));
+    }
+
+    /// An item this context already holds is left out, but its edges, bridges
+    /// and next hop are not recorded as delivered, so they stay in their lists.
+    #[test]
+    fn a_held_item_leaves_its_edges_and_bridges_in_their_lists() {
+        let ledger = started_ledger();
+        let scope = crate::context::delivered::SessionScope::new("OnceNs", "s1", None);
+        let row = |id: &str| json!({ "id": id, "memory_type": "fact", "location": "", "snippet": format!("text of {id}"), "metadata": {} });
+        let edges = json!([{ "source": "a1", "relation": "GOVERNS", "target": "src/a.rs" }]);
+        let bridges = json!([{ "id": "t1", "memory_type": "rule", "content": "bridged rule", "why_connected": "a1 -> v1 -> t1" }]);
+        let hops = json!([{ "tool": "neurostrata_related", "args": { "id": "a1" } }]);
+        let context = |items: Value| {
+            json!({
+                "golden_rules": [],
+                "items": items,
+                "normative_memories": [row("a1")],
+                "structural_anchors": [],
+                "related_edges": edges,
+                "conceptual_bridges": bridges,
+                "next_hop_calls": hops,
+            })
+        };
+        let mut first = context(json!([row("a1")]));
+        let keys = leave_out_delivered(&mut first, false, &ledger, &scope);
+        ledger.record(&scope, None, None, false, &keys);
+        let first = trimmed_graph_context(&first);
+        assert_eq!(
+            first["items"][0]["edges_out"],
+            json!({ "GOVERNS": ["src/a.rs"] })
+        );
+        assert_eq!(first["items"][0]["bridges"][0]["content"], "bridged rule");
+        for key in ["related_edges", "conceptual_bridges", "next_hop_calls"] {
+            assert!(first.get(key).is_none(), "`{key}`: {first}");
+        }
+
+        let mut second = context(json!([row("a1"), row("b1")]));
+        leave_out_delivered(&mut second, false, &ledger, &scope);
+        let second = trimmed_graph_context(&second);
+        assert_eq!(second["already_delivered"], json!(["a1"]));
+        assert_eq!(second["items"].as_array().unwrap().len(), 1);
+        assert_eq!(second["items"][0]["id"], "b1");
+        assert_eq!(second["related_edges"], edges);
+        assert_eq!(second["conceptual_bridges"], bridges);
+        assert_eq!(second["next_hop_calls"], hops);
     }
 
     /// A namespace whose memories carry the heavy per-row metadata real
@@ -15151,7 +15522,33 @@ exit 0
             k.sort();
             k
         };
-        assert_eq!(keys(&trimmed), keys(&full));
+        let full_keys = keys(&full);
+        for key in keys(&trimmed) {
+            assert!(
+                full_keys.contains(&key),
+                "`{key}` is not a key of the full context"
+            );
+        }
+        for key in CONTEXT_REPEATED_KEYS {
+            assert!(
+                full_keys.contains(&key.to_string()),
+                "the full context keeps `{key}`"
+            );
+            assert!(
+                ctx.get(key).is_none(),
+                "the trimmed context leaves out `{key}`"
+            );
+        }
+        // Each memory once: an item's id is in the trimmed context one time.
+        let ctx_text = serde_json::to_string(ctx).unwrap();
+        for row in items {
+            let id = row["id"].as_str().unwrap();
+            assert_eq!(
+                ctx_text.matches(id).count(),
+                1,
+                "{id} sent more than once: {ctx_text}"
+            );
+        }
         assert_eq!(
             trimmed["subagent_prompt_injection"], full["subagent_prompt_injection"],
             "the prompt block does not depend on include_metadata"
@@ -29801,6 +30198,21 @@ exit 0
             "bridge carries why_connected: {bridge:?}"
         );
 
+        // The trimmed context reads the seed and via from the builder's own
+        // `why_connected`, so the bridge sits on file B's row.
+        let trimmed = trimmed_graph_context(&ctx);
+        assert!(trimmed.get("conceptual_bridges").is_none(), "{trimmed}");
+        let file_b = trimmed["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == "mem-file-b")
+            .expect("file B is an item");
+        assert_eq!(
+            file_b["bridges"],
+            json!([{ "id": "mem-rule-m1", "via": "mem-via" }])
+        );
+
         assert!(
             prompt.contains("### Cross-Domain Bridges"),
             "prompt has Cross-Domain Bridges section: {prompt}"
@@ -30058,7 +30470,8 @@ exit 0
         let ctx = &reply["auto_retrieved_context"];
         let mut sent: Vec<&str> = CONTEXT_MEMORY_LISTS
             .iter()
-            .flat_map(|list| ctx[*list].as_array().unwrap())
+            .filter_map(|list| ctx[*list].as_array())
+            .flatten()
             .filter_map(|row| row["id"].as_str())
             .collect();
         sent.sort_unstable();
@@ -30077,7 +30490,8 @@ exit 0
         let ctx = &reply["auto_retrieved_context"];
         CONTEXT_MEMORY_LISTS
             .iter()
-            .flat_map(|list| ctx[*list].as_array().unwrap())
+            .filter_map(|list| ctx[*list].as_array())
+            .flatten()
             .find(|row| row["id"] == id)
             .unwrap_or_else(|| panic!("{id} was not sent: {reply}"))
     }
