@@ -375,7 +375,7 @@ async fn search_inner(
             // row is validated against the source that owns it (not just any
             // active generation in the namespace). Read once per search.
             let (by_source, active_set, max_code_gen) =
-                active_generations_by_source_of(conn, &namespace);
+                active_generations_by_source_of(conn, &namespace)?;
 
             // LadybugDB (the embedder) has no OFFSET, so we over-fetch with a larger LIMIT and
             // filter/trim in Rust. The multiplier bounds cost: at most
@@ -8749,15 +8749,20 @@ impl LadybugStore {
                 tracing::warn!("install_alt_stack failed: {e}");
             }
             let running = RunningRead::start(read_overlap);
+            let mut overlapped = false;
             let outcome = (|| -> Result<T> {
-                let conn = Connection::new(&db)?;
+                let conn =
+                    Connection::new(&db).inspect_err(|_| overlapped = running.overlapped())?;
                 let result = f(&conn);
+                // Asked before anything else: a read that starts while this
+                // one's error is handled did not compete with it for pages.
+                overlapped = running.overlapped();
                 if let Err(e) = &result {
                     stop_checkpoints_after_pool_failure(&conn, &latch, e, false);
                 }
                 result
             })()
-            .map_err(|e| read_pool_full_as_busy(what, budget, &running, explain_engine_error(e)));
+            .map_err(|e| read_pool_full_as_busy(what, budget, overlapped, explain_engine_error(e)));
             // Counted here rather than after the await: the await is what a
             // deadline drops, and the whole question is whether the work
             // outlives the caller that stopped waiting for it.
@@ -9722,34 +9727,50 @@ fn exact_target_in_namespace_exists(conn: &Connection, namespace: &str, id: &str
     Ok(rows.next().map(|r| r.row_result()).transpose()?.is_some())
 }
 
-/// The generation currently active for one source (`0` = none published).
-fn active_generation_of_source(conn: &Connection, namespace: &str, source_key: &str) -> u64 {
-    let key = crate::parser::ingest::generation_key(namespace, source_key);
-    let query = format!(
-        "MATCH (g:IngestGeneration) WHERE g.id = '{}' RETURN g.active_generation",
-        escape_ladybug_string(&key)
-    );
-    match conn.query(&query) {
-        Ok(mut rows) => match rows.next() {
-            Some(row) => match row.row_result() {
-                Ok(row) => format!("{}", row[0]).parse::<i64>().unwrap_or(0).max(0) as u64,
-                Err(e) => {
-                    // Disposition: mirror this query's failure handling (warn, report none).
-                    tracing::warn!(
-                        "active_generation_of_source query failed for ({namespace}, {source_key}): {e}"
-                    );
-                    0
-                }
-            },
-            None => 0,
-        },
-        Err(e) => {
-            tracing::warn!(
-                "active_generation_of_source query failed for ({namespace}, {source_key}): {e}"
-            );
-            0
+/// Lets a failed generation-pointer read degrade to "no generations", except
+/// when the engine ran out of buffer pool.
+///
+/// A store without the pointer table yet has nothing superseded, so most
+/// failures may read as "no generations". A full pool says nothing about the
+/// pointers: reading it as empty would return superseded rows as current, or
+/// hide current ones, in a reply that looks like a success. That error goes to
+/// the caller, and a read that overlapped another reports it as busy
+/// ([`read_pool_full_as_busy`]).
+fn no_generations_unless_pool_full<T: Default>(what: &str, read: Result<T>) -> Result<T> {
+    match read {
+        Err(e) if pool_full_text(&e).is_none() => {
+            tracing::warn!("{what} query failed: {e}");
+            Ok(T::default())
         }
+        read => read,
     }
+}
+
+/// The generation currently active for one source (`0` = none published, or
+/// the read failed for any reason but a full buffer pool).
+fn active_generation_of_source(
+    conn: &Connection,
+    namespace: &str,
+    source_key: &str,
+) -> Result<u64> {
+    let read = || -> Result<u64> {
+        let key = crate::parser::ingest::generation_key(namespace, source_key);
+        let query = format!(
+            "MATCH (g:IngestGeneration) WHERE g.id = '{}' RETURN g.active_generation",
+            escape_ladybug_string(&key)
+        );
+        let row = query_generation_pointers(conn, &query)?
+            .next()
+            .map(|row| row.row_result())
+            .transpose()?;
+        Ok(row.map_or(0, |row| {
+            format!("{}", row[0]).parse::<i64>().unwrap_or(0).max(0) as u64
+        }))
+    };
+    no_generations_unless_pool_full(
+        &format!("active_generation_of_source ({namespace}, {source_key})"),
+        read(),
+    )
 }
 
 /// The most recently published generation for a namespace across all sources.
@@ -9757,49 +9778,25 @@ fn active_generation_of_source(conn: &Connection, namespace: &str, source_key: &
 /// carried: the latest tree is the best available answer. A query that cannot
 /// run reports `0` rather than failing, so resolution degrades to "no
 /// generation" instead of erroring out of a write it is only trying to guide.
-fn active_generation_of(conn: &Connection, namespace: &str) -> u64 {
-    let query = format!(
-        "MATCH (g:IngestGeneration) WHERE g.namespace = '{}' AND g.active_generation > 0 RETURN g.active_generation",
-        escape_ladybug_string(namespace)
-    );
-    match conn.query(&query) {
-        Ok(rows) => {
-            let mut latest: u64 = 0;
-            for row in rows {
-                let row = match row.row_result() {
-                    Ok(row) => row,
-                    Err(e) => {
-                        // Disposition: mirror this query's failure handling (warn, report none).
-                        tracing::warn!("active_generation_of query failed for {namespace}: {e}");
-                        return 0;
-                    }
-                };
-                if let Ok(g) = format!("{}", row[0]).parse::<i64>() {
-                    if g > 0 {
-                        latest = latest.max(g as u64);
-                    }
-                }
-            }
-            latest
-        }
-        Err(e) => {
-            tracing::warn!("active_generation_of query failed for {namespace}: {e}");
-            0
-        }
-    }
+/// Only a full buffer pool is an error: the target is then unresolved, not
+/// missing.
+fn active_generation_of(conn: &Connection, namespace: &str) -> Result<u64> {
+    let latest =
+        active_generations_checked(conn, namespace).map(|gens| gens.into_iter().max().unwrap_or(0));
+    no_generations_unless_pool_full(&format!("active_generation_of {namespace}"), latest)
 }
 
 /// The set of active generations for a namespace, one per source that has
 /// published. Read surfaces (`list`, `export_graph`) drop rows from a
 /// superseded generation against this set.
-fn active_generations_of(conn: &Connection, namespace: &str) -> std::collections::HashSet<u64> {
-    match active_generations_checked(conn, namespace) {
-        Ok(gens) => gens,
-        Err(e) => {
-            tracing::warn!("active_generations_of query failed: {e}");
-            std::collections::HashSet::new()
-        }
-    }
+fn active_generations_of(
+    conn: &Connection,
+    namespace: &str,
+) -> Result<std::collections::HashSet<u64>> {
+    no_generations_unless_pool_full(
+        "active_generations_of",
+        active_generations_checked(conn, namespace),
+    )
 }
 
 /// Fallible active-generation read for destructive operations.
@@ -9816,7 +9813,7 @@ fn active_generations_checked(
         escape_ladybug_string(namespace)
     );
     let mut gens = std::collections::HashSet::new();
-    for row in conn.query(&query)? {
+    for row in query_generation_pointers(conn, &query)? {
         let row = row.row_result()?;
         if let Ok(g) = format!("{}", row[0]).parse::<i64>() {
             if g > 0 {
@@ -9936,53 +9933,48 @@ fn clear_abandoned_staging(conn: &Connection, namespace: &str, now: i64) -> Resu
 /// rows per namespace (e.g. `source_key = "docs" -> 3`, `source_key = "dirA" ->
 /// 5`); a `doc_section` row must match *its* source's active generation, not
 /// just any active generation in the namespace.
+///
+/// A read that fails part way reports no pointers at all, like a failed query:
+/// a partial set would let generation filters hide current rows or expose
+/// superseded ones. A full buffer pool is returned as an error.
 pub(crate) fn active_generations_by_source_of(
     conn: &Connection,
     namespace: &str,
-) -> (
+) -> Result<GenerationPointers> {
+    let read = || -> Result<GenerationPointers> {
+        let query = format!(
+            "MATCH (g:IngestGeneration) WHERE g.namespace = '{}' AND g.active_generation > 0 RETURN g.source_key, g.active_generation",
+            escape_ladybug_string(namespace)
+        );
+        let mut by_source = HashMap::new();
+        let mut active_set = std::collections::HashSet::new();
+        let mut max_non_doc: Option<i64> = None;
+        for row in query_generation_pointers(conn, &query)? {
+            let row = row.row_result()?;
+            let source_key = format!("{}", row[0]);
+            let gen = match format!("{}", row[1]).parse::<i64>() {
+                Ok(g) if g > 0 => g,
+                _ => continue,
+            };
+            by_source.insert(source_key.clone(), gen);
+            active_set.insert(gen);
+            if source_key != "docs" {
+                max_non_doc = Some(max_non_doc.unwrap_or(0).max(gen));
+            }
+        }
+        Ok((by_source, active_set, max_non_doc))
+    };
+    no_generations_unless_pool_full("active_generations_by_source_of", read())
+}
+
+/// What [`active_generations_by_source_of`] reads: the active generation per
+/// source, the namespace-wide active set, and the highest active generation
+/// among non-`"docs"` sources.
+pub(crate) type GenerationPointers = (
     HashMap<String, i64>,
     std::collections::HashSet<i64>,
     Option<i64>,
-) {
-    let query = format!(
-        "MATCH (g:IngestGeneration) WHERE g.namespace = '{}' AND g.active_generation > 0 RETURN g.source_key, g.active_generation",
-        escape_ladybug_string(namespace)
-    );
-    let mut by_source = HashMap::new();
-    let mut active_set = std::collections::HashSet::new();
-    let mut max_non_doc: Option<i64> = None;
-    match conn.query(&query) {
-        Ok(rows) => {
-            for row in rows {
-                let row = match row.row_result() {
-                    Ok(row) => row,
-                    Err(e) => {
-                        // A row that fails to materialize reports the same empty
-                        // state as a failed query: a partial pointer set would
-                        // let generation filters hide current rows or expose
-                        // superseded ones.
-                        tracing::warn!("active_generations_by_source_of query failed: {e}");
-                        return (HashMap::new(), std::collections::HashSet::new(), None);
-                    }
-                };
-                let source_key = format!("{}", row[0]);
-                let gen = match format!("{}", row[1]).parse::<i64>() {
-                    Ok(g) if g > 0 => g,
-                    _ => continue,
-                };
-                by_source.insert(source_key.clone(), gen);
-                active_set.insert(gen);
-                if source_key != "docs" {
-                    max_non_doc = Some(max_non_doc.unwrap_or(0).max(gen));
-                }
-            }
-        }
-        Err(e) => {
-            tracing::warn!("active_generations_by_source_of query failed: {e}");
-        }
-    }
-    (by_source, active_set, max_non_doc)
-}
+);
 
 /// Row filter for generation-scoped reads (`search_inner`, `list`, SPARQL
 /// projection). Returns `Some(full_id)` when the row is reachable and `None`
@@ -10078,14 +10070,27 @@ pub(crate) struct ActiveGenerations {
 }
 
 impl ActiveGenerations {
-    pub(crate) fn read(conn: &Connection, namespace: &str) -> Self {
+    pub(crate) fn read(conn: &Connection, namespace: &str) -> Result<Self> {
         let (by_source, active_set, max_code_gen) =
-            active_generations_by_source_of(conn, namespace);
-        Self {
+            active_generations_by_source_of(conn, namespace)?;
+        Ok(Self {
             by_source,
             active_set,
             max_code_gen,
-        }
+        })
+    }
+
+    /// `namespace`'s generations from `cache`, read on first use.
+    fn cached<'a>(
+        cache: &'a mut HashMap<String, Self>,
+        conn: &Connection,
+        namespace: &str,
+    ) -> Result<&'a Self> {
+        use std::collections::hash_map::Entry;
+        Ok(match cache.entry(namespace.to_string()) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => entry.insert(Self::read(conn, namespace)?),
+        })
     }
 
     /// Same rule as `is_active_scoped_row`: false for a row of a superseded
@@ -10408,40 +10413,29 @@ fn bare_ids_with_a_newer_active_twin(
 /// The active `(namespace, generation)` pairs across every namespace, for the
 /// whole-graph read surface (`export_graph`). A generation-scoped node whose
 /// pair is absent was superseded by a later publish and is dropped.
-fn all_active_generations(conn: &Connection) -> std::collections::HashSet<(String, u64)> {
-    let query = "MATCH (g:IngestGeneration) WHERE g.active_generation > 0 RETURN g.namespace, g.active_generation";
-    let mut pairs = std::collections::HashSet::new();
-    match conn.query(query) {
-        Ok(rows) => {
-            for row in rows {
-                let row = match row.row_result() {
-                    Ok(row) => row,
-                    Err(e) => {
-                        // A row that fails to materialize reports the same empty
-                        // state as a failed query: a partial pair set would let
-                        // generation filters hide current rows or expose
-                        // superseded ones.
-                        tracing::warn!("all_active_generations query failed: {e}");
-                        return std::collections::HashSet::new();
-                    }
-                };
-                let ns = if let lbug::Value::String(s) = &row[0] {
-                    s.clone()
-                } else {
-                    continue;
-                };
-                if let Ok(g) = format!("{}", row[1]).parse::<i64>() {
-                    if g > 0 {
-                        pairs.insert((ns, g as u64));
-                    }
+///
+/// A read that fails part way reports no pairs at all, like a failed query. A
+/// full buffer pool is returned as an error.
+fn all_active_generations(conn: &Connection) -> Result<std::collections::HashSet<(String, u64)>> {
+    let read = || -> Result<std::collections::HashSet<(String, u64)>> {
+        let query = "MATCH (g:IngestGeneration) WHERE g.active_generation > 0 RETURN g.namespace, g.active_generation";
+        let mut pairs = std::collections::HashSet::new();
+        for row in query_generation_pointers(conn, query)? {
+            let row = row.row_result()?;
+            let ns = if let lbug::Value::String(s) = &row[0] {
+                s.clone()
+            } else {
+                continue;
+            };
+            if let Ok(g) = format!("{}", row[1]).parse::<i64>() {
+                if g > 0 {
+                    pairs.insert((ns, g as u64));
                 }
             }
         }
-        Err(e) => {
-            tracing::warn!("all_active_generations query failed: {e}");
-        }
-    }
-    pairs
+        Ok(pairs)
+    };
+    no_generations_unless_pool_full("all_active_generations", read())
 }
 
 /// The ids a namespace actually holds, indexed so a declaration can be resolved
@@ -11994,7 +11988,7 @@ impl LadybugStore {
             // row is validated against the source that owns it (not just any
             // active generation in the namespace). Read once per search.
             let (by_source, active_set, max_code_gen) =
-                active_generations_by_source_of(conn, &namespace);
+                active_generations_by_source_of(conn, &namespace)?;
 
             let mut best_by_bare: HashMap<String, (u64, usize)> = HashMap::new();
 
@@ -12709,7 +12703,7 @@ impl LadybugStore {
                     );
                     let rows = conn.query(&query)?;
                     // #149: load only rows the active pointers still reach.
-                    let active = ActiveGenerations::read(conn, &namespace_owned);
+                    let active = ActiveGenerations::read(conn, &namespace_owned)?;
                     let mut docs = Vec::new();
                     for row in rows {
                         let row = row.row_result()?;
@@ -12888,9 +12882,7 @@ impl LadybugStore {
                         location_lines,
                         metadata,
                     };
-                    let active = snapshots
-                        .entry(ns.clone())
-                        .or_insert_with(|| ActiveGenerations::read(conn, &ns));
+                    let active = ActiveGenerations::cached(&mut snapshots, conn, &ns)?;
                     let source = row_source_key(&payload.metadata);
                     if !active.reaches_source(&id, &ns, &payload.memory_type, source) {
                         continue;
@@ -13134,7 +13126,7 @@ impl LadybugStore {
         // for hydration (per-source re-check).
         let ns_owned = namespace.to_string();
         let active = self
-            .with_conn(move |conn| Ok(ActiveGenerations::read(conn, &ns_owned)))
+            .with_conn(move |conn| ActiveGenerations::read(conn, &ns_owned))
             .await?;
         // With no pointer rows, the predicate keeps every scoped row, so the
         // query filter must be skipped too: passing an empty set would admit
@@ -13260,7 +13252,7 @@ impl LadybugStore {
         // ACL revoke cannot survive into the response.
         let recheck_ns = namespace.to_string();
         let current = self
-            .with_conn(move |conn| Ok(ActiveGenerations::read(conn, &recheck_ns)))
+            .with_conn(move |conn| ActiveGenerations::read(conn, &recheck_ns))
             .await?;
         let before_revalidation = results.len();
         let results = revalidate_lexical_results(
@@ -13726,6 +13718,10 @@ mod fault_injection {
         /// An incident edge table's `table_info` probe fails while reading the
         /// evidence used to recover a NULL namespace (`#4`).
         EdgeTableInfoProbe,
+        /// A generation-pointer read runs out of buffer pool.
+        GenerationPointersPoolFull,
+        /// A generation-pointer read fails with any other engine error.
+        GenerationPointersRead,
     }
 
     type Plan = Arc<Mutex<Vec<Fault>>>;
@@ -13903,6 +13899,26 @@ macro_rules! fault_injected {
             false
         }
     }};
+}
+
+/// Runs a query that reads active-generation pointers. Every reader of them
+/// goes through here, so a test can fail that read on its own.
+fn query_generation_pointers<'a>(
+    conn: &Connection<'a>,
+    query: &str,
+) -> Result<lbug::QueryResult<'a>> {
+    if fault_injected!(GenerationPointersPoolFull) {
+        return Err(anyhow::anyhow!(
+            "Buffer manager exception: Unable to allocate memory! The buffer pool is full and no \
+             memory could be freed!"
+        ));
+    }
+    if fault_injected!(GenerationPointersRead) {
+        return Err(anyhow::anyhow!(
+            "Binder exception: Table IngestGeneration does not exist."
+        ));
+    }
+    Ok(conn.query(query)?)
 }
 
 /// What the store-open migration did (`#408`).
@@ -18499,7 +18515,7 @@ pub(crate) async fn revalidate_lexical_snapshot_page(
 ) -> Result<Vec<crate::traits::SearchResult>> {
     let recheck_ns = namespace.to_string();
     let active = store
-        .with_conn(move |conn| Ok(ActiveGenerations::read(conn, &recheck_ns)))
+        .with_conn(move |conn| ActiveGenerations::read(conn, &recheck_ns))
         .await?;
     let expanded = expanded_lexical_domains(store, namespace, domains).await;
     revalidate_lexical_results(
@@ -18622,7 +18638,7 @@ pub(crate) async fn search_lexical_paged(
     let cap_restricted = requested_limit > limit;
     let ns_owned = namespace.to_string();
     let mut active = store
-        .with_conn(move |conn| Ok(ActiveGenerations::read(conn, &ns_owned)))
+        .with_conn(move |conn| ActiveGenerations::read(conn, &ns_owned))
         .await?;
     let expanded = expanded_lexical_domains(store, namespace, domains).await;
     let now = chrono::Utc::now().timestamp();
@@ -18697,7 +18713,7 @@ pub(crate) async fn search_lexical_paged(
         // flipped an active generation in the meantime.
         let recheck_ns = namespace.to_string();
         let current = store
-            .with_conn(move |conn| Ok(ActiveGenerations::read(conn, &recheck_ns)))
+            .with_conn(move |conn| ActiveGenerations::read(conn, &recheck_ns))
             .await?;
         let removed = retain_reachable_lexical_results(&mut results, &current, namespace);
         active = current;
@@ -18764,7 +18780,7 @@ pub(crate) async fn search_lexical_paged(
         examined = offset.saturating_add(fallback_examined);
         let recheck_ns = namespace.to_string();
         let current = store
-            .with_conn(move |conn| Ok(ActiveGenerations::read(conn, &recheck_ns)))
+            .with_conn(move |conn| ActiveGenerations::read(conn, &recheck_ns))
             .await?;
         retain_reachable_lexical_results(&mut fallback_results, &current, namespace);
         results = fallback_results;
@@ -18777,7 +18793,7 @@ pub(crate) async fn search_lexical_paged(
 
     let recheck_ns = namespace.to_string();
     let current = store
-        .with_conn(move |conn| Ok(ActiveGenerations::read(conn, &recheck_ns)))
+        .with_conn(move |conn| ActiveGenerations::read(conn, &recheck_ns))
         .await?;
     let before_revalidation = results.len();
     let results = revalidate_lexical_results(
@@ -23219,7 +23235,7 @@ impl VectorStore for LadybugStore {
         }
         let namespace = namespace.to_string();
         let source_key = source_key.to_string();
-        self.with_conn(move |conn| Ok(active_generation_of_source(conn, &namespace, &source_key)))
+        self.with_conn(move |conn| active_generation_of_source(conn, &namespace, &source_key))
             .await
     }
 
@@ -23268,7 +23284,7 @@ impl VectorStore for LadybugStore {
         }
         let namespace = namespace.to_string();
         self.with_conn(move |conn| {
-            let active = ActiveGenerations::read(conn, &namespace);
+            let active = ActiveGenerations::read(conn, &namespace)?;
             let prefix = crate::parser::ingest::generation_scoped_id(&namespace, generation, "");
             let query = format!(
                 "MATCH (m:Memory) WHERE m.namespace = '{}' AND m.id STARTS WITH '{}' RETURN m.id, m.memory_type, m.location, m.metadata",
@@ -23534,7 +23550,7 @@ impl VectorStore for LadybugStore {
             // Every id actually pushed into `nodes`: edges must never dangle
             // toward an unexported, superseded, archived or conflicting row.
             let mut exported_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
-            let active_gens = all_active_generations(conn);
+            let active_gens = all_active_generations(conn)?;
             let query_nodes = "MATCH (n:Memory) RETURN n.id, n.namespace, n.memory_type, n.content, n.location, n.metadata;";
             let mut result_nodes = conn.query(query_nodes)?;
 
@@ -24009,7 +24025,7 @@ fn edge_hits_from_rows(
             active_by_ns,
             conn,
             now,
-        ) {
+        )? {
             census.note(&id, key, fan_type == "directory");
         }
         // The join read this hit's fan-out in full, whether or not the hit
@@ -24544,13 +24560,13 @@ fn census_target_key(
     active_by_ns: &mut std::collections::HashMap<String, ActiveGenerations>,
     conn: &Connection,
     now: i64,
-) -> Option<(String, String, String)> {
+) -> Result<Option<(String, String, String)>> {
     if is_archived(metadata)
         || is_retired_at(metadata, now)
         || is_mesh_conflicting(metadata)
         || is_registry_row(metadata)
     {
-        return None;
+        return Ok(None);
     }
     let owner_ns = split_scoped_id(target)
         .map(|(ns, _, _)| ns)
@@ -24560,11 +24576,9 @@ fn census_target_key(
                 .map(|(ns, _)| ns.to_string())
         })
         .unwrap_or_else(|| target_ns.to_string());
-    let active = active_by_ns
-        .entry(owner_ns.clone())
-        .or_insert_with(|| ActiveGenerations::read(conn, &owner_ns));
+    let active = ActiveGenerations::cached(active_by_ns, conn, &owner_ns)?;
     if !active.reaches(target, &owner_ns, target_type, metadata) {
-        return None;
+        return Ok(None);
     }
     let source_key = row_source_key(metadata).unwrap_or("").to_string();
     let raw_path = if location.is_empty() {
@@ -24577,7 +24591,7 @@ fn census_target_key(
         .map(|(f, _)| f)
         .unwrap_or(raw_path)
         .to_string();
-    Some((owner_ns, source_key, file_path))
+    Ok(Some((owner_ns, source_key, file_path)))
 }
 
 /// The distinct-file census of a hit set.
@@ -24667,7 +24681,8 @@ fn read_fan_out(
                 active_by_ns,
                 conn,
                 now,
-            ) else {
+            )?
+            else {
                 continue;
             };
             census.note(&id, key, target_type == "directory");
@@ -24772,7 +24787,8 @@ fn read_fallback_fan_out(
             active_by_ns,
             conn,
             now,
-        ) else {
+        )?
+        else {
             continue;
         };
         census.note(&id, key, target_type == "directory");
@@ -25191,20 +25207,22 @@ impl LadybugStore {
                 // same set `list` reads).
                 let active_gens: std::collections::HashSet<u64> = match &source {
                     Some(s) => {
-                        let g = active_generation_of_source(conn, &ns, s);
+                        let g = active_generation_of_source(conn, &ns, s)?;
                         if g > 0 {
                             [g].into_iter().collect()
                         } else {
                             std::collections::HashSet::new()
                         }
                     }
-                    None => active_generations_of(conn, &ns),
+                    None => active_generations_of(conn, &ns)?,
                 };
                 // Read in the same store turn as `active_gens`. A failed read
                 // is `None`: the fallback then keeps other worktrees' pins out.
+                // A full buffer pool fails the read instead, as it does above.
                 let published_gens = match &source {
                     Some(_) => match active_generations_checked(conn, &ns) {
                         Ok(gens) => Some(gens),
+                        Err(error) if pool_full_text(&error).is_some() => return Err(error),
                         Err(error) => {
                             tracing::warn!(
                                 "memories_for_file could not read published generations: {error}"
@@ -25612,7 +25630,7 @@ impl LadybugStore {
         let forms = forms.to_vec();
         self.with_conn(move |conn| {
             let safe_ns = escape_ladybug_string(&namespace);
-            let active_gens = active_generations_of(conn, &namespace);
+            let active_gens = active_generations_of(conn, &namespace)?;
             let now = chrono::Utc::now().timestamp();
 
             let parse_meta = |raw: &str| -> Value {
@@ -25779,7 +25797,7 @@ fn fetch_related_subgraph(
 
     let safe_ns = escape_ladybug_string(namespace);
     let now = chrono::Utc::now().timestamp();
-    let active_gens = active_generations_of(conn, namespace);
+    let active_gens = active_generations_of(conn, namespace)?;
     let generation = active_gens.iter().copied().max().unwrap_or(0);
 
     let allowed: std::collections::HashSet<&str> = if relations.is_empty() {
@@ -26189,14 +26207,14 @@ impl LadybugStore {
                 let now = chrono::Utc::now().timestamp();
                 let active_gens: std::collections::HashSet<u64> = match &source_str {
                     Some(s) => {
-                        let g = active_generation_of_source(conn, &ns, &s);
+                        let g = active_generation_of_source(conn, &ns, &s)?;
                         if g > 0 {
                             [g].into_iter().collect()
                         } else {
                             std::collections::HashSet::new()
                         }
                     }
-                    None => active_generations_of(conn, &ns),
+                    None => active_generations_of(conn, &ns)?,
                 };
                 let mut related: Vec<Value> = Vec::new();
                 let mut seen: HashSet<String> = HashSet::new();
@@ -27545,16 +27563,18 @@ impl Drop for RunningRead {
 /// A read that had the pool to itself does not fit it, and a retry would fail
 /// the same way, so it keeps the engine's error. Any other error passes
 /// through unchanged.
+///
+/// `overlapped` is [`RunningRead::overlapped`] as of the end of the statement.
 fn read_pool_full_as_busy(
     what: &str,
     budget: std::time::Duration,
-    running: &RunningRead,
+    overlapped: bool,
     e: anyhow::Error,
 ) -> anyhow::Error {
     let Some(text) = pool_full_text(&e) else {
         return e;
     };
-    if !running.overlapped() {
+    if !overlapped {
         return e;
     }
     StoreBusy {
@@ -27798,7 +27818,10 @@ fn resolve_target_on_write(
     if namespace == QUARANTINE_NAMESPACE {
         return crate::traits::TargetResolution::Missing;
     }
-    let active_gen = active_generation_of(conn, namespace);
+    let active_gen = match active_generation_of(conn, namespace) {
+        Ok(generation) => generation,
+        Err(e) => return crate::traits::TargetResolution::Failed(e.to_string()),
+    };
     let candidates = declared_target_candidates(namespace, active_gen, declared)
         .iter()
         .map(|c| format!("'{}'", escape_ladybug_string(c)))
@@ -49442,6 +49465,14 @@ eurostrata\src\daemon.rs",
             "the constructor must assign the shared writer to each handle"
         );
         assert!(
+            Arc::ptr_eq(&first.read_permits, &shared.read_permits),
+            "the read cap is per database, not per handle"
+        );
+        assert!(
+            Arc::ptr_eq(&first.read_overlap, &shared.read_overlap),
+            "a read must see overlapping reads from every handle"
+        );
+        assert!(
             std::sync::Arc::strong_count(&first_state) >= 1,
             "each handle owns its own sidecar classification"
         );
@@ -49462,6 +49493,14 @@ eurostrata\src\daemon.rs",
         assert!(
             Arc::ptr_eq(&second.store_turn, &shared.store_turn),
             "a store opened through the alias must inherit the same writer"
+        );
+        assert!(
+            Arc::ptr_eq(&second.read_permits, &shared.read_permits),
+            "the read cap is per database, not per handle"
+        );
+        assert!(
+            Arc::ptr_eq(&second.read_overlap, &shared.read_overlap),
+            "a read must see overlapping reads from every handle"
         );
         assert!(
             !Arc::ptr_eq(&first_state, &second.store_state),
@@ -51983,7 +52022,7 @@ eurostrata\src\daemon.rs",
             .await
             .unwrap();
         let active = store
-            .with_conn(|conn| Ok(ActiveGenerations::read(conn, "probe")))
+            .with_conn(|conn| ActiveGenerations::read(conn, "probe"))
             .await
             .unwrap();
         let kept = revalidate_lexical_results(
@@ -52030,7 +52069,7 @@ eurostrata\src\daemon.rs",
             .await
             .unwrap();
         let active = store
-            .with_conn(|conn| Ok(ActiveGenerations::read(conn, "probe")))
+            .with_conn(|conn| ActiveGenerations::read(conn, "probe"))
             .await
             .unwrap();
         let kept = revalidate_lexical_results(
@@ -52070,7 +52109,7 @@ eurostrata\src\daemon.rs",
             evidence: None,
         };
         let active = store
-            .with_conn(|conn| Ok(ActiveGenerations::read(conn, "probe")))
+            .with_conn(|conn| ActiveGenerations::read(conn, "probe"))
             .await
             .unwrap();
         let kept = revalidate_lexical_results(
@@ -52224,8 +52263,9 @@ eurostrata\src\daemon.rs",
     /// caller gave up still leaves the dirty flag set so the next checkpoint
     /// flushes it.
     mod store_busy {
+        use super::super::store_migration::FaultGuard;
         use super::super::*;
-        use super::{retired_test_payload, retired_test_store, PROBE_SOURCE};
+        use super::{generation_payload, retired_test_payload, retired_test_store, PROBE_SOURCE};
         use serde_json::json;
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::mpsc;
@@ -52750,6 +52790,274 @@ eurostrata\src\daemon.rs",
             release.send(()).expect("release the failing read");
             let err = failing.await.expect("join").expect_err("the read failed");
             assert_busy_for_want_of_pool(&err);
+        }
+
+        /// A pool-full error that starts another read each time it is formatted.
+        struct ReadStartsWhileFormatted(Arc<ReadOverlap>);
+
+        impl std::fmt::Display for ReadStartsWhileFormatted {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                drop(RunningRead::start(Arc::clone(&self.0)));
+                write!(f, "{}", pool_full_error())
+            }
+        }
+
+        impl std::fmt::Debug for ReadStartsWhileFormatted {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                std::fmt::Display::fmt(self, f)
+            }
+        }
+
+        impl std::error::Error for ReadStartsWhileFormatted {}
+
+        /// A read that starts after the failed statement ended, while its error
+        /// is still being handled, did not overlap it.
+        #[tokio::test]
+        async fn a_read_that_starts_after_the_statement_failed_is_not_an_overlap() {
+            let (_dir, store) = fresh_store().await;
+            let reads = Arc::clone(&store.read_overlap);
+            let before = reads.lock().started;
+            let failing = Arc::clone(&reads);
+            let err = store
+                .read_with_turn_within("reading a memory", Duration::from_secs(5), move |_| {
+                    Err::<u8, _>(anyhow::Error::new(ReadStartsWhileFormatted(failing)))
+                })
+                .await
+                .expect_err("the read failed");
+            assert!(
+                reads.lock().started > before + 1,
+                "handling the error must have started another read"
+            );
+            assert!(!is_store_busy(&err), "{err:?}");
+            assert!(err.to_string().contains("store.buffer_pool_bytes"), "{err}");
+        }
+
+        /// A store whose `src/gone.rs` row belongs to a superseded generation.
+        /// Returns that row's id and the id of the current `src/a.rs` row.
+        async fn store_with_a_superseded_row() -> (tempfile::TempDir, LadybugStore, String, String)
+        {
+            use crate::traits::VectorStore;
+
+            let (dir, store) = fresh_store().await;
+            store.init("gen").await.expect("init");
+            let scoped = crate::parser::ingest::generation_scoped_id;
+            let mut published = Vec::new();
+            for rows in [
+                &[
+                    ("src/a.rs", "poolneedle old"),
+                    ("src/gone.rs", "poolneedle gone"),
+                ][..],
+                &[("src/a.rs", "poolneedle current")][..],
+            ] {
+                let generation = store
+                    .begin_generation("gen", PROBE_SOURCE)
+                    .await
+                    .expect("begin");
+                for (path, content) in rows {
+                    // Vector search skips rows with a zero embedding.
+                    store
+                        .upsert(
+                            "gen",
+                            &scoped("gen", generation, path),
+                            vec![0.5; 4],
+                            generation_payload(content, PROBE_SOURCE, json!({})),
+                        )
+                        .await
+                        .expect("stage a row");
+                }
+                store
+                    .publish_generation("gen", PROBE_SOURCE, generation)
+                    .await
+                    .expect("publish");
+                published.push(generation);
+            }
+            let gone = scoped("gen", published[0], "src/gone.rs");
+            let current = scoped("gen", published[1], "src/a.rs");
+            (dir, store, gone, current)
+        }
+
+        async fn vector_search(store: &LadybugStore) -> Result<Vec<SearchResult>> {
+            use crate::traits::VectorStore;
+            store.search("gen", vec![0.5; 4], 10, false, false).await
+        }
+
+        fn assert_pool_full<T>(what: &str, result: Result<T>) {
+            let Err(err) = result else {
+                panic!("{what} hid a full buffer pool behind a successful reply");
+            };
+            assert!(!is_store_busy(&err), "{what}: no other read ran: {err:?}");
+            let message = err.to_string();
+            assert!(
+                message.contains("The buffer pool is full"),
+                "{what}: {message}"
+            );
+        }
+
+        /// A pointer lookup that runs out of buffer pool fails the read. Read
+        /// as "no generations" it would return superseded rows as current.
+        #[tokio::test]
+        async fn a_pool_full_generation_lookup_fails_the_read() {
+            use crate::graph_read::traversal::CrossNamespacePolicy;
+            use crate::traits::VectorStore;
+
+            let (_dir, store, gone, current) = store_with_a_superseded_row().await;
+            let ids = |rows: Vec<SearchResult>| -> Vec<String> {
+                rows.into_iter().map(|row| row.id).collect()
+            };
+            assert_eq!(
+                ids(store.list("gen", None, None).await.expect("list")),
+                vec![current.clone()]
+            );
+            assert_eq!(
+                ids(vector_search(&store).await.expect("search")),
+                vec![current.clone()]
+            );
+
+            let faults = FaultGuard::arm(
+                &store,
+                &[fault_injection::Fault::GenerationPointersPoolFull],
+            );
+            assert_pool_full("list", store.list("gen", None, None).await);
+            assert_pool_full("search", vector_search(&store).await);
+            assert_pool_full(
+                "search_lexical",
+                store
+                    .search_lexical("gen", "poolneedle", 10, false, false, &[], "admin", 0)
+                    .await,
+            );
+            assert_pool_full(
+                "search_tantivy_lexical",
+                store
+                    .search_tantivy_lexical("gen", "poolneedle", 10, false, false, &[], "admin")
+                    .await,
+            );
+            assert_pool_full(
+                "export_graph",
+                store
+                    .export_graph(false, false, &HashMap::new(), None)
+                    .await,
+            );
+            assert_pool_full(
+                "generation_summary",
+                store.generation_summary("gen", 1).await,
+            );
+            assert_pool_full(
+                "active_generation",
+                store.active_generation("gen", PROBE_SOURCE).await,
+            );
+            assert_pool_full(
+                "resolve_canonical_file_seed_id",
+                store
+                    .resolve_canonical_file_seed_id("gen", &["src/a.rs".to_string()])
+                    .await,
+            );
+            for source in [None, Some(PROBE_SOURCE)] {
+                assert_pool_full(
+                    "memories_for_file",
+                    store
+                        .raw_memories_for_single_form(
+                            "gen",
+                            source,
+                            "src/a.rs",
+                            None,
+                            true,
+                            &[],
+                            &[],
+                        )
+                        .await,
+                );
+            }
+            assert_pool_full(
+                "related",
+                store
+                    .with_conn(|conn| {
+                        fetch_related_subgraph(
+                            conn,
+                            "gen",
+                            "src/a.rs",
+                            &[],
+                            1,
+                            &CrossNamespacePolicy::default(),
+                            &Default::default(),
+                        )
+                    })
+                    .await,
+            );
+            let sparql = crate::rdf::sparql::project_sparql_dataset_with_meta_async(
+                "gen", false, false, &store,
+            )
+            .await
+            .expect_err("the SPARQL projection hid a full buffer pool");
+            assert!(sparql.contains("The buffer pool is full"), "{sparql}");
+            // On write the target is unresolved, not missing: a missing one
+            // would get a stub file node.
+            let resolution = store
+                .with_conn(|conn| Ok(resolve_target_on_write(conn, "gen", "src/a.rs")))
+                .await
+                .expect("resolve");
+            assert!(
+                matches!(resolution, crate::traits::TargetResolution::Failed(_)),
+                "{resolution:?}"
+            );
+
+            drop(faults);
+            assert_eq!(
+                ids(store.list("gen", None, None).await.expect("list")),
+                vec![current],
+                "the superseded {gone} must stay hidden once the pool has room"
+            );
+        }
+
+        /// The same failure beside another read is busy, so callers retry it.
+        #[tokio::test]
+        async fn a_pool_full_generation_lookup_beside_another_read_is_busy() {
+            use crate::traits::VectorStore;
+
+            let (_dir, store, _, _) = store_with_a_superseded_row().await;
+            let store = Arc::new(store);
+            let _faults = FaultGuard::arm(
+                &store,
+                &[fault_injection::Fault::GenerationPointersPoolFull],
+            );
+            let (release_other, other) = start_held_read(&store).await;
+
+            let list = store
+                .list("gen", None, None)
+                .await
+                .expect_err("list hid a full buffer pool");
+            assert!(is_store_busy(&list), "{list:?}");
+            let search = vector_search(&store)
+                .await
+                .expect_err("search hid a full buffer pool");
+            assert!(is_store_busy(&search), "{search:?}");
+
+            release_other.send(()).expect("release the other read");
+            assert_eq!(other.await.expect("join").expect("other read"), 1);
+        }
+
+        /// Any other failed pointer lookup still reads as "nothing superseded".
+        #[tokio::test]
+        async fn another_failed_generation_lookup_still_degrades() {
+            use crate::traits::VectorStore;
+
+            let (_dir, store, gone, current) = store_with_a_superseded_row().await;
+            let _faults =
+                FaultGuard::arm(&store, &[fault_injection::Fault::GenerationPointersRead]);
+            for (what, rows) in [
+                ("list", store.list("gen", None, None).await.expect("list")),
+                ("search", vector_search(&store).await.expect("search")),
+            ] {
+                let ids: Vec<&str> = rows.iter().map(|row| row.id.as_str()).collect();
+                assert!(ids.contains(&gone.as_str()), "{what}: {ids:?}");
+                assert!(ids.contains(&current.as_str()), "{what}: {ids:?}");
+            }
+            assert_eq!(
+                store
+                    .active_generation("gen", PROBE_SOURCE)
+                    .await
+                    .expect("read"),
+                0
+            );
         }
 
         /// Context a read adds to the engine's error does not hide it, in
@@ -60251,12 +60559,12 @@ mod store_migration {
     /// RAII fault plan for one store's engine work. Dropping the guard disarms
     /// the plan, so a panicking assertion can never leave a stale plan behind
     /// for a later store allocation.
-    struct FaultGuard {
+    pub(super) struct FaultGuard {
         key: usize,
     }
 
     impl FaultGuard {
-        fn arm(store: &LadybugStore, faults: &[fault_injection::Fault]) -> Self {
+        pub(super) fn arm(store: &LadybugStore, faults: &[fault_injection::Fault]) -> Self {
             let key = store.test_fault_key();
             fault_injection::arm(key, faults);
             Self { key }
