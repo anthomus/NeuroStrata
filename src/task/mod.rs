@@ -8232,6 +8232,10 @@ pub async fn handle_task_get(
         return e.to_string();
     }
     let namespace = crate::server::resolve_namespace(&store, namespace).await;
+    // The epoch is taken when the request begins: a clear or compact during
+    // the work below ends it, so this reply records nothing in the new one.
+    let delivery =
+        crate::context::send_once::delivery_from_route_args(&args, &namespace, delivered);
     if let Err(e) = crate::domain::validate_id_for_namespace(&id, &namespace) {
         return e.to_string();
     }
@@ -8267,8 +8271,6 @@ pub async fn handle_task_get(
     );
     let mut reply = json!({ "id": id, "namespace": namespace, "task": summary, "claim": lease });
     add_task_decisions(&mut reply, &store, &namespace, &id).await;
-    let delivery =
-        crate::context::send_once::delivery_from_route_args(&args, &namespace, delivered);
     let sent = add_related_rulings(&mut reply, &store, &namespace, &id, delivery.as_ref()).await;
     let text = encode(&reply);
     // The reply is built: now the agent will see what was sent.
