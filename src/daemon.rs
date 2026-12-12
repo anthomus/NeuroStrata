@@ -3164,6 +3164,12 @@ async fn handle_http_context_owed(
             "a valid namespace is required".to_string(),
         );
     };
+    // The epoch is taken when the request begins: a clear or compact while
+    // the rules are read ends it, so this reply records nothing in the new one.
+    let delivery = match crate::context::owed::owed_delivery(&req, raw, &state.delivered) {
+        Ok(delivery) => delivery,
+        Err(error) => return failed(StatusCode::BAD_REQUEST, error),
+    };
     // Store-free when the rule cache is warm: the namespace is resolved only
     // on a cache miss, and the delivery scope folds case on its own.
     let rules = match crate::context::owed::current_golden_rules(
@@ -3176,10 +3182,10 @@ async fn handle_http_context_owed(
         Ok(rules) => rules,
         Err(error) => return failed(StatusCode::SERVICE_UNAVAILABLE, error),
     };
-    match crate::context::owed::owed_reply(&req, raw, rules, &state.delivered) {
-        Ok(body) => (StatusCode::OK, axum::Json(body)),
-        Err(error) => failed(StatusCode::BAD_REQUEST, error),
-    }
+    (
+        StatusCode::OK,
+        axum::Json(crate::context::owed::owed_reply(&req, delivery, rules)),
+    )
 }
 
 async fn handle_http_taxonomy(
