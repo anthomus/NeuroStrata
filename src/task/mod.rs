@@ -31844,6 +31844,7 @@ exit 0
                 crate::context::send_once::rules_delivery_from_args(&args, SO_NS, ledger)
                     .expect("a tracked session");
             let mut shown = Vec::new();
+            let mut held = Vec::new();
             let mut keys = Vec::new();
             for rule in &rules {
                 let whole = delivery_key(&rule.id, &rule.payload.content);
@@ -31851,6 +31852,7 @@ exit 0
                 if ledger.is_delivered(&delivery.scope, &whole)
                     || ledger.is_delivered(&delivery.scope, &cut)
                 {
+                    held.push(rule.id.clone());
                     continue;
                 }
                 keys.push(if rule.payload.content.len() > SO_HOOK_TEXT_MAX_BYTES {
@@ -31861,7 +31863,7 @@ exit 0
                 shown.push(json!({"id": rule.id, "content": rule.payload.content}));
             }
             crate::context::send_once::record_keys(Some(&delivery), &keys);
-            json!({ "golden_rules": shown })
+            json!({ "golden_rules": shown, "already_delivered": held })
         }
 
         async fn so_claim(
