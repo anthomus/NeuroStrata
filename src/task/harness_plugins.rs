@@ -6178,7 +6178,8 @@ mod tests {
         // `namespace: undefined` is never passed, and `projectDir` travels
         // with it for root-lookup spelling.
         assert!(CLI_HOOK_RUNNER_MJS.contains("readHarnessConfig(HARNESS, projectDir, RUNNER_DIR)"));
-        assert!(CLI_HOOK_RUNNER_MJS.contains(", projectDir });"));
+        let runner: String = CLI_HOOK_RUNNER_MJS.split_whitespace().collect();
+        assert!(runner.contains("init({config:{...envConfig,...config},projectDir,"));
     }
 
     /// Ownership is this project's canonical runner, not any path ending in
