@@ -2093,6 +2093,7 @@ mod tests {
         };
         replace_session(
             &f.store,
+            "admin",
             "LifecycleNs",
             std::path::Path::new(&f.root()),
             "ses-a",
@@ -2151,6 +2152,7 @@ mod tests {
             .unwrap();
         super::super::refresh_active_session_file(
             &f.store,
+            "admin",
             legit.path(),
             "LifecycleNs",
             &[],
