@@ -3,9 +3,25 @@
 //! Callers parse the session once (`delivery_from_args`), split their rows
 //! (`split_owed`) and record what actually went out (`record_sent`).
 
-use serde_json::Value;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use serde_json::{json, Value};
 
 use super::delivered::{delivery_key, DeliveredLedger, EpochStart, SessionScope};
+
+/// Rows a reply with a delivery sent whole, and rows it named by id because
+/// the context already held them: the savings send-once pays. Process-wide,
+/// reset on restart, read at `/bus/metrics` under `send_once`.
+static ROWS_SENT: AtomicU64 = AtomicU64::new(0);
+static ROWS_HELD: AtomicU64 = AtomicU64::new(0);
+
+/// `{"rows_sent", "rows_held"}`: the send-once counters.
+pub fn metrics_snapshot() -> Value {
+    json!({
+        "rows_sent": ROWS_SENT.load(Ordering::Relaxed),
+        "rows_held": ROWS_HELD.load(Ordering::Relaxed),
+    })
+}
 
 /// A session's delivery state for one reply. Absent (`None` at the call
 /// sites) means fail open: send everything.
@@ -137,6 +153,7 @@ pub fn split_owed_keyed<T>(
     let Some(d) = d else {
         return (rows, Vec::new());
     };
+    let before = rows.len();
     let mut owed = Vec::with_capacity(rows.len());
     let mut held: Vec<String> = Vec::new();
     for row in rows {
@@ -149,6 +166,9 @@ pub fn split_owed_keyed<T>(
             owed.push(row);
         }
     }
+    // Counted per row omitted, duplicate ids included: each was text not sent.
+    ROWS_HELD.fetch_add((before - owed.len()) as u64, Ordering::Relaxed);
+    ROWS_SENT.fetch_add(owed.len() as u64, Ordering::Relaxed);
     (owed, held)
 }
 
@@ -204,6 +224,21 @@ mod tests {
         let (owed, held) = split_owed(d.as_ref(), rows, |r| r.clone());
         assert!(owed.is_empty());
         assert_eq!(held, vec!["a".to_string()]);
+    }
+
+    /// Every row a delivery holds back moves the `rows_held` counter.
+    #[test]
+    fn held_rows_are_counted() {
+        let ledger = DeliveredLedger::new(8);
+        let a = args();
+        let d = delivery_from_args(&a, "ns", &ledger);
+        let rows = vec![row("a", "x"), row("b", "y")];
+        record_sent(d.as_ref(), &rows);
+        let held_before = metrics_snapshot()["rows_held"].as_u64().unwrap();
+        let (owed, _) = split_owed(d.as_ref(), rows, |r| r.clone());
+        assert!(owed.is_empty());
+        // Other tests may count concurrently: the counter only grows.
+        assert!(metrics_snapshot()["rows_held"].as_u64().unwrap() >= held_before + 2);
     }
 
     #[test]

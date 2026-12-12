@@ -30,6 +30,10 @@ pub async fn handle_bus_metrics(bus: Arc<ThalamicBus>) -> String {
             "recall".to_string(),
             crate::recall_metrics::recall_snapshot(),
         );
+        obj.insert(
+            "send_once".to_string(),
+            crate::context::send_once::metrics_snapshot(),
+        );
     } else {
         tracing::warn!("bus.metrics() did not serialize to a JSON object");
     }

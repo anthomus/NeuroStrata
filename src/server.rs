@@ -7328,6 +7328,10 @@ async fn get_snapshot_reading_delivered(
     let namespace = namespace.as_str();
     let session_id =
         crate::task::caller_session_id(arguments.get("session_id").and_then(|v| v.as_str()));
+    // The epoch is taken when the request begins: a clear or compact during
+    // the reads below ends it, so this reply records nothing in the new one.
+    let delivery =
+        crate::context::send_once::delivery_from_route_args(&arguments, namespace, delivered);
 
     // project_root: prefer explicit arg, fall back to cached registry value.
     let project_root_arg = arguments
@@ -8076,8 +8080,6 @@ async fn get_snapshot_reading_delivered(
             crate::rdf::provenance::decorate_content(&r.payload.content, &r.payload.metadata),
         )
     };
-    let delivery =
-        crate::context::send_once::delivery_from_route_args(&arguments, namespace, delivered);
     let (owed_rows, held_ids) =
         crate::context::send_once::split_owed(delivery.as_ref(), all_memories.clone(), presented);
     let sent_rows: Vec<(String, String)> = owed_rows.iter().map(presented).collect();
@@ -29501,6 +29503,16 @@ mod tests {
         store
     }
 
+    /// Every seeded hot memory is in `text` whole.
+    fn assert_every_hot_memory(text: &str) {
+        for i in 0..5 {
+            assert!(
+                text.contains(&format!("hot memory text number {i}")),
+                "{text}"
+            );
+        }
+    }
+
     async fn snapshot_for(
         store: &Arc<dyn VectorStore>,
         ledger: &crate::context::delivered::DeliveredLedger,
@@ -29545,7 +29557,7 @@ mod tests {
             crate::context::delivered::EpochStart::Compact,
         );
         let third = snapshot_for(&store, &ledger, who).await;
-        assert!(third.contains("hot memory text number 4"), "{third}");
+        assert_every_hot_memory(&third);
         assert!(!third.contains("Already in this context"), "{third}");
     }
 
@@ -29578,7 +29590,7 @@ mod tests {
         let ledger = crate::context::delivered::DeliveredLedger::default();
         for _ in 0..2 {
             let text = snapshot_for(&store, &ledger, serde_json::json!({})).await;
-            assert!(text.contains("hot memory text number 0"), "{text}");
+            assert_every_hot_memory(&text);
             assert!(!text.contains("Already in this context"), "{text}");
         }
     }
@@ -29590,12 +29602,12 @@ mod tests {
         let stateless = serde_json::json!({ "session_id": "s1", "stateless": true });
         for _ in 0..2 {
             let text = snapshot_for(&store, &ledger, stateless.clone()).await;
-            assert!(text.contains("hot memory text number 0"), "{text}");
+            assert_every_hot_memory(&text);
             assert!(!text.contains("Already in this context"), "{text}");
         }
         // Nothing was recorded, so a stateful call still gets everything.
         let text = snapshot_for(&store, &ledger, serde_json::json!({ "session_id": "s1" })).await;
-        assert!(text.contains("hot memory text number 0"), "{text}");
+        assert_every_hot_memory(&text);
     }
 
     #[tokio::test]
