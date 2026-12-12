@@ -57,6 +57,15 @@ function writeCodexWorkingSetParent(root, goldenRule = 'claim before editing') {
   )
 }
 
+/** Changes the stored rule in place, keeping the rest of the session file
+ *  (its per-context rule delivery state too), as a claim refresh does. */
+function setStoredRule(root, rule) {
+  const file = join(root, '.NeuroStrata', 'active_session.json')
+  const session = JSON.parse(readFileSync(file, 'utf8'))
+  session.golden_rules = [rule]
+  writeFileSync(file, JSON.stringify(session))
+}
+
 function runCodexReply(event, root) {
   const env = { ...process.env }
   delete env.NEUROSTRATA_NAMESPACE
@@ -637,8 +646,8 @@ test('working-set GC PostToolUse records context without unsupported fields', ()
   }
 })
 
-test('Golden Rules go out once per session start, not on every tool call', () => {
-  const root = canonicalTempDir('ns-codex-gr-once-')
+test('with no daemon every hook carries the frame rules', () => {
+  const root = canonicalTempDir('ns-codex-gr-down-')
   try {
     writeCodexWorkingSetParent(root, 'claim before editing')
     const session = () =>
@@ -650,54 +659,6 @@ test('Golden Rules go out once per session start, not on every tool call', () =>
         },
         root
       ).reply
-    const touch = (id, file) =>
-      runCodexReply(
-        {
-          hook_event_name: 'PostToolUse',
-          session_id: 'ses-codex-gc',
-          tool_name: 'Read',
-          tool_use_id: id,
-          tool_input: { file_path: file },
-          tool_response: 'ok',
-          cwd: root
-        },
-        root
-      ).reply
-    assert.match(
-      session().hookSpecificOutput.additionalContext,
-      /claim before editing/
-    )
-    for (const r of [touch('t1', 'src/a.ts'), touch('t2', 'src/b.ts')]) {
-      const ctx = r.hookSpecificOutput.additionalContext ?? ''
-      assert.ok(!ctx.includes('claim before editing'))
-    }
-    assert.match(
-      session().hookSpecificOutput.additionalContext,
-      /claim before editing/
-    )
-    writeCodexWorkingSetParent(root, 'changed codex rule')
-    assert.match(
-      touch('t3', 'src/c.ts').hookSpecificOutput.additionalContext,
-      /changed codex rule/
-    )
-  } finally {
-    resetModuleState()
-    rmSync(root, { recursive: true, force: true })
-  }
-})
-
-test('a Codex subagent gets a changed rule and the main agent still gets it', () => {
-  const root = canonicalTempDir('ns-codex-gr-sub-')
-  try {
-    writeCodexWorkingSetParent(root, 'claim before editing')
-    runCodexReply(
-      {
-        hook_event_name: 'SessionStart',
-        session_id: 'ses-codex-gc',
-        cwd: root
-      },
-      root
-    )
     // Codex 0.170 sends a spawned agent's hooks with the parent session id
     // plus agent_id (seen in a live run).
     const touch = (id, file, extra = {}) =>
@@ -714,16 +675,23 @@ test('a Codex subagent gets a changed rule and the main agent still gets it', ()
         },
         root
       ).reply
-    writeCodexWorkingSetParent(root, 'subagent-visible rule')
-    const sub = touch('s1', 'src/s.ts', { agent_id: 'agent-1' })
     assert.match(
-      sub.hookSpecificOutput.additionalContext,
-      /subagent-visible rule/
+      session().hookSpecificOutput.additionalContext,
+      /claim before editing/
     )
-    const main = touch('m1', 'src/m.ts')
+    // A duplicate on each hook while the daemon is away; never a missing rule.
+    for (const r of [touch('t1', 'src/a.ts'), touch('t2', 'src/b.ts')])
+      assert.match(r.hookSpecificOutput.additionalContext, /claim before editing/)
+    setStoredRule(root, 'changed codex rule')
     assert.match(
-      main.hookSpecificOutput.additionalContext,
-      /subagent-visible rule/
+      touch('t3', 'src/c.ts').hookSpecificOutput.additionalContext,
+      /changed codex rule/
+    )
+    // A subagent has no start frame: it gets them too.
+    assert.match(
+      touch('s1', 'src/s.ts', { agent_id: 'agent-1' }).hookSpecificOutput
+        .additionalContext,
+      /changed codex rule/
     )
   } finally {
     resetModuleState()
@@ -762,9 +730,12 @@ test('working-set GC SessionStart UserPromptSubmit and Stop emit native shapes',
       },
       root
     ).reply
-    assert.equal(repeat.hookSpecificOutput.additionalContext, undefined)
+    // No daemon to ask: the whole frame, rules included, on every hook.
+    const again = repeat.hookSpecificOutput.additionalContext
+    assert.match(again, /claim before editing/)
+    assert.match(again, /task:task-codex-gc/)
 
-    writeCodexWorkingSetParent(root, 'changed codex rule')
+    setStoredRule(root, 'changed codex rule')
     const prompt = runCodexReply(
       {
         hook_event_name: 'UserPromptSubmit',
@@ -977,3 +948,5 @@ test('hook runner replies in the shape of the failing event (#400)', async () =>
     rmSync(base, { recursive: true, force: true })
   }
 })
+
+const codexReply = (event, root) => runCodexReply(event, root).reply

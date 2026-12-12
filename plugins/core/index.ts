@@ -2025,6 +2025,29 @@ export function addSessionWorktree(
   return true
 }
 
+/** Calls whose replies leave out what the session already holds. */
+const DELIVERY_SCOPED_TOOLS = [
+  'neurostrata_task_claim',
+  'neurostrata_task_create',
+  'neurostrata_task_get',
+  'neurostrata_get_snapshot'
+]
+
+/** Marks such a call stateless, so its reply comes back whole: for a harness
+ *  that cannot tell a subagent's call from its parent's. */
+export function withoutDeliveryScope(
+  toolName: string,
+  args: Record<string, unknown>
+): boolean {
+  if (args === null || typeof args !== 'object' || Array.isArray(args))
+    return false
+  if (!DELIVERY_SCOPED_TOOLS.includes(canonicalToolName(toolName)))
+    return false
+  if (args.stateless === true) return false
+  args.stateless = true
+  return true
+}
+
 /**
  * Stamp the harness's own session id on every task-scoped call and graph-first
  * lookup (#433 point 2). A claim records the id, an update carries it even when
@@ -2364,10 +2387,16 @@ export interface SessionEventBody {
   occurred_at?: string
   /** Only the daemon's recall epoch starts over; nothing else is applied. */
   recall_only?: boolean
+  /** A subagent of `session_id` whose own context was reset (an OpenCode
+   *  child session's compaction): only its scope starts over. */
+  agent_id?: string
 }
 
 /** A hook must finish within the harness budget even when the daemon hangs. */
 export const SESSION_EVENT_TIMEOUT_MS = 1500
+export const OWED_RULES_TIMEOUT_MS = 5000
+/** Claude Code replaces hook text over this with a 2,000-character preview. */
+export const HOOK_TEXT_MAX_CHARS = 10000
 /** Reports kept for a retry, oldest dropped first. */
 export const SESSION_EVENT_PENDING_MAX = 10
 /** A report older than this no longer describes the session; it is dropped. */
@@ -2378,15 +2407,20 @@ export const SESSION_EVENT_PENDING_TTL_MS = 10 * 60 * 1000
  *  far-future stamp is not live, occupies no slot, and never pairs. */
 export const SESSION_EVENT_FUTURE_SKEW_MS = 60 * 1000
 
-/** The lifecycle route beside the MCP endpoint: its trailing `/mcp` replaced. */
-export function sessionEventEndpoint(endpoint: string): string {
+/** A daemon route beside the MCP endpoint: its trailing `/mcp` replaced. */
+function daemonRouteEndpoint(endpoint: string, route: string): string {
   // A loop, not /\/+$/: that regex backtracks quadratically on many slashes.
   let end = endpoint.length
   while (end > 0 && endpoint[end - 1] === '/') end--
   const base = endpoint.slice(0, end)
   return base.endsWith('/mcp')
-    ? `${base.slice(0, -'/mcp'.length)}/session/event`
-    : `${base}/session/event`
+    ? `${base.slice(0, -'/mcp'.length)}${route}`
+    : `${base}${route}`
+}
+
+/** The lifecycle route beside the MCP endpoint. */
+export function sessionEventEndpoint(endpoint: string): string {
+  return daemonRouteEndpoint(endpoint, '/session/event')
 }
 
 /**
@@ -2411,6 +2445,8 @@ export interface SessionEventResult {
   ok: boolean
   status: number
   handoffs?: SessionHandoff[]
+  /** The rules block the start owes; absent from an older daemon. */
+  rules_block?: string
 }
 
 /**
@@ -2445,6 +2481,37 @@ function rememberStartHandoffs(
   if (body.kind !== 'start' || !result.ok) return
   const text = renderHandoffs(result.handoffs)
   if (text) startHandoffsToShow.set(body.session_id, text)
+}
+
+/** The block a start reply owed ('' when none), by session id, for the
+ *  start frame the same runner process builds next. */
+const startRulesToShow = new Map<string, string>()
+
+/** The block a replayed start report was answered with, by session id. The
+ *  daemon counted those rules delivered when it answered, and the start frame
+ *  had already gone out, so the next hook that reaches the daemon shows it. */
+const replayedStartRules = new Map<string, string>()
+
+function rememberReplayedStartRules(
+  body: SessionEventBody,
+  result: SessionEventResult
+): void {
+  if (body.kind !== 'start' || !result.ok) return
+  if (typeof result.rules_block === 'string' && result.rules_block !== '')
+    replayedStartRules.set(body.session_id, result.rules_block)
+}
+
+function takeReplayedStartRules(sessionId: string): string {
+  const rules = replayedStartRules.get(sessionId) ?? ''
+  replayedStartRules.delete(sessionId)
+  return rules
+}
+
+function takeStartRules(sessionId: string | undefined): string | undefined {
+  if (!sessionId) return undefined
+  const rules = startRulesToShow.get(sessionId)
+  startRulesToShow.delete(sessionId)
+  return rules
 }
 
 /** The handoffs a session has not been shown yet, given once. */
@@ -2773,6 +2840,45 @@ export class NeuroStrataMCPClient {
     return this.pendingRoot !== null || this.reportsInFlight > 0
   }
 
+  /** The rules block this context is owed (`POST /context/owed`); null with
+   *  no answer, or while a lifecycle report may not have reached the daemon. */
+  async postOwedRules(body: {
+    namespace: string
+    session_id: string
+    agent_id?: string
+    budget_chars?: number
+  }): Promise<string | null> {
+    if (await this.recallEpochUnsure().catch(() => true)) return null
+    const reply = await this.postDaemonRoute('/context/owed', body)
+    return typeof reply?.rules_block === 'string' ? reply.rules_block : null
+  }
+
+  /** A daemon route's JSON reply, or null. Never throws. */
+  private async postDaemonRoute(
+    route: string,
+    body: unknown
+  ): Promise<Record<string, unknown> | null> {
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), OWED_RULES_TIMEOUT_MS)
+    try {
+      const response = await fetch(daemonRouteEndpoint(this.endpoint, route), {
+        method: 'POST',
+        headers: buildHeaders(this.token),
+        body: JSON.stringify(body),
+        signal: controller.signal
+      })
+      if (!response.ok) return null
+      const reply = await response.json()
+      return reply !== null && typeof reply === 'object' && !Array.isArray(reply)
+        ? (reply as Record<string, unknown>)
+        : null
+    } catch {
+      return null
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+
   private async postSessionEventOnce(
     body: SessionEventBody
   ): Promise<SessionEventResult> {
@@ -2787,24 +2893,31 @@ export class NeuroStrataMCPClient {
       })
       let accepted = false
       let handoffs: SessionHandoff[] | undefined
+      let rules: string | undefined
       if (response.ok) {
         try {
           const reply = (await response.json()) as {
             ok?: unknown
             handoffs?: unknown
+            rules_block?: unknown
           }
           accepted = reply?.ok === true
           if (Array.isArray(reply?.handoffs))
             handoffs = reply.handoffs.filter(
               (h): h is SessionHandoff => typeof h === 'object' && h !== null
             )
+          if (accepted && typeof reply?.rules_block === 'string')
+            rules = reply.rules_block
         } catch {
           accepted = false
         }
       }
-      return handoffs
-        ? { ok: accepted, status: response.status, handoffs }
-        : { ok: accepted, status: response.status }
+      return {
+        ok: accepted,
+        status: response.status,
+        ...(handoffs ? { handoffs } : {}),
+        ...(rules === undefined ? {} : { rules_block: rules })
+      }
     } catch {
       return { ok: false, status: 0 }
     } finally {
@@ -2876,6 +2989,7 @@ export class NeuroStrataMCPClient {
       }
       dropPendingSessionEvent(projectRoot, e.id, now)
       rememberStartHandoffs(e.body, result)
+      rememberReplayedStartRules(e.body, result)
     }
     return true
   }
@@ -5428,6 +5542,12 @@ function wsHandoffLine(activeSession: Record<string, unknown>): string {
   return `[NeuroStrata Handoff] ${wsTruncateEscapedToken(wsEscapeFrameToken(note), WORKING_SET_SUMMARY_MAX_BYTES)}\n`
 }
 
+/** `frame` with the daemon's rules block before its working set. */
+function withRulesBlock(frame: string, block: string): string {
+  const at = frame.indexOf('[NeuroStrata Working Set]\n')
+  return at < 0 || block === '' ? frame : frame.slice(0, at) + block + frame.slice(at)
+}
+
 /** Render one bounded, marker-safe frame; state nodes are never demoted here. */
 export function renderWorkingSetFrame(
   state: WorkingSetState,
@@ -5620,10 +5740,8 @@ export function renderWorkingSetFrame(
       const manifest = `[NeuroStrata Golden Rule Manifest] count=${golden.length} | ids_sha256=${idsHash} | expand:neurostrata_get_snapshot\n`
       goldenLines.push(manifest)
       goldenMarkLines.push(manifest)
-      // Rules the frame could not hold still arrive: each call renders the
-      // window after the last one. rule_window_seq advances once per tool
-      // cycle in runWorkingSetToolCycle (tool cycles are not turns, so
-      // turn_seq alone would stall), keeping the renderer pure.
+      // Rules the frame could not hold still arrive: the window moves with
+      // turn_seq and rule_window_seq (advanceRuleWindow, no daemon answer).
       // workingLines is provably empty in this branch: only the two arms
       // above push to it, and neither ran. Do not charge it here.
       const availableBytes =
@@ -6774,11 +6892,8 @@ export async function runWorkingSetToolCycle(input: {
   }
   const state = await loadWorkingSet(scope)
   const parent = wsActiveParent(scope)
-  // Tool cycles are not turns, so they leave turn_seq (the TTL clock) alone;
-  // the deferred-rule window still advances on every call.
-  if (!input.advanceTurn)
-    state.rule_window_seq =
-      state.rule_window_seq === U32_MAX ? 0 : state.rule_window_seq + 1
+  // Tool cycles leave turn_seq (the TTL clock) and the rule window alone: a
+  // rotating window would mark every cycle changed (see advanceRuleWindow).
   const final = wsFinalize(state, scope, parent)
   const changed = input.advanceTurn
     ? final.fingerprint !== beforeFingerprint &&
@@ -6801,18 +6916,9 @@ export async function runWorkingSetToolCycle(input: {
 }
 
 /**
- * Decide what a hook appends for the working-set frame. Golden Rule text is
- * sent whole at session start and again only when the rule lines themselves
- * change; every other changed frame omits the rules section.
- *
- * A subagent shares its parent's session id, so it must never take the only
- * copy of a changed rule: with `subagent` it gets the full frame on a changed
- * cycle or at its own session start, records nothing, and gets '' otherwise.
- * Rules not yet marked sent go out on the main agent's next call, changed
- * cycle or not.
- *
- * It never throws: a Stop hook that fails blocks the turn end, so any error
- * falls back to the cycle's own frame, rules included.
+ * A hook's whole text: the frame with the daemon's rules block, then
+ * `options.append`. With no daemon answer, the whole frame with its own
+ * rules. Never throws: a failed Stop hook blocks the turn end.
  */
 export async function workingSetInjection(
   scope: WorkingSetScope,
@@ -6822,14 +6928,43 @@ export async function workingSetInjection(
     fingerprint?: string
     goldenFingerprint?: string
   },
-  options?: { sessionStart?: boolean; subagent?: boolean }
+  options?: {
+    sessionStart?: boolean
+    subagent?: boolean
+    agentId?: string
+    append?: string
+  }
 ): Promise<string> {
   try {
-    return await workingSetInjectionInner(scope, cycle, options)
+    const text = await workingSetInjectionInner(scope, cycle, options)
+    return joinHookText(text, options?.append)
   } catch {
     const send = cycle.changed || !!options?.sessionStart
-    return send && typeof cycle.frame === 'string' ? cycle.frame : ''
+    const frame = send && typeof cycle.frame === 'string' ? cycle.frame : ''
+    return joinHookText(frame, options?.append)
   }
+}
+
+/** After a hook sent a manifest frame's own rules, moves the window on so
+ *  every rule shows in turn while the daemon is away. */
+async function advanceRuleWindow(
+  scope: WorkingSetScope,
+  frame: string
+): Promise<void> {
+  if (!frame.includes('[NeuroStrata Golden Rule Manifest]')) return
+  try {
+    const state = await loadWorkingSet(scope)
+    state.rule_window_seq =
+      state.rule_window_seq === U32_MAX ? 0 : state.rule_window_seq + 1
+    await persistWorkingSet(scope, state)
+  } catch {
+    // The next hook shows the same window again.
+  }
+}
+
+function joinHookText(text: string, append?: string): string {
+  if (typeof append !== 'string' || append === '') return text
+  return text ? `${text}\n${append}` : append
 }
 
 async function workingSetInjectionInner(
@@ -6840,44 +6975,54 @@ async function workingSetInjectionInner(
     fingerprint?: string
     goldenFingerprint?: string
   },
-  options?: { sessionStart?: boolean; subagent?: boolean }
+  options?: {
+    sessionStart?: boolean
+    subagent?: boolean
+    agentId?: string
+    append?: string
+  }
 ): Promise<string> {
   const active = wsScope(scope)
   if (!active) return ''
   const subagent = !!options?.subagent
   const sessionStart = !!options?.sessionStart
-  if (subagent && !sessionStart && !cycle.changed) return ''
   const state = await loadWorkingSet(active)
   const parent = wsActiveParent(active)
-  const full = renderWorkingSetFrame(state, parent)
-  // Send the cycle's own frame only with the rules fingerprint of that very
-  // text, so what is marked sent is always what was sent.
   const useCycle =
     typeof cycle.frame === 'string' &&
     cycle.frame !== '' &&
     typeof cycle.fingerprint === 'string' &&
     typeof cycle.goldenFingerprint === 'string'
-  const fullText = useCycle ? cycle.frame! : full.text
-  const fullFingerprint = useCycle ? cycle.fingerprint! : full.fingerprint
-  const golden = useCycle ? cycle.goldenFingerprint! : full.goldenFingerprint
-  // A subagent's cycle can take the frame change that carried a new rule; the
-  // main agent still owes that rule, so an unchanged cycle sends it then.
-  if (
-    !sessionStart &&
-    !cycle.changed &&
-    (golden === state.golden_injected_fingerprint || golden === wsSha(''))
-  )
-    return ''
-  if (subagent) return fullText
-  if (!sessionStart && golden === state.golden_injected_fingerprint)
-    return renderWorkingSetFrame(state, parent, { omitGoldenRules: true }).text
-  await persistInjectionMarks(
-    active,
-    golden,
-    sessionStart ? fullFingerprint : null,
-    state
-  )
-  return fullText
+  const full = useCycle ? null : renderWorkingSetFrame(state, parent)
+  const fullText = useCycle ? cycle.frame! : full!.text
+  const fullFingerprint = useCycle ? cycle.fingerprint! : full!.fingerprint
+  const bareFrame = () =>
+    renderWorkingSetFrame(state, parent, { omitGoldenRules: true }).text
+  const ownRules = async () => {
+    await advanceRuleWindow(active, fullText)
+    return fullText
+  }
+  if (sessionStart) {
+    const owed = takeStartRules(active.sessionId)
+    if (!subagent) await persistInjectionMarks(active, fullFingerprint, state)
+    if (owed === undefined) return ownRules()
+    return withRulesBlock(bareFrame(), owed)
+  }
+  const bare = cycle.changed ? bareFrame() : ''
+  const append = joinHookText('', options?.append)
+  const room = HOOK_TEXT_MAX_CHARS - bare.length - (append ? append.length + 1 : 0)
+  const answer = mcpClient
+    ? await mcpClient.postOwedRules({
+        namespace: active.namespace,
+        session_id: active.sessionId,
+        ...(options?.agentId ? { agent_id: options.agentId } : {}),
+        budget_chars: Math.max(0, room)
+      })
+    : null
+  if (answer === null) return ownRules()
+  const replayed = takeReplayedStartRules(active.sessionId)
+  const owedNow = replayed ? joinHookText(replayed, answer) : answer
+  return cycle.changed ? withRulesBlock(bare, owedNow) : owedNow
 }
 
 /**
@@ -6886,8 +7031,7 @@ async function workingSetInjectionInner(
  */
 async function persistInjectionMarks(
   scope: WorkingSetScope,
-  golden: string,
-  last: string | null,
+  last: string,
   fallback: WorkingSetState
 ): Promise<void> {
   const active = wsScope(scope)
@@ -6905,8 +7049,9 @@ async function persistInjectionMarks(
       const next = wsValidateState(
         {
           ...base,
-          golden_injected_fingerprint: golden,
-          ...(last === null ? {} : { last_injected_fingerprint: last })
+          // Unused since the daemon owns delivery; kept in the schema.
+          golden_injected_fingerprint: wsEmptyFingerprint(),
+          last_injected_fingerprint: last
         },
         active
       )
@@ -7718,12 +7863,15 @@ export async function prefetchMemoriesForFiles(
   // session no lifecycle report can reset, the call is stateless:
   // everything is sent, nothing is recorded.
   const unsure = await mcpClient.recallEpochUnsure?.().catch(() => true)
-  const sessionId =
-    unsure || opts?.stateless ? undefined : opts?.sessionId || undefined
+  // An OpenCode child session is keyed as its top session's subagent.
+  const caller = opts?.sessionId
+    ? callerSession(opts.sessionId, opts.agentId || undefined)
+    : undefined
+  const sessionId = unsure || opts?.stateless ? undefined : caller?.sessionId
   const session: TouchSession = sessionId
     ? {
         session_id: sessionId,
-        ...(opts?.agentId ? { agent_id: opts.agentId } : {})
+        ...(caller?.agentId ? { agent_id: caller.agentId } : {})
       }
     : {}
   // The caller's worktree, so the daemon reads that checkout's generation
@@ -7732,8 +7880,12 @@ export async function prefetchMemoriesForFiles(
   // A stateless call still names the host session, so the lookup credits
   // its claimed task; the daemon neither reads nor records its ledger.
   const creditOnly =
-    !sessionId && opts?.sessionId
-      ? { session_id: opts.sessionId, stateless: true }
+    !sessionId && caller
+      ? {
+          session_id: caller.sessionId,
+          ...(caller.agentId ? { agent_id: caller.agentId } : {}),
+          stateless: true
+        }
       : {}
   const call = {
     namespace,
@@ -8218,7 +8370,8 @@ export async function resolveActiveTaskFromDaemon(
     const text = await mcpClient.callTool('neurostrata_task_list', {
       namespace,
       status: 'in_progress',
-      ...(withPromptInjection ? {} : { include_prompt_injection: false })
+      // The daemon builds the block only when asked.
+      include_prompt_injection: withPromptInjection
     })
     let body: Record<string, unknown> = {}
     try {
@@ -9912,11 +10065,13 @@ export async function handleHookEvent(
     // task_claim / get_snapshot get the session's project folder as
     // `worktree`; the allow below carries the changed input.
     addSessionWorktree(toolNameRaw, toolInput, effectiveProjectRoot(config))
+    // The same agent id every spelling the file-touch scope reads: a runner
+    // that sends `agentId` must not look like its parent's own call.
     stampHarnessSessionId(
       toolNameRaw,
       toolInput,
       eventSessionId,
-      asString(event.agent_id)
+      touchSession.agentId
     )
     // Track native task mutation tools (claim/update/complete) for state bookkeeping.
     trackNativeTaskToolCall(
@@ -10401,6 +10556,10 @@ export async function writeSessionHandoff(
         folder: root,
         at: Date.now()
       })
+    if (kind === 'end') {
+      startRulesToShow.delete(body.session_id)
+      replayedStartRules.delete(body.session_id)
+    }
     const transcript = asString(event.transcript_path ?? event.transcriptPath)
     const excerpt = lastAssistantExcerpt(transcript)
     if (excerpt) body.excerpt = excerpt
@@ -10442,6 +10601,8 @@ export async function reportSessionStart(
         at: Date.now()
       })
     const result = await mcpClient.sendSessionEvent(body, root)
+    if (result.ok && result.rules_block !== undefined)
+      startRulesToShow.set(body.session_id, result.rules_block)
     // The Claude pairing is kept until the daemon took the start, so a retry
     // still finds it.
     if (replaced && result.ok && replaced.map === 'ending_sessions')
@@ -10508,15 +10669,23 @@ export function openCodeSessionReport(
         ? { ...base, kind: 'compact', reason }
         : { ...base, kind: 'compact' }
       // Not ours (a child, another folder, or a location-less event for a
-      // session never seen here): only its recall epoch starts over, since
-      // its file touches were recorded under its own id.
+      // session never seen here): only its recall epoch starts over, for a
+      // child here as its top session's subagent ([callerSession]).
       if (
         elsewhere ||
         notOurs.has(session) ||
         (!where && !openCodeSessionsHere.has(session))
       ) {
         notOurs.add(session)
-        return { ...report, recall_only: true }
+        const caller = callerSession(session)
+        return !elsewhere && caller.agentId
+          ? {
+              ...report,
+              session_id: caller.sessionId,
+              agent_id: caller.agentId,
+              recall_only: true
+            }
+          : { ...report, recall_only: true }
       }
       openCodeSessionsHere.add(session)
       return report
@@ -10567,8 +10736,10 @@ export async function watchOpenCodeSessions(
       sending = sending
         .then(async () => {
           const result = await client.sendSessionEvent(body, folder)
-          // After a compaction or an end the handoffs are history.
-          if (body.kind !== 'start') startHandoffsToShow.delete(body.session_id)
+          // After a compaction or an end the handoffs are history; a
+          // subagent's compaction leaves its top session's alone.
+          if (body.kind !== 'start' && !body.agent_id)
+            startHandoffsToShow.delete(body.session_id)
           rememberStartHandoffs(body, result)
         })
         .catch((err) => {
