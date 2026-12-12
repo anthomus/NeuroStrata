@@ -1787,12 +1787,10 @@ pub struct LadybugStore {
     ///
     /// Taking a turn here converts a random failure into a short wait. Writes
     /// are milliseconds now that checkpointing has left the request path, and
-    /// the caller's deadline covers the wait as well as the write. The
-    /// checkpoint deliberately does NOT take this lock: it waits for
-    /// transactions to drain, so holding writers out for its duration would
-    /// recreate the stall it was moved out of the request path to avoid.
+    /// the caller's deadline covers the wait as well as the write.
     ///
-    /// Writers take the write side and exclude everyone; readers take the
+    /// Writers and checkpoints take the write side and exclude everyone, so a
+    /// checkpoint never runs beside a read or a write; readers take the
     /// read side and share it with other readers, never with a writer (see
     /// `read_with_turn_within`). tokio's RwLock is fair, so a queued writer
     /// is not starved by a stream of readers.
@@ -1801,6 +1799,9 @@ pub struct LadybugStore {
     /// [`MAX_CONCURRENT_READS`]). Shared by every handle on one database,
     /// like `store_turn`, because the buffer pool belongs to the database.
     read_permits: Arc<tokio::sync::Semaphore>,
+    /// Which reads overlapped (see [`ReadOverlap`]). Shared by every handle
+    /// on one database, like `read_permits`.
+    read_overlap: Arc<ReadOverlap>,
     /// Monotonic count of writes dispatched on this database, shared by every
     /// handle opened on the same file (it lives beside `store_turn`). The
     /// row-identity audit samples it around its keyset walk: a balanced
@@ -2125,6 +2126,7 @@ fn read_store_state_for_path(path: &std::path::Path) -> crate::model_choice::Sto
 struct DbAliasState {
     store_turn: Arc<tokio::sync::RwLock<()>>,
     read_permits: Arc<tokio::sync::Semaphore>,
+    read_overlap: Arc<ReadOverlap>,
     /// Bumped by every write turn on this database, so an observer (the
     /// row-identity audit) can witness writes that leave row counts
     /// unchanged. Shared across this process's handles exactly like
@@ -2147,6 +2149,7 @@ fn db_alias_state(path: &std::path::Path) -> Arc<DbAliasState> {
             Arc::new(DbAliasState {
                 store_turn: Arc::new(tokio::sync::RwLock::new(())),
                 read_permits: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_READS)),
+                read_overlap: Arc::new(ReadOverlap::default()),
                 write_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             })
         })
@@ -2920,13 +2923,28 @@ fn estimate_action_write_bytes(
     })
 }
 
+/// The text of an error that says the engine ran out of buffer pool, or `None`
+/// for any other error. The whole chain is checked: a caller's `.context(..)`
+/// hides the engine's message from `to_string()`, so the matching cause is
+/// then appended to the outer text.
+fn pool_full_text(e: &anyhow::Error) -> Option<String> {
+    const POOL_FULL: &str = "buffer pool is full";
+    let outer = e.to_string();
+    if outer.contains(POOL_FULL) {
+        return Some(outer);
+    }
+    e.chain()
+        .map(ToString::to_string)
+        .find(|cause| cause.contains(POOL_FULL))
+        .map(|cause| format!("{outer}: {cause}"))
+}
+
 /// An engine error that says the buffer pool was too small, with what to do
 /// about it. Any other error passes through unchanged.
 fn explain_engine_error(e: anyhow::Error) -> anyhow::Error {
-    let text = e.to_string();
-    if !text.contains("buffer pool is full") {
+    let Some(text) = pool_full_text(&e) else {
         return e;
-    }
+    };
     let bytes = BUFFER_POOL_BYTES_IN_USE.load(std::sync::atomic::Ordering::Relaxed);
     let in_use = if bytes == 0 {
         "engine-sized".to_string()
@@ -3034,11 +3052,10 @@ fn stop_checkpoints_after_pool_failure(
     err: &anyhow::Error,
     explicit: bool,
 ) {
-    let text = err.to_string();
-    if !text.contains("buffer pool is full")
-        || !(explicit || text.contains("post-commit checkpoint failed"))
-        || !latch.engage(explicit)
-    {
+    let Some(text) = pool_full_text(err) else {
+        return;
+    };
+    if !(explicit || text.contains("post-commit checkpoint failed")) || !latch.engage(explicit) {
         return;
     }
     if let Err(e) = conn.query("CALL auto_checkpoint=false") {
@@ -3094,8 +3111,8 @@ enum CheckpointRun {
 }
 
 /// Our CHECKPOINT, skipped once checkpoints are stopped and stopping them on
-/// a buffer-pool failure. Runs under the connection lock, so a write that
-/// stopped them while this waited is seen.
+/// a buffer-pool failure. Every caller holds the write side of `store_turn`,
+/// so a write that stopped them while this waited is seen.
 fn guarded_checkpoint(conn: &Connection, latch: &CheckpointLatch) -> CheckpointRun {
     let was_stopped = latch.is_stopped();
     if was_stopped && !latch.take_probe() {
@@ -6973,6 +6990,7 @@ impl LadybugStore {
             checkpoints,
             store_turn: Arc::clone(&alias_state.store_turn),
             read_permits: Arc::clone(&alias_state.read_permits),
+            read_overlap: Arc::clone(&alias_state.read_overlap),
             write_generation: Arc::clone(&alias_state.write_generation),
             schema_ready: std::sync::atomic::AtomicBool::new(false),
             ontology: Arc::new(arc_swap::ArcSwap::from_pointee(
@@ -8523,9 +8541,10 @@ impl LadybugStore {
             }
 
             // The turn orders our own writers and the file lock orders every
-            // other handle that honours the cap. A background checkpoint can
-            // still collide at the engine, so wait and retry rather than
-            // handing the caller a failure it can do nothing about.
+            // other handle that honours the cap. A write transaction opened
+            // outside the turn can still collide at the engine, so wait and
+            // retry rather than handing the caller a failure it can do
+            // nothing about.
             let mut attempt = 0;
             loop {
                 let (returned, result) = Self::write_owning_turn(
@@ -8697,6 +8716,7 @@ impl LadybugStore {
     {
         let db = self.db.clone();
         let latch = self.checkpoints.clone();
+        let read_overlap = Arc::clone(&self.read_overlap);
         // Reads share the turn, writes exclude it. Commit 76be834a made every
         // read take the turn across the engine call because lbug 0.20.4
         // segfaulted in DictionaryColumn::scan / BufferManager::optimisticRead
@@ -8728,6 +8748,7 @@ impl LadybugStore {
             if let Err(e) = crate::crash::install_alt_stack() {
                 tracing::warn!("install_alt_stack failed: {e}");
             }
+            let running = RunningRead::start(read_overlap);
             let outcome = (|| -> Result<T> {
                 let conn = Connection::new(&db)?;
                 let result = f(&conn);
@@ -8736,7 +8757,7 @@ impl LadybugStore {
                 }
                 result
             })()
-            .map_err(|e| read_pool_full_as_busy(what, budget, explain_engine_error(e)));
+            .map_err(|e| read_pool_full_as_busy(what, budget, &running, explain_engine_error(e)));
             // Counted here rather than after the await: the await is what a
             // deadline drops, and the whole question is whether the work
             // outlives the caller that stopped waiting for it.
@@ -8745,6 +8766,39 @@ impl LadybugStore {
         })
         .await
         .map_err(|e| anyhow::anyhow!("the database thread did not finish: {}", e))?
+    }
+
+    /// Runs our CHECKPOINT with the store to itself: it holds the write side
+    /// of the turn inside the blocking task, so no read or write of this
+    /// process runs beside it. It waits for the turn no longer than a read
+    /// does, so a checkpoint never holds up reads queued behind it for long;
+    /// the periodic caller tries again later.
+    async fn checkpoint_holding_the_turn(&self) -> Result<CheckpointRun> {
+        let turn = match self
+            .acquire_write_turn_within("checkpointing the database", READ_TURN_BUDGET)
+            .await
+        {
+            Ok(turn) => turn,
+            Err(err) => {
+                if is_store_busy(&err) {
+                    READ_TURNS_BUSY.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                return Err(err);
+            }
+        };
+        let latch = self.checkpoints.clone();
+        // No dirty mark and no cap guard: a checkpoint is not a write that a
+        // later checkpoint must flush, and it must run on a full store.
+        let (_turn, run) = Self::write_owning_turn(
+            self.db.clone(),
+            latch.clone(),
+            None,
+            turn,
+            None,
+            move |conn| Ok(guarded_checkpoint(conn, &latch)),
+        )
+        .await?;
+        run
     }
 
     /// Runs one piece of database work on a blocking thread.
@@ -21671,10 +21725,7 @@ impl VectorStore for LadybugStore {
         // The duration and success of every real checkpoint is recorded so
         // `compute_storage_status` reports actual hygiene, not constants.
         let started = std::time::Instant::now();
-        let latch = self.checkpoints.clone();
-        let run = self
-            .with_conn(move |conn| Ok(guarded_checkpoint(conn, &latch)))
-            .await;
+        let run = self.checkpoint_holding_the_turn().await;
         let outcome = match run {
             // The latch skipped it: no CHECKPOINT ran, so nothing is recorded
             // as a failed one. The latch counted the skip itself (#211).
@@ -27349,7 +27400,8 @@ pub static ENGINE_CALLS_FINISHED: std::sync::atomic::AtomicU64 =
 pub static WRITES_ABANDONED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Times the engine refused a second write transaction.
 pub static WRITE_COLLISIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-/// Reads that gave up waiting for the store turn before an engine call began.
+/// Reads and checkpoints that gave up waiting for the store turn before an
+/// engine call began.
 pub static READ_TURNS_BUSY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Serializes the process-wide write-timeout override used by tests. Without
@@ -27416,8 +27468,8 @@ pub fn engine_stats() -> String {
 /// 0.23.1, 8 concurrent readers on a 1.27 GB copy of a real store
 /// (768-wide vectors) with a 512 MiB buffer pool failed some reads with
 /// "buffer pool is full" even with no writer. 4 keeps reads concurrent
-/// without that. A read that still runs out of pool is reported busy
-/// ([`read_pool_full_as_busy`]), so its caller retries.
+/// without that. A read that still runs out of pool beside another read is
+/// reported busy ([`read_pool_full_as_busy`]), so its caller retries.
 const MAX_CONCURRENT_READS: usize = 4;
 
 /// A reader's turn: the shared side of the store turn plus one read permit.
@@ -27427,18 +27479,82 @@ struct ReadTurn {
     _permit: tokio::sync::OwnedSemaphorePermit,
 }
 
-/// A read that ran out of buffer pool is the store being busy, not broken:
-/// other reads hold the pages it needed, and the same read succeeds once they
-/// finish. It is reported as [`StoreBusy`] so callers retry it like any busy
-/// store. A read changes nothing, so retrying is safe. Any other error passes
+/// Tells a read whether any other read on the same database was inside the
+/// engine at some point while it ran, including one that has since finished.
+#[derive(Default)]
+struct ReadOverlap {
+    counts: std::sync::Mutex<ReadCounts>,
+}
+
+#[derive(Default)]
+struct ReadCounts {
+    /// Reads inside the engine now.
+    running: usize,
+    /// Reads that ever entered it.
+    started: u64,
+}
+
+impl ReadOverlap {
+    fn lock(&self) -> std::sync::MutexGuard<'_, ReadCounts> {
+        self.counts.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// One read inside the engine, from just before it opens its connection until
+/// this drops.
+struct RunningRead {
+    reads: Arc<ReadOverlap>,
+    /// Another read was already running when this one started.
+    joined_others: bool,
+    /// `ReadCounts::started` just after this read started.
+    started: u64,
+}
+
+impl RunningRead {
+    fn start(reads: Arc<ReadOverlap>) -> Self {
+        let (joined_others, started) = {
+            let mut counts = reads.lock();
+            let joined_others = counts.running > 0;
+            counts.running += 1;
+            counts.started += 1;
+            (joined_others, counts.started)
+        };
+        Self {
+            reads,
+            joined_others,
+            started,
+        }
+    }
+
+    /// Whether another read has overlapped this one so far: it was running
+    /// when this one started, or has started since.
+    fn overlapped(&self) -> bool {
+        self.joined_others || self.reads.lock().started != self.started
+    }
+}
+
+impl Drop for RunningRead {
+    fn drop(&mut self) {
+        self.reads.lock().running -= 1;
+    }
+}
+
+/// A read that ran out of buffer pool while another read overlapped it is
+/// reported as [`StoreBusy`], so callers retry it like any busy store: the
+/// other read may have held the pages it needed, and a read changes nothing.
+/// A read that had the pool to itself does not fit it, and a retry would fail
+/// the same way, so it keeps the engine's error. Any other error passes
 /// through unchanged.
 fn read_pool_full_as_busy(
     what: &str,
     budget: std::time::Duration,
+    running: &RunningRead,
     e: anyhow::Error,
 ) -> anyhow::Error {
-    let text = e.to_string();
-    if !text.contains("buffer pool is full") {
+    let Some(text) = pool_full_text(&e) else {
+        return e;
+    };
+    if !running.overlapped() {
         return e;
     }
     StoreBusy {
@@ -27729,7 +27845,7 @@ pub struct StoreBusy {
     /// still be running: nothing was sent to the engine.
     dispatched: bool,
     /// Why the store was busy when it was not a timeout: a read that ran out
-    /// of buffer pool while other reads held it ([`read_pool_full_as_busy`]).
+    /// of buffer pool beside another read ([`read_pool_full_as_busy`]).
     /// `None` means the turn or the statement outstayed `budget`.
     reason: Option<String>,
 }
@@ -27744,8 +27860,9 @@ impl std::fmt::Display for StoreBusy {
         if let Some(reason) = &self.reason {
             return write!(
                 f,
-                "the database is busy: {} ran out of buffer pool while other reads held it ({}). \
-                 A read changes nothing, so retrying is safe.",
+                "the database is busy: {} ran out of buffer pool, and at least one other read \
+                 ran at the same time and may have been using it ({}). A read changes nothing, \
+                 so retrying is safe.",
                 self.operation, reason
             );
         }
@@ -52203,9 +52320,10 @@ eurostrata\src\daemon.rs",
             };
 
             assert!(is_store_busy(&err), "{err:?}");
-            assert_eq!(
-                READ_TURNS_BUSY.load(Ordering::Relaxed),
-                busy_before + 1,
+            // At least one: the counter is process-wide, and other tests in
+            // this module add to it at the same time.
+            assert!(
+                READ_TURNS_BUSY.load(Ordering::Relaxed) > busy_before,
                 "read contention must be visible in engine statistics"
             );
             assert!(
@@ -52415,6 +52533,14 @@ eurostrata\src\daemon.rs",
         async fn start_held_read(
             store: &Arc<LadybugStore>,
         ) -> (mpsc::Sender<()>, tokio::task::JoinHandle<Result<u8>>) {
+            start_held_read_ending(store, || Ok(1u8)).await
+        }
+
+        /// [`start_held_read`] with the statement's result chosen by the test.
+        async fn start_held_read_ending(
+            store: &Arc<LadybugStore>,
+            end: impl FnOnce() -> Result<u8> + Send + 'static,
+        ) -> (mpsc::Sender<()>, tokio::task::JoinHandle<Result<u8>>) {
             let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
             let (release_tx, release_rx) = mpsc::channel::<()>();
             let reader = Arc::clone(store);
@@ -52423,7 +52549,7 @@ eurostrata\src\daemon.rs",
                     .read_with_turn_within("holding a read", Duration::from_secs(5), move |_| {
                         let _ = started_tx.send(());
                         let _ = release_rx.recv_timeout(Duration::from_secs(5));
-                        Ok(1u8)
+                        end()
                     })
                     .await
             });
@@ -52527,37 +52653,211 @@ eurostrata\src\daemon.rs",
             }
         }
 
-        /// A read that ran out of buffer pool is busy, so callers retry it;
-        /// any other read failure is not.
-        #[tokio::test]
-        async fn a_read_that_runs_out_of_buffer_pool_reports_busy() {
-            let (_dir, store) = fresh_store().await;
+        fn pool_full_error() -> anyhow::Error {
+            anyhow::anyhow!(
+                "Buffer manager exception: Unable to allocate memory! The buffer pool is full and \
+                 no memory could be freed!"
+            )
+        }
 
-            let err = store
-                .read_with_turn_within("reading a memory", Duration::from_millis(250), |_| {
-                    Err::<u8, _>(anyhow::anyhow!(
-                        "Buffer manager exception: Unable to allocate memory! The buffer pool is \
-                         full and no memory could be freed!"
-                    ))
-                })
-                .await
-                .expect_err("the read failed");
-            assert!(is_store_busy(&err), "{err:?}");
-            let message = store_busy_message(&err).expect("busy message");
+        fn assert_busy_for_want_of_pool(err: &anyhow::Error) {
+            assert!(is_store_busy(err), "{err:?}");
+            let message = store_busy_message(err).expect("busy message");
             assert!(
-                message.starts_with("the database is busy: reading a memory ran out of buffer pool"),
+                message.starts_with(
+                    "the database is busy: holding a read ran out of buffer pool, and at least \
+                     one other read ran at the same time"
+                ),
                 "{message}"
             );
             assert!(message.contains("The buffer pool is full"), "{message}");
             assert!(message.contains("retrying is safe"), "{message}");
+        }
 
+        /// A read that runs out of buffer pool with the pool to itself cannot
+        /// succeed on a retry, so it reports the engine's error. A read that
+        /// ended before it started is not an overlap.
+        #[tokio::test]
+        async fn a_read_alone_that_runs_out_of_buffer_pool_keeps_the_engine_error() {
+            let (_dir, store) = fresh_store().await;
+            store
+                .read_with_turn_within("reading a memory", Duration::from_secs(5), |_| Ok(1u8))
+                .await
+                .expect("an earlier read");
+
+            let err = store
+                .read_with_turn_within("reading a memory", Duration::from_secs(5), |_| {
+                    Err::<u8, _>(pool_full_error())
+                })
+                .await
+                .expect_err("the read failed");
+            assert!(!is_store_busy(&err), "{err:?}");
+            let message = err.to_string();
+            assert!(message.contains("The buffer pool is full"), "{message}");
+            assert!(message.contains("store.buffer_pool_bytes"), "{message}");
+        }
+
+        /// The other read was running first and is still running.
+        #[tokio::test]
+        async fn a_read_that_runs_out_of_buffer_pool_beside_another_is_busy() {
+            let (_dir, store) = fresh_store().await;
+            let store = Arc::new(store);
+            let (release_other, other) = start_held_read(&store).await;
+            let (release, failing) =
+                start_held_read_ending(&store, || Err(pool_full_error())).await;
+
+            release.send(()).expect("release the failing read");
+            let err = failing.await.expect("join").expect_err("the read failed");
+            assert_busy_for_want_of_pool(&err);
+
+            // Overlap alone makes no other failure busy.
             let ordinary = store
-                .read_with_turn_within("reading a memory", Duration::from_millis(250), |_| {
+                .read_with_turn_within("reading a memory", Duration::from_secs(5), |_| {
                     Err::<u8, _>(anyhow::anyhow!("Binder exception: no such table"))
                 })
                 .await
                 .expect_err("the read failed");
             assert!(!is_store_busy(&ordinary), "{ordinary:?}");
+
+            release_other.send(()).expect("release the other read");
+            assert_eq!(other.await.expect("join").expect("other read"), 1);
+        }
+
+        /// The other read overlapped but has ended by the time this one
+        /// fails, whichever of the two started first.
+        #[tokio::test]
+        async fn an_overlapping_read_that_finished_first_still_makes_it_busy() {
+            let (_dir, store) = fresh_store().await;
+            let store = Arc::new(store);
+
+            // The other read starts first.
+            let (release_other, other) = start_held_read(&store).await;
+            let (release, failing) =
+                start_held_read_ending(&store, || Err(pool_full_error())).await;
+            release_other.send(()).expect("release the other read");
+            assert_eq!(other.await.expect("join").expect("other read"), 1);
+            release.send(()).expect("release the failing read");
+            let err = failing.await.expect("join").expect_err("the read failed");
+            assert_busy_for_want_of_pool(&err);
+
+            // The other read starts second.
+            let (release, failing) =
+                start_held_read_ending(&store, || Err(pool_full_error())).await;
+            store
+                .read_with_turn_within("reading a memory", Duration::from_secs(5), |_| Ok(1u8))
+                .await
+                .expect("a read that starts and ends inside the failing one");
+            release.send(()).expect("release the failing read");
+            let err = failing.await.expect("join").expect_err("the read failed");
+            assert_busy_for_want_of_pool(&err);
+        }
+
+        /// Context a read adds to the engine's error does not hide it, in
+        /// either outcome.
+        #[tokio::test]
+        async fn a_wrapped_pool_error_is_still_detected() {
+            let (_dir, store) = fresh_store().await;
+            let store = Arc::new(store);
+
+            let err = store
+                .read_with_turn_within("reading a memory", Duration::from_secs(5), |_| {
+                    Err::<u8, _>(pool_full_error().context("loading the rows"))
+                })
+                .await
+                .expect_err("the read failed");
+            assert!(!is_store_busy(&err), "{err:?}");
+            let message = err.to_string();
+            assert!(message.starts_with("loading the rows: "), "{message}");
+            assert!(message.contains("The buffer pool is full"), "{message}");
+            assert!(message.contains("store.buffer_pool_bytes"), "{message}");
+
+            let (release_other, other) = start_held_read(&store).await;
+            let (release, failing) = start_held_read_ending(&store, || {
+                Err(pool_full_error().context("loading the rows"))
+            })
+            .await;
+            release.send(()).expect("release the failing read");
+            let err = failing.await.expect("join").expect_err("the read failed");
+            assert_busy_for_want_of_pool(&err);
+            release_other.send(()).expect("release the other read");
+            assert_eq!(other.await.expect("join").expect("other read"), 1);
+        }
+
+        /// A checkpoint has the store to itself: it does not start beside a
+        /// running read, and giving up keeps the dirty mark for the next try.
+        #[tokio::test]
+        async fn a_checkpoint_waits_for_a_running_read() {
+            use crate::traits::VectorStore;
+            // A busy checkpoint is recorded as a failed one.
+            let _guard = super::super::checkpoint_latch_tests::counter_lock();
+            let (_dir, store) = fresh_store().await;
+            let store = Arc::new(store);
+            store.dirty.mark();
+            let (release, reader) = start_held_read(&store).await;
+
+            let err = store
+                .checkpoint()
+                .await
+                .expect_err("a checkpoint must not run beside a read");
+            assert!(is_store_busy(&err), "{err:?}");
+            assert!(
+                store.is_dirty(),
+                "a checkpoint that never ran must leave the store dirty"
+            );
+
+            release.send(()).expect("release the read");
+            assert_eq!(reader.await.expect("join").expect("held read"), 1);
+            store
+                .checkpoint()
+                .await
+                .expect("the checkpoint runs once the read has ended");
+            assert!(!store.is_dirty(), "the checkpoint flushed the writes");
+        }
+
+        /// No read enters the engine while a checkpoint is in it. The
+        /// checkpoint is kept there by a write transaction opened outside the
+        /// turn: the engine waits up to five seconds for it to end.
+        #[tokio::test]
+        async fn a_read_waits_for_a_running_checkpoint() {
+            use crate::traits::VectorStore;
+            let _guard = super::super::checkpoint_latch_tests::counter_lock();
+            let (_dir, store) = fresh_store().await;
+            let store = Arc::new(store);
+            let db = Arc::clone(&store.db);
+            let blocker = Connection::new(&db).expect("raw connection");
+            blocker
+                .query("BEGIN TRANSACTION")
+                .expect("open a write transaction");
+
+            let checkpoint = {
+                let store = Arc::clone(&store);
+                tokio::spawn(async move { store.checkpoint().await })
+            };
+            wait_until(
+                || Arc::clone(&store.store_turn).try_read().is_err(),
+                Duration::from_secs(5),
+            )
+            .await;
+
+            let err = store
+                .read_with_turn_within("reading a memory", Duration::from_millis(20), |_| Ok(0u8))
+                .await
+                .expect_err("a read must wait while a checkpoint holds the turn");
+            assert!(is_store_busy(&err), "{err:?}");
+            assert!(!checkpoint.is_finished(), "the checkpoint is still running");
+
+            blocker
+                .query("ROLLBACK")
+                .expect("end the write transaction");
+            checkpoint
+                .await
+                .expect("join")
+                .expect("the checkpoint finishes");
+            let value = store
+                .read_with_turn_within("reading a memory", Duration::from_secs(5), |_| Ok(3u8))
+                .await
+                .expect("the read runs once the checkpoint has ended");
+            assert_eq!(value, 3);
         }
 
         /// Runs `write_with_deadline` until its blocking statement has started,
