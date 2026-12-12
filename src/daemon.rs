@@ -276,6 +276,46 @@ fn unauthorized() -> axum::response::Response {
         .unwrap()
 }
 
+/// Tags store work done by an HTTP route with its path, so a held store
+/// turn names the route that holds it. /mcp re-tags per tool.
+async fn store_caller_middleware(
+    req: axum::http::Request<axum::body::Body>,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let tag = format!("http:{}", req.uri().path());
+    crate::store::ladybug::with_store_caller(tag, None, next.run(req)).await
+}
+
+#[cfg(test)]
+mod store_caller_middleware_tests {
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn a_routed_request_is_tagged_with_its_path() {
+        let app = axum::Router::new()
+            .route(
+                "/probe/{id}",
+                axum::routing::get(|| async {
+                    crate::store::ladybug::current_store_caller()
+                        .map_or_else(|| "untagged".to_string(), |c| c.full())
+                }),
+            )
+            .layer(axum::middleware::from_fn(super::store_caller_middleware));
+        let response = app
+            .oneshot(
+                axum::http::Request::get("/probe/7")
+                    .body(axum::body::Body::empty())
+                    .expect("a request"),
+            )
+            .await
+            .expect("a response");
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("a body");
+        assert_eq!(String::from_utf8_lossy(&body), "http:/probe/7");
+    }
+}
+
 /// Axum middleware that decides whether a caller may use the daemon at
 /// all -- the one place caller trust is decided (Task 1). Rules, in
 /// order:
@@ -1514,7 +1554,8 @@ pub(crate) async fn start_daemon_on(
         .route("/ingest/watch/status", get(handle_ingest_watch_status))
         .route("/ingest/watch/unwatch", post(handle_ingest_watch_unwatch))
         .with_state(state.clone())
-        .layer(axum::middleware::from_fn_with_state(state, auth_middleware));
+        .layer(axum::middleware::from_fn_with_state(state, auth_middleware))
+        .layer(axum::middleware::from_fn(store_caller_middleware));
 
     // Bound the loss window for anything that kills us without warning.
     //
