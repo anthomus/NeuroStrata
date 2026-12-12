@@ -613,7 +613,7 @@ async fn _with_watch(
                     },
                     {
                         "name": "neurostrata_task_create",
-                        "description": "Create a tracked unit of work. Zero-Action Start: no file edits before a task exists and is claimed by this session. Task recognition: a statement of future/deferred work (TODO:, FIXME:, 'we should also', 'later we need to', 'remaining work:', 'defer'/'deferred') is a task, not a note — capture it here instead of letting it evaporate. With session_id, auto_retrieved_context leaves out the memories this session's context already holds and names them in already_delivered; neurostrata_get_memory returns one whole. This needs a client that reports session starts and compactions; others, and a subagent (agent_id), get everything. Nothing is left out of subagent_prompt_injection as already delivered. If you only file the task and won't work on it or hand it to a subagent now, pass include_context: false for a short reply without the context; claiming the task returns it.",
+                        "description": "Create a tracked unit of work. Zero-Action Start: no file edits before a task exists and is claimed by this session. Task recognition: a statement of future/deferred work (TODO:, FIXME:, 'we should also', 'later we need to', 'remaining work:', 'defer'/'deferred') is a task, not a note — capture it here instead of letting it evaporate. With session_id, auto_retrieved_context leaves out the memories this session's context already holds and names them in already_delivered; neurostrata_get_memory returns one whole. This needs a client that reports session starts and compactions; others, and a subagent (agent_id), get everything. Nothing is left out of subagent_prompt_injection as already delivered. If you only file the task and won't work on it or hand it to a subagent now, pass include_context: false for a short reply without the context; the claim that takes the task returns it.",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
@@ -630,7 +630,7 @@ async fn _with_watch(
                                 "session_id": { "type": "string", "description": "Optional caller session id: memories this session's context already holds are left out. Without it, everything is sent." },
                                 "agent_id": { "type": "string", "description": "Optional id of the subagent making the call; a subagent always gets the full reply." },
                                 "stateless": { "type": "boolean", "description": "Leave nothing out and record nothing as delivered." },
-                                "include_context": { "type": "boolean", "description": "Defaults to true. Pass false to get only the id, the namespace, the task (without its description), redactions and a note that says where to get the context: no auto_retrieved_context, no subagent_prompt_injection, and nothing recorded as delivered. neurostrata_task_claim returns the context. With false, include_metadata has no effect." },
+                                "include_context": { "type": "boolean", "description": "Defaults to true. Pass false to get only the id, the namespace, the task (without its description), redactions and a note that says where to get the context: no auto_retrieved_context, no subagent_prompt_injection, and nothing recorded as delivered. The neurostrata_task_claim that takes the task returns the context; a repeat claim by its holder does not. With false, include_metadata has no effect." },
                                 "include_metadata": { "type": "boolean", "description": "Defaults to false: each memory in auto_retrieved_context is one short row (id, memory_type, location, snippet, banners, a code row's symbol string, and a rule or fact's refs entries that name a symbol, as {file, symbol} objects as in the memory's metadata). Pass true to get every memory's full row with its metadata. subagent_prompt_injection is the same either way." },
                             },
                             "required": ["namespace", "title"]
@@ -26416,9 +26416,55 @@ mod tests {
         let description = tool["description"].as_str().unwrap_or("");
         assert!(
             description.contains("include_context: false")
-                && description.contains("claiming the task returns it"),
+                && description.contains("the claim that takes the task returns it"),
             "{description}"
         );
+    }
+
+    /// `include_context` reaches the handler through `tools/call`.
+    #[tokio::test]
+    async fn a_task_create_call_without_context_gets_the_short_reply() {
+        let (store, _) = store_with_one_rule("probe").await;
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join(".NeuroStrata")).unwrap();
+        for lean in [false, true] {
+            let mut arguments = serde_json::json!({
+                "namespace": "probe", "title": "file this work",
+                "project_root": tmp.path().to_string_lossy(),
+            });
+            if lean {
+                arguments["include_context"] = serde_json::json!(false);
+            }
+            let request = JsonRpcRequest {
+                jsonrpc: "2.0".to_string(),
+                id: Some(serde_json::json!(1)),
+                method: "tools/call".to_string(),
+                params: Some(serde_json::json!({
+                    "name": "neurostrata_task_create", "arguments": arguments,
+                })),
+            };
+            let ingests = Arc::new(crate::ingest_jobs::IngestJobs::new());
+            let (bus, _seen) = recording_bus();
+            let response = process_mcp_request(
+                request,
+                Arc::new(StubEmbedder),
+                store.clone(),
+                ingests,
+                None,
+                bus,
+            )
+            .await;
+            let text = response["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap_or_else(|| panic!("no text: {response}"));
+            let reply: Value =
+                serde_json::from_str(text).unwrap_or_else(|_| panic!("not JSON: {text}"));
+            assert_eq!(reply["task"]["title"], "file this work");
+            for key in ["auto_retrieved_context", "subagent_prompt_injection"] {
+                assert_eq!(reply.get(key).is_none(), lean, "{key}: {text}");
+            }
+            assert_eq!(reply.get("context_note").is_some(), lean, "{text}");
+        }
     }
 
     /// The update reply leaves out the description, so the tool description

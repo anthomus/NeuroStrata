@@ -5413,7 +5413,7 @@ fn wants_metadata(args: &Value) -> bool {
 }
 
 /// Tells the reader of a `task_create` reply without context where it went.
-const CONTEXT_LEFT_OUT_NOTE: &str = "The memory context and subagent prompt block were left out (include_context: false). neurostrata_task_claim returns them.";
+const CONTEXT_LEFT_OUT_NOTE: &str = "The memory context and subagent prompt block were left out (include_context: false). The neurostrata_task_claim that takes the task returns them.";
 
 /// `false` only when a `task_create` caller passes `include_context: false`.
 fn wants_context(args: &Value) -> bool {
