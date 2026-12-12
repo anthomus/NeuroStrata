@@ -5412,6 +5412,16 @@ fn wants_metadata(args: &Value) -> bool {
         .unwrap_or(false)
 }
 
+/// Tells the reader of a `task_create` reply without context where it went.
+const CONTEXT_LEFT_OUT_NOTE: &str = "The memory context and subagent prompt block were left out (include_context: false). neurostrata_task_claim returns them.";
+
+/// `false` only when a `task_create` caller passes `include_context: false`.
+fn wants_context(args: &Value) -> bool {
+    args.get("include_context")
+        .and_then(Value::as_bool)
+        .unwrap_or(true)
+}
+
 /// Synthesise cross-domain conceptual bridges from retrieved seed memories.
 ///
 /// For each seed item, traverses 2 hops (`seed -> via -> target`) through the
@@ -6410,6 +6420,9 @@ pub async fn task_create_with_delivery(
     {
         Ok((id, mut payload)) => {
             let vector = emb.embed(&payload.content).await.unwrap_or_default();
+            // Built even when the reply leaves it out: the prompt block is
+            // stored on the task, and a task started with task_update instead
+            // of a claim hands that stored block to the session file.
             let (mut hits_json, subagent_prompt) =
                 build_task_graph_context(&store, &namespace, &id, &vector, &payload).await;
             // Re-read the freshest row under the task claim lock so a
@@ -6432,6 +6445,22 @@ pub async fn task_create_with_delivery(
                     "subagent_prompt_injection".to_string(),
                     json!(subagent_prompt),
                 );
+            }
+            if !wants_context(&args) {
+                // No memory is shown, so none is recorded as delivered: the
+                // claim that follows must send every one. The caller just sent
+                // the description, as in task_update.
+                let mut summary = task_summary(&id, &payload, false);
+                if let Some(obj) = summary.as_object_mut() {
+                    obj.remove("description");
+                }
+                return encode(&json!({
+                    "id": id,
+                    "namespace": namespace,
+                    "task": summary,
+                    "context_note": CONTEXT_LEFT_OUT_NOTE,
+                    "redactions": redactions_json(&redactions),
+                }));
             }
             let full_rows = wants_metadata(&args);
             let _turn = delivered.reply_turn();
@@ -30137,6 +30166,121 @@ exit 0
             let reply = once_call(&store, &ledger, None, main.clone()).await;
             assert_eq!(sent_and_held(&reply), (BOTH.to_vec(), vec![]));
         }
+    }
+
+    /// `include_context: false` answers with the task row alone, and the claim
+    /// that follows in the same session still sends every memory.
+    #[tokio::test]
+    async fn a_create_without_context_leaves_every_memory_to_the_claim() {
+        let store = once_store().await;
+        let ledger = started_ledger();
+        let lean = json!({
+            "session_id": "s1", "include_context": false, "include_metadata": true,
+            "description": "why the work is needed", "labels": ["burn"], "priority": 1,
+        });
+        let created = once_call(&store, &ledger, None, lean).await;
+        let mut keys: Vec<&String> = created.as_object().unwrap().keys().collect();
+        keys.sort();
+        assert_eq!(
+            keys,
+            ["context_note", "id", "namespace", "redactions", "task"],
+            "{created}"
+        );
+        let note = created["context_note"].as_str().unwrap();
+        assert!(note.contains("neurostrata_task_claim"), "{note}");
+        let id = created["id"].as_str().unwrap();
+        let task = created["task"].as_object().unwrap();
+        assert_eq!(task["id"], json!(id));
+        assert_eq!(task["title"], "once fixture work");
+        assert_eq!(task["status"], "open");
+        assert_eq!(task["labels"], json!(["burn"]));
+        assert_eq!(task["priority"], json!(1));
+        assert!(!task.contains_key("description"), "{created}");
+        assert!(!task.contains_key("subagent_prompt_injection"), "{created}");
+
+        // The ledger holds neither the rows nor the text a file touch keys on.
+        let scope = crate::context::delivered::SessionScope::new("OnceNs", "s1", None);
+        for (memory, text) in [
+            ("rule-1", long_rule("v1")),
+            ("fact-1", "once fixture work".to_string()),
+        ] {
+            let key = crate::context::delivered::delivery_key(memory, &text);
+            assert!(!ledger.is_delivered(&scope, &key), "{memory}");
+        }
+
+        let main = json!({"session_id": "s1"});
+        let claimed = once_call(&store, &ledger, Some(id), main).await;
+        assert_eq!(sent_and_held(&claimed), (BOTH.to_vec(), vec![]));
+        let rule = &claimed["auto_retrieved_context"]["golden_rules"][0]["snippet"];
+        assert_eq!(rule, &json!(long_rule("v1")), "a rule arrives whole");
+        assert_eq!(claimed["task"]["description"], "why the work is needed");
+        assert!(claimed["subagent_prompt_injection"].is_string());
+    }
+
+    /// A create without context still names what it redacted.
+    #[tokio::test]
+    async fn a_create_without_context_keeps_its_redactions() {
+        let store = once_store().await;
+        let token = scanner_fixture();
+        let secret = json!({ "description": format!("push with {token}") });
+        let mut lean = secret.clone();
+        lean["include_context"] = json!(false);
+        let full = once_call(&store, &Default::default(), None, secret).await;
+        let lean = once_call(&store, &Default::default(), None, lean).await;
+        assert_eq!(full["redactions"][0]["category"], "github_pat", "{full}");
+        assert_eq!(lean["redactions"], full["redactions"]);
+    }
+
+    /// Leaving the context out of the reply changes nothing on the stored
+    /// task, its cached prompt block included. Without the argument, or with
+    /// `true`, the reply keeps every key it had.
+    #[tokio::test]
+    async fn a_create_stores_the_same_task_with_or_without_context() {
+        let store = once_store().await;
+        let mut stored = Vec::new();
+        for include in [None, Some(true), Some(false)] {
+            let mut args = json!({
+                "description": "why the work is needed", "labels": ["burn"],
+                "blocked_by": ["once-dep"], "priority": 1,
+            });
+            if let Some(include) = include {
+                args["include_context"] = json!(include);
+            }
+            let reply = once_call(&store, &Default::default(), None, args).await;
+            let id = reply["id"].as_str().unwrap().to_string();
+            if include != Some(false) {
+                let mut keys: Vec<&String> = reply.as_object().unwrap().keys().collect();
+                keys.sort();
+                let full = [
+                    "auto_retrieved_context",
+                    "id",
+                    "namespace",
+                    "redactions",
+                    "subagent_prompt_injection",
+                    "task",
+                ];
+                assert_eq!(keys, full, "{reply}");
+                assert_eq!(reply["task"]["description"], "why the work is needed");
+                assert_eq!(sent_and_held(&reply), (BOTH.to_vec(), vec![]));
+            }
+            let (_, row) = store.get("OnceNs", &id).await.unwrap().unwrap();
+            let block = &row.metadata["task"]["subagent_prompt_injection"];
+            let block = block.as_str().expect("the prompt block is stored");
+            assert!(
+                block.contains("rule-1") && block.contains("fact-1"),
+                "{block}"
+            );
+            let mut task = row.metadata["task"].clone();
+            // Only the id and the clock may differ.
+            task["subagent_prompt_injection"] = json!(block.replace(&id, "ID"));
+            for field in ["created_at", "updated_at"] {
+                assert!(task[field].is_string(), "{field}: {task}");
+                task[field] = Value::Null;
+            }
+            stored.push((row.content, task));
+        }
+        assert_eq!(stored[0], stored[1]);
+        assert_eq!(stored[0], stored[2]);
     }
 
     #[tokio::test]
