@@ -23,7 +23,7 @@ The name `neurostrata_sync_obsidian` from earlier drafts does not exist; the shi
 
 ### Tracking
 
-This work is tracked by task **`neurostrata-dlag`** — "Implement Obsidian/NeuroVault sync (or formally retire the claim)". See the task board in the Web UI or run `neurostrata-mcp task validate NeuroStrata` for status.
+This work is tracked by task **`neurostrata-dlag`** — "Implement Obsidian/NeuroVault sync (or formally retire the claim)". Read it with `neurostrata_task_get` for its status.
 
 ## 4. Selected Path (A) — W3C YAML-LD 1.0 / Vault-LD Specification
 
@@ -49,7 +49,7 @@ The export writes an Open JSON Canvas `1.0` spatial map (`topology.canvas`) with
 For a human-readable view of the graph today, use:
 
 - The **Vault-LD sync** — `neurostrata-mcp vault-sync <action> <namespace> <vault_path> <output_dir> [principal]` (or `neurostrata_vault_sync` over MCP / `POST /vault-sync` on the daemon) writes one Markdown note per readable memory plus `topology.canvas`.
-- The **Web UI** (`web-ui/`) — interactive 3D/2D Force Graph, Task Board, SynapticMesh Inspector, and SPARQL console. See [`../ui-guide.md`](../ui-guide.md).
+- The **Web UI** (`web-ui/`) — interactive 3D/2D Force Graph, SynapticMesh Inspector, and SPARQL console. See [`../ui-guide.md`](../ui-guide.md).
 - The **graph export** — `neurostrata-mcp export-graph <output_json_path>` writes the memory graph as JSON for offline inspection (the output path is yours to choose). See [`../cli-reference.md`](../cli-reference.md).
 
 ---

@@ -415,6 +415,20 @@ Add the key to the file you have; the other settings stay. The daemon reads it o
 
 `false` turns off only the limit to one tree: when a session claims a task, when it changes a task's `parent_id` or `blocked_by`, when `/clear` hands claims to a session that has other work, and when ended claims come back beside other work. An action that gives a session a claim beside its other work then leaves that claim in place; with the limit on, it ends the claim. Releasing, completing and the push check follow the tree either way. See [Central Executive](../subsystems/central-executive.md#one-task-tree-per-session).
 
+## Task board
+
+`coordination.task_board` in `~/.config/neurostrata/config.json` decides whether the daemon keeps a page with each project's tasks. The default is `true`, also when the file or the key is missing. To turn it off, set it to `false`:
+
+```json
+{ "coordination": { "task_board": false } }
+```
+
+Add the key to the file you have; the other settings stay. A change needs no restart. No tool changes it.
+
+With `false`, a running daemon removes the pages of all projects within about a minute, because an old page would look current. If no daemon runs, they go soon after the next one starts. `neurostrata-mcp task board` also removes its project's page. Set to `true` again, the pages come back by themselves. `task board --text` works either way.
+
+The pages are in `~/.config/neurostrata/boards/`, one HTML file per project. If `NEUROSTRATA_TOKEN_DIR` is set, they are in `boards/` in that folder instead; if it is not an absolute path, there are no pages. The folder has a `.gitignore` that covers everything in it, for people who keep their home folder in Git. The [UI guide](../ui-guide.md#2-task-board) describes the page.
+
 ## Daemon memory backstop (systemd drop-in)
 
 The daemon runs as a systemd user service (`neurostrata.service`) with `Restart=always` and `RestartSec=2`. To bound its resident set as a last-resort backstop — not a leak diagnosis — add a drop-in at `$HOME/.config/systemd/user/neurostrata.service.d/memory.conf` containing:

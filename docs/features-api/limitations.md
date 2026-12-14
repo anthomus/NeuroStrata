@@ -77,6 +77,24 @@ A search that reaches its fetch budget reports `incomplete: true` rather than
 pretending the page is exhaustive. Raise the limit or narrow the query; the
 flag is the contract, not an error.
 
+## The task board can be a little behind
+
+The [task board](ui-guide.md#2-task-board) is a page that the daemon writes, and
+a few things on it are less exact than they look:
+
+- "Seen" can be up to 5 minutes behind, because a claim is renewed at most once
+  in that time.
+- A change shows after some seconds, not at once. The daemon joins changes and
+  pauses between writes, and an open page reloads every 10 seconds.
+- Without a daemon the page does not update. An open page does not know this;
+  `neurostrata-mcp task board` says it.
+- The state of an issue or a pull request is what an agent last reported.
+  Nothing looks it up. A finished task whose pull request was never reported as
+  closed, or as merged and installed, stays under Done.
+- Tasks with restricted access are counted and not shown, because a file cannot
+  tell who reads it. Where another task waits for one, the board says "a task
+  with restricted access".
+
 ## Branch protection is a repository setting
 
 The remediation train requires 5/5 checks, a same-head review, zero unresolved

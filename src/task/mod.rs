@@ -13088,6 +13088,13 @@ and tasks that block them. Other claims are refused.
 - To change tasks, release the current one with a note that says why; its
   subtasks are released with it. A task completes after its subtasks.
 
+When only the user can decide, put the question on the task:
+`neurostrata_task_update` with `needs_user`, one line. If you cannot go on
+without the answer, also set status 'blocked' with a note that says where you
+stopped. When the answer comes, record it as a note, clear the question with an
+empty `needs_user`, and reopen the task if it was blocked. The task board is for
+the user: do not read it, use `neurostrata_task_list`.
+
 Never use TodoWrite, TaskCreate, `bd`, or markdown TODO lists: tasks live in
 NeuroStrata, not in the repo.
 

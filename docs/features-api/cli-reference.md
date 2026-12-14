@@ -20,6 +20,8 @@ Startup fails before any hook, daemon, or database work when the retired `NEUROS
 
 The limit of one task tree per session is switched in the config file with `coordination.one_task_tree` (default `true`). See [Task claim limit](ops/building.md#task-claim-limit).
 
+The daemon also keeps a page with each project's tasks current. The switch is `coordination.task_board` (default `true`). See [Task board](ops/building.md#task-board).
+
 ### `status`
 
 Read-only preflight check reporting store health, lock holder, and whether the running daemon matches the on-disk binary build.
@@ -185,6 +187,22 @@ neurostrata-mcp task import <namespace> --from-beads <path>
 ```
 
 On success it prints one summary line: `Imported {created} new task(s) into '{namespace}'; skipped {skipped_existing} already imported; {non_issue_lines} non-issue line(s), {malformed_lines} malformed line(s); {redactions} secret(s) redacted.` The trailing redaction count is the number of secrets the scanner stripped from the imported records before they were written.
+
+### `task board`
+
+Opens a local read-only page with a project's tasks and prints its path: what waits for you, what is being worked on, and what is blocked, open or done. The [UI guide](ui-guide.md#2-task-board) describes the page.
+
+```bash
+neurostrata-mcp task board [namespace] [--text]
+```
+
+- `namespace`: The default is the project of the current folder, as `neurostrata-mcp namespace resolve` prints it.
+- `--text`: Prints the board in the terminal and opens nothing. It needs no page, so it also works with the board switched off.
+
+The command asks a running daemon and never starts one. Without a daemon it reads the store itself, writes the page once, and says that the page will not update until a daemon runs. When the tasks cannot be read or the page cannot be written, it says why; if there is a page from before, it opens that one and says what time it is from. With the board switched off it names the config file with the switch and opens nothing.
+
+- **Exit `0`:** A page was found to open, also one from before, or the text was printed.
+- **Exit `1`:** There is nothing to show. The reason is on stderr.
 
 ### `hooks install`
 
@@ -466,16 +484,13 @@ neurostrata-mcp twin history <twin_id> [--limit 50]
 
 ### `task`
 
-Central Executive task lifecycle commands.
+The push check, the import of old task records, and the task board; see [section 4](#4-central-executive-task-gates--hooks). Tasks are created, listed, claimed, updated and completed with the MCP tools, such as `neurostrata_task_create`; see [MCP & HTTP API](mcp-and-http-api.md#central-executive-task--procedure-tools).
 
 ```bash
-neurostrata-mcp task create <namespace> --title "<title>" [--description "<desc>"] [--priority <0-3>] [--labels <labels>] [--parent <id>] [--blocked-by <id>]
-neurostrata-mcp task list <namespace> [--status <open|in_progress|blocked|done>] [--ready] [--assignee <id>]
-neurostrata-mcp task claim <namespace> <id>
-neurostrata-mcp task update <namespace> <id> --status <open|in_progress|blocked> [--note "<note>"]
-neurostrata-mcp task complete <namespace> <id> --extracted-memory <memory_id>
-neurostrata-mcp task validate <namespace>
 neurostrata-mcp task gate <namespace> [--strict] [--self-test]
+neurostrata-mcp task validate <namespace>
+neurostrata-mcp task import <namespace> --from-beads <path>
+neurostrata-mcp task board [namespace] [--text]
 ```
 
 ---

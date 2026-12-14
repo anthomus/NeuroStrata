@@ -38,7 +38,7 @@ The machine-readable documentation manifest lives at [`docs/manifest.json`](mani
 | [`mcp-and-http-api.md`](features-api/mcp-and-http-api.md) | MCP Tools & HTTP Daemon API Reference — complete MCP tool inventory and HTTP daemon endpoints. |
 | [`cli-reference.md`](features-api/cli-reference.md) | CLI Reference for `neurostrata-mcp` — including workflow, documentation gate, action, taxonomy, scenario, twin, task, and synaptic-mesh commands. |
 | [`feature-catalog.md`](features-api/feature-catalog.md) | Exhaustive inventory of shipped features and capabilities through v1.19.0, MCP tools, and codebase module mappings. |
-| [`ui-guide.md`](features-api/ui-guide.md) | Visual Interface & Obsidian Guide — using the 3D/2D SynapticGraph Web UI and the Task Board. |
+| [`ui-guide.md`](features-api/ui-guide.md) | Visual Interface & Obsidian Guide — using the 3D/2D SynapticGraph Web UI, and the task board, a local page with a project's tasks. |
 | [`episodic-recall.md`](features-api/episodic-recall.md) | How `neurostrata_append_log` piggybacks tag-matched memory recall onto every conversational turn. |
 | [`limitations.md`](features-api/limitations.md) | Known limitations and non-goals. |
 | `subsystems/central-executive.md` | Central Executive — 4-state Task FSM, Zero-Action Start, claim leases, Lock 1/2/3, subagent context injection. |
