@@ -10565,8 +10565,68 @@ describe('working-set read record and recall dehydration', () => {
           'rule-1'
         ])
       const state = await loadWorkingSet(scope)
+      assert.equal(state.tool_output_digests.length, 1)
+      assert.equal(state.tool_output_stubs.length, 1)
+      assert.equal(
+        state.tool_output_digests[0].id,
+        firstState.tool_output_digests[0].id
+      )
       assert.equal(state.tool_output_digests[0].read_count, 3)
       assert.ok(!JSON.stringify(state).includes('tiny'))
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('keeps both records when two processes record reads at once', async () => {
+    const root = canonicalTempDir('ns-core-ws-two-writers-')
+    try {
+      const scope = wsScope(root)
+      wsParent(root, wsState(scope))
+      const script = join(root, 'writer.mjs')
+      const go = join(root, 'go')
+      const reads = 10
+      writeFileSync(
+        script,
+        [
+          `import { recordReadOutput } from ${JSON.stringify(
+            new URL('./dist/index.js', import.meta.url).href
+          )}`,
+          "import { existsSync, writeFileSync } from 'node:fs'",
+          'const [side, go] = process.argv.slice(2)',
+          'writeFileSync(`${go}-${side}`, "")',
+          'while (!existsSync(go)) await new Promise((r) => setTimeout(r, 1))',
+          `for (let i = 0; i < ${reads}; i++)`,
+          `  await recordReadOutput(${JSON.stringify(scope)}, 'text', 'read', \`src/\${side}\${i}.ts\`, [])`
+        ].join('\n')
+      )
+      const writers = ['a', 'b'].map(
+        (side) =>
+          new Promise((done, fail) => {
+            const child = spawn(process.execPath, [script, side, go], {
+              stdio: ['ignore', 'ignore', 'inherit']
+            })
+            child.on('error', fail)
+            child.on('close', (code) =>
+              code === 0 ? done() : fail(new Error(`writer ${side}: ${code}`))
+            )
+          })
+      )
+      while (!existsSync(`${go}-a`) || !existsSync(`${go}-b`))
+        // A writer that dies early fails the test instead of hanging it.
+        await Promise.race([
+          new Promise((r) => setTimeout(r, 1)),
+          Promise.all(writers)
+        ])
+      writeFileSync(go, '')
+      await Promise.all(writers)
+      const state = await loadWorkingSet(scope)
+      assert.deepEqual(
+        state.tool_output_digests.map((digest) => digest.path_key).sort(),
+        ['a', 'b'].flatMap((side) =>
+          Array.from({ length: reads }, (_, i) => `src/${side}${i}.ts`)
+        )
+      )
     } finally {
       rmSync(root, { recursive: true, force: true })
     }

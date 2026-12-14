@@ -68,8 +68,7 @@ cache-aligned tiers:
 - No change to retrieval ranking, HNSW, Tantivy, RDF, or SynapticMesh semantics.
 - No weakening of ReBAC, Golden Rule precedence, task gates, or fail-soft hooks.
 - No Python implementation or tooling.
-- No attempt to erase host-owned transcript entries that expose no mutable or
-  result-replacement surface.
+- No attempt to erase or shorten tool results in the host's transcript.
 
 ## 3. Global Constraints
 
@@ -358,9 +357,8 @@ upsertWorkingSetFrame(sink: unknown, frame: string) -> boolean
 `ToolOutputDigest` mirror the exact JSON shapes in §8. A null expansion result
 means denied, unavailable, or unchanged; the stub remains resident.
 
-`runWorkingSetToolCycle` returns replacement text only for eligible text output.
-The adapter decides whether its host can apply that replacement. GC decisions,
-digest creation, sweeping, rendering, and persistence remain in core.
+`runWorkingSetToolCycle` returns the frame, never text for the tool result. GC
+decisions, digest creation, sweeping, rendering, and persistence remain in core.
 
 ## 7. Formal Kernel Decision Domain
 
@@ -756,9 +754,8 @@ project_id\nnamespace\nsession_id\nepoch\ntool_name\npath_key\nsha256
 
 `id` is `tool:` followed by the full 64-hex result. Digests are sorted by
 `path_key`, `tool_name`, `sha256`, then `id`. A changed file creates a new digest;
-duplicate detection checks for any retained digest with the same `path_key` in
-the active scope and epoch. Cap eviction forgets old duplicate history but never
-changes heap authority.
+an identical read raises `read_count` on the one it already has. Cap eviction
+forgets old reads but never changes heap authority.
 
 ### 8.5 WorkingSetEdge and 1-Hop/2-Hop Spreading Activation
 
@@ -1174,7 +1171,6 @@ all-text `content` array. Output is:
 {
   hookSpecificOutput: {
     hookEventName: "PostToolUse",
-    updatedToolOutput?: <replacement text>,
     additionalContext?: [<changed frame>]
   }
 }
@@ -1207,8 +1203,8 @@ At pinned Codex revision `ae21235afbd5ba6556c2ab4b64f6afc96a139ef8`,
 ignored by the result-event runner. `suppressOutput` is schema-visible but never
 applied to model-facing tool output; a control-capable handler reports it as
 unsupported. The Codex adapter never emits either field. It records the digest
-and tool stub and emits bounded additional context, but does not claim to remove
-the original `tool_response` from the host transcript.
+and tool stub and emits bounded additional context; the original
+`tool_response` stays in the host transcript.
 
 #### GitHub CLI
 
@@ -1218,9 +1214,7 @@ The installer uses native camelCase events and sets
 input. Output mappings are:
 
 - `sessionStart`: `{ additionalContext: frame }`.
-- `postToolUse`:
-  `{ modifiedResult?: { resultType: "success", textResultForLlm: replacement },
-additionalContext?: frame }`.
+- `postToolUse`: `{ additionalContext?: frame }`.
 - `preToolUse`: top-level `permissionDecision`, `permissionDecisionReason`, and
   `modifiedArgs` mapped from core's guard result.
 - `agentStop`: `{}` after the shared boundary cycle.
@@ -1366,7 +1360,7 @@ Runner catches are event-aware:
 | `plugins/codex/cli-hook.mjs`      | Native result-event mapping without unsupported output fields                                          |
 | `plugins/codex/test.mjs`          | Result observation, additional context, and fail-soft tests                                            |
 | `plugins/github-cli/cli-hook.mjs` | Native camelCase normalization and output mapping                                                      |
-| `plugins/github-cli/test.mjs`     | Native result replacement and additional-context tests                                                 |
+| `plugins/github-cli/test.mjs`     | Whole native results and additional-context tests                                                      |
 | `plugins/openclaw/index.ts`       | Core-backed shim while preserving host registration                                                    |
 | `plugins/openclaw/tsconfig.json`  | Core declaration path mapping                                                                          |
 | `plugins/openclaw/package.json`   | Core-plus-shim compile and bundle script                                                               |
@@ -1468,11 +1462,11 @@ The core suite verifies:
 
 Adapter suites verify:
 
-- OpenCode replaces eligible result text and mutable context exactly once.
+- OpenCode leaves result text whole and replaces mutable context exactly once.
 - Claude emits shape-correct `PostToolUse` output and event-aware no-op catches.
 - Codex emits additional context but never `updatedMCPToolOutput` or
   `suppressOutput`; raw `tool_response` remains acknowledged.
-- GitHub CLI emits `modifiedResult` only for successful text replacement.
+- GitHub CLI emits additional context but never `modifiedResult`.
 - OpenClaw and Hermes retain host-specific registration and intent behavior.
 - Every generated JS and declaration map is valid JSON, names exactly the core
   and adapter sources in §12.4, embeds exact source text, and contains non-empty
@@ -1498,10 +1492,10 @@ Installer tests verify:
 5. Golden Rules and the active-task header are never demoted or removed.
 6. Page-fault re-expansion restores full young-generation content through
    ReBAC-filtered daemon reads.
-7. Large and repeated inspection output is replaced by deterministic stubs on
-   OpenCode, Claude, and GitHub CLI. Codex records bounded stub context without
-   claiming unsupported result removal. OpenClaw and Hermes mark touched paths
-   without claiming result payloads they do not receive.
+7. Every tool result reaches the agent whole on every harness, large and
+   repeated reads included. OpenCode, Claude, Codex, and GitHub CLI record reads
+   as bounded stubs in the frame. OpenClaw and Hermes mark touched paths without
+   claiming result payloads they do not receive.
 8. All six harnesses run the shared core cycle. Mutable hosts replace prior
    frames; append-only hosts emit each changed fingerprint once.
 9. `working_set` never crosses project, namespace, session, principal, or mesh

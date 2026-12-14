@@ -4416,14 +4416,17 @@ export async function loadWorkingSet(
 ): Promise<WorkingSetState> {
   const active = wsScope(scopeInput)
   if (active === null) return wsBlankState(wsFallbackScope(scopeInput))
+  return wsStateFromParent(wsReadParent(active).parent, active)
+}
+
+/** The working set a session file holds for `active`, or a clean one. */
+function wsStateFromParent(
+  parent: Record<string, unknown> | null,
+  active: WorkingSetScope
+): WorkingSetState {
   const clean = wsBlankState(active)
-  const loaded = wsReadParent(active)
-  if (
-    loaded.status !== 'valid' ||
-    !Object.hasOwn(loaded.parent!, 'working_set')
-  )
-    return clean
-  const raw = loaded.parent!.working_set
+  if (parent === null || !Object.hasOwn(parent, 'working_set')) return clean
+  const raw = parent.working_set
   const exact = wsValidateState(raw, active)
   if (exact !== null) return exact
   const persisted = wsRecord(raw)
@@ -4469,6 +4472,31 @@ export async function persistWorkingSet(
     (current) => {
       const parent = current ?? {}
       parent.working_set = state
+      return parent
+    },
+    WORKING_SET_MAX_ACTIVE_SESSION_BYTES
+  )
+}
+
+/**
+ * Load the working set, apply `change` and save it under one session-file
+ * lock, so parallel hooks cannot erase each other's changes. Best effort.
+ */
+function updateWorkingSet(
+  scope: WorkingSetScope,
+  change: (state: WorkingSetState) => WorkingSetState
+): void {
+  mutateSessionFileLocked(
+    scope.projectRoot,
+    join(scope.projectRoot, '.NeuroStrata', 'active_session.json'),
+    (current) => {
+      const parent = current ?? {}
+      const next = wsValidateState(
+        change(wsStateFromParent(parent, scope)),
+        scope
+      )
+      if (next === null) return undefined
+      parent.working_set = next
       return parent
     },
     WORKING_SET_MAX_ACTIVE_SESSION_BYTES
@@ -5145,14 +5173,19 @@ function wsToolPointer(
       : `${base} | governing_ids=[]]`
   return Buffer.byteLength(pointer) <= TOOL_GC_STUB_MAX_BYTES ? pointer : null
 }
-function wsRecordToolOutput(
-  state: WorkingSetState,
-  scope: WorkingSetScope,
+/**
+ * Record a read result's digest and stub for the working-set frame. The
+ * result itself always reaches the agent whole.
+ */
+export async function recordReadOutput(
+  scopeInput: WorkingSetScope,
   rawText: string,
   toolName: string,
   filePath: string | null,
   governingIds: string[]
-): void {
+): Promise<void> {
+  const scope = wsScope(scopeInput)
+  if (scope === null) return
   const tool = wsEligibleTool(toolName)
   const path =
     tool === null ? null : wsToolPath(filePath, tool, scope.projectRoot)
@@ -5170,57 +5203,42 @@ function wsRecordToolOutput(
   const pointer = wsToolPointer(path, sha256, bytes, ids)
   if (pointer === null) return
   const id = `tool:${wsSha(`${scope.projectId}\n${scope.namespace}\n${scope.sessionId}\n${scope.epoch}\n${tool}\n${path}\n${sha256}`)}`
-  const prior = state.tool_output_digests.find((digest) => digest.id === id)
-  const digest: ToolOutputDigest = {
-    id,
-    project_id: scope.projectId,
-    path_key: path,
-    tool_name: tool,
-    sha256,
-    bytes,
-    epoch: scope.epoch,
-    last_touched_turn: state.turn_seq,
-    read_count: prior ? Math.min(U32_MAX, prior.read_count + 1) : 1
-  }
-  const stub: ToolOutputStub = {
-    id,
-    tool_name: tool,
-    rel_path: path,
-    sha256,
-    bytes,
-    epoch: scope.epoch,
-    last_touched_turn: state.turn_seq,
-    governing_ids: ids,
-    pointer,
-    byte_cost: Buffer.byteLength(`${pointer}\n`)
-  }
-  state.tool_output_digests = [
-    ...state.tool_output_digests.filter((entry) => entry.id !== id),
-    digest
-  ]
-  state.tool_output_stubs = [
-    ...state.tool_output_stubs.filter((entry) => entry.id !== id),
-    stub
-  ]
-  wsCapToolPairs(state)
-}
-
-/**
- * Record a read result's digest and stub for the working-set frame. The
- * result itself always reaches the agent whole.
- */
-export async function recordReadOutput(
-  scopeInput: WorkingSetScope,
-  rawText: string,
-  toolName: string,
-  filePath: string | null,
-  governingIds: string[]
-): Promise<void> {
-  const scope = wsScope(scopeInput)
-  if (scope === null) return
-  const state = await loadWorkingSet(scope)
-  wsRecordToolOutput(state, scope, rawText, toolName, filePath, governingIds)
-  await persistWorkingSet(scope, sweepWorkingSet(state))
+  updateWorkingSet(scope, (state) => {
+    const prior = state.tool_output_digests.find((digest) => digest.id === id)
+    const digest: ToolOutputDigest = {
+      id,
+      project_id: scope.projectId,
+      path_key: path,
+      tool_name: tool,
+      sha256,
+      bytes,
+      epoch: scope.epoch,
+      last_touched_turn: state.turn_seq,
+      read_count: prior ? Math.min(U32_MAX, prior.read_count + 1) : 1
+    }
+    const stub: ToolOutputStub = {
+      id,
+      tool_name: tool,
+      rel_path: path,
+      sha256,
+      bytes,
+      epoch: scope.epoch,
+      last_touched_turn: state.turn_seq,
+      governing_ids: ids,
+      pointer,
+      byte_cost: Buffer.byteLength(`${pointer}\n`)
+    }
+    state.tool_output_digests = [
+      ...state.tool_output_digests.filter((entry) => entry.id !== id),
+      digest
+    ]
+    state.tool_output_stubs = [
+      ...state.tool_output_stubs.filter((entry) => entry.id !== id),
+      stub
+    ]
+    wsCapToolPairs(state)
+    return sweepWorkingSet(state)
+  })
 }
 function wsRecallStub(
   state: WorkingSetState,
