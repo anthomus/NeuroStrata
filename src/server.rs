@@ -568,7 +568,7 @@ async fn _with_watch(
                     },
                     {
                         "name": "neurostrata_supersede_memory",
-                        "description": "Correct a memory that is wrong or out of date. Stores your new text as a new memory and retires the old one, which keeps its original wording as history and stops being returned by search. Re-embeds, so search matches the new wording and not the words you replaced. The reply ends with a similar_memories line: a JSON list of up to 5 other live memories in the namespace whose text reads like the same claim (id, memory_type, first_sentence, similarity), [] when there are none; read each one whole and supersede or archive each one that states the same claim.",
+                        "description": "Correct a memory that is wrong or out of date. Stores your new text as a new memory and retires the old one, which keeps its original wording as history and stops being returned by search. Re-embeds, so search matches the new wording and not the words you replaced. The reply ends with a similar_memories line: a JSON list of up to 5 other live memories in the namespace whose text reads like the same claim (id, memory_type, first_sentence, similarity), [] when there are none; read each one whole and supersede or archive each one that states the same claim. A task's parent is not changed here: use neurostrata_task_update with parent_id.",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
@@ -577,7 +577,7 @@ async fn _with_watch(
                                 "content": { "type": "string", "description": "The corrected text, written in full. It replaces the old wording rather than being appended to it. As in neurostrata_add_memory: one topic, with its conditions, exceptions and reason; leave out status, next steps, ids, dates and history, unless they are part of the fact." },
                                 "governs": { "type": "array", "items": { "type": "string" }, "description": "Replacement structural pointers. Passed = replaces the inherited value wholesale; absent = the old value carries over and the reply names it." },
                                 "related_to": { "type": "array", "items": { "type": "string" }, "description": "Replacement related_to ids. Passed = replaces; absent = carries over and is reported." },
-                                "contained_by": { "type": "array", "items": { "type": "string" }, "description": "Replacement contained_by ids. Passed = replaces; absent = carries over and is reported." },
+                                "contained_by": { "type": "array", "items": { "type": "string" }, "description": "Replacement contained_by ids. Passed = replaces; absent = carries over and is reported. Refused on a task." },
                                 "locations": { "type": "array", "items": { "type": "object" }, "description": "Replacement anchors: [{path, lines?, symbol?, source_context?}]. source_context is opaque provenance from a configured provider; Core does not assume Git. Replaces refs wholesale and re-derives governs from the paths, exactly like add_memory." },
                                 "reason": { "type": "string", "description": "WHY this memory is being corrected, in one clause. Recorded as superseded_reason on the retired memory, so the history says what was wrong, not merely that something changed. Omit it and the reply says the history will not carry a why." },
                                 "source": { "type": ["string", "object"], "description": "Provenance of the CORRECTED text, with the same semantics add_memory's metadata.source accepts: a dated string, or {kind: owner-quote|doc|transcript|commit|derived, ref, captured_at}. Written to metadata.source on the replacement. Passed = replaces the old provenance; absent = the old one carries over and the reply names it." },
@@ -670,7 +670,7 @@ async fn _with_watch(
                     },
                     {
                         "name": "neurostrata_task_update",
-                        "description": "Update a task: title (the rename surface: rewrites the task's content and re-embeds it, with the old and new wording appended to history), status (open/in_progress/blocked; while another session holds a live claim on the task, only that session may change it), a note appended to history (the Breath prompt lands here; open to every session), priority, assignee, labels, or blockers. The reply's task leaves out the description; neurostrata_task_get returns it. 'done' is rejected here on purpose: finish with neurostrata_task_complete. Notes are not searched: when a note records a decision or ruling, also save it with neurostrata_add_memory as a rule or fact (metadata.waits_on names the task it waits on). When a note reads as a ruling, the reply's ruling_nudge also names up to three stored rules or facts the ruling may change, found by searching the note: supersede the one it changes, with the exception and the owner's reason.",
+                        "description": "Update a task: title (the rename surface: rewrites the task's content and re-embeds it, with the old and new wording appended to history), status (open/in_progress/blocked; while another session holds a live claim on the task, only that session may change it), a note appended to history (the Breath prompt lands here; open to every session), priority, assignee, labels, blockers, or parent. The reply's task leaves out the description; neurostrata_task_get returns it. 'done' is rejected here on purpose: finish with neurostrata_task_complete. Notes are not searched: when a note records a decision or ruling, also save it with neurostrata_add_memory as a rule or fact (metadata.waits_on names the task it waits on). When a note reads as a ruling, the reply's ruling_nudge also names up to three stored rules or facts the ruling may change, found by searching the note: supersede the one it changes, with the exception and the owner's reason.",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
@@ -683,6 +683,7 @@ async fn _with_watch(
                                 "assignee": { "type": "string", "description": "Who is working this task." },
                                 "add_labels": { "type": "array", "items": { "type": "string" }, "description": "Labels to add without replacing the existing ones." },
                                 "blocked_by": { "type": "array", "items": { "type": "string" }, "description": "Replaces the blocker list outright (an empty array clears it)." },
+                                "parent_id": { "type": "string", "description": "Id of the task this one becomes a subtask of; replaces the old parent, and an empty string removes it. Refused when that task is this one or a subtask of it, and when it is part of what this session is working on but this task is not." },
                                 "session_id": { "type": "string", "description": "Caller session ID to verify claim ownership." },
                                 "agent_id": { "type": "string", "description": "Optional id of the subagent making the call, beside its session's session_id. Recorded as the holder's agent only when the update claims a task no one holds (open -> in_progress)." },
                                 "event_id": { "type": "string", "description": "Optional idempotency event ID for the update receipt." },
@@ -12348,6 +12349,12 @@ async fn handle_supersede_memory(
         };
     let id = old_id.as_str();
 
+    // task_update checks a new parent and deletes the old one's edge; this
+    // would do neither.
+    if old_payload.memory_type == "task" && arguments.get("contained_by").is_some() {
+        return "ERROR: a task's parent is changed with neurostrata_task_update and parent_id, not by superseding it.".to_string();
+    }
+
     // Metadata must be a JSON object for lineage stamps. Legacy scalar/string
     // metadata silently produced success with no stamps, leaving the original
     // active and invisible to the replacement chain.
@@ -12725,8 +12732,9 @@ async fn handle_supersede_memory(
         ));
     }
     if !carried.is_empty() {
+        let contained_by = if old_is_task { "" } else { "contained_by/" };
         report.push_str(&format!(
-            " Carried over UNCHANGED from the old memory: {} -- to replace them pass governs/related_to/contained_by/locations/source, or state one Governs line in the prose.",
+            " Carried over UNCHANGED from the old memory: {} -- to replace them pass governs/related_to/{contained_by}locations/source, or state one Governs line in the prose.",
             carried.join(", ")
         ));
     }
@@ -22863,6 +22871,63 @@ mod tests {
             new_vector,
             StubEmbedder.embed("always use docker").await.unwrap()
         );
+    }
+
+    /// Only task_update changes a task's parent: it checks the new one and
+    /// deletes the old one's edge.
+    #[tokio::test]
+    async fn supersede_does_not_change_a_tasks_parent() {
+        let (store, rule_id) = store_with_one_rule("probe").await;
+        let mut row = payload("a task in an epic");
+        row.memory_type = "task".to_string();
+        row.metadata =
+            serde_json::json!({ "contained_by": ["epic-1"], "task": { "status": "open" } });
+        let vector = StubEmbedder.embed(&row.content).await.unwrap();
+        store.upsert("probe", "task-1", vector, row).await.unwrap();
+        let supersede = |id: &str, parent: Option<Value>| {
+            let mut args =
+                serde_json::json!({ "id": id, "namespace": "probe", "content": "new text" });
+            if let Some(parent) = parent {
+                args["contained_by"] = parent;
+            }
+            handle_supersede_memory(args, Arc::new(StubEmbedder), store.clone(), quiet_bus())
+        };
+        let (_, before) = store.get("probe", "task-1").await.unwrap().unwrap();
+        let rows = store.list("probe", None, None).await.unwrap().len();
+        for parent in [serde_json::json!(["epic-2"]), Value::Null] {
+            assert_eq!(
+                supersede("task-1", Some(parent)).await,
+                "ERROR: a task's parent is changed with neurostrata_task_update and parent_id, \
+                 not by superseding it."
+            );
+            let (_, after) = store.get("probe", "task-1").await.unwrap().unwrap();
+            assert_eq!(after.metadata, before.metadata);
+            assert_eq!(store.list("probe", None, None).await.unwrap().len(), rows);
+        }
+
+        let reply = supersede("task-1", None).await;
+        let (_, successor) = store
+            .get("probe", &new_id_from(&reply))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            successor.metadata["contained_by"],
+            serde_json::json!(["epic-1"])
+        );
+        assert!(
+            reply.contains("UNCHANGED from the old memory: contained_by")
+                && reply.contains("pass governs/related_to/locations/source"),
+            "{reply}"
+        );
+
+        let reply = supersede(&rule_id, Some(serde_json::json!(["epic-1"]))).await;
+        let (_, rule) = store
+            .get("probe", &new_id_from(&reply))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(rule.metadata["contained_by"], serde_json::json!(["epic-1"]));
     }
 
     /// History is not a chain to rewrite: correct the current row instead.

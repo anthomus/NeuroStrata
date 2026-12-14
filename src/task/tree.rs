@@ -63,7 +63,7 @@ impl<'a> TaskTree<'a> {
     }
 
     /// The id that carries the work now: `id`, or the task that replaced it.
-    fn current<'s>(&self, id: &'s str) -> &'s str
+    pub(crate) fn current<'s>(&self, id: &'s str) -> &'s str
     where
         'a: 's,
     {
@@ -113,6 +113,11 @@ impl<'a> TaskTree<'a> {
         self.walk(root, true).contains(&self.current(id))
     }
 
+    /// `id` is `root` or a subtask of it, at any depth. A blocker is not one.
+    pub(crate) fn is_at_or_below(&self, root: &str, id: &str) -> bool {
+        self.walk(root, false).contains(&self.current(id))
+    }
+
     /// Subtasks at any depth that still count as unfinished. Blockers are not
     /// subtasks. Nor is a task in a parent loop with `root`: each would wait
     /// for the other, and neither could be completed.
@@ -127,7 +132,7 @@ impl<'a> TaskTree<'a> {
                     && !gate::is_retired(&r.payload.metadata, self.now)
                     && !archived_flag(&r.payload.metadata)
             })
-            .filter(|r| !self.walk(&r.id, false).contains(&self.current(root)))
+            .filter(|r| !self.is_at_or_below(&r.id, root))
             .collect()
     }
 
