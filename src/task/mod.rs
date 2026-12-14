@@ -7147,7 +7147,6 @@ pub async fn record_tool_receipt(
 
 // ── tool: neurostrata_task_create ──────────────────────────────────────────
 
-#[cfg(test)]
 /// The id to store for `parent`, or why it cannot be one. A parent must exist
 /// and be a task, or the CONTAINS edge points at nothing. An older release may
 /// hold it under a differently-cased prefix, so the edge binds the row that
@@ -7181,6 +7180,7 @@ async fn checked_parent(
         .to_string())
 }
 
+#[cfg(test)]
 pub async fn handle_task_create(
     args: Value,
     emb: Arc<dyn Embedder>,
@@ -7591,8 +7591,8 @@ static SESSION_CLAIM_LOCKS: LockRegistry<(String, String)> = OnceLock::new();
 
 /// Held from before a claim reads what the session holds until the claim is
 /// saved, so two claims at once by one session cannot both start a tree. An
-/// update that sets a task's parent holds it too, because what it may do
-/// depends on what the session is working on.
+/// update that sets a task's parent or blockers holds it too, because what it
+/// may do depends on what the session is working on.
 /// Taken before any `claim_lock`; see [`SESSION_FILE_LOCK`] for the order.
 pub(crate) fn session_claim_lock(namespace: &str, session: &str) -> Arc<tokio::sync::Mutex<()>> {
     registered_lock(
@@ -9472,6 +9472,47 @@ fn refuse_parent(
     })
 }
 
+/// Why `session` may not change the links of `id`: it would be left with a
+/// focus more than the `before` ones, so it would work on another tree without
+/// a claim having been refused. `rows` have the change in place, and here get
+/// the release that goes with it: `id` moves to `released`'s status, and what
+/// its holder gives up below it too.
+fn refuse_new_focus(
+    rows: &mut [SearchResult],
+    before: &[String],
+    session: &str,
+    id: &str,
+    released: Option<(Status, &str)>,
+    now: i64,
+) -> Option<String> {
+    if let Some((status, holder)) = released {
+        let open = |rows: &mut [SearchResult], ids: &[String], status: Status| {
+            for row in rows.iter_mut().filter(|r| ids.contains(&r.id)) {
+                task_obj_mut(&mut row.payload).insert("status".to_string(), json!(status.as_str()));
+            }
+        };
+        open(rows, &[id.to_string()], status);
+        let below: Vec<String> = tree::TaskTree::new(rows, now)
+            .held_below(id, holder)
+            .iter()
+            .map(|r| r.id.clone())
+            .collect();
+        open(rows, &below, Status::Open);
+    }
+    let tree = tree::TaskTree::new(rows, now);
+    let after = tree.focuses(session);
+    if after.len() <= before.len() {
+        return None;
+    }
+    let extra = after.iter().find(|r| !before.contains(&r.id))?;
+    Some(format!(
+        "ERROR: this change would take '{}' ({}) out of what this session is working on while \
+         the session still holds it. Release it first with neurostrata_task_update and status \
+         'open', then make the change.",
+        extra.payload.content, extra.id
+    ))
+}
+
 /// Makes `parent` the only parent of the task, or leaves it without one. The
 /// record of the old parent's edge goes too: a save replaces it only when the
 /// row still declares some edge.
@@ -9711,7 +9752,7 @@ pub async fn handle_task_update(
     };
 
     // Only a move to in_progress can give the caller a claim. A release ends
-    // the holder's claims in the tree, whoever asks for it. A new parent is
+    // the holder's claims in the tree, whoever asks for it. New links are
     // judged by what the caller works on, which no claim may change meanwhile.
     let calling_session =
         caller_session_id(arg_str(&args, "session_id")).filter(|s| claim::is_session(Some(s)));
@@ -9721,7 +9762,7 @@ pub async fn handle_task_update(
     let releasing = matches!(target, Some(Status::Open | Status::Blocked));
     let own_lock = calling_session
         .clone()
-        .filter(|_| claiming_session.is_some() || wanted_parent.is_some());
+        .filter(|_| claiming_session.is_some() || wanted_parent.is_some() || has_blocked_by);
     // Sorted, so two calls that need the same locks take them in one order.
     let locks_with = |holder: Option<String>| -> std::collections::BTreeSet<String> {
         own_lock.iter().cloned().chain(holder).collect()
@@ -9798,8 +9839,10 @@ pub async fn handle_task_update(
     }
     let claim_now = chrono::Utc::now().timestamp();
     let claimant = claiming_session.as_deref();
+    let new_blockers = has_blocked_by && blocked_by_of(&task.payload) != blocked_by;
+    let limited = calling_session.as_deref().filter(|_| one_task_tree());
     // A new parent is judged by the rows whoever calls.
-    let listed = if wanted_parent.is_some() {
+    let listed = if wanted_parent.is_some() || (new_blockers && limited.is_some()) {
         task_rows(&store, &namespace).await
     } else {
         rows_for_claim(&store, &namespace, claimant, &task).await
@@ -9833,6 +9876,15 @@ pub async fn handle_task_update(
             parent_change = Some((old.into_iter().map(String::from).collect(), parent));
         }
     }
+    let limited = limited.filter(|_| parent_change.is_some() || new_blockers);
+    let focuses_before = limited.map(|session| {
+        let tree = tree::TaskTree::new(&rows, claim_now);
+        let focuses = tree.focuses(session);
+        (
+            session,
+            focuses.iter().map(|r| r.id.clone()).collect::<Vec<_>>(),
+        )
+    });
     // A claim in the same call is judged with the new parent in place.
     if let Some((_, parent)) = &parent_change {
         if let Some(row) = rows.iter_mut().find(|r| r.id == id) {
@@ -9844,6 +9896,13 @@ pub async fn handle_task_update(
     if has_blocked_by {
         if let Some(row) = rows.iter_mut().find(|r| r.id == id) {
             task_obj_mut(&mut row.payload).insert("blocked_by".to_string(), json!(blocked_by));
+        }
+    }
+    if let Some((session, before)) = &focuses_before {
+        let released = target.zip(released_from.as_deref());
+        let refused = refuse_new_focus(&mut rows, before, session, &id, released, claim_now);
+        if let Some(refused) = refused {
+            return refused;
         }
     }
     let tree = tree::TaskTree::new(&rows, claim_now);
@@ -10069,8 +10128,7 @@ pub async fn handle_task_update(
         parent_change
             .as_ref()
             .map(|(old, new)| parent_note(old, new.as_deref())),
-        (has_blocked_by && old_blockers != blocked_by)
-            .then(|| blockers_note(&old_blockers, &blocked_by)),
+        new_blockers.then(|| blockers_note(&old_blockers, &blocked_by)),
     ];
     for reason in links.into_iter().flatten() {
         let link_ctx = Ctx {
@@ -39673,6 +39731,221 @@ exit 0
                 "{refused}"
             );
             assert_eq!(stored_metadata(&inner, &id).await, before);
+        }
+
+        /// `change` by ses_a on `id` is refused because `extra` would become a
+        /// focus of its own, and nothing is written.
+        async fn assert_second_focus(
+            store: &Arc<dyn VectorStore>,
+            id: &str,
+            change: Value,
+            extra: (&str, &str),
+        ) {
+            let before = (
+                stored_metadata(store, id).await,
+                contains_pairs(store).await,
+            );
+            let mut args = json!({ "session_id": "ses_a", "note": "why" });
+            for (k, v) in change.as_object().unwrap() {
+                args[k] = v.clone();
+            }
+            let (title, extra) = extra;
+            assert_eq!(
+                update_with(store, id, args).await,
+                format!(
+                    "ERROR: this change would take '{title}' ({extra}) out of what this session \
+                     is working on while the session still holds it. Release it first with \
+                     neurostrata_task_update and status 'open', then make the change."
+                )
+            );
+            let after = (
+                stored_metadata(store, id).await,
+                contains_pairs(store).await,
+            );
+            assert_eq!(after, before);
+        }
+
+        /// What `session` is working on, by the stored rows.
+        async fn stored_focuses(
+            store: &Arc<dyn VectorStore>,
+            session: &str,
+        ) -> std::collections::BTreeSet<String> {
+            let rows = task_rows(store, "MyProj").await.unwrap();
+            let tree = tree::TaskTree::new(&rows, chrono::Utc::now().timestamp());
+            tree.focuses(session).iter().map(|r| r.id.clone()).collect()
+        }
+
+        #[tokio::test]
+        async fn a_move_does_not_give_the_session_a_second_focus() {
+            let store = store_with_namespace("MyProj").await;
+            let focus = task(&store, "focus", json!({})).await;
+            let middle = task(&store, "middle", json!({ "parent_id": focus })).await;
+            let held = task(&store, "held", json!({ "parent_id": middle })).await;
+            let other = task(&store, "unrelated", json!({})).await;
+            accepted(&claim_as(&store, &focus, "ses_a").await);
+            accepted(&claim_as(&store, &held, "ses_a").await);
+
+            // The held task itself, and the unheld one above it.
+            for id in [&held, &middle] {
+                for parent in ["", other.as_str()] {
+                    for status in [Value::Null, json!("in_progress")] {
+                        if id == &middle && !status.is_null() {
+                            continue; // a claim outside the tree, tested above
+                        }
+                        let mut change = json!({ "parent_id": parent });
+                        if !status.is_null() {
+                            change["status"] = status;
+                        }
+                        assert_second_focus(&store, id, change, ("held", &held)).await;
+                    }
+                }
+            }
+
+            // To another place in the tree, and out of it with its release.
+            accepted(&set_parent_as(&store, &held, &focus, Some("ses_a")).await);
+            assert_eq!(
+                contains_pairs(&store).await,
+                pairs(&[(&focus, &middle), (&focus, &held)])
+            );
+            assert!(holds(&store, &held, "ses_a").await);
+            let out = json!({ "session_id": "ses_a", "parent_id": other, "status": "open" });
+            accepted(&update_with(&store, &held, out).await);
+            assert!(!holds(&store, &held, "ses_a").await);
+            assert_eq!(
+                contains_pairs(&store).await,
+                pairs(&[(&focus, &middle), (&other, &held)])
+            );
+            assert_eq!(stored_focuses(&store, "ses_a").await, [focus].into());
+
+            // Without a session there is nothing to judge.
+            accepted(&set_parent_as(&store, &middle, "", None).await);
+        }
+
+        #[tokio::test]
+        async fn a_changed_blocker_list_does_not_give_a_second_focus() {
+            let store = store_with_namespace("MyProj").await;
+            let held = task(&store, "held blocker", json!({})).await;
+            let unheld = task(&store, "unheld blocker", json!({})).await;
+            let focus = task(&store, "focus", json!({ "blocked_by": [held, unheld] })).await;
+            accepted(&claim_as(&store, &focus, "ses_a").await);
+            accepted(&claim_as(&store, &held, "ses_a").await);
+            let extra = ("held blocker", held.as_str());
+            for left in [json!([]), json!([unheld])] {
+                assert_second_focus(&store, &focus, json!({ "blocked_by": left }), extra).await;
+            }
+            let keep = json!({ "session_id": "ses_a", "blocked_by": [held] });
+            accepted(&update_with(&store, &focus, keep).await);
+            assert_eq!(
+                stored_task(&store, &focus).await["blocked_by"],
+                json!([held])
+            );
+
+            // Releasing the focus leaves the blocker as the only one.
+            let clear = json!({ "session_id": "ses_a", "blocked_by": [], "status": "open" });
+            accepted(&update_with(&store, &focus, clear).await);
+            assert_eq!(stored_task(&store, &focus).await["blocked_by"], json!([]));
+            assert_eq!(stored_focuses(&store, "ses_a").await, [held].into());
+        }
+
+        /// A release takes the rest of the tree along, so what is below the
+        /// released task is no second focus.
+        #[tokio::test]
+        async fn a_release_with_a_move_is_judged_with_the_whole_tree_released() {
+            let store = store_with_namespace("MyProj").await;
+            let blocker = task(&store, "blocker", json!({})).await;
+            let focus = task(&store, "focus", json!({ "blocked_by": [blocker] })).await;
+            let mut held = vec![focus.clone(), blocker.clone()];
+            for title in ["one", "two"] {
+                held.push(task(&store, title, json!({ "parent_id": focus })).await);
+            }
+            for id in &held {
+                accepted(&claim_as(&store, id, "ses_a").await);
+            }
+            let other = task(&store, "unrelated", json!({})).await;
+            let change = json!({ "session_id": "ses_a", "status": "blocked", "note": "later",
+                                 "parent_id": other, "blocked_by": [] });
+            let reply = accepted(&update_with(&store, &focus, change).await);
+            let released: std::collections::BTreeSet<String> = held[2..].iter().cloned().collect();
+            assert_eq!(named(&reply["released_with"]), released, "{reply}");
+            assert_eq!(stored_focuses(&store, "ses_a").await, [blocker].into());
+        }
+
+        #[tokio::test]
+        async fn with_the_switch_off_or_two_trees_joined_a_move_is_not_refused() {
+            let store = store_with_namespace("MyProj").await;
+            let (first, second) = two_old_trees(&store, "ses_a").await;
+            accepted(&set_parent_as(&store, &second, &first, Some("ses_a")).await);
+            assert_eq!(contains_pairs(&store).await, pairs(&[(&first, &second)]));
+            assert_eq!(
+                stored_focuses(&store, "ses_a").await,
+                [first.clone()].into()
+            );
+
+            let extra = ("second old tree", second.as_str());
+            assert_second_focus(&store, &second, json!({ "parent_id": "" }), extra).await;
+            let _limit = LimitConfig::new(LIMIT_OFF);
+            accepted(&set_parent_as(&store, &second, "", Some("ses_a")).await);
+            assert!(contains_pairs(&store).await.is_empty());
+            assert_eq!(
+                stored_focuses(&store, "ses_a").await,
+                [first, second].into()
+            );
+        }
+
+        #[tokio::test]
+        async fn an_archived_parent_is_taken_by_create_and_update() {
+            let store = store_with_namespace("MyProj").await;
+            let parent = task(&store, "archived", json!({})).await;
+            let (vector, mut payload) = store.get("MyProj", &parent).await.unwrap().unwrap();
+            payload.metadata["archived"] = json!(true);
+            store
+                .upsert("MyProj", &parent, vector, payload)
+                .await
+                .unwrap();
+            let created = task(&store, "created", json!({ "parent_id": parent })).await;
+            let moved = task(&store, "moved", json!({})).await;
+            accepted(&set_parent_as(&store, &moved, &parent, None).await);
+            for id in [&created, &moved] {
+                let metadata = stored_metadata(&store, id).await;
+                assert_eq!(metadata["contained_by"], json!([parent]));
+            }
+            assert_eq!(
+                contains_pairs(&store).await,
+                pairs(&[(&parent, &created), (&parent, &moved)])
+            );
+        }
+
+        #[tokio::test]
+        async fn a_new_parent_replaces_both_of_two() {
+            let store = store_with_namespace("MyProj").await;
+            let a = task(&store, "parent a", json!({})).await;
+            let b = task(&store, "parent b", json!({})).await;
+            let c = task(&store, "parent c", json!({})).await;
+            for (wanted, left) in [(a.as_str(), Some(&a)), (c.as_str(), Some(&c)), ("", None)] {
+                let id = task(&store, "in two", json!({})).await;
+                let (vector, mut payload) = store.get("MyProj", &id).await.unwrap().unwrap();
+                payload.metadata["contained_by"] = json!([a, b]);
+                store.upsert("MyProj", &id, vector, payload).await.unwrap();
+                let of_id = |all: std::collections::BTreeSet<(String, String)>| {
+                    let mine = all.into_iter().filter(|(_, child)| *child == id);
+                    mine.map(|(parent, _)| parent)
+                        .collect::<std::collections::BTreeSet<_>>()
+                };
+                let both = [a.clone(), b.clone()].into();
+                assert_eq!(of_id(contains_pairs(&store).await), both);
+
+                let reply = accepted(&set_parent_as(&store, &id, wanted, None).await);
+                let new = left.map_or("none", String::as_str);
+                assert_eq!(
+                    reply["appended"]["note"],
+                    json!(format!("parent: {a}, {b} -> {new}"))
+                );
+                let metadata = stored_metadata(&store, &id).await;
+                let expected = left.map(|parent| json!([parent]));
+                assert_eq!(metadata.get("contained_by"), expected.as_ref());
+                let left = left.into_iter().cloned().collect();
+                assert_eq!(of_id(contains_pairs(&store).await), left);
+            }
         }
 
         #[tokio::test]
