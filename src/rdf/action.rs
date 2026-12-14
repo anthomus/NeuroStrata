@@ -9307,8 +9307,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
-    /// An action names itself on the move and gives nobody the claim, so it
-    /// cannot put a session into a second task tree.
+    /// An action names itself on the move and makes no claim. A claim the row
+    /// still carries does come back with the move; see `task_claims`.
     #[tokio::test]
     async fn an_action_that_starts_a_task_claims_it_for_no_session() {
         let tmp = tempfile::tempdir().unwrap();
@@ -9374,5 +9374,188 @@ mod tests {
         assert_eq!(task["status"], "in_progress", "{task}");
         assert_eq!(task["history"][0]["session"], "action:start-work", "{task}");
         assert!(crate::task::claim::read_claim(task).is_none(), "{task}");
+    }
+
+    /// What an action, or its undo, does to the claims of sessions.
+    mod task_claims {
+        use super::*;
+        use std::sync::Arc;
+
+        const NS: &str = "ns-action-claims";
+
+        fn row(memory_type: &str, content: &str, metadata: serde_json::Value) -> MemoryPayload {
+            MemoryPayload {
+                content: content.to_string(),
+                user_id: "alice".to_string(),
+                memory_type: memory_type.to_string(),
+                agent_name: None,
+                location: String::new(),
+                location_lines: String::new(),
+                metadata,
+            }
+        }
+
+        /// A store with the actions `to-open` and `to-in-progress`, and the
+        /// tasks `claims-a`, its subtask `claims-a-sub`, and `claims-x`.
+        async fn seeded() -> (tempfile::TempDir, Arc<dyn VectorStore>) {
+            let tmp = tempfile::tempdir().unwrap();
+            let db = tmp.path().join("db");
+            let store: Arc<dyn VectorStore> =
+                Arc::new(crate::store::ladybug::LadybugStore::for_testing(&db, 4).expect("store"));
+            store.init(NS).await.unwrap();
+            let mut rows = Vec::new();
+            for (slug, status) in [("to-open", "open"), ("to-in-progress", "in_progress")] {
+                let action = json!({ "action_type": {
+                    "slug": slug,
+                    "title": slug,
+                    "description": "Moves a task",
+                    "required_role": "editor",
+                    "parameters": { "task_id": {
+                        "param_type": "memory_id",
+                        "required": true,
+                        "target_memory_type": "task"
+                    } },
+                    "submission_criteria": [],
+                    "effects": [{
+                        "op": "transition_task",
+                        "target_param": "task_id",
+                        "new_status": status,
+                        "note_template": "moved"
+                    }]
+                } });
+                rows.push((slug, row("action_type", slug, action)));
+            }
+            for (id, parents) in [
+                ("claims-a", json!([])),
+                ("claims-a-sub", json!(["claims-a"])),
+                ("claims-x", json!([])),
+            ] {
+                let task = json!({
+                    "contained_by": parents,
+                    "task": { "status": "open", "priority": 1, "history": [] }
+                });
+                rows.push((id, row("task", id, task)));
+            }
+            for (id, payload) in rows {
+                store.upsert(NS, id, vec![0.1; 4], payload).await.unwrap();
+            }
+            (tmp, store)
+        }
+
+        async fn act(
+            store: &Arc<dyn VectorStore>,
+            mut args: serde_json::Value,
+        ) -> serde_json::Value {
+            args["namespace"] = json!(NS);
+            let embedder = Arc::new(DummyActionEmbedder);
+            let reply =
+                crate::server::handle_action_with_auth(&args, "alice", embedder, store.clone())
+                    .await;
+            let reply: serde_json::Value = serde_json::from_str(&reply).unwrap();
+            assert_eq!(reply["ok"], true, "{reply}");
+            reply
+        }
+
+        async fn apply(store: &Arc<dyn VectorStore>, slug: &str, id: &str) -> serde_json::Value {
+            let params = json!({ "task_id": id });
+            act(
+                store,
+                json!({ "action": "apply", "slug": slug, "params": params }),
+            )
+            .await
+        }
+
+        async fn undo(
+            store: &Arc<dyn VectorStore>,
+            applied: &serde_json::Value,
+        ) -> serde_json::Value {
+            let receipt = &applied["applied"]["receipt_id"];
+            act(store, json!({ "action": "revert", "receipt_id": receipt })).await
+        }
+
+        async fn claim(store: &Arc<dyn VectorStore>, id: &str, session: &str) {
+            let args = json!({ "namespace": NS, "id": id, "session_id": session });
+            let reply = crate::task::handle_task_claim(args, store.clone()).await;
+            assert!(!reply.starts_with("ERROR"), "{reply}");
+        }
+
+        async fn stored(store: &Arc<dyn VectorStore>, id: &str) -> serde_json::Value {
+            let (_, payload) = store.get(NS, id).await.unwrap().unwrap();
+            payload.metadata["task"].clone()
+        }
+
+        fn holder(task: &serde_json::Value) -> Option<String> {
+            crate::task::claim::holding_session(Some(task))
+        }
+
+        /// In progress, with the claim ended as released.
+        fn assert_claim_ended(task: &serde_json::Value) {
+            assert_eq!(task["status"], "in_progress", "{task}");
+            assert_eq!(task["claim"]["ended"]["reason"], "released", "{task}");
+            assert_eq!(holder(task), None, "{task}");
+        }
+
+        #[tokio::test]
+        async fn a_transition_action_that_releases_a_task_releases_its_tree() {
+            let (_tmp, store) = seeded().await;
+            claim(&store, "claims-a", "ses_a").await;
+            claim(&store, "claims-a-sub", "ses_a").await;
+            let reply = apply(&store, "to-open", "claims-a").await;
+            assert_eq!(reply["outcome"], "applied", "{reply}");
+            assert_eq!(reply["released_with"], json!(["claims-a-sub"]), "{reply}");
+            let sub = stored(&store, "claims-a-sub").await;
+            assert_eq!(sub["status"], "open", "{sub}");
+            assert_eq!(sub["claim"]["ended"]["reason"], "released", "{sub}");
+            let note = &sub["history"].as_array().unwrap().last().unwrap()["note"];
+            assert_eq!(note, "released with 'claims-a'");
+            claim(&store, "claims-x", "ses_a").await;
+        }
+
+        #[tokio::test]
+        async fn undoing_a_release_does_not_give_a_session_a_second_tree() {
+            let (_tmp, store) = seeded().await;
+            claim(&store, "claims-a", "ses_a").await;
+            let applied = apply(&store, "to-open", "claims-a").await;
+            claim(&store, "claims-x", "ses_a").await;
+            let reply = undo(&store, &applied).await;
+            assert_eq!(reply["released_with"], json!(["claims-a"]), "{reply}");
+            assert_claim_ended(&stored(&store, "claims-a").await);
+            let other = stored(&store, "claims-x").await;
+            assert_eq!(holder(&other).as_deref(), Some("ses_a"), "{other}");
+            claim(&store, "claims-a", "ses_b").await;
+
+            // A session that works on nothing else gets its claim back.
+            let (_tmp, store) = seeded().await;
+            claim(&store, "claims-a", "ses_a").await;
+            let applied = apply(&store, "to-open", "claims-a").await;
+            let reply = undo(&store, &applied).await;
+            assert!(reply.get("released_with").is_none(), "{reply}");
+            let task = stored(&store, "claims-a").await;
+            assert_eq!(holder(&task).as_deref(), Some("ses_a"), "{task}");
+        }
+
+        #[tokio::test]
+        async fn starting_a_task_with_an_old_claim_does_not_give_a_second_tree() {
+            for has_focus in [true, false] {
+                let (_tmp, store) = seeded().await;
+                claim(&store, "claims-a", "ses_a").await;
+                // An older daemon left the task open under its claim.
+                let (vector, mut payload) = store.get(NS, "claims-a").await.unwrap().unwrap();
+                payload.metadata["task"]["status"] = json!("open");
+                store.upsert(NS, "claims-a", vector, payload).await.unwrap();
+                if has_focus {
+                    claim(&store, "claims-x", "ses_a").await;
+                }
+                let reply = apply(&store, "to-in-progress", "claims-a").await;
+                let task = stored(&store, "claims-a").await;
+                if has_focus {
+                    assert_eq!(reply["released_with"], json!(["claims-a"]), "{reply}");
+                    assert_claim_ended(&task);
+                } else {
+                    assert!(reply.get("released_with").is_none(), "{reply}");
+                    assert_eq!(holder(&task).as_deref(), Some("ses_a"), "{task}");
+                }
+            }
+        }
     }
 }

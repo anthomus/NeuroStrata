@@ -10454,6 +10454,17 @@ pub(crate) async fn handle_action(
     handle_action_with_auth(arguments, &current_authenticated_principal(), emb, store).await
 }
 
+/// The task claims after an action or its undo. Runs here and not in
+/// `apply_action`, which holds its tasks' locks until it returns.
+async fn settle_claims(
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+    receipt: &crate::rdf::action::ActionReceiptPayload,
+) -> Option<crate::task::TreeRelease> {
+    let now = chrono::Utc::now().timestamp();
+    crate::task::settle_action_claims(store, namespace, &receipt.task_deltas, now).await
+}
+
 pub(crate) async fn handle_action_with_auth(
     arguments: &Value,
     authenticated_principal: &str,
@@ -10596,7 +10607,8 @@ pub(crate) async fn handle_action_with_auth(
             };
             match crate::rdf::action::apply_action(lb_store, &invocation, emb.as_ref()).await {
                 Ok(crate::rdf::action::ActionApplyOutcome::Applied { receipt_id, receipt }) => {
-                    serde_json::json!({
+                    let claims = settle_claims(&store, &namespace, &receipt).await;
+                    let mut reply = serde_json::json!({
                         "ok": true,
                         "action": "apply",
                         "outcome": "applied",
@@ -10604,8 +10616,11 @@ pub(crate) async fn handle_action_with_auth(
                             "receipt_id": receipt_id,
                             "receipt": receipt,
                         }
-                    })
-                    .to_string()
+                    });
+                    if let Some(claims) = claims {
+                        claims.add_to(&mut reply);
+                    }
+                    reply.to_string()
                 }
                 Ok(crate::rdf::action::ActionApplyOutcome::Rejected { failures }) => {
                     serde_json::json!({
@@ -10648,12 +10663,18 @@ pub(crate) async fn handle_action_with_auth(
                 force,
             };
             match crate::rdf::action::revert_action(lb_store, &revert_inv, emb.as_ref()).await {
-                Ok(reverted) => serde_json::json!({
-                    "ok": true,
-                    "action": "revert",
-                    "reverted": reverted,
-                })
-                .to_string(),
+                Ok(reverted) => {
+                    let claims = settle_claims(&store, &namespace, &reverted.revert_receipt).await;
+                    let mut reply = serde_json::json!({
+                        "ok": true,
+                        "action": "revert",
+                        "reverted": reverted,
+                    });
+                    if let Some(claims) = claims {
+                        claims.add_to(&mut reply);
+                    }
+                    reply.to_string()
+                }
                 Err(e) => serde_json::json!({
                     "ok": false,
                     "action": "revert",

@@ -142,6 +142,43 @@ impl<'a> TaskTree<'a> {
             .collect()
     }
 
+    /// What `session` still holds in `root`'s tree once it has let go of
+    /// `root`; nothing if it holds `root` again. A loop can put the session's
+    /// focus in the tree of a subtask. The focus is left out, so that
+    /// releasing the subtask keeps it.
+    pub(crate) fn held_below(&self, root: &str, session: &str) -> Vec<&'a SearchResult> {
+        let root = self.current(root);
+        let mut held = self.tasks_held_by(session);
+        if held.iter().any(|r| r.id == root) {
+            return Vec::new();
+        }
+        // With `root` among them, the claim times decide a loop as they did
+        // before the release.
+        let mut before = held.clone();
+        before.extend(self.by_id.get(root));
+        let focuses = self.focuses_among(before);
+        let below = self.walk(root, true);
+        held.retain(|r| below.contains(&r.id.as_str()) && !focuses.iter().any(|f| f.id == r.id));
+        held
+    }
+
+    /// Those of `ids` that `session` would have to give up to be left with
+    /// one focus, the latest claim first. `ids` are claims it got back; its
+    /// other claims stay, however many trees they are in.
+    pub(crate) fn beside_focus(&self, session: &str, ids: &[&str]) -> Vec<&'a SearchResult> {
+        let mut held = self.tasks_held_by(session);
+        let mut extra = Vec::new();
+        loop {
+            let focuses = self.focuses_among(held.clone());
+            let next = focuses.iter().rev().find(|f| ids.contains(&f.id.as_str()));
+            let Some(&next) = next.filter(|_| focuses.len() > 1) else {
+                return extra;
+            };
+            held.retain(|r| r.id != next.id);
+            extra.push(next);
+        }
+    }
+
     /// Held tasks that are in no other held task's tree, earliest claim first.
     /// Tasks in a loop are in each other's trees; the first one claimed stands
     /// for them, so a session that holds something always has a focus.
@@ -389,6 +426,71 @@ mod tests {
                 KernelFocusDecision::NoSession
             );
         }
+    }
+
+    #[test]
+    fn releasing_a_task_takes_what_is_held_below_it() {
+        let of = |id: &str, parents: &[&str], blocked_by: &[&str], session: &str| {
+            row(id, parents, blocked_by, "in_progress", Some(session))
+        };
+        let rows = [
+            row("A", &[], &["D"], "open", None),
+            row("B", &["A"], &[], "open", None),
+            of("C", &["B"], &[], "s"),
+            of("D", &[], &[], "s"),
+            of("E", &["A"], &[], "other"),
+            of("X", &[], &[], "s"),
+        ];
+        let tree = TaskTree::new(&rows, NOW);
+        assert_eq!(ids(&tree.held_below("A", "s")), ["C", "D"]);
+        assert_eq!(ids(&tree.held_below("A", "other")), ["E"]);
+        assert!(tree.held_below("B", "nobody").is_empty());
+        assert!(
+            tree.held_below("C", "s").is_empty(),
+            "a task the session holds again keeps its tree"
+        );
+    }
+
+    #[test]
+    fn releasing_a_subtask_that_waits_for_the_focus_keeps_the_focus() {
+        let (first, second) = ("2026-12-14T09:00:00Z", "2026-12-14T11:00:00Z");
+        let a = claimed_at(row("A", &[], &[], "in_progress", Some("s")), first);
+        let b = claimed_at(row("B", &["A"], &["A"], "in_progress", Some("s")), second);
+        let released = |mut row: SearchResult| {
+            let task = row.payload.metadata["task"].as_object_mut().unwrap();
+            claim::clear_holder(task, claim::EndReason::Released, second, None, true);
+            task.insert("status".into(), json!("open"));
+            row
+        };
+        let rows = [a.clone(), released(b.clone())];
+        assert!(TaskTree::new(&rows, NOW).held_below("B", "s").is_empty());
+        let rows = [released(a), b];
+        assert_eq!(ids(&TaskTree::new(&rows, NOW).held_below("A", "s")), ["B"]);
+    }
+
+    #[test]
+    fn a_claim_given_back_beside_a_focus_is_extra() {
+        let held = |id: &str, parents: &[&str], at: &str| {
+            claimed_at(row(id, parents, &[], "in_progress", Some("s")), at)
+        };
+        let (first, second) = ("2026-12-14T09:00:00Z", "2026-12-14T11:00:00Z");
+        let rows = [
+            held("A", &[], first),
+            held("B", &["A"], first),
+            held("X", &[], second),
+        ];
+        let extra = |rows: &[SearchResult], got_back: &[&str]| {
+            ids(&TaskTree::new(rows, NOW).beside_focus("s", got_back))
+        };
+        assert_eq!(extra(&rows, &["A", "B"]), ["A", "B"], "the whole tree");
+        assert_eq!(extra(&rows, &["B"]), Vec::<String>::new(), "still below A");
+        assert_eq!(extra(&rows, &["X"]), ["X"]);
+        assert_eq!(extra(&rows[..2], &["A"]), Vec::<String>::new());
+        assert_eq!(
+            extra(&rows, &["A", "B", "X"]),
+            ["X"],
+            "of two trees given back, the one claimed first stays"
+        );
     }
 
     #[test]

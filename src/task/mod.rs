@@ -602,6 +602,10 @@ const CLAIM_NOTE: &str = "claim";
 /// The note recorded when a parent's completion opens its follow-up.
 const FOLLOW_UP_ACTIVATED_NOTE: &str = "follow-up activated: its parent completion is done";
 
+/// How the note begins on a task released because the one above it was; the
+/// quoted title of that task follows.
+const RELEASED_WITH: &str = "released with '";
+
 /// Whether the daemon wrote this history entry by itself. Entries store no
 /// author kind, so the rows already stored can only be told by the move and
 /// the wording together. `from == to` alone is not enough: an agent's note can
@@ -624,7 +628,7 @@ fn is_automatic_note(entry: &Value, note: &str) -> bool {
             "release: session '",
             "release: the claim by session '",
             "release: the holder never recorded a session",
-        ]);
+        ]) || (note.starts_with(RELEASED_WITH) && note.ends_with('\''));
     }
     note == FOLLOW_UP_ACTIVATED_NOTE
         || (note.starts_with("renamed: '") && note.contains("' -> '") && note.ends_with('\''))
@@ -1010,6 +1014,7 @@ mod session_start_section_tests {
             json!({ "from": "in_progress", "to": "open", "note": "release: session 'ses_a' was taken over by session 'ses_b': it is gone" }),
             json!({ "from": "in_progress", "to": "open", "note": "release: the claim by session 'ses_a' had ended" }),
             json!({ "from": "in_progress", "to": "open", "note": "release: the holder never recorded a session" }),
+            json!({ "from": "in_progress", "to": "open", "note": "released with 'the parent'" }),
             json!({ "from": "open", "to": "in_progress", "note": "claim (took over a stale claim by agent-a)" }),
             json!({ "from": "open", "to": "in_progress", "note": "claim (took over a live claim by agent-a: it is gone)" }),
             json!({ "from": "blocked", "to": "open", "note": FOLLOW_UP_ACTIVATED_NOTE }),
@@ -3536,6 +3541,10 @@ fn seed_expand_next_hops(namespace: &str, seeds: &[String], edges: &[Value]) -> 
 /// under a claim-holder's guard (or a snapshot) and only reach for the session
 /// file. Following that order is what keeps claim/complete/update from
 /// deadlocking against a session hook.
+///
+/// [`release_tree`] runs under the lock of the session whose claims it ends,
+/// after the released task's own `claim_lock` is gone, and then takes the
+/// lock of each task below it, one at a time.
 static SESSION_FILE_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
     std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
 
@@ -7616,6 +7625,203 @@ fn add_waits_for(reply: &mut Value, tree: &tree::TaskTree<'_>, id: &str) {
     }
 }
 
+const UNLISTED_NOTE: &str = "The tasks could not be listed, so claims that should have ended with this call may still be held. Look for them with neurostrata_task_list, status 'in_progress'.";
+
+/// The claims that ended with another task's release, for the reply.
+#[derive(Default)]
+pub(crate) struct TreeRelease {
+    pub(crate) released: Vec<String>,
+    /// Should have been released, but the store failed.
+    pub(crate) still_held: Vec<String>,
+    /// The tasks could not be listed, so `still_held` may lack some.
+    pub(crate) unlisted: bool,
+}
+
+impl TreeRelease {
+    /// What became of the claim on `id`. `Ok(false)`: the session had already
+    /// lost it, so there is nothing to tell.
+    fn record(&mut self, id: &str, result: Result<bool, String>) {
+        match result {
+            Ok(true) => self.released.push(id.to_string()),
+            Ok(false) => {}
+            Err(error) => {
+                tracing::warn!(task = id, error = %error, "could not release a task with its tree");
+                self.still_held.push(id.to_string());
+            }
+        }
+    }
+
+    fn absorb(&mut self, other: TreeRelease) {
+        self.released.extend(other.released);
+        self.still_held.extend(other.still_held);
+        self.unlisted |= other.unlisted;
+    }
+
+    pub(crate) fn add_to(&self, reply: &mut Value) {
+        reply["released_with"] = json!(self.released);
+        if !self.still_held.is_empty() {
+            reply["still_held"] = json!(self.still_held);
+        }
+        if self.unlisted {
+            reply["still_held_note"] = json!(UNLISTED_NOTE);
+        }
+    }
+}
+
+/// Takes `session`'s claim off task `id` as `change` says and saves the row.
+/// False when the session no longer holds it: the row is read again under its
+/// own lock, since another session can take the task until then. The caller
+/// holds no `claim_lock`.
+async fn take_claim_off(
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+    id: &str,
+    session: &str,
+    change: impl FnOnce(&Task) -> Result<Task, String>,
+) -> Result<bool, String> {
+    let _claim_guard = claim_lock(id).lock_owned().await;
+    let (task, vector) = load_task(store, namespace, id).await?;
+    let holder = claim::holding_session(task.payload.metadata.get("task"));
+    if holder.as_deref() != Some(session) {
+        return Ok(false);
+    }
+    let changed = change(&task)?;
+    save_task(store, namespace, &task.id, vector, changed.payload).await?;
+    let roots = session_file_roots_for(&Value::Null, &task);
+    clear_finished_task_from_session_file(store, namespace, &task.id, &roots).await;
+    Ok(true)
+}
+
+/// Releases what `session` still holds in `root`'s tree, except `root`.
+/// The caller holds `session`'s lock and no claim_lock. `root` is released
+/// already, so a failure here is reported and never an error.
+pub(crate) async fn release_tree(
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+    root: &str,
+    session: &str,
+    now: i64,
+) -> TreeRelease {
+    let mut release = TreeRelease::default();
+    let rows = match task_rows(store, namespace).await {
+        Ok(rows) => rows,
+        Err(error) => {
+            tracing::warn!(task = root, error = %error, "could not release a task's tree");
+            release.unlisted = true;
+            return release;
+        }
+    };
+    let title = rows
+        .iter()
+        .find(|r| r.id == root)
+        .map_or(root, |r| r.payload.content.as_str());
+    let note = format!("{RELEASED_WITH}{title}'");
+    for row in tree::TaskTree::new(&rows, now).held_below(root, session) {
+        let result = take_claim_off(store, namespace, &row.id, session, |task| {
+            let ctx = Ctx {
+                reason: note.clone(),
+                extraction_edge_exists: false,
+                actor: task.claim_fields().assignee.unwrap_or("unknown").into(),
+                session: session.to_string(),
+            };
+            apply(task, Status::Open, &ctx).map_err(|e| e.to_string())
+        })
+        .await;
+        release.record(&row.id, result);
+    }
+    release
+}
+
+/// Brings the claims in step with an action, or the undo of one, after it is
+/// committed and its locks are free. A task it released takes its tree along,
+/// as in task_update. A claim it gave a session that works on something else
+/// by now is ended, or the session would be in two trees. `None` when it did
+/// neither. The caller holds no session lock and no `claim_lock`.
+pub(crate) async fn settle_action_claims(
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+    deltas: &[crate::rdf::action::TaskDelta],
+    now: i64,
+) -> Option<TreeRelease> {
+    let holder = |p: &MemoryPayload| claim::holding_session(p.metadata.get("task"));
+    // One action can move a task twice: only the first and last state count.
+    let mut moved: Vec<(&str, Option<String>, Option<String>)> = Vec::new();
+    for delta in deltas {
+        let after = holder(&delta.after_payload);
+        match moved.iter_mut().find(|(id, ..)| *id == delta.task_id) {
+            Some((_, _, last)) => *last = after,
+            None => moved.push((&delta.task_id, holder(&delta.before_payload), after)),
+        }
+    }
+    moved.retain(|(_, before, after)| before != after);
+
+    let mut settled: Option<TreeRelease> = None;
+    for (root, before, _) in &moved {
+        if let Some(session) = before {
+            let _session_guard = session_claim_lock(namespace, session).lock_owned().await;
+            let release = release_tree(store, namespace, root, session, now).await;
+            settled.get_or_insert_with(Default::default).absorb(release);
+        }
+    }
+    let mut given: std::collections::BTreeMap<&str, Vec<&str>> = Default::default();
+    for (id, _, after) in &moved {
+        if let Some(session) = after {
+            given.entry(session).or_default().push(id);
+        }
+    }
+    // The switch turns off the limit to one tree, and this with it.
+    for (session, ids) in given.into_iter().filter(|_| one_task_tree()) {
+        let ended = end_claims_beside_focus(store, namespace, session, &ids, now).await;
+        if let Some(ended) = ended {
+            settled.get_or_insert_with(Default::default).absorb(ended);
+        }
+    }
+    settled
+}
+
+/// Ends `session`'s claims on those of `ids` that would put it in a second
+/// tree. The tasks stay in progress, as the action left them, for any session
+/// to claim. `None` when there are none.
+async fn end_claims_beside_focus(
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+    session: &str,
+    ids: &[&str],
+    now: i64,
+) -> Option<TreeRelease> {
+    let _session_guard = session_claim_lock(namespace, session).lock_owned().await;
+    let mut ended = TreeRelease::default();
+    let rows = match task_rows(store, namespace).await {
+        Ok(rows) => rows,
+        Err(error) => {
+            tracing::warn!(error = %error, "could not check the claims an action gave back");
+            ended.unlisted = true;
+            return Some(ended);
+        }
+    };
+    let extra = tree::TaskTree::new(&rows, now).beside_focus(session, ids);
+    if extra.is_empty() {
+        return None;
+    }
+    for row in extra {
+        let result = take_claim_off(store, namespace, &row.id, session, |task| {
+            let mut task = task.clone();
+            // `updated_at` stays: an undo of the action compares it.
+            let obj = task_obj_mut(&mut task.payload);
+            let mut held = claim::read_claim(&Value::Object(obj.clone()))
+                .ok_or_else(|| "the claim is gone".to_string())?;
+            let note = "its session was working on another task".to_string();
+            let at = machine::timestamp();
+            claim::end_claim(&mut held, claim::EndReason::Released, &at, None, Some(note));
+            claim::write_claim(obj, &held, None);
+            Ok(task)
+        })
+        .await;
+        ended.record(&row.id, result);
+    }
+    Some(ended)
+}
+
 /// Stable id for the durable record of a completion's Superseded pulse.
 fn completion_event_outbox_id(task_id: &str) -> String {
     uuid::Uuid::new_v5(
@@ -9032,6 +9238,10 @@ pub async fn task_claim_with_delivery(
 
 // ── tool: neurostrata_task_update ──────────────────────────────────────────
 
+/// How often a release starts again because the task got a new holder while it
+/// waited for the old one's lock.
+const RELEASE_ATTEMPTS: u32 = 5;
+
 pub async fn handle_task_update(
     args: Value,
     emb: Arc<dyn Embedder>,
@@ -9186,30 +9396,58 @@ pub async fn handle_task_update(
     };
 
     // Resolve the effective row id before taking the claim lock, so every
-    // spelling of one task serializes against a concurrent claim/update.
-    let effective_id = match resolve_task_effective_id(&store, &namespace, &id).await {
-        Ok(effective) => effective,
-        Err(e) => return e,
+    // spelling of one task serializes against a concurrent claim/update. The
+    // same read names the holder, whose lock a release takes first.
+    let found = crate::server::lookup_effective_row(store.as_ref(), &namespace, &id).await;
+    let (effective_id, holder) = match found {
+        Ok(Some((effective, _, row))) => {
+            let holder = claim::holding_session(row.metadata.get("task"));
+            (effective, holder)
+        }
+        Ok(None) => (id.clone(), None),
+        Err(e) => return format!("Failed to read task '{}': {}", id, e),
     };
 
-    // Only a move to in_progress can give the caller a claim.
+    // Only a move to in_progress can give the caller a claim. A release ends
+    // the holder's claims in the tree, whoever asks for it.
     let claiming_session = caller_session_id(arg_str(&args, "session_id"))
         .filter(|s| target == Some(Status::InProgress) && claim::is_session(Some(s)));
-    let session_guard = match &claiming_session {
-        Some(s) => Some(session_claim_lock(&namespace, s).lock_owned().await),
-        None => None,
+    let releasing = matches!(target, Some(Status::Open | Status::Blocked));
+    let mut lock_for = if releasing {
+        holder
+    } else {
+        claiming_session.clone()
     };
-
-    // Serialize the load -> decide -> save -> session-file sequence with
-    // claims and completions of the same task, so an update can neither
-    // resurrect a row a completion just finished nor overwrite a claim that
-    // landed in between.
-    let claim_mutex = claim_lock(&effective_id);
-    let _claim_guard = claim_mutex.lock().await;
-
-    let (mut task, mut vector) = match load_task(&store, &namespace, &effective_id).await {
-        Ok(found) => found,
-        Err(e) => return e,
+    let mut attempts = 0;
+    // `_claim_guard` serializes the load -> decide -> save -> session-file
+    // sequence with claims and completions of the same task, so an update can
+    // neither resurrect a row a completion just finished nor overwrite a claim
+    // that landed in between.
+    let (mut session_guard, _claim_guard, mut task, mut vector, released_from) = loop {
+        let session_guard = match &lock_for {
+            Some(s) => Some(session_claim_lock(&namespace, s).lock_owned().await),
+            None => None,
+        };
+        let claim_guard = claim_lock(&effective_id).lock_owned().await;
+        let (task, vector) = match load_task(&store, &namespace, &effective_id).await {
+            Ok(found) => found,
+            Err(e) => return e,
+        };
+        let holder = claim::holding_session(task.payload.metadata.get("task"));
+        let released_from = holder.filter(|_| releasing);
+        if released_from.is_none() || released_from == lock_for {
+            break (session_guard, claim_guard, task, vector, released_from);
+        }
+        // Another session took the task while this call waited. Its lock
+        // comes before the task's, so both are let go first.
+        attempts += 1;
+        if attempts == RELEASE_ATTEMPTS {
+            return format!(
+                "ERROR: task {} changed hands {} times while this update waited. Nothing was changed. Read it with neurostrata_task_get, then decide again.",
+                task.id, attempts
+            );
+        }
+        lock_for = released_from;
     };
     let id = task.id.clone();
     // A staged follow-up can still be deleted by its parent's rollback. Refuse
@@ -9503,7 +9741,10 @@ pub async fn handle_task_update(
     if let Err(e) = save_task(&store, &namespace, &id, vector, task.payload.clone()).await {
         return e;
     }
-    drop(session_guard);
+    // A release keeps the lock until the tree is released too.
+    if released_from.is_none() {
+        session_guard = None;
+    }
     // The session file is only refreshed for a real claim: a holder-less
     // transition, or an Open row that retained another holder's attribution,
     // must not announce this caller's task.
@@ -9578,6 +9819,11 @@ pub async fn handle_task_update(
         refresh_handoff_after_note(&store, &namespace, &task, &session_roots).await;
     }
     drop(_claim_guard);
+    let tree_release = match &released_from {
+        Some(holder) => Some(release_tree(&store, &namespace, &id, holder, claim_now).await),
+        None => None,
+    };
+    drop(session_guard);
     let event_id = arg_str(&args, "event_id")
         .unwrap_or(&format!("update-{}", id))
         .to_string();
@@ -9653,6 +9899,9 @@ pub async fn handle_task_update(
         "redactions": redactions_json(&redactions),
     });
     add_waits_for(&mut reply, &tree, &id);
+    if let Some(release) = &tree_release {
+        release.add_to(&mut reply);
+    }
     encode(&reply)
 }
 
@@ -35961,8 +36210,8 @@ exit 0
     /// A store wrapper with switchable faults for the recovery/rollback
     /// regression tests: `list` starts failing once the row named by
     /// `arm_list_failure_on_upsert` is upserted, `get` always fails for
-    /// `fail_get_id`, and `list_namespaces` fails outright when
-    /// `fail_namespaces` is set. Everything else delegates.
+    /// `fail_get_id` and `upsert` for `fail_upsert_id`, and `list_namespaces`
+    /// fails outright when `fail_namespaces` is set. Everything else delegates.
     struct FaultStore {
         inner: Arc<dyn VectorStore>,
         arm_list_failure_on_upsert: Option<String>,
@@ -35970,6 +36219,7 @@ exit 0
         list_armed: std::sync::atomic::AtomicBool,
         fail_list: bool,
         fail_get_id: Option<String>,
+        fail_upsert_id: Option<String>,
         fail_namespaces: bool,
         /// Clears this session's context while the namespaces are read.
         clear_on_namespaces: Option<(
@@ -35987,6 +36237,7 @@ exit 0
                 list_armed: std::sync::atomic::AtomicBool::new(false),
                 fail_list: false,
                 fail_get_id: None,
+                fail_upsert_id: None,
                 fail_namespaces: false,
                 clear_on_namespaces: None,
             }
@@ -36005,6 +36256,9 @@ exit 0
             vector: Vec<f32>,
             payload: MemoryPayload,
         ) -> anyhow::Result<crate::traits::UpsertReport> {
+            if self.fail_upsert_id.as_deref() == Some(id) {
+                anyhow::bail!("injected upsert failure");
+            }
             let report = self.inner.upsert(namespace, id, vector, payload).await?;
             if self.arm_list_failure_on_upsert.as_deref() == Some(id) {
                 self.list_armed
@@ -37921,6 +38175,9 @@ exit 0
                     );
                     assert_eq!(reply["status"], "in_progress", "{reply}");
                     assert!(reply.get("waits_for").is_none(), "{reply}");
+                    let open = json!({ "session_id": session, "status": "open" });
+                    let reply = accepted(&update_with(&store, &id, open).await);
+                    assert!(reply.get("released_with").is_none(), "{reply}");
                 }
             }
         }
@@ -38021,6 +38278,218 @@ exit 0
                 assert!(reply.get("waits_for").is_none(), "{reply}");
                 assert!(reply.get("waits_for_note").is_none(), "{reply}");
             }
+        }
+
+        /// A focus held by `session`, with a subtask, that subtask's subtask
+        /// (held by a subagent) and a blocker, all held too.
+        async fn held_tree(
+            store: &Arc<dyn VectorStore>,
+            session: &str,
+        ) -> (String, std::collections::BTreeSet<String>) {
+            let blocker = task(store, "blocker", json!({})).await;
+            let focus = task(store, "the focus", json!({ "blocked_by": [blocker] })).await;
+            let below = task(store, "subtask", json!({ "parent_id": focus })).await;
+            let deeper = task(store, "its subtask", json!({ "parent_id": below })).await;
+            for id in [&focus, &below, &blocker] {
+                accepted(&claim_as(store, id, session).await);
+            }
+            let agent = json!({ "agent_id": "agent_x" });
+            accepted(&claim_with(store, &deeper, session, agent).await);
+            (focus, [blocker, below, deeper].into())
+        }
+
+        fn named(list: &Value) -> std::collections::BTreeSet<String> {
+            let list = list.as_array().unwrap_or_else(|| panic!("no list"));
+            list.iter()
+                .map(|id| id.as_str().unwrap().to_string())
+                .collect()
+        }
+
+        #[tokio::test]
+        async fn releasing_the_focus_releases_what_the_session_holds_below_it() {
+            for status in ["open", "blocked"] {
+                let store = store_with_namespace("MyProj").await;
+                let (focus, below) = held_tree(&store, "ses_a").await;
+                let other = task(&store, "unrelated", json!({})).await;
+                let change = json!({ "session_id": "ses_a", "status": status, "note": "later" });
+                let reply = accepted(&update_with(&store, &focus, change).await);
+                assert_eq!(reply["status"], status, "{reply}");
+                assert_eq!(named(&reply["released_with"]), below, "{reply}");
+                assert!(reply.get("still_held").is_none(), "{reply}");
+                assert!(reply.get("still_held_note").is_none(), "{reply}");
+                for id in &below {
+                    let task = stored_task(&store, id).await;
+                    assert_eq!(task["status"], "open", "{task}");
+                    assert_eq!(task["claim"]["ended"]["reason"], "released", "{task}");
+                    assert!(claim::is_unheld(Some(&task)), "{task}");
+                    let notes = history_notes(&task);
+                    assert_eq!(notes.last().unwrap(), "released with 'the focus'");
+                }
+                accepted(&claim_as(&store, &other, "ses_a").await);
+            }
+        }
+
+        #[tokio::test]
+        async fn another_sessions_claim_in_the_tree_is_left_alone() {
+            let store = store_with_namespace("MyProj").await;
+            let (focus, below) = held_tree(&store, "ses_a").await;
+            let theirs = task(&store, "theirs", json!({ "parent_id": focus })).await;
+            accepted(&claim_as(&store, &theirs, "ses_b").await);
+            let before = stored_task(&store, &theirs).await;
+            let open = json!({ "session_id": "ses_a", "status": "open" });
+            let reply = update_with(&store, &focus, open).await;
+            assert_eq!(named(&accepted(&reply)["released_with"]), below, "{reply}");
+            assert!(!reply.contains("ses_b"), "no other session's id: {reply}");
+            assert_eq!(stored_task(&store, &theirs).await, before);
+        }
+
+        #[tokio::test]
+        async fn a_task_taken_since_the_listing_is_not_released() {
+            let store = store_with_namespace("MyProj").await;
+            let id = task(&store, "taken", json!({})).await;
+            accepted(&claim_as(&store, &id, "ses_b").await);
+            let before = stored_task(&store, &id).await;
+            let result = take_claim_off(&store, "MyProj", &id, "ses_a", |_| {
+                panic!("the task belongs to another session")
+            })
+            .await;
+            assert_eq!(result, Ok(false));
+            assert_eq!(stored_task(&store, &id).await, before);
+        }
+
+        #[tokio::test]
+        async fn releasing_a_subtask_keeps_the_focus() {
+            let store = store_with_namespace("MyProj").await;
+            let focus = task(&store, "focus", json!({})).await;
+            let below = task(&store, "subtask", json!({ "parent_id": focus })).await;
+            let deeper = task(&store, "its subtask", json!({ "parent_id": below })).await;
+            // A subtask that lists its parent as a blocker has it in its tree.
+            let waits = task(
+                &store,
+                "waits for its parent",
+                json!({ "parent_id": focus, "blocked_by": [focus] }),
+            )
+            .await;
+            let other = task(&store, "unrelated", json!({})).await;
+            for id in [&focus, &below, &deeper, &waits] {
+                accepted(&claim_as(&store, id, "ses_a").await);
+            }
+            // Claims made in one second have one time; the focus came first.
+            edit_task(&store, &focus, |t| {
+                t["claim"]["claimed_at"] = stamp_secs_ago(60);
+            })
+            .await;
+            for (id, with) in [(&below, json!([deeper])), (&waits, json!([]))] {
+                let open = json!({ "session_id": "ses_a", "status": "open" });
+                let reply = accepted(&update_with(&store, id, open).await);
+                assert_eq!(reply["released_with"], with, "{reply}");
+            }
+            assert_eq!(stored_task(&store, &focus).await["status"], "in_progress");
+            assert_outside(&claim_as(&store, &other, "ses_a").await, &focus);
+        }
+
+        #[tokio::test]
+        async fn releasing_a_stale_parent_releases_the_old_holders_subtasks() {
+            let store = store_with_namespace("MyProj").await;
+            let (focus, below) = held_tree(&store, "ses_a").await;
+            let (own, own_below) = held_tree(&store, "ses_b").await;
+            age_claim(&store, &focus).await;
+            let mut before = Vec::new();
+            for id in own_below.iter().chain([&own]) {
+                before.push((id, stored_task(&store, id).await));
+            }
+            let open = json!({ "session_id": "ses_b", "status": "open" });
+            let reply = accepted(&update_with(&store, &focus, open).await);
+            assert_eq!(named(&reply["released_with"]), below, "{reply}");
+            for (id, row) in before {
+                assert_eq!(stored_task(&store, id).await, row, "the caller's own tree");
+            }
+        }
+
+        #[tokio::test]
+        async fn a_release_starts_again_when_the_holder_has_changed() {
+            let store = store_with_namespace("MyProj").await;
+            let focus = task(&store, "focus", json!({})).await;
+            let below = task(&store, "subtask", json!({ "parent_id": focus })).await;
+            accepted(&claim_as(&store, &focus, "ses_a").await);
+            accepted(&claim_as(&store, &below, "ses_c").await);
+            age_claim(&store, &focus).await;
+
+            let old_holder = session_claim_lock("MyProj", "ses_a").lock_owned().await;
+            let open = json!({ "session_id": "ses_b", "status": "open" });
+            let release = update_with(&store, &focus, open);
+            tokio::pin!(release);
+            let waited = std::time::Duration::from_millis(500);
+            assert!(
+                tokio::time::timeout(waited, &mut release).await.is_err(),
+                "a release waits for the holder's lock"
+            );
+            edit_task(&store, &focus, |t| {
+                t["session_id"] = json!("ses_c");
+                t["claim"]["holder"]["session_id"] = json!("ses_c");
+            })
+            .await;
+            drop(old_holder);
+            let reply = accepted(&release.await);
+            assert_eq!(reply["released_with"], json!([below]), "{reply}");
+            assert_eq!(stored_task(&store, &below).await["status"], "open");
+        }
+
+        #[tokio::test]
+        async fn a_busy_store_leaves_the_rest_named() {
+            let inner = store_with_namespace("MyProj").await;
+            let (focus, mut below) = held_tree(&inner, "ses_a").await;
+            let stuck = below.pop_first().unwrap();
+            let mut fault = FaultStore::new(inner.clone());
+            fault.fail_upsert_id = Some(stuck.clone());
+            let store: Arc<dyn VectorStore> = Arc::new(fault);
+            let open = json!({ "session_id": "ses_a", "status": "open" });
+            let reply = accepted(&update_with(&store, &focus, open.clone()).await);
+            assert_eq!(reply["status"], "open", "{reply}");
+            assert_eq!(reply["still_held"], json!([stuck]), "{reply}");
+            assert_eq!(named(&reply["released_with"]), below, "{reply}");
+            assert_eq!(stored_task(&inner, &focus).await["status"], "open");
+            assert_eq!(stored_task(&inner, &stuck).await["status"], "in_progress");
+
+            // With no list at all, the reply says that it does not know.
+            let (focus, _) = held_tree(&inner, "ses_c").await;
+            let mut fault = FaultStore::new(inner.clone());
+            fault.arm_list_failure_on_upsert = Some(focus.clone());
+            let store: Arc<dyn VectorStore> = Arc::new(fault);
+            let open = json!({ "session_id": "ses_c", "status": "open" });
+            let reply = accepted(&update_with(&store, &focus, open).await);
+            assert_eq!(reply["status"], "open", "{reply}");
+            assert_eq!(reply["still_held_note"], UNLISTED_NOTE, "{reply}");
+        }
+
+        #[tokio::test]
+        async fn with_the_switch_off_a_claim_an_action_gave_back_stays() {
+            let store = store_with_namespace("MyProj").await;
+            let (first, second) = two_old_trees(&store, "ses_a").await;
+            let after = store.get("MyProj", &second).await.unwrap().unwrap().1;
+            let mut before = after.clone();
+            before.metadata["task"]["status"] = json!("open");
+            let deltas = [crate::rdf::action::TaskDelta {
+                task_id: second.clone(),
+                before_status: "open".to_string(),
+                after_status: "in_progress".to_string(),
+                before_payload: before,
+                after_payload: after,
+            }];
+            let now = chrono::Utc::now().timestamp();
+            let held = stored_task(&store, &second).await;
+            {
+                let _limit = LimitConfig::new(LIMIT_OFF);
+                let settled = settle_action_claims(&store, "MyProj", &deltas, now).await;
+                assert!(settled.is_none());
+            }
+            assert_eq!(stored_task(&store, &second).await, held);
+
+            let settled = settle_action_claims(&store, "MyProj", &deltas, now).await;
+            assert_eq!(settled.unwrap().released, [second.clone()]);
+            let ended = stored_task(&store, &second).await;
+            assert_eq!(ended["claim"]["ended"]["reason"], "released", "{ended}");
+            assert_eq!(stored_task(&store, &first).await["session_id"], "ses_a");
         }
     }
 }
