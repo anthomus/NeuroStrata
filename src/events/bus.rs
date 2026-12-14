@@ -1743,12 +1743,18 @@ mod tests {
     /// Records the store caller its handler runs under.
     struct CallerProbe {
         seen: Arc<Mutex<Vec<String>>>,
+        /// Run past the timeout on the first call, so it is retried.
+        stall_first: bool,
     }
 
     #[async_trait]
     impl MemorySubscriber for CallerProbe {
         fn name(&self) -> &'static str {
             "caller_probe"
+        }
+
+        fn retry_on_timeout(&self) -> bool {
+            self.stall_first
         }
 
         async fn handle(
@@ -1759,7 +1765,14 @@ mod tests {
         ) -> Result<(), SubscriberError> {
             let tag = crate::store::ladybug::current_store_caller()
                 .map_or_else(|| "untagged".to_string(), |c| c.full());
-            self.seen.lock().expect("probe log poisoned").push(tag);
+            let calls = {
+                let mut seen = self.seen.lock().expect("probe log poisoned");
+                seen.push(tag);
+                seen.len()
+            };
+            if self.stall_first && calls == 1 {
+                std::future::pending::<()>().await;
+            }
             Ok(())
         }
     }
@@ -1768,7 +1781,10 @@ mod tests {
     async fn a_subscriber_runs_as_a_store_caller_in_the_pulse_namespace() {
         let bus = ThalamicBus::new(4);
         let seen = Arc::new(Mutex::new(Vec::new()));
-        bus.register(Box::new(CallerProbe { seen: seen.clone() }));
+        bus.register(Box::new(CallerProbe {
+            seen: seen.clone(),
+            stall_first: false,
+        }));
         bus.emit(
             ThalamicPulse::Archived {
                 id: "m1".into(),
@@ -1785,6 +1801,46 @@ mod tests {
             *seen.lock().unwrap(),
             vec!["subscriber:caller_probe ns=alpha".to_string()]
         );
+    }
+
+    /// The label is the subscriber's and the pulse's, not that of the request
+    /// that emitted the pulse or of the dispatcher, and a retry keeps it.
+    #[tokio::test]
+    async fn a_timed_out_subscriber_keeps_its_label_on_the_retry() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let bus = crate::store::ladybug::with_store_caller(
+            "mcp:neurostrata_archive_memory".to_string(),
+            Some("beta".to_string()),
+            async {
+                let bus = ThalamicBus::new(4);
+                bus.register(Box::new(CallerProbe {
+                    seen: seen.clone(),
+                    stall_first: true,
+                }));
+                bus.emit(
+                    ThalamicPulse::Archived {
+                        id: "m1".into(),
+                        namespace: "alpha".into(),
+                    },
+                    &RecursionToken::root(),
+                );
+                bus
+            },
+        )
+        .await;
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while seen.lock().unwrap().len() < 2 {
+            assert!(std::time::Instant::now() < deadline, "never retried");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![
+                "subscriber:caller_probe ns=alpha".to_string(),
+                "subscriber:caller_probe retry ns=alpha".to_string(),
+            ]
+        );
+        drop(bus);
     }
 
     #[tokio::test]

@@ -53525,37 +53525,178 @@ mod turn_holder_tests {
         );
     }
 
-    /// Spawned tasks that never use the store, by file, with how many.
-    const SPAWNS_WITHOUT_STORE: &[(&str, usize, &str)] = &[
-        (
-            "src/daemon.rs",
-            2,
-            "the judgment provider probe, and the turn watch itself",
-        ),
-        ("src/guard/sandbox.rs", 2, "pipes of a sandbox run"),
-        ("src/parser/ingest.rs", 1, "parser threads"),
-        ("src/procmem.rs", 2, "memory sampler"),
-        ("src/rdf/sparql.rs", 4, "query timers"),
-        ("src/semantic_eval/competency.rs", 1, "query timer"),
-        (
-            "src/synaptic_mesh/cli.rs",
-            2,
-            "mesh node start and its inbound frames",
-        ),
-        (
-            "src/synaptic_mesh/mesh_service.rs",
-            1,
-            "a remote daemon's reply",
-        ),
-        ("src/synaptic_mesh/nats.rs", 1, "a mesh connection"),
-        ("src/synaptic_mesh/p2p.rs", 2, "mesh connections"),
-        (
-            "src/synaptic_mesh/storage.rs",
-            3,
-            "output and exit of a git process",
-        ),
-        ("src/task/mod.rs", 1, "embedding a note"),
-    ];
+    /// Spawns that need no store caller: file, function and what the spawned
+    /// work does, then the line of each spawn. The check cannot see into that
+    /// work, so read it before adding one.
+    const SPAWNS_WITHOUT_CALLER: &str = r#"
+src/community.rs detect_communities_with_resolution_async: computes on a graph it was given
+    tokio::task::spawn_blocking(move || detect_communities_with_resolution(&edges, resolution))
+src/daemon.rs start_daemon_on: the judgment provider probe, and the turn watch itself
+    tokio::spawn({
+    turn_watch.spawn(store.watch_held_turn());
+src/embed.rs embed: runs the embedding model
+    let mut embeddings = tokio::task::spawn_blocking(move || -> Result<Vec<Vec<f32>>> {
+src/embed.rs embed_batch: runs the embedding model
+    let embeddings = tokio::task::spawn_blocking(move || -> Result<Vec<Vec<f32>>> {
+src/guard/sandbox.rs drain_sandbox_quarantine: container commands
+    let _ = tokio::task::spawn_blocking(move || {
+    let result = match tokio::task::spawn_blocking(move || {
+src/guard/sandbox.rs run_child_with_timeout_named: pipes of a sandbox run
+    let mut stdout_task = tokio::spawn(read_pipe(child.stdout.take()));
+    let mut stderr_task = tokio::spawn(read_pipe(child.stderr.take()));
+src/ingest_jobs.rs run: resolves a path
+    tokio::task::spawn_blocking(move || {
+src/judgment/laya_onnx.rs fetch_model: downloads a model
+    tokio::task::spawn_blocking(move || Self::fetch_model_blocking(&model_id, &target_path))
+src/judgment/laya_onnx.rs judge_duplicates: runs the judgment model
+    let judgments = tokio::task::spawn_blocking(move || {
+src/judgment/laya_onnx.rs ensure_ready: opens a model file
+    match tokio::task::spawn_blocking(move || {
+src/parser/ingest.rs stream_in_walk_order_bounded: parser threads
+    scope.spawn(move || {
+src/parser/ingest.rs ingest_directory: walks and parses files; the consumer does the writes
+    let producer = tokio::task::spawn_blocking(move || {
+src/procmem.rs spawn_sampler: memory sampler
+    Some(every) => tokio::spawn(run_sampler(log_path(), every, stop)),
+    None => tokio::spawn(async {}),
+src/procmem.rs run_sampler: memory sampler
+    match tokio::task::spawn_blocking(move || {
+src/rdf/sparql.rs execute_sparql_query_with_config: a query over loaded data, and its timer
+    let timer_handle = tokio::spawn({
+    tokio::task::spawn_blocking(move || -> Result<(String, usize, bool, bool), String> {
+src/rdf/sparql.rs execute_action_ask: a query over loaded data, and its timer
+    let timer_handle = tokio::spawn({
+    let eval_join = tokio::task::spawn_blocking(move || -> Result<bool, String> {
+src/rdf/sparql.rs execute_scenario_sparql_query_with_config: a query over loaded data, and its timer
+    let timer_handle = tokio::spawn({
+    tokio::task::spawn_blocking(move || -> Result<(String, usize, bool, bool), String> {
+src/rdf/sparql.rs execute_scenario_action_ask: a query over loaded data, and its timer
+    let timer_handle = tokio::spawn({
+    let eval_join = tokio::task::spawn_blocking(move || -> Result<bool, String> {
+src/semantic_eval/competency.rs evaluate_inner: a query over loaded data, and its timer
+    let timer = tokio::spawn({
+    let eval_join = tokio::task::spawn_blocking(move || -> Result<ActualOutcome> {
+src/server.rs _with_watch_inner: trains from the exported graph file
+    let train_res = tokio::task::spawn_blocking(move || {
+src/store/ladybug.rs write_with_deadline_admitted: waits for the size-cap file lock
+    match tokio::task::spawn_blocking(move || {
+src/store/ladybug.rs write_owning_turn: the store itself: the turn was named when it was taken
+    tokio::task::spawn_blocking(move || {
+src/store/ladybug.rs read_with_turn_within_at: the store itself: the turn was named when it was taken
+    tokio::task::spawn_blocking(move || {
+src/synaptic_mesh/cli.rs run_on_mesh_runtime: starts or joins a mesh node
+    mesh_runtime().spawn(async move {
+src/synaptic_mesh/cli.rs start_active_mesh_node: inbound mesh frames, kept in the mesh's own files
+    tokio::spawn(async move {
+src/synaptic_mesh/mesh_service.rs status_report: a remote daemon's reply
+    s.spawn(|| {
+src/synaptic_mesh/nats.rs subscribe: a mesh connection
+    tokio::spawn(async move {
+src/synaptic_mesh/p2p.rs bind: mesh connections
+    tokio::spawn(async move {
+    tokio::spawn(async move {
+src/synaptic_mesh/storage.rs run: output of a git process
+    let stdout_reader = match std::thread::Builder::new().spawn(move || {
+    let stderr_reader = match std::thread::Builder::new().spawn(move || {
+src/synaptic_mesh/storage.rs reap_within: exit of a git process
+    let _ = std::thread::Builder::new().spawn(move || {
+src/task/mod.rs rules_a_ruling_may_change: embeds a note
+    let mut embed_handle = tokio::spawn(async move { emb2.embed(&note_owned).await });
+src/task/mod.rs persist_active_session_file_async: writes the session file
+    if let Err(err) = tokio::task::spawn_blocking(move || {
+src/task/mod.rs clear_finished_task_from_session_file: reads and writes the session file
+    let named = match tokio::task::spawn_blocking(move || -> std::io::Result<Option<Named>> {
+    match tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+"#;
+
+    /// The function and the trimmed line of every spawn in `source` that does
+    /// not start with one of the two wrappers. Code compiled only for tests is
+    /// left out; every other module counts. Reads the syntax tree, so comments
+    /// and strings never match and line breaks make no difference. A spawn
+    /// function that is renamed or passed along uncalled counts as unnamed.
+    fn unnamed_spawns(source: &str) -> Vec<(String, String)> {
+        const SPAWNERS: &[&str] = &[
+            "spawn",
+            "spawn_blocking",
+            "spawn_blocking_on",
+            "spawn_local",
+            "spawn_local_on",
+            "spawn_on",
+            "spawn_scoped",
+        ];
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&crate::parser::get_language("rust").expect("a Rust grammar"))
+            .expect("load the Rust grammar");
+        let tree = parser.parse(source, None).expect("parse a source file");
+        let lines: Vec<&str> = source.lines().collect();
+        let mut found = Vec::new();
+        let mut open = vec![(tree.root_node(), "")];
+        while let Some((node, function)) = open.pop() {
+            let mut test_only = false;
+            let mut cursor = node.walk();
+            for child in node.children(&mut cursor) {
+                let text = &source[child.byte_range()];
+                match child.kind() {
+                    "line_comment" | "block_comment" => continue,
+                    "attribute_item" => {
+                        let attribute: String = text.split_whitespace().collect();
+                        test_only |= [
+                            "#[cfg(test)]",
+                            "#[cfg(all(test,",
+                            "#[test]",
+                            "#[tokio::test",
+                        ]
+                        .iter()
+                        .any(|start| attribute.starts_with(start));
+                        continue;
+                    }
+                    _ => {}
+                }
+                if std::mem::take(&mut test_only) {
+                    continue;
+                }
+                let name = (child.kind() == "function_item")
+                    .then(|| child.child_by_field_name("name"))
+                    .flatten();
+                open.push((child, name.map_or(function, |n| &source[n.byte_range()])));
+                if child.child_count() > 0
+                    || !SPAWNERS.contains(&text)
+                    || matches!(node.kind(), "function_item" | "function_signature_item")
+                {
+                    continue;
+                }
+                let after = source[child.end_byte()..].trim_start();
+                let imported = std::iter::successors(Some(node), |n| n.parent())
+                    .any(|n| n.kind() == "use_declaration");
+                if imported && !after.starts_with("as ") {
+                    continue;
+                }
+                let argument = if after.starts_with("::<") {
+                    after.split_once(">(").map(|(_, rest)| rest)
+                } else {
+                    after.strip_prefix('(')
+                }
+                .map_or("", str::trim_start);
+                // `Command::spawn()` starts a process.
+                if argument.starts_with(')') {
+                    continue;
+                }
+                let argument = argument
+                    .strip_prefix("crate::store::ladybug::")
+                    .unwrap_or(argument);
+                if !["as_current_caller(", "in_background("]
+                    .iter()
+                    .any(|wrapper| argument.starts_with(wrapper))
+                {
+                    let line = lines[child.start_position().row].trim();
+                    found.push((function.to_string(), line.to_string()));
+                }
+            }
+        }
+        found.sort();
+        found
+    }
 
     /// Every spawn in production code names its store caller, or is listed
     /// above. A new one that does neither would hold the store `untagged`.
@@ -53574,47 +53715,117 @@ mod turn_holder_tests {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         let mut files = Vec::new();
         rust_files(&root.join("src"), &mut files);
-        let mut found = std::collections::BTreeMap::<String, Vec<usize>>::new();
+        let mut found = Vec::new();
         for file in files {
             let text = std::fs::read_to_string(&file).expect("read a source file");
-            let lines: Vec<&str> = text.lines().collect();
-            let mut in_tests = false;
-            for (i, line) in lines.iter().enumerate() {
-                // Inline modules hold tests or code without the store. rustfmt
-                // opens and closes a top-level one in column 0.
-                in_tests = (in_tests && *line != "}")
-                    || (!line.starts_with(' ') && line.contains("mod ") && line.ends_with('{'));
-                let code = line.trim_start();
-                let spawns = code.contains("tokio::spawn(")
-                    || code.contains("task::spawn(")
-                    || (code.contains(".spawn(") && !code.contains(".spawn()"));
-                if in_tests || code.starts_with("//") || !spawns {
-                    continue;
-                }
-                // rustfmt breaks after the parenthesis when the call is long.
-                let next = if code.ends_with('(') { i + 2 } else { i + 1 };
-                let named = lines[i..lines.len().min(next)].iter().any(|l| {
-                    ["as_current_caller(", "in_background("]
-                        .iter()
-                        .any(|f| l.contains(f))
-                });
-                if !named {
-                    let rel = file.strip_prefix(root).expect("under the root");
-                    let rel = rel.to_string_lossy().replace('\\', "/");
-                    found.entry(rel).or_default().push(i + 1);
-                }
+            if !text.contains("spawn") {
+                continue;
+            }
+            let rel = file.strip_prefix(root).expect("under the root");
+            let rel = rel.to_string_lossy().replace('\\', "/");
+            for (function, line) in unnamed_spawns(&text) {
+                found.push((rel.clone(), function, line));
             }
         }
-        let counted: Vec<(&str, usize)> =
-            found.iter().map(|(f, l)| (f.as_str(), l.len())).collect();
-        let listed: Vec<(&str, usize)> = SPAWNS_WITHOUT_STORE
-            .iter()
-            .map(|(file, count, _)| (*file, *count))
-            .collect();
-        assert_eq!(
-            counted, listed,
-            "wrap store work in as_current_caller or in_background, or list it: {found:?}"
+        let mut listed = Vec::new();
+        let mut place = ("", "");
+        for row in SPAWNS_WITHOUT_CALLER.lines().skip(1) {
+            if row.starts_with(' ') {
+                let (file, function) = place;
+                listed.push((
+                    file.to_string(),
+                    function.to_string(),
+                    row.trim().to_string(),
+                ));
+            } else {
+                place = row
+                    .split_once(": ")
+                    .and_then(|(place, _)| place.split_once(' '))
+                    .expect("a row reads `file function: what it does`");
+            }
+        }
+        found.sort();
+        listed.sort();
+        let new: Vec<_> = found.iter().filter(|s| !listed.contains(s)).collect();
+        let gone: Vec<_> = listed.iter().filter(|s| !found.contains(s)).collect();
+        assert!(
+            found == listed,
+            "wrap store work in as_current_caller or in_background, or list it. \
+             Not listed: {new:#?}. Listed but not found: {gone:#?}. \
+             Found {} and listed {}: the same line twice in a function is two rows",
+            found.len(),
+            listed.len()
         );
+    }
+
+    #[test]
+    fn the_spawn_check_sees_every_unnamed_spawn() {
+        let site = |function: &str, line: &str| (function.to_string(), line.to_string());
+
+        // A listed spawn swapped for another one in the same file: same
+        // count, another place.
+        assert_eq!(
+            unnamed_spawns("fn timer() { tokio::spawn(tick()); }\nfn save() {}"),
+            [site("timer", "fn timer() { tokio::spawn(tick()); }")]
+        );
+        assert_eq!(
+            unnamed_spawns("fn timer() {}\nfn save() {\n    tokio::spawn(write(store));\n}"),
+            [site("save", "tokio::spawn(write(store));")]
+        );
+        // Swapped inside one function.
+        assert_eq!(
+            unnamed_spawns("fn timer() {\n    tokio::spawn(write(store));\n}"),
+            [site("timer", "tokio::spawn(write(store));")]
+        );
+        // An inline production module, before and after a test module.
+        assert_eq!(
+            unnamed_spawns(
+                "mod a {\n    fn f() {\n        tokio::spawn(x());\n    }\n}\n\
+                 #[cfg(test)]\nmod tests {\n    fn g() { tokio::spawn(x()); }\n}\n\
+                 #[cfg(not(test))]\nmod b {\n    fn h() {\n        tokio::spawn(y());\n    }\n}"
+            ),
+            [
+                site("f", "tokio::spawn(x());"),
+                site("h", "tokio::spawn(y());")
+            ]
+        );
+        // Split over lines: a wrapper deeper inside does not name the task.
+        assert_eq!(
+            unnamed_spawns(
+                "fn f() {\n    tokio::spawn(\n        async move {\n            \
+                 in_background(\"job\", x()).await\n        },\n    );\n}"
+            ),
+            [site("f", "tokio::spawn(")]
+        );
+        // The other ways to spawn, also inside a macro, renamed or passed on.
+        for line in [
+            "tokio::task::spawn_blocking(move || x());",
+            "handle.spawn(x());",
+            "set.spawn_on(x(), &handle);",
+            "tokio::spawn::<Pin<Box<F>>>(x());",
+            "std::thread::Builder::new().spawn(move || x());",
+            "tokio::select! { _ = tokio::spawn(x()) => {} }",
+            "jobs.map(tokio::spawn);",
+            "use tokio::spawn as start;",
+        ] {
+            assert_eq!(
+                unnamed_spawns(&format!("fn f() {{\n    {line}\n}}")),
+                [site("f", line)],
+                "{line}"
+            );
+        }
+        // Named, not a task, or only run by tests.
+        for source in [
+            "fn f() { tokio::spawn(as_current_caller(x())); }",
+            "fn f() {\n    h.spawn(\n        crate::store::ladybug::in_background(\n            \"job\", x()));\n}",
+            "fn f() { tokio::spawn::<Pin<Box<F>>>(as_current_caller(x())); }",
+            "fn f() { command.spawn()?; }",
+            "use tokio::task::spawn_blocking;\n// tokio::spawn(x())\nconst S: &str = \"tokio::spawn(x())\";",
+            "#[tokio::test]\nasync fn t() { tokio::spawn(x()); }",
+            "#[cfg(all(test, unix))]\nmod tests { fn t() { tokio::spawn(x()); } }",
+        ] {
+            assert!(unnamed_spawns(source).is_empty(), "{source}");
+        }
     }
 
     #[tokio::test]
