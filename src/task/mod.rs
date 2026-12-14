@@ -7674,9 +7674,8 @@ fn claim_focus(tree: &tree::TaskTree<'_>, session: Option<&str>, id: &str) -> tr
 
 /// Work on `task` is work on the tasks above it: renews the claims that
 /// `session`, which holds or has just finished `task`, has on those. `rows`
-/// are the task rows the caller has listed. Without any they are listed here,
-/// and only for a task that has a parent. The caller holds no session lock and
-/// no `claim_lock`.
+/// are the task rows the caller has listed; without any they are listed here.
+/// The caller holds no session lock and no `claim_lock`.
 async fn renew_claims_above(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
@@ -7690,9 +7689,6 @@ async fn renew_claims_above(
     };
     let mut listed = Vec::new();
     if rows.is_empty() {
-        if task_parents(&task.payload).is_empty() {
-            return;
-        }
         match task_rows(store, namespace).await {
             Ok(rows) => listed = rows,
             Err(error) => {
@@ -7709,7 +7705,7 @@ async fn renew_claims_above(
     resolve::renew_above(store, namespace, rows, &task.id, session, now).await;
 }
 
-const NOT_RESTORED_NOTE: &str = "This session held these tasks of the same tree too, but their claims could not be brought back. The next NeuroStrata call tries again.";
+const NOT_RESTORED_NOTE: &str = "This session held these tasks of the same tree too, but their claims could not be brought back. The next lookup or guarded edit tries again.";
 const NOT_RESTORED_OLD_NOTE: &str = "This session held these tasks of the same tree too, but their claims could not be brought back. Claim this task again to try once more.";
 
 /// What [`revive_with_claim`] did besides the claim itself.
@@ -10200,15 +10196,14 @@ pub async fn handle_task_update(
     };
 
     // The holder's own update keeps its lease; another session's does not.
-    if let Some(caller) = arg_str(&args, "session_id") {
-        let now = chrono::Utc::now().timestamp();
+    let renewed = arg_str(&args, "session_id").is_some_and(|caller| {
         claim::touch(
             task_obj_mut(&mut task.payload),
             caller,
-            now,
+            chrono::Utc::now().timestamp(),
             &machine::timestamp(),
-        );
-    }
+        )
+    });
 
     // Field updates ride on whatever the transition produced.
     {
@@ -10354,7 +10349,11 @@ pub async fn handle_task_update(
     let working = calling_session
         .as_deref()
         .filter(|s| holder.as_deref() == Some(*s));
-    renew_claims_above(&store, &namespace, &task, working, &rows, claim_now).await;
+    // Without rows this lists the tasks, so only when the task's own renewal
+    // was due: the notes in between cost nothing.
+    if renewed || !rows.is_empty() {
+        renew_claims_above(&store, &namespace, &task, working, &rows, claim_now).await;
+    }
     let event_id = arg_str(&args, "event_id")
         .unwrap_or(&format!("update-{}", id))
         .to_string();
@@ -36899,6 +36898,8 @@ exit 0
         arm_list_failure_on_upsert: Option<String>,
         arm_list_failure_after_commit: bool,
         list_armed: std::sync::atomic::AtomicBool,
+        /// How often the task rows were listed.
+        task_lists: Arc<std::sync::atomic::AtomicUsize>,
         fail_list: bool,
         fail_get_id: Option<String>,
         fail_upsert_id: Option<String>,
@@ -36921,6 +36922,7 @@ exit 0
                 arm_list_failure_on_upsert: None,
                 arm_list_failure_after_commit: false,
                 list_armed: std::sync::atomic::AtomicBool::new(false),
+                task_lists: Arc::default(),
                 fail_list: false,
                 fail_get_id: None,
                 fail_upsert_id: None,
@@ -36995,6 +36997,10 @@ exit 0
             user_id: Option<&str>,
             memory_type: Option<&str>,
         ) -> anyhow::Result<Vec<SearchResult>> {
+            if memory_type == Some("task") {
+                self.task_lists
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
             if self.fail_list || self.list_armed.load(std::sync::atomic::Ordering::SeqCst) {
                 anyhow::bail!("injected list failure");
             }
@@ -40128,8 +40134,8 @@ exit 0
             .await;
         }
 
-        /// A parent last seen `secs_back` seconds ago and its subtask, both
-        /// held by ses_a.
+        /// A parent last seen `secs_back` seconds ago and its subtask, whose
+        /// own renewal is due, both held by ses_a.
         async fn parent_and_subtask(
             store: &Arc<dyn VectorStore>,
             secs_back: i64,
@@ -40140,6 +40146,7 @@ exit 0
                 accepted(&claim_as(store, id, "ses_a").await);
             }
             set_last_seen(store, &parent, secs_back).await;
+            set_last_seen(store, &below, 10 * 60).await;
             (parent, below)
         }
 
@@ -40149,6 +40156,7 @@ exit 0
                 "note",
                 "a subagent's note",
                 "priority",
+                "in_progress, seen just now",
                 "repeat claim",
                 "first claim",
                 "completion",
@@ -40161,6 +40169,10 @@ exit 0
                     "note" => json!({ "session_id": "ses_a", "note": "half done" }),
                     "a subagent's note" => json!({ "session_id": "ses_a", "agent_id": "agent_x",
                                                    "note": "half done" }),
+                    "in_progress, seen just now" => {
+                        set_last_seen(&store, &below, 0).await;
+                        json!({ "session_id": "ses_a", "status": "in_progress" })
+                    }
                     _ => json!({ "session_id": "ses_a", "priority": 1 }),
                 };
                 match call {
@@ -40181,6 +40193,36 @@ exit 0
                 let refused = claim_as(&store, &parent, "ses_b").await;
                 assert!(refused.contains("that claim is live"), "{call}: {refused}");
             }
+        }
+
+        /// The blocker has no parent, so only the list shows what it blocks.
+        /// A note before the blocker's next renewal does not read it again.
+        #[tokio::test]
+        async fn a_note_on_a_held_blocker_keeps_the_task_it_blocks() {
+            let inner = store_with_namespace("MyProj").await;
+            let blocker = task(&inner, "blocker", json!({})).await;
+            let focus = task(&inner, "focus", json!({ "blocked_by": [blocker] })).await;
+            for id in [&focus, &blocker] {
+                accepted(&claim_as(&inner, id, "ses_a").await);
+            }
+            set_last_seen(&inner, &focus, 61 * 60).await;
+            set_last_seen(&inner, &blocker, 10 * 60).await;
+
+            let fault = FaultStore::new(inner.clone());
+            let lists = fault.task_lists.clone();
+            let lists = || lists.load(std::sync::atomic::Ordering::SeqCst);
+            let store: Arc<dyn VectorStore> = Arc::new(fault);
+            let note = json!({ "session_id": "ses_a", "note": "half done" });
+            accepted(&update_with(&store, &blocker, note.clone()).await);
+            let after = stored_task(&inner, &focus).await;
+            assert!(secs_ago(&after["claim"]["seen_at"]) < 60, "{after}");
+            assert_eq!(lists(), 1);
+
+            set_last_seen(&inner, &focus, 61 * 60).await;
+            let before = stored_task(&inner, &focus).await;
+            accepted(&update_with(&store, &blocker, note).await);
+            assert_eq!(lists(), 1, "a second note lists nothing");
+            assert_eq!(stored_task(&inner, &focus).await, before);
         }
 
         #[tokio::test]

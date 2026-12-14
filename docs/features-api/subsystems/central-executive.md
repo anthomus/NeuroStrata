@@ -41,7 +41,7 @@ The tree is worked out from the tasks' parents and `blocked_by`, at any depth, a
 
 **Ending and resuming.** When a session ends or compacts, the automatic handoff goes on the task at the top of the tree it was working in. `/clear` moves the whole tree to the new session, unless that session already works on something else. When a session resumes within one hour of its end, a lookup or a guarded edit for one of its tasks brings back its claims in that tree. Claiming one of the tasks brings them back at any age. Tasks another session has claimed since stay with that session. Work on a subtask also renews the session's claims above it, so no other session can take the parent as stale. That covers lookups, snapshots, guarded edits, claims, completion, and the session's own notes and updates. A note by another session renews nothing.
 
-**Switch.** `coordination.one_task_tree: false` in the daemon's config file turns off the refusal of a second tree, and nothing else on this list. See [Task claim limit](../ops/building.md#task-claim-limit).
+**Switch.** `coordination.one_task_tree: false` in the daemon's config file turns off only the limit to one tree: when a session claims a task, when it changes a task's `parent_id` or `blocked_by`, when `/clear` hands claims to a session that has other work, and when ended claims come back beside other work. An action that gives a session a claim beside its other work then leaves that claim in place; with the limit on, it ends the claim. Releasing, completing and the push check follow the tree either way. See [Task claim limit](../ops/building.md#task-claim-limit).
 
 ## The Three Soft Locks
 
