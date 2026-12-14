@@ -104,7 +104,6 @@ pub(crate) enum Hold {
 }
 
 /// The board of `rows`, the task rows of `namespace`.
-#[allow(dead_code)] // No caller until the `task board` command.
 pub(crate) fn build(namespace: &str, rows: &[SearchResult], now: i64) -> Board {
     let tasks = Tasks::new(rows, now);
     let (mut shown, restricted): (Vec<_>, Vec<_>) = rows
@@ -508,7 +507,6 @@ fn escape(text: &str) -> String {
 }
 
 /// `now` carries the offset that clock times are shown in.
-#[allow(dead_code)] // No caller until the `task board` command.
 pub(crate) fn render_html(board: &Board, now: DateTime<FixedOffset>) -> String {
     let secs = now.timestamp();
     let mut body = format!(
@@ -654,7 +652,6 @@ fn detail_html(detail: &Detail, now: i64) -> String {
 }
 
 /// `now` carries the offset that clock times are shown in.
-#[allow(dead_code)] // No caller until the `task board` command.
 pub(crate) fn render_text(board: &Board, now: DateTime<FixedOffset>) -> String {
     let secs = now.timestamp();
     let asks = board.needs_you.iter().map(|q| {

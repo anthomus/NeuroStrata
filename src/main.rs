@@ -912,6 +912,18 @@ pub(crate) enum TaskCommands {
         #[arg(long)]
         from_beads: String,
     },
+
+    /// Open the page with a project's tasks: what waits for you, what is being
+    /// worked on, what is blocked, open and done. Never starts a daemon
+    Board {
+        /// The project name (default: the one of the current folder, as
+        /// `namespace resolve` prints it)
+        namespace: Option<String>,
+
+        /// Print the tasks here and open nothing
+        #[arg(long)]
+        text: bool,
+    },
 }
 
 #[derive(Subcommand, Debug, Clone, PartialEq)]
@@ -2694,7 +2706,8 @@ enum CliReadStore {
     Direct(Arc<dyn VectorStore>, std::fs::File),
 }
 
-/// The read source for the `root` commands, or why there is none.
+/// The read source for the `root` commands and `task board`, or why there is
+/// none.
 async fn open_cli_read_store(probe: DaemonProbe) -> Result<CliReadStore, String> {
     if probe == DaemonProbe::Responsive {
         gate_verify_daemon(
@@ -2761,8 +2774,13 @@ async fn cli_read_op(
         .send()
         .await
         .map_err(|e| e.to_string())?;
-    if !res.status().is_success() {
-        return Err(format!("the daemon answered {} on /cli/read", res.status()));
+    let status = res.status();
+    if !status.is_success() {
+        let body = res.text().await.unwrap_or_default();
+        return Err(format!(
+            "the daemon answered {status} on /cli/read: {}",
+            body.trim()
+        ));
     }
     res.json::<serde_json::Value>()
         .await
@@ -2794,6 +2812,198 @@ async fn root_show_cached_root(
             }
         }
     }
+}
+
+/// A board as `task board` got it.
+struct BoardRead {
+    text: String,
+    page: Option<std::path::PathBuf>,
+    /// A daemon runs, so the page is kept up to date.
+    live: bool,
+}
+
+async fn read_task_board(probe: DaemonProbe, namespace: &str) -> Result<BoardRead, String> {
+    match open_cli_read_store(probe).await? {
+        CliReadStore::Daemon => {
+            let v = cli_read_op(
+                serde_json::json!({ "op": "task_board", "namespace": namespace }),
+                std::time::Duration::from_secs(30),
+            )
+            .await?;
+            let text = v["text"]
+                .as_str()
+                .ok_or("the daemon's reply has no board in it")?;
+            Ok(BoardRead {
+                text: text.to_string(),
+                page: v["path"].as_str().map(std::path::PathBuf::from),
+                live: true,
+            })
+        }
+        // The held lock keeps a daemon from starting, so nothing else writes
+        // the page meanwhile.
+        CliReadStore::Direct(store, _lock) => {
+            let namespace = crate::server::resolve_namespace(&store, namespace).await;
+            let writer = crate::task::board_file::boards_dir()
+                .map(crate::task::board_file::BoardWriter::new);
+            let (page, text) =
+                crate::task::board_file::page_and_text(writer.as_ref(), &store, &namespace)
+                    .await
+                    .map_err(|e| format!("{e:#}"))?;
+            Ok(BoardRead {
+                text,
+                page,
+                live: false,
+            })
+        }
+    }
+}
+
+/// What `task board` does with what it got.
+#[derive(Debug, Default, PartialEq)]
+struct BoardOutcome {
+    text: Option<String>,
+    /// The page to open. Its path is printed.
+    page: Option<std::path::PathBuf>,
+    /// Goes to stderr.
+    note: Option<String>,
+    code: i32,
+}
+
+/// `switched_off` is the config file that switches the board off, and `old` a
+/// page from before with the time it is from.
+fn board_outcome(
+    namespace: &str,
+    read: Result<BoardRead, String>,
+    as_text: bool,
+    switched_off: Option<&std::path::Path>,
+    old: Option<(std::path::PathBuf, String)>,
+) -> BoardOutcome {
+    let failed = |note: String| BoardOutcome {
+        note: Some(note),
+        code: 1,
+        ..Default::default()
+    };
+    match (read, as_text, switched_off, old) {
+        (Ok(read), true, ..) => BoardOutcome {
+            text: Some(read.text),
+            ..Default::default()
+        },
+        (_, false, Some(config), _) => failed(format!(
+            "The task board is switched off (`coordination.task_board` in {}).",
+            config.display()
+        )),
+        (Ok(read), false, None, _) => match read.page {
+            Some(page) => BoardOutcome {
+                page: Some(page),
+                note: (!read.live)
+                    .then(|| "The page will not update until a daemon runs.".to_string()),
+                ..Default::default()
+            },
+            None => failed(format!(
+                "'{namespace}' has no tasks, so there is no page for it."
+            )),
+        },
+        (Err(why), false, None, Some((page, from))) => BoardOutcome {
+            page: Some(page),
+            note: Some(format!(
+                "The task board could not be updated: {why}\nThis page is from {from}."
+            )),
+            ..Default::default()
+        },
+        (Err(why), ..) => failed(format!("The task board could not be read: {why}")),
+    }
+}
+
+/// The page from an earlier run, with the time it was written.
+fn old_board_page(namespace: &str) -> Option<(std::path::PathBuf, String)> {
+    let page =
+        crate::task::board_file::boards_dir()?.join(crate::task::board_file::file_name(namespace));
+    let written = std::fs::metadata(&page).ok()?.modified().ok()?;
+    let written = chrono::DateTime::<chrono::Local>::from(written);
+    Some((page, written.format("%b %-d, %H:%M").to_string()))
+}
+
+/// `task board`. Never starts a daemon.
+async fn run_task_board(
+    probe: DaemonProbe,
+    namespace: Option<String>,
+    as_text: bool,
+) -> anyhow::Result<()> {
+    let namespace = match namespace {
+        Some(namespace) => namespace,
+        None => {
+            crate::task::harness_plugins::resolve_namespace(&std::env::current_dir()?)
+                .map_err(|e| anyhow::anyhow!("task board: {e}"))?
+                .namespace
+        }
+    };
+    crate::domain::validate_namespace(&namespace)?;
+    if !as_text && crate::task::board_file::boards_dir().is_none() {
+        anyhow::bail!("there is no home folder to keep the page in; --text prints the tasks");
+    }
+    let read = read_task_board(probe, &namespace).await;
+    let switched_off = if crate::task::coordination().task_board {
+        None
+    } else {
+        Some(Config::default_path()?)
+    };
+    let outcome = board_outcome(
+        &namespace,
+        read,
+        as_text,
+        switched_off.as_deref(),
+        old_board_page(&namespace),
+    );
+    if let Some(text) = &outcome.text {
+        print!("{text}");
+    }
+    if let Some(note) = &outcome.note {
+        eprintln!("{note}");
+    }
+    if let Some(page) = &outcome.page {
+        println!("{}", page.display());
+        if let Err(e) = open_page(page) {
+            eprintln!("The page could not be opened: {e}");
+        }
+    }
+    if outcome.code != 0 {
+        std::process::exit(outcome.code);
+    }
+    Ok(())
+}
+
+/// Opens a file in the program the user has for it, without a shell, and does
+/// not wait: `explorer.exe` reports failure when it succeeds.
+fn open_page(page: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    let mut opener = {
+        use std::os::windows::process::CommandExt;
+        // Explorer splits its command line at commas outside quotes, and
+        // `arg` adds quotes only for spaces. A path cannot contain a quote.
+        let mut quoted = std::ffi::OsString::from("\"");
+        quoted.push(page);
+        quoted.push("\"");
+        let mut opener = std::process::Command::new("explorer.exe");
+        opener.raw_arg(quoted);
+        opener
+    };
+    #[cfg(not(windows))]
+    let mut opener = {
+        let program = if cfg!(target_os = "macos") {
+            "open"
+        } else {
+            "xdg-open"
+        };
+        let mut opener = std::process::Command::new(program);
+        opener.arg(page);
+        opener
+    };
+    opener
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map(drop)
 }
 
 /// [`crate::root_marker::RootRegistry`] over an answering daemon: reads go
@@ -6218,6 +6428,133 @@ mod tests {
             two_branch.contains("exit 1"),
             "a non-zero gate exit blocks the push"
         );
+    }
+
+    #[test]
+    fn task_board_parses() {
+        for (args, expected) in [
+            (vec![], (None, false)),
+            (vec!["example-project"], (Some("example-project"), false)),
+            (vec!["--text"], (None, true)),
+            (
+                vec!["example-project", "--text"],
+                (Some("example-project"), true),
+            ),
+        ] {
+            let words = ["neurostrata-mcp", "task", "board"].into_iter().chain(args);
+            let cli = Cli::try_parse_from(words).expect("task board parses");
+            match cli.command {
+                Some(Commands::Task {
+                    action: TaskCommands::Board { namespace, text },
+                }) => assert_eq!((namespace.as_deref(), text), expected),
+                other => panic!("expected Task/Board, got {:?}", other),
+            }
+        }
+    }
+
+    const BOARD_PAGE: &str = "/home/example/boards/example-project-1a2b3c4d.html";
+
+    fn board_read(page: Option<&str>, live: bool) -> Result<BoardRead, String> {
+        Ok(BoardRead {
+            text: "WORKING (0)\n".to_string(),
+            page: page.map(std::path::PathBuf::from),
+            live,
+        })
+    }
+
+    fn old_board() -> Option<(std::path::PathBuf, String)> {
+        Some((BOARD_PAGE.into(), "Dec 13, 14:02".to_string()))
+    }
+
+    fn printed_board() -> BoardOutcome {
+        BoardOutcome {
+            text: Some("WORKING (0)\n".to_string()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn task_board_opens_the_page_a_daemon_keeps() {
+        let outcome = |as_text| {
+            let read = board_read(Some(BOARD_PAGE), true);
+            board_outcome("example-project", read, as_text, None, old_board())
+        };
+        let opened = BoardOutcome {
+            page: Some(BOARD_PAGE.into()),
+            ..Default::default()
+        };
+        assert_eq!(outcome(false), opened);
+        assert_eq!(outcome(true), printed_board());
+    }
+
+    #[test]
+    fn task_board_without_a_daemon_says_the_page_will_not_update() {
+        let outcome = |as_text| {
+            let read = board_read(Some(BOARD_PAGE), false);
+            board_outcome("example-project", read, as_text, None, None)
+        };
+        let opened = BoardOutcome {
+            page: Some(BOARD_PAGE.into()),
+            note: Some("The page will not update until a daemon runs.".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(outcome(false), opened);
+        assert_eq!(outcome(true), printed_board());
+    }
+
+    #[test]
+    fn task_board_that_cannot_read_says_why_and_how_old_the_page_is() {
+        let outcome = |as_text, old| {
+            let read = Err("no daemon, store locked".to_string());
+            board_outcome("example-project", read, as_text, None, old)
+        };
+        let opened = outcome(false, old_board());
+        assert_eq!(opened.page, Some(BOARD_PAGE.into()));
+        assert_eq!(opened.code, 0);
+        let note = opened.note.unwrap();
+        assert!(note.contains("no daemon, store locked"), "{note}");
+        assert!(note.contains("from Dec 13, 14:02"), "{note}");
+
+        let failed = BoardOutcome {
+            note: Some("The task board could not be read: no daemon, store locked".to_string()),
+            code: 1,
+            ..Default::default()
+        };
+        assert_eq!(outcome(false, None), failed);
+        assert_eq!(outcome(true, None), failed);
+        assert_eq!(outcome(true, old_board()), failed, "text is never old");
+    }
+
+    #[test]
+    fn task_board_switched_off_names_the_switch_and_opens_nothing() {
+        let config = std::path::Path::new("/home/example/config.json");
+        let outcome = |read, as_text| {
+            board_outcome("example-project", read, as_text, Some(config), old_board())
+        };
+        let off = BoardOutcome {
+            note: Some(format!(
+                "The task board is switched off (`coordination.task_board` in {}).",
+                config.display()
+            )),
+            code: 1,
+            ..Default::default()
+        };
+        assert_eq!(outcome(board_read(None, true), false), off);
+        assert_eq!(outcome(board_read(None, false), false), off);
+        assert_eq!(outcome(Err("busy".to_string()), false), off);
+        assert_eq!(outcome(board_read(None, true), true), printed_board());
+    }
+
+    #[test]
+    fn task_board_of_a_project_without_tasks_opens_nothing() {
+        let read = board_read(None, true);
+        let outcome = board_outcome("example-project", read, false, None, None);
+        assert_eq!(outcome.page, None);
+        assert_eq!(outcome.code, 1);
+        assert!(outcome
+            .note
+            .unwrap()
+            .contains("'example-project' has no tasks"));
     }
 
     #[test]
@@ -11362,6 +11699,10 @@ async fn run() -> anyhow::Result<()> {
                     }
                     // Always exit 0: the report informs, it never blocks.
                     return Ok(());
+                }
+
+                TaskCommands::Board { namespace, text } => {
+                    return run_task_board(probe, namespace, text).await;
                 }
 
                 // A store write the daemon can do on our behalf (guinea-pig

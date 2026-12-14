@@ -500,6 +500,8 @@ struct AppState {
     watch: Arc<crate::ingest_watch::IngestWatchService>,
     /// What a file touch has already sent each session, per epoch.
     delivered: crate::context::delivered::DeliveredLedger,
+    /// Writes the task boards. None when there is no folder for them.
+    board: Option<Arc<crate::task::board_file::BoardWriter>>,
 }
 
 #[derive(Deserialize)]
@@ -1520,6 +1522,8 @@ pub(crate) async fn start_daemon_on(
         operator_token: operator_token.clone(),
         watch: watch_service.clone(),
         delivered: crate::context::delivered::DeliveredLedger::default(),
+        board: crate::task::board_file::boards_dir()
+            .map(|dir| Arc::new(crate::task::board_file::BoardWriter::new(dir))),
     };
 
     // Start the watch service (load registry, canonicalize roots, activate notify watchers)
@@ -2072,7 +2076,8 @@ struct ReadReq {
 
 /// Read-only CLI proxy (guinea-pig BUG-8): `list` and `namespaces` run while
 /// the daemon holds the store, through this route, without a second engine ever
-/// opening the database. (`doctor` uses /health and /cli/read.)
+/// opening the database. (`doctor` uses /health and /cli/read.) `task_board`
+/// writes no row either, but it brings the project's page up to date.
 async fn handle_cli_read(
     State(state): State<AppState>,
     Json(req): Json<ReadReq>,
@@ -2115,11 +2120,30 @@ async fn handle_cli_read(
                 .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
             serde_json::json!({ "namespace": ns, "project_root": root })
         }
+        "task_board" => {
+            let requested = req.namespace.as_deref().unwrap_or_default();
+            namespace_refusal(requested)?;
+            let ns = crate::server::resolve_namespace(&state.vector_store, requested).await;
+            let (path, text) = crate::task::board_file::page_and_text(
+                state.board.as_deref(),
+                &state.vector_store,
+                &ns,
+            )
+            .await
+            .map_err(|e| {
+                (
+                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("{e:#}"),
+                )
+            })?;
+            let path = path.map(|path| path.to_string_lossy().into_owned());
+            serde_json::json!({ "namespace": ns, "path": path, "text": text })
+        }
         other => {
             return Err((
                 axum::http::StatusCode::BAD_REQUEST,
                 format!(
-                    "unknown read op '{}': expected 'namespaces', 'list' or 'project_root'",
+                    "unknown read op '{}': expected 'namespaces', 'list', 'project_root' or 'task_board'",
                     other
                 ),
             ))
@@ -5557,6 +5581,7 @@ mod tests {
             operator_token: "test-operator-token".to_string(),
             watch: watch_service,
             delivered: crate::context::delivered::DeliveredLedger::default(),
+            board: None,
         }
     }
 
@@ -6369,6 +6394,10 @@ mod tests {
                     serde_json::json!({ "op": "project_root", "namespace": raw }),
                 ),
                 (
+                    "/cli/read",
+                    serde_json::json!({ "op": "task_board", "namespace": raw }),
+                ),
+                (
                     "/delete",
                     serde_json::json!({ "namespace": raw, "id": "m1" }),
                 ),
@@ -6539,6 +6568,64 @@ mod tests {
             json.get("active_generations").is_none(),
             "an unsettled pin must be omitted, got {json}"
         );
+    }
+
+    #[tokio::test]
+    async fn cli_read_returns_the_board() {
+        use crate::task::board_file::{file_name, BoardWriter};
+        use tower::ServiceExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let boards = root.path().join("boards");
+        let mock = Arc::new(crate::guard::testkit::MockStore::new());
+        let payload = MemoryPayload {
+            content: "Example title".to_string(),
+            user_id: "test".to_string(),
+            memory_type: "task".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: serde_json::json!({ "task": { "status": "open", "priority": 1 } }),
+        };
+        mock.upsert("Example-Project", "A", vec![0.0], payload)
+            .await
+            .unwrap();
+        let mut state = state_with_store(root.path(), vec![], mock).await;
+        let page = boards.join(file_name("Example-Project"));
+        // The last one is a daemon without a folder for the boards.
+        for (requested, writer, path) in [
+            (
+                "Example-Project",
+                Some(Arc::new(BoardWriter::new(boards.clone()))),
+                Some(page.to_string_lossy().into_owned()),
+            ),
+            (
+                "example-project",
+                Some(Arc::new(BoardWriter::new(boards.clone()))),
+                Some(page.to_string_lossy().into_owned()),
+            ),
+            ("Example-Project", None, None),
+        ] {
+            state.board = writer;
+            let response = namespace_test_app(state.clone())
+                .oneshot(json_post(
+                    "/cli/read",
+                    &serde_json::json!({ "op": "task_board", "namespace": requested }),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), axum::http::StatusCode::OK);
+            let reply: serde_json::Value =
+                serde_json::from_str(&response_body(response).await).unwrap();
+            assert_eq!(reply["namespace"], "Example-Project");
+            assert_eq!(reply["path"], serde_json::json!(path));
+            let text = reply["text"].as_str().unwrap();
+            assert!(text.contains("Example title"), "{text}");
+        }
+        let html = std::fs::read_to_string(&page).unwrap();
+        assert!(html.contains("Example title"), "{html}");
+        let pages = std::fs::read_dir(&boards).unwrap().count();
+        assert_eq!(pages, 2, "one page for both spellings, and `.gitignore`");
     }
 
     #[tokio::test]

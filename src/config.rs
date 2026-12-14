@@ -101,7 +101,7 @@ pub struct StoreConfig {
     pub max_db_bytes: Option<u64>,
 }
 
-/// What one session may work on.
+/// How tasks are shared out, and shown to the user.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, serde::Serialize)]
 #[serde(default)]
 pub struct CoordinationConfig {
@@ -109,12 +109,15 @@ pub struct CoordinationConfig {
     /// subtasks, and the tasks that block one of those. `false` lets it claim
     /// any task. Read on every claim, so a change needs no daemon restart.
     pub one_task_tree: bool,
+    /// Keep one page per project with its tasks, in `boards/` beside this file.
+    pub task_board: bool,
 }
 
 impl Default for CoordinationConfig {
     fn default() -> Self {
         Self {
             one_task_tree: true,
+            task_board: true,
         }
     }
 }
@@ -1075,18 +1078,26 @@ mod tests {
 
     #[test]
     fn the_switch_is_on_when_the_config_does_not_name_it() {
-        let one_task_tree = |config: &str| {
-            let root = temp_dir("one-task-tree");
-            Config::load_from(&write_config_with(&root, config))
-                .unwrap()
-                .coordination
-                .one_task_tree
+        let switches = |config: &str| {
+            let root = temp_dir("coordination-switches");
+            let config = Config::load_from(&write_config_with(&root, config)).unwrap();
+            let coordination = config.coordination;
+            (coordination.one_task_tree, coordination.task_board)
         };
-        assert!(one_task_tree(r#"{"db_path":"test.db"}"#));
-        assert!(one_task_tree(r#"{"db_path":"test.db","coordination":{}}"#));
-        assert!(!one_task_tree(
-            r#"{"db_path":"test.db","coordination":{"one_task_tree":false}}"#
-        ));
+        for (config, expected) in [
+            (r#"{"db_path":"test.db"}"#, (true, true)),
+            (r#"{"db_path":"test.db","coordination":{}}"#, (true, true)),
+            (
+                r#"{"db_path":"test.db","coordination":{"one_task_tree":false}}"#,
+                (false, true),
+            ),
+            (
+                r#"{"db_path":"test.db","coordination":{"task_board":false}}"#,
+                (true, false),
+            ),
+        ] {
+            assert_eq!(switches(config), expected, "{config}");
+        }
     }
 
     /// Default config without a key must select `auto` (not Jev, not None).

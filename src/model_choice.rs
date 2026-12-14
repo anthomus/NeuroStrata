@@ -183,7 +183,7 @@ std::thread_local! {
 /// the same directory, fsync it, rename over the target, fsync the
 /// directory. A crash at any point leaves the target absent or holding its
 /// complete previous content, never a truncation.
-fn write_file_atomically(
+pub(crate) fn write_file_atomically(
     path: &Path,
     contents: &str,
     fail_before_rename: bool,

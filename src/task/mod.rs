@@ -7,6 +7,7 @@
 //! sections 1 through 3 and 6 through 8.
 
 mod board;
+pub(crate) mod board_file;
 pub mod claim;
 pub mod gate;
 pub mod graph_advisories;
@@ -7625,22 +7626,29 @@ pub(crate) async fn task_rows(
 
 #[cfg(test)]
 thread_local! {
-    /// The config file the claim limit is read from in a test, never the
-    /// user's own.
+    /// The config file the coordination switches are read from in a test,
+    /// never the user's own.
     static CLAIM_LIMIT_CONFIG: std::cell::RefCell<Option<std::path::PathBuf>> =
         const { std::cell::RefCell::new(None) };
+}
+
+/// The `coordination` part of the config file, read anew on each call. A
+/// missing or unreadable file gives the defaults.
+pub(crate) fn coordination() -> crate::config::CoordinationConfig {
+    #[cfg(test)]
+    let path = CLAIM_LIMIT_CONFIG.with(|path| path.borrow().clone());
+    #[cfg(not(test))]
+    let path = crate::config::Config::default_path().ok();
+    path.and_then(|path| crate::config::Config::load_from(&path).ok())
+        .map(|config| config.coordination)
+        .unwrap_or_default()
 }
 
 /// Whether a session is limited to one task tree
 /// (`coordination.one_task_tree`). A missing or unreadable config file leaves
 /// the limit on.
 fn one_task_tree() -> bool {
-    #[cfg(test)]
-    let path = CLAIM_LIMIT_CONFIG.with(|path| path.borrow().clone());
-    #[cfg(not(test))]
-    let path = crate::config::Config::default_path().ok();
-    path.and_then(|path| crate::config::Config::load_from(&path).ok())
-        .is_none_or(|config| config.coordination.one_task_tree)
+    coordination().one_task_tree
 }
 
 /// The task rows a claim of `task` by `session` is judged by; none for a call
