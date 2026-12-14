@@ -118,6 +118,9 @@ impl<'a> TaskTree<'a> {
         let Some(row) = self.by_id.get(self.current(id)) else {
             return Vec::new();
         };
+        if blocked_by_of(&row.payload).is_empty() {
+            return Vec::new();
+        }
         unfinished_blocked_by(&row.payload, &task_statuses(self.rows, self.now))
             .into_iter()
             .map(|dep| {
@@ -132,10 +135,9 @@ impl<'a> TaskTree<'a> {
     pub(crate) fn tasks_held_by(&self, session: &str) -> Vec<&'a SearchResult> {
         self.rows
             .iter()
-            .filter(|r| gate::is_task(r) && gate::task_status(r) == Status::InProgress)
-            .filter(|r| !gate::is_retired(&r.payload.metadata, self.now))
+            .filter(|r| gate::is_task(r) && !gate::is_retired(&r.payload.metadata, self.now))
             .filter(|r| {
-                claim_of(r).is_some_and(|c| c.ended.is_none() && c.holder.session_id == session)
+                claim::holding_session(r.payload.metadata.get("task")).as_deref() == Some(session)
             })
             .collect()
     }

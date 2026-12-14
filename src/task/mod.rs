@@ -2224,20 +2224,28 @@ fn history_entry_time(entry: &Value) -> Option<chrono::DateTime<chrono::Utc>> {
 /// first, at most [`RELATED_RULINGS_MAX`]; title and note are bounded, and a
 /// cut field carries `title_truncated`/`note_truncated: true`. Notes are not
 /// searched, so a ruling made under a sibling task would otherwise not reach
-/// the session that picks this one up.
+/// the session that picks this one up. `listed` is the namespace's task rows
+/// when the caller has them; empty, they are read here.
 async fn related_rulings(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
     task_id: &str,
+    listed: &[SearchResult],
 ) -> Result<Vec<Value>, String> {
-    // P2-8: bounded await so a stuck store read cannot stall get/claim replies.
-    let rows = tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        store.list(namespace, None, Some("task")),
-    )
-    .await
-    .map_err(|_| "timed out listing tasks for related_rulings".to_string())?
-    .map_err(|e| e.to_string())?;
+    let read;
+    let rows = if listed.is_empty() {
+        // P2-8: bounded await so a stuck store read cannot stall get/claim replies.
+        read = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            store.list(namespace, None, Some("task")),
+        )
+        .await
+        .map_err(|_| "timed out listing tasks for related_rulings".to_string())?
+        .map_err(|e| e.to_string())?;
+        read.as_slice()
+    } else {
+        listed
+    };
     let Some(this) = rows.iter().find(|r| r.id == task_id) else {
         // P2-9: missing task is a lookup failure, not an empty ruling set.
         return Err(format!(
@@ -2254,7 +2262,7 @@ async fn related_rulings(
         std::collections::HashSet::new();
     let mut dropped_unparsed_at: usize = 0;
     const RELATED_RULINGS_TEXT_MAX_BYTES: usize = 2048;
-    for row in &rows {
+    for row in rows {
         if row.id == task_id
             || !gate::is_task(row)
             || gate::is_retired(&row.payload.metadata, now.timestamp())
@@ -2366,8 +2374,9 @@ async fn add_related_rulings(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
     task_id: &str,
+    listed: &[SearchResult],
 ) {
-    match related_rulings(store, namespace, task_id).await {
+    match related_rulings(store, namespace, task_id, listed).await {
         Ok(list) => {
             if let Some(obj) = reply.as_object_mut() {
                 obj.insert("related_rulings".to_string(), json!(list));
@@ -7545,16 +7554,39 @@ fn one_task_tree() -> bool {
         .is_none_or(|config| config.coordination.one_task_tree)
 }
 
+/// The task rows a claim of `task` by `session` is judged by; none for a call
+/// without a session, which has no tree to stay in. A failed listing refuses
+/// a new claim. A session that already holds the task has nothing to be judged
+/// on, so its call goes on without the rows.
+async fn rows_for_claim(
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+    session: Option<&str>,
+    task: &Task,
+) -> Result<Vec<SearchResult>, String> {
+    let Some(session) = session else {
+        return Ok(Vec::new());
+    };
+    let listed = task_rows(store, namespace).await;
+    let holder = claim::holding_session(task.payload.metadata.get("task"));
+    match listed {
+        Err(error) if holder.as_deref() == Some(session) => {
+            tracing::warn!(
+                task = %task.id,
+                namespace = namespace,
+                error = %error,
+                "waits_for: could not list the tasks; left out of the reply"
+            );
+            Ok(Vec::new())
+        }
+        listed => listed,
+    }
+}
+
 /// Whether `session` may claim `id`. With the limit switched off, every claim
 /// is judged as one without a session.
-fn claim_focus(
-    rows: &[SearchResult],
-    session: Option<&str>,
-    id: &str,
-    now: i64,
-) -> tree::FocusVerdict {
-    let limited = session.filter(|_| one_task_tree());
-    tree::TaskTree::new(rows, now).focus_verdict(limited, id)
+fn claim_focus(tree: &tree::TaskTree<'_>, session: Option<&str>, id: &str) -> tree::FocusVerdict {
+    tree.focus_verdict(session.filter(|_| one_task_tree()), id)
 }
 
 const WAITS_FOR_NOTE: &str = "These tasks come first. Claim and finish them before working on this one, or correct blocked_by if it is wrong.";
@@ -7562,9 +7594,9 @@ const WAITS_FOR_NOTE: &str = "These tasks come first. Claim and finish them befo
 /// Puts `waits_for` on the reply to a claim: the task's unfinished blockers.
 /// A warning, not a refusal: a session holds its task while it clears what
 /// blocks it.
-fn add_waits_for(reply: &mut Value, rows: &[SearchResult], id: &str, now: i64) {
+fn add_waits_for(reply: &mut Value, tree: &tree::TaskTree<'_>, id: &str) {
     let mut waits_for: Vec<Value> = Vec::new();
-    for (id, row) in tree::TaskTree::new(rows, now).unfinished_blockers(id) {
+    for (id, row) in tree.unfinished_blockers(id) {
         let blocker = match row {
             Some(r) => json!({
                 "id": r.id,
@@ -8560,7 +8592,7 @@ pub async fn task_claim_with_delivery(
     }
 
     let real_session = Some(session.as_str()).filter(|s| claim::is_session(Some(s)));
-    let _session_guard = match real_session {
+    let session_guard = match real_session {
         Some(s) => Some(session_claim_lock(&namespace, s).lock_owned().await),
         None => None,
     };
@@ -8598,15 +8630,12 @@ pub async fn task_claim_with_delivery(
     // task it claims that no one holds.
     let holder = claim::Holder::of_caller(session.clone(), arg_str(&args, "agent_id"));
     let now = chrono::Utc::now().timestamp();
-    // A claim without a session has no tree to stay in and reads no rows.
-    let rows = match real_session {
-        Some(_) => match task_rows(&store, &namespace).await {
-            Ok(rows) => rows,
-            Err(e) => return e,
-        },
-        None => Vec::new(),
+    let rows = match rows_for_claim(&store, &namespace, real_session, &task).await {
+        Ok(rows) => rows,
+        Err(e) => return e,
     };
-    let focus = claim_focus(&rows, real_session, &id, now);
+    let tree = tree::TaskTree::new(&rows, now);
+    let focus = claim_focus(&tree, real_session, &id);
     // The worktree a stale holder claimed in; its session file still names
     // the task under the old session until it is cleared after this claim.
     let scope = judged_scope(&args, &store, &namespace, "task_claim");
@@ -8640,6 +8669,8 @@ pub async fn task_claim_with_delivery(
                     return e;
                 }
             }
+            // The claim is saved: the session's next one can be judged.
+            drop(session_guard);
             // Refresh the session map even when the claim is idempotent:
             // a missing/stale session-map entry (e.g. after cleanup race)
             // must be restored so this session's context lookup resolves
@@ -8685,14 +8716,13 @@ pub async fn task_claim_with_delivery(
                 "task": task_summary(&id, &task.payload, false),
                 "claim": claim::view_of(task.payload.metadata.get("task"), now),
             });
-            add_waits_for(&mut body, &rows, &id, now);
+            add_waits_for(&mut body, &tree, &id);
             // Unlike the notes, the holder may not have these yet: a
             // ruling can be tied to the task after the first claim. A
             // read: other claims need not wait for it.
             drop(_claim_guard);
-            drop(_session_guard);
             add_task_decisions(&mut body, &store, &namespace, &id).await;
-            add_related_rulings(&mut body, &store, &namespace, &id).await;
+            add_related_rulings(&mut body, &store, &namespace, &id, &rows).await;
             return encode_task_reply(body);
         }
         Ok(ClaimOutcome::Claimed {
@@ -8739,6 +8769,7 @@ pub async fn task_claim_with_delivery(
     {
         return e;
     }
+    drop(session_guard);
     // Write active_session.json into the caller's own worktree, not the global
     // registry root: explicit worktree/project_root/cwd wins; otherwise use the
     // registry project_root. Never fall back to daemon_root here -- a worktree
@@ -8819,11 +8850,10 @@ pub async fn task_claim_with_delivery(
         "claim": claim::view_of(task.payload.metadata.get("task"), now),
         "subagent_prompt_injection": subagent_prompt,
     });
-    add_waits_for(&mut reply, &rows, &id, now);
+    add_waits_for(&mut reply, &tree, &id);
     drop(_claim_guard);
-    drop(_session_guard);
     add_task_decisions(&mut reply, &store, &namespace, &id).await;
-    add_related_rulings(&mut reply, &store, &namespace, &id).await;
+    add_related_rulings(&mut reply, &store, &namespace, &id, &rows).await;
     if let Some(hint) = hint_root
         .as_deref()
         .and_then(|root| crate::root_marker::root_hint(&namespace, root))
@@ -9165,7 +9195,7 @@ pub async fn handle_task_update(
     // Only a move to in_progress can give the caller a claim.
     let claiming_session = caller_session_id(arg_str(&args, "session_id"))
         .filter(|s| target == Some(Status::InProgress) && claim::is_session(Some(s)));
-    let _session_guard = match &claiming_session {
+    let session_guard = match &claiming_session {
         Some(s) => Some(session_claim_lock(&namespace, s).lock_owned().await),
         None => None,
     };
@@ -9216,14 +9246,20 @@ pub async fn handle_task_update(
         }
     }
     let claim_now = chrono::Utc::now().timestamp();
-    let mut rows = match &claiming_session {
-        Some(_) => match task_rows(&store, &namespace).await {
-            Ok(rows) => rows,
-            Err(e) => return e,
-        },
-        None => Vec::new(),
+    let claimant = claiming_session.as_deref();
+    let mut rows = match rows_for_claim(&store, &namespace, claimant, &task).await {
+        Ok(rows) => rows,
+        Err(e) => return e,
     };
-    let focus = claim_focus(&rows, claiming_session.as_deref(), &id, claim_now);
+    // The reply names the blockers this call sets. They do not change the
+    // verdict: what blocks this task is below it, not above.
+    if has_blocked_by {
+        if let Some(row) = rows.iter_mut().find(|r| r.id == id) {
+            task_obj_mut(&mut row.payload).insert("blocked_by".to_string(), json!(blocked_by));
+        }
+    }
+    let tree = tree::TaskTree::new(&rows, claim_now);
+    let focus = claim_focus(&tree, claimant, &id);
     let mut new_claim = false;
     let history_before = task
         .task_field("history")
@@ -9467,6 +9503,7 @@ pub async fn handle_task_update(
     if let Err(e) = save_task(&store, &namespace, &id, vector, task.payload.clone()).await {
         return e;
     }
+    drop(session_guard);
     // The session file is only refreshed for a real claim: a holder-less
     // transition, or an Open row that retained another holder's attribution,
     // must not announce this caller's task.
@@ -9541,7 +9578,6 @@ pub async fn handle_task_update(
         refresh_handoff_after_note(&store, &namespace, &task, &session_roots).await;
     }
     drop(_claim_guard);
-    drop(_session_guard);
     let event_id = arg_str(&args, "event_id")
         .unwrap_or(&format!("update-{}", id))
         .to_string();
@@ -9616,11 +9652,7 @@ pub async fn handle_task_update(
         "ruling_nudge": ruling_nudge(&id, note.as_deref(), ruling_rows.as_deref()),
         "redactions": redactions_json(&redactions),
     });
-    // The same call may have changed blocked_by.
-    if let Some(row) = rows.iter_mut().find(|r| r.id == id) {
-        row.payload = task.payload.clone();
-    }
-    add_waits_for(&mut reply, &rows, &id, claim_now);
+    add_waits_for(&mut reply, &tree, &id);
     encode(&reply)
 }
 
@@ -9719,7 +9751,7 @@ pub async fn task_get_with_delivery(
     );
     let mut reply = json!({ "id": id, "namespace": namespace, "task": summary, "claim": lease });
     add_task_decisions(&mut reply, &store, &namespace, &id).await;
-    add_related_rulings(&mut reply, &store, &namespace, &id).await;
+    add_related_rulings(&mut reply, &store, &namespace, &id, &[]).await;
     // Recheck after awaits: a clear/compact during them must not record into a stale epoch.
     let stale_epoch = reply_scope
         .as_ref()
@@ -21892,7 +21924,7 @@ exit 0
     #[tokio::test]
     async fn related_rulings_missing_task_is_error() {
         let store = store_with_namespace("MyProj").await;
-        let err = related_rulings(&store, "MyProj", "no-such-task")
+        let err = related_rulings(&store, "MyProj", "no-such-task", &[])
             .await
             .expect_err("missing task must error");
         assert!(err.contains("task not found"), "{err}");
@@ -37784,9 +37816,11 @@ exit 0
             accepted(&claim_as(&store, &tasks[1], "ses_a").await);
             accepted(&start(&store, &tasks[2], "ses_a").await);
 
-            // The file is read on every claim. One that cannot be read
-            // leaves the limit on.
+            // The file is read on every claim. One that cannot be read, or
+            // does not exist, leaves the limit on.
             limit.write("not json");
+            assert_outside(&claim_as(&store, &tasks[3], "ses_a").await, &tasks[0]);
+            std::fs::remove_file(limit.0.path().join("config.json")).unwrap();
             assert_outside(&claim_as(&store, &tasks[3], "ses_a").await, &tasks[0]);
             limit.write(LIMIT_OFF);
             accepted(&claim_as(&store, &tasks[3], "ses_a").await);
@@ -37889,6 +37923,54 @@ exit 0
                     assert!(reply.get("waits_for").is_none(), "{reply}");
                 }
             }
+        }
+
+        #[tokio::test]
+        async fn task_claim_by_an_unknown_session_is_unchanged() {
+            let store = store_with_namespace("MyProj").await;
+            let blocker = task(&store, "blocker", json!({})).await;
+            for title in ["one", "two"] {
+                let id = task(&store, title, json!({ "blocked_by": [blocker] })).await;
+                let reply = accepted(&claim_as(&store, &id, "unknown").await);
+                assert_eq!(reply["status"], "in_progress", "{reply}");
+                assert!(reply.get("waits_for").is_none(), "{reply}");
+            }
+        }
+
+        #[tokio::test]
+        async fn a_failed_task_listing_refuses_only_a_new_claim() {
+            let inner = store_with_namespace("MyProj").await;
+            let blocker = task(&inner, "blocker", json!({})).await;
+            let held = task(&inner, "held", json!({ "blocked_by": [blocker] })).await;
+            let new = task(&inner, "new", json!({ "parent_id": held })).await;
+            let first = accepted(&claim_as(&inner, &held, "ses_a").await);
+            assert_eq!(first["waits_for"][0]["id"], json!(blocker), "{first}");
+
+            let mut fault = FaultStore::new(inner.clone());
+            fault.fail_list = true;
+            let store: Arc<dyn VectorStore> = Arc::new(fault);
+            let again = accepted(&claim_as(&store, &held, "ses_a").await);
+            assert_eq!(again["note"], "already claimed by this session", "{again}");
+            assert!(again.get("waits_for").is_none(), "{again}");
+            let note = json!({ "session_id": "ses_a", "status": "in_progress",
+                               "note": "half done" });
+            let noted = accepted(&update_with(&store, &held, note).await);
+            assert!(noted.get("waits_for").is_none(), "{noted}");
+            let notes = history_notes(&stored_task(&inner, &held).await);
+            assert_eq!(notes.last().map(String::as_str), Some("half done"));
+
+            let before = stored_task(&inner, &new).await;
+            for refused in [
+                claim_as(&store, &new, "ses_a").await,
+                start(&store, &new, "ses_a").await,
+                claim_as(&store, &new, "ses_b").await,
+            ] {
+                assert!(
+                    refused.starts_with("ERROR: could not list tasks"),
+                    "{refused}"
+                );
+            }
+            assert_eq!(stored_task(&inner, &new).await, before);
         }
 
         #[tokio::test]

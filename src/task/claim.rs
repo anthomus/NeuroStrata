@@ -347,6 +347,20 @@ pub fn held_by(row: &crate::traits::SearchResult, session: &str) -> bool {
     holder_session(row) == Some(session)
 }
 
+/// The session whose claim keeps `task` in progress: the claim has not ended,
+/// however old it is. `None` for a caller without a session, and for a claim
+/// left on a task that is not in progress.
+pub fn holding_session(task: Option<&Value>) -> Option<String> {
+    let task = task?;
+    if task.get("status").and_then(Value::as_str) != Some(Status::InProgress.as_str()) {
+        return None;
+    }
+    read_claim(task)
+        .filter(|c| c.ended.is_none())
+        .map(|c| c.holder.session_id)
+        .filter(|s| is_session(Some(s)))
+}
+
 /// Main's holder write for a caller without a session: the four fields as
 /// main stamped them (a missing scope part stored as `null`), so the row
 /// reads as a legacy claim. An existing `claim` object stays as the record
