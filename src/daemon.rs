@@ -30,10 +30,8 @@ fn token_config_dir() -> PathBuf {
             return dir;
         }
     }
-    if let Ok(val) = std::env::var("NEUROSTRATA_TOKEN_DIR") {
-        if !val.trim().is_empty() {
-            return PathBuf::from(val);
-        }
+    if let Some(dir) = token_dir_from_env() {
+        return dir;
     }
     #[cfg(test)]
     {
@@ -48,6 +46,14 @@ fn token_config_dir() -> PathBuf {
         let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/tmp"));
         home.join(".config").join("neurostrata")
     }
+}
+
+/// The folder `NEUROSTRATA_TOKEN_DIR` names, if any.
+pub(crate) fn token_dir_from_env() -> Option<PathBuf> {
+    std::env::var("NEUROSTRATA_TOKEN_DIR")
+        .ok()
+        .filter(|dir| !dir.trim().is_empty())
+        .map(PathBuf::from)
 }
 
 /// The daemon token file's full path. One source of truth for the daemon and
@@ -2124,7 +2130,7 @@ async fn handle_cli_read(
             let requested = req.namespace.as_deref().unwrap_or_default();
             namespace_refusal(requested)?;
             let ns = crate::server::resolve_namespace(&state.vector_store, requested).await;
-            let (path, text) = crate::task::board_file::page_and_text(
+            let (page, text) = crate::task::board_file::page_and_text(
                 state.board.as_deref(),
                 &state.vector_store,
                 &ns,
@@ -2136,8 +2142,13 @@ async fn handle_cli_read(
                     format!("{e:#}"),
                 )
             })?;
-            let path = path.map(|path| path.to_string_lossy().into_owned());
-            serde_json::json!({ "namespace": ns, "path": path, "text": text })
+            let (path, no_page) = match page {
+                Ok(path) => (Some(path.to_string_lossy().into_owned()), None),
+                Err(why) => (None, Some(why)),
+            };
+            serde_json::json!({
+                "namespace": ns, "path": path, "no_page": no_page, "text": text
+            })
         }
         other => {
             return Err((
@@ -6619,6 +6630,8 @@ mod tests {
                 serde_json::from_str(&response_body(response).await).unwrap();
             assert_eq!(reply["namespace"], "Example-Project");
             assert_eq!(reply["path"], serde_json::json!(path));
+            let no_page = path.is_none().then_some("no_folder");
+            assert_eq!(reply["no_page"], serde_json::json!(no_page));
             let text = reply["text"].as_str().unwrap();
             assert!(text.contains("Example title"), "{text}");
         }

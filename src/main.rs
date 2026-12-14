@@ -70,6 +70,7 @@ mod util;
 mod vault_ld;
 mod workflow;
 
+use crate::task::board_file::NoPage;
 use crate::traits::SearchResult;
 use crate::traits::VectorStore;
 use anyhow::Context;
@@ -2817,7 +2818,7 @@ async fn root_show_cached_root(
 /// A board as `task board` got it.
 struct BoardRead {
     text: String,
-    page: Option<std::path::PathBuf>,
+    page: Result<std::path::PathBuf, NoPage>,
     /// A daemon runs, so the page is kept up to date.
     live: bool,
 }
@@ -2833,9 +2834,14 @@ async fn read_task_board(probe: DaemonProbe, namespace: &str) -> Result<BoardRea
             let text = v["text"]
                 .as_str()
                 .ok_or("the daemon's reply has no board in it")?;
+            let page = match v["path"].as_str() {
+                Some(path) => Ok(path.into()),
+                None => Err(serde_json::from_value(v["no_page"].clone())
+                    .map_err(|e| format!("the daemon's reply names no page: {e}"))?),
+            };
             Ok(BoardRead {
                 text: text.to_string(),
-                page: v["path"].as_str().map(std::path::PathBuf::from),
+                page,
                 live: true,
             })
         }
@@ -2869,13 +2875,14 @@ struct BoardOutcome {
     code: i32,
 }
 
-/// `switched_off` is the config file that switches the board off, and `old` a
-/// page from before with the time it is from.
+/// `config` is the file with the switch. `off` is what it says here, which
+/// counts only when nobody could be asked. `old` is a page from before with the
+/// time it is from.
 fn board_outcome(
     namespace: &str,
     read: Result<BoardRead, String>,
     as_text: bool,
-    switched_off: Option<&std::path::Path>,
+    (config, off): (&str, bool),
     old: Option<(std::path::PathBuf, String)>,
 ) -> BoardOutcome {
     let failed = |note: String| BoardOutcome {
@@ -2883,41 +2890,61 @@ fn board_outcome(
         code: 1,
         ..Default::default()
     };
-    match (read, as_text, switched_off, old) {
-        (Ok(read), true, ..) => BoardOutcome {
-            text: Some(read.text),
-            ..Default::default()
-        },
-        (_, false, Some(config), _) => failed(format!(
-            "The task board is switched off (`coordination.task_board` in {}).",
-            config.display()
-        )),
-        (Ok(read), false, None, _) => match read.page {
-            Some(page) => BoardOutcome {
-                page: Some(page),
-                note: (!read.live)
-                    .then(|| "The page will not update until a daemon runs.".to_string()),
+    let switched_off =
+        format!("The task board is switched off (`coordination.task_board` in {config}).");
+    let why = match read {
+        Ok(read) if as_text => {
+            return BoardOutcome {
+                text: Some(read.text),
                 ..Default::default()
-            },
-            None => failed(format!(
-                "'{namespace}' has no tasks, so there is no page for it."
-            )),
+            }
+        }
+        Ok(read) => match read.page {
+            Ok(page) => {
+                return BoardOutcome {
+                    page: Some(page),
+                    note: (!read.live)
+                        .then(|| "The page will not update until a daemon runs.".to_string()),
+                    ..Default::default()
+                }
+            }
+            Err(NoPage::NoTasks) => {
+                return failed(format!(
+                    "'{namespace}' has no tasks, so there is no page for it."
+                ))
+            }
+            Err(NoPage::NoFolder) => {
+                return failed(
+                    "There is no folder to keep the page in: no home folder was found, or \
+                     NEUROSTRATA_TOKEN_DIR is not an absolute path. --text prints the tasks."
+                        .to_string(),
+                )
+            }
+            Err(NoPage::SwitchedOff { left: None }) => return failed(switched_off),
+            Err(NoPage::SwitchedOff { left: Some(why) }) => {
+                return failed(format!(
+                    "{switched_off}\nIts old page could not be removed: {why}"
+                ))
+            }
+            Err(NoPage::Failed(why)) => format!("The page could not be written: {why}"),
         },
-        (Err(why), false, None, Some((page, from))) => BoardOutcome {
+        Err(_) if off && !as_text => return failed(switched_off),
+        Err(why) => format!("The task board could not be read: {why}"),
+    };
+    match old {
+        Some((page, from)) if !as_text => BoardOutcome {
             page: Some(page),
-            note: Some(format!(
-                "The task board could not be updated: {why}\nThis page is from {from}."
-            )),
+            note: Some(format!("{why}\nThis page is from {from}.")),
             ..Default::default()
         },
-        (Err(why), ..) => failed(format!("The task board could not be read: {why}")),
+        _ => failed(why),
     }
 }
 
 /// The page from an earlier run, with the time it was written.
 fn old_board_page(namespace: &str) -> Option<(std::path::PathBuf, String)> {
-    let page =
-        crate::task::board_file::boards_dir()?.join(crate::task::board_file::file_name(namespace));
+    let boards = crate::task::board_file::boards_dir()?;
+    let page = crate::task::board_file::find_page(&boards, namespace)?;
     let written = std::fs::metadata(&page).ok()?.modified().ok()?;
     let written = chrono::DateTime::<chrono::Local>::from(written);
     Some((page, written.format("%b %-d, %H:%M").to_string()))
@@ -2938,20 +2965,13 @@ async fn run_task_board(
         }
     };
     crate::domain::validate_namespace(&namespace)?;
-    if !as_text && crate::task::board_file::boards_dir().is_none() {
-        anyhow::bail!("there is no home folder to keep the page in; --text prints the tasks");
-    }
     let read = read_task_board(probe, &namespace).await;
-    let switched_off = if crate::task::coordination().task_board {
-        None
-    } else {
-        Some(Config::default_path()?)
-    };
+    let config = Config::default_path()?.display().to_string();
     let outcome = board_outcome(
         &namespace,
         read,
         as_text,
-        switched_off.as_deref(),
+        (&config, !crate::task::coordination().task_board),
         old_board_page(&namespace),
     );
     if let Some(text) = &outcome.text {
@@ -6454,16 +6474,36 @@ mod tests {
 
     const BOARD_PAGE: &str = "/home/example/boards/example-project-1a2b3c4d.html";
 
-    fn board_read(page: Option<&str>, live: bool) -> Result<BoardRead, String> {
+    const BOARD_CONFIG: &str = "/home/example/config.json";
+
+    /// The outcome for a page, for `--text`, and for a page when an old one
+    /// is there.
+    fn board_outcomes(
+        read: &dyn Fn() -> Result<BoardRead, String>,
+        off: bool,
+    ) -> [BoardOutcome; 3] {
+        let old = || {
+            Some((
+                std::path::PathBuf::from(BOARD_PAGE),
+                "Dec 13, 14:02".to_string(),
+            ))
+        };
+        let outcome = |as_text, old| {
+            board_outcome("example-project", read(), as_text, (BOARD_CONFIG, off), old)
+        };
+        [
+            outcome(false, None),
+            outcome(true, old()),
+            outcome(false, old()),
+        ]
+    }
+
+    fn board_read(page: Result<&str, NoPage>, live: bool) -> Result<BoardRead, String> {
         Ok(BoardRead {
             text: "WORKING (0)\n".to_string(),
             page: page.map(std::path::PathBuf::from),
             live,
         })
-    }
-
-    fn old_board() -> Option<(std::path::PathBuf, String)> {
-        Some((BOARD_PAGE.into(), "Dec 13, 14:02".to_string()))
     }
 
     fn printed_board() -> BoardOutcome {
@@ -6473,88 +6513,105 @@ mod tests {
         }
     }
 
+    fn board_failure(note: &str) -> BoardOutcome {
+        BoardOutcome {
+            note: Some(note.to_string()),
+            code: 1,
+            ..Default::default()
+        }
+    }
+
     #[test]
     fn task_board_opens_the_page_a_daemon_keeps() {
-        let outcome = |as_text| {
-            let read = board_read(Some(BOARD_PAGE), true);
-            board_outcome("example-project", read, as_text, None, old_board())
-        };
-        let opened = BoardOutcome {
-            page: Some(BOARD_PAGE.into()),
-            ..Default::default()
-        };
-        assert_eq!(outcome(false), opened);
-        assert_eq!(outcome(true), printed_board());
+        // The daemon's answer counts, not the switch as it is a moment later.
+        for off in [false, true] {
+            let [opened, text, with_old] =
+                board_outcomes(&|| board_read(Ok(BOARD_PAGE), true), off);
+            let expected = BoardOutcome {
+                page: Some(BOARD_PAGE.into()),
+                ..Default::default()
+            };
+            assert_eq!(opened, expected);
+            assert_eq!(with_old, expected);
+            assert_eq!(text, printed_board());
+        }
     }
 
     #[test]
     fn task_board_without_a_daemon_says_the_page_will_not_update() {
-        let outcome = |as_text| {
-            let read = board_read(Some(BOARD_PAGE), false);
-            board_outcome("example-project", read, as_text, None, None)
-        };
-        let opened = BoardOutcome {
+        let [opened, text, _] = board_outcomes(&|| board_read(Ok(BOARD_PAGE), false), false);
+        let expected = BoardOutcome {
             page: Some(BOARD_PAGE.into()),
             note: Some("The page will not update until a daemon runs.".to_string()),
             ..Default::default()
         };
-        assert_eq!(outcome(false), opened);
-        assert_eq!(outcome(true), printed_board());
+        assert_eq!(opened, expected);
+        assert_eq!(text, printed_board());
     }
 
     #[test]
     fn task_board_that_cannot_read_says_why_and_how_old_the_page_is() {
-        let outcome = |as_text, old| {
-            let read = Err("no daemon, store locked".to_string());
-            board_outcome("example-project", read, as_text, None, old)
-        };
-        let opened = outcome(false, old_board());
-        assert_eq!(opened.page, Some(BOARD_PAGE.into()));
-        assert_eq!(opened.code, 0);
-        let note = opened.note.unwrap();
-        assert!(note.contains("no daemon, store locked"), "{note}");
-        assert!(note.contains("from Dec 13, 14:02"), "{note}");
-
-        let failed = BoardOutcome {
-            note: Some("The task board could not be read: no daemon, store locked".to_string()),
-            code: 1,
+        let why = "The task board could not be read: no daemon, store locked";
+        let read = || Err("no daemon, store locked".to_string());
+        let [nothing, text, old] = board_outcomes(&read, false);
+        assert_eq!(nothing, board_failure(why));
+        assert_eq!(text, board_failure(why), "text is never old");
+        let expected = BoardOutcome {
+            page: Some(BOARD_PAGE.into()),
+            note: Some(format!("{why}\nThis page is from Dec 13, 14:02.")),
             ..Default::default()
         };
-        assert_eq!(outcome(false, None), failed);
-        assert_eq!(outcome(true, None), failed);
-        assert_eq!(outcome(true, old_board()), failed, "text is never old");
+        assert_eq!(old, expected);
+    }
+
+    #[test]
+    fn task_board_that_cannot_write_still_prints_the_text() {
+        let read = || board_read(Err(NoPage::Failed("disk full".to_string())), true);
+        let [nothing, text, old] = board_outcomes(&read, false);
+        let why = "The page could not be written: disk full";
+        assert_eq!(nothing, board_failure(why));
+        assert_eq!(text, printed_board());
+        assert_eq!(old.page, Some(BOARD_PAGE.into()));
+        let note = format!("{why}\nThis page is from Dec 13, 14:02.");
+        assert_eq!(old.note, Some(note));
     }
 
     #[test]
     fn task_board_switched_off_names_the_switch_and_opens_nothing() {
-        let config = std::path::Path::new("/home/example/config.json");
-        let outcome = |read, as_text| {
-            board_outcome("example-project", read, as_text, Some(config), old_board())
+        let off = format!(
+            "The task board is switched off (`coordination.task_board` in {BOARD_CONFIG})."
+        );
+        let switched_off = |left: Option<&str>| {
+            let left = left.map(str::to_string);
+            board_read(Err(NoPage::SwitchedOff { left }), true)
         };
-        let off = BoardOutcome {
-            note: Some(format!(
-                "The task board is switched off (`coordination.task_board` in {}).",
-                config.display()
-            )),
-            code: 1,
-            ..Default::default()
-        };
-        assert_eq!(outcome(board_read(None, true), false), off);
-        assert_eq!(outcome(board_read(None, false), false), off);
-        assert_eq!(outcome(Err("busy".to_string()), false), off);
-        assert_eq!(outcome(board_read(None, true), true), printed_board());
+        let [page, text, with_old] = board_outcomes(&|| switched_off(None), false);
+        assert_eq!(page, board_failure(&off));
+        assert_eq!(with_old, board_failure(&off));
+        assert_eq!(text, printed_board());
+
+        let [page, text, _] = board_outcomes(&|| switched_off(Some("locked")), false);
+        let left = format!("{off}\nIts old page could not be removed: locked");
+        assert_eq!(page, board_failure(&left));
+        assert_eq!(text, printed_board());
+
+        let [page, _, with_old] = board_outcomes(&|| Err("busy".to_string()), true);
+        assert_eq!(page, board_failure(&off));
+        assert_eq!(with_old, board_failure(&off));
     }
 
     #[test]
-    fn task_board_of_a_project_without_tasks_opens_nothing() {
-        let read = board_read(None, true);
-        let outcome = board_outcome("example-project", read, false, None, None);
-        assert_eq!(outcome.page, None);
-        assert_eq!(outcome.code, 1);
-        assert!(outcome
-            .note
-            .unwrap()
-            .contains("'example-project' has no tasks"));
+    fn task_board_without_a_page_says_why() {
+        for (why, words) in [
+            (NoPage::NoTasks, "'example-project' has no tasks"),
+            (NoPage::NoFolder, "no folder to keep the page in"),
+        ] {
+            let [page, text, _] = board_outcomes(&|| board_read(Err(why.clone()), true), false);
+            assert_eq!((page.page, page.code), (None, 1));
+            let note = page.note.unwrap();
+            assert!(note.contains(words), "{note}");
+            assert_eq!(text, printed_board());
+        }
     }
 
     #[test]
