@@ -477,27 +477,33 @@ fn ago(at: i64, now: i64) -> String {
     }
 }
 
-const DATED: &str = "%-d %b, %H:%M";
+const DATED: &str = "%b %-d, %H:%M";
+
+/// `at` on the clock of `now`.
+fn local(at: i64, now: DateTime<FixedOffset>) -> Option<DateTime<FixedOffset>> {
+    Some(DateTime::from_timestamp(at, 0)?.with_timezone(&now.timezone()))
+}
 
 /// The clock time, with the day when it is not today.
 fn clock(at: i64, now: DateTime<FixedOffset>) -> String {
-    let Some(at) = DateTime::from_timestamp(at, 0) else {
+    let Some(at) = local(at, now) else {
         return String::new();
     };
-    let at = at.with_timezone(&now.timezone());
     let today = at.date_naive() == now.date_naive();
     at.format(if today { "%H:%M" } else { DATED }).to_string()
 }
 
-/// The time of rendering. A board that does not change is not written again,
-/// so the script shows the day once this is no longer today.
-fn updated_html(now: DateTime<FixedOffset>) -> String {
+/// A clock time on the page. A board that does not change is not written
+/// again, so the script shows the day once this is no longer today.
+fn clock_html(at: i64, now: DateTime<FixedOffset>) -> String {
+    let Some(local) = local(at, now) else {
+        return String::new();
+    };
     format!(
-        "<time data-at=\"{}\" data-kind=\"clock\" data-dated=\"{}\" title=\"{}\">{}</time>",
-        now.timestamp(),
-        now.format(DATED),
-        now.format("%-d %B %Y, %H:%M"),
-        now.format("%H:%M")
+        "<time data-at=\"{at}\" data-kind=\"clock\" data-dated=\"{}\" title=\"{}\">{}</time>",
+        local.format(DATED),
+        local.format("%B %-d, %Y, %H:%M"),
+        clock(at, now)
     )
 }
 
@@ -533,7 +539,7 @@ pub(crate) fn render_html(board: &Board, now: DateTime<FixedOffset>) -> String {
     let mut body = format!(
         "<h1>{}</h1>\n<p class=\"quiet\">Updated {}</p>\n",
         escape(&board.namespace),
-        updated_html(now)
+        clock_html(secs, now)
     );
 
     let asks: String = board.needs_you.iter().map(|q| ask_html(q, now)).collect();
@@ -594,7 +600,7 @@ fn tag_html(priority: i64, id: &str) -> String {
 fn ask_html(q: &Question, now: DateTime<FixedOffset>) -> String {
     let asked = q
         .asked_at
-        .map(|at| format!("<span class=\"info\">asked {}</span>", clock(at, now)))
+        .map(|at| format!("<span class=\"info\">asked {}</span>", clock_html(at, now)))
         .unwrap_or_default();
     format!(
         "<div class=\"ask\"><p class=\"question\">{}</p><div class=\"row\">\
@@ -785,7 +791,7 @@ mod tests {
     use serde_json::json;
     use std::path::Path;
 
-    /// 14:03 on 14 December 2026, one hour east of UTC.
+    /// 14:03 on December 14, 2026, one hour east of UTC.
     const NOW: i64 = 1_797_253_380;
     const DAY: i64 = 86_400;
 
@@ -963,7 +969,7 @@ mod tests {
     #[test]
     fn the_sketch_renders_as_text() {
         let expected = "\
-Updated 14 Dec, 14:03
+Updated Dec 14, 14:03
 
 NEEDS YOU (1)
   Install build RC18?   asked 14:02   example-c
@@ -1428,7 +1434,7 @@ DONE, LAST 7 DAYS (3)
         let [html, text] = both(&board(&[]));
         assert_eq!(
             text,
-            "Updated 14 Dec, 14:03\n\n\
+            "Updated Dec 14, 14:03\n\n\
              NEEDS YOU (0)\n  Nothing waits for you.\n\n\
              WORKING (0)\n  Nothing is being worked on.\n"
         );
@@ -1454,15 +1460,33 @@ DONE, LAST 7 DAYS (3)
     #[test]
     fn a_time_from_another_day_names_the_day() {
         assert_eq!(clock(NOW, local_now()), "14:03");
-        assert_eq!(clock(NOW - 15 * 3600, local_now()), "13 Dec, 23:03");
+        assert_eq!(clock(NOW - 15 * 3600, local_now()), "Dec 13, 23:03");
     }
 
     #[test]
     fn the_page_says_when_it_was_written() {
         let html = render_html(&board(&[]), local_now());
         let updated = "Updated <time data-at=\"1797253380\" data-kind=\"clock\" \
-                       data-dated=\"14 Dec, 14:03\" title=\"14 December 2026, 14:03\">14:03</time>";
+                       data-dated=\"Dec 14, 14:03\" title=\"December 14, 2026, 14:03\">14:03</time>";
         assert!(html.contains(updated), "{html}");
+    }
+
+    #[test]
+    fn an_old_page_names_the_day_of_a_question() {
+        let asked = |id: &str, seconds: i64| {
+            let question = json!({ "question": "Which one?", "asked_at": stamp(seconds) });
+            with_task(row(id, &[], &[], "open", None), "needs_user", question)
+        };
+        let rows = [asked("A", 60), asked("B", 15 * 3600)];
+        let html = render_html(&board(&rows), local_now());
+        for time in [
+            "asked <time data-at=\"1797253320\" data-kind=\"clock\" \
+             data-dated=\"Dec 14, 14:02\" title=\"December 14, 2026, 14:02\">14:02</time>",
+            "asked <time data-at=\"1797199380\" data-kind=\"clock\" \
+             data-dated=\"Dec 13, 23:03\" title=\"December 13, 2026, 23:03\">Dec 13, 23:03</time>",
+        ] {
+            assert!(html.contains(time), "{time}: {html}");
+        }
     }
 
     #[test]
