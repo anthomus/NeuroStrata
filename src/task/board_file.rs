@@ -61,28 +61,42 @@ pub(crate) fn file_name(namespace: &str) -> String {
 }
 
 /// The page of `namespace` in `dir`, for a caller that cannot ask the store
-/// how the namespace is spelled: the exact one, else the only one whose name
-/// differs in nothing but the hash.
+/// how the namespace is spelled: the exact one, else the only one of a
+/// namespace that differs in nothing but case.
 pub(crate) fn find_page(dir: &Path, namespace: &str) -> Option<PathBuf> {
     let exact = dir.join(file_name(namespace));
     if exact.is_file() {
         return Some(exact);
     }
+    // `a.b` and `a:b` have the same readable name, so the page itself is asked.
     let readable = readable_name(namespace);
-    let is_like = |name: &str| {
-        name.strip_prefix(readable.as_str())
-            .and_then(|rest| rest.strip_prefix('-'))
-            .and_then(|rest| rest.strip_suffix(".html"))
-            .is_some_and(|hash| hash.len() == 8 && hash.chars().all(|c| c.is_ascii_hexdigit()))
-    };
-    let mut like = std::fs::read_dir(dir)
-        .ok()?
-        .flatten()
-        .filter(|entry| entry.file_name().to_str().is_some_and(is_like))
-        .map(|entry| entry.path())
-        .filter(|path| path.is_file());
+    let mut like = pages(dir)
+        .filter(|(name, _)| *name == readable)
+        .map(|(_, path)| path)
+        .filter(|path| {
+            namespace_on(path).is_some_and(|other| other.eq_ignore_ascii_case(namespace))
+        });
     let only = like.next()?;
     like.next().is_none().then_some(only)
+}
+
+/// The pages in `dir`, each with the readable part of its name.
+fn pages(dir: &Path) -> impl Iterator<Item = (String, PathBuf)> {
+    let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
+    entries.filter_map(|entry| {
+        let file = entry.file_name();
+        let (name, hash) = file.to_str()?.strip_suffix(".html")?.rsplit_once('-')?;
+        let is_page = hash.len() == 8 && hash.chars().all(|c| c.is_ascii_hexdigit());
+        is_page.then(|| (name.to_string(), entry.path()))
+    })
+}
+
+/// The namespace in the title of a page. It has no character that HTML escapes.
+fn namespace_on(page: &Path) -> Option<String> {
+    let html = std::fs::read_to_string(page).ok()?;
+    let (_, rest) = html.split_once("<title>")?;
+    let (title, _) = rest.split_once("</title>")?;
+    Some(title.strip_suffix(": tasks")?.to_string())
 }
 
 /// Why there is no current page.
@@ -124,6 +138,17 @@ impl BoardWriter {
             #[cfg(test)]
             writes: Default::default(),
         }
+    }
+
+    /// Removes every page, for when the switch is off.
+    async fn remove_all(&self) -> anyhow::Result<()> {
+        let mut written = self.written.lock().await;
+        written.clear();
+        let mut result = Ok(());
+        for (_, path) in pages(&self.dir) {
+            result = remove_page(&path).and(result);
+        }
+        result
     }
 
     /// Reads the tasks and replaces the file when the board changed. With the
@@ -237,6 +262,10 @@ pub(crate) struct Pace {
     /// After a pass. Each graph lookup under a task writes that task's row,
     /// so without a pause a busy project would be read all the time.
     pub(crate) gap: Duration,
+    /// Between two projects when all of them are written.
+    pub(crate) apart: Duration,
+    /// Between two looks at the switch when nothing changes.
+    pub(crate) look: Duration,
 }
 
 impl Default for Pace {
@@ -245,12 +274,15 @@ impl Default for Pace {
             start: Duration::from_secs(5),
             join: Duration::from_secs(2),
             gap: Duration::from_secs(10),
+            apart: Duration::from_millis(200),
+            look: Duration::from_secs(60),
         }
     }
 }
 
 /// Keeps the pages current until `stop`. Takes no lock but the writer's, and
-/// the store's only for one listing at a time.
+/// the store's only for one listing at a time. With the switch off it removes
+/// the pages and reads nothing from the store.
 pub(crate) async fn run(
     store: Arc<dyn VectorStore>,
     changes: Arc<TaskChanges>,
@@ -262,18 +294,43 @@ pub(crate) async fn run(
     let mut failing = BTreeSet::new();
     let follow = async {
         tokio::time::sleep(pace.start).await;
-        // Without a daemon, nobody marked what changed.
+        // Without a daemon, or with the switch off, nobody followed the changes.
+        let mut all_behind = true;
+        let mut pages_gone = false;
         loop {
-            match store.list_namespaces().await {
-                Ok(all) => break all.iter().for_each(|namespace| changes.mark(namespace)),
-                Err(error) => tracing::debug!(%error, "task board: could not list the projects"),
+            if !enabled() {
+                if !pages_gone {
+                    let removed = writer.remove_all().await;
+                    if let Err(error) = &removed {
+                        tracing::warn!("a task board is still there: {error:#}");
+                    }
+                    pages_gone = removed.is_ok();
+                }
+                changes.take();
+                all_behind = true;
+                tokio::time::sleep(pace.look).await;
+                continue;
             }
-            tokio::time::sleep(pace.gap).await;
-        }
-        loop {
-            changes.changed().await;
+            pages_gone = false;
+            let mut apart = Duration::ZERO;
+            if all_behind {
+                match store.list_namespaces().await {
+                    Ok(all) => all.iter().for_each(|namespace| changes.mark(namespace)),
+                    Err(error) => {
+                        tracing::debug!(%error, "task board: could not list the projects");
+                        tokio::time::sleep(pace.gap).await;
+                        continue;
+                    }
+                }
+                all_behind = false;
+                apart = pace.apart;
+            }
+            let change = tokio::time::timeout(pace.look, changes.changed());
+            if change.await.is_err() {
+                continue;
+            }
             tokio::time::sleep(pace.join).await;
-            refresh_changed(&store, &changes, &writer, &enabled, &mut failing).await;
+            refresh_changed(&store, &changes, &writer, &enabled, &mut failing, apart).await;
             tokio::time::sleep(pace.gap).await;
         }
     };
@@ -281,7 +338,8 @@ pub(crate) async fn run(
         _ = follow => {}
         _ = async { let _ = stop.wait_for(|stop| *stop).await; } => {}
     }
-    let last = refresh_changed(&store, &changes, &writer, &enabled, &mut failing);
+    let apart = Duration::ZERO;
+    let last = refresh_changed(&store, &changes, &writer, &enabled, &mut failing, apart);
     if tokio::time::timeout(LAST_PASS, last).await.is_err() {
         tracing::debug!("task board: the rest is written at the next start");
     }
@@ -302,19 +360,27 @@ impl Drop for Taken<'_> {
 }
 
 /// One pass over what is pending. `failing` has the projects that failed the
-/// last time; one that fails is pending again.
+/// last time; one that fails is pending again. Ends when the switch is off.
 async fn refresh_changed(
     store: &Arc<dyn VectorStore>,
     changes: &TaskChanges,
     writer: &BoardWriter,
     enabled: &(impl Fn() -> bool + Send + Sync),
     failing: &mut BTreeSet<String>,
+    apart: Duration,
 ) {
     let mut taken = Taken {
         changes,
         left: changes.take(),
     };
+    let mut first = true;
     while let Some(namespace) = taken.left.first().cloned() {
+        if !std::mem::take(&mut first) {
+            tokio::time::sleep(apart).await;
+        }
+        if !enabled() {
+            return;
+        }
         // A refused write marks its project too, and no row has such a name.
         let error = if crate::domain::validate_namespace_legacy(&namespace).is_err() {
             None
@@ -651,7 +717,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let add = |namespace: &str| {
             let path = dir.path().join(file_name(namespace));
-            std::fs::write(&path, "").unwrap();
+            let now = chrono::Local::now().fixed_offset();
+            let html = board::render_html(&board::build(namespace, &[], 0), now);
+            std::fs::write(&path, html).unwrap();
             path
         };
         assert_eq!(find_page(dir.path(), "Foo"), None);
@@ -664,6 +732,10 @@ mod tests {
         assert_eq!(find_page(dir.path(), "foo"), None, "two could be meant");
         assert_eq!(find_page(dir.path(), "Foo"), Some(foo));
         assert_eq!(find_page(&dir.path().join("none"), "Foo"), None);
+
+        let dotted = add("A.b");
+        assert_eq!(find_page(dir.path(), "a:b"), None, "another project");
+        assert_eq!(find_page(dir.path(), "a.b"), Some(dotted));
     }
 
     #[test]
@@ -697,6 +769,8 @@ mod tests {
         start: Duration::from_millis(1),
         join: Duration::from_millis(20),
         gap: Duration::from_millis(20),
+        apart: Duration::from_millis(1),
+        look: Duration::from_millis(50),
     };
 
     /// The loop, and what stops it.
@@ -811,7 +885,11 @@ mod tests {
         /// the change can be seen on the board at all.
         async fn follows(&mut self, what: &str, changes: bool) {
             for _ in 0..1000 {
-                let rows = task_rows(&self.store, NS).await.unwrap();
+                let Ok(rows) = task_rows(&self.store, NS).await else {
+                    // The loop or a detached write has the store.
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    continue;
+                };
                 let now = chrono::Utc::now().timestamp();
                 let expected = board::build(NS, &rows, now);
                 let written = self.writer.written.lock().await.get(NS).cloned();
@@ -1061,6 +1139,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_loop_reads_nothing_while_the_switch_is_off() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let (_root, writer) = writer();
+        let writer = Arc::new(writer);
+        let mock = Arc::new(MockStore::new());
+        let store: Arc<dyn VectorStore> = mock.clone();
+        put(&store, "First title").await;
+        let changes = Arc::new(TaskChanges::default());
+        let on = Arc::new(AtomicBool::new(true));
+        let switch = on.clone();
+        let (_stop, stopped) = watch::channel(false);
+        tokio::spawn(run(
+            store.clone(),
+            changes.clone(),
+            writer.clone(),
+            move || switch.load(Ordering::SeqCst),
+            FAST,
+            stopped,
+        ));
+        until("the page", || shown(&writer).contains("First title")).await;
+
+        // A page of a project that does not change, and a file of the user's.
+        let other = writer.dir.join(file_name("other"));
+        let notes = writer.dir.join("notes.html");
+        std::fs::write(&other, "").unwrap();
+        std::fs::write(&notes, "").unwrap();
+        on.store(false, Ordering::SeqCst);
+        until("no pages", || !page(&writer).exists() && !other.exists()).await;
+        assert!(notes.exists());
+        let reads = || (mock.list_calls(), mock.list_namespaces_calls());
+        let before = reads();
+        put(&store, "Second title").await;
+        changes.mark(NS);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(reads(), before);
+        assert!(!page(&writer).exists());
+
+        on.store(true, Ordering::SeqCst);
+        until("the page again", || shown(&writer).contains("Second title")).await;
+    }
+
+    #[tokio::test]
     async fn a_stop_writes_what_is_pending() {
         let (_root, writer) = writer();
         let writer = Arc::new(writer);
@@ -1100,7 +1220,15 @@ mod tests {
             changes.mark(name);
         }
         let mut failing = BTreeSet::new();
-        refresh_changed(&store, &changes, &writer, &|| true, &mut failing).await;
+        refresh_changed(
+            &store,
+            &changes,
+            &writer,
+            &|| true,
+            &mut failing,
+            Duration::ZERO,
+        )
+        .await;
         assert!(shows(&writer, "Example title"));
         let again = BTreeSet::from([first.to_string(), PANICS.to_string()]);
         assert_eq!(failing, again);
@@ -1108,7 +1236,15 @@ mod tests {
 
         std::fs::remove_dir_all(&blocked).unwrap();
         changes.mark(first);
-        refresh_changed(&store, &changes, &writer, &|| true, &mut failing).await;
+        refresh_changed(
+            &store,
+            &changes,
+            &writer,
+            &|| true,
+            &mut failing,
+            Duration::ZERO,
+        )
+        .await;
         assert!(blocked.is_file());
         assert!(!failing.contains(first));
     }

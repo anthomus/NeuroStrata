@@ -2823,6 +2823,24 @@ struct BoardRead {
     live: bool,
 }
 
+/// The daemon's answer. The text counts also when it does not say what became
+/// of the page.
+fn board_in_reply(reply: &serde_json::Value) -> Result<BoardRead, String> {
+    let text = reply["text"]
+        .as_str()
+        .ok_or("the daemon's reply has no board in it")?;
+    let page = reply["path"].as_str().map(std::path::PathBuf::from);
+    let page = page.ok_or_else(|| {
+        serde_json::from_value(reply["no_page"].clone())
+            .unwrap_or_else(|_| NoPage::Failed("the daemon does not say why".to_string()))
+    });
+    Ok(BoardRead {
+        text: text.to_string(),
+        page,
+        live: true,
+    })
+}
+
 async fn read_task_board(probe: DaemonProbe, namespace: &str) -> Result<BoardRead, String> {
     match open_cli_read_store(probe).await? {
         CliReadStore::Daemon => {
@@ -2831,19 +2849,7 @@ async fn read_task_board(probe: DaemonProbe, namespace: &str) -> Result<BoardRea
                 std::time::Duration::from_secs(30),
             )
             .await?;
-            let text = v["text"]
-                .as_str()
-                .ok_or("the daemon's reply has no board in it")?;
-            let page = match v["path"].as_str() {
-                Some(path) => Ok(path.into()),
-                None => Err(serde_json::from_value(v["no_page"].clone())
-                    .map_err(|e| format!("the daemon's reply names no page: {e}"))?),
-            };
-            Ok(BoardRead {
-                text: text.to_string(),
-                page,
-                live: true,
-            })
+            board_in_reply(&v)
         }
         // The held lock keeps a daemon from starting, so nothing else writes
         // the page meanwhile.
@@ -6574,6 +6580,24 @@ mod tests {
         assert_eq!(old.page, Some(BOARD_PAGE.into()));
         let note = format!("{why}\nThis page is from Dec 13, 14:02.");
         assert_eq!(old.note, Some(note));
+    }
+
+    #[test]
+    fn task_board_prints_a_text_that_comes_without_a_reason() {
+        for no_page in [serde_json::json!(null), serde_json::json!("unheard_of")] {
+            let reply = serde_json::json!({
+                "text": "WORKING (0)\n", "path": null, "no_page": no_page,
+            });
+            let [page, text, _] = board_outcomes(&|| board_in_reply(&reply), false);
+            assert_eq!(text, printed_board());
+            let why = "The page could not be written: the daemon does not say why";
+            assert_eq!(page, board_failure(why));
+        }
+        let off =
+            serde_json::json!({ "text": "", "no_page": { "switched_off": { "left": null } } });
+        let read = board_in_reply(&off).unwrap();
+        assert_eq!(read.page, Err(NoPage::SwitchedOff { left: None }));
+        assert!(board_in_reply(&serde_json::json!({ "path": BOARD_PAGE })).is_err());
     }
 
     #[test]

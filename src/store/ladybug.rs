@@ -1776,7 +1776,9 @@ pub struct LadybugStore {
     dimensions: usize,
     db: Arc<Database>,
     dirty: Arc<Dirty>,
-    /// Every write of a task row ends here, whoever makes it.
+    /// Marked by `upsert`, `commit_action_batch`, `delete`, `relocate` and the
+    /// hygiene repair, whoever calls them. Access counts and the rewriting of
+    /// link targets in metadata are not marked.
     task_changes: Arc<crate::store::task_changes::TaskChanges>,
     /// Set by `stop_checkpoints_after_pool_failure`; no checkpoint runs after
     /// it except one standalone probe (#198, #211).
@@ -12062,6 +12064,7 @@ impl LadybugStore {
         page_size: usize,
     ) -> Result<(usize, usize)> {
         const RESOLVE_CHUNK: usize = 50;
+        let _mark = self.task_changes.mark_after(namespace);
         anyhow::ensure!(page_size > 0, "hygiene repair page size must be positive");
         let namespace = namespace.to_string();
 
@@ -20153,6 +20156,7 @@ impl VectorStore for LadybugStore {
         // actually chose, which can differ from the id resolved before it.
         let lexical_payload = payload.clone();
         let refresh_ont_after_upsert = payload.memory_type == "action_type";
+        let task_changes = self.task_changes.clone();
         let registry_id = crate::registry::registry_row_id(&namespace);
         let ns_for_post_refresh = namespace.clone();
         // `#11`: a request whose stripped logical path still begins with
@@ -20207,11 +20211,20 @@ impl VectorStore for LadybugStore {
             // so the preflight read cannot go stale before the write lands.
             let owner_of = |conn: &Connection, candidate: &str| -> Result<Option<String>> {
                 let query = format!(
-                    "MATCH (m:Memory {{id: '{}'}}) RETURN m.namespace LIMIT 1",
+                    "MATCH (m:Memory {{id: '{}'}}) RETURN m.namespace, m.memory_type LIMIT 1",
                     escape_ladybug_string(candidate)
                 );
                 let mut result = conn.query(&query)?;
-                Ok(result.next().map(|row| row.row_result()).transpose()?.map(|row| format!("{}", row[0])))
+                let row = result.next().map(|row| row.row_result()).transpose()?;
+                Ok(row.map(|row| {
+                    let owner = format!("{}", row[0]);
+                    // A task that becomes another type leaves the board. Whoever
+                    // reads after this mark waits for this turn.
+                    if format!("{}", row[1]) == "task" {
+                        task_changes.mark(&owner);
+                    }
+                    owner
+                }))
             };
             // Test-only: model a `begin_generation` that lands after the
             // pre-turn alias resolution but before this writer turn, so the
@@ -28400,6 +28413,18 @@ eurostrata\src\daemon.rs",
         let refused = store.upsert("probe", "bad id", vector(), row("task"));
         assert!(refused.await.is_err());
         assert_eq!(taken(), "probe", "a write that failed");
+        store
+            .upsert("probe", "t3", vector(), row("task"))
+            .await
+            .unwrap();
+        changes.take();
+        store
+            .upsert("probe", "t3", vector(), row("fact"))
+            .await
+            .unwrap();
+        assert_eq!(taken(), "probe", "a task that becomes a fact");
+        store.repair_namespace_hygiene("probe").await.unwrap();
+        assert_eq!(taken(), "probe", "a repair");
 
         for (id, kind, marked) in [("r2", "rule", ""), ("t2", "task", "probe")] {
             let batch = ActionWriteSet {
