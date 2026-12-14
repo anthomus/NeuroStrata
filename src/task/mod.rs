@@ -190,6 +190,14 @@ fn redact_task_payload(payload: &mut MemoryPayload) -> usize {
             }
         }
     }
+    if let Some(Value::String(note)) = task
+        .get_mut(session_events::LAST_HANDOFF)
+        .and_then(|h| h.get_mut("note"))
+    {
+        let (scrubbed, found) = crate::secrets::redact(note);
+        *note = scrubbed;
+        count += found.len();
+    }
     count
 }
 
@@ -1460,6 +1468,11 @@ pub fn task_summary(id: &str, payload: &MemoryPayload, with_history: bool) -> Va
         } else {
             history
         };
+        // The automatic handoff is kept beside the history, not in it.
+        let handoff = field(session_events::LAST_HANDOFF);
+        if !handoff.is_null() {
+            summary[session_events::LAST_HANDOFF] = handoff;
+        }
     } else {
         summary["history_count"] = json!(history.as_array().map_or(0, Vec::len));
     }
@@ -8335,7 +8348,15 @@ pub(crate) async fn claim_into(
             // A legacy claim has no seen_at to renew: it keeps main's rule
             // until a write makes it a claim object.
             let due = !held.legacy && claim::seen_at_due(&held, now);
-            if !(revive || due || backfilled) {
+            // A repeat claim turns the holder back to this task. A subagent's
+            // call on its session's task says nothing about the session.
+            let again = !held.legacy
+                && held.holder.agent_id == holder.agent_id
+                && held.last_claimed_at.as_ref().or(held.claimed_at.as_ref()) != Some(&at);
+            if again {
+                held.last_claimed_at = Some(at.clone());
+            }
+            if !(revive || due || backfilled || again) {
                 return Ok(ClaimOutcome::Held {
                     wrote: false,
                     scope,
@@ -8347,7 +8368,9 @@ pub(crate) async fn claim_into(
                 held.claimed_at = Some(at.clone());
                 held.legacy = false;
             }
-            claim::revive(&mut held, &at);
+            if revive || due || backfilled {
+                claim::revive(&mut held, &at);
+            }
             held.branch = branch;
             held.worktree = worktree;
             claim::write_claim(obj, &held, None);
@@ -8519,6 +8542,10 @@ pub(crate) async fn claim_into(
         // carries on from when it was claimed.
         Some(mut c) if !c.legacy && c.ended.is_none() && c.holder.session_id == session => {
             claim::revive(&mut c, &at);
+            // As above: a subagent's call does not count for the session.
+            if c.holder.agent_id == holder.agent_id {
+                c.last_claimed_at = Some(at);
+            }
             c
         }
         Some(mut c) => {
@@ -8546,8 +8573,10 @@ pub(crate) async fn claim_into(
             worktree: None,
             branch: None,
             claimed_at: Some(at.clone()),
+            last_claimed_at: None,
             seen_at: Some(at),
             ended: None,
+            revived_at: None,
             history: prior_history,
             legacy: false,
             corrupt_downgraded: false,
@@ -9999,10 +10028,16 @@ pub async fn task_get_with_delivery(
         .unwrap_or_default();
     if let Some(obj) = summary.as_object_mut() {
         if !include_history && notes.len() > TASK_GET_RECENT_NOTES {
-            obj.insert(
-                "history".to_string(),
-                json!(notes[notes.len() - TASK_GET_RECENT_NOTES..]),
-            );
+            let (cut, recent) = notes.split_at(notes.len() - TASK_GET_RECENT_NOTES);
+            // An older version kept the handoff in the history, where the cut
+            // would hide it.
+            let cut_off = session_events::handoff_entry(&Value::Object(obj.clone()))
+                .filter(|h| cut.contains(h) && !recent.contains(h))
+                .cloned();
+            if let Some(handoff) = cut_off {
+                obj.insert(session_events::LAST_HANDOFF.to_string(), handoff);
+            }
+            obj.insert("history".to_string(), json!(recent));
         }
         obj.insert("history_count".to_string(), json!(notes.len()));
     }
@@ -22720,6 +22755,36 @@ exit 0
             "{task}"
         );
         assert_eq!(task["claim"]["claimed_at"], before["claim"]["claimed_at"]);
+        // The session itself did not turn back to the task.
+        assert!(task["claim"].get("last_claimed_at").is_none(), "{task}");
+    }
+
+    /// A blocked task set back to open keeps its holder's claim. Claiming it
+    /// then turns the session back to it, but not when a subagent does it.
+    #[tokio::test]
+    async fn claiming_an_unblocked_task_counts_as_a_repeat_claim_only_for_the_holder() {
+        for agent in [None, Some("agent_x")] {
+            let store = store_with_namespace("MyProj").await;
+            let id = create_task(&store, "MyProj", "the work", 2).await;
+            claim_as(&store, &id, "ses_a").await;
+            let claimed_at = stored_task(&store, &id).await["claim"]["claimed_at"].clone();
+            for status in ["blocked", "open"] {
+                let change =
+                    json!({ "session_id": "ses_a", "status": status, "note": "waits on CI" });
+                let reply = update_with(&store, &id, change).await;
+                assert!(!reply.starts_with("ERROR"), "{reply}");
+            }
+            let extra = agent.map_or(json!({}), |a| json!({ "agent_id": a }));
+            let reply = claim_with(&store, &id, "ses_a", extra).await;
+            assert!(!reply.starts_with("ERROR"), "{reply}");
+            let task = stored_task(&store, &id).await;
+            assert_eq!(task["claim"]["claimed_at"], claimed_at, "{task}");
+            assert_eq!(
+                task["claim"].get("last_claimed_at").is_some(),
+                agent.is_none(),
+                "{task}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -23927,6 +23992,37 @@ exit 0
         assert!(task.get("session_id").is_none(), "{task}");
     }
 
+    /// An older version wrote the handoff into the history, which task_get cuts.
+    #[tokio::test]
+    async fn task_get_shows_an_old_handoff_the_cut_history_leaves_out() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        let note = |text: String| {
+            handle_task_update(
+                json!({ "namespace": "MyProj", "id": id, "note": text }),
+                emb(),
+                store.clone(),
+            )
+        };
+        let old = "handoff (compact, 2026-12-09T10:00:00Z): Last message: Read the spec.";
+        note(old.to_string()).await;
+        for n in 1..TASK_GET_RECENT_NOTES {
+            note(format!("note {n}")).await;
+        }
+        let read = read_task(&store, &id).await;
+        assert_eq!(read["task"]["history"][0]["note"], old, "{read}");
+        assert!(read["task"].get("last_handoff").is_none(), "{read}");
+
+        note("one more".to_string()).await;
+        let read = read_task(&store, &id).await;
+        assert_eq!(read["task"]["last_handoff"]["note"], old, "{read}");
+        assert_eq!(
+            read["task"]["history"].as_array().unwrap().len(),
+            TASK_GET_RECENT_NOTES,
+            "{read}"
+        );
+    }
+
     #[tokio::test]
     async fn task_get_shows_the_claim() {
         let store = store_with_namespace("MyProj").await;
@@ -24026,6 +24122,11 @@ exit 0
         assert_eq!(reply["claim"]["assignee"], "agent-ses_a", "{reply}");
         let task = stored_task(&store, &id).await;
         assert_eq!(task["claim"]["seen_at"], recent, "renewed too soon: {task}");
+        assert_eq!(task["claim"]["claimed_at"], claimed_at, "{task}");
+        assert!(
+            secs_ago(&task["claim"]["last_claimed_at"]) < 60,
+            "the repeat claim is not recorded: {task}"
+        );
 
         let due = stamp_secs_ago(super::claim::SEEN_AT_REFRESH_SECS + 100);
         edit_task(&store, &id, |t| t["claim"]["seen_at"] = due.clone()).await;

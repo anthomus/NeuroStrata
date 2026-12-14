@@ -78,10 +78,18 @@ pub struct Claim {
     pub branch: Option<String>,
     #[serde(default)]
     pub claimed_at: Option<String>,
+    /// When the holder last claimed the task again: `claimed_at` keeps the
+    /// first time, and this says which of its tasks it turned to last.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_claimed_at: Option<String>,
     #[serde(default)]
     pub seen_at: Option<String>,
     #[serde(default)]
     pub ended: Option<Ended>,
+    /// When the holder's next call brought the claim back after its session
+    /// ended: an end from before that must not end the claim again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revived_at: Option<String>,
     #[serde(default)]
     pub history: Vec<PastClaim>,
     /// Read from the old fields; never serialized.
@@ -176,8 +184,10 @@ pub fn read_claim(task: &Value) -> Option<Claim> {
         worktree: view.worktree.map(str::to_string),
         branch: view.branch.map(str::to_string),
         claimed_at: None,
+        last_claimed_at: None,
         seen_at: None,
         ended: None,
+        revived_at: None,
         history,
         legacy: true,
         corrupt_downgraded,
@@ -724,14 +734,38 @@ pub fn replace_holder(claim: &mut Claim, new: Holder, at: &str, reason: EndReaso
 fn install(claim: &mut Claim, holder: Holder, at: &str) {
     claim.holder = holder;
     claim.claimed_at = Some(at.into());
+    claim.last_claimed_at = None;
     claim.seen_at = Some(at.into());
     claim.ended = None;
+    claim.revived_at = None;
 }
 
-/// Clears `ended` and renews `seen_at`, keeping `claimed_at`.
+/// Clears `ended` and renews `seen_at`, keeping `claimed_at`. Also renews a
+/// live claim, which has no `ended`: its recorded `revived_at` stays.
 pub fn revive(claim: &mut Claim, at: &str) {
-    claim.ended = None;
+    if claim.ended.take().is_some() {
+        claim.revived_at = Some(at.into());
+    }
     claim.seen_at = Some(at.into());
+}
+
+/// Whether a session-end report repeats an end from before the claim was last
+/// taken or revived. `event_at` is when the session ended on the client; a
+/// report without it cannot be told from a repeat once the claim was revived.
+pub fn is_replayed_end(claim: &Claim, event_at: Option<i64>) -> bool {
+    let secs = |at: &Option<String>| {
+        at.as_deref()
+            .and_then(|at| age_of_timestamp(at, 0))
+            .map(i64::saturating_neg)
+    };
+    let revived = secs(&claim.revived_at);
+    match event_at {
+        Some(t) => {
+            revived.is_some_and(|revived| t <= revived)
+                || secs(&claim.claimed_at).is_some_and(|claimed| t < claimed)
+        }
+        None => revived.is_some(),
+    }
 }
 
 /// The `claim` field of the `task_claim` and `task_get` replies: always an
@@ -883,8 +917,10 @@ mod tests {
             worktree: Some("/w".into()),
             branch: Some("b".into()),
             claimed_at: Some(ts(seen_ago)),
+            last_claimed_at: None,
             seen_at: Some(ts(seen_ago)),
             ended: None,
+            revived_at: None,
             history: vec![],
             legacy: false,
             corrupt_downgraded: false,
@@ -1108,6 +1144,23 @@ mod tests {
         assert!(c.ended.is_none());
         assert_eq!(c.seen_at, Some(ts(0)));
         assert_eq!(c.claimed_at, claimed);
+    }
+
+    /// A repeat claim renews a live claim through `revive` too; that must not
+    /// forget when the claim came back.
+    #[test]
+    fn a_renewed_claim_still_knows_when_it_came_back() {
+        let mut c = claim(100);
+        end_claim(&mut c, EndReason::SessionEnded, &ts(50), None, None);
+        revive(&mut c, &ts(40));
+        revive(&mut c, &ts(0));
+        assert!(is_replayed_end(&c, Some(NOW - 50)), "the same end again");
+        assert!(is_replayed_end(&c, Some(NOW - 45)), "before it came back");
+        assert!(is_replayed_end(&c, None), "an untimed end may be a repeat");
+        assert!(!is_replayed_end(&c, Some(NOW - 10)), "a later end is real");
+        replace_holder(&mut c, holder("B"), &ts(5), EndReason::TakenOver);
+        assert!(is_replayed_end(&c, Some(NOW - 10)), "before this claim");
+        assert!(!is_replayed_end(&c, None), "a new claim has no earlier end");
     }
 
     #[test]

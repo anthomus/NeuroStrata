@@ -450,6 +450,7 @@ A claim is one structured object at `metadata.task.claim`, written by
 | `worktree`   | worktree the claim was taken in                                                                                                                                                                      |
 | `branch`     | branch the claim was taken on                                                                                                                                                                        |
 | `claimed_at` | when this holder took the task                                                                                                                                                                       |
+| `last_claimed_at` | when this holder last claimed the task again; absent until it does. Decides which held task gets the handoff |
 | `seen_at`    | the holder's own last call                                                                                                                                                                           |
 | `ended`      | absent while held; else `reason` (`released`, `completed`, `stale`, `taken_over`, `handed_over`, `session_ended`), `at`, and `by`/`note` when set |
 | `history`    | earlier holders, oldest first, each with `holder`, `claimed_at` and how it `ended`                                                                                                                   |
@@ -511,9 +512,13 @@ them `handed_over`.
 
 **Session end and handover.** The harness plugins report a session's start,
 end and compaction to `POST /session/event` (`src/task/session_events.rs`).
-End writes a handoff note on each task the session holds (status, an excerpt
-of the last assistant message, the paths the session looked up) and ends its
-claims; compaction writes the note and keeps the claims. The looked-up paths
+End writes a handoff (status, an excerpt of the last assistant message, the
+paths the session looked up) on the task the session was working on, the held
+task it last claimed or wrote a note on, and then ends all its claims; compaction
+writes the handoff and keeps the claims. The handoff is the task's
+`last_handoff` field, one slot that the next one overwrites, so `history` stays
+append-only and does not grow with every compaction. A report without a last
+message, or older than the stored one, does not overwrite it. The looked-up paths
 are whitespace-free and path-shaped only: a spaced path is omitted on purpose
 so the single-line label cannot carry planted prose, and stays available in
 the originating tool result and the raw session record. A start that names

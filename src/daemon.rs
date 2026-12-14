@@ -5662,6 +5662,8 @@ mod tests {
             worktree: Some(root_s.clone()),
             branch: None,
             claimed_at: Some(at.clone()),
+            last_claimed_at: None,
+            revived_at: None,
             seen_at: Some(at.clone()),
             ended: None,
             history: vec![],

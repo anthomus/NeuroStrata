@@ -10753,7 +10753,9 @@ function messageText(content: unknown): string {
  * The last assistant message in a JSONL transcript (Claude Code's
  * `{type: "assistant", message: {content}}` or Codex's
  * `{payload: {role: "assistant", content}}`), whitespace folded and cut to
- * `max` characters. Undefined when there is none or the file is unreadable.
+ * `max` characters. "No response requested." says nothing about the work, so
+ * the message before it is used. Undefined when there is none or the file is
+ * unreadable.
  */
 export function lastAssistantExcerpt(
   transcriptPath: string | undefined,
@@ -10789,7 +10791,8 @@ export function lastAssistantExcerpt(
       asString(message.role) === 'assistant'
     if (!assistant) continue
     const said = messageText(message.content).replace(/\s+/g, ' ').trim()
-    if (said) return said.slice(0, max)
+    if (said && !/^no response requested\.?$/i.test(said))
+      return said.slice(0, max)
   }
   return undefined
 }
@@ -10921,7 +10924,7 @@ function writeLifecycleEntry(
 
 /**
  * SessionEnd (`end`) and PreCompact (`compact`): asks the daemon to write the
- * handoff note on the session's tasks, and on `end` to end its claims. A
+ * handoff on the task being worked on, and on `end` to end its claims. A
  * Claude `/clear` end first records itself under its Claude process, so the
  * start that follows can take its claims over. Never throws.
  */
