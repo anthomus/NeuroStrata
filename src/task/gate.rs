@@ -532,9 +532,13 @@ pub fn evaluate_scoped(
                     .get("archived")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
+                // The subtasks matter only to a claim that would block.
+                let scope_blocks = claim_blocks_scope(meta, scope);
+                let has_unfinished_subtasks =
+                    scope_blocks && !tree.unfinished_subtasks(&row.id).is_empty();
                 if crate::formal_kernel::held_task_blocks_push(
-                    claim_blocks_scope(meta, scope),
-                    !tree.unfinished_subtasks(&row.id).is_empty(),
+                    scope_blocks,
+                    has_unfinished_subtasks,
                 ) {
                     let detail = if archived {
                         format!(

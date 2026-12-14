@@ -10866,9 +10866,13 @@ fn refuse_unfinished_subtasks(
         0 => String::new(),
         more => format!(" and {more} more"),
     };
+    let (subtasks, them) = match unfinished.len() {
+        1 => ("subtask", "it"),
+        _ => ("subtasks", "them"),
+    };
     Some(format!(
-        "ERROR: task {id} has {} unfinished subtasks: {}{more}. Finish or close them first, or \
-         release this task with neurostrata_task_update.",
+        "ERROR: task {id} has {} unfinished {subtasks}: {}{more}. Finish or close {them} first, \
+         or release this task with neurostrata_task_update.",
         unfinished.len(),
         names.join(", ")
     ))
@@ -40091,7 +40095,7 @@ exit 0
                     .expect_err("a task with unfinished subtasks is not completed");
                 assert!(
                     refusal.starts_with(&format!("ERROR: task {id} has "))
-                        && refusal.contains(" unfinished subtasks: "),
+                        && refusal.contains(" unfinished subtask"),
                     "{refusal}"
                 );
                 assert!(!refusal.contains("ses_"), "no session id: {refusal}");
@@ -40145,7 +40149,14 @@ exit 0
 
             let holder = json!({ "session_id": "ses_a" });
             let refusal = assert_waits_for_subtasks(&store, &parent, holder.clone()).await;
-            assert!(refusal.contains("has 4 unfinished"), "{refusal}");
+            assert!(
+                refusal.contains("has 4 unfinished subtasks: ")
+                    && refusal.ends_with(
+                        ". Finish or close them first, or release this task with \
+                         neurostrata_task_update."
+                    ),
+                "{refusal}"
+            );
             for (title, id, state) in [
                 ("own", &below[0], "in_progress"),
                 ("other", &below[1], "in_progress, held by another session"),
@@ -40173,8 +40184,8 @@ exit 0
             assert_eq!(
                 assert_waits_for_subtasks(&store, &single, json!({})).await,
                 format!(
-                    "ERROR: task {single} has 1 unfinished subtasks: 'only one' ({only}, open). \
-                     Finish or close them first, or release this task with \
+                    "ERROR: task {single} has 1 unfinished subtask: 'only one' ({only}, open). \
+                     Finish or close it first, or release this task with \
                      neurostrata_task_update."
                 )
             );
