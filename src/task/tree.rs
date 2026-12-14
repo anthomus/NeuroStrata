@@ -270,6 +270,18 @@ impl<'a> TaskTree<'a> {
         self.focuses_among(self.tasks_held_by(session))
     }
 
+    /// The focus of the session that has the claims `held`, as seen from `id`,
+    /// one of them.
+    pub(crate) fn focus_above(
+        &self,
+        held: Vec<&'a SearchResult>,
+        id: &str,
+    ) -> Option<&'a SearchResult> {
+        self.focuses_among(held)
+            .into_iter()
+            .find(|f| self.contains(&f.id, id))
+    }
+
     fn focuses_among(&self, mut held: Vec<&'a SearchResult>) -> Vec<&'a SearchResult> {
         // A claim without a readable time is from before times were recorded.
         held.sort_by_cached_key(|r| (claim_time(r), r.id.clone()));

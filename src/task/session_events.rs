@@ -4,7 +4,8 @@
 //! earlier session in the same harness process, as `/clear` does), ended, or
 //! compacted. The daemon ends an ending session's live claims, moves the
 //! claims that end closed to the session that replaces it, and writes a
-//! handoff on the task the session was working on. Session ids are used as given,
+//! handoff on the session's focus, the task above the one it worked on last.
+//! Session ids are used as given,
 //! as on every other route (one daemon serves every session; the harness
 //! plugin stamps the real id): exclusivity is what protects a live claim, so
 //! a start never moves a claim whose session the daemon has not seen end. Session ids, agent ids and reasons are opaque
@@ -840,16 +841,37 @@ async fn in_progress_tasks(
     Ok(rows)
 }
 
+/// Whether `t` is after the event stamped `at`.
+fn is_after(t: i64, at: &str) -> bool {
+    stamp_epoch(at).is_some_and(|event| t > event)
+}
+
+/// The claim `session` had on `row` at its event stamped `at`. One this same
+/// event already ended still counts, so a report sent again after a failed
+/// write sees the same claims. A report can arrive late, so a claim made
+/// after its event does not count.
+fn claim_at_event(row: &SearchResult, session: &str, at: &str) -> Option<claim::Claim> {
+    claim::read_claim(row.payload.metadata.get("task")?).filter(|c| {
+        c.holder.session_id == session
+            && c.ended
+                .as_ref()
+                .is_none_or(|e| e.reason == EndReason::SessionEnded && e.at == at)
+            && !c
+                .claimed_at
+                .as_deref()
+                .and_then(stamp_epoch)
+                .is_some_and(|t| is_after(t, at))
+    })
+}
+
 /// The task `session` was working on at its event stamped `at`: the one it
 /// last claimed or wrote a note on. Its own claims come before its subagents',
 /// whose work its last message is not about. On a tie (a handover moves every
-/// claim at once) the task with the latest handoff wins, then the id. A claim
-/// this same event already ended still counts, so a report sent again after a
-/// failed write picks the same task. A report can arrive late, so a claim or a
-/// note made after its event does not count.
+/// claim at once) the task with the latest handoff wins, then the id. Only a
+/// claim it had at the event ([`claim_at_event`]) and a note from before it
+/// count.
 fn worked_on(rows: &[SearchResult], session: &str, at: &str) -> Option<String> {
-    let event_at = stamp_epoch(at);
-    let is_later = |t: i64| event_at.is_some_and(|event| t > event);
+    let is_later = |t: i64| is_after(t, at);
     let last_act = |task: &Value, c: &claim::Claim| {
         let noted = task
             .get("history")
@@ -875,17 +897,7 @@ fn worked_on(rows: &[SearchResult], session: &str, at: &str) -> Option<String> {
     rows.iter()
         .filter_map(|row| {
             let task = row.payload.metadata.get("task")?;
-            let c = claim::read_claim(task).filter(|c| {
-                c.holder.session_id == session
-                    && c.ended
-                        .as_ref()
-                        .is_none_or(|e| e.reason == EndReason::SessionEnded && e.at == at)
-                    && !c
-                        .claimed_at
-                        .as_deref()
-                        .and_then(stamp_epoch)
-                        .is_some_and(is_later)
-            })?;
+            let c = claim_at_event(row, session, at)?;
             let handoff_at = handoff_entry(task)
                 .and_then(|h| h.get("at"))
                 .and_then(Value::as_str)
@@ -901,9 +913,11 @@ fn worked_on(rows: &[SearchResult], session: &str, at: &str) -> Option<String> {
         .map(|(_, _, _, id)| id.clone())
 }
 
-/// Writes the handoff on the task `session` was working on ([`worked_on`])
-/// and, when `end` is set, ends every live claim it holds. One locked write
-/// per task. The
+/// Writes the handoff on the focus of the tree `session` was working in: the
+/// task above the one it worked on last ([`worked_on`]), which has its
+/// subtasks done and is where the next session goes on. A task without
+/// subtasks is its own focus. When `end` is set, ends every live claim the
+/// session holds. One locked write per task. The
 /// looked-up paths are the reporting folder's (`root`): a task whose claim
 /// records another folder gets the note without them (P3-3) — another
 /// folder's paths are not this claim's context.
@@ -918,13 +932,26 @@ async fn note_session_tasks(
     event_at: Option<i64>,
     did: &mut Outcome,
 ) {
-    let mut rows = match in_progress_tasks(store, namespace, now).await {
-        Ok(rows) => rows,
+    // The whole list: a task between two claims of one tree can be open.
+    let all = match task_rows(store, namespace).await {
+        Ok(all) => all,
         Err(e) => return did.failed.push(e),
     };
+    let mut rows: Vec<SearchResult> = all
+        .iter()
+        .filter(|r| in_progress(r, now))
+        .cloned()
+        .collect();
     let root_str = root.to_string_lossy();
     let at = utc(now);
-    let target = worked_on(&rows, session, &at);
+    // Worked out before any claim ends, from the claims the event found.
+    let target = worked_on(&rows, session, &at).and_then(|id| {
+        let held = rows
+            .iter()
+            .filter(|r| claim_at_event(r, session, &at).is_some());
+        let tree = TaskTree::new(&all, now);
+        tree.focus_above(held.collect(), &id).map(|f| f.id.clone())
+    });
     // The handoff first: a harness that exits can drop the request after the
     // first write, and the rest lands only when the report is sent again.
     rows.sort_by_key(|row| target.as_deref() != Some(row.id.as_str()));
@@ -1020,7 +1047,7 @@ async fn note_session_tasks(
     }
 }
 
-/// End: the handoff on the task the session was working on, then every live
+/// End: the handoff on the session's focus, then every live
 /// claim it holds ends, in any folder of the namespace and whichever of its
 /// agents holds it. The task stays in progress; releasing it remains an explicit act.
 async fn end_session(
@@ -4106,6 +4133,122 @@ mod tests {
         *flaky.fail_write_id.lock().unwrap() = None;
         assert!(renew().await);
         assert_held(&f.store, &["t-a", "t-c"], "ses-retried").await;
+    }
+
+    /// For a compaction, an end, and the last message a new session brings.
+    #[tokio::test]
+    async fn the_automatic_handoff_goes_on_the_parent_when_the_main_agent_claimed_a_subtask_last() {
+        for kind in ["compact", "end", "start"] {
+            let f = fixture().await;
+            cut_tree(&f).await;
+            agent_note(&f, "t-c", "ses-a", NOW - 10).await;
+            let mut body = report(&f, kind, "ses-a", "Wrote the parser", NOW);
+            if kind == "start" {
+                body["session_id"] = json!("ses-c");
+                body["replaces"] = json!("ses-a");
+                body["replaced_ended"] = json!(true);
+            }
+            send(&f, body, NOW).await;
+            let parent = task_of(&f.store, "t-a").await;
+            assert!(
+                handoff(&parent).contains("Wrote the parser"),
+                "{kind}: {parent}"
+            );
+            assert_eq!(handoff(&task_of(&f.store, "t-c").await), "", "{kind}");
+            for id in ["t-a", "t-c"] {
+                let ended = claim_of(&f.store, id).await.ended.is_some();
+                assert_eq!(ended, kind == "end", "{kind}: {id}");
+            }
+        }
+    }
+
+    /// Nor does a parent that the session does not hold get it.
+    #[tokio::test]
+    async fn the_automatic_handoff_of_a_task_without_subtasks_stays_on_it() {
+        let f = fixture().await;
+        seed(&f.store, "t-1", ("ses-a", None), &f.root(), NOW - 60).await;
+        put_below(&f.store, "t-epic", &[]).await;
+        put_below(&f.store, "t-1", &["t-epic"]).await;
+        send(&f, report(&f, "compact", "ses-a", "Half done", NOW), NOW).await;
+        assert!(handoff(&task_of(&f.store, "t-1").await).contains("Half done"));
+        assert_eq!(handoff(&task_of(&f.store, "t-epic").await), "");
+    }
+
+    /// The focus has one automatic handoff, replaced by the next, and a
+    /// subtask keeps the one it has from before.
+    #[tokio::test]
+    async fn with_two_trees_the_handoff_goes_on_the_focus_of_the_one_worked_on_last() {
+        let f = fixture().await;
+        cut_tree(&f).await;
+        seed(&f.store, "t-x", ("ses-a", None), &f.root(), NOW - 80).await;
+        seed(&f.store, "t-x1", ("ses-a", None), &f.root(), NOW - 50).await;
+        put_below(&f.store, "t-x1", &["t-x"]).await;
+        let (mut task, vector) = load_task(&f.store, NS, "t-c").await.unwrap();
+        let old = json!({ "at": utc(NOW - 70), "session": "ses-old",
+            "note": format!("handoff (end, {}): status in_progress.", utc(NOW - 70)) });
+        task_obj_mut(&mut task.payload).insert(LAST_HANDOFF.into(), old.clone());
+        save_task(&f.store, NS, "t-c", vector, task.payload)
+            .await
+            .unwrap();
+
+        send(
+            &f,
+            report(&f, "compact", "ses-a", "On the x side", NOW),
+            NOW,
+        )
+        .await;
+        assert!(handoff(&task_of(&f.store, "t-x").await).contains("On the x side"));
+        assert_eq!(handoff(&task_of(&f.store, "t-a").await), "");
+        for (message, at) in [("On the a side", NOW + 10), ("Further on", NOW + 20)] {
+            agent_note(&f, "t-c", "ses-a", at).await;
+            send(&f, report(&f, "compact", "ses-a", message, at), at).await;
+            assert!(handoff(&task_of(&f.store, "t-a").await).contains(message));
+            assert!(handoff(&task_of(&f.store, "t-x").await).contains("On the x side"));
+        }
+        assert_eq!(task_of(&f.store, "t-c").await[LAST_HANDOFF], old);
+        assert_eq!(handoff(&task_of(&f.store, "t-x1").await), "");
+    }
+
+    /// The first try ended the parent's claim and not the subtask's. Sent
+    /// again, the report still knows the parent as the focus.
+    #[tokio::test]
+    async fn an_end_sent_again_after_half_of_it_keeps_the_handoff_on_the_parent() {
+        let f = fixture().await;
+        cut_tree(&f).await;
+        let end = SessionEvent::from_json(&report(&f, "end", "ses-a", "Wrote the parser", NOW));
+        let (flaky, store) = flaky_on(&f, "t-c");
+        let reply = handle_session_event_at(end.clone(), store.clone(), "admin", NOW).await;
+        assert_eq!(http_status(&reply), 503, "{reply}");
+        assert!(claim_of(&f.store, "t-a").await.ended.is_some());
+        assert!(claim_of(&f.store, "t-c").await.ended.is_none());
+
+        *flaky.fail_write_id.lock().unwrap() = None;
+        let reply = handle_session_event_at(end, store, "admin", NOW + 5).await;
+        assert_eq!(reply["ok"], json!(true), "{reply}");
+        assert!(claim_of(&f.store, "t-c").await.ended.is_some());
+        assert!(handoff(&task_of(&f.store, "t-a").await).contains("Wrote the parser"));
+        assert_eq!(handoff(&task_of(&f.store, "t-c").await), "");
+    }
+
+    /// `/clear` gives all claims one time, so the latest handoff decides
+    /// which tree the new session is in; `t-x1` has the larger id.
+    #[tokio::test]
+    async fn after_a_clear_the_latest_handoff_still_decides_the_tree() {
+        let f = fixture().await;
+        cut_tree(&f).await;
+        seed(&f.store, "t-x", ("ses-a", None), &f.root(), NOW - 80).await;
+        seed(&f.store, "t-x1", ("ses-a", None), &f.root(), NOW - 70).await;
+        put_below(&f.store, "t-x1", &["t-x"]).await;
+        agent_note(&f, "t-c", "ses-a", NOW - 5).await;
+        send(&f, report(&f, "end", "ses-a", "Wrote the parser", NOW), NOW).await;
+        send(&f, clear_start(&f, NOW + 1), NOW + 1).await;
+        assert_held(&f.store, &["t-a", "t-c", "t-x", "t-x1"], "ses-c").await;
+        let compact = report(&f, "compact", "ses-c", "Wrote the lexer", NOW + 9);
+        send(&f, compact, NOW + 9).await;
+        assert!(handoff(&task_of(&f.store, "t-a").await).contains("Wrote the lexer"));
+        for id in ["t-c", "t-x", "t-x1"] {
+            assert_eq!(handoff(&task_of(&f.store, id).await), "", "{id}");
+        }
     }
 
     /// P3-15: a start that races the predecessor's in-flight end applies
