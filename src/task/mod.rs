@@ -161,6 +161,26 @@ fn check_title_redacted(title: &str, found: &mut Vec<&'static str>) -> Result<St
     }
 }
 
+/// How the history entry of a new question begins.
+const NEEDS_USER_NOTE: &str = "[needs_user] ";
+
+/// The question a task waits on its user for, redacted and on one line; empty
+/// when the caller clears it. Its length is judged as a title's is.
+fn check_question(value: &Value, found: &mut Vec<&'static str>) -> Result<String, String> {
+    let one_line = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let too_long = |text: &str| text.chars().count() > MAX_TITLE;
+    let refused = || {
+        format!("ERROR: 'needs_user' must be a string of at most {MAX_TITLE} characters; an empty one clears the question.")
+    };
+    let raw = value.as_str().ok_or_else(refused)?;
+    // Again after joining the lines, which can bring a secret together.
+    let question = redact_into(&one_line(&redact_into(raw, found)), found);
+    if too_long(&question) && too_long(&one_line(raw)) {
+        return Err(refused());
+    }
+    Ok(question)
+}
+
 /// Every place a task row is written runs this, so task text from any path
 /// (bootstrap, imports, staged actions, notes that quote an older title) is
 /// stored redacted. The tools redact first to name the categories in their
@@ -192,13 +212,15 @@ fn redact_task_payload(payload: &mut MemoryPayload) -> usize {
             }
         }
     }
-    if let Some(Value::String(note)) = task
-        .get_mut(session_events::LAST_HANDOFF)
-        .and_then(|h| h.get_mut("note"))
-    {
-        let (scrubbed, found) = crate::secrets::redact(note);
-        *note = scrubbed;
-        count += found.len();
+    for (key, field) in [
+        (session_events::LAST_HANDOFF, "note"),
+        ("needs_user", "question"),
+    ] {
+        if let Some(Value::String(text)) = task.get_mut(key).and_then(|v| v.get_mut(field)) {
+            let (scrubbed, found) = crate::secrets::redact(text);
+            *text = scrubbed;
+            count += found.len();
+        }
     }
     count
 }
@@ -643,7 +665,13 @@ fn is_automatic_note(entry: &Value, note: &str) -> bool {
     note == FOLLOW_UP_ACTIVATED_NOTE
         || (note.starts_with("renamed: '") && note.contains("' -> '") && note.ends_with('\''))
         || is_link_note(note)
+        || is_field_note(entry, note)
         || session_events::is_lifecycle_note(note)
+}
+
+/// Whether `note` records a new value of a field that shows on the task board.
+fn is_field_note(entry: &Value, note: &str) -> bool {
+    entry.get("from") == entry.get("to") && note.starts_with(NEEDS_USER_NOTE)
 }
 
 /// The note that records a new parent. Without one, a side reads `none`.
@@ -1502,6 +1530,10 @@ pub fn task_summary(id: &str, payload: &MemoryPayload, with_history: bool) -> Va
         "created_at": field("created_at"),
         "updated_at": field("updated_at"),
     });
+    let asked = field("needs_user");
+    if !asked.is_null() {
+        summary["needs_user"] = asked;
+    }
     let history = field("history");
     if with_history {
         // A task with no notes yet has no history field: an empty list, as
@@ -2360,8 +2392,10 @@ async fn related_rulings(
                 }
                 continue;
             };
+            // A question about a ruling is not a ruling.
             if at < since
                 || at > until
+                || is_field_note(entry, note)
                 || crate::task::intent::detect_ruling_signals(note).is_empty()
             {
                 continue;
@@ -8854,6 +8888,7 @@ const FREE_TEXT_KEYS: &[&str] = &[
     "reason",
     "close_reason",
     "project_description",
+    "needs_user",
 ];
 
 /// Return a copy of `value` with all free-text keys removed recursively.
@@ -9689,6 +9724,13 @@ pub async fn handle_task_update(
             return "ERROR: 'priority' must be an integer from 0 to 4 (0 is highest).".to_string();
         }
     };
+    let question = match args.get("needs_user") {
+        None => None,
+        Some(value) => match check_question(value, &mut redactions) {
+            Ok(question) => Some(question),
+            Err(e) => return e,
+        },
+    };
     let assignee = arg_str(&args, "assignee").map(|s| s.to_string());
     let add_labels = match string_list(&args, "add_labels") {
         Ok(v) => v,
@@ -9725,8 +9767,9 @@ pub async fn handle_task_update(
         && add_labels.is_empty()
         && !has_blocked_by
         && wanted_parent.is_none()
+        && question.is_none()
     {
-        return "ERROR: nothing to update: pass at least one of title, status, note, priority, assignee, add_labels, blocked_by, parent_id.".to_string();
+        return "ERROR: nothing to update: pass at least one of title, status, note, priority, assignee, add_labels, blocked_by, parent_id, needs_user.".to_string();
     }
 
     // Every field this call can write is judged before the row is loaded or
@@ -9739,6 +9782,9 @@ pub async fn handle_task_update(
         }
         if let Some(n) = &note {
             payload.insert("note".to_string(), json!(n));
+        }
+        if let Some(q) = &question {
+            payload.insert("needs_user".to_string(), json!(q));
         }
         if let Some(a) = &assignee {
             payload.insert("assignee".to_string(), json!(a));
@@ -9873,7 +9919,8 @@ pub async fn handle_task_update(
         || assignee.is_some()
         || !add_labels.is_empty()
         || has_blocked_by
-        || wanted_parent.is_some();
+        || wanted_parent.is_some()
+        || question.is_some();
     if status_change || non_status_change {
         let now = chrono::Utc::now().timestamp();
         let row = task
@@ -10161,9 +10208,21 @@ pub async fn handle_task_update(
         }
     }
 
+    let asked = task
+        .task_field("needs_user")
+        .and_then(|asked| asked.get("question"))
+        .and_then(Value::as_str);
+    // `None` when the question stays as it is, and its time with it.
+    let question_note = match question.as_deref() {
+        Some("") => asked.map(|_| format!("{NEEDS_USER_NOTE}cleared")),
+        Some(new) if asked != Some(new) => Some(format!("{NEEDS_USER_NOTE}{new}")),
+        _ => None,
+    };
+
     // Only the entry this call wrote comes back (null when it wrote none,
     // e.g. a priority change); task_list include_history returns the rest. A
-    // changed parent or blocker list comes back only when nothing else does.
+    // changed parent, blocker list or question comes back only when nothing
+    // else does.
     let newest = |task: &Task| {
         task.task_field("history")
             .and_then(Value::as_array)
@@ -10173,19 +10232,20 @@ pub async fn handle_task_update(
     };
     let mut appended = newest(&task);
     let old_blockers = blocked_by_of(&task.payload);
-    let links = [
+    let field_notes = [
         parent_change
             .as_ref()
             .map(|(old, new)| parent_note(old, new.as_deref())),
         new_blockers.then(|| blockers_note(&old_blockers, &blocked_by)),
+        question_note.clone(),
     ];
-    for reason in links.into_iter().flatten() {
-        let link_ctx = Ctx {
+    for reason in field_notes.into_iter().flatten() {
+        let field_ctx = Ctx {
             reason,
             session: calling_session.clone().unwrap_or_default(),
             ..ctx.clone()
         };
-        task = annotate(&task, &link_ctx);
+        task = annotate(&task, &field_ctx);
     }
     appended = appended.or_else(|| newest(&task));
 
@@ -10250,6 +10310,16 @@ pub async fn handle_task_update(
         }
         if has_blocked_by {
             obj.insert("blocked_by".to_string(), json!(blocked_by));
+        }
+        match question.as_deref() {
+            Some("") => {
+                obj.remove("needs_user");
+            }
+            Some(new) if question_note.is_some() => {
+                let asked = json!({ "question": new, "asked_at": machine::timestamp() });
+                obj.insert("needs_user".to_string(), asked);
+            }
+            _ => {}
         }
         obj.insert("updated_at".to_string(), json!(machine::timestamp()));
     }
@@ -11874,6 +11944,8 @@ pub async fn handle_task_complete(
     if let Some(meta) = completed.payload.metadata.as_object_mut() {
         if let Some(t) = meta.get_mut("task").and_then(|v| v.as_object_mut()) {
             t.insert("resolution".to_string(), json!(resolution));
+            // A finished task waits for nobody.
+            t.remove("needs_user");
             if !reason.trim().is_empty() {
                 t.insert("close_reason".to_string(), json!(reason.trim()));
             }
@@ -40511,5 +40583,298 @@ exit 0
                 assert_eq!(stored_task(&store, id).await["status"], "done");
             }
         }
+    }
+
+    async fn updated(store: &Arc<dyn VectorStore>, id: &str, extra: Value) -> Value {
+        let reply = update_with(store, id, extra).await;
+        serde_json::from_str(&reply).unwrap_or_else(|e| panic!("{reply} -- {e}"))
+    }
+
+    /// The board of the project, and its page and text.
+    async fn shown_board(store: &Arc<dyn VectorStore>) -> (board::Board, String) {
+        let rows = task_rows(store, "MyProj").await.unwrap();
+        let now = chrono::Utc::now().fixed_offset();
+        let board = board::build("MyProj", &rows, now.timestamp());
+        let pages = [
+            board::render_html(&board, now),
+            board::render_text(&board, now),
+        ];
+        (board, pages.join("\n"))
+    }
+
+    #[tokio::test]
+    async fn a_question_is_stored_shown_and_cleared() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim_as(&store, &id, "ses_a").await;
+        assert!(read_task(&store, &id).await["task"]
+            .get("needs_user")
+            .is_none());
+
+        let ask = json!({ "session_id": "ses_a", "needs_user": "Ship it?" });
+        let reply = updated(&store, &id, ask).await;
+        assert_eq!(
+            reply["task"]["needs_user"]["question"], "Ship it?",
+            "{reply}"
+        );
+        assert_eq!(reply["appended"]["note"], "[needs_user] Ship it?");
+        assert_eq!(reply["appended"]["session"], "ses_a");
+        let stored = stored_task(&store, &id).await;
+        assert_eq!(stored["needs_user"], reply["task"]["needs_user"]);
+        assert!(secs_ago(&stored["needs_user"]["asked_at"]) < 60);
+        assert_eq!(stored["status"], "in_progress");
+        assert_eq!(stored["claim"]["holder"]["session_id"], "ses_a");
+        let (board, pages) = shown_board(&store).await;
+        assert_eq!(board.needs_you.len(), 1);
+        assert_eq!(board.needs_you[0].question, "Ship it?");
+        assert!(board.needs_you[0].asked_at.is_some());
+        assert!(pages.contains("Ship it?"), "{pages}");
+
+        let clear = json!({ "session_id": "ses_a", "needs_user": "" });
+        let reply = updated(&store, &id, clear.clone()).await;
+        assert!(reply["task"].get("needs_user").is_none(), "{reply}");
+        assert_eq!(reply["appended"]["note"], "[needs_user] cleared");
+        let stored = stored_task(&store, &id).await;
+        assert!(stored.get("needs_user").is_none(), "{stored}");
+        assert!(shown_board(&store).await.0.needs_you.is_empty());
+
+        // Nothing is left to clear.
+        let reply = updated(&store, &id, clear).await;
+        assert!(reply["appended"].is_null(), "{reply}");
+    }
+
+    #[tokio::test]
+    async fn a_question_is_one_line_and_bounded() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        updated(
+            &store,
+            &id,
+            json!({ "needs_user": "  Ship\r\n\n it \t now? " }),
+        )
+        .await;
+        let before = stored_task(&store, &id).await;
+        assert_eq!(before["needs_user"]["question"], "Ship it now?");
+
+        let over = "é".repeat(MAX_TITLE + 1);
+        let reply = update_with(
+            &store,
+            &id,
+            json!({ "needs_user": over, "priority": 0, "note": "kept out" }),
+        )
+        .await;
+        assert_eq!(
+            reply,
+            "ERROR: 'needs_user' must be a string of at most 200 characters; an empty one clears the question."
+        );
+        assert_eq!(stored_task(&store, &id).await, before);
+
+        let at_limit = "é".repeat(MAX_TITLE);
+        updated(
+            &store,
+            &id,
+            json!({ "needs_user": format!(" {at_limit}\n") }),
+        )
+        .await;
+        let stored = stored_task(&store, &id).await;
+        assert_eq!(stored["needs_user"]["question"], at_limit);
+    }
+
+    #[tokio::test]
+    async fn a_question_that_is_not_a_string_is_refused() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        updated(&store, &id, json!({ "needs_user": "Ship it?" })).await;
+        let before = stored_task(&store, &id).await;
+        for wrong in [Value::Null, json!(true), json!(["Ship it?"]), json!({})] {
+            let reply = update_with(
+                &store,
+                &id,
+                json!({ "needs_user": wrong, "status": "blocked", "note": "stopped" }),
+            )
+            .await;
+            assert!(
+                reply.starts_with("ERROR: 'needs_user' must be a string"),
+                "{reply}"
+            );
+            assert_eq!(stored_task(&store, &id).await, before);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_secret_in_a_question_is_redacted() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        let secret = format!("ghp_{}", "a1B2c3D4e5F6".repeat(3));
+        let reply = updated(
+            &store,
+            &id,
+            json!({ "needs_user": format!("Is {secret}\nthe right one?") }),
+        )
+        .await;
+        assert_eq!(reply["redactions"].as_array().unwrap().len(), 1, "{reply}");
+        let stored = stored_task(&store, &id).await;
+        let question = stored["needs_user"]["question"].as_str().unwrap();
+        assert!(question.starts_with("Is [REDACTED:"), "{question}");
+        assert!(question.ends_with("] the right one?"), "{question}");
+        let (_, pages) = shown_board(&store).await;
+        assert!(pages.contains("[REDACTED:"), "{pages}");
+        for text in [reply.to_string(), stored.to_string(), pages] {
+            assert!(!text.contains(&secret), "{text}");
+        }
+
+        // A row written on another path, such as an import.
+        let (_, mut payload) = store.get("MyProj", &id).await.unwrap().unwrap();
+        payload.metadata["task"]["needs_user"]["question"] = json!(secret);
+        assert_eq!(redact_task_payload(&mut payload), 1);
+        assert!(!payload.metadata.to_string().contains(&secret));
+    }
+
+    #[tokio::test]
+    async fn asking_the_same_again_changes_nothing() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        updated(&store, &id, json!({ "needs_user": "Ship it?" })).await;
+        edit_task(&store, &id, |t| {
+            t["needs_user"]["asked_at"] = json!("2026-01-02T03:04:05Z");
+        })
+        .await;
+        let before = stored_task(&store, &id).await;
+        let reply = updated(&store, &id, json!({ "needs_user": " Ship  it? " })).await;
+        assert!(reply["appended"].is_null(), "{reply}");
+        let after = stored_task(&store, &id).await;
+        assert_eq!(after["needs_user"], before["needs_user"]);
+        assert_eq!(after["history"], before["history"]);
+
+        updated(&store, &id, json!({ "needs_user": "Ship it today?" })).await;
+        let after = stored_task(&store, &id).await;
+        assert!(secs_ago(&after["needs_user"]["asked_at"]) < 60);
+    }
+
+    #[tokio::test]
+    async fn only_the_holder_sets_a_question_while_it_works() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim_as(&store, &id, "ses_a").await;
+        let ask = json!({ "session_id": "ses_a", "needs_user": "Ship it?" });
+        updated(&store, &id, ask).await;
+        let before = stored_task(&store, &id).await;
+        for question in ["Something else?", ""] {
+            for session in [json!("ses_b"), Value::Null] {
+                let reply = update_with(
+                    &store,
+                    &id,
+                    json!({ "session_id": session, "needs_user": question, "note": "mine" }),
+                )
+                .await;
+                assert!(reply.starts_with("ERROR: task "), "{reply}");
+                assert!(!reply.contains("ses_a"), "{reply}");
+                assert_eq!(stored_task(&store, &id).await, before);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_question_blocks_the_task_in_one_call() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim_as(&store, &id, "ses_a").await;
+        let reply = updated(
+            &store,
+            &id,
+            json!({ "session_id": "ses_a", "status": "blocked",
+                    "note": "stopped before the release", "needs_user": "Ship it?" }),
+        )
+        .await;
+        assert_eq!(reply["status"], "blocked", "{reply}");
+        assert_eq!(reply["appended"]["note"], "stopped before the release");
+        assert_eq!(reply["task"]["needs_user"]["question"], "Ship it?");
+        let stored = stored_task(&store, &id).await;
+        assert_eq!(claim::holding_session(Some(&stored)), None, "{stored}");
+        assert_eq!(stored["needs_user"]["question"], "Ship it?");
+        let notes = history_notes(&stored);
+        let last_two = &notes[notes.len() - 2..];
+        assert_eq!(
+            last_two,
+            ["stopped before the release", "[needs_user] Ship it?"]
+        );
+        let (board, _) = shown_board(&store).await;
+        assert_eq!(board.needs_you.len(), 1);
+        assert_eq!(board.blocked.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn any_session_clears_it_once_the_task_is_blocked() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim_as(&store, &id, "ses_a").await;
+        updated(
+            &store,
+            &id,
+            json!({ "session_id": "ses_a", "status": "blocked",
+                    "note": "stopped here", "needs_user": "Ship it?" }),
+        )
+        .await;
+        let clear = json!({ "session_id": "ses_b", "needs_user": "" });
+        let reply = updated(&store, &id, clear).await;
+        assert_eq!(reply["appended"]["session"], "ses_b", "{reply}");
+        let stored = stored_task(&store, &id).await;
+        assert!(stored.get("needs_user").is_none(), "{stored}");
+        assert_eq!(stored["status"], "blocked");
+    }
+
+    #[tokio::test]
+    async fn completing_a_task_removes_its_question() {
+        for extra in [
+            json!({ "session_id": "ses_a" }),
+            json!({ "session_id": "ses_a", "resolution": "wont_do" }),
+        ] {
+            let store = store_with_namespace("MyProj").await;
+            let id = create_task(&store, "MyProj", "the work", 2).await;
+            claim_as(&store, &id, "ses_a").await;
+            let ask = json!({ "session_id": "ses_a", "needs_user": "Ship it?" });
+            updated(&store, &id, ask).await;
+            complete_with(&store, &id, extra.clone()).await.unwrap();
+            let stored = stored_task(&store, &id).await;
+            assert_eq!(stored["status"], "done", "{extra}");
+            assert!(stored.get("needs_user").is_none(), "{extra}: {stored}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_question_does_not_hide_the_last_note() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        updated(&store, &id, json!({ "note": "stopped at the parser" })).await;
+        for question in ["Ship it?", ""] {
+            updated(&store, &id, json!({ "needs_user": question })).await;
+            let (_, payload) = store.get("MyProj", &id).await.unwrap().unwrap();
+            assert_eq!(
+                latest_task_note(&payload).as_deref(),
+                Some("stopped at the parser")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_question_about_a_ruling_is_not_a_related_ruling() {
+        let store = store_with_namespace("MyProj").await;
+        let parent = create_task(&store, "MyProj", "parent", 2).await;
+        let child = create_related_task(&store, "child", json!({ "parent_id": parent })).await;
+        let question = "Is the old path out of scope?";
+        assert!(!intent::detect_ruling_signals(question).is_empty());
+        updated(&store, &child, json!({ "needs_user": question })).await;
+        updated(
+            &store,
+            &child,
+            json!({ "note": "The new path is out of scope." }),
+        )
+        .await;
+        let read = read_task(&store, &parent).await;
+        assert_eq!(
+            ruling_notes(&read),
+            ["The new path is out of scope."],
+            "{read}"
+        );
     }
 }
