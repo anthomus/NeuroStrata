@@ -403,6 +403,18 @@ problem. Ninja resumes on a re-run.
 - `NEUROSTRATA_MAX_DB_BYTES`: Caps the store's on-disk size in bytes, counting `ladybug.db` plus both WAL sides. `0` or unset means no cap. A write that would carry the store past the cap is refused before it reaches the engine with `ERROR [STORE_FULL]`, naming the current size and the cap, so the store's contents are unchanged. The only supported remedies are raising `store.max_db_bytes` deliberately and restarting, or deleting one specific known-hallucination id with `neurostrata-mcp delete`; bulk deletion and removing the store are not supported. An over-cap store still opens for reads and for raising its cap (`#414`, `#453`).
 - `NEUROSTRATA_PROFILE`, `NEUROSTRATA_RSS_LOG_MB` (default `50`, `0` disables per-call rows), and `NEUROSTRATA_RSS_SAMPLE_SECS` (default `600`, `0` disables periodic sampling) for opt-in `memory-growth.log` profiling (`neurostrata-igg4`).
 
+## Task claim limit
+
+`coordination.one_task_tree` in `~/.config/neurostrata/config.json` limits each session to one task tree: the task it claims first, its subtasks, and the tasks that block them. The default is `true`, also when the file or the key is missing. To let a session claim any task, set it to `false`:
+
+```json
+{ "coordination": { "one_task_tree": false } }
+```
+
+Add the key to the file you have; the other settings stay. The daemon reads it on every claim, so a change needs no restart. No tool changes it.
+
+`false` turns off only the refusal of a second tree: when a session claims a task, when it changes a task's `parent_id` or `blocked_by`, when `/clear` hands claims to a session that has other work, and when ended claims come back beside other work. Releasing, completing and the push check follow the tree either way. See [Central Executive](../subsystems/central-executive.md#one-task-tree-per-session).
+
 ## Daemon memory backstop (systemd drop-in)
 
 The daemon runs as a systemd user service (`neurostrata.service`) with `Restart=always` and `RestartSec=2`. To bound its resident set as a last-resort backstop — not a leak diagnosis — add a drop-in at `$HOME/.config/systemd/user/neurostrata.service.d/memory.conf` containing:

@@ -23,6 +23,26 @@ Before an agent touches any file or runs any mutating command, it must first cla
 2. **Claim lease:** `neurostrata_task_claim` (`src/task/mod.rs`) takes an exclusive, time-bounded claim. A stale 60-minute lease is automatically taken over by a fresh claiming session; concurrent sessions targeting the same task yield and retry rather than clobber each other.
 3. **Edit lock:** Once claimed, edits and shell commands proceed; unclaimed attempts are rejected at the tool boundary so the file system is never mutated without an asserted goal.
 
+## One Task Tree per Session
+
+A session works on one task at a time: the one it claims first, its subtasks, and tasks that block them. Other claims are refused. When new work comes up, ask: can the current task be finished without it? If not, add it as a subtask, or list an existing task in `blocked_by`, and give it to a subagent where you can. If it can, file it with `neurostrata_task_create`, tell the user in one line ("Filed as TITLE. Say 'switch' to do it now.") and carry on. If you are not sure, ask the user. When you split a task, set `blocked_by` on each subtask that must wait for another; the rest can run side by side. If a claim's reply has `waits_for`, do those tasks first. To change tasks, release the current one with a note that says why; its subtasks are released with it. A task completes after its subtasks.
+
+The tree is worked out from the tasks' parents and `blocked_by`, at any depth, and nothing extra is stored. The rule applies within one namespace and covers the session's subagents. A call without a session id has no such limit.
+
+**Claims.** A session that holds nothing can claim any free task. After that it can claim only within the tree of what it holds. The refusal names the task it is working on and says what to do. A session that already holds several separate tasks keeps them and can work in each, but cannot start another.
+
+**Blockers.** Claiming a task that waits for others is allowed, since a session holds its task while it clears what blocks it. `waits_for` in the reply lists the unfinished blockers with id, title and status.
+
+**Parents.** `parent_id` on `neurostrata_task_update` makes a task a subtask of another, and an empty string removes the parent. A missing parent, a row that is not a task, and a loop are refused. So is pulling an existing task from outside into the tree the session works on: list it in `blocked_by` instead. A change of `parent_id` or `blocked_by` that would leave the session holding a second, separate task is refused too.
+
+**Releasing.** Moving a task to `open` or `blocked` also releases what its holder has claimed in its tree, except what that session's other work still needs. `released_with` in the reply names those tasks. `still_held` names the ones that could not be released; release each of them yourself.
+
+**Completing.** A task with an unfinished subtask at any depth cannot be completed, neither as `done` nor as `wont_do`, with or without a session id. The refusal names the subtasks and their status. An unfinished blocker does not stop completion.
+
+**Ending and resuming.** When a session ends or compacts, the automatic handoff goes on the task at the top of the tree it was working in. `/clear` moves the whole tree to the new session, unless that session already works on something else. When a session resumes after its end, a lookup or a guarded edit for one of its tasks brings back its claims in that tree for up to one hour. Claiming one of the tasks brings them back at any age. Tasks another session has claimed since stay with that session. Calls recorded on a subtask also renew the session's claims above it, so no other session can take the parent as stale.
+
+**Switch.** `coordination.one_task_tree: false` in the daemon's config file turns off the refusal of a second tree, and nothing else on this list. See [Task claim limit](../ops/building.md#task-claim-limit).
+
 ## The Three Soft Locks
 
 ### Lock 1 — Pre-Push Git Gate
@@ -39,7 +59,7 @@ The gate refuses to ship when any of the following exist:
 
 **Task conditions** (`src/task/gate.rs`):
 
-- Any task in `in_progress` (unfinished work blocks everyone).
+- A task `in_progress` that was claimed on the branch or in the worktree being pushed, or that records neither. A task with unfinished subtasks does not block, so a finished subtask can be pushed while its parent is held. A subtask in progress there does, and the parent blocks again once all its subtasks are done.
 - Any task marked `done` that lacks an extracted memory (the Done-Funnel guard).
 - Any P0 task open for more than 24 hours.
 

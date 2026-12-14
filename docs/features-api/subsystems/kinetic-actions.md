@@ -12,6 +12,8 @@ Every `neurostrata_action` mutation passes through a deterministic 5-stage fail-
 
 Only `validate` never writes; `apply` commits all effects (`SupersedeMemory`, `UpsertMemory`, `SetTwinState`, `LinkEdge`, `TransitionTask`) plus a bitemporal `action_receipt` in one transaction. `TransitionTask` only targets `open`, `in_progress`, or `blocked` and never bypasses Lock 2 (`neurostrata_task_complete`). It acquires the same per-task claim lock as the task handlers, so an action-driven transition cannot race a concurrent claim, update, or completion on that task.
 
+**Task claims after an action.** Once an apply, a revert or a scenario commit has landed, the task claims are brought in line with it. An action that releases a task also releases what its holder has claimed in that task's tree, as `neurostrata_task_update` does; the reply names those tasks in `released_with`. A claim given to a session that works on another task by then is ended, because a session works on one task tree at a time: the task stays in progress without a holder, and the reply names it in `claims_ended`. `still_held` names claims that could not be taken off, and `still_held_note` says what to do. With `coordination.one_task_tree` set to `false`, no claim is ended for that reason. The reply of an action that releases no task and ends no claim leaves these fields out.
+
 ## Atomic Apply & Revert Receipts
 
 - **Atomic apply** — every effect plus the `action_receipt` commits in one database turn. `action_receipt` rows are structural and unconditionally private (`eligibility: "private"`), excluded from SynapticMesh import/export.

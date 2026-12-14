@@ -175,7 +175,8 @@ async fn handle_task_setup(args: Value, emb: Arc<dyn Embedder>, store: Arc<dyn V
 **neurostrata_task_claim** — `{id, namespace, assignee, session_id, agent_id?,
 takeover?, reason?, holder_session_id?}` → transition open→in_progress. Error if
 claimed by another live session, unless `takeover: true` with a `reason` and the
-holder's `holder_session_id` (§5.3.1). A successful
+holder's `holder_session_id` (§5.3.1). Error too if the session already works on
+another task and this one is outside its tree. A successful
 claim records the caller's current Git branch and canonical worktree path for
 strict-gate scoping (§5.3).
 
@@ -379,7 +380,8 @@ Violation iff:
    blocks: a branch joins its worktrees, while the path also covers detached
    HEADs and branch switches in one worktree. Claims with neither attribution
    field predate scoping and fail closed. Advisory `task validate` calls without
-   a scope retain the legacy namespace-wide in-progress report.
+   a scope retain the legacy namespace-wide in-progress report. With or without
+   a scope, a task with unfinished subtasks is no violation.
 2. Any `done` task with zero inbound EXTRACTED_FROM edges — impossible by
    construction via `task_complete`, checked anyway because import paths and
    hand edits exist. `grandfathered: true` (beads import) exempt.
@@ -450,7 +452,7 @@ A claim is one structured object at `metadata.task.claim`, written by
 | `worktree`   | worktree the claim was taken in                                                                                                                                                                      |
 | `branch`     | branch the claim was taken on                                                                                                                                                                        |
 | `claimed_at` | when this holder took the task                                                                                                                                                                       |
-| `last_claimed_at` | when this holder last claimed the task again; absent until it does. Decides which held task gets the handoff |
+| `last_claimed_at` | when this holder last claimed the task again; absent until it does. Decides which held task's tree gets the handoff |
 | `seen_at`    | the holder's own last call                                                                                                                                                                           |
 | `ended`      | absent while held; else `reason` (`released`, `completed`, `stale`, `taken_over`, `handed_over`, `session_ended`), `at`, and `by`/`note` when set |
 | `history`    | earlier holders, oldest first, each with `holder`, `claimed_at` and how it `ended`                                                                                                                   |
@@ -513,8 +515,9 @@ them `handed_over`.
 **Session end and handover.** The harness plugins report a session's start,
 end and compaction to `POST /session/event` (`src/task/session_events.rs`).
 End writes a handoff (status, an excerpt of the last assistant message, the
-paths the session looked up) on the task the session was working on, the held
-task it last claimed or wrote a note on, and then ends all its claims; compaction
+paths the session looked up) on the task at the top of the tree the session was
+working in, the tree of the held task it last claimed or wrote a note on, and
+then ends all its claims; compaction
 writes the handoff and keeps the claims. The handoff is the task's
 `last_handoff` field, one slot that the next one overwrites, so `history` stays
 append-only and does not grow with every compaction. A report without a last

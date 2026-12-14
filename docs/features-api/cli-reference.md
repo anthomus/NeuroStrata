@@ -18,6 +18,8 @@ neurostrata-mcp daemon
 
 Startup fails before any hook, daemon, or database work when the retired `NEUROSTRATA_BUFFER_POOL_MB` variable is set or the loaded config contains `storage_hygiene.buffer_pool_mb`. The error names the exact byte replacement: `NEUROSTRATA_BUFFER_POOL_BYTES=<mb * 1048576>` or `store.buffer_pool_bytes=<mb * 1048576>`. The megabyte spellings are recognized only to produce that error, never as pool configuration; bytes-only settings govern (`neurostrata-o6d1`, `#414`). See [Building](ops/building.md).
 
+The limit of one task tree per session is switched in the config file with `coordination.one_task_tree` (default `true`). See [Task claim limit](ops/building.md#task-claim-limit).
+
 ### `status`
 
 Read-only preflight check reporting store health, lock holder, and whether the running daemon matches the on-disk binary build.
@@ -162,7 +164,7 @@ neurostrata-mcp task gate <namespace> [--strict] [--self-test]
 ```
 
 - **Exit `0`:** Clean; zero blocking violations.
-- **Exit `1`:** Blocking violation detected (`in_progress` task, `done` task without an `EXTRACTED_FROM` memory, or `P0` task open > 24h).
+- **Exit `1`:** Blocking violation detected (an `in_progress` task claimed on the current branch or worktree, or that records neither, unless it has unfinished subtasks; a `done` task without an `EXTRACTED_FROM` memory, or a `P0` task open > 24h).
 - **Exit `2`:** Infrastructure error (blocks when `--strict` is set).
 - `--self-test`: Verifies the gate engine against an in-memory planted-violation fixture without touching the database.
 

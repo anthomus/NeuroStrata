@@ -24,4 +24,4 @@
 
 ### 5. Unverified "Done" Claims & Ephemeral TODOs
 * **Why Traditional Tools Fail:** Agents routinely mark markdown checkboxes `[x]` without extracting what caused the bug or verifying that all work is complete before `git push`.
-* **The NeuroStrata Fix:** The **Central Executive** enforces **Lock 2 (Done-Funnel)**—`neurostrata_task_complete` refuses to close a task unless an architectural memory (`EXTRACTED_FROM`) is recorded—and **Lock 1 (`pre-push` Git Gate)** blocks `git push` if any task is still `in_progress` or lacks extraction.
+* **The NeuroStrata Fix:** The **Central Executive** enforces **Lock 2 (Done-Funnel)**—`neurostrata_task_complete` refuses to close a task unless an architectural memory (`EXTRACTED_FROM`) is recorded—and **Lock 1 (`pre-push` Git Gate)** blocks `git push` while a task is `in_progress` on the branch or worktree being pushed, or a finished task lacks extraction. A held task with unfinished subtasks does not block, so finished subtasks can be pushed.

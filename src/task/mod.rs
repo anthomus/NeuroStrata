@@ -12790,15 +12790,30 @@ No code or file edits until a task exists AND is claimed by this session:
 1. `neurostrata_task_list` with `ready: true` to pick up existing work, or
 2. `neurostrata_task_create` (namespace, title) then `neurostrata_task_claim`
    (id, namespace, assignee, session_id).
+
+A session works on one task at a time: the one it claims first, its subtasks,
+and tasks that block them. Other claims are refused.
+- When new work comes up, ask: can the current task be finished without it?
+  If not, add it as a subtask, or list an existing task in `blocked_by`, and
+  give it to a subagent where you can. If it can, file it with
+  `neurostrata_task_create`, tell the user in one line ("Filed as TITLE. Say
+  'switch' to do it now.") and carry on. If you are not sure, ask the user.
+- When you split a task, set `blocked_by` on each subtask that must wait for
+  another; the rest can run side by side. If a claim's reply has `waits_for`,
+  do those tasks first.
+- To change tasks, release the current one with a note that says why; its
+  subtasks are released with it. A task completes after its subtasks.
+
 Never use TodoWrite, TaskCreate, `bd`, or markdown TODO lists: tasks live in
 NeuroStrata, not in the repo.
 
 ## 2. Session completion (all three, in order)
-1. `neurostrata_task_complete` on every claimed task. It is the only entrance
-   to `done`, and it forces extraction (Lock 2): pass `memory.content` (what did
-   this task teach? what rule does it prove?) or `link_memory_id`. An inline
-   `memory.metadata` is persisted exactly as add_memory persists one -- pass
-   `source` and `governs` there for a rule that must carry provenance.
+1. `neurostrata_task_complete` on every claimed task, subtasks before their
+   parent. It is the only entrance to `done`, and it forces extraction (Lock 2):
+   pass `memory.content` (what did this task teach? what rule does it prove?)
+   or `link_memory_id`. An inline `memory.metadata` is persisted exactly as
+   add_memory persists one -- pass `source` and `governs` there for a rule that
+   must carry provenance.
 2. `neurostrata-mcp task gate {ns} --strict` must exit 0 (Lock 1).
 3. `git pull --rebase` then `git push` (the pre-push hook runs the gate).
 
