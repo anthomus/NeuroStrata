@@ -181,6 +181,97 @@ fn check_question(value: &Value, found: &mut Vec<&'static str>) -> Result<String
     Ok(question)
 }
 
+/// How the history entry of a changed upstream state begins.
+const UPSTREAM_NOTE: &str = "[upstream] ";
+
+/// The issue and the pull request a task became in its upstream project, as a
+/// session reported them. The daemon looks nothing up.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Upstream {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) issue: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) pr: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) pr_state: Option<PrState>,
+    /// Whether the installed build has the change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) installed: Option<bool>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum PrState {
+    Draft,
+    Open,
+    Merged,
+    Closed,
+}
+
+impl PrState {
+    fn word(self) -> &'static str {
+        match self {
+            Self::Draft => "draft",
+            Self::Open => "open",
+            Self::Merged => "merged",
+            Self::Closed => "closed",
+        }
+    }
+}
+
+impl Upstream {
+    /// `None` when `value` is not an upstream state.
+    fn read(value: &Value) -> Option<Self> {
+        // serde also reads a struct from an array.
+        let upstream: Self =
+            serde_json::from_value(value.is_object().then(|| value.clone())?).ok()?;
+        let valid = [&upstream.issue, &upstream.pr]
+            .into_iter()
+            .flatten()
+            .all(|link| upstream_number(link).is_some())
+            && (upstream.pr.is_some() || upstream.pr_state.is_none());
+        valid.then_some(upstream)
+    }
+
+    /// The history entry for this state.
+    fn note(&self) -> String {
+        let mut parts = Vec::new();
+        parts.extend(self.issue.as_ref().map(|issue| format!("issue {issue}")));
+        if let Some(pr) = &self.pr {
+            let state = self.pr_state.map(|s| format!(" {}", s.word()));
+            parts.push(format!("PR {pr}{}", state.unwrap_or_default()));
+        }
+        parts.extend(self.installed.map(|yes| {
+            let yes = if yes { "yes" } else { "no" };
+            format!("installed: {yes}")
+        }));
+        if parts.is_empty() {
+            parts.push("removed".to_string());
+        }
+        format!("{UPSTREAM_NOTE}{}", parts.join(", "))
+    }
+}
+
+/// The number in `#123` or `https://host/path/123`; `None` for anything else.
+fn upstream_number(link: &str) -> Option<&str> {
+    let number = match link.strip_prefix('#') {
+        Some(number) => number,
+        None => {
+            let (host, path) = link.strip_prefix("https://")?.split_once('/')?;
+            if host.is_empty() || host.contains('@') {
+                return None;
+            }
+            path.rsplit('/').next()?
+        }
+    };
+    let valid = !number.is_empty()
+        && number.bytes().all(|b| b.is_ascii_digit())
+        && link.bytes().all(|b| b.is_ascii_graphic())
+        && link.len() <= MAX_TITLE;
+    valid.then_some(number)
+}
+
 /// Every place a task row is written runs this, so task text from any path
 /// (bootstrap, imports, staged actions, notes that quote an older title) is
 /// stored redacted. The tools redact first to name the categories in their
@@ -671,7 +762,10 @@ fn is_automatic_note(entry: &Value, note: &str) -> bool {
 
 /// Whether `note` records a new value of a field that shows on the task board.
 fn is_field_note(entry: &Value, note: &str) -> bool {
-    entry.get("from") == entry.get("to") && note.starts_with(NEEDS_USER_NOTE)
+    entry.get("from") == entry.get("to")
+        && [NEEDS_USER_NOTE, UPSTREAM_NOTE]
+            .iter()
+            .any(|prefix| note.starts_with(prefix))
 }
 
 /// The note that records a new parent. Without one, a side reads `none`.
@@ -1530,9 +1624,11 @@ pub fn task_summary(id: &str, payload: &MemoryPayload, with_history: bool) -> Va
         "created_at": field("created_at"),
         "updated_at": field("updated_at"),
     });
-    let asked = field("needs_user");
-    if !asked.is_null() {
-        summary["needs_user"] = asked;
+    for key in ["needs_user", "upstream"] {
+        let value = field(key);
+        if !value.is_null() {
+            summary[key] = value;
+        }
     }
     let history = field("history");
     if with_history {
@@ -9731,6 +9827,15 @@ pub async fn handle_task_update(
             Err(e) => return e,
         },
     };
+    let upstream = match args.get("upstream") {
+        None => None,
+        Some(value) => match Upstream::read(value) {
+            Some(upstream) => Some(upstream),
+            None => {
+                return format!("ERROR: 'upstream' must be an object with any of 'issue' and 'pr' (each '#123' or an https:// address that ends in /123, at most {MAX_TITLE} characters), 'pr_state' (draft, open, merged or closed; only with 'pr') and 'installed' (true or false). An empty object removes it.");
+            }
+        },
+    };
     let assignee = arg_str(&args, "assignee").map(|s| s.to_string());
     let add_labels = match string_list(&args, "add_labels") {
         Ok(v) => v,
@@ -9768,8 +9873,9 @@ pub async fn handle_task_update(
         && !has_blocked_by
         && wanted_parent.is_none()
         && question.is_none()
+        && upstream.is_none()
     {
-        return "ERROR: nothing to update: pass at least one of title, status, note, priority, assignee, add_labels, blocked_by, parent_id, needs_user.".to_string();
+        return "ERROR: nothing to update: pass at least one of title, status, note, priority, assignee, add_labels, blocked_by, parent_id, needs_user, upstream.".to_string();
     }
 
     // Every field this call can write is judged before the row is loaded or
@@ -9785,6 +9891,9 @@ pub async fn handle_task_update(
         }
         if let Some(q) = &question {
             payload.insert("needs_user".to_string(), json!(q));
+        }
+        if let Some(u) = &upstream {
+            payload.insert("upstream".to_string(), json!(u));
         }
         if let Some(a) = &assignee {
             payload.insert("assignee".to_string(), json!(a));
@@ -9913,6 +10022,8 @@ pub async fn handle_task_update(
     // ownership. Evaluate the non-status fields independently of whether a
     // status was supplied: a caller that echoes the current status alongside a
     // field change must still be refused when it is not the live holder.
+    // `upstream` is open to every session, as a note is: the session that
+    // checks upstream does not hold the tasks.
     let status_change = target.is_some_and(|to| to != from);
     let non_status_change = new_title.is_some()
         || priority.is_some()
@@ -10219,10 +10330,15 @@ pub async fn handle_task_update(
         _ => None,
     };
 
+    let upstream = upstream.filter(|new| {
+        let old = task.task_field("upstream").cloned();
+        old.unwrap_or_else(|| json!({})) != json!(new)
+    });
+
     // Only the entry this call wrote comes back (null when it wrote none,
     // e.g. a priority change); task_list include_history returns the rest. A
-    // changed parent, blocker list or question comes back only when nothing
-    // else does.
+    // changed parent, blocker list, question or upstream state comes back only
+    // when nothing else does.
     let newest = |task: &Task| {
         task.task_field("history")
             .and_then(Value::as_array)
@@ -10246,6 +10362,24 @@ pub async fn handle_task_update(
             ..ctx.clone()
         };
         task = annotate(&task, &field_ctx);
+    }
+    if let Some(upstream) = &upstream {
+        // Without a name in the call, `ctx` has the one on the row, which is
+        // the caller's only when the caller holds the task.
+        let holder = claim::holding_session(task.payload.metadata.get("task"));
+        let is_holder = holder.is_some() && holder == calling_session;
+        let actor = if assignee.is_some() || is_holder {
+            ctx.actor.clone()
+        } else {
+            "unknown".to_string()
+        };
+        let upstream_ctx = Ctx {
+            reason: upstream.note(),
+            session: calling_session.clone().unwrap_or_default(),
+            actor,
+            ..ctx.clone()
+        };
+        task = annotate(&task, &upstream_ctx);
     }
     appended = appended.or_else(|| newest(&task));
 
@@ -10320,6 +10454,13 @@ pub async fn handle_task_update(
                 obj.insert("needs_user".to_string(), asked);
             }
             _ => {}
+        }
+        if let Some(upstream) = &upstream {
+            if *upstream == Upstream::default() {
+                obj.remove("upstream");
+            } else {
+                obj.insert("upstream".to_string(), json!(upstream));
+            }
         }
         obj.insert("updated_at".to_string(), json!(machine::timestamp()));
     }
@@ -40876,5 +41017,148 @@ exit 0
             ["The new path is out of scope."],
             "{read}"
         );
+    }
+
+    #[tokio::test]
+    async fn upstream_is_stored_replaced_and_removed() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        updated(&store, &id, json!({ "note": "stopped at the parser" })).await;
+        assert!(read_task(&store, &id).await["task"]
+            .get("upstream")
+            .is_none());
+
+        let full = json!({ "issue": "#12", "pr": "#34", "pr_state": "open", "installed": false });
+        let reply = updated(&store, &id, json!({ "upstream": full })).await;
+        assert_eq!(reply["task"]["upstream"], full, "{reply}");
+        assert_eq!(
+            reply["appended"]["note"],
+            "[upstream] issue #12, PR #34 open, installed: no"
+        );
+        let stored = stored_task(&store, &id).await;
+        assert_eq!(stored["upstream"], full);
+
+        let again = updated(&store, &id, json!({ "upstream": full })).await;
+        assert!(again["appended"].is_null(), "{again}");
+        let same = stored_task(&store, &id).await;
+        assert_eq!(same["history"], stored["history"]);
+
+        // The whole object is replaced, so the issue and `installed` go.
+        let pr = "https://example.com/team/example-project/pull/34";
+        let merged = json!({ "pr": pr, "pr_state": "merged" });
+        updated(&store, &id, json!({ "upstream": merged })).await;
+        let stored = stored_task(&store, &id).await;
+        assert_eq!(stored["upstream"], merged);
+
+        let reply = updated(&store, &id, json!({ "upstream": {} })).await;
+        assert_eq!(reply["appended"]["note"], "[upstream] removed");
+        assert!(reply["task"].get("upstream").is_none(), "{reply}");
+        let stored = stored_task(&store, &id).await;
+        assert!(stored.get("upstream").is_none(), "{stored}");
+        let reply = updated(&store, &id, json!({ "upstream": {} })).await;
+        assert!(reply["appended"].is_null(), "{reply}");
+
+        let (_, payload) = store.get("MyProj", &id).await.unwrap().unwrap();
+        assert_eq!(
+            latest_task_note(&payload).as_deref(),
+            Some("stopped at the parser")
+        );
+    }
+
+    #[tokio::test]
+    async fn upstream_refuses_unknown_states_fields_and_addresses() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        updated(&store, &id, json!({ "upstream": { "issue": "#12" } })).await;
+        let before = stored_task(&store, &id).await;
+        let mut refused = vec![
+            Value::Null,
+            json!("#12"),
+            json!(["#12"]),
+            json!({ "pull": "#12" }),
+            json!({ "pr": "#12", "pr_state": "approved" }),
+            json!({ "pr_state": "open" }),
+            json!({ "installed": "yes" }),
+        ];
+        let long = format!("https://example.com/{}/1", "x".repeat(MAX_TITLE));
+        for address in [
+            "",
+            "12",
+            "#",
+            "#12a",
+            "javascript:alert(1)//1",
+            "http://example.com/pull/1",
+            "HTTPS://example.com/pull/1",
+            "https://example.com",
+            "https://example.com/pull/x",
+            "https://example.com/pull/1/",
+            "https:///1",
+            "https://someone@example.com/pull/1",
+            "https://example.com/a b/1",
+            "https://example.com/\n/1",
+            long.as_str(),
+        ] {
+            refused.push(json!({ "issue": address }));
+            refused.push(json!({ "pr": address }));
+        }
+        for upstream in refused {
+            let reply = update_with(
+                &store,
+                &id,
+                json!({ "upstream": upstream, "note": "kept out", "priority": 0 }),
+            )
+            .await;
+            assert!(
+                reply.starts_with("ERROR: 'upstream' must be an object"),
+                "{upstream}: {reply}"
+            );
+            assert_eq!(stored_task(&store, &id).await, before, "{upstream}");
+        }
+
+        let secret = format!("ghp_{}", "a1B2c3D4e5F6".repeat(3));
+        let address = format!("https://example.com/{secret}/1");
+        let reply = update_with(&store, &id, json!({ "upstream": { "pr": address } })).await;
+        assert!(!reply.contains("\"appended\""), "{reply}");
+        assert!(!reply.contains(&secret), "{reply}");
+        assert_eq!(stored_task(&store, &id).await, before);
+    }
+
+    #[tokio::test]
+    async fn a_session_that_does_not_hold_the_task_may_set_upstream() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim_as(&store, &id, "ses_a").await;
+        let before = stored_task(&store, &id).await;
+        let reply = updated(
+            &store,
+            &id,
+            json!({ "session_id": "ses_b", "upstream": { "pr": "#34", "pr_state": "merged" } }),
+        )
+        .await;
+        assert_eq!(reply["appended"]["session"], "ses_b", "{reply}");
+        assert_eq!(reply["appended"]["by"], "unknown", "{reply}");
+        let after = stored_task(&store, &id).await;
+        assert_eq!(after["upstream"]["pr_state"], "merged");
+        assert_eq!(after["claim"], before["claim"]);
+        assert_eq!(after["status"], "in_progress");
+    }
+
+    #[tokio::test]
+    async fn upstream_with_a_title_still_needs_the_holder() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim_as(&store, &id, "ses_a").await;
+        let before = stored_task(&store, &id).await;
+        for (key, value) in [
+            ("title", json!("other work")),
+            ("needs_user", json!("Ship it?")),
+            ("status", json!("open")),
+        ] {
+            let mut args = json!({ "session_id": "ses_b", "upstream": { "pr": "#34" } });
+            args[key] = value;
+            let reply = update_with(&store, &id, args).await;
+            assert!(reply.starts_with("ERROR: task "), "{key}: {reply}");
+            assert_eq!(stored_task(&store, &id).await, before, "{key}");
+        }
     }
 }

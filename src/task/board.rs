@@ -10,7 +10,8 @@ use super::machine::Status;
 use super::tree::TaskTree;
 use super::{
     committed_follow_ups, follow_up_is_staged, history_entry_time, is_link_note, is_ready,
-    priority_of, stamp_time, task_parents, task_statuses, unfinished_blocked_by,
+    priority_of, stamp_time, task_parents, task_statuses, unfinished_blocked_by, upstream_number,
+    PrState, Upstream,
 };
 use crate::formal_kernel::KernelClaimState;
 use crate::lexical::archived_flag;
@@ -32,7 +33,6 @@ const RESTRICTED: &str = "a task with restricted access";
 const MISSING: &str = "a task that no longer exists";
 const NO_QUESTION: &str = "Nothing waits for you.";
 const NO_WORK: &str = "Nothing is being worked on.";
-const DONE_HEADING: &str = "Done, last 7 days";
 const PAGE: &str = include_str!("board.html");
 
 #[derive(Debug, Clone, PartialEq)]
@@ -70,6 +70,7 @@ pub(crate) struct Card {
     pub(crate) added_at: Option<i64>,
     /// Not set on a subtask: its card lists what is done without the time.
     pub(crate) done_at: Option<i64>,
+    pub(crate) upstream: Option<Upstream>,
     /// Every subtask at any depth, in one list.
     pub(crate) subtasks: Vec<Card>,
 }
@@ -152,14 +153,40 @@ pub(crate) fn build(namespace: &str, rows: &[SearchResult], now: i64) -> Board {
     }
 }
 
-/// Done tasks of the last days, also those listed in a card under Working.
+/// Done tasks of the last days, also those listed in a card under Working, and
+/// older ones whose PR is not through.
 fn finished(tasks: &Tasks, shown: &[&SearchResult], now: i64) -> Vec<Card> {
     shown
         .iter()
         .filter(|r| gate::task_status(r) == Status::Done)
-        .filter(|r| done_at(r).is_some_and(|at| now.saturating_sub(at) <= DONE_SHOWN_SECS))
+        .filter(|r| done_lately(done_at(r), now) || pr_is_pending(r))
         .map(|r| tasks.card(r, None))
         .collect()
+}
+
+fn done_lately(done_at: Option<i64>, now: i64) -> bool {
+    done_at.is_some_and(|at| now.saturating_sub(at) <= DONE_SHOWN_SECS)
+}
+
+/// Whether the task's PR is still open, or is merged and not installed yet.
+fn pr_is_pending(row: &SearchResult) -> bool {
+    upstream_of(row).is_some_and(|u| match u.pr_state {
+        Some(PrState::Draft | PrState::Open) => true,
+        Some(PrState::Merged) => u.installed != Some(true),
+        Some(PrState::Closed) | None => false,
+    })
+}
+
+fn done_heading(done: &[Card], now: i64) -> &'static str {
+    if done.iter().all(|c| done_lately(c.done_at, now)) {
+        "Done, last 7 days"
+    } else {
+        "Done"
+    }
+}
+
+fn upstream_of(row: &SearchResult) -> Option<Upstream> {
+    Upstream::read(task_of(row)?.get("upstream")?)
 }
 
 /// What the rows say about each other.
@@ -289,6 +316,7 @@ impl<'a> Tasks<'a> {
                 (CardState::Done, None) => done_at(row),
                 _ => None,
             },
+            upstream: upstream_of(row),
             subtasks: Vec::new(),
         }
     }
@@ -434,9 +462,14 @@ fn clean(text: &str) -> String {
 /// What a card says beside its title, for both outputs.
 enum Detail<'a> {
     Words(String),
+    /// Words that lead to an address, if there is one.
+    Link(String, Option<&'a str>),
     Names(&'static str, Vec<&'a str>),
     Ago(&'static str, i64),
-    Seen { at: Option<i64>, stale: bool },
+    Seen {
+        at: Option<i64>,
+        stale: bool,
+    },
 }
 
 fn details(card: &Card) -> Vec<Detail<'_>> {
@@ -463,6 +496,31 @@ fn details(card: &Card) -> Vec<Detail<'_>> {
         Hold::Held { seen_at, stale } => details.push(Detail::Seen { at: seen_at, stale }),
         Hold::Ended => details.push(Detail::Words("no session".to_string())),
     }
+    if let Some(upstream) = &card.upstream {
+        details.extend(upstream_details(upstream));
+    }
+    details
+}
+
+fn upstream_details(upstream: &Upstream) -> Vec<Detail<'_>> {
+    let state = upstream.pr_state.map(|s| format!(" {}", s.word()));
+    let mut details = Vec::new();
+    for (label, link, state) in [
+        ("PR", &upstream.pr, state.unwrap_or_default()),
+        ("issue", &upstream.issue, String::new()),
+    ] {
+        let Some(link) = link else { continue };
+        let Some(number) = upstream_number(link) else {
+            continue;
+        };
+        // A row that no tool checked may hold a secret in the address.
+        let address = Some(link.as_str()).filter(|l| l.starts_with("https://") && clean(l) == *l);
+        details.push(Detail::Link(format!("{label} #{number}{state}"), address));
+    }
+    details.extend(upstream.installed.map(|yes| {
+        let words = if yes { "installed" } else { "not installed" };
+        Detail::Words(words.to_string())
+    }));
     details
 }
 
@@ -556,7 +614,12 @@ pub(crate) fn render_html(board: &Board, now: DateTime<FixedOffset>) -> String {
     for (id, heading, list, open) in [
         ("s-blocked", "Blocked", &board.blocked, few_blocked),
         ("s-open", "Open", &board.open, false),
-        ("s-done", DONE_HEADING, &board.done, false),
+        (
+            "s-done",
+            done_heading(&board.done, secs),
+            &board.done,
+            false,
+        ),
     ] {
         if !list.is_empty() {
             body += &format!(
@@ -661,7 +724,15 @@ fn detail_html(detail: &Detail, now: i64) -> String {
         )
     };
     match detail {
-        Detail::Words(words) => format!("<span>{}</span>", escape(words)),
+        Detail::Words(words) | Detail::Link(words, None) => {
+            format!("<span>{}</span>", escape(words))
+        }
+        // In a new tab, so that the board stays open.
+        Detail::Link(words, Some(address)) => format!(
+            "<a href=\"{}\" target=\"_blank\" rel=\"noreferrer\">{}</a>",
+            escape(address),
+            escape(words)
+        ),
         Detail::Names(label, names) => {
             let names = escape(&names.join("; "));
             format!("<span class=\"names\">{label}: {names}</span>")
@@ -707,7 +778,7 @@ pub(crate) fn render_text(board: &Board, now: DateTime<FixedOffset>) -> String {
     for (heading, list) in [
         ("Blocked", &board.blocked),
         ("Open", &board.open),
-        (DONE_HEADING, &board.done),
+        (done_heading(&board.done, secs), &board.done),
     ] {
         if !list.is_empty() {
             sections.push(section_text(
@@ -748,7 +819,7 @@ fn lines_text(cards: &[Card], now: i64) -> Vec<(String, String)> {
 
 fn detail_text(detail: &Detail, now: i64) -> String {
     match detail {
-        Detail::Words(words) => words.clone(),
+        Detail::Words(words) | Detail::Link(words, _) => words.clone(),
         Detail::Names(label, names) => {
             let names: Vec<String> = names.iter().map(|n| cut(n)).collect();
             format!("{label}: {}", names.join("; "))
@@ -1342,6 +1413,84 @@ DONE, LAST 7 DAYS (3)
         let board = board(&rows);
         assert_eq!(ids(&board.done), ["imported", "dropped", "just-in"]);
         assert_eq!(board.done[1].done_at, Some(NOW - DAY));
+    }
+
+    #[test]
+    fn an_older_done_task_stays_until_its_pr_is_through() {
+        let done = |id: &str, days: i64, upstream: Value| {
+            let row = finished_at(row(id, &[], &[], "done", None), days * DAY);
+            with_task(row, "upstream", upstream)
+        };
+        let pr = |state: &str| json!({ "pr": "#1", "pr_state": state });
+        let merged =
+            |installed: bool| json!({ "pr": "#1", "pr_state": "merged", "installed": installed });
+        let recent = done("recent", 1, Value::Null);
+        for (upstream, stays) in [
+            (pr("draft"), true),
+            (pr("open"), true),
+            (pr("merged"), true),
+            (merged(false), true),
+            (merged(true), false),
+            (pr("closed"), false),
+            (json!({ "pr": "#1" }), false),
+            (json!({ "issue": "#1", "installed": false }), false),
+            (Value::Null, false),
+            (json!({ "pr": "#1", "pr_state": "lost" }), false),
+        ] {
+            let rows = [done("old", 30, upstream.clone()), recent.clone()];
+            let board = board(&rows);
+            let expected: &[&str] = if stays {
+                &["recent", "old"]
+            } else {
+                &["recent"]
+            };
+            assert_eq!(ids(&board.done), expected, "{upstream}");
+            let [html, text] = both(&board);
+            let heading = if stays {
+                "Done (2)"
+            } else {
+                "Done, last 7 days (1)"
+            };
+            assert!(html.contains(&format!("<h2>{heading}</h2>")), "{html}");
+            let heading = format!("\n{}\n", heading.to_uppercase());
+            assert!(text.contains(&heading), "{text}");
+        }
+    }
+
+    #[test]
+    fn the_board_shows_upstream_and_links_only_https() {
+        let secret = format!("ghp_{}", "a1B2c3D4e5F6".repeat(3));
+        let task = |id: &str, upstream: Value| {
+            with_task(row(id, &[], &[], "open", None), "upstream", upstream)
+        };
+        let shown = |upstream: Value| both(&board(&[task("A", upstream)]));
+
+        let [html, text] = shown(json!({
+            "issue": "#12", "pr": "https://example.com/a?b=\"&c/34",
+            "pr_state": "open", "installed": false,
+        }));
+        let link = "<a href=\"https://example.com/a?b=&quot;&amp;c/34\" target=\"_blank\" \
+                    rel=\"noreferrer\">PR #34 open</a>";
+        assert!(html.contains(link), "{html}");
+        assert!(html.contains("<span>issue #12</span><span>not installed</span>"));
+        assert!(text.contains("PR #34 open   issue #12   not installed   A"));
+
+        let [html, text] = shown(json!({ "pr": "#34", "pr_state": "merged", "installed": true }));
+        assert!(html.contains("<span>PR #34 merged</span><span>installed</span>"));
+        assert!(text.contains("PR #34 merged   installed   A"), "{text}");
+        assert!(!html.contains("<a "), "{html}");
+
+        // Rows that no tool checked.
+        for address in ["javascript:alert(1)//34", "http://example.com/34"] {
+            for page in shown(json!({ "pr": address })) {
+                assert!(!page.contains("PR #"), "{address}: {page}");
+                assert!(!page.contains("<a "), "{address}: {page}");
+            }
+        }
+        for page in shown(json!({ "pr": format!("https://example.com/{secret}/34") })) {
+            assert!(page.contains("PR #34"), "{page}");
+            assert!(!page.contains(&secret), "{page}");
+        }
     }
 
     #[test]

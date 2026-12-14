@@ -670,7 +670,7 @@ async fn _with_watch(
                     },
                     {
                         "name": "neurostrata_task_update",
-                        "description": "Update a task: title (the rename surface: rewrites the task's content and re-embeds it, with the old and new wording appended to history), status (open/in_progress/blocked; while another session holds a live claim on the task, only that session may change it), a note appended to history (the Breath prompt lands here; open to every session), priority, assignee, labels, blockers, parent, or a question for the user (needs_user). A session works on one task at a time, so with a session_id a move to in_progress is refused where neurostrata_task_claim would refuse it; if the reply has waits_for, do those tasks first. To change tasks, release the current one (status open, or blocked when it waits for something) with a note that says why; its subtasks are released with it. released_with names the tasks released along with it, and still_held any that could not be released: release those yourself. Tasks that the session's other work still needs stay claimed. The reply's task leaves out the description; neurostrata_task_get returns it. 'done' is rejected here on purpose: finish with neurostrata_task_complete. Notes are not searched: when a note records a decision or ruling, also save it with neurostrata_add_memory as a rule or fact (metadata.waits_on names the task it waits on). When a note reads as a ruling, the reply's ruling_nudge also names up to three stored rules or facts the ruling may change, found by searching the note: supersede the one it changes, with the exception and the owner's reason.",
+                        "description": "Update a task: title (the rename surface: rewrites the task's content and re-embeds it, with the old and new wording appended to history), status (open/in_progress/blocked; while another session holds a live claim on the task, only that session may change it), a note appended to history (the Breath prompt lands here; open to every session), priority, assignee, labels, blockers, parent, a question for the user (needs_user), or the upstream issue and PR (upstream; open to every session, as a note is). A session works on one task at a time, so with a session_id a move to in_progress is refused where neurostrata_task_claim would refuse it; if the reply has waits_for, do those tasks first. To change tasks, release the current one (status open, or blocked when it waits for something) with a note that says why; its subtasks are released with it. released_with names the tasks released along with it, and still_held any that could not be released: release those yourself. Tasks that the session's other work still needs stay claimed. The reply's task leaves out the description; neurostrata_task_get returns it. 'done' is rejected here on purpose: finish with neurostrata_task_complete. Notes are not searched: when a note records a decision or ruling, also save it with neurostrata_add_memory as a rule or fact (metadata.waits_on names the task it waits on). When a note reads as a ruling, the reply's ruling_nudge also names up to three stored rules or facts the ruling may change, found by searching the note: supersede the one it changes, with the exception and the owner's reason.",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
@@ -685,6 +685,17 @@ async fn _with_watch(
                                 "blocked_by": { "type": "array", "items": { "type": "string" }, "description": "Replaces the blocker list outright (an empty array clears it). Refused when that would leave a task this session holds outside what it is working on." },
                                 "parent_id": { "type": "string", "description": "Id of the task this one becomes a subtask of; replaces the old parent, and an empty string removes it. Refused when that task is this one or a subtask of it, when it is part of what this session is working on but this task is not, and when the move would leave a task this session holds outside what it is working on." },
                                 "needs_user": { "type": "string", "description": "One line for the user: the decision or answer this task waits for. It shows on the task board under \"Needs you\". An empty string clears it. When you cannot go on without the answer, also pass status 'blocked' and a note with where you stopped." },
+                                "upstream": {
+                                    "type": "object",
+                                    "description": "The issue and pull request of this task in its upstream project, as you found them; nothing is looked up. It shows on the task board. Replaces the whole object, and an empty one removes it. Any session may set it.",
+                                    "properties": {
+                                        "issue": { "type": "string", "maxLength": 200, "description": "'#123', or an https:// address that ends in /123." },
+                                        "pr": { "type": "string", "maxLength": 200, "description": "'#123', or an https:// address that ends in /123." },
+                                        "pr_state": { "type": "string", "enum": ["draft", "open", "merged", "closed"], "description": "Only with pr." },
+                                        "installed": { "type": "boolean", "description": "Whether the installed build has the change." }
+                                    },
+                                    "additionalProperties": false
+                                },
                                 "session_id": { "type": "string", "description": "Caller session ID to verify claim ownership." },
                                 "agent_id": { "type": "string", "description": "Optional id of the subagent making the call, beside its session's session_id. Recorded as the holder's agent only when the update claims a task no one holds (open -> in_progress)." },
                                 "event_id": { "type": "string", "description": "Optional idempotency event ID for the update receipt." },
@@ -26753,6 +26764,10 @@ mod tests {
         assert_eq!(
             tool["inputSchema"]["properties"]["needs_user"]["type"],
             "string"
+        );
+        assert_eq!(
+            tool["inputSchema"]["properties"]["upstream"]["type"],
+            "object"
         );
         let description = tool["description"].as_str().unwrap_or("");
         assert!(

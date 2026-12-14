@@ -35,6 +35,8 @@ ul { margin: 0; padding: 0; list-style: none; }
 .info { flex: none; display: flex; flex-wrap: wrap; column-gap: 12px; font-size: 13px; color: var(--muted); }
 .names { order: 1; flex: 1 0 100%; font-size: 13px; color: var(--muted); overflow-wrap: anywhere; }
 .tag { flex: none; font: 12px/1.5 ui-monospace, Consolas, monospace; color: var(--muted); }
+a { color: inherit; }
+a:focus-visible { outline: 2px solid var(--working); outline-offset: 3px; border-radius: 3px; }
 .stale { font-weight: 600; color: var(--stale); }
 summary { position: relative; cursor: pointer; list-style: none; }
 summary::-webkit-details-marker { display: none; }
