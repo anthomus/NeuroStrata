@@ -195,10 +195,77 @@ impl<'a> TaskTree<'a> {
         }
     }
 
+    /// The other tasks `session` holds that have `id` in their tree.
+    pub(crate) fn held_above(&self, session: &str, id: &str) -> Vec<&'a SearchResult> {
+        let mut held = self.tasks_held_by(session);
+        held.retain(|r| r.id != id && self.contains(&r.id, id));
+        held
+    }
+
+    /// The claims that come back when `session` works on `id` again: of those
+    /// its own end closed, the topmost one with `id` in its tree, then the
+    /// others in that tree. With `limit`, none that would put the session in
+    /// a second tree.
+    pub(crate) fn ended_around(
+        &self,
+        session: &str,
+        id: &str,
+        limit: bool,
+    ) -> Vec<&'a SearchResult> {
+        let ended: Vec<_> = self
+            .rows
+            .iter()
+            .filter(|r| gate::is_task(r) && gate::task_status(r) == Status::InProgress)
+            .filter(|r| !gate::is_retired(&r.payload.metadata, self.now))
+            .filter(|r| claim_of(r).is_some_and(|c| claim::may_revive(&c, session, self.now)))
+            .collect();
+        let focuses = self.focuses(session);
+        let Some(top) = self.focuses_among(ended.clone()).into_iter().find(|top| {
+            self.contains(&top.id, id) && !(limit && self.is_beside(&focuses, &top.id))
+        }) else {
+            return Vec::new();
+        };
+        let below = self.walk(&top.id, true);
+        let ended_one = |id: &&str| ended.iter().find(|r| r.id == *id).copied();
+        below.iter().filter_map(ended_one).collect()
+    }
+
+    /// The task `new` works on by itself when the claims `moving` from `old`
+    /// would put it in a second tree. A claim that came from `old` before is
+    /// not `new`'s own work: an earlier attempt moved only some of them.
+    pub(crate) fn focus_beside(
+        &self,
+        new: &str,
+        old: &str,
+        moving: Vec<&'a SearchResult>,
+    ) -> Option<&'a SearchResult> {
+        let mut own = self.tasks_held_by(new);
+        own.retain(|r| {
+            !claim_of(r)
+                .and_then(|c| c.history.last().cloned())
+                .is_some_and(|past| {
+                    past.holder.session_id == old
+                        && past.ended.reason == claim::EndReason::HandedOver
+                })
+        });
+        let own = self.focuses_among(own);
+        let moving = self.focuses_among(moving);
+        let beside = !moving.is_empty() && moving.iter().all(|top| self.is_beside(&own, &top.id));
+        own.first().copied().filter(|_| beside)
+    }
+
+    /// Whether a session with these `focuses` would be in one more tree with
+    /// `id`: neither is in the other's tree.
+    fn is_beside(&self, focuses: &[&SearchResult], id: &str) -> bool {
+        !focuses.is_empty()
+            && !focuses
+                .iter()
+                .any(|f| self.contains(&f.id, id) || self.contains(id, &f.id))
+    }
+
     /// Held tasks that are in no other held task's tree, earliest claim first.
     /// Tasks in a loop are in each other's trees; the first one claimed stands
     /// for them, so a session that holds something always has a focus.
-    #[allow(dead_code)]
     pub(crate) fn focuses(&self, session: &str) -> Vec<&'a SearchResult> {
         self.focuses_among(self.tasks_held_by(session))
     }

@@ -4620,10 +4620,10 @@ async fn record_graph_query_for_caller_root(
             // A lookup credited to the holder's task is working on it, so it
             // may revive (P2-6); the folder binds the renewal (P2-9).
             if let Some(row) =
-                own.filter(|r| crate::task::resolve::renewal_due(r, &caller, now, true))
+                own.filter(|r| crate::task::resolve::renewal_due(&rows, r, &caller, now, true))
             {
                 crate::task::resolve::renew_seen_at(
-                    store, &ns, &row.id, session_id, now, root, true,
+                    store, &ns, &rows, &row.id, session_id, now, root, true,
                 )
                 .await;
             }
@@ -7626,12 +7626,17 @@ async fn get_snapshot_reading_with_delivery(
                 let own = crate::task::resolve::active_task_for(&all_memories, &caller, here);
                 // A snapshot is a read path: it renews a live lease but never
                 // revives an ended claim (P2-6), and only in its folder (P2-9).
-                if let Some(row) =
-                    own.filter(|r| crate::task::resolve::renewal_due(r, &caller, now, false))
-                {
+                if let Some(row) = own.filter(|r| {
+                    crate::task::resolve::renewal_due(&all_memories, r, &caller, now, false)
+                }) {
+                    // The rows here lack the replaced tasks, through which a
+                    // subtask may name its parent. Without the list, the
+                    // task itself is still renewed.
+                    let listed = crate::task::task_rows(&store, namespace).await;
                     crate::task::resolve::renew_seen_at(
                         &store,
                         namespace,
+                        listed.as_deref().unwrap_or(&all_memories),
                         &row.id,
                         session,
                         now,
@@ -15267,10 +15272,11 @@ async fn handle_guard_validate(
                     folder: caller_worktree,
                     agent_id: None,
                 };
-                if crate::task::resolve::renewal_due(row, &caller, now, true) {
+                if crate::task::resolve::renewal_due(&memories, row, &caller, now, true) {
                     crate::task::resolve::renew_seen_at(
                         &store,
                         &namespace,
+                        &memories,
                         &row.id,
                         session_id,
                         now,
@@ -33839,6 +33845,44 @@ mod context_plan_tests {
         .await
         .unwrap();
         assert!(!text.contains("handoffs: "), "{text}");
+    }
+
+    /// The subtask names its parent by the id the parent had before it was
+    /// replaced, and the snapshot's own rows leave replaced ones out.
+    #[tokio::test]
+    async fn a_snapshot_keeps_the_parent_of_the_callers_subtask_fresh() {
+        let (_tmp, root) = handoff_root();
+        let tasks = [
+            ("task-old", "ses-a", false, "n"),
+            ("task-parent", "ses-a", false, "n"),
+            ("task-sub", "ses-a", false, "n"),
+        ];
+        let store = handoff_snapshot_store(&root, &tasks).await;
+        let now = chrono::Utc::now().timestamp();
+        let stamp = |ago: i64| {
+            let at = chrono::DateTime::from_timestamp(now - ago, 0).unwrap();
+            at.format("%Y-%m-%dT%H:%M:%SZ").to_string()
+        };
+        for (id, _, _, _) in tasks {
+            let (vector, mut payload) = store.get("probe", id).await.unwrap().unwrap();
+            match id {
+                "task-old" => {
+                    payload.metadata["superseded_by"] = serde_json::json!("task-parent");
+                    payload.metadata["valid_to"] = serde_json::json!(now - 60);
+                }
+                "task-parent" => {
+                    let claim = &mut payload.metadata["task"]["claim"];
+                    claim["claimed_at"] = serde_json::json!(stamp(3660));
+                    claim["seen_at"] = serde_json::json!(stamp(3660));
+                }
+                _ => payload.metadata["contained_by"] = serde_json::json!(["task-old"]),
+            }
+            store.upsert("probe", id, vector, payload).await.unwrap();
+        }
+        snapshot_handoffs(&store, &root, "ses-a").await;
+        let (_, parent) = store.get("probe", "task-parent").await.unwrap().unwrap();
+        let claim = crate::task::claim::read_claim(&parent.metadata["task"]).unwrap();
+        assert!(!crate::task::claim::seen_at_due(&claim, now), "{claim:?}");
     }
 
     /// A snapshot refreshes a detected harness using the namespace the caller

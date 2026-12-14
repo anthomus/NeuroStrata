@@ -3557,7 +3557,9 @@ fn seed_expand_next_hops(namespace: &str, seeds: &[String], edges: &[Value]) -> 
 ///
 /// [`release_tree`] runs under the lock of the session whose claims it ends,
 /// after the released task's own `claim_lock` is gone, and then takes the
-/// lock of each task below it, one at a time.
+/// lock of each task below it, one at a time. [`resolve::revive_tree`] does
+/// the same with the claims it brings back. A lookup that revives only tries
+/// the session's lock, so it never waits for a claim in progress.
 static SESSION_FILE_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
     std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
 
@@ -7065,9 +7067,11 @@ pub async fn record_tool_receipt(
                         agent_id: None,
                     };
                     let own = resolve::active_task_for(&rows, &caller, is_active);
-                    if let Some(row) = own.filter(|r| resolve::renewal_due(r, &caller, now, true)) {
+                    if let Some(row) =
+                        own.filter(|r| resolve::renewal_due(&rows, r, &caller, now, true))
+                    {
                         resolve::renew_seen_at(
-                            store, &ns, &row.id, session_id, now, worktree, true,
+                            store, &ns, &rows, &row.id, session_id, now, worktree, true,
                         )
                         .await;
                     }
@@ -7609,6 +7613,29 @@ async fn rows_for_claim(
 /// is judged as one without a session.
 fn claim_focus(tree: &tree::TaskTree<'_>, session: Option<&str>, id: &str) -> tree::FocusVerdict {
     tree.focus_verdict(session.filter(|_| one_task_tree()), id)
+}
+
+/// Brings back the rest of the tree `session` had when it ended, now that its
+/// claim on `id` is saved: without the task above, that one would be outside
+/// the tree of `id`, and the session could not claim it again. The caller
+/// holds `session`'s lock and gives the `claim_lock` of `id`, which is let go
+/// meanwhile and taken again.
+async fn revive_with_claim(
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+    id: &str,
+    session: &str,
+    rows: &[SearchResult],
+    now: i64,
+    claim_guard: tokio::sync::OwnedMutexGuard<()>,
+) -> tokio::sync::OwnedMutexGuard<()> {
+    let returning = resolve::returning(rows, id, session, now);
+    if returning.iter().all(|r| r.id == id) {
+        return claim_guard;
+    }
+    drop(claim_guard);
+    resolve::revive_tree(store, namespace, id, session, rows, now).await;
+    claim_lock(id).lock_owned().await
 }
 
 const WAITS_FOR_NOTE: &str = "These tasks come first. Claim and finish them before working on this one, or correct blocked_by if it is wrong.";
@@ -8848,8 +8875,7 @@ pub async fn task_claim_with_delivery(
 
     // Serialize the whole load -> decide -> upsert sequence per task: two
     // concurrent claims on one task can no longer both observe it unclaimed.
-    let lock = claim_lock(&effective_id);
-    let _claim_guard = lock.lock().await;
+    let mut _claim_guard = claim_lock(&effective_id).lock_owned().await;
 
     let (mut task, vector) = match load_task(&store, &namespace, &effective_id).await {
         Ok(found) => found,
@@ -8917,6 +8943,10 @@ pub async fn task_claim_with_delivery(
                 {
                     return e;
                 }
+            }
+            if let Some(s) = real_session {
+                _claim_guard =
+                    revive_with_claim(&store, &namespace, &id, s, &rows, now, _claim_guard).await;
             }
             // The claim is saved: the session's next one can be judged.
             drop(session_guard);
@@ -9017,6 +9047,10 @@ pub async fn task_claim_with_delivery(
     .await
     {
         return e;
+    }
+    if let Some(s) = real_session {
+        _claim_guard =
+            revive_with_claim(&store, &namespace, &id, s, &rows, now, _claim_guard).await;
     }
     drop(session_guard);
     // Write active_session.json into the caller's own worktree, not the global
@@ -9466,7 +9500,7 @@ pub async fn handle_task_update(
     // sequence with claims and completions of the same task, so an update can
     // neither resurrect a row a completion just finished nor overwrite a claim
     // that landed in between.
-    let (mut session_guard, _claim_guard, mut task, mut vector, released_from) = loop {
+    let (mut session_guard, mut _claim_guard, mut task, mut vector, released_from) = loop {
         let session_guard = match &lock_for {
             Some(s) => Some(session_claim_lock(&namespace, s).lock_owned().await),
             None => None,
@@ -9783,6 +9817,11 @@ pub async fn handle_task_update(
 
     if let Err(e) = save_task(&store, &namespace, &id, vector, task.payload.clone()).await {
         return e;
+    }
+    let holder = claim::holding_session(task.payload.metadata.get("task"));
+    if let Some(s) = claimant.filter(|s| holder.as_deref() == Some(*s)) {
+        _claim_guard =
+            revive_with_claim(&store, &namespace, &id, s, &rows, claim_now, _claim_guard).await;
     }
     // A release keeps the lock until the tree is released too.
     if released_from.is_none() {
@@ -37950,7 +37989,7 @@ exit 0
     }
 
     /// A session claims only within the task tree it is working on.
-    mod one_tree_per_session {
+    pub(in crate::task) mod one_tree_per_session {
         use super::*;
 
         async fn task(store: &Arc<dyn VectorStore>, title: &str, extra: Value) -> String {
@@ -37993,10 +38032,10 @@ exit 0
 
         /// Writes the daemon's config file for this test. The limit is on
         /// again when the guard is dropped.
-        struct LimitConfig(tempfile::TempDir);
+        pub(in crate::task) struct LimitConfig(tempfile::TempDir);
 
         impl LimitConfig {
-            fn new(config: &str) -> Self {
+            pub(in crate::task) fn new(config: &str) -> Self {
                 let dir = tempfile::tempdir().unwrap();
                 CLAIM_LIMIT_CONFIG
                     .with(|path| *path.borrow_mut() = Some(dir.path().join("config.json")));
@@ -38016,7 +38055,7 @@ exit 0
             }
         }
 
-        const LIMIT_OFF: &str = r#"{"coordination":{"one_task_tree":false}}"#;
+        pub(in crate::task) const LIMIT_OFF: &str = r#"{"coordination":{"one_task_tree":false}}"#;
 
         /// Two unrelated tasks `session` holds from before the limit.
         async fn two_old_trees(store: &Arc<dyn VectorStore>, session: &str) -> (String, String) {
@@ -38684,6 +38723,44 @@ exit 0
             let reply = accepted(&update_with(&store, &focus, open).await);
             assert_eq!(reply["status"], "open", "{reply}");
             assert_eq!(reply["still_held_note"], UNLISTED_NOTE, "{reply}");
+        }
+
+        /// A resumed session starts with a subtask it held, or with a new
+        /// one, by either tool. Its parent comes back with it.
+        #[tokio::test]
+        async fn a_resumed_session_that_starts_below_its_parent_holds_the_parent_again() {
+            for (held_before, by_update) in [(true, false), (false, false), (false, true)] {
+                let store = store_with_namespace("MyProj").await;
+                let (focus, below) = held_tree(&store, "ses_a").await;
+                let fresh = task(&store, "new subtask", json!({ "parent_id": focus })).await;
+                for id in below.iter().chain([&focus]) {
+                    edit_task(&store, id, |t| {
+                        let mut held = claim::read_claim(t).unwrap();
+                        let reason = claim::EndReason::SessionEnded;
+                        claim::end_claim(&mut held, reason, &machine::timestamp(), None, None);
+                        claim::write_claim(t.as_object_mut().unwrap(), &held, None);
+                    })
+                    .await;
+                }
+                let first = if held_before {
+                    below.first().unwrap()
+                } else {
+                    &fresh
+                };
+                let reply = if by_update {
+                    start(&store, first, "ses_a").await
+                } else {
+                    claim_as(&store, first, "ses_a").await
+                };
+                accepted(&reply);
+                for id in below.iter().chain([&focus, first]) {
+                    let task = stored_task(&store, id).await;
+                    let holder = claim::holding_session(Some(&task));
+                    assert_eq!(holder.as_deref(), Some("ses_a"), "{task}");
+                }
+                let again = accepted(&claim_as(&store, &focus, "ses_a").await);
+                assert_eq!(again["note"], "already claimed by this session", "{again}");
+            }
         }
 
         #[tokio::test]

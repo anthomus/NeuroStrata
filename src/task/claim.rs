@@ -325,6 +325,15 @@ pub fn revive_due(claim: &Claim, now: i64) -> bool {
     })
 }
 
+/// Whether `session`'s own next call may bring `claim` back: its end closed
+/// the claim, recently enough ([`revive_due`]).
+pub fn may_revive(claim: &Claim, session: &str, now: i64) -> bool {
+    !claim.legacy
+        && claim.holder.session_id == session
+        && state(claim, None, now) == KernelClaimState::EndedByHolderSession
+        && revive_due(claim, now)
+}
+
 /// Whether `session` names a session: absent, empty and `"unknown"` do not,
 /// and such a caller keeps main's code path.
 pub fn is_session(session: Option<&str>) -> bool {

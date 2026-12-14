@@ -4,11 +4,11 @@
 //! (snapshot, guard, lookup credit, receipts) asks [`active_task_for`], so they
 //! cannot disagree. A call without a session keeps each caller's own code.
 
-use crate::formal_kernel::KernelClaimState;
 use crate::task::claim::{self, Claim};
 use crate::task::gate;
+use crate::task::machine::Status;
+use crate::task::tree::TaskTree;
 use crate::traits::{SearchResult, VectorStore};
-use serde_json::Value;
 use std::sync::Arc;
 
 /// A call that names its session. Built only when the session id is present.
@@ -138,41 +138,66 @@ pub fn accepts_named(
         || active_task_for(rows, caller, &is_active).is_some_and(|row| row.id == named_id)
 }
 
-/// Whether a call by `caller` should renew its claim on `row`: the claim is
-/// its session's, and either `seen_at` is due ([`claim::SEEN_AT_REFRESH_SECS`])
-/// or the session's own end closed it recently enough to revive
+/// Whether a call by `caller`, which works on `row`, has a claim to renew:
+/// its session holds `row`, and `seen_at` is due ([`claim::seen_at_due`]) on
+/// it or on another task the session holds, which may be above it; or the
+/// session's own end closed the claim on `row` recently enough to revive
 /// ([`claim::revive_due`]). `allow_revive` is false on read paths (#672
 /// PR #631 P2-6): a read must not resurrect a claim a successor start may be
 /// about to take over. Lets a decider skip the locked write on almost every
 /// call.
-pub fn renewal_due(row: &SearchResult, caller: &Caller<'_>, now: i64, allow_revive: bool) -> bool {
-    let Some(c) = claim_of(row).filter(|c| !c.legacy && c.holder.session_id == caller.session_id)
-    else {
+pub fn renewal_due(
+    rows: &[SearchResult],
+    row: &SearchResult,
+    caller: &Caller<'_>,
+    now: i64,
+    allow_revive: bool,
+) -> bool {
+    let session = caller.session_id;
+    let Some(c) = claim_of(row).filter(|c| !c.legacy && c.holder.session_id == session) else {
         return false;
     };
     match &c.ended {
-        None => claim::seen_at_due(&c, now),
+        None => rows.iter().any(|r| lease_due(r, session, now)),
         Some(_) => allow_revive && claim::revive_due(&c, now),
     }
 }
 
+/// Whether `session` holds `row` and its `seen_at` is due.
+fn lease_due(row: &SearchResult, session: &str, now: i64) -> bool {
+    claim::held_by(row, session)
+        && gate::task_status(row) == Status::InProgress
+        && claim_of(row)
+            .is_some_and(|c| !c.legacy && c.ended.is_none() && claim::seen_at_due(&c, now))
+}
+
 /// The holder's own call keeps its lease: renews `seen_at` at most once per
-/// [`claim::SEEN_AT_REFRESH_SECS`], and revives a claim its own session's
-/// end closed (the kernel's `ReviveOwnEnded`) unless another session has
-/// claimed the task since. Every decider that resolved a task for a caller
-/// with a session calls this. Returns whether the row was written.
+/// [`claim::SEEN_AT_REFRESH_SECS`], on `task_id` and on the tasks above it
+/// that the session holds, so that nobody can take a parent as stale while
+/// work on its subtask goes on. A claim its own session's end closed is
+/// revived (the kernel's `ReviveOwnEnded`) with its tree ([`revive_tree`]),
+/// unless another session has claimed the task since. Every decider that
+/// resolved a task for a caller with a session calls this. Returns whether a
+/// row was written. The caller holds no session lock and no `claim_lock`.
+///
+/// `rows` is the namespace's task rows, replaced ones included: a subtask can
+/// name its parent by the id the parent had before.
 ///
 /// `folder` binds the renewal to the claim's recorded folder (#672 PR #631
 /// P2-9): naming another session's id from a different folder must not pin
 /// or revive its claim there; `scope_of`'s worktree is the claim's folder,
-/// and a claim with none recorded (or a call with no folder) is unbound.
+/// and a claim with none recorded (or a call with no folder) is unbound. It
+/// is checked on `task_id` only: a parent may be claimed in another worktree
+/// than its subtask.
 /// `allow_revive` is false on read paths (P2-6): reviving is a working
 /// call's act, and a read must not resurrect a claim a successor start may
 /// be about to take over. Revival is also time-bounded
 /// ([`claim::revive_due`], P3-1).
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn renew_seen_at(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
+    rows: &[SearchResult],
     task_id: &str,
     caller_session: &str,
     now: i64,
@@ -182,28 +207,15 @@ pub(crate) async fn renew_seen_at(
     if !claim::is_session(Some(caller_session)) {
         return false;
     }
-    let lock = super::claim_lock(task_id);
-    let _guard = lock.lock().await;
-    let Ok((mut task, vector)) = super::load_task(store, namespace, task_id).await else {
+    let Some(row) = rows.iter().find(|r| r.id == task_id) else {
         return false;
     };
-    if task.status() != super::machine::Status::InProgress {
-        return false;
-    }
-    let value = task
-        .payload
-        .metadata
-        .get("task")
-        .cloned()
-        .unwrap_or(Value::Null);
-    let Some(mut c) = claim::read_claim(&value) else {
+    let Some(c) = claim_of(row).filter(|c| !c.legacy && c.holder.session_id == caller_session)
+    else {
         return false;
     };
-    if c.legacy || c.holder.session_id != caller_session {
-        return false;
-    }
     if let Some(folder) = folder.filter(|f| !f.is_empty()) {
-        let (_, recorded) = claim::scope_of(Some(&value));
+        let (_, recorded) = claim::scope_of(row.payload.metadata.get("task"));
         let foreign = recorded
             .filter(|w| !w.is_empty())
             .is_some_and(|w| !crate::paths::same_location(&w, folder));
@@ -211,33 +223,136 @@ pub(crate) async fn renew_seen_at(
             return false;
         }
     }
+    if c.ended.is_some() {
+        if !allow_revive || returning(rows, task_id, caller_session, now).is_empty() {
+            return false;
+        }
+        // A claim in progress can hold this lock for seconds, and a lookup
+        // must not wait for it: the session's next call revives instead.
+        let lock = super::session_claim_lock(namespace, caller_session);
+        let Ok(_session_guard) = lock.try_lock() else {
+            return false;
+        };
+        // Listed again under the lock: the session may have claimed another
+        // task since the caller's rows were read.
+        let Ok(rows) = super::task_rows(store, namespace).await else {
+            return false;
+        };
+        return revive_tree(store, namespace, task_id, caller_session, &rows, now).await;
+    }
+    let mut due: Vec<&str> = Vec::new();
+    if lease_due(row, caller_session, now) {
+        due.push(task_id);
+    }
+    let above = |r: &SearchResult| r.id != task_id && lease_due(r, caller_session, now);
+    if rows.iter().any(above) {
+        let held = TaskTree::new(rows, now).held_above(caller_session, task_id);
+        due.extend(held.into_iter().filter(|r| above(r)).map(|r| r.id.as_str()));
+    }
+    let mut wrote = false;
+    for id in due {
+        match renew_claim(store, namespace, id, caller_session, now, false).await {
+            Ok(renewed) => wrote |= renewed,
+            Err(e) => tracing::warn!("renewing the claim on {id} failed: {e}"),
+        }
+    }
+    wrote
+}
+
+/// The claims [`revive_tree`] brings back, the topmost first.
+pub(super) fn returning<'a>(
+    rows: &'a [SearchResult],
+    task_id: &str,
+    session: &str,
+    now: i64,
+) -> Vec<&'a SearchResult> {
+    TaskTree::new(rows, now).ended_around(session, task_id, super::one_task_tree())
+}
+
+/// Brings back the claims `session`'s own end closed around `task_id`, which
+/// it works on again: the topmost one whose tree has the task, then those in
+/// that tree. None of them when the session works on another tree by now, and
+/// none that another session has claimed since. Returns whether a row was
+/// written. The caller holds `session`'s lock, under which it listed `rows`,
+/// and no `claim_lock`.
+pub(crate) async fn revive_tree(
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+    task_id: &str,
+    session: &str,
+    rows: &[SearchResult],
+    now: i64,
+) -> bool {
+    let mut wrote = false;
+    for (nth, row) in returning(rows, task_id, session, now).iter().enumerate() {
+        match renew_claim(store, namespace, &row.id, session, now, true).await {
+            Ok(revived) => wrote |= revived,
+            Err(e) => {
+                tracing::warn!("reviving the claim on {} failed: {e}", row.id);
+                // Without it, a claim below would become the focus and keep
+                // the session from taking this one back.
+                if nth == 0 {
+                    return false;
+                }
+            }
+        }
+    }
+    wrote
+}
+
+/// One locked write of `session`'s claim on `task_id`: with `revive`, brings
+/// back a claim its own end closed, else renews `seen_at` on a live one.
+/// False when the row, read again under its lock, does not need it (any more).
+async fn renew_claim(
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+    task_id: &str,
+    session: &str,
+    now: i64,
+    revive: bool,
+) -> Result<bool, String> {
+    let lock = super::claim_lock(task_id);
+    let _guard = lock.lock().await;
+    let (mut task, vector) = super::load_task(store, namespace, task_id).await?;
+    if task.status() != Status::InProgress {
+        return Ok(false);
+    }
+    let held = task
+        .payload
+        .metadata
+        .get("task")
+        .and_then(claim::read_claim);
+    let Some(mut c) = held.filter(|c| !c.legacy && c.holder.session_id == session) else {
+        return Ok(false);
+    };
     let at = chrono::DateTime::from_timestamp(now, 0)
         .map(|t| t.format("%Y-%m-%dT%H:%M:%SZ").to_string())
         .unwrap_or_else(super::machine::timestamp);
-    match claim::state(&c, claim::updated_at_of(Some(&value), now), now) {
-        KernelClaimState::EndedByHolderSession if allow_revive && claim::revive_due(&c, now) => {
-            claim::revive(&mut c, &at)
+    if revive {
+        if !claim::may_revive(&c, session, now) {
+            return Ok(false);
         }
-        KernelClaimState::Live | KernelClaimState::Stale
-            if c.ended.is_none() && claim::seen_at_due(&c, now) =>
-        {
-            c.seen_at = Some(at)
+        claim::revive(&mut c, &at);
+    } else {
+        if c.ended.is_some() || !claim::seen_at_due(&c, now) {
+            return Ok(false);
         }
-        _ => return false,
+        c.seen_at = Some(at);
     }
     claim::write_claim(super::task_obj_mut(&mut task.payload), &c, None);
-    if let Err(e) = super::save_task(store, namespace, task_id, vector, task.payload).await {
-        tracing::warn!("renewing the claim on {task_id} failed: {e}");
-        return false;
-    }
-    true
+    super::save_task(store, namespace, task_id, vector, task.payload).await?;
+    Ok(true)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::traits::MemoryPayload;
-    use serde_json::json;
+    use crate::formal_kernel::KernelClaimState;
+    use crate::guard::testkit::StubEmbedder;
+    use crate::task::tests::one_tree_per_session::{LimitConfig, LIMIT_OFF};
+    use crate::task::{handle_task_claim, handle_task_update, session_claim_lock, task_rows};
+    use crate::traits::{Embedder, MemoryPayload};
+    use serde_json::{json, Value};
 
     const FOLDER: &str = "/repo/one";
 
@@ -512,31 +627,59 @@ mod tests {
         assert_eq!(resolve_as(&rows, "ses-a", None), Some("task-d"));
     }
 
-    async fn renew_store(seen_at: &str, ended: bool) -> (Arc<dyn VectorStore>, &'static str) {
-        use crate::traits::Embedder;
-        let ns = "RenewNs";
+    /// A namespace of its own for each test: a lookup gives up when its
+    /// session's lock is taken, and the tests share the session ids.
+    fn own_ns() -> &'static str {
+        Box::leak(format!("RenewNs{}", uuid::Uuid::new_v4().simple()).into_boxed_str())
+    }
+
+    async fn store_of(ns: &str, rows: Vec<SearchResult>) -> Arc<dyn VectorStore> {
         let dir = std::env::temp_dir().join(format!("ns-renew-{}", uuid::Uuid::new_v4()));
         let store: Arc<dyn VectorStore> = Arc::new(
             crate::store::ladybug::LadybugStore::for_testing(&dir, 4).expect("open temp database"),
         );
         store.init("global").await.unwrap();
         store.init(ns).await.unwrap();
+        for row in rows {
+            let vector = StubEmbedder.embed(&row.id).await.unwrap();
+            store
+                .upsert(ns, &row.id, vector, row.payload)
+                .await
+                .unwrap();
+        }
+        store
+    }
+
+    /// `row` with its claim closed by its session's own end.
+    fn session_ended(mut row: SearchResult, at: &str) -> SearchResult {
+        let mut c = claim_of(&row).unwrap();
+        claim::end_claim(&mut c, claim::EndReason::SessionEnded, at, None, None);
+        let obj = row.payload.metadata["task"].as_object_mut().unwrap();
+        claim::write_claim(obj, &c, None);
+        row
+    }
+
+    async fn renew_store(seen_at: &str, ended: bool) -> (Arc<dyn VectorStore>, &'static str) {
         let mut row = claimed("task-r", "ses-a", None, seen_at);
         if ended {
-            let obj = row.payload.metadata["task"].as_object_mut().unwrap();
-            let mut c = claim::read_claim(&Value::Object(obj.clone())).unwrap();
-            claim::end_claim(&mut c, claim::EndReason::SessionEnded, seen_at, None, None);
-            claim::write_claim(obj, &c, None);
+            row = session_ended(row, seen_at);
         }
-        let vector = crate::guard::testkit::StubEmbedder
-            .embed("task-r")
-            .await
-            .unwrap();
-        store
-            .upsert(ns, "task-r", vector, row.payload)
-            .await
-            .unwrap();
-        (store, ns)
+        let ns = own_ns();
+        (store_of(ns, vec![row]).await, ns)
+    }
+
+    /// [`renew_seen_at`] with the rows as they are stored now.
+    async fn renew(
+        store: &Arc<dyn VectorStore>,
+        ns: &str,
+        id: &str,
+        session: &str,
+        now: i64,
+        folder: Option<&str>,
+        allow_revive: bool,
+    ) -> bool {
+        let rows = task_rows(store, ns).await.unwrap();
+        renew_seen_at(store, ns, &rows, id, session, now, folder, allow_revive).await
     }
 
     async fn stored_claim(store: &Arc<dyn VectorStore>, ns: &str) -> Claim {
@@ -555,15 +698,15 @@ mod tests {
     async fn seen_at_renews_at_most_every_five_minutes() {
         let now = 1_800_000_000;
         let (store, ns) = renew_store(&iso(now - 100), false).await;
-        assert!(!renew_seen_at(&store, ns, "task-r", "ses-a", now, None, true).await);
+        assert!(!renew(&store, ns, "task-r", "ses-a", now, None, true).await);
         assert_eq!(stored_claim(&store, ns).await.seen_at, Some(iso(now - 100)));
 
         let (store, ns) = renew_store(&iso(now - claim::SEEN_AT_REFRESH_SECS), false).await;
         assert!(
-            !renew_seen_at(&store, ns, "task-r", "ses-b", now, None, true).await,
+            !renew(&store, ns, "task-r", "ses-b", now, None, true).await,
             "another session"
         );
-        assert!(renew_seen_at(&store, ns, "task-r", "ses-a", now, None, true).await);
+        assert!(renew(&store, ns, "task-r", "ses-a", now, None, true).await);
         assert_eq!(stored_claim(&store, ns).await.seen_at, Some(iso(now)));
     }
 
@@ -578,7 +721,7 @@ mod tests {
         let now = 1_800_000_000;
         let (store, ns) = renew_store(&iso(now + 7200), false).await;
         assert!(
-            renew_seen_at(&store, ns, "task-r", "ses-a", now, None, true).await,
+            renew(&store, ns, "task-r", "ses-a", now, None, true).await,
             "the holder's call repairs the future stamp"
         );
         let repaired = stored_claim(&store, ns).await;
@@ -599,7 +742,7 @@ mod tests {
 
         let (store, ns) = renew_store(&iso(now + 7200), true).await;
         assert!(
-            !renew_seen_at(&store, ns, "task-r", "ses-a", now, None, true).await,
+            !renew(&store, ns, "task-r", "ses-a", now, None, true).await,
             "a future-dated end is not revived by a renewal call"
         );
         assert!(
@@ -612,9 +755,9 @@ mod tests {
     async fn a_call_from_the_holder_revives_its_ended_claim() {
         let now = 1_800_000_000;
         let (store, ns) = renew_store(&iso(now - 30), true).await;
-        assert!(!renew_seen_at(&store, ns, "task-r", "ses-b", now, None, true).await);
+        assert!(!renew(&store, ns, "task-r", "ses-b", now, None, true).await);
         assert!(stored_claim(&store, ns).await.ended.is_some());
-        assert!(renew_seen_at(&store, ns, "task-r", "ses-a", now, None, true).await);
+        assert!(renew(&store, ns, "task-r", "ses-a", now, None, true).await);
         let c = stored_claim(&store, ns).await;
         assert!(c.ended.is_none(), "revived");
         assert_eq!(c.seen_at, Some(iso(now)));
@@ -628,7 +771,7 @@ mod tests {
         let now = 1_800_000_000;
         let (store, ns) = renew_store(&iso(now - 30), true).await;
         assert!(
-            !renew_seen_at(&store, ns, "task-r", "ses-a", now, None, false).await,
+            !renew(&store, ns, "task-r", "ses-a", now, None, false).await,
             "a read path must not revive"
         );
         assert!(stored_claim(&store, ns).await.ended.is_some());
@@ -636,7 +779,7 @@ mod tests {
         let old_end = iso(now - claim::REVIVE_MAX_AGE_SECS - 1);
         let (store, ns) = renew_store(&old_end, true).await;
         assert!(
-            !renew_seen_at(&store, ns, "task-r", "ses-a", now, None, true).await,
+            !renew(&store, ns, "task-r", "ses-a", now, None, true).await,
             "an end older than the bound does not revive"
         );
         assert!(stored_claim(&store, ns).await.ended.is_some());
@@ -650,18 +793,18 @@ mod tests {
         let seen = iso(now - claim::SEEN_AT_REFRESH_SECS);
         let (store, ns) = renew_store(&seen, false).await;
         assert!(
-            !renew_seen_at(&store, ns, "task-r", "ses-a", now, Some("/repo/two"), true).await,
+            !renew(&store, ns, "task-r", "ses-a", now, Some("/repo/two"), true).await,
             "a foreign folder does not renew"
         );
         assert_eq!(stored_claim(&store, ns).await.seen_at, Some(seen.clone()));
         assert!(
-            renew_seen_at(&store, ns, "task-r", "ses-a", now, Some(FOLDER), true).await,
+            renew(&store, ns, "task-r", "ses-a", now, Some(FOLDER), true).await,
             "the claim's own folder renews"
         );
 
         let (store, ns) = renew_store(&iso(now - 30), true).await;
         assert!(
-            !renew_seen_at(&store, ns, "task-r", "ses-a", now, Some("/repo/two"), true).await,
+            !renew(&store, ns, "task-r", "ses-a", now, Some("/repo/two"), true).await,
             "a foreign folder does not revive"
         );
         assert!(stored_claim(&store, ns).await.ended.is_some());
@@ -686,5 +829,232 @@ mod tests {
         assert_eq!(resolve_as(&rows, "ses-new", None), Some("task-old"));
         let rows = vec![claimed("task-live", "ses-a", None, "2026-01-01T00:00:00Z")];
         assert_eq!(resolve_as(&rows, "ses-new", None), None);
+    }
+
+    fn below(mut row: SearchResult, parent: &str) -> SearchResult {
+        row.payload.metadata["contained_by"] = json!([parent]);
+        row
+    }
+
+    fn open(id: &str) -> SearchResult {
+        let mut row = task(id, None, "", "2026-01-01T00:00:00Z");
+        row.payload.metadata["task"]["status"] = json!("open");
+        row
+    }
+
+    async fn tree_claim(store: &Arc<dyn VectorStore>, ns: &str, id: &str) -> Claim {
+        let (_, p) = store.get(ns, id).await.unwrap().unwrap();
+        claim::read_claim(&p.metadata["task"]).unwrap()
+    }
+
+    /// The tasks `session` holds by the stored rows, and its focuses.
+    async fn held(
+        store: &Arc<dyn VectorStore>,
+        ns: &str,
+        session: &str,
+        now: i64,
+    ) -> (Vec<String>, Vec<String>) {
+        let rows = task_rows(store, ns).await.unwrap();
+        let tree = TaskTree::new(&rows, now);
+        let ids = |rows: Vec<&SearchResult>| {
+            let mut ids: Vec<String> = rows.iter().map(|r| r.id.clone()).collect();
+            ids.sort();
+            ids
+        };
+        (ids(tree.tasks_held_by(session)), ids(tree.focuses(session)))
+    }
+
+    async fn claim_task(store: &Arc<dyn VectorStore>, ns: &str, id: &str, session: &str) -> String {
+        let args = json!({ "namespace": ns, "id": id, "session_id": session });
+        handle_task_claim(args, store.clone()).await
+    }
+
+    /// `t-a`, `t-b` below it and `t-c` below that, claimed in this order by
+    /// ses-a, whose end closed all three half a minute ago.
+    fn ended_tree(now: i64) -> Vec<SearchResult> {
+        let taken = |id: &str, agent, ago: i64| {
+            session_ended(claimed(id, "ses-a", agent, &iso(now - ago)), &iso(now - 30))
+        };
+        vec![
+            taken("t-a", None, 300),
+            below(taken("t-b", None, 200), "t-a"),
+            below(taken("t-c", Some("agent-1"), 100), "t-b"),
+        ]
+    }
+
+    #[tokio::test]
+    async fn work_on_a_subtask_keeps_its_parent_fresh() {
+        let now = chrono::Utc::now().timestamp();
+        let old = iso(now - 61 * 60);
+        let rows = vec![
+            claimed("t-a", "ses-a", None, &old),
+            below(open("t-b"), "t-a"),
+            below(claimed("t-c", "ses-a", None, &iso(now - 10)), "t-b"),
+            claimed("t-x", "ses-a", None, &old),
+        ];
+        let ns = own_ns();
+        let store = store_of(ns, rows).await;
+        let caller = Caller {
+            session_id: "ses-a",
+            folder: Some(FOLDER),
+            agent_id: None,
+        };
+        let rows = task_rows(&store, ns).await.unwrap();
+        let row = active_task_for(&rows, &caller, in_progress).unwrap();
+        assert_eq!(row.id, "t-c");
+        assert!(renewal_due(&rows, row, &caller, now, true));
+        let before = tree_claim(&store, ns, "t-c").await;
+        assert!(renew(&store, ns, "t-c", "ses-a", now, Some(FOLDER), true).await);
+
+        let parent = tree_claim(&store, ns, "t-a").await;
+        assert_eq!(parent.seen_at, Some(iso(now)));
+        assert_eq!(parent.claimed_at, Some(old.clone()));
+        assert_eq!(parent.last_claimed_at, None, "not a claim made again");
+        assert_eq!(tree_claim(&store, ns, "t-c").await, before, "was fresh");
+        let other = tree_claim(&store, ns, "t-x").await;
+        assert_eq!(other.seen_at, Some(old), "not above the subtask");
+        assert!(
+            !renew(&store, ns, "t-c", "ses-a", now + 60, None, true).await,
+            "the parent is renewed as seldom as any task"
+        );
+
+        let refused = claim_task(&store, ns, "t-a", "ses-b").await;
+        assert!(refused.contains("that claim is live"), "{refused}");
+        let release = json!({ "namespace": ns, "id": "t-a", "session_id": "ses-b",
+                              "status": "open" });
+        let refused = handle_task_update(release, Arc::new(StubEmbedder), store.clone()).await;
+        assert!(refused.contains("only the holder's session"), "{refused}");
+        assert_eq!(
+            held(&store, ns, "ses-a", now).await.0,
+            ["t-a", "t-c", "t-x"]
+        );
+    }
+
+    /// With every claim fresh, a lookup finds nothing to do before it reaches
+    /// the store.
+    #[test]
+    fn a_fresh_tree_has_no_renewal_due() {
+        let now = 1_800_000_000;
+        let rows = vec![
+            claimed("t-a", "ses-a", None, &iso(now - 100)),
+            below(claimed("t-b", "ses-a", None, &iso(now - 50)), "t-a"),
+        ];
+        let caller = Caller {
+            session_id: "ses-a",
+            folder: Some(FOLDER),
+            agent_id: None,
+        };
+        assert!(!renewal_due(&rows, &rows[1], &caller, now, true));
+        assert!(renewal_due(&rows, &rows[1], &caller, now + 200, true));
+    }
+
+    #[tokio::test]
+    async fn a_resumed_session_gets_its_whole_tree_back() {
+        for by_claim in [false, true] {
+            let now = chrono::Utc::now().timestamp();
+            let mut rows = ended_tree(now);
+            rows.push(session_ended(
+                claimed("t-x", "ses-a", None, &iso(now - 400)),
+                &iso(now - 30),
+            ));
+            let ns = own_ns();
+            let store = store_of(ns, rows).await;
+            if by_claim {
+                let reply = claim_task(&store, ns, "t-c", "ses-a").await;
+                assert!(reply.contains("already claimed by this session"), "{reply}");
+            } else {
+                assert!(renew(&store, ns, "t-c", "ses-a", now, Some(FOLDER), true).await);
+            }
+            let (tasks, focuses) = held(&store, ns, "ses-a", now).await;
+            assert_eq!(tasks, ["t-a", "t-b", "t-c"], "by claim: {by_claim}");
+            assert_eq!(focuses, ["t-a"], "by claim: {by_claim}");
+            for (id, ago) in [("t-a", 300), ("t-b", 200)] {
+                let c = tree_claim(&store, ns, id).await;
+                assert!(c.revived_at.is_some(), "a late end must not end it: {id}");
+                assert_eq!(c.claimed_at, Some(iso(now - ago)), "{id}");
+                assert_eq!(c.last_claimed_at, None, "{id}");
+            }
+            let agent = tree_claim(&store, ns, "t-c").await.holder.agent_id;
+            assert_eq!(agent.as_deref(), Some("agent-1"));
+            let parent = claim_task(&store, ns, "t-a", "ses-a").await;
+            assert!(
+                parent.contains("already claimed by this session"),
+                "{parent}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_ended_claim_is_not_revived_beside_another_focus() {
+        let now = 1_800_000_000;
+        let mut rows = ended_tree(now);
+        rows.push(claimed("t-x", "ses-a", None, &iso(now - 10)));
+        let ns = own_ns();
+        let store = store_of(ns, rows).await;
+        let before = tree_claim(&store, ns, "t-c").await;
+        assert!(!renew(&store, ns, "t-c", "ses-a", now, None, true).await);
+        assert_eq!(held(&store, ns, "ses-a", now).await.0, ["t-x"]);
+        assert_eq!(tree_claim(&store, ns, "t-c").await, before);
+
+        let _limit = LimitConfig::new(LIMIT_OFF);
+        assert!(renew(&store, ns, "t-c", "ses-a", now, None, true).await);
+        let all = ["t-a", "t-b", "t-c", "t-x"];
+        assert_eq!(held(&store, ns, "ses-a", now).await.0, all);
+    }
+
+    /// The lookup's rows can be older than a claim the session has made since.
+    #[tokio::test]
+    async fn a_revival_goes_by_the_claims_at_the_time_it_has_the_lock() {
+        let now = 1_800_000_000;
+        let ns = own_ns();
+        let store = store_of(ns, ended_tree(now)).await;
+        let rows = task_rows(&store, ns).await.unwrap();
+        let since = claimed("t-x", "ses-a", None, &iso(now - 1));
+        let vector = StubEmbedder.embed("t-x").await.unwrap();
+        store
+            .upsert(ns, "t-x", vector, since.payload)
+            .await
+            .unwrap();
+        assert!(!renew_seen_at(&store, ns, &rows, "t-c", "ses-a", now, None, true).await);
+        assert_eq!(held(&store, ns, "ses-a", now).await.0, ["t-x"]);
+    }
+
+    #[tokio::test]
+    async fn a_part_of_the_tree_taken_by_another_session_stays_taken() {
+        for (taken, focuses) in [("t-b", vec!["t-a"]), ("t-a", vec!["t-b"])] {
+            let now = 1_800_000_000;
+            let mut rows = ended_tree(now);
+            let row = rows.iter_mut().find(|r| r.id == taken).unwrap();
+            let mut c = claim_of(row).unwrap();
+            let by = claim::Holder {
+                session_id: "ses-b".into(),
+                agent_id: None,
+            };
+            let reason = claim::EndReason::SessionEnded;
+            claim::replace_holder(&mut c, by, &iso(now - 5), reason);
+            let obj = row.payload.metadata["task"].as_object_mut().unwrap();
+            claim::write_claim(obj, &c, None);
+            let ns = own_ns();
+            let store = store_of(ns, rows).await;
+
+            assert!(renew(&store, ns, "t-c", "ses-a", now, None, true).await);
+            assert_eq!(tree_claim(&store, ns, taken).await, c);
+            let (tasks, found) = held(&store, ns, "ses-a", now).await;
+            assert_eq!(tasks.len(), 2, "{tasks:?}");
+            assert_eq!(found, focuses);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_lookup_does_not_wait_for_a_claim_in_progress() {
+        let now = 1_800_000_000;
+        let ns = own_ns();
+        let store = store_of(ns, ended_tree(now)).await;
+        let claiming = session_claim_lock(ns, "ses-a").lock_owned().await;
+        let lookup = renew(&store, ns, "t-c", "ses-a", now, None, true);
+        let waited = std::time::Duration::from_secs(20);
+        assert_eq!(tokio::time::timeout(waited, lookup).await, Ok(false));
+        drop(claiming);
+        assert!(renew(&store, ns, "t-c", "ses-a", now, None, true).await);
     }
 }

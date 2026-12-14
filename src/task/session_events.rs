@@ -12,7 +12,8 @@
 
 use super::claim::{self, EndReason, Holder};
 use super::machine::{annotate, Ctx, Status, Task};
-use super::{claim_lock, gate, load_task, redact_into, save_task, task_obj_mut};
+use super::tree::TaskTree;
+use super::{claim_lock, gate, load_task, redact_into, save_task, task_obj_mut, task_rows};
 use crate::formal_kernel::{handover_allowed, KernelClaimState};
 use crate::traits::{SearchResult, VectorStore};
 use serde_json::{json, Map, Value};
@@ -820,25 +821,23 @@ fn keep_legacy_lease(before: &Task, after: &mut Task) {
     };
 }
 
-/// The namespace's in-progress tasks at `now` (P3-13): the handler's clock,
+/// Whether `row` is a task in progress at `now` (P3-13): the handler's clock,
 /// so retired-row filtering is testable against the injected time.
+fn in_progress(row: &SearchResult, now: i64) -> bool {
+    gate::is_task(row)
+        && !gate::is_retired(&row.payload.metadata, now)
+        && gate::task_status(row) == Status::InProgress
+}
+
+/// The namespace's in-progress tasks at `now`.
 async fn in_progress_tasks(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
     now: i64,
 ) -> Result<Vec<SearchResult>, String> {
-    let rows = store
-        .list(namespace, None, Some("task"))
-        .await
-        .map_err(|e| format!("listing the tasks failed: {e}"))?;
-    Ok(rows
-        .into_iter()
-        .filter(|r| {
-            gate::is_task(r)
-                && !gate::is_retired(&r.payload.metadata, now)
-                && gate::task_status(r) == Status::InProgress
-        })
-        .collect())
+    let mut rows = task_rows(store, namespace).await?;
+    rows.retain(|r| in_progress(r, now));
+    Ok(rows)
 }
 
 /// The task `session` was working on at its event stamped `at`: the one it
@@ -1086,6 +1085,10 @@ fn handover_candidate(task: &Task, old: &str, now: i64) -> Option<claim::Claim> 
 /// The folder is the moved claim's own. Subagents'
 /// claims move first, so the session's own claims carry the latest update,
 /// the order the session file and the resolver both rank by.
+///
+/// Nothing moves when `new` already works on another tree, and the reply says
+/// so: the claims would put it in a second one. Held under both sessions'
+/// locks, so `new` cannot start a tree meanwhile.
 #[allow(clippy::too_many_arguments)]
 async fn hand_over_session(
     store: &Arc<dyn VectorStore>,
@@ -1100,20 +1103,30 @@ async fn hand_over_session(
     let root_str = root.to_string_lossy().into_owned();
     let mut moved = Vec::new();
     let mut elsewhere: Vec<String> = Vec::new();
-    let mut rows = match in_progress_tasks(store, namespace, now).await {
-        Ok(rows) => rows,
+    // In the order of the ids, as every caller that needs several does.
+    let (first, second) = (old.min(new), old.max(new));
+    let _first_guard = super::session_claim_lock(namespace, first)
+        .lock_owned()
+        .await;
+    let _second_guard = super::session_claim_lock(namespace, second)
+        .lock_owned()
+        .await;
+    // The whole list: a task between two claims of one tree can be open.
+    let all = match task_rows(store, namespace).await {
+        Ok(all) => all,
         Err(e) => {
             did.failed.push(e);
             return (moved, elsewhere);
         }
     };
+    let active = || all.iter().filter(|r| in_progress(r, now));
     // P3-15: a claim `old` still live-holds at this start has not ended yet
     // — its end is in flight or has not been reported. Moving nothing and
     // answering ok would lose the handover silently (the plugin discards
     // the start), so the report fails retryably: the queued start replays
     // once the end lands. A stale claim is not retried (it can never move
     // on this end), and neither is one already ended beyond the grace.
-    for row in &rows {
+    for row in active() {
         let task = row_task(row);
         if handover_candidate(&task, old, now).is_none()
             && held_claim(&task, old).is_some_and(|h| {
@@ -1130,7 +1143,24 @@ async fn hand_over_session(
             ));
         }
     }
-    rows.retain(|row| handover_candidate(&row_task(row), old, now).is_some());
+    let mut rows: Vec<&SearchResult> = active()
+        .filter(|row| handover_candidate(&row_task(row), old, now).is_some())
+        .collect();
+    let tree = TaskTree::new(&all, now);
+    let beside = tree
+        .focus_beside(new, old, rows.clone())
+        .filter(|_| super::one_task_tree());
+    if let Some(focus) = beside {
+        did.did.push(json!({
+            "action": "not_handed_over",
+            "task_ids": rows.iter().map(|r| &r.id).collect::<Vec<_>>(),
+            "reason": format!(
+                "the new session already works on '{}' ({}), and these tasks are outside it",
+                focus.payload.content, focus.id
+            ),
+        }));
+        return (moved, elsewhere);
+    }
     rows.sort_by_key(|row| {
         claim::read_claim(&task_value(&row_task(row))).is_some_and(|c| c.holder.agent_id.is_none())
     });
@@ -1280,6 +1310,7 @@ pub(crate) fn handoffs_for(
 mod tests {
     use super::*;
     use crate::guard::testkit::StubEmbedder;
+    use crate::task::tests::one_tree_per_session::{LimitConfig, LIMIT_OFF};
     use crate::traits::{Embedder, MemoryPayload};
     use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -3607,15 +3638,16 @@ mod tests {
     #[tokio::test]
     async fn a_replayed_end_does_not_re_end_a_revived_claim() {
         let f = fixture().await;
-        seed(&f.store, "t-1", ("ses-a", None), &f.root(), NOW).await;
-        send(&f, event("end", "ses-a", &f.root()), NOW + 5).await;
+        seed(&f.store, "t-1", ("ses-replayed", None), &f.root(), NOW).await;
+        send(&f, event("end", "ses-replayed", &f.root()), NOW + 5).await;
         let root = f.root();
         assert!(
             crate::task::resolve::renew_seen_at(
                 &f.store,
                 NS,
+                &task_rows(&f.store, NS).await.unwrap(),
                 "t-1",
-                "ses-a",
+                "ses-replayed",
                 NOW + 30,
                 Some(root.as_str()),
                 true,
@@ -3623,7 +3655,7 @@ mod tests {
             .await,
             "the holder's call revives"
         );
-        let again = send(&f, event("end", "ses-a", &f.root()), NOW + 40).await;
+        let again = send(&f, event("end", "ses-replayed", &f.root()), NOW + 40).await;
         assert_eq!(again["did"], json!([]), "{again}");
         let c = claim_of(&f.store, "t-1").await;
         assert!(c.ended.is_none(), "still live after the replayed end");
@@ -3637,10 +3669,10 @@ mod tests {
     #[tokio::test]
     async fn a_later_timed_end_ends_a_revived_claim_again() {
         let f = fixture().await;
-        seed(&f.store, "t-1", ("ses-a", None), &f.root(), NOW).await;
+        seed(&f.store, "t-1", ("ses-later", None), &f.root(), NOW).await;
         let root = f.root();
         let timed_end = |at: i64| {
-            let mut e = event("end", "ses-a", &root);
+            let mut e = event("end", "ses-later", &root);
             e["occurred_at"] = json!(utc(at));
             e
         };
@@ -3649,8 +3681,9 @@ mod tests {
             crate::task::resolve::renew_seen_at(
                 &f.store,
                 NS,
+                &task_rows(&f.store, NS).await.unwrap(),
                 "t-1",
-                "ses-a",
+                "ses-later",
                 NOW + 30,
                 Some(root.as_str()),
                 true,
@@ -3828,9 +3861,9 @@ mod tests {
     #[tokio::test]
     async fn a_replayed_end_spares_a_revived_claim_that_has_no_handoff() {
         let f = fixture().await;
-        seed(&f.store, "t-1", ("ses-a", None), &f.root(), NOW - 60).await;
-        seed(&f.store, "t-2", ("ses-a", None), &f.root(), NOW).await;
-        let end = report(&f, "end", "ses-a", "Done", NOW + 5);
+        seed(&f.store, "t-1", ("ses-spared", None), &f.root(), NOW - 60).await;
+        seed(&f.store, "t-2", ("ses-spared", None), &f.root(), NOW).await;
+        let end = report(&f, "end", "ses-spared", "Done", NOW + 5);
         send(&f, end.clone(), NOW + 5).await;
         assert_eq!(handoff(&task_of(&f.store, "t-1").await), "");
         let root = f.root();
@@ -3839,8 +3872,9 @@ mod tests {
             crate::task::resolve::renew_seen_at(
                 &f.store,
                 NS,
+                &task_rows(&f.store, NS).await.unwrap(),
                 "t-1",
-                "ses-a",
+                "ses-spared",
                 NOW + 30,
                 folder,
                 true
@@ -3903,6 +3937,175 @@ mod tests {
             assert!(handoff(&task_of(&f.store, "t-2").await).contains("Wrote the parser"));
             assert_eq!(handoff(&task_of(&f.store, "t-1").await), "", "{failed}");
         }
+    }
+
+    /// Puts task `id` below `parents`, and files it open first when no test
+    /// has seeded it.
+    async fn put_below(store: &Arc<dyn VectorStore>, id: &str, parents: &[&str]) {
+        let found = store.get(NS, id).await.unwrap();
+        let (vector, mut payload) = match found {
+            Some(row) => row,
+            None => {
+                seed(store, id, ("nobody", None), "", NOW).await;
+                let (vector, mut payload) = store.get(NS, id).await.unwrap().unwrap();
+                payload.metadata["task"] = json!({ "status": "open", "updated_at": utc(NOW) });
+                (vector, payload)
+            }
+        };
+        payload.metadata["contained_by"] = json!(parents);
+        store.upsert(NS, id, vector, payload).await.unwrap();
+    }
+
+    async fn cut_tree(f: &Fixture) {
+        cut_tree_of(f, "ses-a").await;
+    }
+
+    /// `session` holds `t-a` and, below the open `t-b`, `t-c`. A test that
+    /// revives a claim names a session of its own: a lookup gives up when
+    /// the session's lock is taken, and the tests share the namespace.
+    async fn cut_tree_of(f: &Fixture, session: &str) {
+        seed(&f.store, "t-a", (session, None), &f.root(), NOW - 90).await;
+        seed(&f.store, "t-c", (session, None), &f.root(), NOW - 60).await;
+        put_below(&f.store, "t-b", &["t-a"]).await;
+        put_below(&f.store, "t-c", &["t-b"]).await;
+    }
+
+    fn clear_start(f: &Fixture, at: i64) -> Value {
+        let mut start = event("start", "ses-c", &f.root());
+        start["replaces"] = json!("ses-a");
+        start["reason"] = json!("clear");
+        start["occurred_at"] = json!(utc(at));
+        start
+    }
+
+    async fn assert_held(store: &Arc<dyn VectorStore>, ids: &[&str], session: &str) {
+        for id in ids {
+            let c = claim_of(store, id).await;
+            assert_eq!(c.holder.session_id, session, "{id}");
+            assert!(c.ended.is_none(), "{id}");
+        }
+    }
+
+    fn flaky_on(f: &Fixture, id: &str) -> (Arc<FlakyStore>, Arc<dyn VectorStore>) {
+        let flaky = Arc::new(FlakyStore {
+            inner: f.store.clone(),
+            fail_writes: AtomicBool::new(false),
+            fail_list: AtomicBool::new(false),
+            fail_write_id: std::sync::Mutex::new(Some(id.to_string())),
+        });
+        (flaky.clone(), flaky)
+    }
+
+    /// Also when the new session has already claimed a subtask below the open
+    /// task in the middle: that is the same tree, not another one.
+    #[tokio::test]
+    async fn clear_moves_the_whole_tree() {
+        for claimed_one in [false, true] {
+            let f = fixture().await;
+            cut_tree(&f).await;
+            if claimed_one {
+                seed(&f.store, "t-d", ("ses-c", None), &f.root(), NOW - 1).await;
+                put_below(&f.store, "t-d", &["t-b"]).await;
+            }
+            let between = task_of(&f.store, "t-b").await;
+            send(&f, event("end", "ses-a", &f.root()), NOW).await;
+            let reply = send(&f, clear_start(&f, NOW + 1), NOW + 1).await;
+            assert_eq!(reply["did"].as_array().unwrap().len(), 2, "{reply}");
+            assert_held(&f.store, &["t-a", "t-c"], "ses-c").await;
+            assert_eq!(task_of(&f.store, "t-b").await, between);
+        }
+    }
+
+    #[tokio::test]
+    async fn clear_moves_every_tree_of_a_session_that_held_several() {
+        let f = fixture().await;
+        cut_tree(&f).await;
+        seed(&f.store, "t-x", ("ses-a", None), &f.root(), NOW - 30).await;
+        send(&f, event("end", "ses-a", &f.root()), NOW).await;
+        send(&f, clear_start(&f, NOW + 1), NOW + 1).await;
+        assert_held(&f.store, &["t-a", "t-c", "t-x"], "ses-c").await;
+    }
+
+    #[tokio::test]
+    async fn clear_moves_nothing_to_a_session_that_already_has_its_own_focus() {
+        let f = fixture().await;
+        cut_tree(&f).await;
+        seed(&f.store, "t-own", ("ses-c", None), &f.root(), NOW - 1).await;
+        send(&f, event("end", "ses-a", &f.root()), NOW).await;
+        let before = (
+            task_of(&f.store, "t-a").await,
+            task_of(&f.store, "t-c").await,
+        );
+        let reply = send(&f, clear_start(&f, NOW + 1), NOW + 1).await;
+        assert_eq!(http_status(&reply), 200, "nothing to send again: {reply}");
+        let did = &reply["did"][0];
+        assert_eq!(did["action"], "not_handed_over", "{reply}");
+        let reason = did["reason"].as_str().unwrap();
+        assert!(reason.contains("'title of t-own' (t-own)"), "{reply}");
+        assert!(!reply.to_string().contains("ses-"), "{reply}");
+        let after = (
+            task_of(&f.store, "t-a").await,
+            task_of(&f.store, "t-c").await,
+        );
+        assert_eq!(after, before);
+
+        // Without the limit to one tree, the claims move as before.
+        let _limit = LimitConfig::new(LIMIT_OFF);
+        send(&f, clear_start(&f, NOW + 2), NOW + 2).await;
+        assert_held(&f.store, &["t-a", "t-c", "t-own"], "ses-c").await;
+    }
+
+    /// What the new session got from the old one is not its own focus, also
+    /// when the rest is another tree.
+    #[tokio::test]
+    async fn a_repeated_clear_finishes_a_half_moved_tree() {
+        for failed in ["t-a", "t-x"] {
+            let f = fixture().await;
+            cut_tree(&f).await;
+            seed(&f.store, "t-x", ("ses-a", None), &f.root(), NOW - 30).await;
+            send(&f, event("end", "ses-a", &f.root()), NOW).await;
+            let start = SessionEvent::from_json(&clear_start(&f, NOW + 1));
+            let (flaky, store) = flaky_on(&f, failed);
+            let reply =
+                handle_session_event_at(start.clone(), store.clone(), "admin", NOW + 1).await;
+            assert_eq!(http_status(&reply), 503, "{reply}");
+            assert_held(&f.store, &["t-c"], "ses-c").await;
+            assert_eq!(claim_of(&f.store, failed).await.holder.session_id, "ses-a");
+
+            *flaky.fail_write_id.lock().unwrap() = None;
+            let reply = handle_session_event_at(start, store, "admin", NOW + 5).await;
+            assert_eq!(reply["did"].as_array().unwrap().len(), 1, "{reply}");
+            assert_held(&f.store, &["t-a", "t-c", "t-x"], "ses-c").await;
+        }
+    }
+
+    /// The topmost claim comes back first: a subtask alone would become the
+    /// focus and shut its parent out.
+    #[tokio::test]
+    async fn a_failed_revival_of_the_parent_revives_nothing_and_is_tried_again() {
+        let f = fixture().await;
+        cut_tree_of(&f, "ses-retried").await;
+        send(&f, event("end", "ses-retried", &f.root()), NOW).await;
+        let rows = task_rows(&f.store, NS).await.unwrap();
+        let (flaky, store) = flaky_on(&f, "t-a");
+        let renew = || {
+            let at = NOW + 30;
+            crate::task::resolve::renew_seen_at(
+                &store,
+                NS,
+                &rows,
+                "t-c",
+                "ses-retried",
+                at,
+                None,
+                true,
+            )
+        };
+        assert!(!renew().await);
+        assert!(claim_of(&f.store, "t-c").await.ended.is_some());
+        *flaky.fail_write_id.lock().unwrap() = None;
+        assert!(renew().await);
+        assert_held(&f.store, &["t-a", "t-c"], "ses-retried").await;
     }
 
     /// P3-15: a start that races the predecessor's in-flight end applies
