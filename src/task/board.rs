@@ -610,14 +610,19 @@ fn card_html(card: &Card, now: i64) -> String {
 }
 
 fn row_html(card: &Card, now: i64) -> String {
-    let details: String = details(card).iter().map(|d| detail_html(d, now)).collect();
-    let info = if details.is_empty() {
-        details
+    // Titles of other tasks can be long, so they get lines of their own.
+    let (names, short): (Vec<_>, Vec<_>) = details(card)
+        .into_iter()
+        .partition(|d| matches!(d, Detail::Names(..)));
+    let html = |list: &[Detail]| -> String { list.iter().map(|d| detail_html(d, now)).collect() };
+    let names = html(&names);
+    let info = if short.is_empty() {
+        String::new()
     } else {
-        format!("<span class=\"info\">{details}</span>")
+        format!("<span class=\"info\">{}</span>", html(&short))
     };
     format!(
-        "<span class=\"title\">{}</span>{info}{}",
+        "<span class=\"title\">{}</span>{names}{info}{}",
         escape(&card.title),
         tag_html(card.priority, &card.id)
     )
@@ -633,7 +638,8 @@ fn detail_html(detail: &Detail, now: i64) -> String {
     match detail {
         Detail::Words(words) => format!("<span>{}</span>", escape(words)),
         Detail::Names(label, names) => {
-            format!("<span>{label}: {}</span>", escape(&names.join("; ")))
+            let names = escape(&names.join("; "));
+            format!("<span class=\"names\">{label}: {names}</span>")
         }
         Detail::Ago(label, at) => format!("<span>{label} {}</span>", time(*at)),
         // The word is there from the start, so that the script can show it
@@ -881,12 +887,18 @@ mod tests {
                 Some("s1"),
                 "Fix review comments",
             ),
-            sub("example-a2", "done", None, "Write the failing test"),
-            sub(
-                "example-a1",
-                "done",
-                None,
-                "Find where the rules are dropped",
+            finished_at(
+                sub("example-a2", "done", None, "Write the failing test"),
+                3600,
+            ),
+            finished_at(
+                sub(
+                    "example-a1",
+                    "done",
+                    None,
+                    "Find where the rules are dropped",
+                ),
+                7200,
             ),
             seen(
                 titled(
@@ -951,7 +963,9 @@ OPEN (2)
   Marking a task blocked releases its claim   example-d
   Handoffs replace each other                 waits for: OpenCode keeps the Golden Rules   example-e
 
-DONE, LAST 7 DAYS (1)
+DONE, LAST 7 DAYS (3)
+  Write the failing test                                         part of: OpenCode keeps the Golden Rules   done 60 min ago   example-a2
+  Find where the rules are dropped                               part of: OpenCode keeps the Golden Rules   done 2 h ago   example-a1
   The session start says which handoff is the latest, and fro…   done 3 days ago   example-f
 ";
         assert_eq!(render_text(&board(&sketch_rows()), local_now()), expected);

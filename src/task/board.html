@@ -27,12 +27,13 @@ h2 { display: inline; margin: 0; font-size: 13px; font-weight: 600; letter-spaci
 p { margin: 0; }
 .quiet { font-size: 13px; color: var(--muted); }
 .section { margin-top: 28px; }
-.section > ul, .section > .quiet { margin-top: 8px; }
+.section > h2 ~ *, .section > ul { margin-top: 8px; }
 ul { margin: 0; padding: 0; list-style: none; }
 .rows > li { border-top: 1px solid var(--line); }
 .row { display: flex; flex-wrap: wrap; align-items: baseline; column-gap: 16px; padding: 8px 0; }
 .title { flex: 1 1 0; min-width: 0; font-weight: 500; overflow-wrap: anywhere; }
-.info { flex: 0 1 auto; max-width: 45%; display: flex; flex-wrap: wrap; justify-content: flex-end; column-gap: 12px; font-size: 13px; color: var(--muted); overflow-wrap: anywhere; }
+.info { flex: none; display: flex; flex-wrap: wrap; column-gap: 12px; font-size: 13px; color: var(--muted); }
+.names { order: 1; flex: 1 0 100%; font-size: 13px; color: var(--muted); overflow-wrap: anywhere; }
 .tag { flex: none; font: 12px/1.5 ui-monospace, Consolas, monospace; color: var(--muted); }
 .stale { font-weight: 600; color: var(--stale); }
 summary { position: relative; cursor: pointer; list-style: none; }
@@ -42,9 +43,9 @@ summary.row::before { top: 16px; }
 details[open] > summary::before { transform: rotate(45deg); }
 summary:focus-visible { outline: 2px solid var(--working); outline-offset: 3px; border-radius: 3px; }
 .sub { padding: 0 0 8px 20px; font-size: 14px; }
-.sub .row { padding: 3px 0; }
+.sub .row { padding: 3px 0 3px 72px; }
 .sub .title { font-weight: 400; }
-.state { flex: 0 0 56px; font-size: 13px; color: var(--muted); }
+.state { flex: 0 0 56px; margin-left: -72px; font-size: 13px; color: var(--muted); }
 .state.working { color: var(--working); font-weight: 600; }
 .state.done { color: var(--done); }
 .ask { margin-bottom: 8px; padding: 10px 12px; border-left: 3px solid var(--ask); background: var(--ask-bg); }
@@ -55,8 +56,8 @@ summary:focus-visible { outline: 2px solid var(--working); outline-offset: 3px; 
   main { padding: 16px 16px 48px; }
   .row { column-gap: 10px; }
   .title { flex-basis: 100%; }
-  .state + .title { flex-basis: calc(100% - 66px); }
-  .info { max-width: 100%; justify-content: flex-start; }
+  .state { flex-basis: 62px; }
+  .names { order: 0; }
 }
 </style>
 </head>
