@@ -69,6 +69,16 @@ impl<'a> TaskTree<'a> {
         self.replaced_by.get(id).copied().unwrap_or(id)
     }
 
+    /// The direct subtasks of `id`, in row order.
+    pub(crate) fn subtasks(&self, id: &str) -> Vec<&'a SearchResult> {
+        self.subtasks
+            .get(self.current(id))
+            .into_iter()
+            .flatten()
+            .filter_map(|id| self.by_id.get(id).copied())
+            .collect()
+    }
+
     /// `root` and every task below it, nearest first, each one once. With
     /// `blockers`, also the tasks that block one of those, and theirs.
     fn walk<'s>(&'s self, root: &'s str, blockers: bool) -> Vec<&'s str> {
@@ -487,6 +497,22 @@ mod tests {
             ["B", "C"],
             "a blocker is in the tree but is not a subtask"
         );
+    }
+
+    #[test]
+    fn the_direct_subtasks_come_in_row_order_and_follow_a_replacement() {
+        let rows = [
+            row("B2", &["A"], &[], "open", None),
+            row("B1", &["old"], &[], "done", None),
+            row("C", &["B1"], &[], "open", None),
+            replaced(row("old", &[], &[], "open", None), "A"),
+            row("A", &[], &[], "open", None),
+        ];
+        let tree = TaskTree::new(&rows, NOW);
+        for id in ["A", "old"] {
+            assert_eq!(ids(&tree.subtasks(id)), ["B2", "B1"], "{id}");
+        }
+        assert!(tree.subtasks("C").is_empty());
     }
 
     #[test]

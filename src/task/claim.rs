@@ -534,7 +534,7 @@ pub fn write_claim(task: &mut Map<String, Value>, claim: &Claim, assignee: Optio
 /// (released, completed, stale, taken over) reads as `EndedOther`.
 pub fn state(claim: &Claim, task_updated_at: Option<i64>, now: i64) -> KernelClaimState {
     if claim.legacy {
-        return by_task_update(task_updated_at, now);
+        return live_since(task_updated_at, now);
     }
     if let Some(e) = &claim.ended {
         let own = e.reason == EndReason::SessionEnded
@@ -547,19 +547,34 @@ pub fn state(claim: &Claim, task_updated_at: Option<i64>, now: i64) -> KernelCla
             KernelClaimState::EndedOther
         };
     }
-    match claim
-        .seen_at
-        .as_deref()
-        .and_then(|t| age_of_timestamp(t, now))
-    {
-        // A future stamp reads as age zero for liveness, not as a negative
-        // age that stays under the stale bound forever (above this bound's
-        // worth of future skew it would strand the claim). The holder's
-        // next call repairs the stamp to the daemon clock ([`seen_at_due`]),
-        // after which this clamp ages normally and the claim can go stale.
-        Some(a) if a.max(0) <= STALE_AFTER_SECS => KernelClaimState::Live,
-        _ => KernelClaimState::Stale,
+    live_since(last_sign(Some(claim), task_updated_at), now)
+}
+
+/// The time `liveness` judges by: the holder's last call, or for an older
+/// claim the task's last update.
+pub fn last_sign(claim: Option<&Claim>, task_updated_at: Option<i64>) -> Option<i64> {
+    match claim {
+        Some(c) if !c.legacy => c.seen_at.as_deref().and_then(epoch),
+        _ => task_updated_at,
     }
+}
+
+/// Since when the work has been held without a break: `/clear` hands a claim
+/// on, so the handed-over claims before this one count.
+pub fn held_since(claim: &Claim) -> Option<i64> {
+    let handed_over = claim
+        .history
+        .iter()
+        .rev()
+        .take_while(|past| past.ended.reason == EndReason::HandedOver)
+        .last();
+    let first = handed_over.map_or(&claim.claimed_at, |past| &past.claimed_at);
+    first.as_deref().and_then(epoch)
+}
+
+/// The RFC 3339 stamp `at` in Unix seconds.
+fn epoch(at: &str) -> Option<i64> {
+    age_of_timestamp(at, 0).map(i64::saturating_neg)
 }
 
 /// Liveness of whatever the row holds: [`state`] of its claim, else main's
@@ -568,7 +583,7 @@ pub fn state(claim: &Claim, task_updated_at: Option<i64>, now: i64) -> KernelCla
 pub fn liveness(claim: Option<&Claim>, task_updated_at: Option<i64>, now: i64) -> KernelClaimState {
     match claim {
         Some(c) => state(c, task_updated_at, now),
-        None => by_task_update(task_updated_at, now),
+        None => live_since(task_updated_at, now),
     }
 }
 
@@ -581,9 +596,14 @@ pub fn clock_name(claim: Option<&Claim>) -> &'static str {
     }
 }
 
-fn by_task_update(task_updated_at: Option<i64>, now: i64) -> KernelClaimState {
-    match task_updated_at {
-        Some(u) if now.saturating_sub(u).max(0) <= STALE_AFTER_SECS => KernelClaimState::Live,
+fn live_since(last_sign: Option<i64>, now: i64) -> KernelClaimState {
+    match last_sign {
+        // A future stamp reads as age zero for liveness, not as a negative
+        // age that stays under the stale bound forever (above this bound's
+        // worth of future skew it would strand the claim). The holder's
+        // next call repairs the stamp to the daemon clock ([`seen_at_due`]),
+        // after which this clamp ages normally and the claim can go stale.
+        Some(t) if now.saturating_sub(t).max(0) <= STALE_AFTER_SECS => KernelClaimState::Live,
         _ => KernelClaimState::Stale,
     }
 }
@@ -763,11 +783,7 @@ pub fn revive(claim: &mut Claim, at: &str) {
 /// taken or revived. `event_at` is when the session ended on the client; a
 /// report without it cannot be told from a repeat once the claim was revived.
 pub fn is_replayed_end(claim: &Claim, event_at: Option<i64>) -> bool {
-    let secs = |at: &Option<String>| {
-        at.as_deref()
-            .and_then(|at| age_of_timestamp(at, 0))
-            .map(i64::saturating_neg)
-    };
+    let secs = |at: &Option<String>| at.as_deref().and_then(epoch);
     let revived = secs(&claim.revived_at);
     match event_at {
         Some(t) => {
@@ -1093,6 +1109,30 @@ mod tests {
         assert_eq!(p.ended.reason, EndReason::HandedOver);
         assert_eq!(p.ended.by.as_ref().unwrap().session_id, "B");
         assert_eq!(p.ended.note.as_deref(), Some("pass on"));
+    }
+
+    #[test]
+    fn the_last_sign_is_the_clock_liveness_reads() {
+        let updated = Some(NOW - 60);
+        assert_eq!(last_sign(Some(&claim(500)), updated), Some(NOW - 500));
+        let legacy = read_claim(&json!({"session_id": "S1"})).unwrap();
+        assert_eq!(last_sign(Some(&legacy), updated), updated);
+        assert_eq!(last_sign(None, updated), updated);
+        let mut unseen = claim(500);
+        unseen.seen_at = None;
+        assert_eq!(last_sign(Some(&unseen), updated), None);
+    }
+
+    #[test]
+    fn the_work_is_held_since_before_every_hand_over_in_a_row() {
+        let mut c = claim(5000);
+        replace_holder(&mut c, holder("B"), &ts(4000), EndReason::Stale);
+        assert_eq!(held_since(&c), Some(NOW - 4000), "a takeover is a break");
+        hand_over(&mut c, holder("C"), &ts(3000), "clear".into());
+        hand_over(&mut c, holder("D"), &ts(2000), "clear".into());
+        assert_eq!(held_since(&c), Some(NOW - 4000));
+        c.history[1].claimed_at = None;
+        assert_eq!(held_since(&c), None, "an unknown start stays unknown");
     }
 
     #[test]

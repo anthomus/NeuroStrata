@@ -6,6 +6,7 @@
 //! is guarded by an extraction (Lock 2). See docs/design-task-subsystem.md
 //! sections 1 through 3 and 6 through 8.
 
+mod board;
 pub mod claim;
 pub mod gate;
 pub mod graph_advisories;
@@ -2260,10 +2261,15 @@ fn task_labels(payload: &MemoryPayload) -> Vec<&str> {
         .unwrap_or_default()
 }
 
-/// When a history entry was written: task tools stamp an RFC 3339 string,
-/// the action and scenario task transitions an integer of Unix seconds.
+/// When a history entry was written.
 fn history_entry_time(entry: &Value) -> Option<chrono::DateTime<chrono::Utc>> {
-    match entry.get("at")? {
+    stamp_time(entry.get("at")?)
+}
+
+/// A time stored on a task row: task tools stamp an RFC 3339 string, the
+/// action and scenario task transitions an integer of Unix seconds.
+fn stamp_time(stamp: &Value) -> Option<chrono::DateTime<chrono::Utc>> {
+    match stamp {
         Value::String(s) => chrono::DateTime::parse_from_rfc3339(s)
             .ok()
             .map(|t| t.with_timezone(&chrono::Utc)),

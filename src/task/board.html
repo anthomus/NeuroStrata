@@ -1,0 +1,126 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{title}}: tasks</title>
+<style>
+:root {
+  color-scheme: light dark;
+  --bg: #fbfbfa; --text: #1f2328; --muted: #59636e; --line: #e3e5e8;
+  --ask: #b7791f; --ask-bg: #fff7e6;
+  --working: #1d5fbf; --stale: #b42318; --done: #2f6f45;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #16181b; --text: #e4e6e9; --muted: #9aa2ab; --line: #2c3035;
+    --ask: #d9a441; --ask-bg: #2c2413;
+    --working: #7fb0f5; --stale: #f0857a; --done: #7cc495;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--text); font: 15px/1.5 system-ui, sans-serif; }
+main { max-width: 880px; margin: 0 auto; padding: 24px 24px 64px; }
+h1 { margin: 0; font-size: 20px; font-weight: 600; overflow-wrap: anywhere; }
+h2 { display: inline; margin: 0; font-size: 13px; font-weight: 600; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); }
+p { margin: 0; }
+.quiet { font-size: 13px; color: var(--muted); }
+.section { margin-top: 28px; }
+.section > ul, .section > .quiet { margin-top: 8px; }
+ul { margin: 0; padding: 0; list-style: none; }
+.rows > li { border-top: 1px solid var(--line); }
+.row { display: flex; flex-wrap: wrap; align-items: baseline; column-gap: 16px; padding: 8px 0; }
+.title { flex: 1 1 0; min-width: 0; font-weight: 500; overflow-wrap: anywhere; }
+.info { flex: 0 1 auto; max-width: 45%; display: flex; flex-wrap: wrap; justify-content: flex-end; column-gap: 12px; font-size: 13px; color: var(--muted); overflow-wrap: anywhere; }
+.tag { flex: none; font: 12px/1.5 ui-monospace, Consolas, monospace; color: var(--muted); }
+.stale { font-weight: 600; color: var(--stale); }
+summary { position: relative; cursor: pointer; list-style: none; }
+summary::-webkit-details-marker { display: none; }
+summary::before { content: ""; position: absolute; left: -13px; width: 5px; height: 5px; border: solid var(--muted); border-width: 0 1.5px 1.5px 0; transform: rotate(-45deg); top: 8px; }
+summary.row::before { top: 16px; }
+details[open] > summary::before { transform: rotate(45deg); }
+summary:focus-visible { outline: 2px solid var(--working); outline-offset: 3px; border-radius: 3px; }
+.sub { padding: 0 0 8px 20px; font-size: 14px; }
+.sub .row { padding: 3px 0; }
+.sub .title { font-weight: 400; }
+.state { flex: 0 0 56px; font-size: 13px; color: var(--muted); }
+.state.working { color: var(--working); font-weight: 600; }
+.state.done { color: var(--done); }
+.ask { margin-bottom: 8px; padding: 10px 12px; border-left: 3px solid var(--ask); background: var(--ask-bg); }
+.ask .question { font-weight: 500; overflow-wrap: anywhere; }
+.ask .row { padding: 2px 0 0; }
+.ask .title { font-size: 13px; font-weight: 400; color: var(--muted); }
+@media (max-width: 599px) {
+  main { padding: 16px 16px 48px; }
+  .row { column-gap: 10px; }
+  .title { flex-basis: 100%; }
+  .state + .title { flex-basis: calc(100% - 66px); }
+  .info { max-width: 100%; justify-content: flex-start; }
+}
+</style>
+</head>
+<body data-stale-after="{{stale_after}}">
+<main>
+{{body}}
+</main>
+<script>
+(() => {
+  const key = 'board:' + location.pathname;
+  const folds = () => document.querySelectorAll('details[id]');
+
+  // The same words as `ago` in board.rs, so that a refresh changes only the number.
+  const ago = (seconds) =>
+    seconds < 60 ? 'just now'
+      : seconds < 7200 ? Math.floor(seconds / 60) + ' min ago'
+      : seconds < 172800 ? Math.floor(seconds / 3600) + ' h ago'
+      : Math.floor(seconds / 86400) + ' days ago';
+
+  const refreshTimes = () => {
+    const now = Math.floor(Date.now() / 1000);
+    for (const time of document.querySelectorAll('time[data-kind="ago"]')) {
+      time.textContent = ago(now - Number(time.dataset.at));
+    }
+    const limit = Number(document.body.dataset.staleAfter);
+    for (const held of document.querySelectorAll('.held')) {
+      const time = held.querySelector('time');
+      if (time) held.querySelector('.stale').hidden = now - Number(time.dataset.at) <= limit;
+    }
+  };
+
+  const save = () => {
+    const open = {};
+    for (const fold of folds()) open[fold.id] = fold.open;
+    const active = document.activeElement;
+    const fold = active && active.closest('details[id]');
+    const state = { open, scroll: scrollY, focus: fold && fold.id, ring: !!fold && active.matches(':focus-visible') };
+    try { sessionStorage.setItem(key, JSON.stringify(state)); } catch {}
+  };
+
+  const restore = () => {
+    let state = null;
+    try { state = JSON.parse(sessionStorage.getItem(key)); } catch {}
+    if (!state) return;
+    for (const fold of folds()) {
+      if (fold.id in state.open) fold.open = state.open[fold.id];
+    }
+    const fold = state.focus && document.getElementById(state.focus);
+    if (fold) fold.querySelector('summary').focus({ preventScroll: true, focusVisible: state.ring });
+    scrollTo(0, state.scroll);
+  };
+
+  const reload = () => {
+    if (!document.hidden && getSelection().isCollapsed) location.reload();
+  };
+
+  try { history.scrollRestoration = 'manual'; } catch {}
+  restore();
+  refreshTimes();
+  setInterval(refreshTimes, 30000);
+  setInterval(reload, 10000);
+  addEventListener('pagehide', save);
+  document.addEventListener('visibilitychange', reload);
+})();
+</script>
+</body>
+</html>
