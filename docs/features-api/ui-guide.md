@@ -4,6 +4,8 @@ NeuroStrata provides two complementary visual interfaces for exploring, auditing
 1. **The Embedded Web UI & Tauri Desktop App (`web-ui/` / `src-tauri/`):** An interactive 3D/2D Force Graph, SynapticMesh Inspector, and SPARQL/Digital-Twin console connected directly to the Rust daemon (`http://127.0.0.1:34343`).
 2. **NeuroVault Obsidian Integration — Shipped in v1.19.0:** Bidirectional YAML-LD Markdown note synchronization and Open JSON Canvas spatial topology export are available via the `neurostrata_vault_sync` MCP tool, the `neurostrata-mcp vault-sync` CLI subcommand, and `POST /vault-sync` on the daemon. See [`docs/features-api/ops/obsidian.md`](ops/obsidian.md).
 
+For tasks there is a separate local page, the [task board](#2-task-board).
+
 ---
 
 ## 1. Interactive 3D & 2D SynapticGraph Canvas

@@ -89,8 +89,8 @@ a few things on it are less exact than they look:
 - Without a daemon the page does not update. An open page does not know this;
   `neurostrata-mcp task board` says it.
 - The state of an issue or a pull request is what an agent last reported.
-  Nothing looks it up. A finished task whose pull request was never reported as
-  closed, or as merged and installed, stays under Done.
+  Nothing looks it up. A finished task stays under Done while its pull request
+  is recorded as draft or open, or as merged and not installed.
 - Tasks with restricted access are counted and not shown, because a file cannot
   tell who reads it. Where another task waits for one, the board says "a task
   with restricted access".

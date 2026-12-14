@@ -202,7 +202,7 @@ neurostrata-mcp task board [namespace] [--text]
 The command asks a running daemon and never starts one. Without a daemon it reads the store itself, writes the page once, and says that the page will not update until a daemon runs. When the tasks cannot be read or the page cannot be written, it says why; if there is a page from before, it opens that one and says what time it is from. With the board switched off it names the config file with the switch and opens nothing.
 
 - **Exit `0`:** A page was found to open, also one from before, or the text was printed.
-- **Exit `1`:** There is nothing to show. The reason is on stderr.
+- **Exit `1`:** There is nothing to show, for example because the project has no tasks, or `--text` could not read them. The reason is on stderr.
 
 ### `hooks install`
 
