@@ -33,6 +33,8 @@ pub(crate) enum ListFailure {
     Busy,
     /// Any other store error.
     Other,
+    /// No answer at all, as a statement that outlasts every caller.
+    NeverFinishes,
 }
 
 /// An in-memory `VectorStore` for the guard's tests.
@@ -46,6 +48,8 @@ pub struct MockStore {
     search_fails: Mutex<bool>,
     /// Toggle to make `get` return an error.
     get_fails: Mutex<bool>,
+    /// Toggle to make `get` wait until it is switched off again.
+    get_stalls: std::sync::atomic::AtomicBool,
     /// The listing that fails, how, and how many more times.
     list_failure: Mutex<Option<(String, String, ListFailure, usize)>>,
     /// Track which (namespace, id) pairs have had increment_access_count called.
@@ -81,6 +85,7 @@ impl MockStore {
             rows: Mutex::new(Vec::new()),
             search_fails: Mutex::new(false),
             get_fails: Mutex::new(false),
+            get_stalls: std::sync::atomic::AtomicBool::new(false),
             list_failure: Mutex::new(None),
             incremented_ids: Mutex::new(Vec::new()),
             list_namespaces_calls: AtomicUsize::new(0),
@@ -198,6 +203,12 @@ impl MockStore {
     /// Configure whether `get` should fail, as a store read error would.
     pub(crate) fn set_get_fails(&self, fails: bool) {
         *self.get_fails.lock().expect("mock store lock") = fails;
+    }
+
+    /// Configure whether `get` waits, as behind a stuck statement. Switching
+    /// it off lets the waiting calls go on.
+    pub(crate) fn set_get_stalls(&self, stalls: bool) {
+        self.get_stalls.store(stalls, Ordering::SeqCst);
     }
 }
 
@@ -444,18 +455,26 @@ impl VectorStore for MockStore {
         memory_type: Option<&str>,
     ) -> Result<Vec<SearchResult>> {
         self.list_calls.fetch_add(1, Ordering::SeqCst);
-        if let Some((ns, listed_type, failure, left)) =
-            self.list_failure.lock().expect("mock store lock").as_mut()
-        {
-            if ns == namespace && Some(listed_type.as_str()) == memory_type && *left > 0 {
+        // Taken out of the lock first, which must not be held across a wait.
+        let failure = match self.list_failure.lock().expect("mock store lock").as_mut() {
+            Some((ns, listed_type, failure, left))
+                if ns == namespace && Some(listed_type.as_str()) == memory_type && *left > 0 =>
+            {
                 *left -= 1;
-                return Err(match failure {
-                    ListFailure::Busy => {
-                        crate::store::ladybug::StoreBusy::for_tests("listing rows", false)
-                    }
-                    ListFailure::Other => anyhow::anyhow!("mock list failure"),
-                });
+                Some(*failure)
             }
+            _ => None,
+        };
+        match failure {
+            Some(ListFailure::Busy) => {
+                return Err(crate::store::ladybug::StoreBusy::for_tests(
+                    "listing rows",
+                    false,
+                ))
+            }
+            Some(ListFailure::Other) => return Err(anyhow::anyhow!("mock list failure")),
+            Some(ListFailure::NeverFinishes) => std::future::pending().await,
+            None => {}
         }
         let rows = self.rows.lock().expect("mock store lock");
         Ok(rows
@@ -478,6 +497,9 @@ impl VectorStore for MockStore {
 
     async fn get(&self, namespace: &str, id: &str) -> Result<Option<(Vec<f32>, MemoryPayload)>> {
         self.get_calls.fetch_add(1, Ordering::SeqCst);
+        while self.get_stalls.load(Ordering::SeqCst) {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
         if *self.get_fails.lock().expect("mock store lock") {
             return Err(anyhow::anyhow!("MockStore get configured to fail"));
         }

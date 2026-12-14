@@ -15069,12 +15069,13 @@ async fn handle_guard_validate(
     embedder: Arc<dyn Embedder>,
     bus: Arc<ThalamicBus>,
 ) -> String {
-    let retry = crate::store::ladybug::BusyRetry::start();
+    let retry = crate::guard::validator::guard_check_retry();
     handle_guard_validate_within(arguments, store, embedder, bus, retry).await
 }
 
-/// [`handle_guard_validate`] with `retry` as the one window for every busy
-/// read of the call, the task list and the rules.
+/// [`handle_guard_validate`] with `retry` as the one window and the one time
+/// limit for the store work of the call: the task list, the claim renewal and
+/// the rules.
 async fn handle_guard_validate_within(
     arguments: Value,
     store: Arc<dyn VectorStore>,
@@ -15148,7 +15149,10 @@ async fn handle_guard_validate_within(
                     "trace_id": trace_id,
                     "verdict": {
                         "bucket": "DeterministicReject",
-                        "reasons": [format!("Zero-Action Start check failed: store error: {e}")],
+                        "reasons": [format!(
+                            "Zero-Action Start check failed: store error: {e}{}",
+                            crate::guard::validator::out_of_time_hint(&retry)
+                        )],
                         "constraints": []
                     },
                     "rule_ids_triggered": []
@@ -15256,17 +15260,33 @@ async fn handle_guard_validate_within(
                     folder: caller_worktree,
                     agent_id: None,
                 };
-                if crate::task::resolve::renewal_due(row, &caller, now, true) {
-                    crate::task::resolve::renew_seen_at(
-                        &store,
-                        &namespace,
-                        &row.id,
-                        session_id,
-                        now,
-                        caller_worktree,
-                        true,
-                    )
-                    .await;
+                if !retry.out_of_time()
+                    && crate::task::resolve::renewal_due(row, &caller, now, true)
+                {
+                    // Its own task, because a save has several steps: when
+                    // the time limit ends this wait, the renewal still
+                    // finishes. The rule reads then refuse the action.
+                    let (store, namespace, id) = (store.clone(), namespace.clone(), row.id.clone());
+                    let session_id = session_id.to_string();
+                    let folder = caller_worktree.map(str::to_string);
+                    let renewal = tokio::spawn(async move {
+                        crate::task::resolve::renew_seen_at(
+                            &store,
+                            &namespace,
+                            &id,
+                            &session_id,
+                            now,
+                            folder.as_deref(),
+                            true,
+                        )
+                        .await
+                    });
+                    let renewed = retry
+                        .within("renewing the claim", async { Ok(renewal.await?) })
+                        .await;
+                    if let Err(e) = renewed {
+                        tracing::warn!("claim renewal in the guard check: {e:#}");
+                    }
                 }
             }
             let active_task_id = active_task_row.map(|m| m.id.as_str());
@@ -16646,6 +16666,207 @@ mod tests {
                 "{window:?}: {reply}"
             );
             assert_eq!(reply.contains("busy"), rejected, "{window:?}: {reply}");
+        }
+    }
+
+    /// A store with one blocking rule and a task claimed by `ses_A`, whose
+    /// claim is due for a renewal, plus arguments for an allowed write.
+    async fn mock_guard_store(task_id: &str) -> (Arc<crate::guard::testkit::MockStore>, Value) {
+        let mock = Arc::new(crate::guard::testkit::MockStore::new());
+        let mut rule = payload("never use docker");
+        rule.memory_type = "guard_rule".to_string();
+        rule.metadata = serde_json::json!({
+            "id": "rule-1", "version": 1, "rule_class": "blocking",
+            "trigger_pattern": "docker", "hit_count": 0, "status": "active"
+        });
+        let mut task = payload(task_id);
+        task.memory_type = "task".to_string();
+        task.metadata = serde_json::json!({
+            "task": {
+                "status": "in_progress", "session_id": "ses_A", "worktree": "/wt/a",
+                "claim": {
+                    "holder": { "session_id": "ses_A" },
+                    "worktree": "/wt/a",
+                    "claimed_at": "2026-01-01T00:00:00Z",
+                    "seen_at": "2026-01-01T00:00:00Z"
+                }
+            }
+        });
+        for (id, row) in [("rule-1", rule), (task_id, task)] {
+            mock.upsert("probe", id, vec![0.0; 4], row)
+                .await
+                .expect("seed the row");
+        }
+        let args = serde_json::json!({
+            "namespace": "probe", "action_type": "write", "payload": "/tmp/scratch.txt",
+            "cwd": "/wt/a", "session_id": "ses_A", "worktree": "/wt/a",
+            "mutations_since_note": 0
+        });
+        (mock, args)
+    }
+
+    /// A store call that never finishes is refused at the time limit, with
+    /// the reason, whichever read it is. The outer wait only keeps a check
+    /// without a limit from hanging the test.
+    #[tokio::test]
+    async fn guard_validate_refuses_when_a_read_does_not_finish_in_time() {
+        use crate::guard::testkit::ListFailure;
+        assert!(
+            crate::guard::validator::GUARD_CHECK_LIMIT < std::time::Duration::from_secs(5),
+            "the refusal must arrive before the plugins stop waiting"
+        );
+        for (namespace, memory_type) in [
+            ("probe", "task"),
+            ("probe", "rule"),
+            ("probe", "guard_rule"),
+            ("global", "rule"),
+            ("global", "guard_rule"),
+        ] {
+            let (mock, args) = mock_guard_store("task-slow-read").await;
+            mock.fail_list(namespace, memory_type, ListFailure::NeverFinishes, 1);
+            let retry = crate::store::ladybug::BusyRetry::start()
+                .limited_to(std::time::Duration::from_secs(1));
+            let reply = tokio::time::timeout(
+                std::time::Duration::from_secs(30),
+                handle_guard_validate_within(
+                    args,
+                    mock,
+                    Arc::new(StubEmbedder),
+                    recording_bus().0,
+                    retry,
+                ),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("{namespace} {memory_type}: the check has no limit"));
+            assert_eq!(guard_bucket(&reply), "DeterministicReject", "{reply}");
+            assert!(
+                reply.contains("the store was too slow") && reply.contains("Try again"),
+                "{namespace} {memory_type}: {reply}"
+            );
+        }
+    }
+
+    /// Both entry points of the guard check set the limit themselves.
+    #[tokio::test]
+    async fn every_guard_check_has_the_time_limit() {
+        use crate::guard::testkit::ListFailure;
+        let (mock, args) = mock_guard_store("task-entry").await;
+        mock.fail_list(
+            "probe",
+            "guard_rule",
+            ListFailure::NeverFinishes,
+            usize::MAX,
+        );
+        let validator =
+            crate::guard::GuardValidator::new(mock.clone(), Arc::new(StubEmbedder), "probe").await;
+        let (reply, (verdict, _)) = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            futures::future::join(
+                handle_guard_validate(args, mock, Arc::new(StubEmbedder), recording_bus().0),
+                validator.validate("write", "/tmp/scratch.txt", "/wt/a", false),
+            ),
+        )
+        .await
+        .expect("a guard check has a limit");
+        let limit = format!("{:?} limit", crate::guard::validator::GUARD_CHECK_LIMIT);
+        assert!(reply.contains(&limit), "{reply}");
+        let verdict = serde_json::to_string(&verdict).expect("the verdict is json");
+        assert!(
+            verdict.contains("DeterministicReject") && verdict.contains(&limit),
+            "{verdict}"
+        );
+    }
+
+    /// The limit also covers the two writes of a check. A claim renewal that
+    /// does not finish refuses the action, and still finishes once the store
+    /// answers. A hit count that does not finish is given up, and the reply
+    /// still names the rule that fired.
+    #[tokio::test]
+    async fn guard_validate_does_not_wait_past_the_limit_for_its_own_writes() {
+        for (task_id, session, action, payload, reason) in [
+            (
+                "task-slow-renewal",
+                "ses_A",
+                "write",
+                "/tmp/scratch.txt",
+                "the store was too slow",
+            ),
+            (
+                "task-slow-count",
+                "",
+                "bash",
+                "docker run alpine",
+                "Action violates rule rule-1",
+            ),
+        ] {
+            let (mock, mut args) = mock_guard_store(task_id).await;
+            mock.set_get_stalls(true);
+            args["session_id"] = session.into();
+            args["action_type"] = action.into();
+            args["payload"] = payload.into();
+            let retry = crate::store::ladybug::BusyRetry::start()
+                .limited_to(std::time::Duration::from_secs(1));
+            let reply = tokio::time::timeout(
+                std::time::Duration::from_secs(30),
+                handle_guard_validate_within(
+                    args,
+                    mock.clone(),
+                    Arc::new(StubEmbedder),
+                    recording_bus().0,
+                    retry,
+                ),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("{task_id}: the check has no limit"));
+            assert!(mock.get_calls() > 0, "{task_id}: the write was reached");
+            assert_eq!(guard_bucket(&reply), "DeterministicReject", "{reply}");
+            assert!(reply.contains(reason), "{task_id}: {reply}");
+
+            mock.set_get_stalls(false);
+            if session.is_empty() {
+                continue;
+            }
+            let renewed = async {
+                loop {
+                    let task = mock.metadata_of("probe", task_id).expect("the task row");
+                    if task["task"]["claim"]["seen_at"] != "2026-01-01T00:00:00Z" {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            };
+            tokio::time::timeout(std::time::Duration::from_secs(30), renewed)
+                .await
+                .expect("the renewal finishes after the check gave up waiting");
+        }
+    }
+
+    /// With time left the limit changes nothing: the write is allowed and the
+    /// claim is renewed, as without a limit.
+    #[tokio::test]
+    async fn guard_validate_within_its_limit_is_unchanged() {
+        for limited in [false, true] {
+            let (mock, args) = mock_guard_store("task-in-time").await;
+            let mut retry = crate::store::ladybug::BusyRetry::start();
+            if limited {
+                retry = retry.limited_to(std::time::Duration::from_secs(3600));
+            }
+            let reply = handle_guard_validate_within(
+                args,
+                mock.clone(),
+                Arc::new(StubEmbedder),
+                recording_bus().0,
+                retry,
+            )
+            .await;
+            assert_eq!(guard_bucket(&reply), "SandboxPassHighFidelity", "{reply}");
+            let task = mock
+                .metadata_of("probe", "task-in-time")
+                .expect("the task row");
+            assert_ne!(
+                task["task"]["claim"]["seen_at"], "2026-01-01T00:00:00Z",
+                "limited {limited}: the claim is renewed"
+            );
         }
     }
 

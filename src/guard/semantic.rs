@@ -187,8 +187,9 @@ impl SemanticEvaluator {
     /// guard lists as before.
     ///
     /// A read that finds the store turn busy is retried within `retry`, the
-    /// window the caller shares with its other reads. Still busy after that
-    /// is an error: the validator rejects on it.
+    /// window the caller shares with its other reads. Still busy after that,
+    /// or out of the caller's time limit, is an error: the validator rejects
+    /// on it.
     pub async fn candidate_rules_within(&self, retry: BusyRetry) -> Result<Vec<BehavioralRule>> {
         let namespaces = self.rule_namespaces();
         #[cfg(test)]
@@ -209,8 +210,9 @@ impl SemanticEvaluator {
                 Ok(Some(false)) => return Ok(Vec::new()),
                 Ok(_) => {}
                 // A busy turn would make the listings wait out the same
-                // holder again, so report it.
-                Err(e) if is_store_busy(&e) => return Err(e),
+                // holder again, and after the time limit they would not run,
+                // so report it.
+                Err(e) if is_store_busy(&e) || retry.out_of_time() => return Err(e),
                 Err(e) => {
                     tracing::debug!("guard rule existence check failed, listing instead: {e}");
                 }
