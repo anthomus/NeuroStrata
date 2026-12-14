@@ -15,6 +15,15 @@ use crate::traits::SearchResult;
 use chrono::{DateTime, FixedOffset};
 use std::collections::{HashMap, HashSet};
 
+/// The claims that come back with a task ([`TaskTree::ended_around`]).
+#[derive(Default)]
+pub(crate) struct EndedClaims<'a> {
+    pub(crate) rows: Vec<&'a SearchResult>,
+    /// The first row is the top of the tree; otherwise the session holds the
+    /// top already.
+    pub(crate) with_top: bool,
+}
+
 pub(crate) struct TaskTree<'a> {
     rows: &'a [SearchResult],
     by_id: HashMap<&'a str, &'a SearchResult>,
@@ -213,7 +222,7 @@ impl<'a> TaskTree<'a> {
         id: &str,
         any_age: bool,
         limit: bool,
-    ) -> Vec<&'a SearchResult> {
+    ) -> EndedClaims<'a> {
         let ended: Vec<_> = self
             .rows
             .iter()
@@ -224,7 +233,7 @@ impl<'a> TaskTree<'a> {
             })
             .collect();
         if ended.is_empty() {
-            return ended;
+            return EndedClaims::default();
         }
         let mut tops = self.tasks_held_by(session);
         let focuses = self.focuses_among(tops.clone());
@@ -235,26 +244,28 @@ impl<'a> TaskTree<'a> {
         let Some(top) = self.focuses_among(tops).into_iter().find(|top| {
             self.contains(&top.id, id) && !(limit && self.is_beside(&focuses, &top.id))
         }) else {
-            return Vec::new();
+            return EndedClaims::default();
         };
         let below = self.walk(&top.id, true);
         let ended_one = |id: &&str| ended.iter().find(|r| r.id == *id).copied();
-        below.iter().filter_map(ended_one).collect()
+        let rows: Vec<_> = below.iter().filter_map(ended_one).collect();
+        let with_top = rows.first().is_some_and(|r| r.id == top.id);
+        EndedClaims { rows, with_top }
     }
 
     /// Of the claims `moving` from `old` to `new`, those that would put `new`
     /// in another tree beside its own work, and the task it works on. A claim
-    /// that came from `old` before is not `new`'s own work: an earlier attempt
-    /// moved only some of them.
+    /// that came from `old` before is not `new`'s own work, because an earlier
+    /// attempt moved only some of them; the rest of its tree goes with it.
     pub(crate) fn left_behind(
         &self,
         new: &str,
         old: &str,
         moving: &[&'a SearchResult],
     ) -> Option<(&'a SearchResult, Vec<&'a str>)> {
-        let mut own = self.tasks_held_by(new);
-        own.retain(|r| {
-            !claim_of(r)
+        let held = self.tasks_held_by(new);
+        let (came, own): (Vec<_>, Vec<_>) = held.into_iter().partition(|r| {
+            claim_of(r)
                 .and_then(|c| c.history.last().cloned())
                 .is_some_and(|past| {
                     past.holder.session_id == old
@@ -262,7 +273,7 @@ impl<'a> TaskTree<'a> {
                 })
         });
         let own = self.focuses_among(own);
-        let mut joining = self.focuses_among(moving.to_vec());
+        let mut joining = self.focuses_among([came.as_slice(), moving].concat());
         joining.retain(|top| !self.is_beside(&own, &top.id));
         let left: Vec<&str> = moving
             .iter()

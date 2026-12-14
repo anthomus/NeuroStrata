@@ -7668,7 +7668,7 @@ async fn revive_with_claim(
     let Some(session) = session else {
         return (claim_guard, TreeRevival::default());
     };
-    let returning = resolve::returning(rows, id, session, now, true);
+    let returning = resolve::returning(rows, id, session, now, true).rows;
     if returning.iter().all(|r| r.id == id) {
         return (claim_guard, TreeRevival::default());
     }
@@ -9648,6 +9648,37 @@ pub async fn handle_task_update(
         .map_or(0, Vec::len);
     // Before an unclaim drops the worktree mark the claim recorded.
     let session_roots = session_file_roots_for(&args, &task);
+
+    // The row of a session that ended stays in progress, so its own move back
+    // to in_progress is no transition: it takes the claim up again, as
+    // task_claim does. Any other ended claim is left as it is.
+    let own_ended = claimant.filter(|s| {
+        let held = task
+            .payload
+            .metadata
+            .get("task")
+            .and_then(claim::read_claim);
+        from == Status::InProgress
+            && held.is_some_and(|c| claim::may_revive(&c, s, claim_now, true))
+    });
+    if let Some(session) = own_ended {
+        let scope = judged_scope(&args, &store, &namespace, "task_update");
+        let holder = claim::Holder::of_caller(session.to_string(), arg_str(&args, "agent_id"));
+        let ctx = Ctx {
+            reason: CLAIM_NOTE.to_string(),
+            extraction_edge_exists: false,
+            actor: assignee.clone().unwrap_or_else(|| "unknown".to_string()),
+            session: session.to_string(),
+        };
+        let claimed = claim_into(
+            &mut task, holder, scope, None, &ctx, claim_now, None, &focus,
+        )
+        .await;
+        match claimed {
+            Err(e) | Ok(ClaimOutcome::Refused(e)) => return e,
+            Ok(ClaimOutcome::Held { .. } | ClaimOutcome::Claimed { .. }) => new_claim = true,
+        }
+    }
 
     // A rename is history, not a transition: without a caller's note the
     // history entry says what the title became, so Working Memory keeps the
@@ -38803,7 +38834,9 @@ exit 0
         /// one, by either tool. Its parent comes back with it.
         #[tokio::test]
         async fn a_resumed_session_that_starts_below_its_parent_holds_the_parent_again() {
-            for (held_before, by_update) in [(true, false), (false, false), (false, true)] {
+            for (held_before, by_update) in
+                [(true, false), (true, true), (false, false), (false, true)]
+            {
                 let store = store_with_namespace("MyProj").await;
                 let (focus, below) = held_tree(&store, "ses_a").await;
                 let fresh = task(&store, "new subtask", json!({ "parent_id": focus })).await;
@@ -38921,6 +38954,56 @@ exit 0
                         "by update: {by_update}"
                     );
                 }
+            }
+        }
+
+        /// The session's own move to in_progress takes up its ended claim as a
+        /// claim does: at any age, and not beside another focus.
+        #[tokio::test]
+        async fn an_update_to_in_progress_takes_up_the_sessions_ended_claim() {
+            let store = store_with_namespace("MyProj").await;
+            let (focus, below) = ended_pair(&store, "ses_day", 86_400).await;
+            let note = json!({ "session_id": "ses_day", "note": "just a note" });
+            accepted(&update_with(&store, &below, note).await);
+            assert!(!holds(&store, &below, "ses_day").await, "a note only");
+
+            let go = json!({ "session_id": "ses_day", "status": "in_progress", "note": "go on" });
+            let reply = accepted(&update_with(&store, &below, go).await);
+            assert_eq!(reply["transition"], Value::Null, "{reply}");
+            for id in [&focus, &below] {
+                assert!(holds(&store, id, "ses_day").await, "{id}");
+            }
+            let last = stored_task(&store, &below).await["history"]
+                .as_array()
+                .unwrap()
+                .last()
+                .unwrap()
+                .clone();
+            assert_eq!(last["note"], "go on", "{last}");
+            assert_eq!(last["session"], "ses_day", "{last}");
+
+            let (_, below) = ended_pair(&store, "ses_busy", 30).await;
+            let other = task(&store, "unrelated", json!({})).await;
+            accepted(&claim_as(&store, &other, "ses_busy").await);
+            let before = stored_task(&store, &below).await;
+            assert_outside(&start(&store, &below, "ses_busy").await, &other);
+            assert_eq!(stored_task(&store, &below).await, before);
+        }
+
+        /// Held by another session, or given up: the update adds no claim.
+        #[tokio::test]
+        async fn an_update_to_in_progress_takes_no_other_claim() {
+            let store = store_with_namespace("MyProj").await;
+            let (focus, below) = ended_pair(&store, "ses_gone", 30).await;
+            accepted(&claim_as(&store, &focus, "ses_next").await);
+            edit_task(&store, &below, |t| {
+                t["claim"]["ended"]["reason"] = json!("released");
+            })
+            .await;
+            for id in [&focus, &below] {
+                let before = stored_task(&store, id).await["claim"].clone();
+                accepted(&start(&store, id, "ses_gone").await);
+                assert_eq!(stored_task(&store, id).await["claim"], before, "{id}");
             }
         }
 

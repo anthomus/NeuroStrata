@@ -7,7 +7,7 @@
 use crate::task::claim::{self, Claim};
 use crate::task::gate;
 use crate::task::machine::Status;
-use crate::task::tree::TaskTree;
+use crate::task::tree::{EndedClaims, TaskTree};
 use crate::traits::{SearchResult, VectorStore};
 use std::sync::Arc;
 
@@ -159,7 +159,10 @@ pub fn renewal_due(
     let session = caller.session_id;
     claim_of(row).is_some_and(|c| !c.legacy && c.holder.session_id == session)
         && (!leases_due(rows, &row.id, session, now).is_empty()
-            || (allow_revive && !returning(rows, &row.id, session, now, false).is_empty()))
+            || (allow_revive
+                && !returning(rows, &row.id, session, now, false)
+                    .rows
+                    .is_empty()))
 }
 
 /// Whether `session` holds `row` and its `seen_at` is due.
@@ -262,7 +265,11 @@ pub(crate) async fn renew_seen_at(
         }
     }
     // Also for a live claim: an earlier attempt may have left some out.
-    if !allow_revive || returning(rows, task_id, caller_session, now, false).is_empty() {
+    if !allow_revive
+        || returning(rows, task_id, caller_session, now, false)
+            .rows
+            .is_empty()
+    {
         return wrote;
     }
     // A claim in progress can hold this lock for seconds, and a lookup must
@@ -287,13 +294,13 @@ pub(super) fn returning<'a>(
     session: &str,
     now: i64,
     any_age: bool,
-) -> Vec<&'a SearchResult> {
+) -> EndedClaims<'a> {
     let ended = |r: &SearchResult| {
         gate::task_status(r) == Status::InProgress
             && claim_of(r).is_some_and(|c| claim::may_revive(&c, session, now, any_age))
     };
     if !rows.iter().any(ended) {
-        return Vec::new();
+        return EndedClaims::default();
     }
     TaskTree::new(rows, now).ended_around(session, task_id, any_age, super::one_task_tree())
 }
@@ -324,21 +331,19 @@ pub(crate) async fn revive_tree(
     let mut revival = Revival::default();
     let renewal = Renewal::Revive { any_age };
     let returning = returning(rows, task_id, session, now, any_age);
-    for (nth, row) in returning.iter().enumerate() {
+    for (nth, row) in returning.rows.iter().enumerate() {
         match renew_claim(store, namespace, &row.id, session, now, renewal).await {
             Ok(revived) => revival.wrote |= revived,
             Err(e) => {
                 tracing::warn!("reviving the claim on {} failed: {e}", row.id);
-                // Without the topmost, a claim below would become the focus
-                // and keep the session from taking that one back.
-                let failed = if nth == 0 {
-                    &returning[..]
-                } else {
-                    &returning[nth..=nth]
-                };
-                let others = failed.iter().filter(|r| r.id != task_id);
+                // Without the top of the tree, a claim below would become the
+                // focus and keep the session from taking the top back.
+                let stop = nth == 0 && returning.with_top;
+                let end = if stop { returning.rows.len() } else { nth + 1 };
+                let failed = returning.rows[nth..end].iter();
+                let others = failed.filter(|r| r.id != task_id);
                 revival.not_restored.extend(others.map(|r| r.id.clone()));
-                if nth == 0 {
+                if stop {
                     break;
                 }
             }

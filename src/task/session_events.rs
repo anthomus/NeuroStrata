@@ -4157,6 +4157,62 @@ mod tests {
         }
     }
 
+    /// The new session has its own subtask of the moving tree, and the first
+    /// try moves the parent only. Sent again, the rest of that tree follows,
+    /// and the unrelated one still stays.
+    #[tokio::test]
+    async fn a_repeated_clear_finishes_a_tree_the_new_session_shares() {
+        let f = fixture().await;
+        cut_tree(&f).await;
+        seed(&f.store, "t-x", ("ses-a", None), &f.root(), NOW - 30).await;
+        seed(&f.store, "t-d", ("ses-c", None), &f.root(), NOW - 1).await;
+        put_below(&f.store, "t-d", &["t-a"]).await;
+        send(&f, event("end", "ses-a", &f.root()), NOW).await;
+        let start = SessionEvent::from_json(&clear_start(&f, NOW + 1));
+        let (flaky, store) = flaky_on(&f, "t-c");
+        let reply = handle_session_event_at(start.clone(), store.clone(), "admin", NOW + 1).await;
+        assert_eq!(http_status(&reply), 503, "{reply}");
+        assert_held(&f.store, &["t-a", "t-d"], "ses-c").await;
+        assert_eq!(claim_of(&f.store, "t-c").await.holder.session_id, "ses-a");
+
+        *flaky.fail_write_id.lock().unwrap() = None;
+        let reply = handle_session_event_at(start, store, "admin", NOW + 5).await;
+        assert_eq!(http_status(&reply), 200, "{reply}");
+        assert_held(&f.store, &["t-a", "t-c", "t-d"], "ses-c").await;
+        assert_eq!(reply["did"][0]["action"], "not_handed_over", "{reply}");
+        assert_eq!(reply["did"][0]["task_ids"], json!(["t-x"]), "{reply}");
+        assert_eq!(claim_of(&f.store, "t-x").await.holder.session_id, "ses-a");
+    }
+
+    /// The session holds the top already, so one subtask that cannot be saved
+    /// does not keep its sibling away.
+    #[tokio::test]
+    async fn a_failed_revival_of_a_subtask_does_not_stop_its_siblings() {
+        for (failed, other) in [("t-b", "t-e"), ("t-e", "t-b")] {
+            let f = fixture().await;
+            let session = "ses-siblings";
+            seed(&f.store, "t-a", (session, None), &f.root(), NOW - 90).await;
+            for id in ["t-b", "t-e"] {
+                seed(&f.store, id, (session, None), &f.root(), NOW - 60).await;
+                put_below(&f.store, id, &["t-a"]).await;
+                let (mut task, vector) = load_task(&f.store, NS, id).await.unwrap();
+                let mut c = claim_of(&f.store, id).await;
+                claim::end_claim(&mut c, EndReason::SessionEnded, &utc(NOW), None, None);
+                claim::write_claim(task_obj_mut(&mut task.payload), &c, None);
+                save_task(&f.store, NS, id, vector, task.payload)
+                    .await
+                    .unwrap();
+            }
+            let rows = task_rows(&f.store, NS).await.unwrap();
+            let (_, store) = flaky_on(&f, failed);
+            let at = NOW + 30;
+            crate::task::resolve::renew_seen_at(&store, NS, &rows, "t-a", session, at, None, true)
+                .await;
+            assert_held(&f.store, &["t-a", other], session).await;
+            assert!(claim_of(&f.store, failed).await.ended.is_some());
+        }
+    }
+
     /// Reads the store needs for one tool receipt of `ses-counted`, which
     /// works on `t-c`, when the claims in `due` were last seen ten minutes ago.
     async fn reads_of_a_lookup(due: &[&str]) -> usize {

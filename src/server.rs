@@ -35174,6 +35174,7 @@ mod snapshot_narrow_read_tests {
     struct CountingStore {
         inner: LadybugStore,
         full_lists: AtomicUsize,
+        task_lists: AtomicUsize,
         fail_full_lists: std::sync::atomic::AtomicBool,
         fail_unqualified: std::sync::atomic::AtomicBool,
         /// When set, every `active_generations` read alternates between two
@@ -35237,6 +35238,9 @@ mod snapshot_narrow_read_tests {
                 if self.fail_full_lists.load(Ordering::SeqCst) {
                     anyhow::bail!("injected whole-namespace list failure");
                 }
+            }
+            if ns == NS && mt == Some("task") {
+                self.task_lists.fetch_add(1, Ordering::SeqCst);
             }
             self.inner.list(ns, u, mt).await
         }
@@ -35323,6 +35327,7 @@ mod snapshot_narrow_read_tests {
         Arc::new(CountingStore {
             inner,
             full_lists: AtomicUsize::new(0),
+            task_lists: AtomicUsize::new(0),
             fail_full_lists: std::sync::atomic::AtomicBool::new(false),
             fail_unqualified: std::sync::atomic::AtomicBool::new(false),
             flip_generations: std::sync::atomic::AtomicBool::new(false),
@@ -35338,6 +35343,54 @@ mod snapshot_narrow_read_tests {
         }
         seed_mixed(&inner, accessed).await;
         wrap_counting(inner)
+    }
+
+    /// A second old tree of the session whose claim is due costs a snapshot
+    /// no listing of the tasks.
+    #[tokio::test]
+    async fn a_due_claim_in_another_tree_costs_a_snapshot_no_listing() {
+        let now = chrono::Utc::now().timestamp();
+        let mut lists = Vec::new();
+        for other_seen_ago in [10, 600] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = dunce::canonicalize(tmp.path()).unwrap().join("repo");
+            std::fs::create_dir_all(root.join(".NeuroStrata")).unwrap();
+            let inner = test_store().await;
+            put_fresh_registry(&inner).await;
+            for (id, ago) in [("t-other", other_seen_ago), ("t-active", 5)] {
+                let at = chrono::DateTime::from_timestamp(now - ago, 0)
+                    .unwrap()
+                    .format("%Y-%m-%dT%H:%M:%SZ")
+                    .to_string();
+                let claim = crate::task::claim::Claim {
+                    holder: crate::task::claim::Holder {
+                        session_id: "ses-counted".into(),
+                        agent_id: None,
+                    },
+                    worktree: Some(root.to_string_lossy().into_owned()),
+                    branch: None,
+                    claimed_at: Some(at.clone()),
+                    last_claimed_at: None,
+                    seen_at: Some(at),
+                    ended: None,
+                    revived_at: None,
+                    history: vec![],
+                    legacy: false,
+                    corrupt_downgraded: false,
+                };
+                let mut task = serde_json::Map::new();
+                task.insert("status".into(), json!("in_progress"));
+                crate::task::claim::write_claim(&mut task, &claim, Some("agent"));
+                let task = row("task", "agent", id, json!({ "task": task }));
+                put(&inner, id, task).await;
+            }
+            let store = wrap_counting(inner);
+            let args = json!({ "namespace": NS, "project_root": root.to_string_lossy(),
+                               "session_id": "ses-counted" });
+            handle_get_snapshot(args, store.clone()).await.unwrap();
+            lists.push(store.task_lists.load(Ordering::SeqCst));
+        }
+        assert_eq!(lists[0], lists[1]);
     }
 
     /// When the doctor's whole-namespace read fails after a narrow read, the
