@@ -33,7 +33,6 @@ pub(crate) struct TaskTree<'a> {
     now: i64,
 }
 
-// Each `allow(dead_code)` below goes with the first caller of that method.
 impl<'a> TaskTree<'a> {
     /// `rows` is the namespace's task rows; other rows are ignored.
     pub(crate) fn new(rows: &'a [SearchResult], now: i64) -> Self {
@@ -121,7 +120,6 @@ impl<'a> TaskTree<'a> {
     /// Subtasks at any depth that still count as unfinished. Blockers are not
     /// subtasks. Nor is a task in a parent loop with `root`: each would wait
     /// for the other, and neither could be completed.
-    #[allow(dead_code)]
     pub(crate) fn unfinished_subtasks(&self, root: &str) -> Vec<&'a SearchResult> {
         self.walk(root, false)
             .into_iter()

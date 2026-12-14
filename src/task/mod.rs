@@ -10824,6 +10824,56 @@ fn merge_committed_rows(
     rows
 }
 
+/// How many unfinished subtasks a refused completion lists.
+const LISTED_SUBTASKS: usize = 10;
+
+/// Why task `id` cannot be completed yet: the subtasks below it that are not
+/// finished. Applies to every caller, with or without a session.
+fn refuse_unfinished_subtasks(
+    rows: &[SearchResult],
+    id: &str,
+    caller_session: Option<&str>,
+    now: i64,
+) -> Option<String> {
+    let unfinished = tree::TaskTree::new(rows, now).unfinished_subtasks(id);
+    if unfinished.is_empty() {
+        return None;
+    }
+    let caller = caller_session.filter(|s| claim::is_session(Some(s)));
+    let held_by = |row: &SearchResult| {
+        let task = row.payload.metadata.get("task");
+        let holder = claim::holding_session(task)?;
+        let claim = claim::read_claim(task?);
+        let state = claim::liveness(claim.as_ref(), claim::updated_at_of(task, now), now);
+        if state != crate::formal_kernel::KernelClaimState::Live {
+            return None;
+        }
+        match caller {
+            None => Some("held by a session"),
+            Some(caller) => (holder != caller).then_some("held by another session"),
+        }
+    };
+    let names: Vec<String> = unfinished
+        .iter()
+        .take(LISTED_SUBTASKS)
+        .map(|&row| {
+            let status = gate::task_status(row).as_str();
+            let held = held_by(row).map(|h| format!(", {h}")).unwrap_or_default();
+            format!("'{}' ({}, {status}{held})", row.payload.content, row.id)
+        })
+        .collect();
+    let more = match unfinished.len().saturating_sub(LISTED_SUBTASKS) {
+        0 => String::new(),
+        more => format!(" and {more} more"),
+    };
+    Some(format!(
+        "ERROR: task {id} has {} unfinished subtasks: {}{more}. Finish or close them first, or \
+         release this task with neurostrata_task_update.",
+        unfinished.len(),
+        names.join(", ")
+    ))
+}
+
 pub async fn handle_task_complete(
     args: Value,
     emb: Arc<dyn Embedder>,
@@ -11086,6 +11136,11 @@ pub async fn handle_task_complete(
     };
 
     let mut memories = list_now().await?;
+    if let Some(refusal) =
+        refuse_unfinished_subtasks(&memories, &id, caller_session.as_deref(), now)
+    {
+        return Err(refusal);
+    }
     let mut edge = gate::extraction_exists(&memories, &id, now);
 
     let mut batch_writes: Vec<crate::rdf::action::StagedMemoryWrite> = Vec::new();
@@ -39978,6 +40033,243 @@ exit 0
             let ended = stored_task(&store, &second).await;
             assert_eq!(ended["claim"]["ended"]["reason"], "released", "{ended}");
             assert_eq!(stored_task(&store, &first).await["session_id"], "ses_a");
+        }
+
+        /// Completes `id` with a lesson of its own.
+        async fn finish(
+            store: &Arc<dyn VectorStore>,
+            id: &str,
+            extra: Value,
+        ) -> Result<String, String> {
+            let mut args = json!({ "memory": { "content": format!("what {id} taught") } });
+            for (k, v) in extra.as_object().unwrap() {
+                args[k] = v.clone();
+            }
+            complete_with(store, id, args).await
+        }
+
+        /// Every stored row, by id.
+        async fn stored_rows(
+            store: &Arc<dyn VectorStore>,
+        ) -> std::collections::BTreeMap<String, (String, Value)> {
+            let rows = store.list("MyProj", None, None).await.unwrap();
+            rows.into_iter()
+                .map(|r| (r.id, (r.payload.content, r.payload.metadata)))
+                .collect()
+        }
+
+        /// `id` is refused for its subtasks, whatever the resolution, and
+        /// nothing is written.
+        async fn assert_waits_for_subtasks(
+            store: &Arc<dyn VectorStore>,
+            id: &str,
+            extra: Value,
+        ) -> String {
+            let before = stored_rows(store).await;
+            let mut refusal = String::new();
+            for resolution in ["done", "wont_do"] {
+                let mut args = extra.clone();
+                args["resolution"] = json!(resolution);
+                args["follow_up_tasks"] = json!([{ "title": "another task" }]);
+                refusal = finish(store, id, args)
+                    .await
+                    .expect_err("a task with unfinished subtasks is not completed");
+                assert!(
+                    refusal.starts_with(&format!("ERROR: task {id} has "))
+                        && refusal.contains(" unfinished subtasks: "),
+                    "{refusal}"
+                );
+                assert!(!refusal.contains("ses_"), "no session id: {refusal}");
+                assert_eq!(stored_rows(store).await, before, "{resolution}");
+            }
+            refusal
+        }
+
+        #[tokio::test]
+        async fn a_task_with_unfinished_subtasks_is_not_completed() {
+            let store = store_with_namespace("MyProj").await;
+            let parent = task(&store, "parent", json!({})).await;
+            let below = task(&store, "subtask", json!({ "parent_id": parent })).await;
+            assert_waits_for_subtasks(&store, &parent, json!({})).await;
+
+            accepted(&claim_as(&store, &parent, "ses_a").await);
+            let holder = json!({ "session_id": "ses_a" });
+            assert_waits_for_subtasks(&store, &parent, holder.clone()).await;
+            let subagent = json!({ "session_id": "ses_a", "agent_id": "agent_x" });
+            assert_waits_for_subtasks(&store, &parent, subagent).await;
+            {
+                let _limit = LimitConfig::new(LIMIT_OFF);
+                assert_waits_for_subtasks(&store, &parent, holder.clone()).await;
+            }
+
+            // Finished by an older daemon, with an unfinished one below it.
+            let deeper = task(&store, "its subtask", json!({ "parent_id": below })).await;
+            edit_task(&store, &below, |t| t["status"] = json!("done")).await;
+            let refusal = assert_waits_for_subtasks(&store, &parent, holder).await;
+            assert!(refusal.contains(&format!("({deeper}, open)")), "{refusal}");
+            assert!(!refusal.contains(&format!("({below},")), "{refusal}");
+            assert!(holds(&store, &parent, "ses_a").await);
+        }
+
+        #[tokio::test]
+        async fn the_refusal_lists_the_subtasks() {
+            let store = store_with_namespace("MyProj").await;
+            let top = task(&store, "top", json!({})).await;
+            let parent = task(&store, "parent", json!({ "parent_id": top })).await;
+            let mut below = Vec::new();
+            for title in ["own", "other", "stale", "waiting"] {
+                below.push(task(&store, title, json!({ "parent_id": parent })).await);
+            }
+            accepted(&claim_as(&store, &parent, "ses_a").await);
+            accepted(&claim_as(&store, &below[0], "ses_a").await);
+            accepted(&claim_as(&store, &below[1], "ses_b").await);
+            accepted(&claim_as(&store, &below[2], "ses_c").await);
+            age_claim(&store, &below[2]).await;
+            let blocked = json!({ "status": "blocked", "note": "waits" });
+            accepted(&update_with(&store, &below[3], blocked).await);
+
+            let holder = json!({ "session_id": "ses_a" });
+            let refusal = assert_waits_for_subtasks(&store, &parent, holder.clone()).await;
+            assert!(refusal.contains("has 4 unfinished"), "{refusal}");
+            for (title, id, state) in [
+                ("own", &below[0], "in_progress"),
+                ("other", &below[1], "in_progress, held by another session"),
+                ("stale", &below[2], "in_progress"),
+                ("waiting", &below[3], "blocked"),
+            ] {
+                let named = format!("'{title}' ({id}, {state})");
+                assert!(refusal.contains(&named), "{named}: {refusal}");
+            }
+
+            // Without a session, no held task is the caller's own.
+            let refusal = assert_waits_for_subtasks(&store, &top, json!({})).await;
+            for (title, id, state) in [
+                ("parent", &parent, "in_progress, held by a session"),
+                ("own", &below[0], "in_progress, held by a session"),
+                ("other", &below[1], "in_progress, held by a session"),
+                ("stale", &below[2], "in_progress"),
+            ] {
+                let named = format!("'{title}' ({id}, {state})");
+                assert!(refusal.contains(&named), "{named}: {refusal}");
+            }
+
+            let single = task(&store, "single", json!({})).await;
+            let only = task(&store, "only one", json!({ "parent_id": single })).await;
+            assert_eq!(
+                assert_waits_for_subtasks(&store, &single, json!({})).await,
+                format!(
+                    "ERROR: task {single} has 1 unfinished subtasks: 'only one' ({only}, open). \
+                     Finish or close them first, or release this task with \
+                     neurostrata_task_update."
+                )
+            );
+
+            for _ in 0..9 {
+                task(&store, "one of many", json!({ "parent_id": single })).await;
+            }
+            let ten = assert_waits_for_subtasks(&store, &single, json!({})).await;
+            assert_eq!(ten.matches(", open)").count(), 10, "{ten}");
+            assert!(!ten.contains(" more"), "{ten}");
+            for _ in 0..2 {
+                task(&store, "one of many", json!({ "parent_id": single })).await;
+            }
+            let twelve = assert_waits_for_subtasks(&store, &single, json!({})).await;
+            assert!(twelve.contains("has 12 unfinished"), "{twelve}");
+            assert_eq!(twelve.matches(", open)").count(), 10, "{twelve}");
+            assert!(
+                twelve.contains(", open) and 2 more. Finish or close"),
+                "{twelve}"
+            );
+        }
+
+        /// The blocker the session still holds becomes its focus.
+        #[tokio::test]
+        async fn an_unfinished_blocker_does_not_stop_completion() {
+            let store = store_with_namespace("MyProj").await;
+            let blocker = task(&store, "blocker", json!({})).await;
+            let focus = task(&store, "focus", json!({ "blocked_by": [blocker] })).await;
+            let other = task(&store, "unrelated", json!({})).await;
+            accepted(&claim_as(&store, &focus, "ses_a").await);
+            accepted(&claim_as(&store, &blocker, "ses_a").await);
+            assert_eq!(
+                stored_focuses(&store, "ses_a").await,
+                [focus.clone()].into()
+            );
+
+            let holder = json!({ "session_id": "ses_a" });
+            finish(&store, &focus, holder).await.expect("completes");
+            let done = stored_task(&store, &focus).await;
+            assert_eq!(done["status"], "done", "{done}");
+            assert_eq!(done["claim"]["ended"]["reason"], "completed", "{done}");
+            assert!(holds(&store, &blocker, "ses_a").await);
+            assert_eq!(
+                stored_focuses(&store, "ses_a").await,
+                [blocker.clone()].into()
+            );
+            assert_outside(&claim_as(&store, &other, "ses_a").await, &blocker);
+        }
+
+        #[tokio::test]
+        async fn a_parent_completes_once_its_subtasks_are_done_retired_or_archived() {
+            let store = store_with_namespace("MyProj").await;
+            for resolution in ["done", "wont_do"] {
+                let parent = task(&store, "parent", json!({})).await;
+                let mut below = Vec::new();
+                for title in ["finished", "dropped", "retired", "archived"] {
+                    below.push(task(&store, title, json!({ "parent_id": parent })).await);
+                }
+                accepted(&claim_as(&store, &parent, "ses_a").await);
+                accepted(&claim_as(&store, &below[0], "ses_a").await);
+                let holder = json!({ "session_id": "ses_a" });
+
+                finish(&store, &below[0], holder.clone())
+                    .await
+                    .expect("a subtask completes before its parent");
+                assert!(holds(&store, &parent, "ses_a").await);
+                assert_waits_for_subtasks(&store, &parent, holder.clone()).await;
+                finish(&store, &below[1], json!({ "resolution": "wont_do" }))
+                    .await
+                    .expect("a subtask is dropped");
+                for (id, key, value) in [
+                    (
+                        &below[2],
+                        "valid_to",
+                        json!(chrono::Utc::now().timestamp() - 10),
+                    ),
+                    (&below[3], "archived", json!(true)),
+                ] {
+                    assert_waits_for_subtasks(&store, &parent, holder.clone()).await;
+                    let (vector, mut payload) = store.get("MyProj", id).await.unwrap().unwrap();
+                    payload.metadata[key] = value;
+                    store.upsert("MyProj", id, vector, payload).await.unwrap();
+                }
+
+                let mut args = holder;
+                args["resolution"] = json!(resolution);
+                finish(&store, &parent, args).await.expect("completes");
+                let done = stored_task(&store, &parent).await;
+                assert_eq!(done["status"], "done", "{done}");
+                assert_eq!(done["resolution"], resolution, "{done}");
+                assert!(!holds(&store, &parent, "ses_a").await);
+            }
+        }
+
+        #[tokio::test]
+        async fn an_old_parent_loop_does_not_stop_completion() {
+            let store = store_with_namespace("MyProj").await;
+            let a = task(&store, "a", json!({})).await;
+            let b = task(&store, "b", json!({ "parent_id": a })).await;
+            let (vector, mut payload) = store.get("MyProj", &a).await.unwrap().unwrap();
+            payload.metadata["contained_by"] = json!([b]);
+            store.upsert("MyProj", &a, vector, payload).await.unwrap();
+            // A subtask that is not in the loop still counts.
+            let below = task(&store, "below b", json!({ "parent_id": b })).await;
+            let refusal = assert_waits_for_subtasks(&store, &a, json!({})).await;
+            assert!(refusal.contains("has 1 unfinished"), "{refusal}");
+            for id in [&below, &a, &b] {
+                finish(&store, id, json!({})).await.expect("completes");
+                assert_eq!(stored_task(&store, id).await["status"], "done");
+            }
         }
     }
 }
