@@ -27,7 +27,6 @@ pub(crate) struct TaskTree<'a> {
 // Each `allow(dead_code)` below goes with the first caller of that method.
 impl<'a> TaskTree<'a> {
     /// `rows` is the namespace's task rows; other rows are ignored.
-    #[allow(dead_code)]
     pub(crate) fn new(rows: &'a [SearchResult], now: i64) -> Self {
         let tasks = || rows.iter().filter(|r| gate::is_task(r));
         let replaced_by = tasks()
@@ -115,7 +114,6 @@ impl<'a> TaskTree<'a> {
     /// The task's own blockers that are not done, in `blocked_by` order: the
     /// ones that keep it out of the ready list. A missing one has no row, and
     /// a replaced one comes with the row of the task that replaced it.
-    #[allow(dead_code)]
     pub(crate) fn unfinished_blockers(&self, id: &str) -> Vec<(String, Option<&'a SearchResult>)> {
         let Some(row) = self.by_id.get(self.current(id)) else {
             return Vec::new();
@@ -131,7 +129,7 @@ impl<'a> TaskTree<'a> {
 
     /// In progress, held by `session`, claim not ended. Age does not matter.
     /// A retired row is history and holds nothing, as in the push gate.
-    pub(crate) fn held_by(&self, session: &str) -> Vec<&'a SearchResult> {
+    pub(crate) fn tasks_held_by(&self, session: &str) -> Vec<&'a SearchResult> {
         self.rows
             .iter()
             .filter(|r| gate::is_task(r) && gate::task_status(r) == Status::InProgress)
@@ -147,7 +145,7 @@ impl<'a> TaskTree<'a> {
     /// for them, so a session that holds something always has a focus.
     #[allow(dead_code)]
     pub(crate) fn focuses(&self, session: &str) -> Vec<&'a SearchResult> {
-        self.focuses_among(self.held_by(session))
+        self.focuses_among(self.tasks_held_by(session))
     }
 
     fn focuses_among(&self, mut held: Vec<&'a SearchResult>) -> Vec<&'a SearchResult> {
@@ -169,10 +167,9 @@ impl<'a> TaskTree<'a> {
     }
 
     /// Whether `session` may claim `id`, and the tasks it is working on.
-    #[allow(dead_code)]
     pub(crate) fn focus_verdict(&self, session: Option<&str>, id: &str) -> FocusVerdict {
         let session = session.filter(|s| claim::is_session(Some(s)));
-        let held = session.map(|s| self.held_by(s)).unwrap_or_default();
+        let held = session.map(|s| self.tasks_held_by(s)).unwrap_or_default();
         let (holds_any, already_held) = (
             !held.is_empty(),
             held.iter().any(|r| r.id == self.current(id)),
@@ -210,7 +207,6 @@ pub(crate) struct FocusVerdict {
 
 impl FocusVerdict {
     /// None when the claim may go ahead.
-    #[allow(dead_code)]
     pub(crate) fn refusal(&self) -> Option<String> {
         if self.decision != KernelFocusDecision::RefuseOutsideTree {
             return None;
@@ -440,7 +436,7 @@ mod tests {
         ];
         let tree = TaskTree::new(&rows, NOW);
         assert_eq!(
-            ids(&tree.held_by("s")),
+            ids(&tree.tasks_held_by("s")),
             ["kept", "put_away"],
             "archiving a task does not release its claim"
         );
@@ -454,8 +450,8 @@ mod tests {
             "2020-01-01T00:00:00Z",
         )];
         let tree = TaskTree::new(&rows, NOW);
-        assert_eq!(ids(&tree.held_by("s")), ["A"]);
-        assert!(tree.held_by("other").is_empty());
+        assert_eq!(ids(&tree.tasks_held_by("s")), ["A"]);
+        assert!(tree.tasks_held_by("other").is_empty());
     }
 
     #[test]

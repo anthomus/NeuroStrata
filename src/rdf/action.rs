@@ -9306,4 +9306,73 @@ mod tests {
         assert_eq!(payload.metadata["task"]["status"], json!("blocked"));
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+    /// An action names itself on the move and gives nobody the claim, so it
+    /// cannot put a session into a second task tree.
+    #[tokio::test]
+    async fn an_action_that_starts_a_task_claims_it_for_no_session() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = crate::store::ladybug::LadybugStore::for_testing(&tmp.path().join("db"), 4)
+            .expect("store");
+        let ns = "ns-action-start";
+        store.init(ns).await.unwrap();
+        let row = |memory_type: &str, metadata: serde_json::Value| MemoryPayload {
+            content: memory_type.to_string(),
+            user_id: "alice".to_string(),
+            memory_type: memory_type.to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata,
+        };
+        let task = json!({ "task": { "status": "open", "priority": 1, "history": [] } });
+        let action = json!({
+            "action_type": {
+                "slug": "start-work",
+                "title": "Start work",
+                "description": "Moves a task to in_progress",
+                "required_role": "editor",
+                "parameters": {
+                    "task_id": {
+                        "param_type": "memory_id",
+                        "required": true,
+                        "target_memory_type": "task"
+                    }
+                },
+                "submission_criteria": [],
+                "effects": [{
+                    "op": "transition_task",
+                    "target_param": "task_id",
+                    "new_status": "in_progress",
+                    "note_template": "started"
+                }]
+            }
+        });
+        for (id, payload) in [
+            ("task-1", row("task", task)),
+            ("act-start", row("action_type", action)),
+        ] {
+            store.upsert(ns, id, vec![0.1; 4], payload).await.unwrap();
+        }
+
+        let inv = ActionInvocation {
+            namespace: ns.to_string(),
+            slug: "start-work".to_string(),
+            security: ActionSecurityContext {
+                authenticated_principal: "alice".to_string(),
+                requested_principal: None,
+            },
+            params: BTreeMap::from([("task_id".to_string(), json!("task-1"))]),
+        };
+        let outcome = apply_action(&store, &inv, &DummyActionEmbedder)
+            .await
+            .unwrap();
+        assert!(outcome.is_applied(), "{outcome:?}");
+
+        let (_, payload) = store.get(ns, "task-1").await.unwrap().unwrap();
+        let task = &payload.metadata["task"];
+        assert_eq!(task["status"], "in_progress", "{task}");
+        assert_eq!(task["history"][0]["session"], "action:start-work", "{task}");
+        assert!(crate::task::claim::read_claim(task).is_none(), "{task}");
+    }
 }

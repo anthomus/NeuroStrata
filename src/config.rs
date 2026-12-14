@@ -101,6 +101,24 @@ pub struct StoreConfig {
     pub max_db_bytes: Option<u64>,
 }
 
+/// What one session may work on.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, serde::Serialize)]
+#[serde(default)]
+pub struct CoordinationConfig {
+    /// A session that holds a task claims only within that task's tree: its
+    /// subtasks, and the tasks that block one of those. `false` lets it claim
+    /// any task. Read on every claim, so a change needs no daemon restart.
+    pub one_task_tree: bool,
+}
+
+impl Default for CoordinationConfig {
+    fn default() -> Self {
+        Self {
+            one_task_tree: true,
+        }
+    }
+}
+
 /// #414 owner ruling (2026-11-27): no megabyte knob is configuration. A legacy
 /// value is recognized only to fail with the exact byte replacement.
 fn legacy_pool_error(legacy_key: &str, replacement_key: &str, value: &str, mb: u64) -> String {
@@ -176,6 +194,9 @@ pub struct Config {
 
     #[serde(default)]
     pub store: StoreConfig,
+
+    #[serde(default)]
+    pub coordination: CoordinationConfig,
 
     #[serde(default)]
     pub rag_chat: crate::rag_chat::RagChatConfig,
@@ -255,6 +276,7 @@ impl Config {
                 hybrid_weights: default_hybrid_weights(),
                 storage_hygiene: crate::storage::snapshot::StorageHygieneConfig::default(),
                 store: StoreConfig::default(),
+                coordination: CoordinationConfig::default(),
                 rag_chat: crate::rag_chat::RagChatConfig::default(),
                 multimodal: crate::multimodal::MultimodalConfig::default(),
                 federation_allowed_hosts: Vec::new(),
@@ -1000,6 +1022,7 @@ mod tests {
             hybrid_weights: default_hybrid_weights(),
             storage_hygiene: crate::storage::StorageHygieneConfig::default(),
             store: StoreConfig::default(),
+            coordination: CoordinationConfig::default(),
             rag_chat: crate::rag_chat::RagChatConfig::default(),
             multimodal: crate::multimodal::MultimodalConfig::default(),
             federation_allowed_hosts: Vec::new(),
@@ -1048,6 +1071,22 @@ mod tests {
             DedupProviderMode::Jev,
             "legacy literal key must not auto-select Jev"
         );
+    }
+
+    #[test]
+    fn the_switch_is_on_when_the_config_does_not_name_it() {
+        let one_task_tree = |config: &str| {
+            let root = temp_dir("one-task-tree");
+            Config::load_from(&write_config_with(&root, config))
+                .unwrap()
+                .coordination
+                .one_task_tree
+        };
+        assert!(one_task_tree(r#"{"db_path":"test.db"}"#));
+        assert!(one_task_tree(r#"{"db_path":"test.db","coordination":{}}"#));
+        assert!(!one_task_tree(
+            r#"{"db_path":"test.db","coordination":{"one_task_tree":false}}"#
+        ));
     }
 
     /// Default config without a key must select `auto` (not Jev, not None).

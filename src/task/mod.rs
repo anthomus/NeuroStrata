@@ -3517,9 +3517,11 @@ fn seed_expand_next_hops(namespace: &str, seeds: &[String], edges: &[Value]) -> 
 /// clear the fields a concurrent claim has just written. One daemon process
 /// runs all of them (see [`claim_lock`]), so a process lock covers it.
 ///
-/// Lock order, outer to inner: `claim_lock(task_id)` -> [`SESSION_FILE_LOCK`]
-/// -> [`SessionFileLock`] (the `<session file>.lock` protocol) ->
-/// `CONFIG_WRITE_LOCK` (the atomic writer). A holder never
+/// Lock order, outer to inner: [`session_claim_lock`] -> `claim_lock(task_id)`
+/// -> [`SESSION_FILE_LOCK`] -> [`SessionFileLock`] (the `<session file>.lock`
+/// protocol) -> `CONFIG_WRITE_LOCK` (the atomic writer). A caller that needs
+/// several sessions' locks takes them in the order of their ids, and nothing
+/// takes a session's lock while it holds a `claim_lock`. A holder never
 /// takes a second task's `claim_lock`, and [`refresh_active_session_file`] /
 /// [`clear_finished_task_from_session_file`] never take one at all: they run
 /// under a claim-holder's guard (or a snapshot) and only reach for the session
@@ -7463,8 +7465,25 @@ pub async fn task_create_with_delivery(
 /// sequence. Weak entries so a lock is dropped once no claim holds it; dead
 /// entries are pruned on each call, so the map tracks live claims, not every
 /// task ever claimed.
-static CLAIM_LOCKS: OnceLock<StdMutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>> =
-    OnceLock::new();
+static CLAIM_LOCKS: LockRegistry<String> = OnceLock::new();
+
+type LockRegistry<K> = OnceLock<StdMutex<HashMap<K, Weak<tokio::sync::Mutex<()>>>>>;
+
+/// The lock registered for `key`, or a new one.
+fn registered_lock<K: Eq + std::hash::Hash>(
+    registry: &LockRegistry<K>,
+    key: K,
+) -> Arc<tokio::sync::Mutex<()>> {
+    let registry = registry.get_or_init(|| StdMutex::new(HashMap::new()));
+    let mut map = registry.lock().unwrap_or_else(|e| e.into_inner());
+    map.retain(|_, lock| lock.strong_count() > 0);
+    if let Some(lock) = map.get(&key).and_then(Weak::upgrade) {
+        return lock;
+    }
+    let lock = Arc::new(tokio::sync::Mutex::new(()));
+    map.insert(key, Arc::downgrade(&lock));
+    lock
+}
 
 /// The lock `handle_task_claim` holds across its whole load -> decide ->
 /// upsert sequence. Claim's only production caller runs inside the daemon's
@@ -7474,15 +7493,95 @@ static CLAIM_LOCKS: OnceLock<StdMutex<HashMap<String, Weak<tokio::sync::Mutex<()
 /// conditional write to build a CAS on, so the process lock is the smallest
 /// honest atomicity mechanism.
 pub(crate) fn claim_lock(task_id: &str) -> Arc<tokio::sync::Mutex<()>> {
-    let registry = CLAIM_LOCKS.get_or_init(|| StdMutex::new(HashMap::new()));
-    let mut map = registry.lock().unwrap_or_else(|e| e.into_inner());
-    map.retain(|_, lock| lock.strong_count() > 0);
-    if let Some(lock) = map.get(task_id).and_then(Weak::upgrade) {
-        return lock;
+    registered_lock(&CLAIM_LOCKS, task_id.to_string())
+}
+
+/// Namespace and session id -> the lock serializing that session's claims.
+static SESSION_CLAIM_LOCKS: LockRegistry<(String, String)> = OnceLock::new();
+
+/// Held from before a claim reads what the session holds until the claim is
+/// saved, so two claims at once by one session cannot both start a tree.
+/// Taken before any `claim_lock`; see [`SESSION_FILE_LOCK`] for the order.
+pub(crate) fn session_claim_lock(namespace: &str, session: &str) -> Arc<tokio::sync::Mutex<()>> {
+    registered_lock(
+        &SESSION_CLAIM_LOCKS,
+        (namespace.to_string(), session.to_string()),
+    )
+}
+
+/// The namespace's task rows.
+pub(crate) async fn task_rows(
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+) -> Result<Vec<SearchResult>, String> {
+    store
+        .list(namespace, None, Some("task"))
+        .await
+        .map_err(|e| {
+            format!(
+                "ERROR: could not list tasks in '{}': {}. Check neurostrata_list_namespaces.",
+                namespace, e
+            )
+        })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The config file the claim limit is read from in a test, never the
+    /// user's own.
+    static CLAIM_LIMIT_CONFIG: std::cell::RefCell<Option<std::path::PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Whether a session is limited to one task tree
+/// (`coordination.one_task_tree`). A missing or unreadable config file leaves
+/// the limit on.
+fn one_task_tree() -> bool {
+    #[cfg(test)]
+    let path = CLAIM_LIMIT_CONFIG.with(|path| path.borrow().clone());
+    #[cfg(not(test))]
+    let path = crate::config::Config::default_path().ok();
+    path.and_then(|path| crate::config::Config::load_from(&path).ok())
+        .is_none_or(|config| config.coordination.one_task_tree)
+}
+
+/// Whether `session` may claim `id`. With the limit switched off, every claim
+/// is judged as one without a session.
+fn claim_focus(
+    rows: &[SearchResult],
+    session: Option<&str>,
+    id: &str,
+    now: i64,
+) -> tree::FocusVerdict {
+    let limited = session.filter(|_| one_task_tree());
+    tree::TaskTree::new(rows, now).focus_verdict(limited, id)
+}
+
+const WAITS_FOR_NOTE: &str = "These tasks come first. Claim and finish them before working on this one, or correct blocked_by if it is wrong.";
+
+/// Puts `waits_for` on the reply to a claim: the task's unfinished blockers.
+/// A warning, not a refusal: a session holds its task while it clears what
+/// blocks it.
+fn add_waits_for(reply: &mut Value, rows: &[SearchResult], id: &str, now: i64) {
+    let mut waits_for: Vec<Value> = Vec::new();
+    for (id, row) in tree::TaskTree::new(rows, now).unfinished_blockers(id) {
+        let blocker = match row {
+            Some(r) => json!({
+                "id": r.id,
+                "title": r.payload.content,
+                "status": gate::task_status(r).as_str(),
+            }),
+            None => json!({ "id": id, "status": "not found" }),
+        };
+        // Two entries can name one task: a replaced task and its replacement.
+        if !waits_for.contains(&blocker) {
+            waits_for.push(blocker);
+        }
     }
-    let lock = Arc::new(tokio::sync::Mutex::new(()));
-    map.insert(task_id.to_string(), Arc::downgrade(&lock));
-    lock
+    if !waits_for.is_empty() {
+        reply["waits_for"] = json!(waits_for);
+        reply["waits_for_note"] = json!(WAITS_FOR_NOTE);
+    }
 }
 
 /// Stable id for the durable record of a completion's Superseded pulse.
@@ -7841,7 +7940,8 @@ pub(crate) enum ClaimOutcome {
         scope_root: std::path::PathBuf,
         scope: gate::GateScope,
     },
-    /// Another session holds a live claim: the error reply.
+    /// Another session holds a live claim, or the caller works on another
+    /// task: the error reply.
     Refused(String),
 }
 
@@ -7864,6 +7964,9 @@ pub(crate) struct Takeover<'a> {
 /// holders.
 /// `scope` resolves and judges the caller's scope; it runs only on the paths
 /// that write, after the machine accepted the move, as on main.
+/// `focus` refuses a claim outside the tree the caller works on, once nothing
+/// else refuses it. A claim the caller already holds is never refused.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn claim_into(
     task: &mut Task,
     holder: claim::Holder,
@@ -7872,6 +7975,7 @@ pub(crate) async fn claim_into(
     ctx: &Ctx,
     now: i64,
     takeover: Option<Takeover<'_>>,
+    focus: &tree::FocusVerdict,
 ) -> Result<ClaimOutcome, String> {
     let session = holder.session_id.clone();
     let real = claim::is_session(Some(&session));
@@ -7940,6 +8044,12 @@ pub(crate) async fn claim_into(
     let mut took_over_worktree = None;
     match decision {
         KernelClaimDecision::IdempotentSameSession | KernelClaimDecision::ReviveOwnEnded => {
+            // An ended claim is not held: taking it up again is a new claim.
+            if decision == KernelClaimDecision::ReviveOwnEnded {
+                if let Some(refusal) = focus.refusal() {
+                    return Ok(ClaimOutcome::Refused(refusal));
+                }
+            }
             // Rows written before attribution existed keep the holder but not
             // the branch/worktree: backfill what is missing so the strict gate
             // can judge them, and leave attributed rows as they are.
@@ -8113,6 +8223,9 @@ pub(crate) async fn claim_into(
         KernelClaimDecision::ClaimFromOpen | KernelClaimDecision::DelegateToFsm => {}
     }
     *task = apply(task, Status::InProgress, &ctx).map_err(|e| format!("ERROR: {}", e))?;
+    if let Some(refusal) = focus.refusal() {
+        return Ok(ClaimOutcome::Refused(refusal));
+    }
     // The claim is stamped with its own move, which a takeover's release
     // precedes: read_claim takes a release after the claim for an older
     // daemon's. An absent or empty task stamp keeps the move time, never
@@ -8446,6 +8559,12 @@ pub async fn task_claim_with_delivery(
         return rejection.to_string();
     }
 
+    let real_session = Some(session.as_str()).filter(|s| claim::is_session(Some(s)));
+    let _session_guard = match real_session {
+        Some(s) => Some(session_claim_lock(&namespace, s).lock_owned().await),
+        None => None,
+    };
+
     // Serialize the whole load -> decide -> upsert sequence per task: two
     // concurrent claims on one task can no longer both observe it unclaimed.
     let lock = claim_lock(&effective_id);
@@ -8479,6 +8598,15 @@ pub async fn task_claim_with_delivery(
     // task it claims that no one holds.
     let holder = claim::Holder::of_caller(session.clone(), arg_str(&args, "agent_id"));
     let now = chrono::Utc::now().timestamp();
+    // A claim without a session has no tree to stay in and reads no rows.
+    let rows = match real_session {
+        Some(_) => match task_rows(&store, &namespace).await {
+            Ok(rows) => rows,
+            Err(e) => return e,
+        },
+        None => Vec::new(),
+    };
+    let focus = claim_focus(&rows, real_session, &id, now);
     // The worktree a stale holder claimed in; its session file still names
     // the task under the old session until it is cleared after this claim.
     let scope = judged_scope(&args, &store, &namespace, "task_claim");
@@ -8493,6 +8621,7 @@ pub async fn task_claim_with_delivery(
             reason,
             holder: arg_str(&args, "holder_session_id"),
         }),
+        &focus,
     )
     .await
     {
@@ -8556,10 +8685,12 @@ pub async fn task_claim_with_delivery(
                 "task": task_summary(&id, &task.payload, false),
                 "claim": claim::view_of(task.payload.metadata.get("task"), now),
             });
+            add_waits_for(&mut body, &rows, &id, now);
             // Unlike the notes, the holder may not have these yet: a
             // ruling can be tied to the task after the first claim. A
             // read: other claims need not wait for it.
             drop(_claim_guard);
+            drop(_session_guard);
             add_task_decisions(&mut body, &store, &namespace, &id).await;
             add_related_rulings(&mut body, &store, &namespace, &id).await;
             return encode_task_reply(body);
@@ -8688,7 +8819,9 @@ pub async fn task_claim_with_delivery(
         "claim": claim::view_of(task.payload.metadata.get("task"), now),
         "subagent_prompt_injection": subagent_prompt,
     });
+    add_waits_for(&mut reply, &rows, &id, now);
     drop(_claim_guard);
+    drop(_session_guard);
     add_task_decisions(&mut reply, &store, &namespace, &id).await;
     add_related_rulings(&mut reply, &store, &namespace, &id).await;
     if let Some(hint) = hint_root
@@ -9029,6 +9162,14 @@ pub async fn handle_task_update(
         Err(e) => return e,
     };
 
+    // Only a move to in_progress can give the caller a claim.
+    let claiming_session = caller_session_id(arg_str(&args, "session_id"))
+        .filter(|s| target == Some(Status::InProgress) && claim::is_session(Some(s)));
+    let _session_guard = match &claiming_session {
+        Some(s) => Some(session_claim_lock(&namespace, s).lock_owned().await),
+        None => None,
+    };
+
     // Serialize the load -> decide -> save -> session-file sequence with
     // claims and completions of the same task, so an update can neither
     // resurrect a row a completion just finished nor overwrite a claim that
@@ -9074,6 +9215,15 @@ pub async fn handle_task_update(
             return format!("ERROR: task {} {}", id, why);
         }
     }
+    let claim_now = chrono::Utc::now().timestamp();
+    let mut rows = match &claiming_session {
+        Some(_) => match task_rows(&store, &namespace).await {
+            Ok(rows) => rows,
+            Err(e) => return e,
+        },
+        None => Vec::new(),
+    };
+    let focus = claim_focus(&rows, claiming_session.as_deref(), &id, claim_now);
     let mut new_claim = false;
     let history_before = task
         .task_field("history")
@@ -9176,6 +9326,7 @@ pub async fn handle_task_update(
                     &ctx,
                     now,
                     None,
+                    &focus,
                 )
                 .await
                 {
@@ -9193,6 +9344,21 @@ pub async fn handle_task_update(
                     Ok(ClaimOutcome::Claimed { .. }) => {}
                 }
             } else {
+                // An open row that still carries the caller's own claim comes
+                // back to the caller with the move.
+                let held = task
+                    .payload
+                    .metadata
+                    .get("task")
+                    .and_then(claim::read_claim);
+                if claiming
+                    && claim::relation_of(held.as_ref(), caller_session.as_deref())
+                        == KernelHolderRelation::Caller
+                {
+                    if let Some(refusal) = focus.refusal() {
+                        return refusal;
+                    }
+                }
                 // The machine releases the holder's marks with the move.
                 task = match apply(&task, to, &ctx) {
                     Ok(moved) => moved,
@@ -9375,6 +9541,7 @@ pub async fn handle_task_update(
         refresh_handoff_after_note(&store, &namespace, &task, &session_roots).await;
     }
     drop(_claim_guard);
+    drop(_session_guard);
     let event_id = arg_str(&args, "event_id")
         .unwrap_or(&format!("update-{}", id))
         .to_string();
@@ -9436,7 +9603,7 @@ pub async fn handle_task_update(
     if let Some(obj) = summary.as_object_mut() {
         obj.remove("description");
     }
-    encode(&json!({
+    let mut reply = json!({
         "id": id,
         "namespace": namespace,
         "status": task.status().as_str(),
@@ -9448,7 +9615,13 @@ pub async fn handle_task_update(
         "graph_lookup_nudge": Value::Null,
         "ruling_nudge": ruling_nudge(&id, note.as_deref(), ruling_rows.as_deref()),
         "redactions": redactions_json(&redactions),
-    }))
+    });
+    // The same call may have changed blocked_by.
+    if let Some(row) = rows.iter_mut().find(|r| r.id == id) {
+        row.payload = task.payload.clone();
+    }
+    add_waits_for(&mut reply, &rows, &id, claim_now);
+    encode(&reply)
 }
 
 // ── tool: neurostrata_task_list ────────────────────────────────────────────
@@ -9626,14 +9799,9 @@ pub async fn handle_task_list(args: Value, store: Arc<dyn VectorStore>) -> Strin
     // Task rows only: the listing and the blocker statuses both read tasks and
     // nothing else, and listing the whole namespace grew the daemon ~100 MB per
     // call.
-    let memories = match store.list(&namespace, None, Some("task")).await {
+    let memories = match task_rows(&store, &namespace).await {
         Ok(m) => m,
-        Err(e) => {
-            return format!(
-                "ERROR: could not list tasks in '{}': {}. Check neurostrata_list_namespaces.",
-                namespace, e
-            );
-        }
+        Err(e) => return e,
     };
     let now = chrono::Utc::now().timestamp();
     let statuses = task_statuses(&memories, now);
@@ -19604,7 +19772,7 @@ exit 0
 
         // Without it: the registry root, the main checkout.
         let without = create_task(&store, "MyProj", "unscoped work", 2).await;
-        claim(without.clone(), json!({})).await;
+        claim(without.clone(), json!({ "session_id": "ses_main" })).await;
         let main_scope = gate::GateScope::capture(&main);
         assert_eq!(main_scope.branch.as_deref(), Some("main"));
         assert_eq!(
@@ -22823,7 +22991,8 @@ exit 0
     #[tokio::test]
     async fn a_call_without_a_session_cannot_bypass_a_live_holder() {
         let store = store_with_namespace("MyProj").await;
-        for session in [None, Some(""), Some("unknown")] {
+        for (round, session) in [None, Some(""), Some("unknown")].into_iter().enumerate() {
+            let [first, second] = ["a", "b"].map(|name| format!("ses_{name}{round}"));
             let with_session = |mut args: Value| {
                 match session {
                     Some(s) => args["session_id"] = json!(s),
@@ -22833,7 +23002,7 @@ exit 0
                 args
             };
             let id = create_task(&store, "MyProj", "the work", 2).await;
-            claim_as(&store, &id, "ses_a").await;
+            claim_as(&store, &id, &first).await;
             let blocked = update_with(
                 &store,
                 &id,
@@ -22845,13 +23014,13 @@ exit 0
                 "sessionless caller must not bypass holder: {blocked}"
             );
             assert!(
-                !blocked.contains("ses_a"),
+                !blocked.contains(&first),
                 "refusal must not leak holder session id: {blocked}"
             );
             assert_eq!(stored_task(&store, &id).await["status"], "in_progress");
 
             let id = create_task(&store, "MyProj", "other work", 2).await;
-            claim_as(&store, &id, "ses_a").await;
+            claim_as(&store, &id, &second).await;
             let err = complete_with(&store, &id, with_session(json!({})))
                 .await
                 .expect_err("sessionless caller must not complete another holder's task");
@@ -22860,7 +23029,7 @@ exit 0
                 "{err}"
             );
             assert!(
-                !err.contains("ses_a"),
+                !err.contains(&second),
                 "refusal must not leak holder session id: {err}"
             );
             assert_eq!(stored_task(&store, &id).await["status"], "in_progress");
@@ -23219,16 +23388,17 @@ exit 0
             assert_eq!(task["assignee"].as_str(), assignee, "{shape}: {task}");
             assert!(claim::is_unheld(Some(&task)), "{shape}: {task}");
 
+            let resumer = format!("ses_c_{id}");
             let reply = update_with(
                 &store,
                 &id,
-                json!({ "session_id": "ses_c", "status": "in_progress", "note": "go on" }),
+                json!({ "session_id": resumer, "status": "in_progress", "note": "go on" }),
             )
             .await;
             assert!(!reply.starts_with("ERROR"), "{shape}: {reply}");
             let task = stored_task(&store, &id).await;
             assert_eq!(
-                task["claim"]["holder"]["session_id"], "ses_c",
+                task["claim"]["holder"]["session_id"], resumer,
                 "{shape}: {task}"
             );
         }
@@ -25104,14 +25274,18 @@ exit 0
         let store = store_with_namespace("MyProj").await;
         for iteration in 0..6 {
             let root = git_checkout();
+            let [s1, s2] = ["s1", "s2"].map(|name| format!("{name}-{iteration}"));
             let t1 = create_task(&store, "MyProj", "first session's work", 2).await;
             let t2 = create_task(&store, "MyProj", "second session's work", 2).await;
-            let spawn_claim = |id: String, session: &'static str| {
+            let spawn_claim = |id: String, session: String| {
                 let store = store.clone();
                 let root = root.path().to_path_buf();
-                tokio::spawn(async move { claim_from(&store, &id, session, &root).await })
+                tokio::spawn(async move { claim_from(&store, &id, &session, &root).await })
             };
-            let (a, b) = (spawn_claim(t1.clone(), "s1"), spawn_claim(t2.clone(), "s2"));
+            let (a, b) = (
+                spawn_claim(t1.clone(), s1.clone()),
+                spawn_claim(t2.clone(), s2.clone()),
+            );
             tokio::time::timeout(std::time::Duration::from_secs(60), async {
                 a.await.unwrap();
                 b.await.unwrap();
@@ -25122,8 +25296,8 @@ exit 0
             assert_eq!(
                 sessions_shape(&file),
                 json!({
-                    "s1": { "task_id": t1, "status": "in_progress", "task_ids": [t1] },
-                    "s2": { "task_id": t2, "status": "in_progress", "task_ids": [t2] }
+                    (s1): { "task_id": t1, "status": "in_progress", "task_ids": [t1] },
+                    (s2): { "task_id": t2, "status": "in_progress", "task_ids": [t2] }
                 }),
                 "iteration {iteration}: {file}"
             );
@@ -28661,7 +28835,9 @@ exit 0
 
         // Superseded by non-empty superseded_by.
         let id_superseded = create_task(&store, "MyProj", "work b", 2).await;
-        claim(&store, &id_superseded).await;
+        assert!(claim_as(&store, &id_superseded, "ses_b")
+            .await
+            .contains("in_progress"));
         let superseded_mem = put_decision(
             &store,
             "fact",
@@ -28673,7 +28849,7 @@ exit 0
             json!({
                 "namespace": "MyProj",
                 "id": id_superseded,
-                "session_id": "ses_a",
+                "session_id": "ses_b",
                 "reason": "done",
                 "link_memory_id": superseded_mem
             }),
@@ -28707,7 +28883,9 @@ exit 0
         // successor: the generic block applies and the raw value is not
         // echoed into the error.
         let id_nonstr = create_task(&store, "MyProj", "work d", 2).await;
-        claim(&store, &id_nonstr).await;
+        assert!(claim_as(&store, &id_nonstr, "ses_c")
+            .await
+            .contains("in_progress"));
         let nonstr_mem = put_decision(
             &store,
             "fact",
@@ -28719,7 +28897,7 @@ exit 0
             json!({
                 "namespace": "MyProj",
                 "id": id_nonstr,
-                "session_id": "ses_a",
+                "session_id": "ses_c",
                 "reason": "done",
                 "link_memory_id": nonstr_mem
             }),
@@ -28745,12 +28923,14 @@ exit 0
 
         // Inline memory carrying superseded_by (no valid_to) must also be rejected.
         let id_inline = create_task(&store, "MyProj", "work c", 2).await;
-        claim(&store, &id_inline).await;
+        assert!(claim_as(&store, &id_inline, "ses_d")
+            .await
+            .contains("in_progress"));
         let err = handle_task_complete(
             json!({
                 "namespace": "MyProj",
                 "id": id_inline,
-                "session_id": "ses_a",
+                "session_id": "ses_d",
                 "reason": "done",
                 "memory": {
                     "content": "inline superseded lesson",
@@ -30897,9 +31077,9 @@ exit 0
         let store = store_with_namespace("MyProj").await;
         let token = scanner_fixture();
 
-        for field in ["user_id", "agent_name"] {
+        for (field, session) in [("user_id", "ses_a"), ("agent_name", "ses_b")] {
             let id = create_task(&store, "MyProj", "complete identity", 2).await;
-            claim(&store, &id).await;
+            assert!(claim_as(&store, &id, session).await.contains("in_progress"));
             let before = store.list("MyProj", None, None).await.unwrap().len();
             let mut args = json!({
                 "namespace": "MyProj",
@@ -30920,7 +31100,7 @@ exit 0
                 "a refused completion writes no extraction and no follow-up"
             );
             assert!(
-                !receipt_present("ses_a", &id, &format!("complete-{}", id)),
+                !receipt_present(session, &id, &format!("complete-{}", id)),
                 "a refused completion records no receipt"
             );
         }
@@ -31167,7 +31347,9 @@ exit 0
         // A child whose parent is still in progress stays parked: a live
         // completion still owns it.
         let parent2 = create_task(&store, "MyProj", "parent 2", 2).await;
-        claim(&store, &parent2).await;
+        assert!(claim_as(&store, &parent2, "ses_b")
+            .await
+            .contains("in_progress"));
         let mut task_meta = Map::new();
         task_meta.insert("spawned_from".to_string(), json!(parent2));
         task_meta.insert("follow_up_staged".to_string(), json!(true));
@@ -36420,7 +36602,7 @@ exit 0
                 json!({
                     "id": fid,
                     "namespace": "MyProj",
-                    "session_id": "s2",
+                    "session_id": format!("s2-{fid}"),
                     "assignee": "tester"
                 }),
                 inner.clone(),
@@ -37351,5 +37533,412 @@ exit 0
             task["claim"]["history"][0]["ended"]["reason"], "released",
             "{task}"
         );
+    }
+
+    /// A session claims only within the task tree it is working on.
+    mod one_tree_per_session {
+        use super::*;
+
+        async fn task(store: &Arc<dyn VectorStore>, title: &str, extra: Value) -> String {
+            create_related_task(store, title, extra).await
+        }
+
+        async fn start(store: &Arc<dyn VectorStore>, id: &str, session: &str) -> String {
+            update_with(
+                store,
+                id,
+                json!({ "session_id": session, "status": "in_progress" }),
+            )
+            .await
+        }
+
+        async fn release(store: &Arc<dyn VectorStore>, id: &str, session: &str) {
+            accepted(
+                &update_with(
+                    store,
+                    id,
+                    json!({ "session_id": session, "status": "open" }),
+                )
+                .await,
+            );
+        }
+
+        fn accepted(reply: &str) -> Value {
+            serde_json::from_str(reply).unwrap_or_else(|_| panic!("refused: {reply}"))
+        }
+
+        /// The refusal names `focus`, and no session.
+        fn assert_outside(reply: &str, focus: &str) {
+            assert!(
+                reply.starts_with("ERROR: this session is working on")
+                    && reply.contains(&format!("({focus})")),
+                "{reply}"
+            );
+            assert!(!reply.contains("ses_"), "no session id: {reply}");
+        }
+
+        /// Writes the daemon's config file for this test. The limit is on
+        /// again when the guard is dropped.
+        struct LimitConfig(tempfile::TempDir);
+
+        impl LimitConfig {
+            fn new(config: &str) -> Self {
+                let dir = tempfile::tempdir().unwrap();
+                CLAIM_LIMIT_CONFIG
+                    .with(|path| *path.borrow_mut() = Some(dir.path().join("config.json")));
+                let limit = Self(dir);
+                limit.write(config);
+                limit
+            }
+
+            fn write(&self, config: &str) {
+                std::fs::write(self.0.path().join("config.json"), config).unwrap();
+            }
+        }
+
+        impl Drop for LimitConfig {
+            fn drop(&mut self) {
+                CLAIM_LIMIT_CONFIG.with(|path| *path.borrow_mut() = None);
+            }
+        }
+
+        const LIMIT_OFF: &str = r#"{"coordination":{"one_task_tree":false}}"#;
+
+        /// Two unrelated tasks `session` holds from before the limit.
+        async fn two_old_trees(store: &Arc<dyn VectorStore>, session: &str) -> (String, String) {
+            let first = task(store, "first old tree", json!({})).await;
+            let second = task(store, "second old tree", json!({})).await;
+            let _limit = LimitConfig::new(LIMIT_OFF);
+            accepted(&claim_as(store, &first, session).await);
+            accepted(&claim_as(store, &second, session).await);
+            (first, second)
+        }
+
+        #[tokio::test]
+        async fn a_second_unrelated_claim_is_refused_and_names_the_focus() {
+            let store = store_with_namespace("MyProj").await;
+            let focus = task(&store, "the focus", json!({})).await;
+            let other = task(&store, "unrelated", json!({})).await;
+            accepted(&claim_as(&store, &focus, "ses_a").await);
+            let before = store.get("MyProj", &other).await.unwrap().unwrap().1;
+
+            let refused = claim_as(&store, &other, "ses_a").await;
+            assert_outside(&refused, &focus);
+            assert!(refused.contains("'the focus'"), "{refused}");
+            let after = store.get("MyProj", &other).await.unwrap().unwrap().1;
+            assert_eq!(after.metadata, before.metadata, "the row is unchanged");
+
+            // Another session is free to take it, and this one once it has
+            // released its focus.
+            accepted(&claim_as(&store, &other, "ses_b").await);
+            release(&store, &other, "ses_b").await;
+            release(&store, &focus, "ses_a").await;
+            accepted(&claim_as(&store, &other, "ses_a").await);
+        }
+
+        #[tokio::test]
+        async fn a_session_claims_subtasks_and_blockers_of_its_focus() {
+            for extra in [json!({}), json!({ "agent_id": "agent_x" })] {
+                let store = store_with_namespace("MyProj").await;
+                let blocker = task(&store, "blocker", json!({})).await;
+                let focus = task(&store, "focus", json!({ "blocked_by": [blocker] })).await;
+                let below = task(&store, "subtask", json!({ "parent_id": focus })).await;
+                let deeper = task(&store, "its subtask", json!({ "parent_id": below })).await;
+                let under = task(&store, "under blocker", json!({ "parent_id": blocker })).await;
+                accepted(&claim_as(&store, &focus, "ses_a").await);
+                for id in [&deeper, &below, &under, &blocker] {
+                    let reply = accepted(&claim_with(&store, id, "ses_a", extra.clone()).await);
+                    assert_eq!(reply["status"], "in_progress", "{reply}");
+                    assert_eq!(
+                        stored_task(&store, id).await["claim"]["holder"]["agent_id"],
+                        extra["agent_id"]
+                    );
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn a_subagent_cannot_claim_outside_its_sessions_tree() {
+            let store = store_with_namespace("MyProj").await;
+            let focus = task(&store, "focus", json!({})).await;
+            let other = task(&store, "unrelated", json!({})).await;
+            accepted(&claim_as(&store, &focus, "ses_a").await);
+            let agent = json!({ "agent_id": "agent_x" });
+            let refused = claim_with(&store, &other, "ses_a", agent).await;
+            assert_outside(&refused, &focus);
+            assert_eq!(stored_task(&store, &other).await["status"], "open");
+        }
+
+        #[tokio::test]
+        async fn two_sessions_work_on_two_tasks_of_one_epic() {
+            let store = store_with_namespace("MyProj").await;
+            let epic = task(&store, "epic", json!({ "task_type": "epic" })).await;
+            let one = task(&store, "one", json!({ "parent_id": epic })).await;
+            let two = task(&store, "two", json!({ "parent_id": epic })).await;
+            accepted(&claim_as(&store, &one, "ses_a").await);
+            accepted(&claim_as(&store, &two, "ses_b").await);
+            // The focus is the task claimed, not the epic above it.
+            let three = task(&store, "three", json!({ "parent_id": epic })).await;
+            assert_outside(&claim_as(&store, &three, "ses_a").await, &one);
+        }
+
+        #[tokio::test]
+        async fn repeating_a_claim_answers_already_claimed() {
+            let store = store_with_namespace("MyProj").await;
+            let focus = task(&store, "focus", json!({})).await;
+            let below = task(&store, "subtask", json!({ "parent_id": focus })).await;
+            accepted(&claim_as(&store, &focus, "ses_a").await);
+            accepted(&claim_as(&store, &below, "ses_a").await);
+            let (first, second) = two_old_trees(&store, "ses_old").await;
+            for (id, session) in [
+                (&focus, "ses_a"),
+                (&below, "ses_a"),
+                (&first, "ses_old"),
+                (&second, "ses_old"),
+            ] {
+                let reply = accepted(&claim_as(&store, id, session).await);
+                assert_eq!(reply["note"], "already claimed by this session", "{reply}");
+                accepted(&start(&store, id, session).await);
+            }
+        }
+
+        #[tokio::test]
+        async fn a_session_with_two_old_trees_works_in_both_and_starts_no_third() {
+            let store = store_with_namespace("MyProj").await;
+            let (first, second) = two_old_trees(&store, "ses_a").await;
+            for parent in [&first, &second] {
+                let below = task(&store, "subtask", json!({ "parent_id": parent })).await;
+                accepted(&claim_as(&store, &below, "ses_a").await);
+            }
+            let third = task(&store, "third", json!({})).await;
+            let refused = claim_as(&store, &third, "ses_a").await;
+            assert_outside(&refused, &first);
+            assert_outside(&refused, &second);
+        }
+
+        #[tokio::test]
+        async fn a_takeover_outside_the_tree_is_refused() {
+            let store = store_with_namespace("MyProj").await;
+            let focus = task(&store, "focus", json!({})).await;
+            let other = task(&store, "held by another session", json!({})).await;
+            accepted(&claim_as(&store, &focus, "ses_a").await);
+            accepted(&claim_as(&store, &other, "ses_b").await);
+            let takeover = |session: &'static str| {
+                let gone = json!({ "takeover": true, "reason": "the owner says it is gone",
+                                   "holder_session_id": "ses_b" });
+                crate::server::with_authenticated_principal_for_test(
+                    "admin",
+                    claim_with(&store, &other, session, gone),
+                )
+            };
+
+            // Without a takeover, the holder is the reason given first.
+            let live = claim_as(&store, &other, "ses_a").await;
+            assert!(live.contains("that claim is live"), "{live}");
+            let before = stored_task(&store, &other).await;
+            assert_outside(&takeover("ses_a").await, &focus);
+            assert_eq!(stored_task(&store, &other).await, before);
+
+            // A stale claim needs no takeover, and is outside all the same.
+            age_claim(&store, &other).await;
+            let before = stored_task(&store, &other).await;
+            assert_outside(&claim_as(&store, &other, "ses_a").await, &focus);
+            assert_eq!(stored_task(&store, &other).await, before);
+
+            // A session that holds nothing may take it over.
+            accepted(&takeover("ses_c").await);
+        }
+
+        #[tokio::test]
+        async fn taking_up_an_ended_claim_again_obeys_the_same_rule() {
+            let store = store_with_namespace("MyProj").await;
+            let earlier = task(&store, "earlier", json!({})).await;
+            let focus = task(&store, "focus", json!({})).await;
+            accepted(&claim_as(&store, &earlier, "ses_a").await);
+            edit_task(&store, &earlier, |t| {
+                let mut held = claim::read_claim(t).unwrap();
+                let reason = claim::EndReason::SessionEnded;
+                claim::end_claim(&mut held, reason, &machine::timestamp(), None, None);
+                claim::write_claim(t.as_object_mut().unwrap(), &held, None);
+            })
+            .await;
+            accepted(&claim_as(&store, &focus, "ses_a").await);
+            let before = stored_task(&store, &earlier).await;
+            assert_outside(&claim_as(&store, &earlier, "ses_a").await, &focus);
+            assert_eq!(stored_task(&store, &earlier).await, before);
+
+            release(&store, &focus, "ses_a").await;
+            let reply = accepted(&claim_as(&store, &earlier, "ses_a").await);
+            assert_eq!(reply["note"], "already claimed by this session", "{reply}");
+        }
+
+        #[tokio::test]
+        async fn with_the_switch_off_a_session_claims_unrelated_tasks() {
+            let store = store_with_namespace("MyProj").await;
+            let mut tasks = Vec::new();
+            for title in ["one", "two", "three", "four"] {
+                tasks.push(task(&store, title, json!({})).await);
+            }
+            accepted(&claim_as(&store, &tasks[0], "ses_a").await);
+            let limit = LimitConfig::new(LIMIT_OFF);
+            accepted(&claim_as(&store, &tasks[1], "ses_a").await);
+            accepted(&start(&store, &tasks[2], "ses_a").await);
+
+            // The file is read on every claim. One that cannot be read
+            // leaves the limit on.
+            limit.write("not json");
+            assert_outside(&claim_as(&store, &tasks[3], "ses_a").await, &tasks[0]);
+            limit.write(LIMIT_OFF);
+            accepted(&claim_as(&store, &tasks[3], "ses_a").await);
+        }
+
+        #[tokio::test]
+        async fn moving_a_task_to_in_progress_obeys_the_same_rule() {
+            let store = store_with_namespace("MyProj").await;
+            let focus = task(&store, "focus", json!({})).await;
+            let below = task(&store, "subtask", json!({ "parent_id": focus })).await;
+            let other = task(&store, "unrelated", json!({})).await;
+            let blocked = task(&store, "unrelated and blocked", json!({})).await;
+            let own = task(&store, "open under its own claim", json!({})).await;
+            accepted(
+                &update_with(
+                    &store,
+                    &blocked,
+                    json!({ "status": "blocked", "note": "waits" }),
+                )
+                .await,
+            );
+            // An older daemon left an open row with its claim still on it.
+            accepted(&claim_as(&store, &own, "ses_a").await);
+            edit_task(&store, &own, |t| t["status"] = json!("open")).await;
+
+            accepted(&start(&store, &focus, "ses_a").await);
+            accepted(&start(&store, &below, "ses_a").await);
+            for id in [&other, &blocked, &own] {
+                let before = stored_task(&store, id).await;
+                let refused = update_with(
+                    &store,
+                    id,
+                    json!({ "session_id": "ses_a", "status": "in_progress", "note": "go" }),
+                )
+                .await;
+                assert_outside(&refused, &focus);
+                assert_eq!(stored_task(&store, id).await, before);
+            }
+            // Any other update of a task outside the tree stays possible.
+            accepted(
+                &update_with(
+                    &store,
+                    &other,
+                    json!({ "session_id": "ses_a", "note": "seen" }),
+                )
+                .await,
+            );
+
+            release(&store, &below, "ses_a").await;
+            release(&store, &focus, "ses_a").await;
+            accepted(&start(&store, &own, "ses_a").await);
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn two_claims_at_once_by_one_session_give_one_focus() {
+            let store = store_with_namespace("MyProj").await;
+            for round in 0..20 {
+                let session = format!("ses_{round}");
+                let one = task(&store, "one", json!({})).await;
+                let two = task(&store, "two", json!({})).await;
+                let claim = |id: String, by_update: bool| {
+                    let (store, session) = (store.clone(), session.clone());
+                    tokio::spawn(async move {
+                        if by_update {
+                            start(&store, &id, &session).await
+                        } else {
+                            claim_as(&store, &id, &session).await
+                        }
+                    })
+                };
+                let (a, b) = tokio::join!(claim(one, false), claim(two, round % 2 == 1));
+                let replies = [a.unwrap(), b.unwrap()];
+                let refused = replies.iter().filter(|r| r.starts_with("ERROR")).count();
+                assert_eq!(refused, 1, "round {round}: {replies:?}");
+                assert!(
+                    replies
+                        .iter()
+                        .any(|r| r.starts_with("ERROR: this session is working on")),
+                    "round {round}: {replies:?}"
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn a_claim_without_a_session_is_unchanged() {
+            let store = store_with_namespace("MyProj").await;
+            let blocker = task(&store, "blocker", json!({})).await;
+            for session in [json!(null), json!("unknown")] {
+                for title in ["one", "two"] {
+                    let id = task(&store, title, json!({ "blocked_by": [blocker] })).await;
+                    let reply = accepted(
+                        &update_with(
+                            &store,
+                            &id,
+                            json!({ "session_id": session, "status": "in_progress" }),
+                        )
+                        .await,
+                    );
+                    assert_eq!(reply["status"], "in_progress", "{reply}");
+                    assert!(reply.get("waits_for").is_none(), "{reply}");
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn a_claim_names_unfinished_blockers() {
+            let store = store_with_namespace("MyProj").await;
+            let working = task(&store, "still being done", json!({})).await;
+            let finished = task(&store, "finished", json!({})).await;
+            let old = task(&store, "replaced", json!({})).await;
+            let new = task(&store, "its replacement", json!({})).await;
+            let id = task(&store, "waits", json!({})).await;
+            accepted(&claim_as(&store, &working, "ses_other").await);
+            edit_task(&store, &finished, |t| t["status"] = json!("done")).await;
+            let (vector, mut payload) = store.get("MyProj", &old).await.unwrap().unwrap();
+            payload.metadata["valid_to"] = json!(chrono::Utc::now().timestamp() - 10);
+            payload.metadata["superseded_by"] = json!(new);
+            store.upsert("MyProj", &old, vector, payload).await.unwrap();
+            let blocked_by = json!([working, "myproj-gone", finished, old, new]);
+            edit_task(&store, &id, |t| t["blocked_by"] = blocked_by).await;
+
+            let expected = json!([
+                { "id": working, "title": "still being done", "status": "in_progress" },
+                { "id": "myproj-gone", "status": "not found" },
+                { "id": new, "title": "its replacement", "status": "open" },
+            ]);
+            let assert_waits = |reply: &str| {
+                let parsed = accepted(reply);
+                assert_eq!(parsed["status"], "in_progress", "{reply}");
+                assert_eq!(parsed["waits_for"], expected, "{reply}");
+                assert_eq!(parsed["waits_for_note"], WAITS_FOR_NOTE);
+                assert!(!reply.contains("ses_other"), "no session id: {reply}");
+            };
+            assert_waits(&claim_as(&store, &id, "ses_a").await);
+            assert_waits(&claim_as(&store, &id, "ses_a").await);
+            assert_waits(&start(&store, &id, "ses_a").await);
+            release(&store, &id, "ses_a").await;
+            assert_waits(&start(&store, &id, "ses_a").await);
+
+            // The reply goes by the blockers the same call has just set.
+            let reply = update_with(
+                &store,
+                &id,
+                json!({ "session_id": "ses_a", "status": "in_progress",
+                        "blocked_by": [finished] }),
+            )
+            .await;
+            for reply in [reply, claim_as(&store, &id, "ses_a").await] {
+                let reply = accepted(&reply);
+                assert!(reply.get("waits_for").is_none(), "{reply}");
+                assert!(reply.get("waits_for_note").is_none(), "{reply}");
+            }
+        }
     }
 }
