@@ -1,0 +1,653 @@
+//! What one session works on: a task, the subtasks below it, and the tasks
+//! that block one of those.
+//!
+//! The tree is read from the namespace's task rows and nothing is stored. This
+//! module is the only place that walks it, so a claim, a release, a completion
+//! and the push gate cannot disagree about what belongs together.
+
+use super::claim;
+use super::gate;
+use super::machine::Status;
+use super::{blocked_by_of, task_parents, task_statuses, unfinished_blocked_by};
+use crate::formal_kernel::{evaluate_focus_decision, KernelFocusDecision};
+use crate::lexical::archived_flag;
+use crate::traits::SearchResult;
+use chrono::{DateTime, FixedOffset};
+use std::collections::{HashMap, HashSet};
+
+pub(crate) struct TaskTree<'a> {
+    rows: &'a [SearchResult],
+    by_id: HashMap<&'a str, &'a SearchResult>,
+    /// A replaced task's id to the id of the live task that replaced it.
+    replaced_by: HashMap<&'a str, &'a str>,
+    subtasks: HashMap<&'a str, Vec<&'a str>>,
+    now: i64,
+}
+
+// The claim, release, completion and push paths call this next; remove the
+// attribute with the first of them.
+#[allow(dead_code)]
+impl<'a> TaskTree<'a> {
+    /// `rows` is the namespace's task rows; other rows are ignored.
+    pub(crate) fn new(rows: &'a [SearchResult], now: i64) -> Self {
+        let tasks = || rows.iter().filter(|r| gate::is_task(r));
+        let replaced_by = tasks()
+            .filter(|r| gate::is_retired(&r.payload.metadata, now))
+            .filter_map(|r| {
+                let live = gate::live_successor(&r.payload.metadata, rows, now)?;
+                gate::is_task(live).then_some((r.id.as_str(), live.id.as_str()))
+            })
+            .collect();
+        let mut tree = Self {
+            rows,
+            by_id: tasks().map(|r| (r.id.as_str(), r)).collect(),
+            replaced_by,
+            subtasks: HashMap::new(),
+            now,
+        };
+        // A replaced task's own parents are history: its replacement has its own.
+        for row in tasks().filter(|r| !tree.replaced_by.contains_key(r.id.as_str())) {
+            for parent in task_parents(&row.payload) {
+                let parent = tree.current(parent);
+                tree.subtasks.entry(parent).or_default().push(&row.id);
+            }
+        }
+        tree
+    }
+
+    /// The id that carries the work now: `id`, or the task that replaced it.
+    fn current<'s>(&self, id: &'s str) -> &'s str
+    where
+        'a: 's,
+    {
+        self.replaced_by.get(id).copied().unwrap_or(id)
+    }
+
+    /// `root` and every task below it, nearest first, each one once. With
+    /// `blockers`, also the tasks that block one of those, and theirs.
+    fn walk<'s>(&'s self, root: &'s str, blockers: bool) -> Vec<&'s str> {
+        let root = self.current(root);
+        let mut seen = HashSet::from([root]);
+        let mut found = vec![root];
+        let mut next = 0;
+        while let Some(&id) = found.get(next) {
+            next += 1;
+            let below = self.subtasks.get(id).into_iter().flatten().copied();
+            let blocking = self
+                .by_id
+                .get(id)
+                .filter(|_| blockers)
+                .map(|row| blocked_by_of(&row.payload))
+                .unwrap_or_default();
+            for step in below.chain(blocking) {
+                let step = self.current(step);
+                if seen.insert(step) {
+                    found.push(step);
+                }
+            }
+        }
+        found
+    }
+
+    /// `id` is `root`, a subtask of it, or a blocker of one of those, at any
+    /// depth.
+    pub(crate) fn contains(&self, root: &str, id: &str) -> bool {
+        self.walk(root, true).contains(&self.current(id))
+    }
+
+    /// Subtasks at any depth that still count as unfinished. Blockers are not
+    /// subtasks.
+    pub(crate) fn unfinished_subtasks(&self, root: &str) -> Vec<&'a SearchResult> {
+        self.walk(root, false)
+            .into_iter()
+            .skip(1)
+            .filter_map(|id| self.by_id.get(id).copied())
+            .filter(|r| {
+                gate::task_status(r) != Status::Done
+                    && !gate::is_retired(&r.payload.metadata, self.now)
+                    && !archived_flag(&r.payload.metadata)
+            })
+            .collect()
+    }
+
+    /// The task's own blockers that are not done, in `blocked_by` order: the
+    /// ones that keep it out of the ready list. A missing one has no row, and
+    /// a replaced one comes with the row of the task that replaced it.
+    pub(crate) fn unfinished_blockers(&self, id: &str) -> Vec<(String, Option<&'a SearchResult>)> {
+        let Some(row) = self.by_id.get(self.current(id)) else {
+            return Vec::new();
+        };
+        unfinished_blocked_by(&row.payload, &task_statuses(self.rows, self.now))
+            .into_iter()
+            .map(|dep| {
+                let row = self.by_id.get(self.current(dep)).copied();
+                (dep.to_string(), row)
+            })
+            .collect()
+    }
+
+    /// In progress, held by `session`, claim not ended. Age does not matter.
+    /// A retired row is history and holds nothing, as in the push gate.
+    pub(crate) fn held_by(&self, session: &str) -> Vec<&'a SearchResult> {
+        self.rows
+            .iter()
+            .filter(|r| gate::is_task(r) && gate::task_status(r) == Status::InProgress)
+            .filter(|r| !gate::is_retired(&r.payload.metadata, self.now))
+            .filter(|r| {
+                claim_of(r).is_some_and(|c| c.ended.is_none() && c.holder.session_id == session)
+            })
+            .collect()
+    }
+
+    /// Held tasks that are in no other held task's tree, earliest claim first.
+    /// Tasks in a loop are in each other's trees; the first one claimed stands
+    /// for them, so a session that holds something always has a focus.
+    pub(crate) fn focuses(&self, session: &str) -> Vec<&'a SearchResult> {
+        let mut held = self.held_by(session);
+        // A claim without a readable time is from before times were recorded.
+        held.sort_by_cached_key(|r| (claim_time(r), r.id.clone()));
+        let trees: Vec<HashSet<&str>> = held
+            .iter()
+            .map(|r| self.walk(&r.id, true).into_iter().collect())
+            .collect();
+        let inside = |task: usize, tree: usize| trees[tree].contains(held[task].id.as_str());
+        (0..held.len())
+            .filter(|&task| {
+                (0..held.len()).all(|other| {
+                    other == task || !inside(task, other) || (inside(other, task) && task < other)
+                })
+            })
+            .map(|task| held[task])
+            .collect()
+    }
+
+    /// Whether `session` may claim `id`, and the tasks it is working on.
+    pub(crate) fn focus_verdict(&self, session: Option<&str>, id: &str) -> FocusVerdict {
+        let session = session.filter(|s| claim::is_session(Some(s)));
+        let held = session.map(|s| self.held_by(s)).unwrap_or_default();
+        let focuses = session.map(|s| self.focuses(s)).unwrap_or_default();
+        let decision = evaluate_focus_decision(
+            session.is_some(),
+            !held.is_empty(),
+            held.iter().any(|r| r.id == self.current(id)),
+            focuses.iter().any(|f| self.contains(&f.id, id)),
+        );
+        FocusVerdict {
+            decision,
+            focuses: focuses
+                .iter()
+                .map(|r| (r.id.clone(), r.payload.content.clone()))
+                .collect(),
+        }
+    }
+}
+
+fn claim_of(row: &SearchResult) -> Option<claim::Claim> {
+    claim::read_claim(row.payload.metadata.get("task")?)
+}
+
+fn claim_time(row: &SearchResult) -> Option<DateTime<FixedOffset>> {
+    DateTime::parse_from_rfc3339(&claim_of(row)?.claimed_at?).ok()
+}
+
+pub(crate) struct FocusVerdict {
+    pub(crate) decision: KernelFocusDecision,
+    /// (id, title) of each focus, for the refusal.
+    pub(crate) focuses: Vec<(String, String)>,
+}
+
+// Removed with the one on `TaskTree`.
+#[allow(dead_code)]
+impl FocusVerdict {
+    /// None when the claim may go ahead.
+    pub(crate) fn refusal(&self) -> Option<String> {
+        if self.decision != KernelFocusDecision::RefuseOutsideTree {
+            return None;
+        }
+        let names: Vec<String> = self
+            .focuses
+            .iter()
+            .map(|(id, title)| format!("'{title}' ({id})"))
+            .collect();
+        let (working_on, these) = match names.split_last() {
+            Some((last, rest)) if !rest.is_empty() => {
+                (format!("{} and {last}", rest.join(", ")), "them")
+            }
+            _ => (names.concat(), "this one"),
+        };
+        Some(format!(
+            "ERROR: this session is working on {working_on}. File the new work with \
+             neurostrata_task_create and carry on. If this task cannot be finished without it, \
+             list it in that task's blocked_by, then claim it. To change tasks, save a handoff \
+             and release {these} first: neurostrata_task_update with status 'open' and a note \
+             that says why."
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::traits::MemoryPayload;
+    use serde_json::{json, Value};
+
+    const NOW: i64 = 1_800_000_000;
+
+    /// A task row titled `Title ID`. A session's claim starts at 10:00.
+    fn row(
+        id: &str,
+        parents: &[&str],
+        blocked_by: &[&str],
+        status: &str,
+        session: Option<&str>,
+    ) -> SearchResult {
+        let mut task = json!({ "status": status, "blocked_by": blocked_by });
+        if let Some(s) = session {
+            task["session_id"] = json!(s);
+            task["claim"] = json!({
+                "holder": { "session_id": s },
+                "claimed_at": "2026-12-14T10:00:00Z",
+                "seen_at": "2026-12-14T10:00:00Z",
+            });
+        }
+        SearchResult {
+            id: id.into(),
+            score: 1.0,
+            payload: MemoryPayload {
+                content: format!("Title {id}"),
+                user_id: "proj".into(),
+                memory_type: "task".into(),
+                agent_name: None,
+                location: String::new(),
+                location_lines: String::new(),
+                metadata: json!({ "contained_by": parents, "task": task }),
+            },
+            evidence: None,
+        }
+    }
+
+    fn claimed_at(mut row: SearchResult, at: &str) -> SearchResult {
+        row.payload.metadata["task"]["claim"]["claimed_at"] = json!(at);
+        row
+    }
+
+    fn with(mut row: SearchResult, key: &str, value: Value) -> SearchResult {
+        row.payload.metadata[key] = value;
+        row
+    }
+
+    fn replaced(row: SearchResult, by: &str) -> SearchResult {
+        with(
+            with(row, "valid_to", json!(NOW - 10)),
+            "superseded_by",
+            json!(by),
+        )
+    }
+
+    fn ids(rows: &[&SearchResult]) -> Vec<String> {
+        rows.iter().map(|r| r.id.clone()).collect()
+    }
+
+    #[test]
+    fn a_tree_holds_subtasks_at_any_depth_and_their_blockers() {
+        let mut rule = row("R", &["A"], &[], "open", None);
+        rule.payload.memory_type = "rule".into();
+        let rows = [
+            row("A", &[], &[], "open", None),
+            row("B", &["A"], &[], "open", None),
+            row("C", &["B"], &["D"], "open", None),
+            row("D", &[], &[], "open", None),
+            row("D1", &["D"], &[], "open", None),
+            row("E", &[], &[], "open", None),
+            rule,
+        ];
+        let tree = TaskTree::new(&rows, NOW);
+        for id in ["A", "B", "C", "D", "D1"] {
+            assert!(tree.contains("A", id), "{id}");
+        }
+        assert!(!tree.contains("A", "E"));
+        assert!(!tree.contains("A", "R"), "only tasks are subtasks");
+        assert!(!tree.contains("B", "A"), "a parent is not below its child");
+        assert_eq!(
+            ids(&tree.unfinished_subtasks("A")),
+            ["B", "C"],
+            "a blocker is in the tree but is not a subtask"
+        );
+    }
+
+    #[test]
+    fn being_blocked_by_the_focus_is_not_being_inside_it() {
+        let rows = [
+            row("A", &[], &[], "open", None),
+            row("E", &[], &["A"], "open", None),
+        ];
+        let tree = TaskTree::new(&rows, NOW);
+        assert!(!tree.contains("A", "E"));
+        assert!(tree.contains("E", "A"));
+    }
+
+    #[test]
+    fn a_middle_task_that_is_open_or_done_does_not_cut_the_tree() {
+        for status in ["open", "done"] {
+            let rows = [
+                row("A", &[], &[], "in_progress", Some("s")),
+                row("B", &["A"], &[], status, None),
+                row("C", &["B"], &[], "open", None),
+            ];
+            let tree = TaskTree::new(&rows, NOW);
+            assert!(tree.contains("A", "C"), "{status}");
+            assert!(
+                ids(&tree.unfinished_subtasks("A")).contains(&"C".to_string()),
+                "{status}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_focus_is_the_held_task_above_the_others() {
+        let tasks = |held: &[&str]| {
+            let of = |id: &str| held.contains(&id).then_some("s");
+            let status = |id: &str| of(id).map_or("open", |_| "in_progress");
+            vec![
+                row("C", &["B"], &["D"], status("C"), of("C")),
+                row("D", &[], &[], status("D"), of("D")),
+                row("B", &["A"], &[], status("B"), of("B")),
+                row("A", &[], &[], status("A"), of("A")),
+                row("E", &[], &[], status("E"), of("E")),
+                row("X", &[], &[], "in_progress", Some("other")),
+            ]
+        };
+        let rows = tasks(&["A", "C", "D"]);
+        let tree = TaskTree::new(&rows, NOW);
+        assert_eq!(ids(&tree.focuses("s")), ["A"]);
+
+        let rows = tasks(&["B", "E"]);
+        let tree = TaskTree::new(&rows, NOW);
+        assert_eq!(ids(&tree.focuses("s")), ["B", "E"]);
+
+        let decision = |id: &str| tree.focus_verdict(Some("s"), id).decision;
+        assert_eq!(decision("B"), KernelFocusDecision::AlreadyHeld);
+        assert_eq!(decision("C"), KernelFocusDecision::InsideTree);
+        assert_eq!(decision("D"), KernelFocusDecision::InsideTree);
+        assert_eq!(decision("A"), KernelFocusDecision::RefuseOutsideTree);
+        assert_eq!(
+            tree.focus_verdict(Some("idle"), "A").decision,
+            KernelFocusDecision::StartFocus
+        );
+        for nobody in [None, Some(""), Some("unknown")] {
+            assert_eq!(
+                tree.focus_verdict(nobody, "A").decision,
+                KernelFocusDecision::NoSession
+            );
+        }
+    }
+
+    #[test]
+    fn focuses_come_in_the_order_they_were_claimed() {
+        let held = |id: &str| row(id, &[], &[], "in_progress", Some("s"));
+        let mut legacy = held("old");
+        legacy.payload.metadata["task"]
+            .as_object_mut()
+            .unwrap()
+            .remove("claim");
+        // 12:30 at +02:00 is 10:30 UTC, so it is earlier than 11:00 UTC.
+        let rows = [
+            claimed_at(held("late"), "2026-12-14T11:00:00Z"),
+            claimed_at(held("early"), "2026-12-14T12:30:00+02:00"),
+            legacy,
+        ];
+        let tree = TaskTree::new(&rows, NOW);
+        assert_eq!(
+            ids(&tree.focuses("s")),
+            ["old", "early", "late"],
+            "a claim from before claim times were recorded comes first"
+        );
+    }
+
+    #[test]
+    fn an_ended_or_done_claim_is_not_held() {
+        let mut ended = row("ended", &[], &[], "in_progress", Some("s"));
+        claim::clear_holder(
+            ended.payload.metadata["task"].as_object_mut().unwrap(),
+            claim::EndReason::SessionEnded,
+            "2026-12-14T10:05:00Z",
+            None,
+            true,
+        );
+        let rows = [
+            ended,
+            row("done", &[], &[], "done", Some("s")),
+            row("open", &[], &[], "open", Some("s")),
+            replaced(row("old", &[], &[], "in_progress", Some("s")), "new"),
+            row("new", &[], &[], "open", None),
+            row("kept", &[], &[], "in_progress", Some("s")),
+        ];
+        let tree = TaskTree::new(&rows, NOW);
+        assert_eq!(ids(&tree.held_by("s")), ["kept"]);
+        assert_eq!(ids(&tree.focuses("s")), ["kept"]);
+    }
+
+    #[test]
+    fn an_old_claim_is_still_held() {
+        let rows = [claimed_at(
+            row("A", &[], &[], "in_progress", Some("s")),
+            "2020-01-01T00:00:00Z",
+        )];
+        let tree = TaskTree::new(&rows, NOW);
+        assert_eq!(ids(&tree.held_by("s")), ["A"]);
+        assert!(tree.held_by("other").is_empty());
+    }
+
+    #[test]
+    fn finished_retired_and_archived_subtasks_do_not_count_as_unfinished() {
+        let rows = [
+            row("A", &[], &[], "in_progress", Some("s")),
+            row("open", &["A"], &[], "open", None),
+            row("working", &["A"], &[], "in_progress", Some("other")),
+            row("blocked", &["A"], &[], "blocked", None),
+            row("done", &["A"], &[], "done", None),
+            with(
+                row("retired", &["A"], &[], "open", None),
+                "valid_to",
+                json!(NOW - 10),
+            ),
+            with(
+                row("archived", &["A"], &[], "open", None),
+                "archived",
+                json!(true),
+            ),
+        ];
+        let tree = TaskTree::new(&rows, NOW);
+        assert_eq!(
+            ids(&tree.unfinished_subtasks("A")),
+            ["open", "working", "blocked"]
+        );
+    }
+
+    #[test]
+    fn unfinished_blockers_are_the_ones_that_keep_a_task_unready() {
+        let blockers = [
+            row("open", &[], &[], "open", None),
+            row("done", &[], &[], "done", None),
+            with(
+                row("retired", &[], &[], "open", None),
+                "valid_to",
+                json!(NOW - 10),
+            ),
+            replaced(row("old", &[], &[], "open", None), "new"),
+            row("new", &[], &[], "in_progress", None),
+        ];
+        let unfinished = |blocked_by: &[&str]| {
+            let mut rows = blockers.to_vec();
+            rows.push(row("T", &[], blocked_by, "open", None));
+            let tree = TaskTree::new(&rows, NOW);
+            let found: Vec<(String, Option<String>)> = tree
+                .unfinished_blockers("T")
+                .into_iter()
+                .map(|(id, row)| (id, row.map(|r| r.id.clone())))
+                .collect();
+            let ready = crate::task::is_ready(
+                "T",
+                &rows.last().unwrap().payload,
+                &task_statuses(&rows, NOW),
+                &HashSet::new(),
+            );
+            assert_eq!(found.is_empty(), ready, "{blocked_by:?}");
+            found
+        };
+        let some = |id: &str| Some(id.to_string());
+        assert_eq!(unfinished(&[]), []);
+        assert_eq!(unfinished(&["open"]), [("open".into(), some("open"))]);
+        assert_eq!(unfinished(&["gone"]), [("gone".into(), None)]);
+        assert_eq!(unfinished(&["done"]), []);
+        assert_eq!(unfinished(&["retired"]), []);
+        assert_eq!(
+            unfinished(&["old"]),
+            [("old".into(), some("new"))],
+            "a replaced blocker comes with the task that carries the work now"
+        );
+        assert_eq!(
+            unfinished(&["gone", "done", "open"]),
+            [("gone".into(), None), ("open".into(), some("open"))]
+        );
+    }
+
+    #[test]
+    fn a_replaced_parent_keeps_its_subtasks() {
+        let rows = [
+            replaced(row("A", &[], &[], "in_progress", Some("s")), "A2"),
+            row("A2", &[], &[], "in_progress", Some("s")),
+            row("B", &["A"], &[], "open", None),
+        ];
+        let tree = TaskTree::new(&rows, NOW);
+        assert!(tree.contains("A2", "B"));
+        assert!(tree.contains("A", "B"));
+        assert_eq!(ids(&tree.unfinished_subtasks("A2")), ["B"]);
+        assert_eq!(ids(&tree.focuses("s")), ["A2"], "the old copy is history");
+        assert_eq!(
+            tree.focus_verdict(Some("s"), "A").decision,
+            KernelFocusDecision::AlreadyHeld
+        );
+    }
+
+    #[test]
+    fn a_replaced_subtask_is_where_its_replacement_says() {
+        let rows = [
+            row("A", &[], &[], "open", None),
+            row("Z", &[], &[], "open", None),
+            replaced(row("B", &["A"], &[], "open", None), "B2"),
+            row("B2", &["Z"], &[], "open", None),
+        ];
+        let tree = TaskTree::new(&rows, NOW);
+        assert!(tree.contains("Z", "B2"));
+        assert!(!tree.contains("A", "B2"));
+    }
+
+    #[test]
+    fn loops_and_two_parents_end_and_give_one_answer() {
+        let held = |id: &str, parents: &[&str], blocked_by: &[&str], at: &str| {
+            claimed_at(row(id, parents, blocked_by, "in_progress", Some("s")), at)
+        };
+        let (first, second) = ("2026-12-14T09:00:00Z", "2026-12-14T11:00:00Z");
+
+        // Two tasks that are each other's parent, then two that block each
+        // other. Neither the row order nor the id decides.
+        let loops = [
+            [
+                held("A", &["B"], &[], second),
+                held("B", &["A"], &[], first),
+            ],
+            [
+                held("A", &[], &["B"], second),
+                held("B", &[], &["A"], first),
+            ],
+        ];
+        for [a, b] in loops {
+            for rows in [[a.clone(), b.clone()], [b, a]] {
+                let tree = TaskTree::new(&rows, NOW);
+                assert!(tree.contains("A", "B") && tree.contains("B", "A"));
+                assert_eq!(ids(&tree.focuses("s")), ["B"]);
+            }
+        }
+
+        // Claimed at the same moment, the id decides.
+        let rows = [held("B", &["A"], &[], first), held("A", &["B"], &[], first)];
+        assert_eq!(ids(&TaskTree::new(&rows, NOW).focuses("s")), ["A"]);
+
+        // A held task above a loop is the only focus, however late its claim.
+        let rows = [
+            held("A", &["B", "TOP"], &[], first),
+            held("B", &["A"], &[], first),
+            held("TOP", &[], &[], second),
+        ];
+        assert_eq!(ids(&TaskTree::new(&rows, NOW).focuses("s")), ["TOP"]);
+
+        // A task that is its own parent and its own blocker.
+        let rows = [held("A", &["A"], &["A"], first)];
+        let tree = TaskTree::new(&rows, NOW);
+        assert_eq!(ids(&tree.focuses("s")), ["A"]);
+        assert!(tree.unfinished_subtasks("A").is_empty());
+
+        let rows = [
+            row("P", &[], &[], "open", None),
+            row("Q", &[], &[], "open", None),
+            row("T", &["P", "Q"], &[], "open", None),
+        ];
+        let tree = TaskTree::new(&rows, NOW);
+        assert!(tree.contains("P", "T") && tree.contains("Q", "T"));
+        assert!(!tree.contains("P", "Q"));
+    }
+
+    #[test]
+    fn the_refusal_names_every_focus_and_what_to_do() {
+        let held = |id: &str, title: &str| {
+            let mut held = row(id, &[], &[], "in_progress", Some("s"));
+            held.payload.content = title.into();
+            held
+        };
+        let rows = [held("a-1", "A"), row("e-1", &[], &[], "open", None)];
+        let tree = TaskTree::new(&rows, NOW);
+        assert_eq!(
+            tree.focus_verdict(Some("s"), "e-1").refusal().unwrap(),
+            "ERROR: this session is working on 'A' (a-1). File the new work with \
+             neurostrata_task_create and carry on. If this task cannot be finished without it, \
+             list it in that task's blocked_by, then claim it. To change tasks, save a handoff \
+             and release this one first: neurostrata_task_update with status 'open' and a note \
+             that says why."
+        );
+        for allowed in [
+            tree.focus_verdict(Some("s"), "a-1"),
+            tree.focus_verdict(Some("idle"), "e-1"),
+            tree.focus_verdict(None, "e-1"),
+        ] {
+            assert_eq!(allowed.refusal(), None);
+        }
+
+        let two = [
+            held("a-1", "A"),
+            held("b-1", "B"),
+            row("e-1", &[], &[], "open", None),
+        ];
+        assert_eq!(
+            TaskTree::new(&two, NOW)
+                .focus_verdict(Some("s"), "e-1")
+                .refusal()
+                .unwrap(),
+            "ERROR: this session is working on 'A' (a-1) and 'B' (b-1). File the new work with \
+             neurostrata_task_create and carry on. If this task cannot be finished without it, \
+             list it in that task's blocked_by, then claim it. To change tasks, save a handoff \
+             and release them first: neurostrata_task_update with status 'open' and a note \
+             that says why."
+        );
+
+        let three = [held("a-1", "A"), held("b-1", "B"), held("c-1", "C")];
+        let refusal = TaskTree::new(&three, NOW)
+            .focus_verdict(Some("s"), "e-1")
+            .refusal()
+            .unwrap();
+        assert!(
+            refusal.contains("working on 'A' (a-1), 'B' (b-1) and 'C' (c-1). File"),
+            "{refusal}"
+        );
+    }
+}

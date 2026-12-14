@@ -7,7 +7,7 @@
 //! Three contracts:
 //! 1. the kernel compiles standalone with zero `--extern` flags (Aeneas/Charon
 //!    extractability precondition);
-//! 2. the exhaustive 4,451-row truth table produced by the Rust kernel equals the
+//! 2. the exhaustive 4,471-row truth table produced by the Rust kernel equals the
 //!    one emitted by `lake --dir proofs exe neurostrata-proofs`;
 //! 3. no Lean proof source carries a `sorry` placeholder or an `axiom`.
 
@@ -25,9 +25,10 @@ use formal_kernel::{
     claim_decision_tag, claim_scope_verdict_tag, classify_merge_decision_tag, classify_tour_stop,
     epoch_gate_tag, evaluate_action_gate, evaluate_action_revert, evaluate_action_task_effect,
     evaluate_claim_decision, evaluate_claim_scope_gate, evaluate_connector_post_gate,
-    evaluate_connector_pre_gate, evaluate_import_precheck, evaluate_insight_define,
-    evaluate_procedure_fire, evaluate_reducer_total, evaluate_retention_gate,
-    evaluate_scenario_commit, evaluate_seq_continuity, evaluate_sovereignty_gate, handover_allowed,
+    evaluate_connector_pre_gate, evaluate_focus_decision, evaluate_import_precheck,
+    evaluate_insight_define, evaluate_procedure_fire, evaluate_reducer_total,
+    evaluate_retention_gate, evaluate_scenario_commit, evaluate_seq_continuity,
+    evaluate_sovereignty_gate, focus_decision_tag, handover_allowed, held_task_blocks_push,
     holder_status_tag, import_precheck_tag, intersect_var_bounds, is_action_memory_shareable,
     is_memory_valid_at, join_task_status, kernel_rule_tag, lifecycle_can_transition,
     may_change_status, procedure_fire_tag, resolve_cross_file_call, resolve_scenario_row,
@@ -157,8 +158,9 @@ fn repo_root() -> PathBuf {
 /// asserts, so the pre-allocation and the assertion cannot drift apart.
 /// 1,681 existing rows + 2,560 working-set GC rows + 8 cache-tier rows + 128
 /// quantized stride-fold rows + 20 OWL-RL rule rows + 2 CERT_FULL rows + 20
-/// HANDOVER rows + 32 TASK_ENDS_CLAIM rows.
-const CANONICAL_TRUTH_TABLE_LINES: usize = 4451;
+/// HANDOVER rows + 32 TASK_ENDS_CLAIM rows + 16 TASK_FOCUS rows + 4
+/// HELD_TASK_PUSH rows.
+const CANONICAL_TRUTH_TABLE_LINES: usize = 4471;
 
 /// Generates the canonical truth table in `proofs/Main.lean` order.
 fn generate_rust_truth_table() -> Vec<String> {
@@ -326,6 +328,42 @@ fn generate_rust_truth_table() -> Vec<String> {
                 state_label,
                 secs_label,
                 bool_str(handover_allowed(state, secs, 60))
+            ));
+        }
+    }
+
+    // TASK_FOCUS: 16 rows (4 booleans)
+    for &has_session in [false, true].iter() {
+        for &holds_any in [false, true].iter() {
+            for &already_held in [false, true].iter() {
+                for &inside_tree in [false, true].iter() {
+                    let tag = focus_decision_tag(evaluate_focus_decision(
+                        has_session,
+                        holds_any,
+                        already_held,
+                        inside_tree,
+                    ));
+                    lines.push(format!(
+                        "TASK_FOCUS|{}|{}|{}|{}|{}",
+                        bool_str(has_session),
+                        bool_str(holds_any),
+                        bool_str(already_held),
+                        bool_str(inside_tree),
+                        tag
+                    ));
+                }
+            }
+        }
+    }
+
+    // HELD_TASK_PUSH: 4 rows (2 booleans)
+    for &scope_blocks in [false, true].iter() {
+        for &has_unfinished_subtasks in [false, true].iter() {
+            lines.push(format!(
+                "HELD_TASK_PUSH|{}|{}|{}",
+                bool_str(scope_blocks),
+                bool_str(has_unfinished_subtasks),
+                bool_str(held_task_blocks_push(scope_blocks, has_unfinished_subtasks))
             ));
         }
     }
@@ -1633,7 +1671,7 @@ fn rust_formal_kernel_truth_table_matches_lean_cli() {
     assert_eq!(
         rust_lines.len(),
         CANONICAL_TRUTH_TABLE_LINES,
-        "expected {CANONICAL_TRUTH_TABLE_LINES} canonical lines (1681 existing + 2560 WORKING_SET_GC + 8 cache-tier + 128 stride-fold + 20 OWL-RL rule rows + 2 new CERT_FULL rows + 20 HANDOVER + 32 TASK_ENDS_CLAIM); section asserts below are authoritative"
+        "expected {CANONICAL_TRUTH_TABLE_LINES} canonical lines (1681 existing + 2560 WORKING_SET_GC + 8 cache-tier + 128 stride-fold + 20 OWL-RL rule rows + 2 new CERT_FULL rows + 20 HANDOVER + 32 TASK_ENDS_CLAIM + 16 TASK_FOCUS + 4 HELD_TASK_PUSH); section asserts below are authoritative"
     );
 
     // Section-count verification (authoritative breakdown; matches generation
@@ -1681,6 +1719,16 @@ fn rust_formal_kernel_truth_table_matches_lean_cli() {
         *section_counts.get("HANDOVER").unwrap_or(&0),
         20,
         "expected 20 HANDOVER rows"
+    );
+    assert_eq!(
+        *section_counts.get("TASK_FOCUS").unwrap_or(&0),
+        16,
+        "expected 16 TASK_FOCUS rows"
+    );
+    assert_eq!(
+        *section_counts.get("HELD_TASK_PUSH").unwrap_or(&0),
+        4,
+        "expected 4 HELD_TASK_PUSH rows"
     );
     assert_eq!(
         *section_counts.get("SOVEREIGNTY_GATE").unwrap_or(&0),
@@ -1908,6 +1956,10 @@ fn rust_formal_kernel_truth_table_matches_lean_cli() {
         "HANDOVER|ended_by_holder_session|-1|60|false",
         "HANDOVER|ended_other|0|60|false",
         "HANDOVER|stale|0|60|false",
+        "TASK_FOCUS|true|true|false|false|refuse_outside_tree",
+        "TASK_FOCUS|true|true|false|true|inside_tree",
+        "HELD_TASK_PUSH|true|true|false",
+        "HELD_TASK_PUSH|true|false|true",
         "HOLDER_STATUS|true|true|other|live|refuse_not_holder",
         "HOLDER_STATUS|true|true|caller|live|allow",
         "HOLDER_STATUS|true|true|other|stale|allow",

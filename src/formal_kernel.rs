@@ -428,6 +428,51 @@ pub const fn evaluate_claim_decision(
     }
 }
 
+/// What a claim means for the one tree of tasks a session works on.
+#[cfg_attr(kani, derive(kani::Arbitrary))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KernelFocusDecision {
+    NoSession,
+    StartFocus,
+    AlreadyHeld,
+    InsideTree,
+    RefuseOutsideTree,
+}
+
+/// Whether a session may claim a task: anything while it holds nothing, else
+/// only a task it already holds or one inside a tree it holds. A call without
+/// a session is not limited.
+pub const fn evaluate_focus_decision(
+    has_session: bool,
+    holds_any: bool,
+    already_held: bool,
+    inside_tree: bool,
+) -> KernelFocusDecision {
+    if !has_session {
+        KernelFocusDecision::NoSession
+    } else if already_held {
+        KernelFocusDecision::AlreadyHeld
+    } else if !holds_any {
+        KernelFocusDecision::StartFocus
+    } else if inside_tree {
+        KernelFocusDecision::InsideTree
+    } else {
+        KernelFocusDecision::RefuseOutsideTree
+    }
+}
+
+/// Tag string for a focus decision: "no_session", "start_focus", "already_held",
+/// "inside_tree", "refuse_outside_tree".
+pub const fn focus_decision_tag(d: KernelFocusDecision) -> &'static str {
+    match d {
+        KernelFocusDecision::NoSession => "no_session",
+        KernelFocusDecision::StartFocus => "start_focus",
+        KernelFocusDecision::AlreadyHeld => "already_held",
+        KernelFocusDecision::InsideTree => "inside_tree",
+        KernelFocusDecision::RefuseOutsideTree => "refuse_outside_tree",
+    }
+}
+
 /// Whether a session start that replaces the holder's session may move the
 /// claim to the new session: only a claim its own session's end closed,
 /// within `grace_secs` of that end (on `/clear` the old session's end arrives
@@ -866,6 +911,13 @@ pub const fn evaluate_claim_scope_gate(
     } else {
         KernelClaimScopeVerdict::AllowIsolatedScope
     }
+}
+
+/// Whether a held task blocks the push its scope says it blocks: not while it
+/// has unfinished subtasks, so a finished subtask can be pushed while its
+/// parent is held in the same place.
+pub const fn held_task_blocks_push(scope_blocks: bool, has_unfinished_subtasks: bool) -> bool {
+    scope_blocks && !has_unfinished_subtasks
 }
 
 /// Tag string for a claim scope gate verdict: "block_unscoped",
@@ -4205,6 +4257,43 @@ mod tests {
             ),
             KernelClaimDecision::RefuseLiveHolder
         );
+    }
+
+    #[test]
+    fn only_a_second_tree_is_refused() {
+        use KernelFocusDecision::*;
+        for bits in 0..16u8 {
+            let [has_session, holds_any, already_held, inside_tree] =
+                [8, 4, 2, 1].map(|bit| bits & bit != 0);
+            let decision =
+                evaluate_focus_decision(has_session, holds_any, already_held, inside_tree);
+            let case = format!("{has_session} {holds_any} {already_held} {inside_tree}");
+            assert_eq!(
+                decision == RefuseOutsideTree,
+                has_session && holds_any && !already_held && !inside_tree,
+                "{case}"
+            );
+            if decision != RefuseOutsideTree {
+                let expected = if !has_session {
+                    NoSession
+                } else if already_held {
+                    AlreadyHeld
+                } else if !holds_any {
+                    StartFocus
+                } else {
+                    InsideTree
+                };
+                assert_eq!(decision, expected, "{case}");
+            }
+        }
+        for scope_blocks in [false, true] {
+            for has_unfinished_subtasks in [false, true] {
+                assert_eq!(
+                    held_task_blocks_push(scope_blocks, has_unfinished_subtasks),
+                    scope_blocks && !has_unfinished_subtasks
+                );
+            }
+        }
     }
 
     #[test]

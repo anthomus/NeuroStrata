@@ -264,4 +264,38 @@ theorem handover_never_for_other_ends :
   intro secs grace
   cases secs <;> simp
 
+inductive FocusDecision where
+  | noSession
+  | startFocus
+  | alreadyHeld
+  | insideTree
+  | refuseOutsideTree
+  deriving DecidableEq, Repr
+
+def FocusDecision.asTag : FocusDecision → String
+  | .noSession => "no_session"
+  | .startFocus => "start_focus"
+  | .alreadyHeld => "already_held"
+  | .insideTree => "inside_tree"
+  | .refuseOutsideTree => "refuse_outside_tree"
+
+/-- Whether a session may claim a task: anything while it holds nothing, else
+only a task it already holds or one inside a tree it holds. A call without a
+session is not limited. -/
+@[simp]
+def evaluateFocus (hasSession holdsAny alreadyHeld insideTree : Bool) : FocusDecision :=
+  if !hasSession then .noSession
+  else if alreadyHeld then .alreadyHeld
+  else if !holdsAny then .startFocus
+  else if insideTree then .insideTree
+  else .refuseOutsideTree
+
+/-- A claim is refused exactly when it would start a second tree. -/
+theorem only_a_second_tree_is_refused :
+    ∀ (hasSession holdsAny alreadyHeld insideTree : Bool),
+      evaluateFocus hasSession holdsAny alreadyHeld insideTree = .refuseOutsideTree ↔
+        (hasSession = true ∧ holdsAny = true ∧ alreadyHeld = false ∧ insideTree = false) := by
+  intro hasSession holdsAny alreadyHeld insideTree
+  cases hasSession <;> cases holdsAny <;> cases alreadyHeld <;> cases insideTree <;> decide
+
 end NeuroStrata.TaskClaim

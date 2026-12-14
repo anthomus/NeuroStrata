@@ -227,4 +227,17 @@ theorem claim_scope_isolation_soundness :
   cases isScoped <;> cases callerId <;> cases claimAttr <;> cases branchMatch <;>
     cases wtMatch <;> decide
 
+/-- Whether a held task blocks the push its scope says it blocks: not while it
+has unfinished subtasks, so a finished subtask can be pushed while its parent
+is held in the same place. -/
+@[simp]
+def heldTaskBlocksPush (scopeBlocks hasUnfinishedSubtasks : Bool) : Bool :=
+  scopeBlocks && !hasUnfinishedSubtasks
+
+/-- Once its subtasks are finished, a held task blocks exactly as its scope says. -/
+theorem held_task_without_unfinished_subtasks_blocks_by_scope :
+    ∀ (scopeBlocks : Bool), heldTaskBlocksPush scopeBlocks false = scopeBlocks := by
+  intro scopeBlocks
+  cases scopeBlocks <;> rfl
+
 end NeuroStrata.TaskGate

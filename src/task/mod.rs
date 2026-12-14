@@ -21,6 +21,7 @@ pub mod routing;
 pub mod session_events;
 pub mod snapshot_readiness;
 pub mod tool_receipts;
+mod tree;
 pub mod wiring;
 
 use crate::formal_kernel::{
@@ -1127,19 +1128,26 @@ fn priority_of(payload: &MemoryPayload) -> i64 {
         .unwrap_or(2)
 }
 
-fn blocked_by_of(payload: &MemoryPayload) -> Vec<String> {
+fn blocked_by_of(payload: &MemoryPayload) -> Vec<&str> {
     payload
         .metadata
         .get("task")
         .and_then(|t| t.get("blocked_by"))
         .and_then(|b| b.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| v.as_str())
-                .map(String::from)
-                .collect()
-        })
+        .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect())
         .unwrap_or_default()
+}
+
+/// The blockers that are not done, in `blocked_by` order. One that is missing
+/// cannot be done, so it is among them.
+fn unfinished_blocked_by<'a>(
+    payload: &'a MemoryPayload,
+    statuses: &HashMap<String, Status>,
+) -> Vec<&'a str> {
+    blocked_by_of(payload)
+        .into_iter()
+        .filter(|dep| statuses.get(*dep) != Some(&Status::Done))
+        .collect()
 }
 
 /// The parent a follow-up was spawned from. A follow-up is not committed work
@@ -1156,8 +1164,7 @@ fn spawned_from_of(payload: &MemoryPayload) -> Option<String> {
         .map(String::from)
 }
 
-fn task_statuses(memories: &[SearchResult]) -> HashMap<String, Status> {
-    let now = chrono::Utc::now().timestamp();
+fn task_statuses(memories: &[SearchResult], now: i64) -> HashMap<String, Status> {
     let retired: HashSet<&str> = memories
         .iter()
         .filter(|m| gate::is_task(m) && gate::is_retired(&m.payload.metadata, now))
@@ -1298,7 +1305,7 @@ pub async fn activate_legacy_staged_follow_ups(store: &Arc<dyn VectorStore>) -> 
                 continue;
             }
         };
-        let statuses = task_statuses(&rows);
+        let statuses = task_statuses(&rows, chrono::Utc::now().timestamp());
         let committed = committed_follow_ups(&rows);
         for row in rows {
             if !follow_up_is_staged(&row.payload) || row.payload.metadata.get("task").is_none() {
@@ -1393,9 +1400,7 @@ fn is_ready(
     if follow_up_is_staged(payload) && !committed.contains(id) {
         return false;
     }
-    blocked_by_of(payload)
-        .iter()
-        .all(|dep| statuses.get(dep) == Some(&Status::Done))
+    unfinished_blocked_by(payload, statuses).is_empty()
 }
 
 /// The base record every tool returns alongside its own fields.
@@ -9630,9 +9635,9 @@ pub async fn handle_task_list(args: Value, store: Arc<dyn VectorStore>) -> Strin
             );
         }
     };
-    let statuses = task_statuses(&memories);
-    let committed = committed_follow_ups(&memories);
     let now = chrono::Utc::now().timestamp();
+    let statuses = task_statuses(&memories, now);
+    let committed = committed_follow_ups(&memories);
 
     let mut tasks: Vec<&SearchResult> = memories.iter().filter(|m| gate::is_task(m)).collect();
     // Done is hidden by default: finished work is history, not the backlog.
@@ -11706,9 +11711,9 @@ pub async fn handle_task_validate(args: Value, store: Arc<dyn VectorStore>) -> S
 /// claimed and ready work. Every session starts inside the task system
 /// because the mandatory pre-flight tool carries it.
 pub fn snapshot_prefix(memories: &[SearchResult]) -> String {
-    let statuses = task_statuses(memories);
-    let committed = committed_follow_ups(memories);
     let now = chrono::Utc::now().timestamp();
+    let statuses = task_statuses(memories, now);
+    let committed = committed_follow_ups(memories);
     let mut claimed: Vec<&SearchResult> = Vec::new();
     let mut ready: Vec<&SearchResult> = Vec::new();
     for m in memories {

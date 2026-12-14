@@ -128,6 +128,15 @@ def main : IO Unit := do
         | none => "none"
         | some n => toString n
       IO.println s!"HANDOVER|{cs.asStr}|{secsStr}|60|{boolToStr (handoverAllowed cs secs 60)}"
+  for hasSession in [false, true] do
+    for holdsAny in [false, true] do
+      for alreadyHeld in [false, true] do
+        for insideTree in [false, true] do
+          let tag := evaluateFocus hasSession holdsAny alreadyHeld insideTree |>.asTag
+          IO.println s!"TASK_FOCUS|{boolToStr hasSession}|{boolToStr holdsAny}|{boolToStr alreadyHeld}|{boolToStr insideTree}|{tag}"
+  for scopeBlocks in [false, true] do
+    for hasUnfinishedSubtasks in [false, true] do
+      IO.println s!"HELD_TASK_PUSH|{boolToStr scopeBlocks}|{boolToStr hasUnfinishedSubtasks}|{boolToStr (heldTaskBlocksPush scopeBlocks hasUnfinishedSubtasks)}"
   for perm in [false, true] do
     for shareable in [false, true] do
       for counter in [false, true] do
