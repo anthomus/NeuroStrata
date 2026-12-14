@@ -10454,15 +10454,15 @@ pub(crate) async fn handle_action(
     handle_action_with_auth(arguments, &current_authenticated_principal(), emb, store).await
 }
 
-/// The task claims after an action or its undo. Runs here and not in
-/// `apply_action`, which holds its tasks' locks until it returns.
+/// The task claims after an action, its undo or a scenario. Runs here and not
+/// in `apply_action`, which holds its tasks' locks until it returns.
 async fn settle_claims(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
-    receipt: &crate::rdf::action::ActionReceiptPayload,
+    deltas: &[crate::rdf::action::TaskDelta],
 ) -> Option<crate::task::TreeRelease> {
     let now = chrono::Utc::now().timestamp();
-    crate::task::settle_action_claims(store, namespace, &receipt.task_deltas, now).await
+    crate::task::settle_action_claims(store, namespace, deltas, now).await
 }
 
 pub(crate) async fn handle_action_with_auth(
@@ -10607,7 +10607,7 @@ pub(crate) async fn handle_action_with_auth(
             };
             match crate::rdf::action::apply_action(lb_store, &invocation, emb.as_ref()).await {
                 Ok(crate::rdf::action::ActionApplyOutcome::Applied { receipt_id, receipt }) => {
-                    let claims = settle_claims(&store, &namespace, &receipt).await;
+                    let claims = settle_claims(&store, &namespace, &receipt.task_deltas).await;
                     let mut reply = serde_json::json!({
                         "ok": true,
                         "action": "apply",
@@ -10664,7 +10664,7 @@ pub(crate) async fn handle_action_with_auth(
             };
             match crate::rdf::action::revert_action(lb_store, &revert_inv, emb.as_ref()).await {
                 Ok(reverted) => {
-                    let claims = settle_claims(&store, &namespace, &reverted.revert_receipt).await;
+                    let claims = settle_claims(&store, &namespace, &reverted.revert_receipt.task_deltas).await;
                     let mut reply = serde_json::json!({
                         "ok": true,
                         "action": "revert",
@@ -11186,16 +11186,26 @@ pub(crate) async fn handle_scenario_with_auth(
             .await
             {
                 Ok(outcome) => {
-                    let ok = matches!(
-                        outcome,
-                        crate::rdf::scenario::ScenarioCommitOutcome::Committed { .. }
-                    );
-                    serde_json::json!({
-                        "ok": ok,
+                    let committed = match &outcome {
+                        crate::rdf::scenario::ScenarioCommitOutcome::Committed {
+                            task_deltas,
+                            ..
+                        } => Some(task_deltas),
+                        _ => None,
+                    };
+                    let claims = match committed {
+                        Some(deltas) => settle_claims(&store, &namespace, deltas).await,
+                        None => None,
+                    };
+                    let mut reply = serde_json::json!({
+                        "ok": committed.is_some(),
                         "action": "commit",
                         "outcome": outcome,
-                    })
-                    .to_string()
+                    });
+                    if let Some(claims) = claims {
+                        claims.add_to(&mut reply);
+                    }
+                    reply.to_string()
                 }
                 Err(e) => serde_json::json!({
                     "ok": false,

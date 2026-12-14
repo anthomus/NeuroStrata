@@ -64,8 +64,19 @@ impl<'a> TaskTree<'a> {
     /// `root` and every task below it, nearest first, each one once. With
     /// `blockers`, also the tasks that block one of those, and theirs.
     fn walk<'s>(&'s self, root: &'s str, blockers: bool) -> Vec<&'s str> {
+        self.walk_around(root, blockers, None)
+    }
+
+    /// [`Self::walk`] that does not enter `closed`, so a task reached only
+    /// through it is not found.
+    fn walk_around<'s>(
+        &'s self,
+        root: &'s str,
+        blockers: bool,
+        closed: Option<&'s str>,
+    ) -> Vec<&'s str> {
         let root = self.current(root);
-        let mut seen = HashSet::from([root]);
+        let mut seen: HashSet<&str> = closed.into_iter().chain([root]).collect();
         let mut found = vec![root];
         let mut next = 0;
         while let Some(&id) = found.get(next) {
@@ -142,23 +153,28 @@ impl<'a> TaskTree<'a> {
             .collect()
     }
 
-    /// What `session` still holds in `root`'s tree once it has let go of
-    /// `root`; nothing if it holds `root` again. A loop can put the session's
-    /// focus in the tree of a subtask. The focus is left out, so that
-    /// releasing the subtask keeps it.
+    /// What `session` gives up with `root`, once it has let go of that: what
+    /// it still holds in `root`'s tree, except what another of its focuses
+    /// reaches without going through `root`, since the work that goes on
+    /// needs that. Nothing if it holds `root` again.
     pub(crate) fn held_below(&self, root: &str, session: &str) -> Vec<&'a SearchResult> {
         let root = self.current(root);
         let mut held = self.tasks_held_by(session);
         if held.iter().any(|r| r.id == root) {
             return Vec::new();
         }
-        // With `root` among them, the claim times decide a loop as they did
-        // before the release.
+        // With `root` among them, the focuses are those from before the
+        // release, also where a loop is decided by the claim times.
         let mut before = held.clone();
         before.extend(self.by_id.get(root));
         let focuses = self.focuses_among(before);
+        let needed: HashSet<&str> = focuses
+            .iter()
+            .filter(|f| f.id != root)
+            .flat_map(|f| self.walk_around(&f.id, true, Some(root)))
+            .collect();
         let below = self.walk(root, true);
-        held.retain(|r| below.contains(&r.id.as_str()) && !focuses.iter().any(|f| f.id == r.id));
+        held.retain(|r| below.contains(&r.id.as_str()) && !needed.contains(r.id.as_str()));
         held
     }
 

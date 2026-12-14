@@ -117,6 +117,10 @@ pub enum ScenarioCommitOutcome {
         committed_upserts: Vec<String>,
         committed_retirements: Vec<String>,
         committed_edges: usize,
+        /// The task rows it wrote, for the claims they end or give back. Not
+        /// in the reply: the rows name their sessions.
+        #[serde(skip)]
+        task_deltas: Vec<crate::rdf::action::TaskDelta>,
     },
     Rejected {
         scenario_id: String,
@@ -1823,8 +1827,32 @@ pub async fn commit_scenario(
     }
 
     let mut committed_upserts = Vec::new();
+    let mut task_deltas = Vec::new();
     let mut refresh_ontology_needed = false;
     for (uid, payload) in &scenario.staged_upserts {
+        if payload.memory_type == "task" {
+            let live = store
+                .get(namespace, uid)
+                .await
+                .map_err(|e| format!("failed to read row '{uid}' during scenario commit: {e}"))?;
+            // A new row had no claim before.
+            if let Some((_, before_payload)) = live {
+                let status = |p: &MemoryPayload| {
+                    let status = p.metadata.get("task").and_then(|t| t.get("status"));
+                    status
+                        .and_then(|s| s.as_str())
+                        .unwrap_or("open")
+                        .to_string()
+                };
+                task_deltas.push(crate::rdf::action::TaskDelta {
+                    task_id: uid.clone(),
+                    before_status: status(&before_payload),
+                    after_status: status(payload),
+                    before_payload,
+                    after_payload: payload.clone(),
+                });
+            }
+        }
         if matches!(
             payload.memory_type.as_str(),
             "action_type" | "digital_twin_schema" | "ontology" | "concept" | "thesis"
@@ -1918,6 +1946,7 @@ pub async fn commit_scenario(
         committed_upserts,
         committed_retirements,
         committed_edges,
+        task_deltas,
     })
 }
 

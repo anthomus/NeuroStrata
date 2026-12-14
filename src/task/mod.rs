@@ -7625,45 +7625,51 @@ fn add_waits_for(reply: &mut Value, tree: &tree::TaskTree<'_>, id: &str) {
     }
 }
 
-const UNLISTED_NOTE: &str = "The tasks could not be listed, so claims that should have ended with this call may still be held. Look for them with neurostrata_task_list, status 'in_progress'.";
+const UNLISTED_NOTE: &str = "The tasks could not be listed, so claims that should have ended with this call may still be held. Look for them with neurostrata_task_list, status 'in_progress', and release each one.";
+const STILL_HELD_NOTE: &str = "Repeating this call does not release the tasks in still_held: release each one with neurostrata_task_update, status 'open'.";
 
 /// The claims that ended with another task's release, for the reply.
 #[derive(Default)]
 pub(crate) struct TreeRelease {
+    /// Set to open with the released task.
     pub(crate) released: Vec<String>,
-    /// Should have been released, but the store failed.
+    /// Left in progress without a holder: its session has another focus.
+    pub(crate) claims_ended: Vec<String>,
+    /// Should have been one of those, but the store failed.
     pub(crate) still_held: Vec<String>,
     /// The tasks could not be listed, so `still_held` may lack some.
     pub(crate) unlisted: bool,
 }
 
 impl TreeRelease {
-    /// What became of the claim on `id`. `Ok(false)`: the session had already
-    /// lost it, so there is nothing to tell.
-    fn record(&mut self, id: &str, result: Result<bool, String>) {
-        match result {
-            Ok(true) => self.released.push(id.to_string()),
-            Ok(false) => {}
-            Err(error) => {
-                tracing::warn!(task = id, error = %error, "could not release a task with its tree");
-                self.still_held.push(id.to_string());
-            }
-        }
+    /// A claim that could not be taken off.
+    fn failed(&mut self, id: &str, error: &str) {
+        tracing::warn!(task = id, error = %error, "could not end a claim");
+        self.still_held.push(id.to_string());
     }
 
     fn absorb(&mut self, other: TreeRelease) {
         self.released.extend(other.released);
+        self.claims_ended.extend(other.claims_ended);
         self.still_held.extend(other.still_held);
         self.unlisted |= other.unlisted;
     }
 
     pub(crate) fn add_to(&self, reply: &mut Value) {
         reply["released_with"] = json!(self.released);
+        if !self.claims_ended.is_empty() {
+            reply["claims_ended"] = json!(self.claims_ended);
+        }
+        let mut notes = Vec::new();
         if !self.still_held.is_empty() {
             reply["still_held"] = json!(self.still_held);
+            notes.push(STILL_HELD_NOTE);
         }
         if self.unlisted {
-            reply["still_held_note"] = json!(UNLISTED_NOTE);
+            notes.push(UNLISTED_NOTE);
+        }
+        if !notes.is_empty() {
+            reply["still_held_note"] = json!(notes.join(" "));
         }
     }
 }
@@ -7692,8 +7698,8 @@ async fn take_claim_off(
     Ok(true)
 }
 
-/// Releases what `session` still holds in `root`'s tree, except `root`.
-/// The caller holds `session`'s lock and no claim_lock. `root` is released
+/// Releases what `session` still holds in `root`'s tree, except `root` and
+/// what its other work needs ([`tree::TaskTree::held_below`]). The caller holds `session`'s lock and no claim_lock. `root` is released
 /// already, so a failure here is reported and never an error.
 pub(crate) async fn release_tree(
     store: &Arc<dyn VectorStore>,
@@ -7727,13 +7733,17 @@ pub(crate) async fn release_tree(
             apply(task, Status::Open, &ctx).map_err(|e| e.to_string())
         })
         .await;
-        release.record(&row.id, result);
+        match result {
+            Ok(true) => release.released.push(row.id.clone()),
+            Ok(false) => {}
+            Err(error) => release.failed(&row.id, &error),
+        }
     }
     release
 }
 
-/// Brings the claims in step with an action, or the undo of one, after it is
-/// committed and its locks are free. A task it released takes its tree along,
+/// Brings the claims in step with an action, the undo of one, or a scenario,
+/// after it is committed and its locks are free. A task it released takes its tree along,
 /// as in task_update. A claim it gave a session that works on something else
 /// by now is ended, or the session would be in two trees. `None` when it did
 /// neither. The caller holds no session lock and no `claim_lock`.
@@ -7817,7 +7827,11 @@ async fn end_claims_beside_focus(
             Ok(task)
         })
         .await;
-        ended.record(&row.id, result);
+        match result {
+            Ok(true) => ended.claims_ended.push(row.id.clone()),
+            Ok(false) => {}
+            Err(error) => ended.failed(&row.id, &error),
+        }
     }
     Some(ended)
 }
@@ -36220,6 +36234,8 @@ exit 0
         fail_list: bool,
         fail_get_id: Option<String>,
         fail_upsert_id: Option<String>,
+        /// Each read of this task finds it held by another session.
+        new_holder_each_get: Option<(String, std::sync::atomic::AtomicUsize)>,
         fail_namespaces: bool,
         /// Clears this session's context while the namespaces are read.
         clear_on_namespaces: Option<(
@@ -36238,6 +36254,7 @@ exit 0
                 fail_list: false,
                 fail_get_id: None,
                 fail_upsert_id: None,
+                new_holder_each_get: None,
                 fail_namespaces: false,
                 clear_on_namespaces: None,
             }
@@ -36318,7 +36335,18 @@ exit 0
             if self.fail_get_id.as_deref() == Some(id) {
                 anyhow::bail!("injected get failure");
             }
-            self.inner.get(namespace, id).await
+            let mut found = self.inner.get(namespace, id).await?;
+            if let (Some((task, reads)), Some((_, payload))) =
+                (&self.new_holder_each_get, &mut found)
+            {
+                if task == id {
+                    let read = reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let holder = json!(format!("ses_{read}"));
+                    payload.metadata["task"]["session_id"] = holder.clone();
+                    payload.metadata["task"]["claim"]["holder"]["session_id"] = holder;
+                }
+            }
+            Ok(found)
         }
         async fn relocate(
             &self,
@@ -38379,13 +38407,108 @@ exit 0
                 t["claim"]["claimed_at"] = stamp_secs_ago(60);
             })
             .await;
-            for (id, with) in [(&below, json!([deeper])), (&waits, json!([]))] {
+            // The one that waits goes first, while its siblings are held.
+            for (id, with) in [(&waits, json!([])), (&below, json!([deeper]))] {
                 let open = json!({ "session_id": "ses_a", "status": "open" });
                 let reply = accepted(&update_with(&store, id, open).await);
                 assert_eq!(reply["released_with"], with, "{reply}");
             }
             assert_eq!(stored_task(&store, &focus).await["status"], "in_progress");
             assert_outside(&claim_as(&store, &other, "ses_a").await, &focus);
+        }
+
+        /// Claims `ids` for ses_a, the first one a minute before the rest.
+        async fn hold(store: &Arc<dyn VectorStore>, ids: &[&String]) {
+            for id in ids {
+                accepted(&claim_as(store, id, "ses_a").await);
+            }
+            edit_task(store, ids[0], |t| {
+                t["claim"]["claimed_at"] = stamp_secs_ago(60);
+            })
+            .await;
+        }
+
+        /// Sets `id` to `status` for ses_a. `with` is released with it, and
+        /// `kept` stays held; both are read from the stored rows.
+        async fn assert_release(
+            store: &Arc<dyn VectorStore>,
+            id: &String,
+            status: &str,
+            with: &[&String],
+            kept: &[&String],
+        ) {
+            let change = json!({ "session_id": "ses_a", "status": status, "note": "later" });
+            let reply = accepted(&update_with(store, id, change).await);
+            let with_ids = with.iter().map(|id| id.to_string()).collect();
+            assert_eq!(named(&reply["released_with"]), with_ids, "{reply}");
+            assert_eq!(stored_task(store, id).await["status"], status);
+            for id in with {
+                let task = stored_task(store, id).await;
+                assert_eq!(task["status"], "open", "{task}");
+                assert_eq!(task["claim"]["ended"]["reason"], "released", "{task}");
+            }
+            for id in kept {
+                let task = stored_task(store, id).await;
+                let holder = claim::holding_session(Some(&task));
+                assert_eq!(holder.as_deref(), Some("ses_a"), "{task}");
+            }
+        }
+
+        #[tokio::test]
+        async fn blocking_a_subtask_keeps_the_sibling_it_waits_for() {
+            let store = store_with_namespace("MyProj").await;
+            let a = task(&store, "A", json!({})).await;
+            let c = task(&store, "C", json!({ "parent_id": a })).await;
+            let waits = json!({ "parent_id": a, "blocked_by": [c] });
+            let b = task(&store, "B", waits).await;
+            hold(&store, &[&a, &b, &c]).await;
+            assert_release(&store, &b, "blocked", &[], &[&a, &c]).await;
+
+            // What only B has goes with it.
+            accepted(&update_with(&store, &b, json!({ "status": "open", "note": "go" })).await);
+            let d = task(&store, "D", json!({ "parent_id": b })).await;
+            hold(&store, &[&b, &d]).await;
+            assert_release(&store, &b, "open", &[&d], &[&a, &c]).await;
+        }
+
+        #[tokio::test]
+        async fn releasing_a_subtask_that_waits_for_its_parent_releases_only_it() {
+            let store = store_with_namespace("MyProj").await;
+            let a = task(&store, "A", json!({})).await;
+            let waits = json!({ "parent_id": a, "blocked_by": [a] });
+            let b = task(&store, "B", waits).await;
+            let c = task(&store, "C", json!({ "parent_id": a })).await;
+            hold(&store, &[&a, &b, &c]).await;
+            assert_release(&store, &b, "open", &[], &[&a, &c]).await;
+        }
+
+        #[tokio::test]
+        async fn a_task_in_two_trees_goes_with_the_last_one() {
+            let store = store_with_namespace("MyProj").await;
+            let (a, x) = two_old_trees(&store, "ses_a").await;
+            let shared = task(&store, "T", json!({})).await;
+            for id in [&a, &x] {
+                edit_task(&store, id, |t| t["blocked_by"] = json!([shared])).await;
+            }
+            accepted(&claim_as(&store, &shared, "ses_a").await);
+            assert_release(&store, &a, "open", &[], &[&x, &shared]).await;
+            assert_release(&store, &x, "open", &[&shared], &[]).await;
+        }
+
+        #[tokio::test]
+        async fn a_release_gives_up_when_the_holder_keeps_changing() {
+            let inner = store_with_namespace("MyProj").await;
+            let id = task(&inner, "passed around", json!({})).await;
+            accepted(&claim_as(&inner, &id, "ses_a").await);
+            let before = stored_task(&inner, &id).await;
+            let mut fault = FaultStore::new(inner.clone());
+            fault.new_holder_each_get = Some((id.clone(), Default::default()));
+            let store: Arc<dyn VectorStore> = Arc::new(fault);
+            let open = json!({ "session_id": "ses_a", "status": "open" });
+            let refused = update_with(&store, &id, open).await;
+            assert!(refused.contains("changed hands 5 times"), "{refused}");
+            assert!(!refused.contains("ses_"), "no session id: {refused}");
+            assert_eq!(stored_task(&inner, &id).await, before);
         }
 
         #[tokio::test]
@@ -38447,6 +38570,7 @@ exit 0
             let reply = accepted(&update_with(&store, &focus, open.clone()).await);
             assert_eq!(reply["status"], "open", "{reply}");
             assert_eq!(reply["still_held"], json!([stuck]), "{reply}");
+            assert_eq!(reply["still_held_note"], STILL_HELD_NOTE, "{reply}");
             assert_eq!(named(&reply["released_with"]), below, "{reply}");
             assert_eq!(stored_task(&inner, &focus).await["status"], "open");
             assert_eq!(stored_task(&inner, &stuck).await["status"], "in_progress");
@@ -38486,7 +38610,9 @@ exit 0
             assert_eq!(stored_task(&store, &second).await, held);
 
             let settled = settle_action_claims(&store, "MyProj", &deltas, now).await;
-            assert_eq!(settled.unwrap().released, [second.clone()]);
+            let settled = settled.unwrap();
+            assert_eq!(settled.claims_ended, [second.clone()]);
+            assert!(settled.released.is_empty());
             let ended = stored_task(&store, &second).await;
             assert_eq!(ended["claim"]["ended"]["reason"], "released", "{ended}");
             assert_eq!(stored_task(&store, &first).await["session_id"], "ses_a");
