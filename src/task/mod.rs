@@ -22759,15 +22759,14 @@ exit 0
         assert!(task["claim"].get("last_claimed_at").is_none(), "{task}");
     }
 
-    /// A blocked task set back to open keeps its holder's claim. Claiming it
-    /// then turns the session back to it, but not when a subagent does it.
+    /// Blocking a task ends the claim on it, so its earlier holder takes it up
+    /// with a new claim, and so does a subagent of that session.
     #[tokio::test]
-    async fn claiming_an_unblocked_task_counts_as_a_repeat_claim_only_for_the_holder() {
+    async fn claiming_an_unblocked_task_is_a_new_claim() {
         for agent in [None, Some("agent_x")] {
             let store = store_with_namespace("MyProj").await;
             let id = create_task(&store, "MyProj", "the work", 2).await;
             claim_as(&store, &id, "ses_a").await;
-            let claimed_at = stored_task(&store, &id).await["claim"]["claimed_at"].clone();
             for status in ["blocked", "open"] {
                 let change =
                     json!({ "session_id": "ses_a", "status": status, "note": "waits on CI" });
@@ -22777,13 +22776,13 @@ exit 0
             let extra = agent.map_or(json!({}), |a| json!({ "agent_id": a }));
             let reply = claim_with(&store, &id, "ses_a", extra).await;
             assert!(!reply.starts_with("ERROR"), "{reply}");
-            let task = stored_task(&store, &id).await;
-            assert_eq!(task["claim"]["claimed_at"], claimed_at, "{task}");
-            assert_eq!(
-                task["claim"].get("last_claimed_at").is_some(),
-                agent.is_none(),
-                "{task}"
-            );
+            let claim = stored_task(&store, &id).await["claim"].clone();
+            let history = claim["history"].as_array().expect("past claims");
+            assert_eq!(history.len(), 1, "{claim}");
+            assert_eq!(history[0]["ended"]["reason"], "released", "{claim}");
+            assert_eq!(claim["holder"]["agent_id"], json!(agent), "{claim}");
+            assert!(claim["ended"].is_null(), "{claim}");
+            assert!(claim.get("last_claimed_at").is_none(), "{claim}");
         }
     }
 
