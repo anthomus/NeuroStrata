@@ -11,7 +11,7 @@ Every Goal in NeuroStrata moves through a strict sequential lifecycle in `src/ta
 | `open` | `neurostrata_task_create` | Edits are blocked until a task exists; no bench-mark mutations succeed. |
 | `in_progress` | `neurostrata_task_update` (status set to `in_progress`) | The task is active but not yet committed. |
 | `blocked` | External event / declared dependency | The claim is released. The task refuses transitions out of itself; surfaces only the blocking cause (`src/task/machine.rs`). |
-| `done` | `neurostrata_task_complete` **only after** knowledge extraction | Refused unless at least one architectural rule, fix, or fact was extracted or linked to the goal (`EXTRACTED_FROM`). |
+| `done` | `neurostrata_task_complete` **only after** knowledge extraction | Refused while a subtask is unfinished, and unless at least one architectural rule, fix, or fact was extracted or linked to the goal (`EXTRACTED_FROM`). |
 
 This ordering prevents phantom completions: a subagent cannot self-close a task mid-edit by claiming it finished, because the funnel still requires actual extracted memory.
 
@@ -39,7 +39,7 @@ The tree is worked out from the tasks' parents and `blocked_by`, at any depth, a
 
 **Completing.** A task with an unfinished subtask at any depth cannot be completed, neither as `done` nor as `wont_do`, with or without a session id. The refusal names the subtasks and their status. An unfinished blocker does not stop completion.
 
-**Ending and resuming.** When a session ends or compacts, the automatic handoff goes on the task at the top of the tree it was working in. `/clear` moves the whole tree to the new session, unless that session already works on something else. When a session resumes after its end, a lookup or a guarded edit for one of its tasks brings back its claims in that tree for up to one hour. Claiming one of the tasks brings them back at any age. Tasks another session has claimed since stay with that session. Calls recorded on a subtask also renew the session's claims above it, so no other session can take the parent as stale.
+**Ending and resuming.** When a session ends or compacts, the automatic handoff goes on the task at the top of the tree it was working in. `/clear` moves the whole tree to the new session, unless that session already works on something else. When a session resumes within one hour of its end, a lookup or a guarded edit for one of its tasks brings back its claims in that tree. Claiming one of the tasks brings them back at any age. Tasks another session has claimed since stay with that session. Work on a subtask also renews the session's claims above it, so no other session can take the parent as stale. That covers lookups, snapshots, guarded edits, claims, completion, and the session's own notes and updates. A note by another session renews nothing.
 
 **Switch.** `coordination.one_task_tree: false` in the daemon's config file turns off the refusal of a second tree, and nothing else on this list. See [Task claim limit](../ops/building.md#task-claim-limit).
 

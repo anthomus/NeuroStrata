@@ -12803,7 +12803,7 @@ pub fn snapshot_prefix(memories: &[SearchResult]) -> String {
         return out;
     }
     if !claimed.is_empty() {
-        out.push_str("Claimed (finish or release before pushing):\n");
+        out.push_str("Claimed (finish or release what you hold before pushing from its branch; a parent with unfinished subtasks does not block):\n");
         for m in claimed {
             let assignee = claim::legacy_view_of(m.payload.metadata.get("task"))
                 .assignee

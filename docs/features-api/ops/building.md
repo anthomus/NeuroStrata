@@ -413,7 +413,7 @@ problem. Ninja resumes on a re-run.
 
 Add the key to the file you have; the other settings stay. The daemon reads it on every claim, so a change needs no restart. No tool changes it.
 
-`false` turns off only the refusal of a second tree: when a session claims a task, when it changes a task's `parent_id` or `blocked_by`, when `/clear` hands claims to a session that has other work, and when ended claims come back beside other work. Releasing, completing and the push check follow the tree either way. See [Central Executive](../subsystems/central-executive.md#one-task-tree-per-session).
+`false` turns off only the limit to one tree: when a session claims a task, when it changes a task's `parent_id` or `blocked_by`, when `/clear` hands claims to a session that has other work, and when ended claims come back beside other work. An action that gives a session a claim beside its other work then leaves that claim in place; with the limit on, it ends the claim. Releasing, completing and the push check follow the tree either way. See [Central Executive](../subsystems/central-executive.md#one-task-tree-per-session).
 
 ## Daemon memory backstop (systemd drop-in)
 

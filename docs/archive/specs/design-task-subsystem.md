@@ -514,11 +514,12 @@ them `handed_over`.
 
 **Session end and handover.** The harness plugins report a session's start,
 end and compaction to `POST /session/event` (`src/task/session_events.rs`).
-End writes a handoff (status, an excerpt of the last assistant message, the
-paths the session looked up) on the task at the top of the tree the session was
-working in, the tree of the held task it last claimed or wrote a note on, and
-then ends all its claims; compaction
-writes the handoff and keeps the claims. The handoff is the task's
+End writes a handoff and then ends all the session's claims; compaction writes
+the handoff and keeps the claims. The handoff holds the status, an excerpt of
+the last assistant message and the paths the session looked up. To choose its
+task, the daemon takes the held task the session last claimed or wrote a note
+on, and goes up to the topmost held task whose tree contains it. A task with no
+held task above it gets the handoff itself. The handoff is the task's
 `last_handoff` field, one slot that the next one overwrites, so `history` stays
 append-only and does not grow with every compaction. A report without a last
 message, or older than the stored one, does not overwrite it. The looked-up paths
