@@ -96,6 +96,27 @@ const MAX_JSON_PAYLOAD_BYTES: usize = 1024 * 1024;
 /// Maximum `{`/`[` nesting accepted before handing bytes to serde_json.
 const MAX_JSON_NESTING_DEPTH: usize = 32;
 
+/// The most time one guard check may spend on the store: every read, its
+/// retries and pauses, and the two small writes it can make. Past it the
+/// action is refused. Below the 5 s the plugins wait for a reply
+/// (`requestTimeoutMs`), so the refusal and its reason still arrive. A sandbox
+/// run is not part of it and has its own time limit.
+pub(crate) const GUARD_CHECK_LIMIT: std::time::Duration = std::time::Duration::from_millis(4_500);
+
+/// The busy-retry window and time limit of one guard check, starting now.
+pub(crate) fn guard_check_retry() -> crate::store::ladybug::BusyRetry {
+    crate::store::ladybug::BusyRetry::start().limited_to(GUARD_CHECK_LIMIT)
+}
+
+/// What a refusal adds to its reason when the check ran out of time.
+pub(crate) fn out_of_time_hint(retry: &crate::store::ladybug::BusyRetry) -> &'static str {
+    if retry.out_of_time() {
+        ". The action was refused, so nothing was changed. Try again."
+    } else {
+        ""
+    }
+}
+
 pub struct GuardValidator {
     semantic: SemanticEvaluator,
     sandbox: SandboxEvaluator,
@@ -144,19 +165,40 @@ impl GuardValidator {
         cwd: &str,
         use_sandbox: bool,
     ) -> (ValidateVerdict, Vec<String>) {
+        let retry = guard_check_retry();
+        self.validate_within(action_type, payload, cwd, use_sandbox, retry)
+            .await
+    }
+
+    /// [`Self::validate`] for a caller that already read the store in this
+    /// call: its rule reads share the caller's busy-retry window and time
+    /// limit.
+    pub(crate) async fn validate_within(
+        &self,
+        action_type: &str,
+        payload: &str,
+        cwd: &str,
+        use_sandbox: bool,
+        retry: crate::store::ladybug::BusyRetry,
+    ) -> (ValidateVerdict, Vec<String>) {
         info!(
             "Validating action: {} in namespace: {}",
             action_type, self.namespace
         );
 
         // Step 1: Semantic evaluation - find matching behavioral rules
-        let matching_rules = match self.semantic.candidate_rules().await {
+        // Busy reads are retried within `retry`; a store still busy after that
+        // rejects below, as any rule-listing error does.
+        let matching_rules = match self.semantic.candidate_rules_within(retry).await {
             Ok(rules) => rules,
             Err(e) => {
-                tracing::error!("Semantic evaluation failed: {}", e);
+                tracing::error!("Semantic evaluation failed: {e:#}");
                 return (
                     ValidateVerdict::DeterministicReject {
-                        reasons: vec![format!("Semantic evaluation error: {}", e)],
+                        reasons: vec![format!(
+                            "Semantic evaluation error: {e:#}{}",
+                            out_of_time_hint(&retry)
+                        )],
                         constraints: vec![],
                     },
                     vec![],
@@ -184,9 +226,13 @@ impl GuardValidator {
         // `hit_count` is the count of how often a rule fired, so it moves
         // here and nowhere else. A failed write is logged, not fatal: the
         // verdict is the guard's job and the counter is its bookkeeping, and
-        // a bookkeeping failure must not turn a pass into a rejection.
+        // a bookkeeping failure must not turn a pass into a rejection. A
+        // count that runs into the time limit is given up the same way, so a
+        // slow store cannot hold back the rejection below. The count is one
+        // statement after its reads, so stopping early can only lose it.
         for rule in &fired {
-            if let Err(e) = self.semantic.increment_hit_count(&rule.id).await {
+            let count = self.semantic.increment_hit_count(&rule.id);
+            if let Err(e) = retry.within("counting a fired rule", count).await {
                 tracing::warn!("Failed to record the hit for rule {}: {}", rule.id, e);
             }
         }
@@ -1139,7 +1185,7 @@ impl GuardValidator {
         self.semantic
             .candidate_rules()
             .await
-            .map_err(|e| format!("Failed to list rules: {}", e))
+            .map_err(|e| format!("Failed to list rules: {e:#}"))
     }
 }
 
