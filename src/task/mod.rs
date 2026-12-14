@@ -7672,6 +7672,43 @@ fn claim_focus(tree: &tree::TaskTree<'_>, session: Option<&str>, id: &str) -> tr
     tree.focus_verdict(session.filter(|_| one_task_tree()), id)
 }
 
+/// Work on `task` is work on the tasks above it: renews the claims that
+/// `session`, which holds or has just finished `task`, has on those. `rows`
+/// are the task rows the caller has listed. Without any they are listed here,
+/// and only for a task that has a parent. The caller holds no session lock and
+/// no `claim_lock`.
+async fn renew_claims_above(
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+    task: &Task,
+    session: Option<&str>,
+    rows: &[SearchResult],
+    now: i64,
+) {
+    let Some(session) = session.filter(|s| claim::is_session(Some(s))) else {
+        return;
+    };
+    let mut listed = Vec::new();
+    if rows.is_empty() {
+        if task_parents(&task.payload).is_empty() {
+            return;
+        }
+        match task_rows(store, namespace).await {
+            Ok(rows) => listed = rows,
+            Err(error) => {
+                tracing::warn!(task = %task.id, error = %error, "could not renew the claims above a task");
+                return;
+            }
+        }
+    }
+    let rows = if rows.is_empty() {
+        listed.as_slice()
+    } else {
+        rows
+    };
+    resolve::renew_above(store, namespace, rows, &task.id, session, now).await;
+}
+
 const NOT_RESTORED_NOTE: &str = "This session held these tasks of the same tree too, but their claims could not be brought back. The next NeuroStrata call tries again.";
 const NOT_RESTORED_OLD_NOTE: &str = "This session held these tasks of the same tree too, but their claims could not be brought back. Claim this task again to try once more.";
 
@@ -9122,6 +9159,7 @@ pub async fn task_claim_with_delivery(
             // ruling can be tied to the task after the first claim. A
             // read: other claims need not wait for it.
             drop(claim_guard);
+            renew_claims_above(&store, &namespace, &task, real_session, &rows, now).await;
             add_task_decisions(&mut body, &store, &namespace, &id).await;
             add_related_rulings(&mut body, &store, &namespace, &id, &rows).await;
             return encode_task_reply(body);
@@ -9257,6 +9295,7 @@ pub async fn task_claim_with_delivery(
     add_waits_for(&mut reply, &tree, &id);
     revival.add_to(&mut reply);
     drop(claim_guard);
+    renew_claims_above(&store, &namespace, &task, real_session, &rows, now).await;
     add_task_decisions(&mut reply, &store, &namespace, &id).await;
     add_related_rulings(&mut reply, &store, &namespace, &id, &rows).await;
     if let Some(hint) = hint_root
@@ -10312,6 +10351,10 @@ pub async fn handle_task_update(
         None => None,
     };
     drop(session_guards);
+    let working = calling_session
+        .as_deref()
+        .filter(|s| holder.as_deref() == Some(*s));
+    renew_claims_above(&store, &namespace, &task, working, &rows, claim_now).await;
     let event_id = arg_str(&args, "event_id")
         .unwrap_or(&format!("update-{}", id))
         .to_string();
@@ -10987,6 +11030,8 @@ pub async fn handle_task_complete(
     ) {
         return Err(format!("ERROR: task {} {}", id, why));
     }
+    let working = claim::holding_session(task.payload.metadata.get("task"))
+        .filter(|s| caller_session.as_ref() == Some(s));
 
     let mut redactions = Vec::new();
     let reason = redact_into(
@@ -12504,6 +12549,15 @@ pub async fn handle_task_complete(
         .collect();
 
     drop(_complete_guard);
+    renew_claims_above(
+        &store,
+        &namespace,
+        &completed,
+        working.as_deref(),
+        &memories,
+        now,
+    )
+    .await;
 
     let learning_report = crate::learning::hooks::on_task_completed(
         &store,
@@ -40065,6 +40119,110 @@ exit 0
                 args[k] = v.clone();
             }
             complete_with(store, id, args).await
+        }
+
+        async fn set_last_seen(store: &Arc<dyn VectorStore>, id: &str, secs_back: i64) {
+            edit_task(store, id, |t| {
+                t["claim"]["seen_at"] = stamp_secs_ago(secs_back);
+            })
+            .await;
+        }
+
+        /// A parent last seen `secs_back` seconds ago and its subtask, both
+        /// held by ses_a.
+        async fn parent_and_subtask(
+            store: &Arc<dyn VectorStore>,
+            secs_back: i64,
+        ) -> (String, String) {
+            let parent = task(store, "parent", json!({})).await;
+            let below = task(store, "subtask", json!({ "parent_id": parent })).await;
+            for id in [&parent, &below] {
+                accepted(&claim_as(store, id, "ses_a").await);
+            }
+            set_last_seen(store, &parent, secs_back).await;
+            (parent, below)
+        }
+
+        #[tokio::test]
+        async fn every_task_call_on_a_subtask_keeps_its_parent() {
+            for call in [
+                "note",
+                "a subagent's note",
+                "priority",
+                "repeat claim",
+                "first claim",
+                "completion",
+            ] {
+                let store = store_with_namespace("MyProj").await;
+                let (parent, below) = parent_and_subtask(&store, 61 * 60).await;
+                let other = task(&store, "another subtask", json!({ "parent_id": parent })).await;
+                let before = stored_task(&store, &parent).await;
+                let change = match call {
+                    "note" => json!({ "session_id": "ses_a", "note": "half done" }),
+                    "a subagent's note" => json!({ "session_id": "ses_a", "agent_id": "agent_x",
+                                                   "note": "half done" }),
+                    _ => json!({ "session_id": "ses_a", "priority": 1 }),
+                };
+                match call {
+                    "repeat claim" => accepted(&claim_as(&store, &below, "ses_a").await),
+                    "first claim" => accepted(&claim_as(&store, &other, "ses_a").await),
+                    "completion" => {
+                        let reply = finish(&store, &below, json!({ "session_id": "ses_a" })).await;
+                        accepted(&reply.unwrap_or_else(|e| panic!("{call}: {e}")))
+                    }
+                    _ => accepted(&update_with(&store, &below, change).await),
+                };
+
+                let after = stored_task(&store, &parent).await;
+                assert!(secs_ago(&after["claim"]["seen_at"]) < 60, "{call}: {after}");
+                let mut expected = before.clone();
+                expected["claim"]["seen_at"] = after["claim"]["seen_at"].clone();
+                assert_eq!(after, expected, "{call}: nothing else changes");
+                let refused = claim_as(&store, &parent, "ses_b").await;
+                assert!(refused.contains("that claim is live"), "{call}: {refused}");
+            }
+        }
+
+        #[tokio::test]
+        async fn a_note_by_another_session_does_not_keep_the_parent() {
+            let store = store_with_namespace("MyProj").await;
+            let (parent, below) = parent_and_subtask(&store, 61 * 60).await;
+            let before = stored_task(&store, &parent).await;
+            for session in [json!("ses_b"), json!(null)] {
+                let note = json!({ "session_id": session, "note": "seen this" });
+                accepted(&update_with(&store, &below, note).await);
+                assert_eq!(stored_task(&store, &parent).await, before);
+            }
+        }
+
+        #[tokio::test]
+        async fn a_parent_seen_lately_is_not_written_again() {
+            let store = store_with_namespace("MyProj").await;
+            let (parent, below) = parent_and_subtask(&store, 100).await;
+            let before = stored_task(&store, &parent).await;
+            let note = json!({ "session_id": "ses_a", "note": "half done" });
+            accepted(&update_with(&store, &below, note).await);
+            assert_eq!(stored_task(&store, &parent).await, before);
+        }
+
+        /// The note is saved by then, so a store that fails on the parent does
+        /// not fail the call.
+        #[tokio::test]
+        async fn a_parent_that_cannot_be_renewed_does_not_fail_the_note() {
+            for fail_list in [false, true] {
+                let inner = store_with_namespace("MyProj").await;
+                let (parent, below) = parent_and_subtask(&inner, 61 * 60).await;
+                let before = stored_task(&inner, &parent).await;
+                let mut fault = FaultStore::new(inner.clone());
+                fault.fail_list = fail_list;
+                fault.fail_upsert_id = Some(parent.clone());
+                let store: Arc<dyn VectorStore> = Arc::new(fault);
+                let note = json!({ "session_id": "ses_a", "note": "half done" });
+                accepted(&update_with(&store, &below, note).await);
+                let notes = history_notes(&stored_task(&inner, &below).await);
+                assert_eq!(notes.last().map(String::as_str), Some("half done"));
+                assert_eq!(stored_task(&inner, &parent).await, before);
+            }
         }
 
         /// Every stored row, by id.

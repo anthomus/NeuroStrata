@@ -257,13 +257,8 @@ pub(crate) async fn renew_seen_at(
             return false;
         }
     }
-    let mut wrote = false;
-    for id in leases_due(rows, task_id, caller_session, now) {
-        match renew_claim(store, namespace, id, caller_session, now, Renewal::SeenAt).await {
-            Ok(renewed) => wrote |= renewed,
-            Err(e) => tracing::warn!("renewing the claim on {id} failed: {e}"),
-        }
-    }
+    let due = leases_due(rows, task_id, caller_session, now);
+    let wrote = renew_leases(store, namespace, due, caller_session, now).await;
     // Also for a live claim: an earlier attempt may have left some out.
     if !allow_revive
         || returning(rows, task_id, caller_session, now, false)
@@ -285,6 +280,42 @@ pub(crate) async fn renew_seen_at(
     };
     let revival = revive_tree(store, namespace, task_id, caller_session, &rows, now, false).await;
     wrote | revival.wrote
+}
+
+/// The part of [`renew_seen_at`] a task tool needs once it has saved the row
+/// of `task_id`, which has its own renewal: the claims `session` holds above
+/// it. Brings nothing back. The caller holds no session lock and no
+/// `claim_lock`.
+pub(super) async fn renew_above(
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+    rows: &[SearchResult],
+    task_id: &str,
+    session: &str,
+    now: i64,
+) {
+    let mut due = leases_due(rows, task_id, session, now);
+    due.retain(|id| *id != task_id);
+    renew_leases(store, namespace, due, session, now).await;
+}
+
+/// Renews `session`'s claims on the tasks `due`, one lock at a time. A failed
+/// one is logged. Returns whether a row was written.
+async fn renew_leases(
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+    due: Vec<&str>,
+    session: &str,
+    now: i64,
+) -> bool {
+    let mut wrote = false;
+    for id in due {
+        match renew_claim(store, namespace, id, session, now, Renewal::SeenAt).await {
+            Ok(renewed) => wrote |= renewed,
+            Err(e) => tracing::warn!("renewing the claim on {id} failed: {e}"),
+        }
+    }
+    wrote
 }
 
 /// The claims [`revive_tree`] brings back, the topmost first.
