@@ -1,4 +1,5 @@
 pub mod ladybug;
+pub(crate) mod task_changes;
 pub(crate) mod wal_accounting;
 pub(crate) mod wal_header;
 

@@ -1507,6 +1507,8 @@ pub(crate) async fn start_daemon_on(
         ))
     };
 
+    let board = crate::task::board_file::boards_dir()
+        .map(|dir| Arc::new(crate::task::board_file::BoardWriter::new(dir)));
     let state = AppState {
         embedder,
         vector_store: vector_store.clone(),
@@ -1528,8 +1530,7 @@ pub(crate) async fn start_daemon_on(
         operator_token: operator_token.clone(),
         watch: watch_service.clone(),
         delivered: crate::context::delivered::DeliveredLedger::default(),
-        board: crate::task::board_file::boards_dir()
-            .map(|dir| Arc::new(crate::task::board_file::BoardWriter::new(dir))),
+        board: board.clone(),
     };
 
     // Start the watch service (load registry, canonicalize roots, activate notify watchers)
@@ -1613,6 +1614,20 @@ pub(crate) async fn start_daemon_on(
     // The memory time series stops on the same signal (see procmem).
     crate::procmem::mark_daemon_process();
     let memory_sampler = crate::procmem::spawn_sampler(periodic_stopped.clone());
+    // Keeps the task boards current, with the writer the `task_board` op uses.
+    let task_changes = crate::traits::VectorStore::as_any(vector_store.as_ref())
+        .downcast_ref::<crate::store::LadybugStore>()
+        .map(|store| store.task_changes());
+    let board_loop = task_changes.zip(board).map(|(changes, writer)| {
+        tokio::spawn(crate::task::board_file::run(
+            vector_store.clone(),
+            changes,
+            writer,
+            || crate::task::coordination().task_board,
+            crate::task::board_file::Pace::default(),
+            periodic_stopped.clone(),
+        ))
+    });
     let periodic = tokio::spawn(async move {
         let mut wait = CHECKPOINT_INTERVAL;
         let mut failures: u32 = 0;
@@ -1711,8 +1726,23 @@ pub(crate) async fn start_daemon_on(
     }
 
     let _ = stop_periodic.send(true);
+    // A closing console leaves time for the checkpoint and nothing else. The
+    // next start brings the boards up to date.
+    #[cfg(any(windows, test))]
+    if matches!(cause, ShutdownCause::ConsoleClosing) {
+        if let Some(board_loop) = &board_loop {
+            board_loop.abort();
+        }
+    }
     if let Err(e) = periodic.await {
         tracing::warn!("periodic checkpoint task join error: {e}");
+    }
+    // Before the final checkpoint, which needs the store to itself.
+    if let Some(board_loop) = board_loop {
+        match board_loop.await {
+            Err(e) if !e.is_cancelled() => tracing::warn!("task board loop join error: {e}"),
+            _ => {}
+        }
     }
     let _ = memory_sampler.await;
 

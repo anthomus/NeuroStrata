@@ -3,16 +3,20 @@
 use super::board::{self, Board};
 use super::task_rows;
 use crate::model_choice::write_file_atomically;
+use crate::store::task_changes::TaskChanges;
 use crate::traits::{SearchResult, VectorStore};
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use tokio::sync::{Mutex, OwnedMutexGuard};
+use std::time::Duration;
+use tokio::sync::{watch, Mutex, OwnedMutexGuard};
 
 const NAME_CHARS: usize = 60;
+/// How long a stopping daemon goes on writing pages.
+const LAST_PASS: Duration = Duration::from_secs(1);
 
 /// `boards/` in the folder of the credentials a daemon and its commands
 /// share, so a daemon started with a folder of its own leaves the user's
@@ -100,6 +104,8 @@ pub(crate) struct BoardWriter {
     dir: PathBuf,
     /// What each namespace's page shows.
     written: Arc<Mutex<HashMap<String, Board>>>,
+    #[cfg(test)]
+    writes: std::sync::atomic::AtomicUsize,
 }
 
 #[derive(Debug)]
@@ -115,6 +121,8 @@ impl BoardWriter {
         Self {
             dir,
             written: Arc::default(),
+            #[cfg(test)]
+            writes: Default::default(),
         }
     }
 
@@ -144,11 +152,17 @@ impl BoardWriter {
         let namespace = namespace.to_string();
         // The lock goes along: a caller that gives up does not stop the write,
         // and the next reading still has to wait for it.
-        tokio::task::spawn_blocking(move || {
+        let refreshed = tokio::task::spawn_blocking(move || {
             replace_page(&dir, path, &namespace, &rows, off, written)
         })
         .await
-        .context("the board could not be made")
+        .context("the board could not be made")?;
+        #[cfg(test)]
+        self.writes.fetch_add(
+            usize::from(refreshed.wrote),
+            std::sync::atomic::Ordering::SeqCst,
+        );
+        Ok(refreshed)
     }
 }
 
@@ -212,6 +226,120 @@ pub(crate) async fn page_and_text(
     let board = refreshed.board;
     let text = tokio::task::spawn_blocking(move || render(&board)).await?;
     Ok((refreshed.page, text))
+}
+
+/// How long [`run`] waits.
+pub(crate) struct Pace {
+    /// Before it first looks at every project.
+    pub(crate) start: Duration,
+    /// After a change, for more to come.
+    pub(crate) join: Duration,
+    /// After a pass. Each graph lookup under a task writes that task's row,
+    /// so without a pause a busy project would be read all the time.
+    pub(crate) gap: Duration,
+}
+
+impl Default for Pace {
+    fn default() -> Self {
+        Self {
+            start: Duration::from_secs(5),
+            join: Duration::from_secs(2),
+            gap: Duration::from_secs(10),
+        }
+    }
+}
+
+/// Keeps the pages current until `stop`. Takes no lock but the writer's, and
+/// the store's only for one listing at a time.
+pub(crate) async fn run(
+    store: Arc<dyn VectorStore>,
+    changes: Arc<TaskChanges>,
+    writer: Arc<BoardWriter>,
+    enabled: impl Fn() -> bool + Send + Sync,
+    pace: Pace,
+    mut stop: watch::Receiver<bool>,
+) {
+    let mut failing = BTreeSet::new();
+    let follow = async {
+        tokio::time::sleep(pace.start).await;
+        // Without a daemon, nobody marked what changed.
+        loop {
+            match store.list_namespaces().await {
+                Ok(all) => break all.iter().for_each(|namespace| changes.mark(namespace)),
+                Err(error) => tracing::debug!(%error, "task board: could not list the projects"),
+            }
+            tokio::time::sleep(pace.gap).await;
+        }
+        loop {
+            changes.changed().await;
+            tokio::time::sleep(pace.join).await;
+            refresh_changed(&store, &changes, &writer, &enabled, &mut failing).await;
+            tokio::time::sleep(pace.gap).await;
+        }
+    };
+    tokio::select! {
+        _ = follow => {}
+        _ = async { let _ = stop.wait_for(|stop| *stop).await; } => {}
+    }
+    let last = refresh_changed(&store, &changes, &writer, &enabled, &mut failing);
+    if tokio::time::timeout(LAST_PASS, last).await.is_err() {
+        tracing::debug!("task board: the rest is written at the next start");
+    }
+}
+
+/// Projects taken from the changes. Those left when it is dropped go back.
+struct Taken<'a> {
+    changes: &'a TaskChanges,
+    left: BTreeSet<String>,
+}
+
+impl Drop for Taken<'_> {
+    fn drop(&mut self) {
+        for namespace in &self.left {
+            self.changes.mark(namespace);
+        }
+    }
+}
+
+/// One pass over what is pending. `failing` has the projects that failed the
+/// last time; one that fails is pending again.
+async fn refresh_changed(
+    store: &Arc<dyn VectorStore>,
+    changes: &TaskChanges,
+    writer: &BoardWriter,
+    enabled: &(impl Fn() -> bool + Send + Sync),
+    failing: &mut BTreeSet<String>,
+) {
+    let mut taken = Taken {
+        changes,
+        left: changes.take(),
+    };
+    while let Some(namespace) = taken.left.first().cloned() {
+        // A refused write marks its project too, and no row has such a name.
+        let error = if crate::domain::validate_namespace_legacy(&namespace).is_err() {
+            None
+        } else {
+            match writer.refresh(store, &namespace, enabled).await {
+                Ok(refreshed) => match refreshed.page {
+                    Err(NoPage::Failed(why) | NoPage::SwitchedOff { left: Some(why) }) => Some(why),
+                    _ => None,
+                },
+                Err(error) => Some(format!("{error:#}")),
+            }
+        };
+        taken.left.remove(&namespace);
+        let Some(error) = error else {
+            failing.remove(&namespace);
+            continue;
+        };
+        changes.mark(&namespace);
+        if failing.contains(&namespace) {
+            tracing::debug!(%namespace, %error, "the task board is still behind");
+        } else {
+            tracing::warn!(%namespace, %error, "the task board is behind; trying again");
+            failing.insert(namespace);
+        }
+    }
 }
 
 fn remove_page(path: &Path) -> anyhow::Result<()> {
@@ -563,5 +691,425 @@ mod tests {
             let mode = std::fs::metadata(&writer.dir).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o700);
         }
+    }
+
+    const FAST: Pace = Pace {
+        start: Duration::from_millis(1),
+        join: Duration::from_millis(20),
+        gap: Duration::from_millis(20),
+    };
+
+    /// The loop, and what stops it.
+    fn follow(
+        store: &Arc<dyn VectorStore>,
+        changes: &Arc<TaskChanges>,
+        writer: &Arc<BoardWriter>,
+        pace: Pace,
+    ) -> (watch::Sender<bool>, tokio::task::JoinHandle<()>) {
+        let (stop, stopped) = watch::channel(false);
+        let (store, changes, writer) = (store.clone(), changes.clone(), writer.clone());
+        let follow = run(store, changes, writer, || true, pace, stopped);
+        (stop, tokio::spawn(follow))
+    }
+
+    async fn until(what: &str, is_so: impl Fn() -> bool) {
+        for _ in 0..1000 {
+            if is_so() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("not within ten seconds: {what}");
+    }
+
+    fn shown(writer: &BoardWriter) -> String {
+        std::fs::read_to_string(page(writer)).unwrap_or_default()
+    }
+
+    /// One project in a real store, with the loop that follows it.
+    struct Followed {
+        store: Arc<dyn VectorStore>,
+        writer: Arc<BoardWriter>,
+        bus: Arc<crate::events::ThalamicBus>,
+        before: Option<Board>,
+        _stop: watch::Sender<bool>,
+    }
+
+    impl Followed {
+        async fn new(root: &Path) -> Self {
+            let store = crate::store::LadybugStore::for_testing(&root.join("db"), 4).unwrap();
+            let changes = store.task_changes();
+            let store: Arc<dyn VectorStore> = Arc::new(store);
+            // The registry of projects is in `global`.
+            store.init("global").await.unwrap();
+            store.init(NS).await.unwrap();
+            let rule = MemoryPayload {
+                content: "A rule, so that the project exists".into(),
+                user_id: "admin".into(),
+                memory_type: "rule".into(),
+                agent_name: None,
+                location: String::new(),
+                location_lines: String::new(),
+                metadata: json!({}),
+            };
+            store.upsert(NS, "rule", vec![0.1; 4], rule).await.unwrap();
+            let writer = Arc::new(BoardWriter::new(root.join("boards")));
+            let (stop, _) = follow(&store, &changes, &writer, FAST);
+            Self {
+                store,
+                writer,
+                bus: Arc::new(crate::events::ThalamicBus::new(64)),
+                before: None,
+                _stop: stop,
+            }
+        }
+
+        /// One tool call, as a client makes it.
+        async fn call(&self, tool: &str, mut args: serde_json::Value) -> serde_json::Value {
+            args["namespace"] = json!(NS);
+            let request = serde_json::from_value(json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": { "name": format!("neurostrata_{tool}"), "arguments": args },
+            }))
+            .unwrap();
+            let reply = crate::server::process_mcp_request(
+                request,
+                Arc::new(crate::guard::testkit::StubEmbedder),
+                self.store.clone(),
+                Arc::new(crate::ingest_jobs::IngestJobs::new()),
+                None,
+                self.bus.clone(),
+            )
+            .await;
+            let text = reply["result"]["content"][0]["text"].as_str();
+            let text = text.unwrap_or_else(|| panic!("{tool}: {reply}"));
+            assert!(!text.starts_with("ERROR"), "{tool}: {text}");
+            serde_json::from_str(text).unwrap_or(json!(text))
+        }
+
+        async fn create(&self, title: &str) -> String {
+            let task = self.call("task_create", json!({ "title": title })).await;
+            task["id"].as_str().unwrap().to_string()
+        }
+
+        async fn claim(&self, id: &str, session: &str) {
+            let args = json!({ "id": id, "assignee": "agent", "session_id": session });
+            self.call("task_claim", args).await;
+        }
+
+        async fn event(&self, root: &Path, mut event: serde_json::Value) {
+            event["namespace"] = json!(NS);
+            event["folder"] = json!(root.to_string_lossy());
+            let event = crate::task::session_events::SessionEvent::from_json(&event);
+            let store = self.store.clone();
+            let did =
+                crate::task::session_events::handle_session_event(event, store, "admin").await;
+            assert_eq!(did["ok"], true, "{did}");
+        }
+
+        /// Waits until the page has what the rows say. `changes` is whether
+        /// the change can be seen on the board at all.
+        async fn follows(&mut self, what: &str, changes: bool) {
+            for _ in 0..1000 {
+                let rows = task_rows(&self.store, NS).await.unwrap();
+                let now = chrono::Utc::now().timestamp();
+                let expected = board::build(NS, &rows, now);
+                let written = self.writer.written.lock().await.get(NS).cloned();
+                if written.as_ref() == Some(&expected) {
+                    let changed = self.before.as_ref() != Some(&expected);
+                    assert_eq!(changed, changes, "{what}: {expected:?}");
+                    self.before = written;
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            panic!("the page does not follow: {what}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_board_follows_each_kind_of_change() {
+        let root = tempfile::tempdir().unwrap();
+        let mut p = Followed::new(root.path()).await;
+
+        let a = p.create("Example a").await;
+        p.follows("create", true).await;
+        let (b, c) = (p.create("Example b").await, p.create("Example c").await);
+        p.follows("create two", true).await;
+        p.claim(&a, "ses-a").await;
+        p.follows("claim", true).await;
+        let by_a = |mut args: serde_json::Value| {
+            args["id"] = json!(a);
+            args["session_id"] = json!("ses-a");
+            args
+        };
+        p.call("task_update", by_a(json!({ "note": "halfway" })))
+            .await;
+        p.follows("note", false).await;
+        p.call("task_update", by_a(json!({ "title": "Renamed a" })))
+            .await;
+        p.follows("rename", true).await;
+        p.call("task_update", json!({ "id": b, "blocked_by": [c] }))
+            .await;
+        p.follows("change of blockers", true).await;
+        p.call("task_update", json!({ "id": b, "parent_id": a }))
+            .await;
+        p.follows("change of parent", true).await;
+        p.call("task_update", by_a(json!({ "status": "open" })))
+            .await;
+        p.follows("release", true).await;
+        p.call("task_update", json!({ "id": c, "status": "blocked" }))
+            .await;
+        p.follows("block", true).await;
+        p.call("task_update", json!({ "id": c, "status": "open" }))
+            .await;
+        p.follows("unblock", true).await;
+
+        p.claim(&c, "ses-c").await;
+        p.follows("claim another", true).await;
+        let finish = json!({
+            "id": c, "session_id": "ses-c", "reason": "shipped",
+            "memory": { "content": "What this example taught" },
+        });
+        p.call("task_complete", finish).await;
+        p.follows("complete", true).await;
+        let drop_it = json!({ "id": b, "resolution": "wont_do", "reason": "not needed" });
+        p.call("task_complete", drop_it).await;
+        p.follows("wont_do", true).await;
+
+        // The folder proves that a session report is about this project.
+        let repo = root.path().join("repo");
+        std::fs::create_dir_all(repo.join(".NeuroStrata")).unwrap();
+        let marker = json!({ "namespace": NS }).to_string();
+        std::fs::write(repo.join(".NeuroStrata/config.json"), marker).unwrap();
+        let git = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&repo)
+            .status();
+        assert!(git.unwrap().success());
+        let emb: Arc<dyn crate::traits::Embedder> = Arc::new(crate::guard::testkit::StubEmbedder);
+        let folder = repo.to_string_lossy().into_owned();
+        crate::registry::cache_project_root(&p.store, Some(&emb), NS, &folder).await;
+        p.claim(&a, "ses-old").await;
+        p.follows("claim before /clear", true).await;
+        let clear = json!({
+            "kind": "start", "reason": "clear", "session_id": "ses-new",
+            "replaces": "ses-old", "replaced_ended": true,
+        });
+        p.event(&repo, clear).await;
+        let rows = task_rows(&p.store, NS).await.unwrap();
+        let held = rows.iter().find(|r| r.id == a).unwrap();
+        let holder = &held.payload.metadata["task"]["claim"]["holder"];
+        assert_eq!(holder["session_id"], "ses-new", "/clear hands the claim on");
+        // No session is shown, so the board can stay the same.
+        p.before = None;
+        p.follows("/clear", true).await;
+        let end = json!({ "kind": "end", "reason": "exit", "session_id": "ses-new" });
+        p.event(&repo, end).await;
+        p.follows("session end", true).await;
+
+        let d = p.create("Example d").await;
+        p.follows("create d", true).await;
+        let start = json!({
+            "slug": "start-it", "title": "Start it", "description": "Starts a task",
+            "required_role": "editor",
+            "parameters": { "task_id": {
+                "param_type": "memory_id", "required": true, "target_memory_type": "task",
+            } },
+            "submission_criteria": [],
+            "effects": [{
+                "op": "transition_task", "target_param": "task_id",
+                "new_status": "in_progress", "note_template": "started",
+            }],
+        });
+        let define = json!({ "action": "define", "definition": start });
+        assert_eq!(p.call("action", define).await["ok"], true);
+        let apply = json!({
+            "action": "apply", "slug": "start-it", "params": { "task_id": d },
+        });
+        let applied = p.call("action", apply).await;
+        assert_eq!(applied["ok"], true, "{applied}");
+        p.follows("action", true).await;
+        let receipt = &applied["applied"]["receipt_id"];
+        let undo = json!({ "action": "revert", "receipt_id": receipt });
+        let undone = p.call("action", undo).await;
+        assert_eq!(undone["ok"], true, "{undone}");
+        p.follows("revert", true).await;
+        for step in [
+            json!({ "action": "create", "title": "example" }),
+            json!({
+                "action": "apply_action", "slug": "start-it", "params": { "task_id": d },
+            }),
+            json!({ "action": "commit" }),
+        ] {
+            let mut args = step;
+            args["scenario_id"] = json!("example");
+            let reply = p.call("scenario", args).await;
+            assert_eq!(reply["ok"], true, "{reply}");
+        }
+        p.follows("scenario commit", true).await;
+
+        let issues = root.path().join("issues.jsonl");
+        let issue = json!({
+            "_type": "issue", "id": "old-1", "title": "Imported", "status": "open",
+            "priority": 2, "issue_type": "task", "created_at": "2026-05-25T16:54:42Z",
+        });
+        std::fs::write(&issues, format!("{issue}\n")).unwrap();
+        let issues = issues.to_string_lossy();
+        let imported = crate::task::import_beads(p.store.clone(), emb, NS, &issues).await;
+        imported.unwrap();
+        p.follows("import", true).await;
+
+        let e = p.create("Example e").await;
+        p.follows("create e", true).await;
+        let (_, payload) = p.store.get(NS, &e).await.unwrap().unwrap();
+        let mut metadata = payload.metadata;
+        metadata["task"]["priority"] = json!(0);
+        let edit = crate::server::set_metadata(p.store.as_ref(), NS, &e, metadata, "admin");
+        edit.await.unwrap();
+        p.follows("metadata edit", true).await;
+        let reworded = json!({ "id": d, "content": "Reworded d" });
+        p.call("supersede_memory", reworded).await;
+        p.follows("supersede", true).await;
+        p.call("archive_memory", json!({ "id": e, "reason": "example" }))
+            .await;
+        p.follows("archive", true).await;
+        p.store.delete(NS, &a).await.unwrap();
+        p.follows("delete", true).await;
+    }
+
+    #[tokio::test]
+    async fn many_changes_give_few_writes() {
+        let (_root, writer) = writer();
+        let writer = Arc::new(writer);
+        let store = store_with("Title 0").await;
+        let changes = Arc::new(TaskChanges::default());
+        let pace = Pace {
+            join: Duration::from_millis(200),
+            ..FAST
+        };
+        let (_stop, _running) = follow(&store, &changes, &writer, pace);
+        until("the first page", || page(&writer).is_file()).await;
+        for i in 1..=100 {
+            put(&store, &format!("Title {i}")).await;
+            changes.mark(NS);
+        }
+        until("the last title", || shown(&writer).contains("Title 100")).await;
+        let writes = writer.writes.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(writes <= 3, "{writes} writes");
+    }
+
+    /// The one blocking thread is taken, so the page waits after its reading.
+    #[test]
+    fn a_change_during_a_pass_is_written_too() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (_root, writer) = writer();
+            let writer = Arc::new(writer);
+            let mock = Arc::new(MockStore::new());
+            let store: Arc<dyn VectorStore> = mock.clone();
+            put(&store, "Older title").await;
+            let changes = Arc::new(TaskChanges::default());
+            let (release, held) = std::sync::mpsc::channel::<()>();
+            let hold = tokio::task::spawn_blocking(move || held.recv().is_ok());
+            let (_stop, _running) = follow(&store, &changes, &writer, FAST);
+            until("the reading", || mock.list_calls() == 1).await;
+            put(&store, "Newer title").await;
+            changes.mark(NS);
+            release.send(()).unwrap();
+            assert!(hold.await.unwrap());
+            until("the newer title", || shown(&writer).contains("Newer title")).await;
+        });
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_slow_board_does_not_hold_up_a_task_call() {
+        let root = tempfile::tempdir().unwrap();
+        let p = Followed::new(root.path()).await;
+        let busy = p.writer.written.clone().lock_owned().await;
+        let calls = async {
+            let id = p.create("Example").await;
+            p.claim(&id, "ses-a").await;
+            let note = json!({ "id": id, "session_id": "ses-a", "title": "Renamed" });
+            p.call("task_update", note).await;
+        };
+        let limit = Duration::from_secs(60);
+        let calls = tokio::time::timeout(limit, calls).await;
+        assert!(calls.is_ok(), "a task call waits for the board");
+        assert!(!page(&p.writer).exists());
+        drop(busy);
+        until("the page", || shown(&p.writer).contains("Renamed")).await;
+    }
+
+    #[tokio::test]
+    async fn a_start_writes_boards_that_were_behind() {
+        let (_root, writer) = writer();
+        let writer = Arc::new(writer);
+        let store = store_with("Changed without a daemon").await;
+        std::fs::create_dir(&writer.dir).unwrap();
+        std::fs::write(page(&writer), "from before").unwrap();
+        let changes = Arc::new(TaskChanges::default());
+        let (_stop, _running) = follow(&store, &changes, &writer, FAST);
+        until("the page", || {
+            shown(&writer).contains("Changed without a daemon")
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_stop_writes_what_is_pending() {
+        let (_root, writer) = writer();
+        let writer = Arc::new(writer);
+        let store = store_with("Example title").await;
+        let changes = Arc::new(TaskChanges::default());
+        // It is still waiting for more when it has to stop.
+        let pace = Pace {
+            start: Duration::from_secs(600),
+            ..FAST
+        };
+        let (stop, running) = follow(&store, &changes, &writer, pace);
+        changes.mark(NS);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!page(&writer).exists());
+        stop.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(10), running)
+            .await
+            .expect("it stops")
+            .unwrap();
+        assert!(shows(&writer, "Example title"));
+        assert!(changes.take().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_failure_is_tried_again_and_does_not_stop_the_rest() {
+        let (_root, writer) = writer();
+        let writer = Arc::new(writer);
+        let store = store_with("Example title").await;
+        // Cannot be made at all, and comes first in the order.
+        let (vector, payload) = store.get(NS, "A").await.unwrap().unwrap();
+        let first = "a-project";
+        store.upsert(first, "B", vector, payload).await.unwrap();
+        let blocked = writer.dir.join(file_name(first));
+        std::fs::create_dir_all(blocked.join("inside")).unwrap();
+        let changes = Arc::new(TaskChanges::default());
+        for name in [first, NS, "bad/name", PANICS] {
+            changes.mark(name);
+        }
+        let mut failing = BTreeSet::new();
+        refresh_changed(&store, &changes, &writer, &|| true, &mut failing).await;
+        assert!(shows(&writer, "Example title"));
+        let again = BTreeSet::from([first.to_string(), PANICS.to_string()]);
+        assert_eq!(failing, again);
+        assert_eq!(changes.take(), again);
+
+        std::fs::remove_dir_all(&blocked).unwrap();
+        changes.mark(first);
+        refresh_changed(&store, &changes, &writer, &|| true, &mut failing).await;
+        assert!(blocked.is_file());
+        assert!(!failing.contains(first));
     }
 }

@@ -1776,6 +1776,8 @@ pub struct LadybugStore {
     dimensions: usize,
     db: Arc<Database>,
     dirty: Arc<Dirty>,
+    /// Every write of a task row ends here, whoever makes it.
+    task_changes: Arc<crate::store::task_changes::TaskChanges>,
     /// Set by `stop_checkpoints_after_pool_failure`; no checkpoint runs after
     /// it except one standalone probe (#198, #211).
     checkpoints: CheckpointLatch,
@@ -6959,6 +6961,7 @@ impl LadybugStore {
             dimensions,
             db: Arc::new(db),
             dirty: Arc::new(Dirty::default()),
+            task_changes: Arc::default(),
             checkpoints,
             write_lock: Arc::clone(&alias_state.write_lock),
             write_generation: Arc::clone(&alias_state.write_generation),
@@ -19682,6 +19685,8 @@ impl VectorStore for LadybugStore {
         vector: Vec<f32>,
         mut payload: MemoryPayload,
     ) -> Result<crate::traits::UpsertReport> {
+        let _mark =
+            (payload.memory_type == "task").then(|| self.task_changes.mark_after(namespace));
         // Store-boundary vault provenance: caller-supplied `vault_source` /
         // `exact_edge_targets` are stripped here so no handler that forgot
         // can mint a vault-owned row. The trusted vault importer (stamped
@@ -21312,6 +21317,8 @@ impl VectorStore for LadybugStore {
     }
 
     async fn delete(&self, namespace: &str, id: &str) -> Result<()> {
+        // The type of the row is not known here, nor in `relocate`.
+        let _mark = self.task_changes.mark_after(namespace);
         reject_quarantine_namespace(namespace, "a delete")?;
         // A namespace that no release would have written is refused before
         // the write turn, so a malformed scope cannot reach a Cypher match.
@@ -21457,6 +21464,7 @@ impl VectorStore for LadybugStore {
     }
 
     async fn relocate(&self, id: &str, from: &str, to: &str) -> Result<RelocateOutcome> {
+        let _marks = [from, to].map(|namespace| self.task_changes.mark_after(namespace));
         // Source, destination and id are validated before the row is read or
         // moved, so a malformed destination cannot half-apply a relocation.
         // A bare file-path id written by an earlier release stays relocatable,
@@ -28367,6 +28375,52 @@ eurostrata\src\daemon.rs",
         store.test_cleanup_dir = Some(TestCleanupDir(dir));
         store.init("probe").await.expect("create the schema");
         store
+    }
+
+    #[tokio::test]
+    async fn only_task_writes_are_marked() {
+        use crate::rdf::action::{ActionWriteSet, StagedMemoryWrite};
+        let store = retired_test_store().await;
+        let changes = store.task_changes();
+        let taken = || changes.take().into_iter().collect::<Vec<_>>().join(" ");
+        let row = |kind: &str| retired_test_payload(kind, "agent", json!({}));
+        let vector = || vec![0.1, 0.2, 0.3, 0.4];
+        changes.take();
+
+        store
+            .upsert("probe", "r1", vector(), row("rule"))
+            .await
+            .unwrap();
+        assert_eq!(taken(), "", "a rule");
+        store
+            .upsert("probe", "t1", vector(), row("task"))
+            .await
+            .unwrap();
+        assert_eq!(taken(), "probe", "a task");
+        let refused = store.upsert("probe", "bad id", vector(), row("task"));
+        assert!(refused.await.is_err());
+        assert_eq!(taken(), "probe", "a write that failed");
+
+        for (id, kind, marked) in [("r2", "rule", ""), ("t2", "task", "probe")] {
+            let batch = ActionWriteSet {
+                expected_heads: Vec::new(),
+                writes: vec![StagedMemoryWrite {
+                    id: id.to_string(),
+                    vector: vector(),
+                    payload: row(kind),
+                }],
+                edge_deltas: Vec::new(),
+            };
+            store.commit_action_batch("probe", batch).await.unwrap();
+            assert_eq!(taken(), marked, "a batch with a {kind}");
+        }
+
+        store.increment_access_count("probe", "t1").await.unwrap();
+        assert_eq!(taken(), "", "a count");
+        store.relocate("t1", "probe", "other").await.unwrap();
+        assert_eq!(taken(), "other probe", "a move");
+        store.delete("probe", "t2").await.unwrap();
+        assert_eq!(taken(), "probe", "a delete");
     }
 
     /// P2-3: vault provenance stamps are stripped at the store boundary for
@@ -55570,6 +55624,11 @@ impl LadybugStore {
         Ok((stub_writes, stub_edges))
     }
 
+    /// The projects whose tasks were written, for the task board.
+    pub(crate) fn task_changes(&self) -> Arc<crate::store::task_changes::TaskChanges> {
+        self.task_changes.clone()
+    }
+
     /// Atomically commit a staged kinetic `ActionWriteSet` inside a single LadybugDB write turn
     /// (`BEGIN TRANSACTION` -> ExpectedHead CAS -> row writes + edge mutations -> `COMMIT`,
     /// with `ROLLBACK` on any failure). Derived FTS and ontology indexes are refreshed only after
@@ -55581,6 +55640,8 @@ impl LadybugStore {
     ) -> std::result::Result<(), crate::rdf::action::ActionError> {
         use crate::rdf::action::{ActionError, EdgeMutationOp, ExpectedHead};
 
+        let has_task = batch.writes.iter().any(|w| w.payload.memory_type == "task");
+        let _mark = has_task.then(|| self.task_changes.mark_after(namespace));
         // DR-1/DR-2 before any write turn: one illegal row refuses the whole
         // batch, so a transaction never begins with a malformed address.
         crate::domain::validate_namespace(namespace)
