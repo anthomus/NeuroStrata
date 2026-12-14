@@ -10,7 +10,7 @@ use super::machine::Status;
 use super::tree::TaskTree;
 use super::{
     committed_follow_ups, follow_up_is_staged, history_entry_time, is_link_note, is_ready,
-    priority_of, stamp_time, task_parents, task_statuses,
+    priority_of, stamp_time, task_parents, task_statuses, unfinished_blocked_by,
 };
 use crate::formal_kernel::KernelClaimState;
 use crate::lexical::archived_flag;
@@ -116,14 +116,16 @@ pub(crate) fn build(namespace: &str, rows: &[SearchResult], now: i64) -> Board {
     let mut placed: HashSet<&str> = HashSet::new();
     let mut working = Vec::new();
     for top in tasks.tops(&shown) {
-        let mut below: Vec<&SearchResult> = tasks
-            .below(top)
-            .into_iter()
-            .filter(|r| shown_ids.contains(r.id.as_str()) && placed.insert(&r.id))
+        let mut below: Vec<&SearchResult> = top
+            .tree
+            .iter()
+            .copied()
+            .filter(|r| r.id != top.row.id && shown_ids.contains(r.id.as_str()))
+            .filter(|r| placed.insert(&r.id))
             .collect();
         below.sort_by_cached_key(|r| (tasks.state(r) as u8, order(r)));
-        let mut card = tasks.card(top, None);
-        card.subtasks = below.iter().map(|r| tasks.card(r, Some(top))).collect();
+        let mut card = tasks.card(top.row, None);
+        card.subtasks = below.iter().map(|r| tasks.card(r, Some(&top))).collect();
         working.push(card);
     }
 
@@ -169,6 +171,14 @@ struct Tasks<'a> {
     now: i64,
 }
 
+/// A task in progress with its subtasks at any depth.
+struct Top<'a> {
+    row: &'a SearchResult,
+    /// Nearest first, beginning with `row`.
+    tree: Vec<&'a SearchResult>,
+    ids: HashSet<&'a str>,
+}
+
 impl<'a> Tasks<'a> {
     fn new(rows: &'a [SearchResult], now: i64) -> Self {
         Self {
@@ -198,7 +208,10 @@ impl<'a> Tasks<'a> {
     /// holds only because its focus is blocked by it. One that is below
     /// another is shown there. Of those in a parent loop, the first stands
     /// for all.
-    fn tops(&self, shown: &[&'a SearchResult]) -> Vec<&'a SearchResult> {
+    ///
+    /// Current work comes first: a card is live when any task held in it is,
+    /// since another session can work on a subtask of a stale one.
+    fn tops(&self, shown: &[&'a SearchResult]) -> Vec<Top<'a>> {
         let in_progress = || {
             shown
                 .iter()
@@ -213,57 +226,56 @@ impl<'a> Tasks<'a> {
             .flat_map(|s| self.tree.focuses(s))
             .map(|r| r.id.as_str())
             .collect();
-        let (mut found, others): (Vec<_>, Vec<_>) =
+        let (focused, others): (Vec<_>, Vec<_>) =
             in_progress().partition(|r| focuses.contains(r.id.as_str()));
-        found.extend(others);
-        let below =
-            |top: usize, task: usize| self.tree.is_at_or_below(&found[top].id, &found[task].id);
-        let mut tops: Vec<&SearchResult> = (0..found.len())
-            .filter(|&task| {
+        let mut found: Vec<Top> = focused
+            .into_iter()
+            .chain(others)
+            .map(|row| {
+                let tree = self.tree.at_or_below(&row.id);
+                let ids = tree.iter().map(|r| r.id.as_str()).collect();
+                Top { row, tree, ids }
+            })
+            .collect();
+        let live: Vec<&str> = found
+            .iter()
+            .filter(|t| matches!(self.hold(t.row), Hold::Held { stale: false, .. }))
+            .map(|t| t.row.id.as_str())
+            .collect();
+        let below = |top: usize, task: usize| found[top].ids.contains(found[task].row.id.as_str());
+        let is_top: Vec<bool> = (0..found.len())
+            .map(|task| {
                 (0..found.len()).all(|other| {
                     other == task || !below(other, task) || (below(task, other) && task < other)
                 })
             })
-            .map(|task| found[task])
             .collect();
-        tops.sort_by_cached_key(|r| {
-            let rank = match self.hold(r) {
-                Hold::Held { stale: false, .. } => 0,
-                Hold::Held { stale: true, .. } => 1,
-                Hold::Ended | Hold::None => 2,
+        let mut is_top = is_top.into_iter();
+        found.retain(|_| is_top.next() == Some(true));
+        found.sort_by_cached_key(|top| {
+            let rank = if live.iter().any(|id| top.ids.contains(id)) {
+                0
+            } else if self.hold(top.row) != Hold::Ended {
+                1
+            } else {
+                2
             };
-            (rank, order(r))
+            (rank, order(top.row))
         });
-        tops
-    }
-
-    /// Every task below `top`, each one once, also where parents form a loop.
-    fn below(&self, top: &'a SearchResult) -> Vec<&'a SearchResult> {
-        let mut seen: HashSet<&str> = HashSet::from([top.id.as_str()]);
-        let mut found = vec![top];
-        let mut next = 0;
-        while let Some(&row) = found.get(next) {
-            next += 1;
-            for subtask in self.tree.subtasks(&row.id) {
-                if seen.insert(&subtask.id) {
-                    found.push(subtask);
-                }
-            }
-        }
-        found.split_off(1)
+        found
     }
 
     /// `above` is the task whose card lists this one, if any.
-    fn card(&self, row: &SearchResult, above: Option<&SearchResult>) -> Card {
+    fn card(&self, row: &SearchResult, above: Option<&Top>) -> Card {
         let state = self.state(row);
         let session = |r: &SearchResult| claim::holding_session(task_of(r));
-        let held_with_card = above.is_some_and(|top| session(top) == session(row));
+        let held_with_card = above.is_some_and(|top| session(top.row) == session(row));
         Card {
             id: row.id.clone(),
             title: clean(&row.payload.content),
             priority: priority_of(&row.payload),
             state,
-            part_of: self.part_of(row, above),
+            part_of: self.part_of(row, above.map(|top| top.row)),
             waits_for: match state {
                 CardState::Blocked | CardState::Waiting => self.waits_for(row),
                 _ => Vec::new(),
@@ -310,10 +322,9 @@ impl<'a> Tasks<'a> {
     }
 
     fn waits_for(&self, row: &SearchResult) -> Vec<String> {
-        self.tree
-            .unfinished_blockers(&row.id)
+        unfinished_blocked_by(&row.payload, &self.statuses)
             .into_iter()
-            .map(|(_, blocker)| match blocker {
+            .map(|id| match self.by_id.get(self.tree.current(id)) {
                 None => MISSING.to_string(),
                 Some(r) if !is_public_access_policy(&r.payload.metadata) => RESTRICTED.to_string(),
                 Some(r) => clean(&r.payload.content),
@@ -338,10 +349,10 @@ impl<'a> Tasks<'a> {
     /// When `row` came into the tree of `top`, if that was after the work on
     /// `top` had started. A move from one parent in the tree to another is not
     /// coming in.
-    fn added_at(&self, row: &SearchResult, top: &SearchResult) -> Option<i64> {
-        let claim = task_of(top).and_then(claim::read_claim)?;
+    fn added_at(&self, row: &SearchResult, top: &Top) -> Option<i64> {
+        let claim = task_of(top.row).and_then(claim::read_claim)?;
         let started = claim::held_since(&claim).filter(|_| claim.ended.is_none())?;
-        let inside = |id: &str| self.tree.is_at_or_below(&top.id, id);
+        let inside = |id: &str| top.ids.contains(self.tree.current(id));
         let moved_in = history(row).rev().find(|entry| {
             let note = entry.get("note").and_then(Value::as_str).unwrap_or("");
             is_link_note(note)
@@ -466,18 +477,28 @@ fn ago(at: i64, now: i64) -> String {
     }
 }
 
+const DATED: &str = "%-d %b, %H:%M";
+
 /// The clock time, with the day when it is not today.
 fn clock(at: i64, now: DateTime<FixedOffset>) -> String {
     let Some(at) = DateTime::from_timestamp(at, 0) else {
         return String::new();
     };
     let at = at.with_timezone(&now.timezone());
-    let format = if at.date_naive() == now.date_naive() {
-        "%H:%M"
-    } else {
-        "%b %-d, %H:%M"
-    };
-    at.format(format).to_string()
+    let today = at.date_naive() == now.date_naive();
+    at.format(if today { "%H:%M" } else { DATED }).to_string()
+}
+
+/// The time of rendering. A board that does not change is not written again,
+/// so the script shows the day once this is no longer today.
+fn updated_html(now: DateTime<FixedOffset>) -> String {
+    format!(
+        "<time data-at=\"{}\" data-kind=\"clock\" data-dated=\"{}\" title=\"{}\">{}</time>",
+        now.timestamp(),
+        now.format(DATED),
+        now.format("%-d %B %Y, %H:%M"),
+        now.format("%H:%M")
+    )
 }
 
 fn hidden_note(hidden: usize) -> Option<String> {
@@ -512,7 +533,7 @@ pub(crate) fn render_html(board: &Board, now: DateTime<FixedOffset>) -> String {
     let mut body = format!(
         "<h1>{}</h1>\n<p class=\"quiet\">Updated {}</p>\n",
         escape(&board.namespace),
-        clock(secs, now)
+        updated_html(now)
     );
 
     let asks: String = board.needs_you.iter().map(|q| ask_html(q, now)).collect();
@@ -663,6 +684,7 @@ pub(crate) fn render_text(board: &Board, now: DateTime<FixedOffset>) -> String {
         )
     });
     let mut sections = vec![
+        format!("Updated {}\n", now.format(DATED)),
         section_text(
             "Needs you",
             board.needs_you.len(),
@@ -761,6 +783,7 @@ mod tests {
     use super::*;
     use crate::traits::MemoryPayload;
     use serde_json::json;
+    use std::path::Path;
 
     /// 14:03 on 14 December 2026, one hour east of UTC.
     const NOW: i64 = 1_797_253_380;
@@ -940,6 +963,8 @@ mod tests {
     #[test]
     fn the_sketch_renders_as_text() {
         let expected = "\
+Updated 14 Dec, 14:03
+
 NEEDS YOU (1)
   Install build RC18?   asked 14:02   example-c
 
@@ -1059,6 +1084,47 @@ DONE, LAST 7 DAYS (3)
             let shown = page.matches("no session").count();
             assert_eq!(shown, 1, "once for the card and its subtask: {page}");
         }
+    }
+
+    #[test]
+    fn a_stale_card_with_live_work_below_it_comes_first() {
+        let stale = |id: &str, session| {
+            let row = row(id, &[], &[], "in_progress", Some(session));
+            with_task(seen(row, 2 * DAY), "priority", json!(0))
+        };
+        let rows = [
+            stale("urgent", "s1"),
+            with_task(stale("parent", "s2"), "priority", json!(2)),
+            row("middle", &["parent"], &[], "open", None),
+            row("current", &["middle"], &[], "in_progress", Some("s3")),
+        ];
+        let board = board(&rows);
+        assert_eq!(ids(&board.working), ["parent", "urgent"]);
+        let parent = &board.working[0];
+        let held = |seconds: i64, stale: bool| Hold::Held {
+            seen_at: Some(NOW - seconds),
+            stale,
+        };
+        assert_eq!(parent.hold, held(2 * DAY, true), "its own time stays");
+        assert_eq!(ids(&parent.subtasks), ["current", "middle"]);
+        assert_eq!(parent.subtasks[0].hold, held(60, false));
+    }
+
+    #[test]
+    fn tasks_come_by_priority_then_age_then_id() {
+        let task = |id: &str, priority: i64, created: Value| {
+            let row = with_task(row(id, &[], &[], "open", None), "priority", json!(priority));
+            with_task(row, "created_at", created)
+        };
+        let rows = [
+            task("a-undated", 1, Value::Null),
+            task("c", 1, stamp(DAY)),
+            task("b", 1, stamp(DAY)),
+            task("d-older", 1, stamp(3 * DAY)),
+            task("e-urgent", 0, stamp(60)),
+        ];
+        let expected = ["e-urgent", "d-older", "b", "c", "a-undated"];
+        assert_eq!(ids(&board(&rows).open), expected);
     }
 
     #[test]
@@ -1186,6 +1252,27 @@ DONE, LAST 7 DAYS (3)
                 page.contains("3 tasks have restricted access and are not shown."),
                 "{page}"
             );
+        }
+    }
+
+    #[test]
+    fn a_task_restricted_by_its_access_policy_is_not_shown() {
+        let policy = |id: &str, policy: Value| {
+            let row = asks(titled(row(id, &[], &[], "open", None), id), id);
+            with(row, "access_policy", policy)
+        };
+        let rows = [
+            policy("for-alice", json!({ "allowed_users": ["alice"] })),
+            policy("for-admins", json!({ "allowed_roles": ["admin"] })),
+            policy("for-all", json!({ "public": true })),
+        ];
+        let board = board(&rows);
+        assert_eq!(ids(&board.open), ["for-all"]);
+        assert_eq!(board.needs_you.len(), 1);
+        assert_eq!(board.hidden, 2);
+        for page in both(&board) {
+            assert!(!page.contains("for-alice"), "{page}");
+            assert!(!page.contains("for-admins"), "{page}");
         }
     }
 
@@ -1341,7 +1428,8 @@ DONE, LAST 7 DAYS (3)
         let [html, text] = both(&board(&[]));
         assert_eq!(
             text,
-            "NEEDS YOU (0)\n  Nothing waits for you.\n\n\
+            "Updated 14 Dec, 14:03\n\n\
+             NEEDS YOU (0)\n  Nothing waits for you.\n\n\
              WORKING (0)\n  Nothing is being worked on.\n"
         );
         assert!(html.contains(NO_QUESTION) && html.contains(NO_WORK));
@@ -1366,7 +1454,15 @@ DONE, LAST 7 DAYS (3)
     #[test]
     fn a_time_from_another_day_names_the_day() {
         assert_eq!(clock(NOW, local_now()), "14:03");
-        assert_eq!(clock(NOW - 15 * 3600, local_now()), "Dec 13, 23:03");
+        assert_eq!(clock(NOW - 15 * 3600, local_now()), "13 Dec, 23:03");
+    }
+
+    #[test]
+    fn the_page_says_when_it_was_written() {
+        let html = render_html(&board(&[]), local_now());
+        let updated = "Updated <time data-at=\"1797253380\" data-kind=\"clock\" \
+                       data-dated=\"14 Dec, 14:03\" title=\"14 December 2026, 14:03\">14:03</time>";
+        assert!(html.contains(updated), "{html}");
     }
 
     #[test]
@@ -1383,12 +1479,50 @@ DONE, LAST 7 DAYS (3)
         assert!(html.len() < 400 * 1000, "{} bytes", html.len());
     }
 
+    /// Whether the preview may open `copy`: opening a store writes to it, so it
+    /// must not be the store at `live`, however the two paths are written.
+    fn may_open(copy: &Path, live: &Path) -> Result<(), String> {
+        let resolved = std::fs::canonicalize(copy)
+            .map_err(|e| format!("{} cannot be resolved: {e}", copy.display()))?;
+        if !resolved.is_file() {
+            return Err(format!("{} is not a database file", copy.display()));
+        }
+        match std::fs::canonicalize(live) {
+            Ok(live) if live == resolved => {
+                Err(format!("{} is the live store; name a copy", copy.display()))
+            }
+            Ok(_) => Ok(()),
+            // No live store, so nothing to protect.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(format!("{} cannot be resolved: {e}", live.display())),
+        }
+    }
+
+    #[test]
+    fn the_preview_opens_a_copy_and_never_the_live_store() {
+        // Tests run in the package folder, so this file has a relative name.
+        let live = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+        assert!(may_open(&live, &live).is_err());
+        assert!(may_open(Path::new("Cargo.toml"), &live).is_err());
+        assert!(may_open(&live, Path::new("src/../Cargo.toml")).is_err());
+        #[cfg(windows)]
+        assert!(may_open(Path::new("CARGO.toml"), &live).is_err());
+
+        let folder = tempfile::tempdir().unwrap();
+        let copy = folder.path().join("ladybug.db");
+        assert!(may_open(&copy, &live).is_err(), "a missing copy");
+        std::fs::copy(&live, &copy).unwrap();
+        assert_eq!(may_open(&copy, &live), Ok(()));
+        assert!(may_open(folder.path(), &live).is_err(), "a folder");
+        let none = folder.path().join("none.db");
+        assert_eq!(may_open(&copy, &none), Ok(()), "no live store");
+    }
+
     /// Writes a board to look at. Without `NEUROSTRATA_BOARD_DB` it shows the
     /// design's example. A copy of a store comes from `neurostrata-mcp backup`.
     ///
     /// ```text
     /// NEUROSTRATA_BOARD_DB=<copy of ladybug.db> NEUROSTRATA_BOARD_NAMESPACE=<project> \
-    /// NEUROSTRATA_BOARD_DIMS=<the store's embedding width, default 384> \
     /// NEUROSTRATA_BOARD_OUT=<folder> \
     ///   cargo test --release --bin neurostrata-mcp -- --ignored --nocapture preview_a_board
     /// ```
@@ -1399,21 +1533,15 @@ DONE, LAST 7 DAYS (3)
         use std::time::Instant;
 
         let out = std::env::var("NEUROSTRATA_BOARD_OUT").expect("NEUROSTRATA_BOARD_OUT: a folder");
-        let out = std::path::Path::new(&out);
+        let out = Path::new(&out);
         let reading = Instant::now();
         let (namespace, rows, now) = match std::env::var("NEUROSTRATA_BOARD_DB") {
             Err(_) => ("example-project".to_string(), sketch_rows(), local_now()),
             Ok(db) => {
                 let config = crate::config::Config::load()
                     .expect("the config says which store is the live one");
-                assert!(
-                    !crate::paths::same_location(&db, &config.db_path.to_string_lossy()),
-                    "{db} is the live store; name a copy"
-                );
-                let dims: usize = std::env::var("NEUROSTRATA_BOARD_DIMS")
-                    .ok()
-                    .and_then(|v| v.parse().ok())
-                    .unwrap_or(384);
+                may_open(Path::new(&db), &config.db_path).expect("a copy of the store");
+                let dims = crate::embed::configured_dimensions().expect("the embedding width");
                 let namespace = std::env::var("NEUROSTRATA_BOARD_NAMESPACE")
                     .expect("NEUROSTRATA_BOARD_NAMESPACE: the project");
                 let store: std::sync::Arc<dyn VectorStore> = std::sync::Arc::new(

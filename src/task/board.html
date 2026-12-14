@@ -77,10 +77,20 @@ summary:focus-visible { outline: 2px solid var(--working); outline-offset: 3px; 
       : seconds < 172800 ? Math.floor(seconds / 3600) + ' h ago'
       : Math.floor(seconds / 86400) + ' days ago';
 
+  const selecting = () => !getSelection().isCollapsed;
+
   const refreshTimes = () => {
+    // Writing to a page ends a selection in it.
+    if (selecting()) return;
     const now = Math.floor(Date.now() / 1000);
     for (const time of document.querySelectorAll('time[data-kind="ago"]')) {
-      time.textContent = ago(now - Number(time.dataset.at));
+      const text = ago(now - Number(time.dataset.at));
+      if (time.textContent !== text) time.textContent = text;
+    }
+    const today = new Date().toDateString();
+    for (const time of document.querySelectorAll('time[data-kind="clock"]')) {
+      const past = new Date(time.dataset.at * 1000).toDateString() !== today;
+      if (past && time.textContent !== time.dataset.dated) time.textContent = time.dataset.dated;
     }
     const limit = Number(document.body.dataset.staleAfter);
     for (const held of document.querySelectorAll('.held')) {
@@ -100,7 +110,13 @@ summary:focus-visible { outline: 2px solid var(--working); outline-offset: 3px; 
 
   const restore = () => {
     let state = null;
-    try { state = JSON.parse(sessionStorage.getItem(key)); } catch {}
+    try {
+      const saved = sessionStorage.getItem(key) || 'null';
+      sessionStorage.setItem(key, saved);
+      // Only now: without storage, the browser's own scroll position is better.
+      history.scrollRestoration = 'manual';
+      state = JSON.parse(saved);
+    } catch {}
     if (!state) return;
     for (const fold of folds()) {
       if (fold.id in state.open) fold.open = state.open[fold.id];
@@ -111,10 +127,9 @@ summary:focus-visible { outline: 2px solid var(--working); outline-offset: 3px; 
   };
 
   const reload = () => {
-    if (!document.hidden && getSelection().isCollapsed) location.reload();
+    if (!document.hidden && !selecting()) location.reload();
   };
 
-  try { history.scrollRestoration = 'manual'; } catch {}
   restore();
   refreshTimes();
   setInterval(refreshTimes, 30000);

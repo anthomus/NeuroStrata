@@ -69,16 +69,6 @@ impl<'a> TaskTree<'a> {
         self.replaced_by.get(id).copied().unwrap_or(id)
     }
 
-    /// The direct subtasks of `id`, in row order.
-    pub(crate) fn subtasks(&self, id: &str) -> Vec<&'a SearchResult> {
-        self.subtasks
-            .get(self.current(id))
-            .into_iter()
-            .flatten()
-            .filter_map(|id| self.by_id.get(id).copied())
-            .collect()
-    }
-
     /// `root` and every task below it, nearest first, each one once. With
     /// `blockers`, also the tasks that block one of those, and theirs.
     fn walk<'s>(&'s self, root: &'s str, blockers: bool) -> Vec<&'s str> {
@@ -125,6 +115,15 @@ impl<'a> TaskTree<'a> {
     /// `id` is `root` or a subtask of it, at any depth. A blocker is not one.
     pub(crate) fn is_at_or_below(&self, root: &str, id: &str) -> bool {
         self.walk(root, false).contains(&self.current(id))
+    }
+
+    /// `root` and its subtasks at any depth, nearest first, each one once. For
+    /// a caller that asks [`Self::is_at_or_below`] about many tasks.
+    pub(crate) fn at_or_below(&self, root: &str) -> Vec<&'a SearchResult> {
+        self.walk(root, false)
+            .into_iter()
+            .filter_map(|id| self.by_id.get(id).copied())
+            .collect()
     }
 
     /// Subtasks at any depth that still count as unfinished. Blockers are not
@@ -500,19 +499,20 @@ mod tests {
     }
 
     #[test]
-    fn the_direct_subtasks_come_in_row_order_and_follow_a_replacement() {
+    fn the_rows_at_or_below_a_task_come_nearest_first_and_once() {
         let rows = [
             row("B2", &["A"], &[], "open", None),
             row("B1", &["old"], &[], "done", None),
-            row("C", &["B1"], &[], "open", None),
+            row("C", &["B1", "B2"], &["D"], "open", None),
             replaced(row("old", &[], &[], "open", None), "A"),
-            row("A", &[], &[], "open", None),
+            row("A", &["C"], &[], "open", None),
+            row("D", &[], &[], "open", None),
         ];
         let tree = TaskTree::new(&rows, NOW);
         for id in ["A", "old"] {
-            assert_eq!(ids(&tree.subtasks(id)), ["B2", "B1"], "{id}");
+            assert_eq!(ids(&tree.at_or_below(id)), ["A", "B2", "B1", "C"], "{id}");
         }
-        assert!(tree.subtasks("C").is_empty());
+        assert!(tree.at_or_below("gone").is_empty());
     }
 
     #[test]
