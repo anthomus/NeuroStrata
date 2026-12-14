@@ -469,13 +469,15 @@ pub fn evaluate(memories: &[SearchResult], now: i64) -> GateReport {
 }
 
 /// Strict pushes scope only the in-progress rule. All other checks remain
-/// namespace-wide, and counts/staleness still describe every task.
+/// namespace-wide, and counts/staleness still describe every task. With or
+/// without a scope, a held task with unfinished subtasks is no violation.
 pub fn evaluate_scoped(
     memories: &[SearchResult],
     now: i64,
     scope: Option<&GateScope>,
 ) -> GateReport {
     let mut report = GateReport::default();
+    let tree = super::tree::TaskTree::new(memories, now);
 
     for row in memories {
         if !is_task(row) {
@@ -530,7 +532,10 @@ pub fn evaluate_scoped(
                     .get("archived")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                if claim_blocks_scope(meta, scope) {
+                if crate::formal_kernel::held_task_blocks_push(
+                    claim_blocks_scope(meta, scope),
+                    !tree.unfinished_subtasks(&row.id).is_empty(),
+                ) {
                     let detail = if archived {
                         format!(
                             "task '{}' is archived while still claimed by {} in this branch/worktree; release it via neurostrata_task_update (status: \"open\") or drop it via neurostrata_task_complete (resolution: \"wont_do\", reason: \"...\").",
@@ -1871,6 +1876,125 @@ mod tests {
         };
         assert!(!blocks(&other), "another worktree must not be blocked");
         assert!(blocks(&own), "the claim's own worktree stays blocked");
+    }
+
+    /// The branch and worktree the rows of [`in_tree`] were claimed in.
+    fn tree_scope() -> GateScope {
+        GateScope {
+            branch: Some("feature/tree".to_string()),
+            worktree: Some("/repo/tree".to_string()),
+        }
+    }
+
+    fn held_here(id: &str, parent: Option<&str>) -> SearchResult {
+        in_tree(id, parent, "in_progress")
+    }
+
+    fn in_tree(id: &str, parent: Option<&str>, status: &str) -> SearchResult {
+        let mut row = task(
+            id,
+            json!({
+                "status": status,
+                "updated_at": iso(60),
+                "branch": "feature/tree",
+                "worktree": "/repo/tree",
+            }),
+        );
+        if let Some(parent) = parent {
+            row.payload.metadata["contained_by"] = json!([parent]);
+        }
+        row
+    }
+
+    fn lesson_of(id: &str) -> SearchResult {
+        let from = json!({ "extracted_from": [id] });
+        row(&format!("lesson-{id}"), "fact", "a lesson", from)
+    }
+
+    /// The ids that block a push from [`tree_scope`]. The report without a
+    /// scope names the same ones.
+    fn push_from_here(rows: &[SearchResult]) -> Vec<String> {
+        let blocking = |scope: Option<&GateScope>| -> Vec<String> {
+            let report = evaluate_scoped(rows, NOW, scope);
+            report.violations.into_iter().map(|v| v.id).collect()
+        };
+        let blocked = blocking(Some(&tree_scope()));
+        assert_eq!(blocking(None), blocked);
+        blocked
+    }
+
+    #[test]
+    fn a_finished_subtask_can_be_pushed_while_its_parent_is_held() {
+        let mut rows = vec![
+            held_here("parent", None),
+            in_tree("finished", Some("parent"), "done"),
+            lesson_of("finished"),
+            in_tree("next", Some("parent"), "open"),
+        ];
+        assert_eq!(push_from_here(&rows), Vec::<String>::new());
+        assert_eq!(evaluate(&rows, NOW).counts.in_progress, 1);
+
+        // The one that is left may be below the finished one.
+        rows[3] = in_tree("next", Some("finished"), "blocked");
+        assert_eq!(push_from_here(&rows), Vec::<String>::new());
+
+        // Or held in another worktree.
+        rows[3] = task(
+            "next",
+            json!({
+                "status": "in_progress",
+                "updated_at": iso(60),
+                "branch": "feature/other",
+                "worktree": "/repo/other",
+            }),
+        );
+        rows[3].payload.metadata["contained_by"] = json!(["parent"]);
+        let report = evaluate_scoped(&rows, NOW, Some(&tree_scope()));
+        assert!(report.ok(), "{:?}", report.violations);
+    }
+
+    #[test]
+    fn a_subtask_in_progress_still_blocks_the_push() {
+        let rows = [
+            held_here("parent", None),
+            in_tree("finished", Some("parent"), "done"),
+            lesson_of("finished"),
+            held_here("next", Some("parent")),
+        ];
+        assert_eq!(push_from_here(&rows), ["next"]);
+    }
+
+    #[test]
+    fn a_held_parent_blocks_again_when_its_subtasks_are_done() {
+        let mut retired = in_tree("retired", Some("parent"), "open");
+        retired.payload.metadata["valid_to"] = json!(NOW - HOUR);
+        let mut archived = in_tree("archived", Some("parent"), "open");
+        archived.payload.metadata["archived"] = json!(true);
+        let mut rows = vec![
+            held_here("parent", None),
+            in_tree("finished", Some("parent"), "done"),
+            lesson_of("finished"),
+            retired,
+            archived,
+        ];
+        assert_eq!(push_from_here(&rows), ["parent"]);
+        rows.push(in_tree("next", Some("parent"), "open"));
+        assert_eq!(push_from_here(&rows), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_held_task_without_subtasks_blocks_as_before() {
+        let mut waiting = held_here("waiting", None);
+        waiting.payload.metadata["task"]["blocked_by"] = json!(["blocker"]);
+        let rows = [
+            held_here("alone", None),
+            waiting,
+            in_tree("blocker", None, "open"),
+            // Each is below the other, so neither waits for the other.
+            held_here("loop-a", Some("loop-b")),
+            in_tree("loop-b", Some("loop-a"), "open"),
+        ];
+        assert_eq!(push_from_here(&rows), ["alone", "waiting", "loop-a"]);
     }
 
     #[test]
