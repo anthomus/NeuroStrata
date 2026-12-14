@@ -164,6 +164,10 @@ fn check_title_redacted(title: &str, found: &mut Vec<&'static str>) -> Result<St
 /// How the history entry of a new question begins.
 const NEEDS_USER_NOTE: &str = "[needs_user] ";
 
+/// Key of a history entry that names the field it records, set only by the
+/// daemon.
+const ENTRY_FIELD: &str = "field";
+
 /// The question a task waits on its user for, redacted and on one line; empty
 /// when the caller clears it. Its length is judged as a title's is.
 fn check_question(value: &Value, found: &mut Vec<&'static str>) -> Result<String, String> {
@@ -223,15 +227,39 @@ impl PrState {
 impl Upstream {
     /// `None` when `value` is not an upstream state.
     fn read(value: &Value) -> Option<Self> {
-        // serde also reads a struct from an array.
-        let upstream: Self =
-            serde_json::from_value(value.is_object().then(|| value.clone())?).ok()?;
+        // serde would also read a struct from an array, and a null as a field
+        // that is not there.
+        if value.as_object()?.values().any(Value::is_null) {
+            return None;
+        }
+        let upstream: Self = serde_json::from_value(value.clone()).ok()?;
         let valid = [&upstream.issue, &upstream.pr]
             .into_iter()
             .flatten()
             .all(|link| upstream_number(link).is_some())
             && (upstream.pr.is_some() || upstream.pr_state.is_none());
         valid.then_some(upstream)
+    }
+
+    /// Whether `note` is exactly what [`Upstream::note`] writes for some state.
+    fn wrote(note: &str) -> bool {
+        let Some(parts) = note.strip_prefix(UPSTREAM_NOTE) else {
+            return false;
+        };
+        let mut fields = Map::new();
+        for part in parts.split(", ").filter(|_| parts != "removed") {
+            if let Some(issue) = part.strip_prefix("issue ") {
+                fields.insert("issue".to_string(), json!(issue));
+            } else if let Some(pr) = part.strip_prefix("PR ") {
+                let (pr, state) = pr.split_once(' ').unzip();
+                let pr = pr.unwrap_or_else(|| &part["PR ".len()..]);
+                fields.insert("pr".to_string(), json!(pr));
+                fields.extend(state.map(|s| ("pr_state".to_string(), json!(s))));
+            } else if let Some(yes) = part.strip_prefix("installed: ") {
+                fields.insert("installed".to_string(), json!(yes == "yes"));
+            }
+        }
+        Self::read(&Value::Object(fields)).is_some_and(|upstream| upstream.note() == note)
     }
 
     /// The history entry for this state.
@@ -760,12 +788,11 @@ fn is_automatic_note(entry: &Value, note: &str) -> bool {
         || session_events::is_lifecycle_note(note)
 }
 
-/// Whether `note` records a new value of a field that shows on the task board.
+/// Whether the entry records a new value of a field that shows on the task
+/// board. A question is free text, so its entry carries a mark.
 fn is_field_note(entry: &Value, note: &str) -> bool {
-    entry.get("from") == entry.get("to")
-        && [NEEDS_USER_NOTE, UPSTREAM_NOTE]
-            .iter()
-            .any(|prefix| note.starts_with(prefix))
+    entry.get(ENTRY_FIELD).and_then(Value::as_str) == Some("needs_user")
+        || (entry.get("from") == entry.get("to") && Upstream::wrote(note))
 }
 
 /// The note that records a new parent. Without one, a side reads `none`.
@@ -10044,6 +10071,10 @@ pub async fn handle_task_update(
             return format!("ERROR: task {} {}", id, why);
         }
     }
+    let asks = question.as_deref().is_some_and(|q| !q.is_empty());
+    if asks && target.unwrap_or(from) == Status::Done {
+        return format!("ERROR: task {id} is finished, so a question on it would not show on the board. Reopen it, or put the question on an open task.");
+    }
     let claim_now = chrono::Utc::now().timestamp();
     let claimant = claiming_session.as_deref();
     let new_blockers = has_blocked_by && blocked_by_of(&task.payload) != blocked_by;
@@ -10173,6 +10204,16 @@ pub async fn handle_task_update(
             .or_else(|| task.claim_fields().assignee.map(String::from))
             .unwrap_or_else(|| "unknown".to_string()),
         session: task.claim_fields().session_id.unwrap_or("").to_string(),
+    };
+    // Who the field entries name beside the caller's session. Without a name
+    // in the call, `ctx` has the one on the row, which is the caller's only
+    // when the caller holds the task.
+    let row_holder = claim::holding_session(task.payload.metadata.get("task"));
+    let caller_holds = row_holder.is_some() && row_holder == calling_session;
+    let field_actor = if assignee.is_some() || caller_holds {
+        ctx.actor.clone()
+    } else {
+        "unknown".to_string()
     };
 
     let mut transition: Option<Value> = None;
@@ -10354,32 +10395,24 @@ pub async fn handle_task_update(
             .map(|(old, new)| parent_note(old, new.as_deref())),
         new_blockers.then(|| blockers_note(&old_blockers, &blocked_by)),
         question_note.clone(),
+        upstream.as_ref().map(Upstream::note),
     ];
     for reason in field_notes.into_iter().flatten() {
+        let is_question = question_note.as_ref() == Some(&reason);
         let field_ctx = Ctx {
             reason,
             session: calling_session.clone().unwrap_or_default(),
+            actor: field_actor.clone(),
             ..ctx.clone()
         };
         task = annotate(&task, &field_ctx);
-    }
-    if let Some(upstream) = &upstream {
-        // Without a name in the call, `ctx` has the one on the row, which is
-        // the caller's only when the caller holds the task.
-        let holder = claim::holding_session(task.payload.metadata.get("task"));
-        let is_holder = holder.is_some() && holder == calling_session;
-        let actor = if assignee.is_some() || is_holder {
-            ctx.actor.clone()
-        } else {
-            "unknown".to_string()
-        };
-        let upstream_ctx = Ctx {
-            reason: upstream.note(),
-            session: calling_session.clone().unwrap_or_default(),
-            actor,
-            ..ctx.clone()
-        };
-        task = annotate(&task, &upstream_ctx);
+        let entry = task_obj_mut(&mut task.payload)
+            .get_mut("history")
+            .and_then(Value::as_array_mut)
+            .and_then(|history| history.last_mut());
+        if let Some(entry) = entry.filter(|_| is_question) {
+            entry[ENTRY_FIELD] = json!("needs_user");
+        }
     }
     appended = appended.or_else(|| newest(&task));
 
@@ -41086,6 +41119,9 @@ exit 0
             json!({ "pr": "#12", "pr_state": "approved" }),
             json!({ "pr_state": "open" }),
             json!({ "installed": "yes" }),
+            json!({ "issue": null }),
+            json!({ "pr": "#12", "pr_state": null }),
+            json!({ "issue": "#12", "installed": null }),
         ];
         let long = format!("https://example.com/{}/1", "x".repeat(MAX_TITLE));
         for address in [
@@ -41166,6 +41202,115 @@ exit 0
             let reply = update_with(&store, &id, args).await;
             assert!(reply.starts_with("ERROR: task "), "{key}: {reply}");
             assert_eq!(stored_task(&store, &id).await, before, "{key}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_question_on_a_finished_task_is_refused() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim_as(&store, &id, "ses_a").await;
+        complete_with(&store, &id, json!({ "session_id": "ses_a" }))
+            .await
+            .unwrap();
+        // A row from before completing removed the question.
+        edit_task(&store, &id, |t| {
+            t["needs_user"] = json!({ "question": "Old?", "asked_at": "2026-01-02T03:04:05Z" });
+        })
+        .await;
+        let before = stored_task(&store, &id).await;
+        for extra in [json!({}), json!({ "note": "late", "priority": 0 })] {
+            let mut args = extra;
+            args["needs_user"] = json!("Ship it?");
+            assert_eq!(
+                update_with(&store, &id, args).await,
+                format!("ERROR: task {id} is finished, so a question on it would not show on the board. Reopen it, or put the question on an open task.")
+            );
+            assert_eq!(stored_task(&store, &id).await, before);
+        }
+
+        updated(&store, &id, json!({ "needs_user": "" })).await;
+        let stored = stored_task(&store, &id).await;
+        assert_eq!(stored["status"], "done");
+        assert!(stored.get("needs_user").is_none(), "{stored}");
+
+        let reopen =
+            json!({ "status": "open", "note": "more to do", "needs_user": "Which part first?" });
+        updated(&store, &id, reopen).await;
+        let (board, _) = shown_board(&store).await;
+        assert_eq!(board.needs_you.len(), 1);
+        assert_eq!(board.needs_you[0].question, "Which part first?");
+    }
+
+    #[tokio::test]
+    async fn field_entries_name_the_caller_and_not_an_earlier_holder() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        let parent = create_task(&store, "MyProj", "the epic", 2).await;
+        let blocker = create_task(&store, "MyProj", "the blocker", 2).await;
+        let fields = json!({
+            "parent_id": parent, "blocked_by": [blocker],
+            "needs_user": "Ship it?", "upstream": { "issue": "#12" },
+        });
+        claim_as(&store, &id, "ses_a").await;
+        age_claim(&store, &id).await;
+        let count = history_notes(&stored_task(&store, &id).await).len();
+        let mut args = fields.clone();
+        args["session_id"] = json!("ses_b");
+        updated(&store, &id, args).await;
+        let stored = stored_task(&store, &id).await;
+        let entries = &stored["history"].as_array().unwrap()[count..];
+        assert_eq!(entries.len(), 4, "{stored}");
+        for entry in entries {
+            assert_eq!(entry["session"], "ses_b", "{entry}");
+            assert_eq!(entry["by"], "unknown", "{entry}");
+        }
+
+        // A holder is named, also when the same call ends its claim.
+        let held = create_task(&store, "MyProj", "other work", 2).await;
+        claim_as(&store, &held, "ses_c").await;
+        let ask = json!({ "session_id": "ses_c", "status": "blocked",
+                          "note": "stopped here", "needs_user": "Ship it?" });
+        updated(&store, &held, ask).await;
+        let stored = stored_task(&store, &held).await;
+        let last = stored["history"].as_array().unwrap().last().unwrap();
+        assert_eq!(last["note"], "[needs_user] Ship it?");
+        assert_eq!(last["by"], "agent-ses_c", "{last}");
+    }
+
+    #[tokio::test]
+    async fn a_note_that_starts_with_a_tag_stays_a_note() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        updated(&store, &id, json!({ "needs_user": "Ship it?" })).await;
+        for note in [
+            "[needs_user] Ship it?",
+            "[needs_user] cleared",
+            "[upstream] issue #12 is the one to read first",
+            "[upstream] PR #34 looks good",
+            "[upstream] installed: maybe",
+            "[upstream] removed the old branch",
+            "[upstream] ",
+        ] {
+            updated(&store, &id, json!({ "note": note })).await;
+            let (_, payload) = store.get("MyProj", &id).await.unwrap().unwrap();
+            assert_eq!(latest_task_note(&payload).as_deref(), Some(note.trim()));
+        }
+    }
+
+    #[test]
+    fn every_upstream_entry_is_recognized() {
+        for upstream in [
+            json!({}),
+            json!({ "issue": "#12" }),
+            json!({ "pr": "https://example.com/pull/34" }),
+            json!({ "pr": "#34", "pr_state": "draft" }),
+            json!({ "installed": true }),
+            json!({ "issue": "https://example.com/a,b/12", "pr": "#34",
+                    "pr_state": "merged", "installed": false }),
+        ] {
+            let note = Upstream::read(&upstream).expect("a valid state").note();
+            assert!(Upstream::wrote(&note), "{note}");
         }
     }
 }

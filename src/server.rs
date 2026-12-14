@@ -684,7 +684,7 @@ async fn _with_watch(
                                 "add_labels": { "type": "array", "items": { "type": "string" }, "description": "Labels to add without replacing the existing ones." },
                                 "blocked_by": { "type": "array", "items": { "type": "string" }, "description": "Replaces the blocker list outright (an empty array clears it). Refused when that would leave a task this session holds outside what it is working on." },
                                 "parent_id": { "type": "string", "description": "Id of the task this one becomes a subtask of; replaces the old parent, and an empty string removes it. Refused when that task is this one or a subtask of it, when it is part of what this session is working on but this task is not, and when the move would leave a task this session holds outside what it is working on." },
-                                "needs_user": { "type": "string", "description": "One line for the user: the decision or answer this task waits for. It shows on the task board under \"Needs you\". An empty string clears it. When you cannot go on without the answer, also pass status 'blocked' and a note with where you stopped." },
+                                "needs_user": { "type": "string", "description": "One line for the user, at most 200 characters: the decision or answer this task waits for. It shows on the task board under \"Needs you\". An empty string clears it. When you cannot go on without the answer, also pass status 'blocked' and a note with where you stopped." },
                                 "upstream": {
                                     "type": "object",
                                     "description": "The issue and pull request of this task in its upstream project, as you found them; nothing is looked up. It shows on the task board. Replaces the whole object, and an empty one removes it. Any session may set it.",
@@ -22942,6 +22942,36 @@ mod tests {
         assert_eq!(rule.metadata["contained_by"], serde_json::json!(["epic-1"]));
     }
 
+    #[tokio::test]
+    async fn supersede_keeps_what_a_task_shows_on_the_board() {
+        let (store, _) = store_with_one_rule("probe").await;
+        let mut row = payload("a task that waits");
+        row.memory_type = "task".to_string();
+        let task = serde_json::json!({
+            "status": "open",
+            "needs_user": { "question": "Ship it?", "asked_at": "2026-01-02T03:04:05Z" },
+            "upstream": { "pr": "#34", "pr_state": "open" },
+        });
+        row.metadata = serde_json::json!({ "task": task });
+        let vector = StubEmbedder.embed(&row.content).await.unwrap();
+        store.upsert("probe", "task-1", vector, row).await.unwrap();
+        let reply = handle_supersede_memory(
+            serde_json::json!({ "id": "task-1", "namespace": "probe", "content": "new text" }),
+            Arc::new(StubEmbedder),
+            store.clone(),
+            quiet_bus(),
+        )
+        .await;
+        let (_, successor) = store
+            .get("probe", &new_id_from(&reply))
+            .await
+            .unwrap()
+            .unwrap();
+        for key in ["needs_user", "upstream"] {
+            assert_eq!(successor.metadata["task"][key], task[key], "{key}");
+        }
+    }
+
     /// History is not a chain to rewrite: correct the current row instead.
     #[tokio::test]
     async fn a_retired_memory_cannot_be_superseded_again() {
@@ -26765,9 +26795,18 @@ mod tests {
             tool["inputSchema"]["properties"]["needs_user"]["type"],
             "string"
         );
+        assert!(
+            tool["inputSchema"]["properties"]["needs_user"]["description"]
+                .as_str()
+                .is_some_and(|d| d.contains("at most 200 characters")),
+            "{tool}"
+        );
+        let upstream = &tool["inputSchema"]["properties"]["upstream"];
+        assert_eq!(upstream["type"], "object");
+        assert_eq!(upstream["additionalProperties"], false);
         assert_eq!(
-            tool["inputSchema"]["properties"]["upstream"]["type"],
-            "object"
+            upstream["properties"]["pr_state"]["enum"],
+            serde_json::json!(["draft", "open", "merged", "closed"])
         );
         let description = tool["description"].as_str().unwrap_or("");
         assert!(
