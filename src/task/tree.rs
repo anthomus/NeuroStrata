@@ -24,11 +24,10 @@ pub(crate) struct TaskTree<'a> {
     now: i64,
 }
 
-// The claim, release, completion and push paths call this next; remove the
-// attribute with the first of them.
-#[allow(dead_code)]
+// Each `allow(dead_code)` below goes with the first caller of that method.
 impl<'a> TaskTree<'a> {
     /// `rows` is the namespace's task rows; other rows are ignored.
+    #[allow(dead_code)]
     pub(crate) fn new(rows: &'a [SearchResult], now: i64) -> Self {
         let tasks = || rows.iter().filter(|r| gate::is_task(r));
         let replaced_by = tasks()
@@ -96,7 +95,9 @@ impl<'a> TaskTree<'a> {
     }
 
     /// Subtasks at any depth that still count as unfinished. Blockers are not
-    /// subtasks.
+    /// subtasks. Nor is a task in a parent loop with `root`: each would wait
+    /// for the other, and neither could be completed.
+    #[allow(dead_code)]
     pub(crate) fn unfinished_subtasks(&self, root: &str) -> Vec<&'a SearchResult> {
         self.walk(root, false)
             .into_iter()
@@ -107,12 +108,14 @@ impl<'a> TaskTree<'a> {
                     && !gate::is_retired(&r.payload.metadata, self.now)
                     && !archived_flag(&r.payload.metadata)
             })
+            .filter(|r| !self.walk(&r.id, false).contains(&self.current(root)))
             .collect()
     }
 
     /// The task's own blockers that are not done, in `blocked_by` order: the
     /// ones that keep it out of the ready list. A missing one has no row, and
     /// a replaced one comes with the row of the task that replaced it.
+    #[allow(dead_code)]
     pub(crate) fn unfinished_blockers(&self, id: &str) -> Vec<(String, Option<&'a SearchResult>)> {
         let Some(row) = self.by_id.get(self.current(id)) else {
             return Vec::new();
@@ -142,8 +145,12 @@ impl<'a> TaskTree<'a> {
     /// Held tasks that are in no other held task's tree, earliest claim first.
     /// Tasks in a loop are in each other's trees; the first one claimed stands
     /// for them, so a session that holds something always has a focus.
+    #[allow(dead_code)]
     pub(crate) fn focuses(&self, session: &str) -> Vec<&'a SearchResult> {
-        let mut held = self.held_by(session);
+        self.focuses_among(self.held_by(session))
+    }
+
+    fn focuses_among(&self, mut held: Vec<&'a SearchResult>) -> Vec<&'a SearchResult> {
         // A claim without a readable time is from before times were recorded.
         held.sort_by_cached_key(|r| (claim_time(r), r.id.clone()));
         let trees: Vec<HashSet<&str>> = held
@@ -162,14 +169,19 @@ impl<'a> TaskTree<'a> {
     }
 
     /// Whether `session` may claim `id`, and the tasks it is working on.
+    #[allow(dead_code)]
     pub(crate) fn focus_verdict(&self, session: Option<&str>, id: &str) -> FocusVerdict {
         let session = session.filter(|s| claim::is_session(Some(s)));
         let held = session.map(|s| self.held_by(s)).unwrap_or_default();
-        let focuses = session.map(|s| self.focuses(s)).unwrap_or_default();
-        let decision = evaluate_focus_decision(
-            session.is_some(),
+        let (holds_any, already_held) = (
             !held.is_empty(),
             held.iter().any(|r| r.id == self.current(id)),
+        );
+        let focuses = self.focuses_among(held);
+        let decision = evaluate_focus_decision(
+            session.is_some(),
+            holds_any,
+            already_held,
             focuses.iter().any(|f| self.contains(&f.id, id)),
         );
         FocusVerdict {
@@ -196,10 +208,9 @@ pub(crate) struct FocusVerdict {
     pub(crate) focuses: Vec<(String, String)>,
 }
 
-// Removed with the one on `TaskTree`.
-#[allow(dead_code)]
 impl FocusVerdict {
     /// None when the claim may go ahead.
+    #[allow(dead_code)]
     pub(crate) fn refusal(&self) -> Option<String> {
         if self.decision != KernelFocusDecision::RefuseOutsideTree {
             return None;
@@ -421,10 +432,19 @@ mod tests {
             replaced(row("old", &[], &[], "in_progress", Some("s")), "new"),
             row("new", &[], &[], "open", None),
             row("kept", &[], &[], "in_progress", Some("s")),
+            with(
+                row("put_away", &[], &[], "in_progress", Some("s")),
+                "archived",
+                json!(true),
+            ),
         ];
         let tree = TaskTree::new(&rows, NOW);
-        assert_eq!(ids(&tree.held_by("s")), ["kept"]);
-        assert_eq!(ids(&tree.focuses("s")), ["kept"]);
+        assert_eq!(
+            ids(&tree.held_by("s")),
+            ["kept", "put_away"],
+            "archiving a task does not release its claim"
+        );
+        assert_eq!(ids(&tree.focuses("s")), ["kept", "put_away"]);
     }
 
     #[test]
@@ -528,6 +548,73 @@ mod tests {
             tree.focus_verdict(Some("s"), "A").decision,
             KernelFocusDecision::AlreadyHeld
         );
+    }
+
+    #[test]
+    fn the_tree_goes_through_a_replaced_blocker() {
+        let rows = [
+            row("A", &[], &["D"], "open", None),
+            replaced(row("D", &[], &[], "open", None), "D2"),
+            row("D2", &[], &[], "open", None),
+            row("below", &["D2"], &[], "open", None),
+        ];
+        let tree = TaskTree::new(&rows, NOW);
+        for id in ["D", "D2", "below"] {
+            assert!(tree.contains("A", id), "{id}");
+        }
+    }
+
+    #[test]
+    fn a_parent_replaced_twice_keeps_its_subtasks() {
+        let rows = [
+            replaced(row("A", &[], &[], "open", None), "A2"),
+            replaced(row("A2", &[], &[], "open", None), "A3"),
+            row("A3", &[], &[], "in_progress", Some("s")),
+            row("B", &["A"], &[], "open", None),
+            row("C", &["A2"], &[], "open", None),
+        ];
+        let tree = TaskTree::new(&rows, NOW);
+        for root in ["A", "A2", "A3"] {
+            assert_eq!(ids(&tree.unfinished_subtasks(root)), ["B", "C"], "{root}");
+            assert!(tree.contains(root, "A3"), "{root}");
+        }
+        assert_eq!(
+            tree.focus_verdict(Some("s"), "B").decision,
+            KernelFocusDecision::InsideTree
+        );
+    }
+
+    /// Rows that replace each other in a loop have no live task between them.
+    /// They stay as they are, and nothing follows the loop.
+    #[test]
+    fn a_replacement_loop_ends_with_one_answer() {
+        let a = replaced(row("A", &[], &[], "in_progress", Some("s")), "A2");
+        let a2 = replaced(row("A2", &[], &[], "in_progress", Some("s")), "A");
+        let b = row("B", &["A"], &[], "open", None);
+        for rows in [[a.clone(), a2.clone(), b.clone()], [b, a2, a]] {
+            let tree = TaskTree::new(&rows, NOW);
+            assert!(tree.contains("A", "B"));
+            assert!(!tree.contains("A2", "B"));
+            assert_eq!(ids(&tree.unfinished_subtasks("A")), ["B"]);
+            assert!(tree.focuses("s").is_empty(), "both copies are history");
+        }
+    }
+
+    #[test]
+    fn tasks_in_a_parent_loop_do_not_wait_for_each_other() {
+        let rows = [
+            row("A", &["B"], &[], "open", None),
+            row("B", &["A"], &[], "in_progress", Some("s")),
+        ];
+        let tree = TaskTree::new(&rows, NOW);
+        assert!(tree.unfinished_subtasks("A").is_empty());
+        assert!(tree.unfinished_subtasks("B").is_empty());
+
+        let [a, b] = rows;
+        let rows = [a, b, row("C", &["B"], &[], "open", None)];
+        let tree = TaskTree::new(&rows, NOW);
+        assert_eq!(ids(&tree.unfinished_subtasks("A")), ["C"]);
+        assert_eq!(ids(&tree.unfinished_subtasks("B")), ["C"]);
     }
 
     #[test]
