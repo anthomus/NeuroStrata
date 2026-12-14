@@ -7615,6 +7615,42 @@ fn claim_focus(tree: &tree::TaskTree<'_>, session: Option<&str>, id: &str) -> tr
     tree.focus_verdict(session.filter(|_| one_task_tree()), id)
 }
 
+const NOT_RESTORED_NOTE: &str = "This session held these tasks of the same tree too, but their claims could not be brought back. The next NeuroStrata call tries again.";
+const NOT_RESTORED_OLD_NOTE: &str = "This session held these tasks of the same tree too, but their claims could not be brought back. Claim this task again to try once more.";
+
+/// What [`revive_with_claim`] did besides the claim itself.
+#[derive(Default)]
+struct TreeRevival {
+    not_restored: Vec<String>,
+    /// One of those ended too long ago for a lookup to bring it back.
+    too_old: bool,
+    /// The claimed task as read again, when its lock was let go meanwhile;
+    /// the inner `None` when this session no longer holds it.
+    read_again: Option<Option<MemoryPayload>>,
+}
+
+impl TreeRevival {
+    /// The row to name in the session file, `saved` being the one this call
+    /// wrote. `None` when the session has lost the task since.
+    fn file_row<'a>(&'a self, saved: &'a MemoryPayload) -> Option<&'a MemoryPayload> {
+        match &self.read_again {
+            Some(row) => row.as_ref(),
+            None => Some(saved),
+        }
+    }
+
+    fn add_to(&self, reply: &mut Value) {
+        if !self.not_restored.is_empty() {
+            reply["not_restored"] = json!(self.not_restored);
+            reply["not_restored_note"] = json!(if self.too_old {
+                NOT_RESTORED_OLD_NOTE
+            } else {
+                NOT_RESTORED_NOTE
+            });
+        }
+    }
+}
+
 /// Brings back the rest of the tree `session` had when it ended, now that its
 /// claim on `id` is saved: without the task above, that one would be outside
 /// the tree of `id`, and the session could not claim it again. The caller
@@ -7624,18 +7660,37 @@ async fn revive_with_claim(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
     id: &str,
-    session: &str,
+    session: Option<&str>,
     rows: &[SearchResult],
     now: i64,
     claim_guard: tokio::sync::OwnedMutexGuard<()>,
-) -> tokio::sync::OwnedMutexGuard<()> {
-    let returning = resolve::returning(rows, id, session, now);
+) -> (tokio::sync::OwnedMutexGuard<()>, TreeRevival) {
+    let Some(session) = session else {
+        return (claim_guard, TreeRevival::default());
+    };
+    let returning = resolve::returning(rows, id, session, now, true);
     if returning.iter().all(|r| r.id == id) {
-        return claim_guard;
+        return (claim_guard, TreeRevival::default());
     }
     drop(claim_guard);
-    resolve::revive_tree(store, namespace, id, session, rows, now).await;
-    claim_lock(id).lock_owned().await
+    let not_restored = resolve::revive_tree(store, namespace, id, session, rows, now, true)
+        .await
+        .not_restored;
+    let too_old = returning.iter().any(|r| {
+        let held = r.payload.metadata.get("task").and_then(claim::read_claim);
+        not_restored.contains(&r.id) && !held.is_some_and(|c| claim::revive_due(&c, now))
+    });
+    let claim_guard = claim_lock(id).lock_owned().await;
+    let row = load_task(store, namespace, id).await.ok();
+    let row = row
+        .map(|(task, _)| task.payload)
+        .filter(|p| claim::holding_session(p.metadata.get("task")).as_deref() == Some(session));
+    let revival = TreeRevival {
+        not_restored,
+        too_old,
+        read_again: Some(row),
+    };
+    (claim_guard, revival)
 }
 
 const WAITS_FOR_NOTE: &str = "These tasks come first. Claim and finish them before working on this one, or correct blocked_by if it is wrong.";
@@ -8875,7 +8930,7 @@ pub async fn task_claim_with_delivery(
 
     // Serialize the whole load -> decide -> upsert sequence per task: two
     // concurrent claims on one task can no longer both observe it unclaimed.
-    let mut _claim_guard = claim_lock(&effective_id).lock_owned().await;
+    let _claim_guard = claim_lock(&effective_id).lock_owned().await;
 
     let (mut task, vector) = match load_task(&store, &namespace, &effective_id).await {
         Ok(found) => found,
@@ -8944,10 +8999,16 @@ pub async fn task_claim_with_delivery(
                     return e;
                 }
             }
-            if let Some(s) = real_session {
-                _claim_guard =
-                    revive_with_claim(&store, &namespace, &id, s, &rows, now, _claim_guard).await;
-            }
+            let (claim_guard, revival) = revive_with_claim(
+                &store,
+                &namespace,
+                &id,
+                real_session,
+                &rows,
+                now,
+                _claim_guard,
+            )
+            .await;
             // The claim is saved: the session's next one can be judged.
             drop(session_guard);
             // Refresh the session map even when the claim is idempotent:
@@ -8974,16 +9035,18 @@ pub async fn task_claim_with_delivery(
                 )
                 .is_none()
                 {
-                    let golden = collect_golden_rules(&store, &namespace, None).await;
-                    refresh_active_session_file(
-                        &store,
-                        &root,
-                        &namespace,
-                        &golden,
-                        Some((&id, &task.payload)),
-                        None,
-                    )
-                    .await;
+                    if let Some(row) = revival.file_row(&task.payload) {
+                        let golden = collect_golden_rules(&store, &namespace, None).await;
+                        refresh_active_session_file(
+                            &store,
+                            &root,
+                            &namespace,
+                            &golden,
+                            Some((&id, row)),
+                            None,
+                        )
+                        .await;
+                    }
                 }
             }
             let mut body = json!({
@@ -8996,10 +9059,11 @@ pub async fn task_claim_with_delivery(
                 "claim": claim::view_of(task.payload.metadata.get("task"), now),
             });
             add_waits_for(&mut body, &tree, &id);
+            revival.add_to(&mut body);
             // Unlike the notes, the holder may not have these yet: a
             // ruling can be tied to the task after the first claim. A
             // read: other claims need not wait for it.
-            drop(_claim_guard);
+            drop(claim_guard);
             add_task_decisions(&mut body, &store, &namespace, &id).await;
             add_related_rulings(&mut body, &store, &namespace, &id, &rows).await;
             return encode_task_reply(body);
@@ -9048,10 +9112,16 @@ pub async fn task_claim_with_delivery(
     {
         return e;
     }
-    if let Some(s) = real_session {
-        _claim_guard =
-            revive_with_claim(&store, &namespace, &id, s, &rows, now, _claim_guard).await;
-    }
+    let (claim_guard, revival) = revive_with_claim(
+        &store,
+        &namespace,
+        &id,
+        real_session,
+        &rows,
+        now,
+        _claim_guard,
+    )
+    .await;
     drop(session_guard);
     // Write active_session.json into the caller's own worktree, not the global
     // registry root: explicit worktree/project_root/cwd wins; otherwise use the
@@ -9085,17 +9155,10 @@ pub async fn task_claim_with_delivery(
                 reason = %reason,
                 "refusing to write the session file into a root that does not belong to this namespace"
             );
-        } else {
+        } else if let Some(row) = revival.file_row(&task.payload) {
             let golden = collect_golden_rules(&store, &namespace, None).await;
-            refresh_active_session_file(
-                &store,
-                &root,
-                &namespace,
-                &golden,
-                Some((&id, &task.payload)),
-                None,
-            )
-            .await;
+            refresh_active_session_file(&store, &root, &namespace, &golden, Some((&id, row)), None)
+                .await;
         }
     }
     // After the new claim is written: a file there that names this task under
@@ -9134,7 +9197,8 @@ pub async fn task_claim_with_delivery(
         "subagent_prompt_injection": subagent_prompt,
     });
     add_waits_for(&mut reply, &tree, &id);
-    drop(_claim_guard);
+    revival.add_to(&mut reply);
+    drop(claim_guard);
     add_task_decisions(&mut reply, &store, &namespace, &id).await;
     add_related_rulings(&mut reply, &store, &namespace, &id, &rows).await;
     if let Some(hint) = hint_root
@@ -9496,11 +9560,13 @@ pub async fn handle_task_update(
         claiming_session.clone()
     };
     let mut attempts = 0;
-    // `_claim_guard` serializes the load -> decide -> save -> session-file
-    // sequence with claims and completions of the same task, so an update can
-    // neither resurrect a row a completion just finished nor overwrite a claim
-    // that landed in between.
-    let (mut session_guard, mut _claim_guard, mut task, mut vector, released_from) = loop {
+    // `_claim_guard` serializes the load -> decide -> save sequence with claims
+    // and completions of the same task, so an update can neither resurrect a
+    // row a completion just finished nor overwrite a claim that landed in
+    // between. It also covers the session file, except that a claim which
+    // brings back the rest of its tree lets go of it in between and reads the
+    // row again before it writes the file.
+    let (mut session_guard, _claim_guard, mut task, mut vector, released_from) = loop {
         let session_guard = match &lock_for {
             Some(s) => Some(session_claim_lock(&namespace, s).lock_owned().await),
             None => None,
@@ -9819,10 +9885,17 @@ pub async fn handle_task_update(
         return e;
     }
     let holder = claim::holding_session(task.payload.metadata.get("task"));
-    if let Some(s) = claimant.filter(|s| holder.as_deref() == Some(*s)) {
-        _claim_guard =
-            revive_with_claim(&store, &namespace, &id, s, &rows, claim_now, _claim_guard).await;
-    }
+    let claimant = claimant.filter(|s| holder.as_deref() == Some(*s));
+    let (claim_guard, revival) = revive_with_claim(
+        &store,
+        &namespace,
+        &id,
+        claimant,
+        &rows,
+        claim_now,
+        _claim_guard,
+    )
+    .await;
     // A release keeps the lock until the tree is released too.
     if released_from.is_none() {
         session_guard = None;
@@ -9884,14 +9957,14 @@ pub async fn handle_task_update(
                     path = %root.display(),
                     "refusing to write the session file without positive proof that the root belongs to this namespace"
                 );
-            } else {
+            } else if let Some(row) = revival.file_row(&task.payload) {
                 let golden = collect_golden_rules(&store, &namespace, None).await;
                 refresh_active_session_file(
                     &store,
                     &root,
                     &namespace,
                     &golden,
-                    Some((&id, &task.payload)),
+                    Some((&id, row)),
                     Some(&id),
                 )
                 .await;
@@ -9900,7 +9973,7 @@ pub async fn handle_task_update(
     } else if note.is_some() && task.status() == Status::InProgress {
         refresh_handoff_after_note(&store, &namespace, &task, &session_roots).await;
     }
-    drop(_claim_guard);
+    drop(claim_guard);
     let tree_release = match &released_from {
         Some(holder) => Some(release_tree(&store, &namespace, &id, holder, claim_now).await),
         None => None,
@@ -9981,6 +10054,7 @@ pub async fn handle_task_update(
         "redactions": redactions_json(&redactions),
     });
     add_waits_for(&mut reply, &tree, &id);
+    revival.add_to(&mut reply);
     if let Some(release) = &tree_release {
         release.add_to(&mut reply);
     }
@@ -38760,6 +38834,118 @@ exit 0
                 }
                 let again = accepted(&claim_as(&store, &focus, "ses_a").await);
                 assert_eq!(again["note"], "already claimed by this session", "{again}");
+            }
+        }
+
+        /// `focus` and a subtask of it that `session`'s end closed `ago`
+        /// seconds back.
+        async fn ended_pair(
+            store: &Arc<dyn VectorStore>,
+            session: &str,
+            ago: i64,
+        ) -> (String, String) {
+            let focus = task(store, "focus", json!({})).await;
+            let below = task(store, "subtask", json!({ "parent_id": focus })).await;
+            for id in [&focus, &below] {
+                accepted(&claim_as(store, id, session).await);
+            }
+            for id in [&focus, &below] {
+                edit_task(store, id, |t| {
+                    let at = stamp_secs_ago(ago);
+                    let mut held = claim::read_claim(t).unwrap();
+                    let reason = claim::EndReason::SessionEnded;
+                    claim::end_claim(&mut held, reason, at.as_str().unwrap(), None, None);
+                    claim::write_claim(t.as_object_mut().unwrap(), &held, None);
+                })
+                .await;
+            }
+            (focus, below)
+        }
+
+        async fn holds(store: &Arc<dyn VectorStore>, id: &str, session: &str) -> bool {
+            let holder = claim::holding_session(Some(&stored_task(store, id).await));
+            holder.as_deref() == Some(session)
+        }
+
+        #[tokio::test]
+        async fn a_parent_that_could_not_be_restored_is_named_and_comes_back() {
+            // No other test uses it: a lookup gives up when the session's lock
+            // is taken.
+            const SESSION: &str = "ses_restored";
+            for by_update in [false, true] {
+                for (ago, note) in [(30, NOT_RESTORED_NOTE), (86_400, NOT_RESTORED_OLD_NOTE)] {
+                    let inner = store_with_namespace("MyProj").await;
+                    let (focus, below) = ended_pair(&inner, SESSION, ago).await;
+                    let first = if by_update {
+                        task(&inner, "new", json!({ "parent_id": focus })).await
+                    } else {
+                        below
+                    };
+                    let mut fault = FaultStore::new(inner.clone());
+                    fault.fail_upsert_id = Some(focus.clone());
+                    let store: Arc<dyn VectorStore> = Arc::new(fault);
+                    let reply = if by_update {
+                        start(&store, &first, SESSION).await
+                    } else {
+                        claim_as(&store, &first, SESSION).await
+                    };
+                    let reply = accepted(&reply);
+                    assert!(named(&reply["not_restored"]).contains(&focus), "{reply}");
+                    assert_eq!(reply["not_restored_note"], note, "{reply}");
+                    assert!(!reply["not_restored"].to_string().contains(&first));
+                    assert!(
+                        holds(&inner, &first, SESSION).await
+                            && !holds(&inner, &focus, SESSION).await
+                    );
+
+                    if ago == 30 {
+                        let rows = task_rows(&inner, "MyProj").await.unwrap();
+                        let caller = resolve::Caller {
+                            session_id: SESSION,
+                            folder: None,
+                            agent_id: None,
+                        };
+                        let now = chrono::Utc::now().timestamp();
+                        let row = rows.iter().find(|r| r.id == first).unwrap();
+                        assert!(resolve::renewal_due(&rows, row, &caller, now, true));
+                        resolve::renew_seen_at(
+                            &inner, "MyProj", &rows, &first, SESSION, now, None, true,
+                        )
+                        .await;
+                    } else {
+                        let again = accepted(&claim_as(&inner, &first, SESSION).await);
+                        assert!(again.get("not_restored").is_none(), "{again}");
+                    }
+                    assert!(
+                        holds(&inner, &focus, SESSION).await,
+                        "by update: {by_update}"
+                    );
+                }
+            }
+        }
+
+        /// The task's own lock is let go while its tree comes back, so the
+        /// session file goes by the row as it is afterwards.
+        #[tokio::test]
+        async fn the_session_file_goes_by_the_row_read_after_the_revival() {
+            for taken in [false, true] {
+                let store = store_with_namespace("MyProj").await;
+                let (_, below) = ended_pair(&store, "ses_a", 30).await;
+                let rows = task_rows(&store, "MyProj").await.unwrap();
+                let session = if taken { "ses_b" } else { "ses_a" };
+                accepted(&claim_as(&store, &below, session).await);
+                edit_task(&store, &below, |t| t["priority"] = json!(0)).await;
+                let saved = rows.iter().find(|r| r.id == below).unwrap().payload.clone();
+                let guard = claim_lock(&below).lock_owned().await;
+                let now = chrono::Utc::now().timestamp();
+                let (_guard, revival) =
+                    revive_with_claim(&store, "MyProj", &below, Some("ses_a"), &rows, now, guard)
+                        .await;
+                let row = revival.file_row(&saved);
+                assert_eq!(row.is_none(), taken);
+                if let Some(row) = row {
+                    assert_eq!(row.metadata["task"]["priority"], 0, "read again");
+                }
             }
         }
 

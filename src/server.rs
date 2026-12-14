@@ -7502,6 +7502,12 @@ async fn get_snapshot_reading_with_delivery(
         .get("include_archived")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+    // Before the rows below are dropped: a subtask can name its parent by the
+    // id the parent had before it was replaced.
+    let renewal_rows = session_id.as_deref().and_then(|session| {
+        let now = chrono::Utc::now().timestamp();
+        crate::task::resolve::rows_for_renewal(&all_memories, session, now)
+    });
     // Conflicting mesh rows are suppressed from the snapshot's effective
     // view too (same rationale as search_memory). The registry row is
     // metadata, not knowledge: never serve it (its domains are kept).
@@ -7626,17 +7632,14 @@ async fn get_snapshot_reading_with_delivery(
                 let own = crate::task::resolve::active_task_for(&all_memories, &caller, here);
                 // A snapshot is a read path: it renews a live lease but never
                 // revives an ended claim (P2-6), and only in its folder (P2-9).
-                if let Some(row) = own.filter(|r| {
-                    crate::task::resolve::renewal_due(&all_memories, r, &caller, now, false)
-                }) {
-                    // The rows here lack the replaced tasks, through which a
-                    // subtask may name its parent. Without the list, the
-                    // task itself is still renewed.
-                    let listed = crate::task::task_rows(&store, namespace).await;
+                let rows = renewal_rows.as_deref().unwrap_or(&all_memories);
+                if let Some(row) =
+                    own.filter(|r| crate::task::resolve::renewal_due(rows, r, &caller, now, false))
+                {
                     crate::task::resolve::renew_seen_at(
                         &store,
                         namespace,
-                        listed.as_deref().unwrap_or(&all_memories),
+                        rows,
                         &row.id,
                         session,
                         now,
@@ -33882,7 +33885,7 @@ mod context_plan_tests {
         snapshot_handoffs(&store, &root, "ses-a").await;
         let (_, parent) = store.get("probe", "task-parent").await.unwrap().unwrap();
         let claim = crate::task::claim::read_claim(&parent.metadata["task"]).unwrap();
-        assert!(!crate::task::claim::seen_at_due(&claim, now), "{claim:?}");
+        assert!(claim.seen_at.unwrap() >= stamp(0), "renewed by this call");
     }
 
     /// A snapshot refreshes a detected harness using the namespace the caller

@@ -917,10 +917,10 @@ fn worked_on(rows: &[SearchResult], session: &str, at: &str) -> Option<String> {
 /// task above the one it worked on last ([`worked_on`]), which has its
 /// subtasks done and is where the next session goes on. A task without
 /// subtasks is its own focus. When `end` is set, ends every live claim the
-/// session holds. One locked write per task. The
-/// looked-up paths are the reporting folder's (`root`): a task whose claim
-/// records another folder gets the note without them (P3-3) — another
-/// folder's paths are not this claim's context.
+/// session holds. One locked write per task. The looked-up paths are the
+/// reporting folder's (`root`): a task whose claim records another folder
+/// gets the note without them (P3-3), because another folder's paths are not
+/// this claim's context.
 async fn note_session_tasks(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
@@ -1113,9 +1113,9 @@ fn handover_candidate(task: &Task, old: &str, now: i64) -> Option<claim::Claim> 
 /// claims move first, so the session's own claims carry the latest update,
 /// the order the session file and the resolver both rank by.
 ///
-/// Nothing moves when `new` already works on another tree, and the reply says
-/// so: the claims would put it in a second one. Held under both sessions'
-/// locks, so `new` cannot start a tree meanwhile.
+/// A tree stays behind when `new` already works on something outside it, and
+/// the reply says so: it would put `new` in a second tree. Both sessions'
+/// locks are held, so `new` cannot start a tree meanwhile.
 #[allow(clippy::too_many_arguments)]
 async fn hand_over_session(
     store: &Arc<dyn VectorStore>,
@@ -1174,19 +1174,19 @@ async fn hand_over_session(
         .filter(|row| handover_candidate(&row_task(row), old, now).is_some())
         .collect();
     let tree = TaskTree::new(&all, now);
-    let beside = tree
-        .focus_beside(new, old, rows.clone())
+    let left_behind = tree
+        .left_behind(new, old, &rows)
         .filter(|_| super::one_task_tree());
-    if let Some(focus) = beside {
+    if let Some((focus, left)) = left_behind {
         did.did.push(json!({
             "action": "not_handed_over",
-            "task_ids": rows.iter().map(|r| &r.id).collect::<Vec<_>>(),
+            "task_ids": left,
             "reason": format!(
                 "the new session already works on '{}' ({}), and these tasks are outside it",
                 focus.payload.content, focus.id
             ),
         }));
-        return (moved, elsewhere);
+        rows.retain(|r| !left.contains(&r.id.as_str()));
     }
     rows.sort_by_key(|row| {
         claim::read_claim(&task_value(&row_task(row))).is_some_and(|c| c.holder.agent_id.is_none())
@@ -1581,6 +1581,8 @@ mod tests {
         fail_writes: AtomicBool,
         fail_list: AtomicBool,
         fail_write_id: std::sync::Mutex<Option<String>>,
+        /// Rows read and listings made, both counted as one.
+        reads: std::sync::atomic::AtomicUsize,
     }
 
     impl crate::traits::AsAny for FlakyStore {
@@ -1701,6 +1703,7 @@ mod tests {
             if self.fail_list.load(Ordering::SeqCst) {
                 anyhow::bail!("injected list failure");
             }
+            self.reads.fetch_add(1, Ordering::SeqCst);
             self.inner.list(namespace, user_id, memory_type).await
         }
 
@@ -1717,6 +1720,7 @@ mod tests {
             namespace: &str,
             id: &str,
         ) -> anyhow::Result<Option<(Vec<f32>, crate::traits::MemoryPayload)>> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
             self.inner.get(namespace, id).await
         }
 
@@ -1820,6 +1824,7 @@ mod tests {
             fail_writes: AtomicBool::new(true),
             fail_list: AtomicBool::new(false),
             fail_write_id: std::sync::Mutex::new(None),
+            reads: Default::default(),
         });
         let store: Arc<dyn VectorStore> = flaky.clone();
         let end = SessionEvent::from_json(&event("end", "ses-a", &f.root()));
@@ -3944,6 +3949,7 @@ mod tests {
                 fail_writes: AtomicBool::new(false),
                 fail_list: AtomicBool::new(false),
                 fail_write_id: std::sync::Mutex::new(Some(failed.to_string())),
+                reads: Default::default(),
             });
             let store: Arc<dyn VectorStore> = flaky.clone();
             let end = report(&f, "end", "ses-a", "Wrote the parser", NOW + 5);
@@ -4019,6 +4025,7 @@ mod tests {
             fail_writes: AtomicBool::new(false),
             fail_list: AtomicBool::new(false),
             fail_write_id: std::sync::Mutex::new(Some(id.to_string())),
+            reads: Default::default(),
         });
         (flaky.clone(), flaky)
     }
@@ -4104,6 +4111,107 @@ mod tests {
             assert_eq!(reply["did"].as_array().unwrap().len(), 1, "{reply}");
             assert_held(&f.store, &["t-a", "t-c", "t-x"], "ses-c").await;
         }
+    }
+
+    /// The new session holds its own subtask of one tree: that tree joins it,
+    /// the unrelated one does not.
+    #[tokio::test]
+    async fn clear_moves_the_tree_the_new_session_is_in_and_leaves_the_other() {
+        for limited in [true, false] {
+            let f = fixture().await;
+            cut_tree(&f).await;
+            seed(&f.store, "t-x", ("ses-a", None), &f.root(), NOW - 30).await;
+            seed(&f.store, "t-x1", ("ses-a", None), &f.root(), NOW - 20).await;
+            put_below(&f.store, "t-x1", &["t-x"]).await;
+            seed(&f.store, "t-d", ("ses-c", None), &f.root(), NOW - 1).await;
+            put_below(&f.store, "t-d", &["t-b"]).await;
+            send(&f, event("end", "ses-a", &f.root()), NOW).await;
+            let _limit = (!limited).then(|| LimitConfig::new(LIMIT_OFF));
+            let reply = send(&f, clear_start(&f, NOW + 1), NOW + 1).await;
+            assert_held(&f.store, &["t-a", "t-c", "t-d"], "ses-c").await;
+            let did = reply["did"].as_array().unwrap();
+            let left = did.iter().find(|d| d["action"] == "not_handed_over");
+            if !limited {
+                assert!(left.is_none(), "{reply}");
+                assert_held(&f.store, &["t-x", "t-x1"], "ses-c").await;
+                continue;
+            }
+            let left = left.unwrap();
+            let mut ids: Vec<&str> = left["task_ids"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(Value::as_str)
+                .collect();
+            ids.sort_unstable();
+            assert_eq!(ids, ["t-x", "t-x1"], "{reply}");
+            assert!(
+                left["reason"].as_str().unwrap().contains("(t-d)"),
+                "{reply}"
+            );
+            for id in ["t-x", "t-x1"] {
+                let c = claim_of(&f.store, id).await;
+                assert_eq!(c.holder.session_id, "ses-a", "{id}");
+                assert!(c.ended.is_some(), "{id}");
+            }
+        }
+    }
+
+    /// Reads the store needs for one tool receipt of `ses-counted`, which
+    /// works on `t-c`, when the claims in `due` were last seen ten minutes ago.
+    async fn reads_of_a_lookup(due: &[&str]) -> usize {
+        let now = chrono::Utc::now().timestamp();
+        let f = fixture().await;
+        let session = "ses-counted";
+        for (id, agent, parent, ago) in [
+            ("t-x", None, None, 40),
+            ("t-a", None, None, 30),
+            ("t-s", Some("agent-1"), Some("t-a"), 20),
+            ("t-c", None, Some("t-a"), 10),
+        ] {
+            let seen = if due.contains(&id) { 600 + ago } else { ago };
+            seed(&f.store, id, (session, agent), &f.root(), now - seen).await;
+            if let Some(parent) = parent {
+                put_below(&f.store, id, &[parent]).await;
+            }
+        }
+        let (flaky, store) = flaky_on(&f, "none");
+        let fields = crate::task::tool_receipts::ReceiptFields::new(
+            "event".into(),
+            now,
+            session.into(),
+            String::new(),
+            NS.into(),
+            "neurostrata_search_memory".into(),
+            String::new(),
+            String::new(),
+            String::new(),
+            true,
+            crate::task::tool_receipts::ReceiptStatus::Success,
+            1,
+            0,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            "query",
+            "content",
+        );
+        crate::task::record_tool_receipt(&store, fields, Some(&f.root())).await;
+        for id in due {
+            let c = claim_of(&f.store, id).await;
+            let renewed = c.seen_at.unwrap() >= utc(now);
+            assert_eq!(renewed, *id == "t-a", "{id}");
+        }
+        flaky.reads.load(Ordering::SeqCst)
+    }
+
+    /// Another tree of the session, or a subagent's sibling task, costs the
+    /// lookup nothing however old its claim is; the parent costs a read.
+    #[tokio::test]
+    async fn only_a_due_claim_above_the_task_costs_a_lookup_a_read() {
+        let fresh = reads_of_a_lookup(&[]).await;
+        assert_eq!(reads_of_a_lookup(&["t-x", "t-s"]).await, fresh);
+        assert!(reads_of_a_lookup(&["t-a"]).await > fresh);
     }
 
     /// The topmost claim comes back first: a subtask alone would become the

@@ -325,13 +325,14 @@ pub fn revive_due(claim: &Claim, now: i64) -> bool {
     })
 }
 
-/// Whether `session`'s own next call may bring `claim` back: its end closed
-/// the claim, recently enough ([`revive_due`]).
-pub fn may_revive(claim: &Claim, session: &str, now: i64) -> bool {
+/// Whether `session` may bring `claim` back: its own end closed the claim,
+/// and nobody has taken it since. A lookup may only do so for a while
+/// ([`revive_due`]); a claim the session asks for, at `any_age`.
+pub fn may_revive(claim: &Claim, session: &str, now: i64, any_age: bool) -> bool {
     !claim.legacy
         && claim.holder.session_id == session
         && state(claim, None, now) == KernelClaimState::EndedByHolderSession
-        && revive_due(claim, now)
+        && (any_age || revive_due(claim, now))
 }
 
 /// Whether `session` names a session: absent, empty and `"unknown"` do not,
