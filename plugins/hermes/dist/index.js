@@ -4389,7 +4389,7 @@ function wsRecallStub(state, block, memoryIds) {
     const normalized = wsNormalizedText(block);
     const ids = wsGoverningIds(memoryIds);
     if (ids === null)
-        return { text: block, changed: false };
+        return { text: block, changed: false, stateChanged: false };
     const resident = new Set([...state.roots, ...state.young_gen, ...state.evicted_stubs].map((node) => node.id));
     const allResident = ids.length > 0 && ids.every((id) => resident.has(`mem:${id}`));
     const duplicateText = ids.length === 0 &&
@@ -4398,9 +4398,12 @@ function wsRecallStub(state, block, memoryIds) {
     // sends each memory whole or as a pointer. It turns into pointers only when
     // it repeats what the working set already holds.
     if (!allResident && !duplicateText)
-        return { text: block, changed: false };
+        return { text: block, changed: false, stateChanged: false };
     const pointers = [];
     const additions = [];
+    // A memory held as a root or young node already records the send; a stub
+    // with its id beside it would not validate, so only the pointer is used.
+    const live = new Set([...state.roots, ...state.young_gen].map((node) => node.id));
     if (ids.length > 0) {
         for (const id of ids) {
             const node = {
@@ -4418,7 +4421,8 @@ function wsRecallStub(state, block, memoryIds) {
             if (stub === null)
                 continue;
             pointers.push(stub.pointer);
-            additions.push(stub);
+            if (!live.has(stub.id))
+                additions.push(stub);
         }
     }
     else {
@@ -4436,13 +4440,17 @@ function wsRecallStub(state, block, memoryIds) {
         additions.push(stub);
     }
     if (pointers.length === 0)
-        return { text: block, changed: false };
+        return { text: block, changed: false, stateChanged: false };
     for (const stub of additions)
         state.evicted_stubs = [
             ...state.evicted_stubs.filter((entry) => entry.id !== stub.id),
             stub
         ];
-    return { text: [...pointers, ''].join('\n'), changed: true };
+    return {
+        text: [...pointers, ''].join('\n'),
+        changed: true,
+        stateChanged: additions.length > 0
+    };
 }
 function wsHeaderValue(value, maxBytes) {
     const text = typeof value === 'string' ? value : '';
@@ -7421,9 +7429,12 @@ export async function dehydrateWorkingSetRecall(scope, block) {
             return block;
         const { result } = updateWorkingSetNow(active, (state) => {
             const stub = wsRecallStub(state, block, wsRecallMemoryIds(block));
-            return stub.changed
-                ? { state: sweepWorkingSet(state), result: stub.text }
-                : { state: null, result: block };
+            if (!stub.changed)
+                return { state: null, result: block };
+            return {
+                state: stub.stateChanged ? sweepWorkingSet(state) : null,
+                result: stub.text
+            };
         });
         return result;
     }

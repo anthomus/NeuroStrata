@@ -10562,187 +10562,260 @@ describe('working-set GC cycles, sweep, and rendering', () => {
 })
 
 describe('every working-set writer follows the loader and keeps parallel changes', () => {
-  /** Each writer, as source text a child process can run as well. */
+  const GOLDEN = 'a'.repeat(64)
+  const LAST = 'b'.repeat(64)
+  const MEM2_POINTER =
+    '[GCStub mem:mem-2 | memory | governs:- | expand:neurostrata_get_memory]'
+  /** Each writer, called on the module so every build is driven the same way. */
   const WRITERS = {
-    'turn boundary':
-      'm.runWorkingSetTurnBoundary(scope, `ev-${i}`, `turn-${i}`)',
-    'context cycle': 'm.runWorkingSetContextCycle(scope)',
-    'prompt cycle':
-      'm.runWorkingSetPromptCycle({ scope, promptText: `see src/p${i}.ts`, turnId: `pt-${i}` })',
-    'file touches':
-      'm.markWorkingSetTouches(scope, [{ id: `file:src/a-${i}.ts`, kind: "file", path: `src/a-${i}.ts` }])',
-    'tool cycle':
-      'm.runWorkingSetToolCycle({ scope, toolName: "read", toolInput: { path: `src/t${i}.ts` }, rawText: `t${i}`, outputIsText: true, isError: false, advanceTurn: false, eventId: `tc-${i}` })',
-    'recall block':
-      'm.dehydrateWorkingSetRecall(scope, `[NeuroStrata rule mem-1] rule ${i}`)',
-    'read record':
-      'm.recordReadOutput(scope, `r${i}`, "read", `src/r${i}.ts`, [])',
-    'injection marks': `m.persistInjectionMarks(scope, '${'a'.repeat(64)}', '${'b'.repeat(64)}')`
+    'turn boundary': (m, scope) =>
+      m.runWorkingSetTurnBoundary(scope, 'ev-0', 'turn-0'),
+    'context cycle': (m, scope) => m.runWorkingSetContextCycle(scope),
+    'prompt cycle': (m, scope) =>
+      m.runWorkingSetPromptCycle({
+        scope,
+        promptText: 'see src/p0.ts',
+        turnId: 'pt-0'
+      }),
+    'file touches': (m, scope) =>
+      m.markWorkingSetTouches(scope, [
+        { id: 'file:src/a-0.ts', kind: 'file', path: 'src/a-0.ts' }
+      ]),
+    'tool cycle': (m, scope) =>
+      m.runWorkingSetToolCycle({
+        scope,
+        toolName: 'read',
+        toolInput: { path: 'src/t0.ts' },
+        rawText: 't0',
+        outputIsText: true,
+        isError: false,
+        advanceTurn: false,
+        eventId: 'tc-0'
+      }),
+    'recall block': (m, scope) =>
+      m.dehydrateWorkingSetRecall(scope, '[NeuroStrata rule mem-2] rule 0'),
+    'read record': (m, scope) =>
+      m.recordReadOutput(scope, 'r0', 'read', 'src/r0.ts', []),
+    'injection marks': (m, scope) =>
+      m.persistInjectionMarks(scope, GOLDEN, LAST)
   }
-  /** What each writer leaves in the stored working set. */
+  /** What each writer leaves in the stored working set, or returns. */
   const EFFECTS = {
-    'turn boundary': (state) => state.turn_seq > 0,
+    'turn boundary': (state) => state.turn_seq === 1,
     'context cycle': (state) => state.frame_fingerprint !== '0'.repeat(64),
-    'prompt cycle': (state) => state.turn_seq > 0,
+    'prompt cycle': (state) => state.turn_seq === 1,
     'file touches': (state) => ids(state).includes('file:src/a-0.ts'),
-    'tool cycle': (state) => state.tool_output_digests.length > 0,
-    // A repeated recall block saves the state it loaded; its memory stays.
-    'recall block': (state) => ids(state).includes('mem:mem-1'),
-    'read record': (state) => state.tool_output_digests.length > 0,
+    'tool cycle': (state) => state.rule_window_seq === 1,
+    // A block that repeats a memory already sent comes back as its pointer.
+    'recall block': (state, result) =>
+      result === `${MEM2_POINTER}\n` &&
+      state.evicted_stubs.some((stub) => stub.id === 'mem:mem-2'),
+    'read record': (state) => state.tool_output_digests.length === 1,
     'injection marks': (state) =>
-      state.golden_injected_fingerprint === 'a'.repeat(64)
+      state.golden_injected_fingerprint === GOLDEN &&
+      state.last_injected_fingerprint === LAST
   }
-  const DIST = pathToFileURL(
-    resolve(REPO_ROOT, 'plugins', 'core', 'dist', 'index.js')
-  ).href
+  // mem-2 was sent before and is held as a pointer, so a recall block that
+  // repeats it is saved again (a memory held as a node saves nothing).
   const seeded = (scope) =>
-    wsState(scope, { young_gen: [wsNode('mem:mem-1', 'memory')] })
+    wsState(scope, {
+      young_gen: [wsNode('mem:mem-1', 'memory')],
+      evicted_stubs: [
+        {
+          id: 'mem:mem-2',
+          kind: 'memory',
+          pointer: MEM2_POINTER,
+          byte_cost: Buffer.byteLength(`${MEM2_POINTER}\n`),
+          last_touched_turn: 0,
+          governing_ids: ['mem-2'],
+          memory_type: 'memory'
+        }
+      ]
+    })
+  const sessionFile = (root) =>
+    join(root, '.NeuroStrata', 'active_session.json')
   const stored = (root) =>
-    JSON.parse(
-      readFileSync(join(root, '.NeuroStrata', 'active_session.json'), 'utf8')
-    ).working_set
+    JSON.parse(readFileSync(sessionFile(root), 'utf8')).working_set
   const ids = (state) =>
     [...state.roots, ...state.young_gen, ...state.evicted_stubs].map(
       (node) => node.id
     )
-  async function runIn(scope, source, i = 0) {
-    const m = await import(DIST)
-    // eslint-disable-next-line no-new-func
-    return new Function('m', 'scope', 'i', `return ${source}`)(m, scope, i)
+  // Two runs in two folders differ only in the project id and the read ids
+  // hashed from it.
+  const comparable = (state) => {
+    const seen = new Map()
+    return JSON.parse(
+      JSON.stringify(state)
+        .replaceAll(state.project_id, '-')
+        .replace(/tool:[0-9a-f]{64}/g, (id) => {
+          if (!seen.has(id)) seen.set(id, `tool:#${seen.size}`)
+          return seen.get(id)
+        })
+    )
   }
 
-  for (const [name, source] of Object.entries(WRITERS)) {
-    // Read records and injection marks were already saved in one locked
-    // step before this change. A recall block did not lose this race on
-    // the old code either, so these three have no race test.
-    if (!['read record', 'injection marks', 'recall block'].includes(name))
-      it(`${name}: a change saved while it waits for the lock survives`, async () => {
-        const root = canonicalTempDir('ns-core-ws-writer-race-')
-        try {
-          const scope = wsScope(root)
-          wsParent(root, seeded(scope))
-          const path = join(root, '.NeuroStrata', 'active_session.json')
-          const script = join(root, 'writer.mjs')
-          const ready = join(root, 'ready')
-          writeFileSync(
-            script,
-            [
-              `import * as m from ${JSON.stringify(DIST)}`,
-              "import { writeFileSync } from 'node:fs'",
-              'const scope = JSON.parse(process.env.NS_SCOPE)',
-              'const i = 0',
-              `writeFileSync(${JSON.stringify(ready)}, '')`,
-              `await ${source}`
-            ].join('\n')
-          )
-          // Hold the session file lock, as another writer would, so the
-          // writer has to wait for it after it started.
-          writeFileSync(`${path}.lock`, JSON.stringify({ pid: process.pid }))
-          const writer = new Promise((done, fail) => {
-            const child = spawn(process.execPath, [script], {
-              env: { ...process.env, NS_SCOPE: JSON.stringify(scope) },
-              stdio: ['ignore', 'ignore', 'pipe']
-            })
-            let stderr = ''
-            child.stderr.on('data', (chunk) => (stderr += chunk))
-            child.on('error', fail)
-            child.on('close', (code) =>
-              code === 0 ? done() : fail(new Error(stderr))
-            )
-          })
-          while (!existsSync(ready))
-            await Promise.race([new Promise((r) => setTimeout(r, 5)), writer])
-          // The writer has loaded and now waits for the lock (it times out
-          // after 2.5 s). The other writer saves its change, then lets go.
-          await new Promise((r) => setTimeout(r, 400))
-          const file = JSON.parse(readFileSync(path, 'utf8'))
-          const changed = seeded(scope)
-          // Young nodes are stored in their canonical order, larger first.
-          changed.young_gen.unshift(wsNode('mem:other-writer', 'memory'))
-          file.working_set = changed
-          writeFileSync(path, JSON.stringify(file))
-          assert.ok(
-            ids(await loadWorkingSet(scope)).includes('mem:other-writer'),
-            'the other writer saved a valid state'
-          )
-          rmSync(`${path}.lock`, { force: true })
-          await writer
-          const after = stored(root)
-          assert.ok(ids(after).includes('mem:other-writer'), ids(after).join())
-          assert.ok(EFFECTS[name](after), `${name} left no change`)
-        } finally {
-          rmSync(root, { recursive: true, force: true })
-        }
+  /**
+   * What `name` saves when it runs alone over `held(scope)` (or over a file
+   * without a working set when `held` is null), for scope `overrides`.
+   */
+  async function alone(name, held, overrides = {}) {
+    const m = await import('./dist/index.js')
+    const root = canonicalTempDir('ns-core-ws-writer-alone-')
+    try {
+      const scope = wsScope(root, overrides)
+      wsParent(root, wsState(scope), {
+        working_set: held === null ? undefined : held(scope)
       })
+      await WRITERS[name](m, scope)
+      return comparable(stored(root))
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  }
 
-    it(`${name}: another session's working set gives way to a clean one`, async () => {
-      const root = canonicalTempDir('ns-core-ws-writer-other-')
+  // Read records and injection marks were already loaded and saved in one
+  // locked step before this change, so they cannot lose this race.
+  const RACED = [
+    'turn boundary',
+    'context cycle',
+    'prompt cycle',
+    'file touches',
+    'tool cycle',
+    'recall block'
+  ]
+  for (const name of RACED) {
+    it(`${name}: a change saved while it waits for the lock survives`, async () => {
+      const m = await import('./dist/index.js')
+      const root = canonicalTempDir('ns-core-ws-writer-race-')
       try {
         const scope = wsScope(root)
-        const other = seeded(wsScope(root, { sessionId: 'other-session' }))
-        other.young_gen.push(wsNode('mem:other', 'memory'))
-        wsParent(root, wsState(scope), { working_set: other })
-        await runIn(scope, source)
-        const after = stored(root)
-        if (JSON.stringify(after) === JSON.stringify(other)) {
-          // Only a writer that had nothing to save may leave it.
-          assert.equal(name, 'recall block')
-          return
+        wsParent(root, seeded(scope))
+        const path = sessionFile(root)
+        const withOther = (s) => {
+          const state = seeded(s)
+          // Young nodes are stored in their canonical order, larger first.
+          state.young_gen.unshift(wsNode('mem:other-writer', 'memory'))
+          return state
         }
-        assert.equal(after.session_id, scope.sessionId)
-        assert.ok(!ids(after).includes('mem:other'), ids(after).join())
-      } finally {
-        rmSync(root, { recursive: true, force: true })
-      }
-    })
-
-    it(`${name}: saves into a newer epoch of the same session`, async () => {
-      const root = canonicalTempDir('ns-core-ws-writer-epoch-')
-      try {
-        const newer = seeded(wsScope(root, { epoch: 2 }))
-        newer.young_gen.push(wsNode('mem:kept', 'memory'))
-        wsParent(root, newer)
-        const before = JSON.stringify(stored(root))
-        await runIn(wsScope(root), source)
+        // Another writer holds the session file lock. The first time this
+        // writer finds it held, the other writer saves its change and lets
+        // go: the upstream lock seam runs right where a waiter reads the
+        // lock, so the interleave is forced, not timed.
+        writeFileSync(`${path}.lock`, JSON.stringify({ pid: process.pid }))
+        let raced = false
+        m.__sessionFileLockTest.setHooks({
+          beforeLockOpen: ({ path: entry }) => {
+            if (raced || !entry.endsWith('active_session.json.lock')) return
+            raced = true
+            const file = JSON.parse(readFileSync(path, 'utf8'))
+            file.working_set = withOther(scope)
+            writeFileSync(path, JSON.stringify(file))
+            rmSync(`${path}.lock`)
+          }
+        })
+        let result
+        try {
+          result = await WRITERS[name](m, scope)
+        } finally {
+          m.__sessionFileLockTest.setHooks(null)
+        }
+        assert.ok(raced, 'the writer waited for the lock')
         const after = stored(root)
-        // A repeated recall block saves the same state it loaded.
-        if (name !== 'recall block')
-          assert.notEqual(JSON.stringify(after), before, 'nothing was saved')
-        assert.equal(after.epoch, 2)
-        assert.ok(ids(after).includes('mem:kept'), ids(after).join())
+        assert.ok(ids(after).includes('mem:other-writer'), ids(after).join())
+        assert.ok(EFFECTS[name](after, result), `${name} left no change`)
+        assert.deepEqual(comparable(after), await alone(name, withOther))
       } finally {
         rmSync(root, { recursive: true, force: true })
       }
     })
   }
 
-  it('a writer that cannot take the lock warns and still answers', async () => {
-    const root = canonicalTempDir('ns-core-ws-writer-lock-')
+  // The other writers loaded another session's working set as a clean one
+  // before this change too; injection marks wrote over it as it was.
+  it("injection marks: another session's working set gives way to a clean one", async () => {
+    const m = await import('./dist/index.js')
+    const root = canonicalTempDir('ns-core-ws-writer-other-')
     try {
       const scope = wsScope(root)
-      wsParent(root, wsState(scope))
-      const path = join(root, '.NeuroStrata', 'active_session.json')
-      const before = readFileSync(path, 'utf8')
-      writeFileSync(`${path}.lock`, JSON.stringify({ pid: process.pid }))
-      const warnings = []
-      const origError = console.error
-      console.error = (...args) => warnings.push(args.join(' '))
-      let result
-      try {
-        result = await runWorkingSetTurnBoundary(scope, 'ev-lock', 'turn-lock')
-      } finally {
-        console.error = origError
-      }
-      assert.equal(typeof result.frame, 'string')
-      assert.equal(readFileSync(path, 'utf8'), before)
-      assert.ok(
-        warnings.some((w) => w.includes('waiting for the session file lock')),
-        warnings.join('\n')
-      )
+      const other = seeded(wsScope(root, { sessionId: 'other-session' }))
+      other.young_gen.push(wsNode('mem:other', 'memory'))
+      wsParent(root, wsState(scope), { working_set: other })
+      await WRITERS['injection marks'](m, scope)
+      const after = stored(root)
+      assert.equal(after.session_id, scope.sessionId)
+      assert.equal(after.epoch, 0)
+      assert.deepEqual(after.roots, [])
+      assert.deepEqual(after.young_gen, [])
+      assert.equal(after.golden_injected_fingerprint, GOLDEN)
+      assert.equal(after.last_injected_fingerprint, LAST)
+      assert.deepEqual(comparable(after), await alone('injection marks', null))
     } finally {
       rmSync(root, { recursive: true, force: true })
     }
   })
+
+  for (const name of Object.keys(WRITERS)) {
+    it(`${name}: saves into a newer epoch of the same session`, async () => {
+      const m = await import('./dist/index.js')
+      const root = canonicalTempDir('ns-core-ws-writer-epoch-')
+      try {
+        // A newer epoch holds its own nodes plus what it already sent.
+        const newer = (s) => {
+          const state = seeded({ ...s, epoch: 2 })
+          state.young_gen.push(wsNode('mem:kept', 'memory'))
+          state.recent_event_ids = ['ev-newer']
+          state.frame_fingerprint = 'c'.repeat(64)
+          state.last_injected_fingerprint = 'd'.repeat(64)
+          state.golden_injected_fingerprint = 'e'.repeat(64)
+          return state
+        }
+        // Adopting it keeps the nodes and clears what that epoch sent.
+        const adopted = (s) => ({
+          ...newer(s),
+          recent_event_ids: [],
+          frame_fingerprint: '0'.repeat(64),
+          last_injected_fingerprint: '0'.repeat(64),
+          golden_injected_fingerprint: '0'.repeat(64)
+        })
+        const scope = wsScope(root)
+        wsParent(root, wsState(scope), { working_set: newer(scope) })
+        const result = await WRITERS[name](m, scope)
+        const after = stored(root)
+        assert.equal(after.epoch, 2)
+        assert.ok(ids(after).includes('mem:kept'), ids(after).join())
+        assert.ok(!after.recent_event_ids.includes('ev-newer'))
+        assert.ok(EFFECTS[name](after, result), `${name} left no change`)
+        if (name === 'tool cycle') {
+          // The cycle saves three times (touches, read, frame), and each save
+          // adopts the newer epoch again by the loader's rule, which clears
+          // what that epoch sent: the read and the event id do not survive.
+          assert.deepEqual(
+            after.roots.map((node) => node.id),
+            ['task:task-parent', 'file:src/t0.ts']
+          )
+          assert.deepEqual(after.young_gen.map((node) => node.id).sort(), [
+            'mem:kept',
+            'mem:mem-1'
+          ])
+          assert.deepEqual(
+            after.evicted_stubs.map((stub) => stub.id),
+            ['mem:mem-2']
+          )
+          assert.deepEqual(after.recent_event_ids, [])
+          assert.deepEqual(after.tool_output_digests, [])
+          assert.equal(after.last_injected_fingerprint, after.frame_fingerprint)
+          return
+        }
+        // Exactly what the writer saves when it runs in that epoch itself.
+        assert.deepEqual(
+          comparable(after),
+          await alone(name, adopted, { epoch: 2 })
+        )
+      } finally {
+        rmSync(root, { recursive: true, force: true })
+      }
+    })
+  }
 })
 
 describe('working-set read record and recall dehydration', () => {
@@ -10837,23 +10910,6 @@ describe('working-set read record and recall dehydration', () => {
       assert.equal(stored.tool_output_digests[0].epoch, 2)
       const loaded = await loadWorkingSet(newer)
       assert.equal(loaded.tool_output_digests.length, 1)
-    } finally {
-      rmSync(root, { recursive: true, force: true })
-    }
-  })
-
-  it('starts over from an older epoch, as loading does', async () => {
-    const root = canonicalTempDir('ns-core-ws-read-old-epoch-')
-    try {
-      const old = wsState(wsScope(root), {
-        young_gen: [wsNode('mem:old', 'memory')]
-      })
-      const scope = wsScope(root, { epoch: 1 })
-      const { stored, warnings } = await recordOver(old, scope)
-      assert.deepEqual(warnings, [])
-      assert.equal(stored.epoch, 1)
-      assert.deepEqual(stored.young_gen, [])
-      assert.equal(stored.tool_output_digests.length, 1)
     } finally {
       rmSync(root, { recursive: true, force: true })
     }

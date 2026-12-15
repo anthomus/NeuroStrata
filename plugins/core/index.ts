@@ -5470,10 +5470,10 @@ function wsRecallStub(
   state: WorkingSetState,
   block: string,
   memoryIds: string[]
-): { text: string; changed: boolean } {
+): { text: string; changed: boolean; stateChanged: boolean } {
   const normalized = wsNormalizedText(block)
   const ids = wsGoverningIds(memoryIds)
-  if (ids === null) return { text: block, changed: false }
+  if (ids === null) return { text: block, changed: false, stateChanged: false }
   const resident = new Set(
     [...state.roots, ...state.young_gen, ...state.evicted_stubs].map(
       (node) => node.id
@@ -5487,9 +5487,15 @@ function wsRecallStub(
   // A recall block is never cut for size: prefetchMemoriesForFile already
   // sends each memory whole or as a pointer. It turns into pointers only when
   // it repeats what the working set already holds.
-  if (!allResident && !duplicateText) return { text: block, changed: false }
+  if (!allResident && !duplicateText)
+    return { text: block, changed: false, stateChanged: false }
   const pointers: string[] = []
   const additions: WorkingSetStub[] = []
+  // A memory held as a root or young node already records the send; a stub
+  // with its id beside it would not validate, so only the pointer is used.
+  const live = new Set(
+    [...state.roots, ...state.young_gen].map((node) => node.id)
+  )
   if (ids.length > 0) {
     for (const id of ids) {
       const node: WorkingSetNode = {
@@ -5506,7 +5512,7 @@ function wsRecallStub(
       const stub = wsMakeStub(node)
       if (stub === null) continue
       pointers.push(stub.pointer)
-      additions.push(stub)
+      if (!live.has(stub.id)) additions.push(stub)
     }
   } else {
     const sha = wsSha(normalized)
@@ -5522,13 +5528,18 @@ function wsRecallStub(
     pointers.push(pointer)
     additions.push(stub)
   }
-  if (pointers.length === 0) return { text: block, changed: false }
+  if (pointers.length === 0)
+    return { text: block, changed: false, stateChanged: false }
   for (const stub of additions)
     state.evicted_stubs = [
       ...state.evicted_stubs.filter((entry) => entry.id !== stub.id),
       stub
     ]
-  return { text: [...pointers, ''].join('\n'), changed: true }
+  return {
+    text: [...pointers, ''].join('\n'),
+    changed: true,
+    stateChanged: additions.length > 0
+  }
 }
 
 function wsHeaderValue(value: unknown, maxBytes: number): string {
@@ -9190,9 +9201,11 @@ export async function dehydrateWorkingSetRecall(
     if (active === null) return block
     const { result } = updateWorkingSetNow(active, (state) => {
       const stub = wsRecallStub(state, block, wsRecallMemoryIds(block))
-      return stub.changed
-        ? { state: sweepWorkingSet(state), result: stub.text }
-        : { state: null, result: block }
+      if (!stub.changed) return { state: null, result: block }
+      return {
+        state: stub.stateChanged ? sweepWorkingSet(state) : null,
+        result: stub.text
+      }
     })
     return result
   } catch {
