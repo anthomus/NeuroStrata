@@ -9759,7 +9759,7 @@ async fn task_list_with_warnings(
     };
     let prompt_injection_left_out = args.get("include_prompt_injection").is_none();
     let include_prompt_injection =
-        include_prompt_injection || older_plugin_call(prompt_injection_left_out, status_filter);
+        include_prompt_injection || older_plugin_call(prompt_injection_left_out, status_filter) || args.get("include_prompt_injection") == Some(&json!(false));
 
     // Task rows only: the listing and the blocker statuses both read tasks and
     // nothing else, and listing the whole namespace grew the daemon ~100 MB per
