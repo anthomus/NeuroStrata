@@ -144,8 +144,9 @@ line refers only to body rows.
 
 `Resume` keeps the context and its delivered set. It revives only the
 reporting principal's main and subagent scopes. If a client sends its principal
-header on only one route, the other route stays ended after an `end` and safely
-receives its delivered memories again until that route also reports `resume`.
+header on only one route, the other route stays ended after an `end` and resends
+its file-touch memories until a `Startup`, `Clear` or `Compact` reaches it from
+either route, or until that route reports `resume` itself.
 `Startup`, `Clear`, `Compact` and `End` reach the same scopes, among those the
 ledger already holds for that namespace and session id: a named report also
 reaches the base principal, and a base report (no header, or a header naming
@@ -162,6 +163,19 @@ and request bookkeeping. `Resume` keeps that advanced epoch. A reply leased
 before `End` is therefore stale after `End` -> `Resume`: the snapshot replans
 without a scope, re-sends its rows, and records nothing, while file-touch
 suppression follows the preserved set once `Resume` revives the scope.
+
+While a scope is ended, a file touch gets no epoch (`open_touch`): it leaves
+nothing out and records nothing, so a later process that passes the ended
+session's id cannot add to the set a `Resume` keeps. The ended mark lives only
+on a scope the ledger holds, so a `Resume` keeps the set only of a scope that
+is reported or ended. A set that file touches alone built, as after eviction,
+idle expiry, a restart or a missed `End`, starts over with a new epoch, which
+also makes any touch leased before it stale. Every path checks its epoch after
+planning, and a stale reply leaves nothing out and records nothing: the
+snapshot, task create, claim and get, and file touch, which reads what the
+session holds once, after all its lookups. Give-backs and settles are applied
+before `open_reply` checks whether the session is reported, so one sent while
+the session is ended still reaches the set a `Resume` keeps.
 
 ## 4. Testing
 

@@ -9642,15 +9642,20 @@ pub async fn task_get_with_delivery(
     let mut reply = json!({ "id": id, "namespace": namespace, "task": summary, "claim": lease });
     add_task_decisions(&mut reply, &store, &namespace, &id).await;
     add_related_rulings(&mut reply, &store, &namespace, &id).await;
-    // Recheck after awaits: a clear/compact during them must not record into a stale epoch.
-    let stale_epoch = reply_scope
-        .as_ref()
-        .is_some_and(|rc| delivered.epoch(&rc.scope) != rc.epoch);
     let _turn = delivered.reply_turn();
+    let full = reply.clone();
     let keys = reply_scope
         .as_ref()
         .map(|rc| leave_out_delivered_rulings(&mut reply, delivered, &rc.scope));
-    let reply = encode(&reply);
+    #[cfg(test)]
+    run_task_delivery_after_plan_hook(delivered);
+    // Checked after planning, as a claim and a snapshot do: a clear, compact
+    // or end during the awaits or the planning makes the epoch stale, and a
+    // stale reply leaves nothing out and records nothing.
+    let stale_epoch = reply_scope
+        .as_ref()
+        .is_some_and(|rc| delivered.epoch(&rc.scope) != rc.epoch);
+    let reply = encode(if stale_epoch { &full } else { &reply });
     if !stale_epoch {
         if let Some((rc, keys)) = reply_scope.zip(keys) {
             delivered.record(
@@ -21401,6 +21406,45 @@ exit 0
     }
 
     const SLOW_CI_RULING: &str = "Owner: go upstream without waiting for fork CI; builds are slow";
+
+    /// An end that lands after `task_get` planned its rulings makes the reply
+    /// stale: it sends every ruling and records nothing.
+    #[tokio::test]
+    async fn task_get_sends_every_ruling_when_an_end_lands_after_planning() {
+        use crate::context::delivered::{DeliveredLedger, EpochStart, SessionScope};
+        let store = store_with_namespace("MyProj").await;
+        let label = json!({ "labels": ["y"] });
+        let a = create_related_task(&store, "task a", label.clone()).await;
+        let b = create_related_task(&store, "task b", label).await;
+        add_dated_note(&store, &a, SLOW_CI_RULING, 1).await;
+        let ledger = DeliveredLedger::default();
+        let scope = SessionScope::new("MyProj", "s1", None);
+        ledger.begin_session_epoch(&scope, EpochStart::Startup);
+        let read = || {
+            let (store, ledger) = (store.clone(), ledger.clone());
+            let args = json!({ "id": b, "namespace": "MyProj", "session_id": "s1" });
+            async move {
+                let reply = task_get_with_delivery(args, store, &ledger).await;
+                serde_json::from_str::<Value>(&reply).expect(&reply)
+            }
+        };
+        assert_eq!(ruling_notes(&read().await), [SLOW_CI_RULING]);
+
+        let (hook_ledger, hook_scope) = (ledger.clone(), scope.clone());
+        set_task_delivery_after_plan_hook(&ledger, move || {
+            hook_ledger.end_session(&hook_scope);
+            hook_ledger.begin_session_epoch(&hook_scope, EpochStart::Resume);
+        });
+        let stale = read().await;
+        assert_eq!(ruling_notes(&stale), [SLOW_CI_RULING], "{stale}");
+        assert!(stale.get("related_rulings_already_delivered").is_none());
+
+        let after = read().await;
+        assert!(
+            ruling_notes(&after).is_empty(),
+            "the resumed context keeps what it held: {after}"
+        );
+    }
 
     /// A session reads a related ruling once; a call without a session or a
     /// stateless one, a subagent and the context after a compact get it whole.

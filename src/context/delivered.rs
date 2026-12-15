@@ -474,6 +474,20 @@ impl DeliveredLedger {
         for s in inner.session_scopes(scope, emptied) {
             inner.begin(&s, start);
         }
+        // A resume keeps the set only of a session the ledger saw reported
+        // and still holds: reported, or ended by an end it heard. A set only
+        // file touches built, as after eviction, idle expiry, a restart or
+        // an end the ledger missed, may hold what another process received,
+        // so the resumed context starts over and gets it again.
+        if start == EpochStart::Resume
+            && inner
+                .scopes
+                .get(scope)
+                .is_some_and(|s| s.epoch != 0 && !s.reported && !s.ended)
+        {
+            let fresh = inner.next_epoch();
+            inner.touch(scope).reset(fresh);
+        }
         let epoch = inner.begin(scope, start);
         let state = inner.touch(scope);
         state.ended = false;
@@ -539,15 +553,9 @@ impl DeliveredLedger {
             return Ok(None);
         }
         let scope = SessionScope::new(namespace, &session, None);
-        // One lock for both: a clear between the check and the epoch would
-        // hand this reply the new context's epoch. (#758)
-        let epoch = {
-            let mut inner = self.lock();
-            if !inner.scopes.get(&scope).is_some_and(|s| s.reported) {
-                return Ok(None);
-            }
-            inner.begin(&scope, EpochStart::Resume)
-        };
+        // Give-backs and settles first, whether or not the session is
+        // reported: one sent while the session is ended must still reach the
+        // set a later resume keeps.
         match args.get("forget_request") {
             Some(serde_json::Value::String(r)) if !r.is_empty() => self.forget_request(&scope, r),
             Some(serde_json::Value::Array(rs)) => {
@@ -566,12 +574,34 @@ impl DeliveredLedger {
                 self.settle(&scope, r);
             }
         }
+        // One lock for both: a clear between the check and the epoch would
+        // hand this reply the new context's epoch. (#758)
+        let epoch = {
+            let mut inner = self.lock();
+            if !inner.scopes.get(&scope).is_some_and(|s| s.reported) {
+                return Ok(None);
+            }
+            inner.begin(&scope, EpochStart::Resume)
+        };
         Ok(Some(ReplyContext {
             scope,
             epoch,
             request,
             pending,
         }))
+    }
+
+    /// The epoch a file touch plans in, or `None` while the session is
+    /// ended: such a touch leaves nothing out and records nothing, so a
+    /// later process that passes the ended session's id cannot add to the
+    /// set its resume keeps. Otherwise the epoch is kept, or a session's
+    /// first one opened.
+    pub fn open_touch(&self, scope: &SessionScope) -> Option<u64> {
+        let mut inner = self.lock();
+        if inner.scopes.get(scope).is_some_and(|s| s.ended) {
+            return None;
+        }
+        Some(inner.begin(scope, EpochStart::Resume))
     }
 
     pub fn epoch(&self, scope: &SessionScope) -> u64 {
@@ -691,6 +721,60 @@ mod tests {
 
     fn keys(k: &str) -> Vec<String> {
         vec![k.to_string()]
+    }
+
+    /// An ended session plans no file touch: a later process that passes its
+    /// id gets everything and adds nothing to the set a resume keeps.
+    #[test]
+    fn an_ended_session_gets_no_touch_epoch_until_a_report_revives_it() {
+        let (l, s) = (DeliveredLedger::new(8), scope("s1", None));
+        l.begin_session_epoch(&s, EpochStart::Startup);
+        assert!(l.open_touch(&s).is_some(), "a live session plans");
+        l.end_session(&s);
+        assert_eq!(l.open_touch(&s), None, "an ended session plans nothing");
+        l.begin_session_epoch(&s, EpochStart::Resume);
+        assert!(l.open_touch(&s).is_some(), "a resume revives it");
+    }
+
+    /// A resume keeps only a set the ledger saw reported: one built by file
+    /// touches alone, as after eviction, a restart or a missed end, may
+    /// hold what another process received.
+    #[test]
+    fn a_resume_starts_over_on_a_set_only_touches_built() {
+        let (l, s) = (DeliveredLedger::new(8), scope("s1", None));
+        let epoch = l.open_touch(&s).expect("a first touch opens an epoch");
+        l.record(&s, Some(epoch), None, false, &keys("m1#a"));
+        assert!(l.is_delivered(&s, "m1#a"));
+        l.begin_session_epoch(&s, EpochStart::Resume);
+        assert!(
+            !l.is_delivered(&s, "m1#a"),
+            "the resumed context gets it again"
+        );
+        assert!(l.epoch(&s) > epoch, "a touch leased before records nothing");
+
+        let reported = scope("s2", None);
+        l.begin_session_epoch(&reported, EpochStart::Startup);
+        l.mark_delivered(&reported, &keys("m1#a"));
+        l.end_session(&reported);
+        l.begin_session_epoch(&reported, EpochStart::Resume);
+        assert!(
+            l.is_delivered(&reported, "m1#a"),
+            "an ended session keeps it"
+        );
+    }
+
+    /// A give-back sent while the session is ended still reaches the set
+    /// a later resume keeps.
+    #[test]
+    fn a_give_back_while_ended_is_applied() {
+        let (l, s) = (DeliveredLedger::new(8), scope("s1", None));
+        let epoch = l.begin_session_epoch(&s, EpochStart::Startup);
+        l.record(&s, Some(epoch), Some("r1"), false, &keys("m1#a"));
+        l.end_session(&s);
+        let args = serde_json::json!({"session_id": "s1", "forget_request": "r1"});
+        assert!(l.open_reply(&args, "ns").unwrap().is_none(), "ended");
+        l.begin_session_epoch(&s, EpochStart::Resume);
+        assert!(!l.is_delivered(&s, "m1#a"), "r1 was given back");
     }
 
     #[test]
@@ -878,6 +962,8 @@ mod tests {
         let l = DeliveredLedger::new(8);
         let of = |who: &str, agent: Option<&str>| as_principal(who, || scope("s1", agent));
         let all = ["admin", "alice", "bob"].map(|who| [of(who, None), of(who, Some("a1"))]);
+        // Reported, so a resume keeps the set rather than starting over.
+        l.begin_session_epoch(&of("admin", None), EpochStart::Startup);
         for s in all.iter().flatten() {
             l.begin_epoch(s, EpochStart::Resume);
             l.mark_delivered(s, &keys("m1#a"));
@@ -1064,7 +1150,8 @@ mod tests {
         }
         let lease = open(serde_json::json!({"session_id": " s1 "})).unwrap();
         assert_eq!(&lease.scope, &scope("s1", None));
-        assert_eq!(lease.epoch, 1);
+        // The resume found a set only a touch built, so it opened a new epoch.
+        assert_eq!(lease.epoch, 2);
         // A clear keeps the report; an evicted scope loses it.
         l.begin_epoch(&lease.scope, EpochStart::Clear);
         assert!(open(serde_json::json!({"session_id": "s1"})).is_some());

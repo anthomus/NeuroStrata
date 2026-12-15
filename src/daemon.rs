@@ -5790,6 +5790,44 @@ mod tests {
         }
     }
 
+    /// A touch while the session is ended sends everything and records
+    /// nothing, so the resumed context still gets what it never received.
+    #[tokio::test]
+    async fn a_touch_while_ended_records_nothing_for_the_resume() {
+        let routes = LedgerRoutes::new("ledger-touch-while-ended").await;
+        routes.report(None, "startup").await;
+        routes.end(None).await;
+        assert_eq!(routes.touch(None).await, ["rule:a"], "ended: sent");
+        routes.report(None, "resume").await;
+        assert_eq!(
+            routes.touch(None).await,
+            ["rule:a"],
+            "the touch while ended recorded nothing"
+        );
+        assert!(routes.touch(None).await.is_empty(), "now it holds it");
+    }
+
+    /// An end and resume that land while a touch looks its files up make
+    /// it stale: it leaves nothing out and records nothing.
+    #[tokio::test]
+    async fn a_touch_that_goes_stale_leaves_nothing_out() {
+        let routes = LedgerRoutes::new("ledger-stale-touch").await;
+        routes.report(None, "startup").await;
+        assert_eq!(routes.touch(None).await, ["rule:a"], "first touch");
+        let ledger = routes.state.delivered.clone();
+        let hook_ledger = ledger.clone();
+        crate::task::set_task_delivery_after_plan_hook(&ledger, move || {
+            let scope = crate::context::delivered::SessionScope::new("ns", "s1", None);
+            hook_ledger.end_session(&scope);
+            hook_ledger.begin_session_epoch(&scope, crate::context::delivered::EpochStart::Resume);
+        });
+        assert_eq!(routes.touch(None).await, ["rule:a"], "stale: sent whole");
+        assert!(
+            routes.touch(None).await.is_empty(),
+            "the resumed context keeps what it held"
+        );
+    }
+
     /// A file touch trims its session id as lifecycle reports do, so a
     /// padded id still reaches the session a clear resets.
     #[tokio::test]

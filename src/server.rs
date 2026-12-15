@@ -3351,7 +3351,7 @@ async fn file_touch_plan(
     store: &Arc<dyn VectorStore>,
     delivered: &crate::context::delivered::DeliveredLedger,
 ) -> String {
-    use crate::context::delivered::{delivery_key, EpochStart, SessionScope};
+    use crate::context::delivered::{delivery_key, SessionScope};
     use crate::graph_read::memories_for_file::{
         not_shown_entry, split_whole_within, DEFAULT_LIMIT, DEFAULT_MEMORY_TYPES,
     };
@@ -3423,8 +3423,9 @@ async fn file_touch_plan(
         }
         // A new epoch begins with the session's lifecycle report
         // (POST /session/event); here the epoch is kept, or a session's
-        // first one opened.
-        epoch = Some(delivered.begin_epoch(scope, EpochStart::Resume));
+        // first one opened. An ended session gets none: its touch leaves
+        // nothing out and records nothing until a report revives it.
+        epoch = delivered.open_touch(scope);
     }
     let mut paths: Vec<&str> = Vec::new();
     for path in arguments
@@ -3508,15 +3509,6 @@ async fn file_touch_plan(
                     let mut row = presented_memory_value(hit);
                     let key =
                         delivery_key(&hit.id, row["content"].as_str().unwrap_or(&hit.content));
-                    if scope
-                        .as_ref()
-                        .is_some_and(|scope| delivered.suppresses_delivery(scope, &key))
-                    {
-                        if !already_delivered.contains(&hit.id) {
-                            already_delivered.push(hit.id.clone());
-                        }
-                        continue;
-                    }
                     row["delivery_key"] = serde_json::json!(key);
                     rows.push(row);
                 }
@@ -3526,6 +3518,31 @@ async fn file_touch_plan(
         }
         files.push(entry);
         per_file.push(rows);
+    }
+    #[cfg(test)]
+    crate::task::run_task_delivery_after_plan_hook(delivered);
+    // What the session holds is read once, after every lookup: a lifecycle
+    // report during them made the epoch stale, and a stale touch leaves
+    // nothing out and records nothing, as a stale snapshot does.
+    if let (Some(scope), Some(e)) = (&scope, epoch) {
+        if delivered.epoch(scope) != e {
+            epoch = None;
+        }
+    }
+    if let (Some(scope), Some(_)) = (&scope, epoch) {
+        for rows in &mut per_file {
+            rows.retain(|row| {
+                let key = row["delivery_key"].as_str().unwrap_or_default();
+                if !delivered.suppresses_delivery(scope, key) {
+                    return true;
+                }
+                let id = row["id"].as_str().unwrap_or_default();
+                if !already_delivered.iter().any(|a| a == id) {
+                    already_delivered.push(id.to_string());
+                }
+                false
+            });
+        }
     }
     // Every file's first memory, then every file's second; a memory that
     // governs two touched files is dealt once, for the first.
