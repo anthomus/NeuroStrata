@@ -7789,14 +7789,20 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-/// The `coordination` part of the config file, read anew on each call. A
-/// missing or unreadable file gives the defaults.
-pub(crate) fn coordination() -> crate::config::CoordinationConfig {
+/// The config file the `coordination` switches are read from.
+pub(crate) fn coordination_file() -> Option<std::path::PathBuf> {
     #[cfg(test)]
     let path = CLAIM_LIMIT_CONFIG.with(|path| path.borrow().clone());
     #[cfg(not(test))]
     let path = crate::config::Config::default_path().ok();
-    path.and_then(|path| crate::config::Config::load_from(&path).ok())
+    path
+}
+
+/// The `coordination` part of the config file, read anew on each call. A
+/// missing or unreadable file gives the defaults.
+pub(crate) fn coordination() -> crate::config::CoordinationConfig {
+    coordination_file()
+        .and_then(|path| crate::config::Config::load_from(&path).ok())
         .map(|config| config.coordination)
         .unwrap_or_default()
 }
@@ -13126,7 +13132,8 @@ When only the user can decide, put the question on the task:
 without the answer, also set status 'blocked' with a note that says where you
 stopped. When the answer comes, record it as a note, clear the question with an
 empty `needs_user`, and reopen the task if it was blocked. The task board is for
-the user: do not read it, use `neurostrata_task_list`.
+the user: call `neurostrata_task_board` only when the user asks to see it; for
+your own work use `neurostrata_task_list`.
 
 Never use TodoWrite, TaskCreate, `bd`, or markdown TODO lists: tasks live in
 NeuroStrata, not in the repo.
@@ -15717,7 +15724,7 @@ pub async fn import_beads(
 // ── tests ──────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::events::{RecursionToken, ThalamicBus, ThalamicPulse};
     use crate::store::LadybugStore;
@@ -38808,7 +38815,7 @@ exit 0
     }
 
     /// A session claims only within the task tree it is working on.
-    pub(in crate::task) mod one_tree_per_session {
+    pub(crate) mod one_tree_per_session {
         use super::*;
 
         async fn task(store: &Arc<dyn VectorStore>, title: &str, extra: Value) -> String {
@@ -38851,10 +38858,10 @@ exit 0
 
         /// Writes the daemon's config file for this test. The limit is on
         /// again when the guard is dropped.
-        pub(in crate::task) struct LimitConfig(tempfile::TempDir);
+        pub(crate) struct LimitConfig(tempfile::TempDir);
 
         impl LimitConfig {
-            pub(in crate::task) fn new(config: &str) -> Self {
+            pub(crate) fn new(config: &str) -> Self {
                 let dir = tempfile::tempdir().unwrap();
                 CLAIM_LIMIT_CONFIG
                     .with(|path| *path.borrow_mut() = Some(dir.path().join("config.json")));

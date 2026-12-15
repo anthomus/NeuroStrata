@@ -169,6 +169,24 @@ pub(crate) fn resolve_request_principal(client_requested_principal: Option<&str>
     )
 }
 
+/// The board tool's entry in tools/list. Agents read the description: the
+/// board is the user's view, and their own work goes through
+/// neurostrata_task_list.
+fn task_board_tool() -> Value {
+    serde_json::json!({
+        "name": "neurostrata_task_board",
+        "description": "The task board is for the user. Call this only when the user asks to see the board; for your own work use neurostrata_task_list. Brings the project's board page up to date and returns {namespace, path, no_page}: path is the page to open, or null with no_page saying why. text: true adds the board as text.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "namespace": { "type": "string", "description": "The exact project name." },
+                "text": { "type": "boolean", "description": "Also return the board as text. Defaults to false." }
+            },
+            "required": ["namespace"]
+        }
+    })
+}
+
 pub async fn process_mcp_request_with_watch(
     request: JsonRpcRequest,
     emb: Arc<dyn Embedder>,
@@ -188,10 +206,13 @@ pub async fn process_mcp_request_with_watch(
         bus,
         watch,
         delivered,
+        None,
     )
     .await
 }
 
+/// The daemon's entry: `board` is its writer of the task boards.
+#[allow(clippy::too_many_arguments)]
 pub async fn process_mcp_request_with_watch_and_principal(
     request: JsonRpcRequest,
     emb: Arc<dyn Embedder>,
@@ -201,6 +222,7 @@ pub async fn process_mcp_request_with_watch_and_principal(
     bus: Arc<crate::events::ThalamicBus>,
     watch: Option<Arc<crate::ingest_watch::IngestWatchService>>,
     delivered: crate::context::delivered::DeliveredLedger,
+    board: Option<Arc<crate::task::board_file::BoardWriter>>,
     authenticated_principal: String,
 ) -> Value {
     REQUEST_AUTHENTICATED_PRINCIPAL
@@ -214,6 +236,7 @@ pub async fn process_mcp_request_with_watch_and_principal(
                 bus,
                 watch,
                 delivered,
+                board,
             )
             .await
         })
@@ -241,10 +264,14 @@ pub async fn process_mcp_request(
         None,
         // No daemon behind this wrapper, so nothing outlives the call.
         crate::context::delivered::DeliveredLedger::default(),
+        None,
     )
     .await
 }
 
+/// `board` writes the task boards; without one the board tool replies with
+/// no page.
+#[allow(clippy::too_many_arguments)]
 async fn _with_watch(
     request: JsonRpcRequest,
     emb: Arc<dyn Embedder>,
@@ -254,6 +281,7 @@ async fn _with_watch(
     bus: Arc<crate::events::ThalamicBus>,
     watch: Option<Arc<crate::ingest_watch::IngestWatchService>>,
     delivered: crate::context::delivered::DeliveredLedger,
+    board: Option<Arc<crate::task::board_file::BoardWriter>>,
 ) -> Value {
     let id = request.id.clone();
     // Echo the negotiated JSON-RPC version so a malformed envelope is visible
@@ -1690,6 +1718,15 @@ async fn _with_watch(
             // different shapes of the same promise.
             if let Some(tools) = result.get_mut("tools").and_then(|t| t.as_array_mut()) {
                 tools.extend(crate::synaptic_mesh::synaptic_mesh_tool_definitions());
+                // Listed only while the switch is on, read on each list as the
+                // board loop reads it, so turning it off needs no restart.
+                if crate::task::coordination().task_board {
+                    let at = tools
+                        .iter()
+                        .position(|t| t["name"] == "neurostrata_task_list")
+                        .map_or(tools.len(), |i| i + 1);
+                    tools.insert(at, task_board_tool());
+                }
             }
             // Append vocabulary summaries to tool descriptions from the shipped schema.
             {
@@ -1966,6 +2003,14 @@ async fn _with_watch(
                         "neurostrata_task_list" => {
                             result_text =
                                 crate::task::handle_task_list(arguments, store.clone()).await;
+                        }
+                        "neurostrata_task_board" => {
+                            result_text = crate::task::board_file::handle_task_board(
+                                arguments,
+                                store.clone(),
+                                board.as_deref(),
+                            )
+                            .await;
                         }
                         "neurostrata_task_complete" => {
                             match crate::task::handle_task_complete(
@@ -27083,6 +27128,8 @@ mod tests {
                 "neurostrata_task_update",
                 "neurostrata_task_get",
                 "neurostrata_task_list",
+                // Listed while `coordination.task_board` is on, the default.
+                "neurostrata_task_board",
                 "neurostrata_task_complete",
                 "neurostrata_task_validate",
                 "neurostrata_domain_registry",
@@ -31110,6 +31157,7 @@ mod tests {
             bus,
             None,
             crate::context::delivered::DeliveredLedger::default(),
+            None,
             principal.to_string(),
         )
         .await

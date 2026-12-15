@@ -1614,7 +1614,7 @@ pub(crate) async fn start_daemon_on(
     // The memory time series stops on the same signal (see procmem).
     crate::procmem::mark_daemon_process();
     let memory_sampler = crate::procmem::spawn_sampler(periodic_stopped.clone());
-    // Keeps the task boards current, with the writer the `task_board` op uses.
+    // Keeps the task boards current, with the writer neurostrata_task_board uses.
     let task_changes = crate::traits::VectorStore::as_any(vector_store.as_ref())
         .downcast_ref::<crate::store::LadybugStore>()
         .map(|store| store.task_changes());
@@ -2112,8 +2112,7 @@ struct ReadReq {
 
 /// Read-only CLI proxy (guinea-pig BUG-8): `list` and `namespaces` run while
 /// the daemon holds the store, through this route, without a second engine ever
-/// opening the database. (`doctor` uses /health and /cli/read.) `task_board`
-/// writes no row either, but it brings the project's page up to date.
+/// opening the database. (`doctor` uses /health and /cli/read.)
 async fn handle_cli_read(
     State(state): State<AppState>,
     Json(req): Json<ReadReq>,
@@ -2156,35 +2155,11 @@ async fn handle_cli_read(
                 .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
             serde_json::json!({ "namespace": ns, "project_root": root })
         }
-        "task_board" => {
-            let requested = req.namespace.as_deref().unwrap_or_default();
-            namespace_refusal(requested)?;
-            let ns = crate::server::resolve_namespace(&state.vector_store, requested).await;
-            let (page, text) = crate::task::board_file::page_and_text(
-                state.board.as_deref(),
-                &state.vector_store,
-                &ns,
-            )
-            .await
-            .map_err(|e| {
-                (
-                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("{e:#}"),
-                )
-            })?;
-            let (path, no_page) = match page {
-                Ok(path) => (Some(path.to_string_lossy().into_owned()), None),
-                Err(why) => (None, Some(why)),
-            };
-            serde_json::json!({
-                "namespace": ns, "path": path, "no_page": no_page, "text": text
-            })
-        }
         other => {
             return Err((
                 axum::http::StatusCode::BAD_REQUEST,
                 format!(
-                    "unknown read op '{}': expected 'namespaces', 'list', 'project_root' or 'task_board'",
+                    "unknown read op '{}': expected 'namespaces', 'list' or 'project_root'",
                     other
                 ),
             ))
@@ -2616,6 +2591,7 @@ async fn handle_mcp(
             state.bus.clone(),
             Some(state.watch.clone()),
             state.delivered.clone(),
+            state.board.clone(),
             principal,
         )
         .await;
@@ -6435,10 +6411,6 @@ mod tests {
                     serde_json::json!({ "op": "project_root", "namespace": raw }),
                 ),
                 (
-                    "/cli/read",
-                    serde_json::json!({ "op": "task_board", "namespace": raw }),
-                ),
-                (
                     "/delete",
                     serde_json::json!({ "namespace": raw, "id": "m1" }),
                 ),
@@ -6611,13 +6583,9 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn cli_read_returns_the_board() {
-        use crate::task::board_file::{file_name, BoardWriter};
-        use tower::ServiceExt;
-
-        let root = tempfile::tempdir().unwrap();
-        let boards = root.path().join("boards");
+    /// A state whose store holds one open task, "Example title", in
+    /// `Example-Project`.
+    async fn state_with_one_task(root: &Path) -> AppState {
         let mock = Arc::new(crate::guard::testkit::MockStore::new());
         let payload = MemoryPayload {
             content: "Example title".to_string(),
@@ -6631,7 +6599,45 @@ mod tests {
         mock.upsert("Example-Project", "A", vec![0.0], payload)
             .await
             .unwrap();
-        let mut state = state_with_store(root.path(), vec![], mock).await;
+        state_with_store(root, vec![], mock).await
+    }
+
+    /// One JSON-RPC request through the daemon's /mcp handler.
+    async fn mcp_through_the_daemon(
+        state: &AppState,
+        method: &str,
+        params: serde_json::Value,
+    ) -> serde_json::Value {
+        let request = serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": method, "params": params,
+        });
+        let response = handle_mcp(
+            State(state.clone()),
+            axum::http::HeaderMap::new(),
+            Json(request),
+        )
+        .await;
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        serde_json::from_str(&response_body(response).await).unwrap()
+    }
+
+    async fn call_the_board_tool(state: &AppState, arguments: serde_json::Value) -> String {
+        let params =
+            serde_json::json!({ "name": "neurostrata_task_board", "arguments": arguments });
+        let reply = mcp_through_the_daemon(state, "tools/call", params).await;
+        reply["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_else(|| panic!("no text in {reply}"))
+            .to_string()
+    }
+
+    #[tokio::test]
+    async fn the_board_tool_returns_the_board() {
+        use crate::task::board_file::{file_name, BoardWriter};
+
+        let root = tempfile::tempdir().unwrap();
+        let boards = root.path().join("boards");
+        let mut state = state_with_one_task(root.path()).await;
         let page = boards.join(file_name("Example-Project"));
         // The last one is a daemon without a folder for the boards.
         for (requested, writer, path) in [
@@ -6648,27 +6654,81 @@ mod tests {
             ("Example-Project", None, None),
         ] {
             state.board = writer;
-            let response = namespace_test_app(state.clone())
-                .oneshot(json_post(
-                    "/cli/read",
-                    &serde_json::json!({ "op": "task_board", "namespace": requested }),
-                ))
-                .await
-                .unwrap();
-            assert_eq!(response.status(), axum::http::StatusCode::OK);
-            let reply: serde_json::Value =
-                serde_json::from_str(&response_body(response).await).unwrap();
-            assert_eq!(reply["namespace"], "Example-Project");
-            assert_eq!(reply["path"], serde_json::json!(path));
-            let no_page = path.is_none().then_some("no_folder");
-            assert_eq!(reply["no_page"], serde_json::json!(no_page));
-            let text = reply["text"].as_str().unwrap();
-            assert!(text.contains("Example title"), "{text}");
+            for as_text in [false, true] {
+                let arguments = serde_json::json!({ "namespace": requested, "text": as_text });
+                let reply = call_the_board_tool(&state, arguments).await;
+                let reply: serde_json::Value =
+                    serde_json::from_str(&reply).unwrap_or_else(|_| panic!("not a board: {reply}"));
+                assert_eq!(reply["namespace"], "Example-Project");
+                assert_eq!(reply["path"], serde_json::json!(path));
+                let no_page = path.is_none().then_some("no_folder");
+                assert_eq!(reply["no_page"], serde_json::json!(no_page));
+                if as_text {
+                    let text = reply["text"].as_str().unwrap();
+                    assert!(text.contains("Example title"), "{text}");
+                } else {
+                    assert!(reply.get("text").is_none(), "text only when asked: {reply}");
+                }
+            }
         }
         let html = std::fs::read_to_string(&page).unwrap();
         assert!(html.contains("Example title"), "{html}");
         let pages = std::fs::read_dir(&boards).unwrap().count();
         assert_eq!(pages, 2, "one page for both spellings, and `.gitignore`");
+    }
+
+    #[tokio::test]
+    async fn the_board_tool_is_listed_only_while_the_switch_is_on() {
+        use crate::task::tests::one_tree_per_session::LimitConfig;
+
+        let root = tempfile::tempdir().unwrap();
+        let state = state_with_one_task(root.path()).await;
+        let listed = |reply: serde_json::Value| {
+            reply["result"]["tools"]
+                .as_array()
+                .expect("tools/list returns an array")
+                .iter()
+                .any(|tool| tool["name"] == "neurostrata_task_board")
+        };
+        let config = |on: bool| {
+            let switches = serde_json::json!({ "coordination": { "task_board": on } });
+            LimitConfig::new(&switches.to_string())
+        };
+        // Read anew on each list: no restart between the three.
+        for on in [true, false, true] {
+            let _switch = config(on);
+            let reply = mcp_through_the_daemon(&state, "tools/list", serde_json::json!({})).await;
+            assert_eq!(listed(reply), on);
+        }
+        let reply = mcp_through_the_daemon(&state, "tools/list", serde_json::json!({})).await;
+        assert!(listed(reply), "on without a config file");
+    }
+
+    #[tokio::test]
+    async fn a_call_while_the_board_is_off_is_refused() {
+        use crate::task::board_file::BoardWriter;
+        use crate::task::tests::one_tree_per_session::LimitConfig;
+
+        let root = tempfile::tempdir().unwrap();
+        let boards = root.path().join("boards");
+        let mut state = state_with_one_task(root.path()).await;
+        state.board = Some(Arc::new(BoardWriter::new(boards.clone())));
+        let switches = serde_json::json!({ "coordination": { "task_board": false } });
+        let _off = LimitConfig::new(&switches.to_string());
+        let config = crate::task::coordination_file().unwrap();
+        for as_text in [false, true] {
+            let arguments = serde_json::json!({ "namespace": "Example-Project", "text": as_text });
+            let reply = call_the_board_tool(&state, arguments).await;
+            assert_eq!(
+                reply,
+                format!(
+                    "The task board is switched off (`coordination.task_board` in {}).",
+                    config.display()
+                )
+            );
+            assert!(!reply.contains('\n'), "one line: {reply}");
+        }
+        assert!(!boards.exists(), "a refused call writes no page");
     }
 
     #[tokio::test]

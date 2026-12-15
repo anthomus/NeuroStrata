@@ -253,6 +253,65 @@ pub(crate) async fn page_and_text(
     Ok((refreshed.page, text))
 }
 
+/// What a call gets while the board is turned off: one line naming the switch
+/// and the file it is in.
+pub(crate) fn switched_off_line(config: &str) -> String {
+    format!("The task board is switched off (`coordination.task_board` in {config}).")
+}
+
+/// `neurostrata_task_board`: brings the project's page up to date and replies
+/// `{namespace, path, no_page}`, with `text` only when the caller asks for it.
+/// It changes no task. While the switch is off the call is refused with
+/// [`switched_off_line`] and nothing is touched; the daemon's loop removes
+/// the pages.
+pub(crate) async fn handle_task_board(
+    args: serde_json::Value,
+    store: Arc<dyn VectorStore>,
+    writer: Option<&BoardWriter>,
+) -> String {
+    let namespace = match super::required_str(&args, "namespace") {
+        Ok(namespace) => namespace,
+        Err(e) => return e,
+    };
+    if let Err(e) = super::check_namespace(namespace) {
+        return e;
+    }
+    if !super::coordination().task_board {
+        let config = super::coordination_file()
+            .map(|path| path.display().to_string())
+            .unwrap_or_else(|| "the config file".to_string());
+        return switched_off_line(&config);
+    }
+    let as_text = args
+        .get("text")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let namespace = crate::server::resolve_namespace(&store, namespace).await;
+    let (page, text) = match page_and_text(writer, &store, &namespace).await {
+        Ok(read) => read,
+        Err(e) => {
+            let why = format!("{e:#}");
+            // The tasks' own error already says what to check.
+            return if why.starts_with("ERROR") {
+                why
+            } else {
+                format!("ERROR: the task board could not be made: {why}")
+            };
+        }
+    };
+    let (path, no_page) = match page {
+        Ok(path) => (Some(path.to_string_lossy().into_owned()), None),
+        Err(why) => (None, Some(why)),
+    };
+    let mut reply = serde_json::json!({
+        "namespace": namespace, "path": path, "no_page": no_page,
+    });
+    if as_text {
+        reply["text"] = serde_json::json!(text);
+    }
+    super::encode(&reply)
+}
+
 /// How long [`run`] waits.
 pub(crate) struct Pace {
     /// Before it first looks at every project.
