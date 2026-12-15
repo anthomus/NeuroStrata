@@ -481,6 +481,12 @@ impl DeliveredLedger {
         epoch
     }
 
+    /// Tests only: whether `other` is a handle to this same ledger.
+    #[cfg(test)]
+    pub fn same_ledger(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
     /// The session ended: until its next start, compaction or resume report,
     /// [`Self::open_reply`] leaves nothing out for it. A later session that
     /// passes this id by mistake (a handoff note named it) then still gets

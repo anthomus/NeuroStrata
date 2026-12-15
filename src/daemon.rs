@@ -5759,11 +5759,16 @@ mod tests {
 
         /// The ids one file touch of session `s1` sends, over POST /mcp.
         async fn touch(&self, who: Option<&'static str>) -> Vec<String> {
+            self.touch_as(who, "s1").await
+        }
+
+        /// The ids one file touch sends with `session_id` spelled as given.
+        async fn touch_as(&self, who: Option<&'static str>, session_id: &str) -> Vec<String> {
             let call = serde_json::json!({
                 "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
                     "name": "neurostrata_context_plan", "arguments": {
                         "namespace": "ns", "trigger": "file_touch",
-                        "files": ["src/a.rs"], "session_id": "s1"
+                        "files": ["src/a.rs"], "session_id": session_id
                     }
                 }
             });
@@ -5783,6 +5788,29 @@ mod tests {
                 .map(|m| m["id"].as_str().unwrap().to_string())
                 .collect()
         }
+    }
+
+    /// A file touch trims its session id as lifecycle reports do, so a
+    /// padded id still reaches the session a clear resets.
+    #[tokio::test]
+    async fn a_padded_session_id_on_a_file_touch_reaches_the_reported_session() {
+        let routes = LedgerRoutes::new("ledger-padded-session").await;
+        routes.report(None, "startup").await;
+        assert_eq!(
+            routes.touch_as(None, " s1 ").await,
+            ["rule:a"],
+            "first touch"
+        );
+        assert!(
+            routes.touch(None).await.is_empty(),
+            "the same session has it"
+        );
+        routes.report(None, "clear").await;
+        assert_eq!(
+            routes.touch_as(None, " s1 ").await,
+            ["rule:a"],
+            "the clear reached the padded touch's session"
+        );
     }
 
     /// One principal's calls and reports share what a session received, and

@@ -3398,9 +3398,11 @@ async fn file_touch_plan(
                 .to_string(),
         );
     }
-    let scope = text_arg("session_id")
+    // Trimmed as lifecycle reports and task calls trim it, so the same
+    // session reaches the same scope on every route.
+    let scope = crate::task::caller_session_id(text_arg("session_id"))
         .filter(|_| !stateless)
-        .map(|session_id| SessionScope::new(namespace, session_id, text_arg("agent_id")));
+        .map(|session_id| SessionScope::new(namespace, &session_id, text_arg("agent_id")));
     let mut epoch = None;
     if let Some(scope) = &scope {
         // One request, or several: give-backs that failed earlier are
@@ -8378,13 +8380,7 @@ async fn get_snapshot_reading_with_delivery(
         5,
     );
     #[cfg(test)]
-    if let Some(hook) = crate::task::TASK_DELIVERY_AFTER_PLAN_HOOK
-        .lock()
-        .unwrap()
-        .take()
-    {
-        hook();
-    }
+    crate::task::run_task_delivery_after_plan_hook(&delivered);
     stale_epoch = stale_epoch
         || reply_lease
             .as_ref()
@@ -25609,7 +25605,7 @@ mod tests {
         let (store, ids) = store_with_six_ranked_rows("probe", false).await;
         let delivered = reported_ledger();
         let args = serde_json::json!({"namespace": "probe", "session_id": "sess-a"});
-        crate::task::set_task_delivery_after_plan_hook(|| {
+        crate::task::set_task_delivery_after_plan_hook(&delivered, || {
             std::thread::sleep(std::time::Duration::from_millis(150));
         });
         let store_a = store.clone();
@@ -25684,7 +25680,7 @@ mod tests {
         let scope = crate::context::delivered::SessionScope::new("probe", "sess-a", None);
         let hook_ledger = delivered.clone();
         let hook_scope = scope.clone();
-        crate::task::set_task_delivery_after_plan_hook(move || {
+        crate::task::set_task_delivery_after_plan_hook(&delivered, move || {
             hook_ledger.end_session(&hook_scope);
             hook_ledger
                 .begin_session_epoch(&hook_scope, crate::context::delivered::EpochStart::Resume);
