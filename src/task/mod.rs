@@ -9653,7 +9653,8 @@ struct OldPluginWarnings(StdMutex<HashSet<String>>);
 /// refreshed, so the call gets the block (and the Golden Rules in it) as
 /// before. An explicit null is not "left out".
 fn older_plugin_call(prompt_injection_left_out: bool, status: Option<Status>) -> bool {
-    prompt_injection_left_out && status == Some(Status::InProgress)
+    let _ = status;
+    prompt_injection_left_out
 }
 
 impl OldPluginWarnings {
