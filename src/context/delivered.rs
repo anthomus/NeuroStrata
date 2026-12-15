@@ -533,10 +533,28 @@ impl DeliveredLedger {
     /// included.
     pub fn end_session(&self, scope: &SessionScope) {
         let mut inner = self.lock();
-        for s in inner.session_scopes(scope, true) {
-            inner.end(&s);
+        let reached = inner.session_scopes(scope, true);
+        for s in &reached {
+            inner.end(s);
         }
         inner.end(scope);
+        // A session seen only through its subagents' touches still ends as a
+        // session, for each principal the end reached: its main scope holds
+        // the mark, so a touch under a new `agent_id` plans nothing until a
+        // report revives the session.
+        let mains: Vec<SessionScope> = reached
+            .iter()
+            .filter(|s| s.agent_id.is_some())
+            .map(|s| SessionScope {
+                agent_id: None,
+                ..s.clone()
+            })
+            .collect();
+        for main in mains {
+            if !inner.scopes.contains_key(&main) {
+                inner.touch(&main).ended = true;
+            }
+        }
     }
 
     /// The scope a tool reply is planned in, and its epoch, from the call's
@@ -892,6 +910,32 @@ mod tests {
         assert!(
             l.open_touch(&sub).is_some(),
             "the resumed session plans again"
+        );
+    }
+
+    /// An end for a session seen only through a subagent still ends the
+    /// session, so a new subagent's touch plans nothing until a resume.
+    #[test]
+    fn an_end_seen_only_through_a_subagent_blocks_new_subagents() {
+        let l = DeliveredLedger::new(8);
+        let (main, a, b) = (
+            scope("s1", None),
+            scope("s1", Some("a1")),
+            scope("s1", Some("b1")),
+        );
+        let epoch = l.open_touch(&a).expect("opens");
+        l.record(&a, Some(epoch), None, false, &keys("m1#a"));
+        l.end_session(&main);
+        assert_eq!(l.open_touch(&b), None, "a new subagent plans nothing");
+        assert_eq!(l.open_touch(&a), None, "nor does the ended one");
+        l.begin_session_epoch(&main, EpochStart::Resume);
+        assert!(
+            l.open_touch(&b).is_some(),
+            "the resumed session plans again"
+        );
+        assert!(
+            l.is_delivered(&a, "m1#a"),
+            "an end reached a1, so it is kept"
         );
     }
 

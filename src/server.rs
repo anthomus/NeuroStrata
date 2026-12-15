@@ -3604,11 +3604,22 @@ async fn file_touch_plan(
             not_looked_up.join(", ")
         )
     });
-    let overflow_chars = note.as_deref().map_or(0, |note| {
-        (units(note) + 1)
-            .min(FILE_TOUCH_OVERFLOW_CHARS)
-            .min(max_chars.saturating_sub(headings))
+    // Cut first, then charge what is sent: the line plus its newline.
+    let overflow = note.map(|note| {
+        let room = FILE_TOUCH_OVERFLOW_CHARS.min(max_chars.saturating_sub(headings));
+        let mut cut = String::new();
+        for c in note.chars() {
+            if units(&cut) + c.len_utf16() + 1 > room {
+                break;
+            }
+            cut.push(c);
+        }
+        cut
     });
+    let overflow_chars = overflow
+        .as_deref()
+        .filter(|cut| !cut.is_empty())
+        .map_or(0, |cut| units(cut) + 1);
     let budget = max_chars
         .saturating_sub(headings)
         .saturating_sub(overflow_chars);
@@ -3634,17 +3645,8 @@ async fn file_touch_plan(
         }
     }
     let mut reply = serde_json::json!({"files": files});
-    if let Some(note) = note {
-        let mut cut = String::new();
-        for c in note.chars() {
-            if units(&cut) + c.len_utf16() + 1 > overflow_chars {
-                break;
-            }
-            cut.push(c);
-        }
-        if !cut.is_empty() {
-            reply["overflow"] = serde_json::json!(cut);
-        }
+    if let Some(cut) = overflow.filter(|cut| !cut.is_empty()) {
+        reply["overflow"] = serde_json::json!(cut);
     }
     if let (Some(scope), Some(epoch)) = (&scope, epoch) {
         // A caller that gives up waiting names this request in
@@ -34792,6 +34794,60 @@ mod context_plan_tests {
             &store,
             &Default::default(),
             &files,
+            json!({"max_bytes": budget}),
+        )
+        .await;
+        assert_eq!(touched_ids(&reply, 0, "memories"), ["rule:one"], "{reply}");
+        assert_eq!(
+            reply["overflow"].as_str(),
+            Some(overflow.as_str()),
+            "{reply}"
+        );
+    }
+
+    /// An overflow line cut short of its cap at a two-unit character is
+    /// charged what it sends, so a rule that fits beside it is sent whole.
+    #[tokio::test]
+    async fn file_touch_charges_a_cut_overflow_line_what_it_sends() {
+        use crate::graph_read::memories_for_file::recall_line_chars;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = test_store(&tmp).await;
+        let content = "r".repeat(200);
+        seed_rule(&store, "rule:one", vec![0.1f32; 4], "src/one.rs", &content).await;
+        let units = |s: &str| s.encode_utf16().count();
+        let mut found = None;
+        for pad in 0..4 {
+            let mut files: Vec<String> = vec!["src/one.rs".to_string()];
+            files.extend((0..FILE_TOUCH_MAX_FILES - 1).map(|i| format!("o{i}.rs")));
+            files.push(format!("{}{}.rs", "a".repeat(pad), "\u{1F600}".repeat(200)));
+            let refs: Vec<&str> = files.iter().map(String::as_str).collect();
+            let wide = touch(
+                &store,
+                &Default::default(),
+                &refs,
+                json!({"max_bytes": 100_000}),
+            )
+            .await;
+            let overflow = wide["overflow"]
+                .as_str()
+                .expect("an overflow line")
+                .to_string();
+            if units(&overflow) + 1 < FILE_TOUCH_OVERFLOW_CHARS {
+                found = Some((files, overflow));
+                break;
+            }
+        }
+        let (files, overflow) = found.expect("a cut that stops short of the cap");
+        let refs: Vec<&str> = files.iter().map(String::as_str).collect();
+        let budget = "[NeuroStrata Governing Memories for ]\n".len()
+            + units("src/one.rs")
+            + recall_line_chars("rule", "rule:one", &content)
+            + units(&overflow)
+            + 1;
+        let reply = touch(
+            &store,
+            &Default::default(),
+            &refs,
             json!({"max_bytes": budget}),
         )
         .await;
