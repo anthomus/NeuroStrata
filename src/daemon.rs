@@ -6722,12 +6722,18 @@ mod tests {
                 serde_json::json!({ "name": "neurostrata_task_board", "arguments": arguments });
             let reply = mcp_through_the_daemon(&state, "tools/call", params).await;
             assert!(reply.get("result").is_none(), "{reply}");
-            let error = &reply["error"];
-            assert_eq!(error["code"], crate::server::BOARD_SWITCHED_OFF);
             let line = format!(
                 "The task board is switched off (`coordination.task_board` in {}).",
                 config.display()
             );
+            // The reply the command's test parses, so the two cannot drift.
+            let expected = crate::server::board_switched_off_reply(
+                Some(serde_json::json!(1)),
+                crate::task::board_file::BoardSwitchedOff { line: line.clone() },
+            );
+            assert_eq!(reply, expected);
+            let error = &reply["error"];
+            assert_eq!(error["code"], -32603, "the code of the other refusals");
             assert_eq!(error["message"], line);
             assert_eq!(
                 error["data"],

@@ -91,9 +91,6 @@ const PARSE_ERROR: i64 = -32700;
 const INTERNAL_ERROR: i64 = -32603;
 /// The method does not exist on this server.
 const METHOD_NOT_FOUND: i64 = -32601;
-/// A call to neurostrata_task_board while `coordination.task_board` is off.
-/// In the range JSON-RPC leaves to servers.
-pub(crate) const BOARD_SWITCHED_OFF: i64 = -32001;
 
 /// Appends a daemon-memory advisory to tool-call error text when it matches
 /// known buffer-pool / OOM diagnostics, case-insensitively. Idempotent if the
@@ -170,6 +167,26 @@ pub(crate) fn resolve_request_principal(client_requested_principal: Option<&str>
             .map(|s| s.trim())
             .filter(|s| !s.is_empty()),
     )
+}
+
+/// The answer to a call of neurostrata_task_board while the board is off. It
+/// is sent with the code of the server's other refusals (Lock 2, a claim held
+/// by another session); a caller tells it apart by its `data`, never by the
+/// code or the words of the message.
+pub(crate) fn board_switched_off_reply(
+    id: Option<Value>,
+    off: crate::task::board_file::BoardSwitchedOff,
+) -> Value {
+    let data = off.data();
+    serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": {
+            "code": INTERNAL_ERROR,
+            "message": off.line,
+            "data": data,
+        }
+    })
 }
 
 /// The board tool's entry in tools/list. Agents read the description: the
@@ -2016,20 +2033,11 @@ async fn _with_watch(
                             .await
                             {
                                 Ok(text) => result_text = text,
-                                // An error, not a result: a caller tells it
-                                // from a read error by its code and data, and
-                                // no notice is appended to the line.
+                                // An error, not a result, so no notice is
+                                // appended to the line.
                                 Err(off) => {
-                                    let data = off.data();
-                                    error_response = Some(serde_json::json!({
-                                        "jsonrpc": "2.0",
-                                        "id": id,
-                                        "error": {
-                                            "code": BOARD_SWITCHED_OFF,
-                                            "message": off.line,
-                                            "data": data,
-                                        }
-                                    }));
+                                    error_response =
+                                        Some(board_switched_off_reply(id.clone(), off));
                                 }
                             }
                         }

@@ -425,7 +425,7 @@ Add the key to the file you have; the other settings stay. The daemon reads it o
 
 Add the key to the file you have; the other settings stay. The daemon needs no restart. An agent's tool list shows the change the next time its client lists the tools, usually in a new session. No tool changes it.
 
-With `false`, a running daemon removes the pages of all projects within about a minute, because an old page would look current. If no daemon runs, they go soon after the next one starts. Set to `true` again, the pages come back by themselves. While the switch is off, `neurostrata-mcp task board` says so and shows nothing, also with `--text`, and the `neurostrata_task_board` tool is not in the tool list; a call to it gets the same line.
+With `false`, a running daemon removes the pages of all projects within about a minute, because an old page would look current. If no daemon runs, they go soon after the next one starts. Set to `true` again, the pages come back by themselves. While the switch is off, `neurostrata-mcp task board` says so and shows nothing, also with `--text`, and the `neurostrata_task_board` tool is not in the tool list; a call to it is refused with an error that carries the same line.
 
 The pages are in `~/.config/neurostrata/boards/`, one HTML file per project. If `NEUROSTRATA_TOKEN_DIR` is set, they are in `boards/` in that folder instead; if it is not an absolute path, there are no pages. The folder has a `.gitignore` that covers everything in it, for people who keep their home folder in Git. The [UI guide](../ui-guide.md#2-task-board) describes the page.
 

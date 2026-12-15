@@ -199,7 +199,7 @@ neurostrata-mcp task board [namespace] [--text]
 - `namespace`: The default is the project of the current folder, as `neurostrata-mcp namespace resolve` prints it.
 - `--text`: Prints the board in the terminal and opens nothing.
 
-The command calls the `neurostrata_task_board` tool on a running daemon and never starts one. Without a daemon it reads the store itself, writes the page once, and says that the page will not update until a daemon runs. When the tasks cannot be read or the page cannot be written, it says why; if there is a page from before, it opens that one and says what time it is from. With the board switched off it says so, names the config file with the switch, and shows nothing, also with `--text`.
+The command calls the `neurostrata_task_board` tool on a running daemon and never starts one. Without a daemon it reads the store itself, writes the page once, and says that the page will not update until a daemon runs. When the tasks cannot be read or the page cannot be written, it says why; if there is a page from before, it opens that one and says what time it is from. A daemon of another build is not asked, since it may not have the board: the command says so, names `neurostrata-mcp shutdown`, and opens nothing. With the board switched off it says so, names the config file with the switch, and shows nothing, also with `--text`.
 
 - **Exit `0`:** A page was found to open, also one from before, or the text was printed.
 - **Exit `1`:** There is nothing to show, for example because the project has no tasks, the board is switched off, or `--text` could not read them. The reason is on stderr.

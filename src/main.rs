@@ -2896,14 +2896,13 @@ async fn board_from_the_daemon(namespace: &str, as_text: bool) -> Result<BoardRe
 }
 
 /// The JSON-RPC answer to a call of neurostrata_task_board. The tool refuses
-/// a call while the board is off with an error whose code and data say so;
-/// that is the switch, not a failed read, and it is told apart by them, not
-/// by the words of the message.
+/// a call while the board is off with an error whose `data` says so; that is
+/// the switch, not a failed read. It is told apart by the data alone: the code
+/// is the one the server's other refusals use, and the words may change.
 fn board_in_rpc_reply(reply: &serde_json::Value, as_text: bool) -> Result<BoardRead, String> {
     if let Some(error) = reply.get("error") {
-        let off = error["code"] == crate::server::BOARD_SWITCHED_OFF
-            && serde_json::from_value::<NoPage>(error["data"]["no_page"].clone())
-                .is_ok_and(|no_page| matches!(no_page, NoPage::SwitchedOff { .. }));
+        let off = serde_json::from_value::<NoPage>(error["data"]["no_page"].clone())
+            .is_ok_and(|no_page| matches!(no_page, NoPage::SwitchedOff { .. }));
         if off {
             return Ok(BoardRead {
                 live: true,
@@ -2920,13 +2919,50 @@ fn board_in_rpc_reply(reply: &serde_json::Value, as_text: bool) -> Result<BoardR
     board_in_reply(text, as_text)
 }
 
+/// Why `task board` has no board.
+#[derive(Debug, PartialEq)]
+enum BoardReadError {
+    /// The tasks could not be read. A page from before may be opened, with
+    /// the time it is from.
+    Read(String),
+    /// The daemon that runs is another build, which may have no board tool
+    /// or another switch. Nothing stands in for the board.
+    OtherDaemon(String),
+}
+
+impl From<String> for BoardReadError {
+    fn from(why: String) -> Self {
+        Self::Read(why)
+    }
+}
+
+/// What `task board` says when the daemon is another build.
+fn other_daemon_line(why: &str) -> String {
+    format!(
+        "The daemon that is running is another build of neurostrata-mcp, so the board \
+         was not asked for. Stop it with `neurostrata-mcp shutdown`; the next session \
+         starts this build.\n({why})"
+    )
+}
+
 async fn read_task_board(
     probe: DaemonProbe,
     namespace: &str,
     as_text: bool,
-) -> Result<BoardRead, String> {
+) -> Result<BoardRead, BoardReadError> {
+    if probe == DaemonProbe::Responsive {
+        // Checked here, not in `open_cli_read_store`, so that a daemon of
+        // another build, which may not have the tool, is not taken for a
+        // failed read that an old page could stand in for.
+        gate_verify_daemon(
+            fetch_daemon_info().await.as_ref(),
+            daemon::exe_fingerprint(),
+        )
+        .map_err(|why| BoardReadError::OtherDaemon(other_daemon_line(&why)))?;
+        return Ok(board_from_the_daemon(namespace, as_text).await?);
+    }
     match open_cli_read_store(probe).await? {
-        CliReadStore::Daemon => board_from_the_daemon(namespace, as_text).await,
+        CliReadStore::Daemon => Ok(board_from_the_daemon(namespace, as_text).await?),
         // The held lock keeps a daemon from starting, so nothing else writes
         // the page meanwhile.
         CliReadStore::Direct(store, _lock) => {
@@ -2974,7 +3010,7 @@ fn board_failure_outcome(note: String) -> BoardOutcome {
 /// and never an old page.
 fn board_outcome(
     namespace: &str,
-    read: Result<BoardRead, String>,
+    read: Result<BoardRead, BoardReadError>,
     as_text: bool,
     config: &str,
     old: Option<(std::path::PathBuf, String)>,
@@ -2988,17 +3024,16 @@ fn board_outcome(
         })
     };
     let why = match read {
-        Ok(BoardRead {
-            page: Err(NoPage::SwitchedOff { left }),
-            ..
-        }) => return switched_off(left),
-        Ok(read) if as_text => {
-            return BoardOutcome {
-                text: read.text,
-                ..Default::default()
-            }
-        }
         Ok(read) => match read.page {
+            // Before the text: a board that is off shows nothing in either
+            // mode, and no old page.
+            Err(NoPage::SwitchedOff { left }) => return switched_off(left),
+            _ if as_text => {
+                return BoardOutcome {
+                    text: read.text,
+                    ..Default::default()
+                }
+            }
             Ok(page) => {
                 return BoardOutcome {
                     page: Some(page),
@@ -3019,10 +3054,10 @@ fn board_outcome(
                         .to_string(),
                 )
             }
-            Err(NoPage::SwitchedOff { left }) => return switched_off(left),
             Err(NoPage::Failed(why)) => format!("The page could not be written: {why}"),
         },
-        Err(why) => format!("The task board could not be read: {why}"),
+        Err(BoardReadError::OtherDaemon(why)) => return failed(why),
+        Err(BoardReadError::Read(why)) => format!("The task board could not be read: {why}"),
     };
     match old {
         Some((page, from)) if !as_text => BoardOutcome {
@@ -6583,8 +6618,10 @@ mod tests {
                 "Dec 13, 14:02".to_string(),
             ))
         };
-        let outcome =
-            |as_text, old| board_outcome("example-project", read(), as_text, BOARD_CONFIG, old);
+        let outcome = |as_text, old| {
+            let read = read().map_err(BoardReadError::Read);
+            board_outcome("example-project", read, as_text, BOARD_CONFIG, old)
+        };
         [
             outcome(false, None),
             outcome(true, old()),
@@ -6742,14 +6779,17 @@ mod tests {
         let off = format!(
             "The task board is switched off (`coordination.task_board` in {BOARD_CONFIG})."
         );
-        let refusal = serde_json::json!({
-            "jsonrpc": "2.0", "id": 1,
-            "error": {
-                "code": crate::server::BOARD_SWITCHED_OFF,
-                "message": "worded any way at all",
-                "data": { "no_page": { "switched_off": { "left": null } } },
+        // The daemon's own reply, as it goes over the wire; the daemon test
+        // `a_call_while_the_board_is_off_is_refused` checks the handler sends
+        // this. The message is worded differently on purpose.
+        let sent = crate::server::board_switched_off_reply(
+            Some(serde_json::json!(1)),
+            crate::task::board_file::BoardSwitchedOff {
+                line: "worded any way at all".to_string(),
             },
-        });
+        );
+        let refusal: serde_json::Value =
+            serde_json::from_str(&serde_json::to_string(&sent).unwrap()).unwrap();
         for as_text in [false, true] {
             let read = board_in_rpc_reply(&refusal, as_text).unwrap();
             assert_eq!(read.page, Err(NoPage::SwitchedOff { left: None }));
@@ -6760,11 +6800,11 @@ mod tests {
         assert_eq!(text, board_failure(&off));
         assert_eq!(with_old, board_failure(&off), "an old page is not opened");
 
-        // Any other error is a failed read, which may fall back to an old page.
-        let other = serde_json::json!({
-            "jsonrpc": "2.0", "id": 1,
-            "error": { "code": -32603, "message": "store busy" },
-        });
+        // Any other error, with the same code, is a failed read, which may
+        // fall back to an old page.
+        let mut other = refusal.clone();
+        other["error"]["message"] = serde_json::json!("store busy");
+        other["error"].as_object_mut().unwrap().remove("data");
         assert_eq!(
             board_in_rpc_reply(&other, false).err().as_deref(),
             Some("store busy")
@@ -6780,6 +6820,27 @@ mod tests {
         });
         let read = board_in_rpc_reply(&answered, false).unwrap();
         assert_eq!(read.page, Ok(BOARD_PAGE.into()));
+    }
+
+    /// A daemon of another build may have no board tool: the command says
+    /// so and opens nothing, not even a page from before.
+    #[test]
+    fn task_board_with_a_daemon_of_another_build_opens_nothing() {
+        let line = other_daemon_line("fingerprint 1/2, the daemon 3/4");
+        assert!(line.contains("another build"), "{line}");
+        let from_before = || {
+            Some((
+                std::path::PathBuf::from(BOARD_PAGE),
+                "Dec 13, 14:02".to_string(),
+            ))
+        };
+        for as_text in [false, true] {
+            for old in [None, from_before()] {
+                let read = Err(BoardReadError::OtherDaemon(line.clone()));
+                let outcome = board_outcome("example-project", read, as_text, BOARD_CONFIG, old);
+                assert_eq!(outcome, board_failure(&line));
+            }
+        }
     }
 
     #[test]
