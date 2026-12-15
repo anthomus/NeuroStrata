@@ -4436,13 +4436,23 @@ export async function loadWorkingSet(
  * or a malformed value). One session file holds one working set, so a new
  * session must be able to start over it. Every reader and writer uses this.
  */
-function wsHeldState(
-  raw: unknown,
-  active: WorkingSetScope
-): { state: WorkingSetState; scope: WorkingSetScope; own: boolean } {
-  const clean = { state: wsBlankState(active), scope: active, own: false }
+function wsHeldState(raw: unknown, active: WorkingSetScope): WorkingSetHeld {
+  const clean: WorkingSetHeld = {
+    state: wsBlankState(active),
+    scope: active,
+    own: false,
+    relation: 'other',
+    sent: null
+  }
   const exact = wsValidateState(raw, active)
-  if (exact !== null) return { state: exact, scope: active, own: true }
+  if (exact !== null)
+    return {
+      state: exact,
+      scope: active,
+      own: true,
+      relation: 'own',
+      sent: null
+    }
   const persisted = wsRecord(raw)
   if (
     !persisted ||
@@ -4455,14 +4465,81 @@ function wsHeldState(
     return clean
   const adoptedScope = { ...active, epoch: persisted.epoch }
   const adopted = wsValidateState(raw, adoptedScope)
-  if (adopted === null) return clean
+  const sent = wsValidateState(raw, adoptedScope)
+  if (adopted === null || sent === null) return clean
   adopted.tool_output_stubs = []
   adopted.tool_output_digests = []
   adopted.recent_event_ids = []
   adopted.frame_fingerprint = wsEmptyFingerprint()
   adopted.last_injected_fingerprint = wsEmptyFingerprint()
   adopted.golden_injected_fingerprint = wsEmptyFingerprint()
-  return { state: adopted, scope: adoptedScope, own: false }
+  return {
+    state: adopted,
+    scope: adoptedScope,
+    own: false,
+    relation: 'newer',
+    sent
+  }
+}
+
+/**
+ * How a stored working set relates to the caller: its own, a newer epoch of
+ * its session (adopted), absent, or anything else (another project,
+ * namespace or session, an older epoch, malformed), which loads clean.
+ * `sent` is the newer epoch as stored, before adoption cleared it.
+ */
+interface WorkingSetHeld {
+  state: WorkingSetState
+  scope: WorkingSetScope
+  own: boolean
+  relation: 'own' | 'newer' | 'absent' | 'other'
+  sent: WorkingSetState | null
+}
+
+/**
+ * A save over a newer epoch keeps what that epoch already sent. The caller
+ * worked on the adopted view, where those records were cleared, so all it
+ * holds was recorded by this save: its event ids, reads and marks are added
+ * to the stored ones, and a read seen by both counts both times.
+ */
+function wsKeepSent(
+  next: WorkingSetState,
+  sent: WorkingSetState
+): WorkingSetState {
+  const merged = { ...next }
+  const fresh = new Map(
+    next.tool_output_digests.map((digest) => [digest.id, digest])
+  )
+  merged.tool_output_digests = [
+    ...sent.tool_output_digests.filter((digest) => !fresh.has(digest.id)),
+    ...next.tool_output_digests.map((digest) => {
+      const prior = sent.tool_output_digests.find(
+        (entry) => entry.id === digest.id
+      )
+      return prior
+        ? {
+            ...digest,
+            read_count: Math.min(U32_MAX, prior.read_count + digest.read_count)
+          }
+        : digest
+    })
+  ]
+  merged.tool_output_stubs = [
+    ...sent.tool_output_stubs.filter((stub) => !fresh.has(stub.id)),
+    ...next.tool_output_stubs
+  ]
+  wsCapToolPairs(merged)
+  merged.recent_event_ids = [
+    ...next.recent_event_ids,
+    ...sent.recent_event_ids.filter((id) => !next.recent_event_ids.includes(id))
+  ].slice(0, WORKING_SET_MAX_EVENT_IDS)
+  for (const key of [
+    'frame_fingerprint',
+    'last_injected_fingerprint',
+    'golden_injected_fingerprint'
+  ] as const)
+    if (next[key] === wsEmptyFingerprint()) merged[key] = sent[key]
+  return merged
 }
 
 /** Save `stateInput` as the working set of its session, best effort. */
@@ -4495,12 +4572,18 @@ function wsHeldFromParent(
   scope: WorkingSetScope
 ): {
   stored: string | undefined
-  held: { state: WorkingSetState; scope: WorkingSetScope; own: boolean }
+  held: WorkingSetHeld
 } {
   if (parent === null || !Object.hasOwn(parent, 'working_set'))
     return {
       stored: undefined,
-      held: { state: wsBlankState(scope), scope, own: false }
+      held: {
+        state: wsBlankState(scope),
+        scope,
+        own: false,
+        relation: 'absent',
+        sent: null
+      }
     }
   return {
     stored: JSON.stringify(parent.working_set),
@@ -4534,7 +4617,8 @@ function updateWorkingSetNow<T>(
   apply: (
     state: WorkingSetState,
     heldScope: WorkingSetScope,
-    own: boolean
+    own: boolean,
+    relation: WorkingSetHeld['relation']
   ) => { state: WorkingSetState | null; result: T }
 ): { result: T; outcome: WorkingSetSaveOutcome } {
   const sessionPath = join(
@@ -4552,13 +4636,16 @@ function updateWorkingSetNow<T>(
       ran = true
       const parent = current ?? {}
       const { held } = wsHeldFromParent(parent, scope)
-      const out = apply(held.state, held.scope, held.own)
+      const out = apply(held.state, held.scope, held.own, held.relation)
       result = out.result
       if (out.state === null) {
         outcome = 'nothing'
         return undefined
       }
-      const next = wsValidateState(out.state, held.scope)
+      const next = wsValidateState(
+        held.sent ? wsKeepSent(out.state, held.sent) : out.state,
+        held.scope
+      )
       if (next === null) {
         outcome = 'invalid'
         wsWarnInvalidSave(sessionPath)
@@ -4576,7 +4663,7 @@ function updateWorkingSetNow<T>(
       loaded.status === 'valid' ? loaded.parent : null,
       scope
     )
-    result = apply(held.state, held.scope, held.own).result
+    result = apply(held.state, held.scope, held.own, held.relation).result
   }
   // A failed write after the lock was taken is not a save.
   if (outcome === 'saved' && !wrote) outcome = 'unavailable'
@@ -4618,7 +4705,10 @@ async function updateWorkingSet<T>(
     // `~/.NeuroStrata` belongs to SynapticMesh, not to a project.
     if (isHomeWithoutGit(scope.projectRoot))
       return { result, outcome: 'unavailable' }
-    const next = wsValidateState(out.state, held.scope)
+    const next = wsValidateState(
+      held.sent ? wsKeepSent(out.state, held.sent) : out.state,
+      held.scope
+    )
     if (next === null) {
       wsWarnInvalidSave(sessionPath)
       return { result, outcome: 'invalid' }
@@ -7156,16 +7246,24 @@ export async function persistInjectionMarks(
   }
   // A mark that is not saved leaves a sent frame unmarked, so it is named
   // instead of silently retried: the failure mode is a duplicate resend,
-  // never a lost rule (#706 F2). The stored working set is loaded by the
-  // loader's rules, like every other writer's.
-  const { outcome } = updateWorkingSetNow(active, (state) => ({
-    state: {
-      ...state,
-      golden_injected_fingerprint: golden,
-      ...(last === null ? {} : { last_injected_fingerprint: last })
-    },
-    result: undefined
-  }))
+  // never a lost rule (#706 F2). A mark records a send to this session, so
+  // it only goes into this session's own working set (or a newer epoch of
+  // it); one that belongs to another session, or does not validate, is left
+  // as it is.
+  const { outcome } = updateWorkingSetNow(
+    active,
+    (state, _heldScope, _own, relation) => ({
+      state:
+        relation === 'other'
+          ? null
+          : {
+              ...state,
+              golden_injected_fingerprint: golden,
+              ...(last === null ? {} : { last_injected_fingerprint: last })
+            },
+      result: undefined
+    })
+  )
   if (outcome === 'unavailable')
     warnSessionFile(
       `persistInjectionMarks:unavailable:${active.projectRoot}`,

@@ -10613,7 +10613,10 @@ describe('every working-set writer follows the loader and keeps parallel changes
       state.evicted_stubs.some(
         (stub) => stub.id === 'mem:mem-2' && stub.last_touched_turn === 1
       ),
-    'read record': (state) => state.tool_output_digests.length === 1,
+    'read record': (state) =>
+      state.tool_output_digests.some(
+        (digest) => digest.path_key === 'src/r0.ts'
+      ),
     'injection marks': (state) =>
       state.golden_injected_fingerprint === GOLDEN &&
       state.last_injected_fingerprint === LAST
@@ -10734,9 +10737,9 @@ describe('every working-set writer follows the loader and keeps parallel changes
     })
   }
 
-  // The other writers loaded another session's working set as a clean one
-  // before this change too; injection marks wrote over it as it was.
-  it("injection marks: another session's working set gives way to a clean one", async () => {
+  // A mark records a send to this session. The other writers load another
+  // session's working set as a clean one, as before this change.
+  it("injection marks: leave another session's working set as it is", async () => {
     const m = await import('./dist/index.js')
     const root = canonicalTempDir('ns-core-ws-writer-other-')
     try {
@@ -10744,55 +10747,129 @@ describe('every working-set writer follows the loader and keeps parallel changes
       const other = seeded(wsScope(root, { sessionId: 'other-session' }))
       other.young_gen.push(wsNode('mem:other', 'memory'))
       wsParent(root, wsState(scope), { working_set: other })
-      await WRITERS['injection marks'](m, scope)
-      const after = stored(root)
-      assert.equal(after.session_id, scope.sessionId)
-      assert.equal(after.epoch, 0)
-      assert.deepEqual(after.roots, [])
-      assert.deepEqual(after.young_gen, [])
-      assert.equal(after.golden_injected_fingerprint, GOLDEN)
-      assert.equal(after.last_injected_fingerprint, LAST)
-      assert.deepEqual(comparable(after), await alone('injection marks', null))
+      const before = readFileSync(sessionFile(root), 'utf8')
+      const warnings = []
+      const origError = console.error
+      console.error = (...args) => warnings.push(args.join(' '))
+      try {
+        await WRITERS['injection marks'](m, scope)
+      } finally {
+        console.error = origError
+      }
+      assert.equal(readFileSync(sessionFile(root), 'utf8'), before)
+      assert.deepEqual(warnings, [])
     } finally {
       rmSync(root, { recursive: true, force: true })
     }
   })
 
+  const ZERO = '0'.repeat(64)
+  /**
+   * What a save over a newer epoch stores: the writer's own save in that
+   * epoch (`own`), plus what the newer epoch had already sent.
+   */
+  const keepSent = (own, newer) => {
+    const fresh = new Set(own.tool_output_digests.map((digest) => digest.id))
+    const fingerprint = (key) => (own[key] === ZERO ? newer[key] : own[key])
+    return {
+      ...own,
+      recent_event_ids: [
+        ...own.recent_event_ids,
+        ...newer.recent_event_ids.filter(
+          (id) => !own.recent_event_ids.includes(id)
+        )
+      ],
+      tool_output_digests: [
+        ...newer.tool_output_digests.filter((digest) => !fresh.has(digest.id)),
+        ...own.tool_output_digests.map((digest) => {
+          const prior = newer.tool_output_digests.find(
+            (entry) => entry.id === digest.id
+          )
+          return prior
+            ? { ...digest, read_count: prior.read_count + digest.read_count }
+            : digest
+        })
+      ],
+      tool_output_stubs: [
+        ...newer.tool_output_stubs.filter((stub) => !fresh.has(stub.id)),
+        ...own.tool_output_stubs
+      ],
+      frame_fingerprint: fingerprint('frame_fingerprint'),
+      last_injected_fingerprint: fingerprint('last_injected_fingerprint'),
+      golden_injected_fingerprint: fingerprint('golden_injected_fingerprint')
+    }
+  }
+  const sortedReads = (state) => ({
+    ...state,
+    tool_output_digests: [...state.tool_output_digests].sort((a, b) =>
+      a.id.localeCompare(b.id)
+    ),
+    tool_output_stubs: [...state.tool_output_stubs].sort((a, b) =>
+      a.id.localeCompare(b.id)
+    )
+  })
+
   for (const name of Object.keys(WRITERS)) {
-    it(`${name}: saves into a newer epoch of the same session`, async () => {
+    it(`${name}: saves into a newer epoch of the same session and keeps what it sent`, async () => {
       const m = await import('./dist/index.js')
       const root = canonicalTempDir('ns-core-ws-writer-epoch-')
       try {
-        // A newer epoch holds its own nodes plus what it already sent.
-        const newer = (s) => {
-          const state = seeded({ ...s, epoch: 2 })
-          state.young_gen.push(wsNode('mem:kept', 'memory'))
-          state.recent_event_ids = ['ev-newer']
-          state.frame_fingerprint = 'c'.repeat(64)
-          state.last_injected_fingerprint = 'd'.repeat(64)
-          state.golden_injected_fingerprint = 'e'.repeat(64)
-          return state
-        }
-        // Adopting it keeps the nodes and clears what that epoch sent.
-        const adopted = (s) => ({
-          ...newer(s),
-          recent_event_ids: [],
-          frame_fingerprint: '0'.repeat(64),
-          last_injected_fingerprint: '0'.repeat(64),
-          golden_injected_fingerprint: '0'.repeat(64)
-        })
         const scope = wsScope(root)
-        wsParent(root, wsState(scope), { working_set: newer(scope) })
+        const newerScope = wsScope(root, { epoch: 2 })
+        const path = sessionFile(root)
+        // A newer epoch holds its own nodes plus what it already sent: a
+        // read, an event id and its marks.
+        const nodes = seeded(newerScope)
+        nodes.young_gen.push(wsNode('mem:kept', 'memory'))
+        wsParent(root, wsState(scope), { working_set: nodes })
+        // The same read the read-record writer makes, so its count adds up.
+        await m.recordReadOutput(newerScope, 'r0', 'read', 'src/r0.ts', [])
+        const file = JSON.parse(readFileSync(path, 'utf8'))
+        Object.assign(file.working_set, {
+          recent_event_ids: ['ev-newer'],
+          frame_fingerprint: 'c'.repeat(64),
+          last_injected_fingerprint: 'd'.repeat(64),
+          golden_injected_fingerprint: 'e'.repeat(64)
+        })
+        const newer = file.working_set
+        assert.equal(newer.tool_output_digests.length, 1)
+        // What the writer saves in that epoch itself, from the view the
+        // loader gives the older caller (what the epoch sent cleared).
+        writeFileSync(
+          path,
+          JSON.stringify({
+            ...file,
+            working_set: {
+              ...newer,
+              recent_event_ids: [],
+              tool_output_digests: [],
+              tool_output_stubs: [],
+              frame_fingerprint: ZERO,
+              last_injected_fingerprint: ZERO,
+              golden_injected_fingerprint: ZERO
+            }
+          })
+        )
+        await WRITERS[name](m, newerScope)
+        const own = stored(root)
+        writeFileSync(path, JSON.stringify(file))
+
         const result = await WRITERS[name](m, scope)
         const after = stored(root)
         assert.equal(after.epoch, 2)
         assert.ok(ids(after).includes('mem:kept'), ids(after).join())
-        assert.ok(!after.recent_event_ids.includes('ev-newer'))
+        assert.ok(after.recent_event_ids.includes('ev-newer'))
+        assert.ok(
+          after.tool_output_digests.some(
+            (digest) => digest.path_key === 'src/r0.ts'
+          )
+        )
         assert.ok(EFFECTS[name](after, result), `${name} left no change`)
         if (name === 'tool cycle') {
-          // The cycle saves three times (touches, read, frame), and each save
-          // adopts the newer epoch again by the loader's rule, which clears
-          // what that epoch sent: the read and the event id do not survive.
+          // The cycle saves three times (touches, read, frame); each keeps
+          // what the earlier ones recorded, so its own read and event id
+          // survive beside the newer epoch's. Its frame is rendered from the
+          // older caller's view, so it is checked by its parts.
           assert.deepEqual(
             after.roots.map((node) => node.id),
             ['task:task-parent', 'file:src/t0.ts']
@@ -10805,16 +10882,16 @@ describe('every working-set writer follows the loader and keeps parallel changes
             after.evicted_stubs.map((stub) => stub.id),
             ['mem:mem-2']
           )
-          assert.deepEqual(after.recent_event_ids, [])
-          assert.deepEqual(after.tool_output_digests, [])
+          assert.deepEqual(after.recent_event_ids, ['tc-0', 'ev-newer'])
+          assert.deepEqual(
+            after.tool_output_digests.map((digest) => digest.path_key).sort(),
+            ['src/r0.ts', 'src/t0.ts']
+          )
           assert.equal(after.last_injected_fingerprint, after.frame_fingerprint)
+          assert.equal(after.golden_injected_fingerprint, 'e'.repeat(64))
           return
         }
-        // Exactly what the writer saves when it runs in that epoch itself.
-        assert.deepEqual(
-          comparable(after),
-          await alone(name, adopted, { epoch: 2 })
-        )
+        assert.deepEqual(sortedReads(after), sortedReads(keepSent(own, newer)))
       } finally {
         rmSync(root, { recursive: true, force: true })
       }
