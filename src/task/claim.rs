@@ -496,6 +496,39 @@ pub fn clear_holder(
     }
 }
 
+/// An undo restores a task's earlier row, its claim included. A claim the
+/// task still has now is kept as it is now. Any other claim comes back only
+/// for the session making the undo: another session's claim, or any claim
+/// when the undo names no session, is ended as released, as a release would
+/// end it.
+pub fn keep_restored_claim_only_for(
+    task: &mut Map<String, Value>,
+    current: Option<&Value>,
+    caller_session: Option<&str>,
+    at: &str,
+) {
+    let read = read_claim(&Value::Object(task.clone()));
+    let Some(c) = read.as_ref().filter(|c| c.ended.is_none()) else {
+        return;
+    };
+    let now = current.and_then(read_claim).filter(|n| n.ended.is_none());
+    if let (Some(n), Some(cur)) = (now.as_ref(), current) {
+        if !n.holder.session_id.is_empty() && n.holder.session_id == c.holder.session_id {
+            for key in ["claim", "assignee", "session_id", "branch", "worktree"] {
+                match cur.get(key) {
+                    Some(v) => task.insert(key.to_string(), v.clone()),
+                    None => task.remove(key),
+                };
+            }
+            return;
+        }
+    }
+    if relation_of(Some(c), caller_session) != KernelHolderRelation::Other {
+        return;
+    }
+    clear_holder(task, EndReason::Released, at, None, true);
+}
+
 /// The only writer: stores `claim` and keeps the four old fields (compatibility
 /// copies of `claim`) in step. An ended claim removes `session_id`, `branch`
 /// and `worktree`. `assignee: None` leaves any existing assignee untouched.

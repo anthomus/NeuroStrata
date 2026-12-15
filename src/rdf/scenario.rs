@@ -1450,6 +1450,7 @@ pub async fn apply_action_in_scenario(
                     &note,
                     &effective_principal,
                     &session_tag,
+                    security.session_id.as_deref(),
                     now_ts,
                 )
                 .map_err(|e| {
@@ -1798,6 +1799,60 @@ pub async fn commit_scenario(
         });
     }
 
+    // Task handlers and actions hold the per-task lock across load -> save.
+    // Take the same locks, in id order, across the holder check and the write,
+    // so a claim made meanwhile is not overwritten by a staged row.
+    let task_ids: BTreeSet<String> = scenario
+        .staged_upserts
+        .keys()
+        .chain(scenario.staged_retirements.iter())
+        .cloned()
+        .collect();
+    let locks: Vec<_> = task_ids
+        .iter()
+        .map(|id| crate::task::claim_lock(id))
+        .collect();
+    let mut _held = Vec::with_capacity(locks.len());
+    for lock in &locks {
+        _held.push(lock.lock().await);
+    }
+    // A staged row that retires or replaces a live task, or changes its status
+    // or claim, is a task change like `neurostrata_task_update`: it needs the
+    // same holder check, against the session committing the scenario.
+    for uid in &task_ids {
+        let Some((_vec, live)) = store
+            .get(namespace, uid)
+            .await
+            .map_err(|e| format!("failed to read row '{uid}' during scenario commit: {e}"))?
+        else {
+            continue;
+        };
+        if live.memory_type != "task" || !is_active_payload(&live, now_ts) {
+            continue;
+        }
+        let live_task = live.metadata.get("task").cloned().unwrap_or_default();
+        let changes = match scenario.staged_upserts.get(uid) {
+            Some(staged) if staged.memory_type == "task" => {
+                let staged_task = staged.metadata.get("task");
+                ["status", "claim"]
+                    .iter()
+                    .any(|k| staged_task.and_then(|t| t.get(*k)) != live_task.get(*k))
+            }
+            // Replaced by another kind of row, or retired.
+            _ => true,
+        };
+        if !changes {
+            continue;
+        }
+        if let Some(why) = crate::task::claim::refuse_non_holder(
+            &live_task,
+            security.session_id.as_deref(),
+            now_ts,
+        ) {
+            return Err(format!("task {uid} {why}"));
+        }
+    }
+
     let mut writes: Vec<crate::rdf::action::StagedMemoryWrite> = Vec::new();
     let mut committed_retirements = Vec::new();
     for rid in &scenario.staged_retirements {
@@ -2097,6 +2152,7 @@ mod tests {
 
     fn admin_sec() -> ActionSecurityContext {
         ActionSecurityContext {
+            session_id: None,
             authenticated_principal: "admin".to_string(),
             requested_principal: Some("bosun".to_string()),
         }

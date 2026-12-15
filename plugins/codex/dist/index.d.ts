@@ -726,9 +726,9 @@ export declare function projectWorkingSetMessages(messages: unknown[], state: Wo
     quantizedFrontier: number;
     foldedCount: number;
 };
-/** Replace or append the immutable-prefix system part in place. */
+/** Append the immutable-prefix system part, or replace the one added before. */
 export declare function upsertWorkingSetSystemPrefix(system: unknown[], tier0Text: string, marker?: string): boolean;
-/** Attach or update the volatile delta on the tail without touching prefix. */
+/** Put the one volatile delta last, without touching the host's messages. */
 export declare function upsertWorkingSetMessageTailDelta(messages: unknown[], deltaText: string): boolean;
 /** Upsert one mutable frame using context[], content, then additionalContext. */
 export declare function upsertWorkingSetFrame(sink: unknown, frame: string): boolean;
@@ -1034,9 +1034,10 @@ export declare function resetSessionEpoch(sessionId: string | null | undefined):
 export declare function resetAllSessionEpochs(): void;
 /**
  * `session.hook("context")` handler. Reads `.NeuroStrata/active_session.json`
- * from the project root; when an active task exists and its baseline has not
- * been injected this epoch, injects `[NeuroStrata Active Context] ...` once.
- * Same-epoch repeat calls leave the event untouched.
+ * from the project root. An event with `system` and `messages` lists (OpenCode)
+ * gets the Golden Rules and the `[NeuroStrata Active Context]` frame on every
+ * call, because the host rebuilds both lists for each model call. Any other
+ * event gets the frame only when it changed.
  */
 export declare function sessionContextHandler(event: any, config: ResolvedConfig): Promise<void>;
 /** `session.hook("prompt")` handler: activate anchors before the model call. */
@@ -1095,9 +1096,7 @@ export declare const ENDING_SESSION_MAX_AGE_MS = 30000;
  * The last assistant message in a JSONL transcript (Claude Code's
  * `{type: "assistant", message: {content}}` or Codex's
  * `{payload: {role: "assistant", content}}`), whitespace folded and cut to
- * `max` characters. "No response requested." says nothing about the work, so
- * the message before it is used. Undefined when there is none or the file is
- * unreadable.
+ * `max` characters. Undefined when there is none or the file is unreadable.
  */
 export declare function lastAssistantExcerpt(transcriptPath: string | undefined, max?: number): string | undefined;
 /**
@@ -1119,7 +1118,7 @@ export declare function findReplacedSession(event: Record<string, unknown>, env:
 } | undefined;
 /**
  * SessionEnd (`end`) and PreCompact (`compact`): asks the daemon to write the
- * handoff on the task being worked on, and on `end` to end its claims. A
+ * handoff note on the session's tasks, and on `end` to end its claims. A
  * Claude `/clear` end first records itself under its Claude process, so the
  * start that follows can take its claims over. Never throws.
  */

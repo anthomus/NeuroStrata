@@ -1590,6 +1590,10 @@ async fn save_task(
 
 /// Pure staging helper for kinetic `TransitionTask` effects.
 /// Never writes to storage and unconditionally forbids transitioning to `done` (Lock 2).
+/// A status change runs the same holder check as `neurostrata_task_update`
+/// against `caller_session`, the session the call came from; `session` is
+/// only the tag the history entry records.
+#[allow(clippy::too_many_arguments)]
 pub fn stage_task_transition_at(
     id: &str,
     payload: &MemoryPayload,
@@ -1597,6 +1601,7 @@ pub fn stage_task_transition_at(
     note: &str,
     actor: &str,
     session: &str,
+    caller_session: Option<&str>,
     now_ts: i64,
 ) -> Result<(String, String, MemoryPayload), String> {
     let target_status = machine::Status::parse(new_status)
@@ -1626,6 +1631,12 @@ pub fn stage_task_transition_at(
                 from_status.as_str(),
                 target_status.as_str()
             ));
+        }
+    }
+    if from_status != target_status {
+        let row = payload.metadata.get("task").cloned().unwrap_or_default();
+        if let Some(why) = claim::refuse_non_holder(&row, caller_session, now_ts) {
+            return Err(format!("task {id} {why}"));
         }
     }
     let ctx = machine::Ctx {
@@ -21447,6 +21458,7 @@ exit 0
             &format!("use {key}"),
             "a",
             "s",
+            None,
             1,
         )
         .expect("staged");
@@ -24373,6 +24385,366 @@ exit 0
         for key in ["assignee", "session_id", "branch", "worktree"] {
             assert!(task.get(key).is_none(), "{key} stays: {task}");
         }
+    }
+
+    /// Defines three actions on the store: `pause` blocks a task, `start`
+    /// moves it to in progress and `release` moves it back to open.
+    async fn define_task_actions(store: &Arc<dyn VectorStore>) {
+        for (slug, status) in [
+            ("pause", "blocked"),
+            ("start", "in_progress"),
+            ("release", "open"),
+        ] {
+            let out = run_action(
+                store,
+                json!({ "namespace": "MyProj", "action": "define", "definition": {
+                    "slug": slug, "title": slug, "description": slug,
+                    "required_role": "editor",
+                    "parameters": { "task_id": { "param_type": "memory_id",
+                        "required": true, "target_memory_type": "task" } },
+                    "submission_criteria": [],
+                    "effects": [{ "op": "transition_task", "target_param": "task_id",
+                        "new_status": status, "note_template": slug }]
+                } }),
+            )
+            .await;
+            assert_eq!(out["ok"], true, "define {slug}: {out}");
+        }
+    }
+
+    async fn run_action(store: &Arc<dyn VectorStore>, args: Value) -> Value {
+        let out =
+            crate::server::handle_action_with_auth(&args, "admin", emb(), store.clone()).await;
+        serde_json::from_str(&out).unwrap()
+    }
+
+    /// An action changes the status of a claimed task only from the session
+    /// that holds it, the same check `neurostrata_task_update` runs.
+    #[tokio::test]
+    async fn an_action_changes_a_claimed_task_only_from_the_holder_session() {
+        let store = store_with_namespace("MyProj").await;
+        define_task_actions(&store).await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim_as(&store, &id, "ses_a").await;
+        let call = |op: &str, session: Option<&str>| {
+            let mut args = json!({ "namespace": "MyProj", "action": op, "slug": "pause",
+                                   "params": { "task_id": id } });
+            if let Some(s) = session {
+                args["session_id"] = json!(s);
+            }
+            args
+        };
+
+        for session in [Some("ses_b"), None] {
+            let out = run_action(&store, call("apply", session)).await;
+            assert_eq!(out["ok"], false, "{session:?}: {out}");
+            let failure = &out["submission_failures"][0];
+            assert_eq!(failure["code"], "task_transition_failed", "{out}");
+            assert!(
+                failure["message"].as_str().unwrap().contains("is held by"),
+                "{out}"
+            );
+            let out = run_action(&store, call("validate", session)).await;
+            assert_eq!(out["valid"], false, "validate {session:?}: {out}");
+        }
+        let task = stored_task(&store, &id).await;
+        assert_eq!(task["status"], "in_progress", "{task}");
+        assert_eq!(task["claim"]["holder"]["session_id"], "ses_a", "{task}");
+        assert!(task["claim"]["ended"].is_null(), "{task}");
+
+        let out = run_action(&store, call("apply", Some("ses_a"))).await;
+        assert_eq!(out["ok"], true, "{out}");
+        assert_eq!(stored_task(&store, &id).await["status"], "blocked");
+    }
+
+    /// Undoing an action changes the task's status back, so it runs the same
+    /// holder check, even when forced.
+    #[tokio::test]
+    async fn undoing_an_action_on_a_claimed_task_needs_the_holder_session() {
+        let store = store_with_namespace("MyProj").await;
+        define_task_actions(&store).await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        let out = run_action(
+            &store,
+            json!({ "namespace": "MyProj", "action": "apply", "slug": "pause",
+                    "params": { "task_id": id } }),
+        )
+        .await;
+        assert_eq!(out["ok"], true, "{out}");
+        let receipt = out["applied"]["receipt_id"].as_str().unwrap().to_string();
+        // ses_c reopens the blocked task and claims it.
+        let reply = handle_task_update(
+            json!({ "namespace": "MyProj", "id": id, "status": "open",
+                    "note": "unblocked", "session_id": "ses_c" }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        assert!(!reply.starts_with("ERROR"), "{reply}");
+        let reply = claim_as(&store, &id, "ses_c").await;
+        let task = stored_task(&store, &id).await;
+        assert_eq!(task["claim"]["holder"]["session_id"], "ses_c", "{reply}");
+        assert!(task["claim"]["ended"].is_null(), "{task}");
+
+        let undo = |session: Option<&str>| {
+            let mut args = json!({ "namespace": "MyProj", "action": "revert",
+                                   "receipt_id": receipt, "force": true });
+            if let Some(s) = session {
+                args["session_id"] = json!(s);
+            }
+            args
+        };
+        for session in [Some("ses_b"), None] {
+            let out = run_action(&store, undo(session)).await;
+            assert_eq!(out["ok"], false, "{session:?}: {out}");
+            assert!(
+                out["error"].as_str().unwrap().contains("is held by"),
+                "{out}"
+            );
+        }
+        let task = stored_task(&store, &id).await;
+        assert_eq!(task["status"], "in_progress", "{task}");
+        assert_eq!(task["claim"]["holder"]["session_id"], "ses_c", "{task}");
+
+        let out = run_action(&store, undo(Some("ses_c"))).await;
+        assert_eq!(out["ok"], true, "{out}");
+        assert_eq!(stored_task(&store, &id).await["status"], "open");
+    }
+
+    /// A scenario stages a task change only from the holder's session, and a
+    /// scenario that changes a claimed task is committed only by that session.
+    #[tokio::test]
+    async fn a_scenario_changes_a_claimed_task_only_from_the_holder_session() {
+        let store = store_with_namespace("MyProj").await;
+        define_task_actions(&store).await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim_as(&store, &id, "ses_a").await;
+        let scenario = |args: Value| {
+            let store = store.clone();
+            async move {
+                let out =
+                    crate::server::handle_scenario_with_auth(&args, "admin", emb(), store).await;
+                serde_json::from_str::<Value>(&out).unwrap()
+            }
+        };
+        let out = scenario(json!({ "namespace": "MyProj", "action": "create",
+                                   "scenario_id": "sc-1", "title": "pause it" }))
+        .await;
+        assert_eq!(out["ok"], true, "{out}");
+        let stage = |session: &str| {
+            json!({ "namespace": "MyProj", "action": "apply_action", "scenario_id": "sc-1",
+                    "slug": "pause", "params": { "task_id": id }, "session_id": session })
+        };
+        let out = scenario(stage("ses_b")).await;
+        assert_eq!(out["ok"], false, "{out}");
+        assert!(out.to_string().contains("is held by"), "{out}");
+        let out = scenario(stage("ses_a")).await;
+        assert_eq!(out["ok"], true, "{out}");
+
+        let commit = |session: Option<&str>| {
+            let mut args = json!({ "namespace": "MyProj", "action": "commit",
+                                   "scenario_id": "sc-1" });
+            if let Some(s) = session {
+                args["session_id"] = json!(s);
+            }
+            args
+        };
+        for session in [Some("ses_b"), None] {
+            let out = scenario(commit(session)).await;
+            assert_eq!(out["ok"], false, "{session:?}: {out}");
+            assert!(
+                out["error"].as_str().unwrap().contains("is held by"),
+                "{out}"
+            );
+        }
+        assert_eq!(stored_task(&store, &id).await["status"], "in_progress");
+
+        let out = scenario(commit(Some("ses_a"))).await;
+        assert_eq!(out["ok"], true, "{out}");
+        assert_eq!(stored_task(&store, &id).await["status"], "blocked");
+    }
+
+    /// An undo that restores a released claim gives it back only to the
+    /// session making the undo; for any other caller, or none, it stays ended.
+    #[tokio::test]
+    async fn an_undo_gives_a_released_claim_back_only_to_its_own_session() {
+        for (undo_session, kept) in [(Some("ses_a"), true), (Some("ses_b"), false), (None, false)] {
+            let store = store_with_namespace("MyProj").await;
+            define_task_actions(&store).await;
+            let id = create_task(&store, "MyProj", "the work", 2).await;
+            claim_as(&store, &id, "ses_a").await;
+            let out = run_action(
+                &store,
+                json!({ "namespace": "MyProj", "action": "apply", "slug": "release",
+                        "params": { "task_id": id }, "session_id": "ses_a" }),
+            )
+            .await;
+            assert_eq!(out["ok"], true, "{out}");
+            let mut undo = json!({ "namespace": "MyProj", "action": "revert",
+                                   "receipt_id": out["applied"]["receipt_id"] });
+            if let Some(s) = undo_session {
+                undo["session_id"] = json!(s);
+            }
+            let out = run_action(&store, undo).await;
+            assert_eq!(out["ok"], true, "{undo_session:?}: {out}");
+
+            let task = stored_task(&store, &id).await;
+            assert_eq!(task["status"], "in_progress", "{task}");
+            assert_eq!(
+                claim::is_unheld(Some(&task)),
+                !kept,
+                "{undo_session:?}: {task}"
+            );
+            if kept {
+                assert_eq!(task["claim"]["holder"]["session_id"], "ses_a", "{task}");
+                assert!(task["claim"]["ended"].is_null(), "{task}");
+                assert_eq!(task["session_id"], "ses_a", "{task}");
+            } else {
+                assert_eq!(task["claim"]["ended"]["reason"], "released", "{task}");
+                assert!(task.get("session_id").is_none(), "{task}");
+            }
+        }
+    }
+
+    /// A forced undo that leaves the status as it is but would rewrite the
+    /// claim of the session holding the task now is refused for any other
+    /// session.
+    #[tokio::test]
+    async fn a_forced_undo_cannot_rewrite_another_sessions_claim() {
+        let store = store_with_namespace("MyProj").await;
+        define_task_actions(&store).await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim_as(&store, &id, "ses_a").await;
+        // A note-only action: the status stays in progress.
+        let out = run_action(
+            &store,
+            json!({ "namespace": "MyProj", "action": "apply", "slug": "start",
+                    "params": { "task_id": id }, "session_id": "ses_a" }),
+        )
+        .await;
+        assert_eq!(out["ok"], true, "{out}");
+        let receipt = out["applied"]["receipt_id"].clone();
+        // ses_a lets go and ses_c takes the task: same status, another claim.
+        let reply = handle_task_update(
+            json!({ "namespace": "MyProj", "id": id, "status": "open",
+                    "note": "handing back", "session_id": "ses_a" }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        assert!(!reply.starts_with("ERROR"), "{reply}");
+        claim_as(&store, &id, "ses_c").await;
+        let task = stored_task(&store, &id).await;
+        assert_eq!(task["status"], "in_progress", "{task}");
+        assert_eq!(task["claim"]["holder"]["session_id"], "ses_c", "{task}");
+
+        for session in [Some("ses_a"), Some("ses_b"), None] {
+            let mut undo = json!({ "namespace": "MyProj", "action": "revert",
+                                   "receipt_id": receipt, "force": true });
+            if let Some(s) = session {
+                undo["session_id"] = json!(s);
+            }
+            let out = run_action(&store, undo).await;
+            assert_eq!(out["ok"], false, "{session:?}: {out}");
+            assert!(
+                out["error"].as_str().unwrap().contains("is held by"),
+                "{out}"
+            );
+        }
+        let task = stored_task(&store, &id).await;
+        assert_eq!(task["claim"]["holder"]["session_id"], "ses_c", "{task}");
+        assert!(task["claim"]["ended"].is_null(), "{task}");
+    }
+
+    /// Undoing an action that only added a note keeps the claim the task has
+    /// now, whoever makes the undo.
+    #[tokio::test]
+    async fn undoing_a_note_only_action_keeps_the_holders_claim() {
+        let store = store_with_namespace("MyProj").await;
+        define_task_actions(&store).await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim_as(&store, &id, "ses_a").await;
+        let out = run_action(
+            &store,
+            json!({ "namespace": "MyProj", "action": "apply", "slug": "start",
+                    "params": { "task_id": id }, "session_id": "ses_a" }),
+        )
+        .await;
+        assert_eq!(out["ok"], true, "{out}");
+        let before = stored_task(&store, &id).await;
+
+        let out = run_action(
+            &store,
+            json!({ "namespace": "MyProj", "action": "revert",
+                    "receipt_id": out["applied"]["receipt_id"], "session_id": "ses_b" }),
+        )
+        .await;
+        assert_eq!(out["ok"], true, "{out}");
+        let task = stored_task(&store, &id).await;
+        assert_eq!(task["status"], "in_progress", "{task}");
+        assert_eq!(task["claim"], before["claim"], "{task}");
+        assert!(task["claim"]["ended"].is_null(), "{task}");
+        assert_eq!(task["session_id"], "ses_a", "{task}");
+    }
+
+    /// A scenario that retires a claimed task is committed only by the
+    /// session holding it.
+    #[tokio::test]
+    async fn a_scenario_retires_a_claimed_task_only_from_the_holder_session() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim_as(&store, &id, "ses_a").await;
+        let scenario = |args: Value| {
+            let store = store.clone();
+            async move {
+                let out =
+                    crate::server::handle_scenario_with_auth(&args, "admin", emb(), store).await;
+                serde_json::from_str::<Value>(&out).unwrap()
+            }
+        };
+        let out = scenario(json!({ "namespace": "MyProj", "action": "create",
+                                   "scenario_id": "sc-r", "title": "retire it" }))
+        .await;
+        assert_eq!(out["ok"], true, "{out}");
+        let out = scenario(json!({ "namespace": "MyProj", "action": "stage_memory",
+                                   "scenario_id": "sc-r", "memory_id": "fact-r",
+                                   "memory_type": "fact", "content": "the work is not needed",
+                                   "retire_id": id }))
+        .await;
+        assert_eq!(out["ok"], true, "{out}");
+        for session in [Some("ses_b"), None] {
+            let mut args = json!({ "namespace": "MyProj", "action": "commit",
+                                   "scenario_id": "sc-r" });
+            if let Some(s) = session {
+                args["session_id"] = json!(s);
+            }
+            let out = scenario(args).await;
+            assert_eq!(out["ok"], false, "{session:?}: {out}");
+            assert!(
+                out["error"].as_str().unwrap().contains("is held by"),
+                "{out}"
+            );
+        }
+        assert_eq!(stored_task(&store, &id).await["status"], "in_progress");
+    }
+
+    /// The task step of an action refuses a session that does not hold the
+    /// task, and a call without a session.
+    #[tokio::test]
+    async fn an_action_step_refuses_a_session_that_does_not_hold_the_task() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim_as(&store, &id, "ses_a").await;
+        let (_, payload) = store.get("MyProj", &id).await.unwrap().unwrap();
+        let now = chrono::Utc::now().timestamp();
+        for session in [Some("ses_b"), None] {
+            let err = stage_task_transition_at(&id, &payload, "open", "go", "op", "", session, now)
+                .unwrap_err();
+            assert!(err.contains("is held by"), "{session:?}: {err}");
+        }
+        // A note without a status change stays open to every session.
+        stage_task_transition_at(&id, &payload, "in_progress", "a note", "op", "", None, now)
+            .expect("note");
     }
 
     #[tokio::test]
