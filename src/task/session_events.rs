@@ -485,6 +485,7 @@ pub(crate) async fn handle_session_event_at(
                             namespace: namespace.as_str(),
                             root: &root,
                             now,
+                            timed: timed_at.is_some(),
                             did: &mut did,
                         };
                         note_session_tasks(&mut w, old, &carried, false, None).await;
@@ -519,6 +520,7 @@ pub(crate) async fn handle_session_event_at(
                 namespace: namespace.as_str(),
                 root: &root,
                 now,
+                timed: timed_at.is_some(),
                 did: &mut did,
             };
             end_session(&mut w, session, &handoff, timed_at).await;
@@ -535,6 +537,7 @@ pub(crate) async fn handle_session_event_at(
                 namespace: namespace.as_str(),
                 root: &root,
                 now,
+                timed: timed_at.is_some(),
                 did: &mut did,
             };
             compact_session(&mut w, session, &handoff).await;
@@ -800,11 +803,11 @@ fn task_value(task: &Task) -> Value {
 
 /// The claim `session` holds on `task` and has not ended.
 fn held_claim(task: &Task, session: &str) -> Option<claim::Claim> {
-    if task.status() != Status::InProgress {
+    let value = task_value(task);
+    if claim::status_of(&value) != Some(Status::InProgress) {
         return None;
     }
-    claim::read_claim(&task_value(task))
-        .filter(|c| c.ended.is_none() && c.holder.session_id == session)
+    claim::read_claim(&value).filter(|c| c.ended.is_none() && c.holder.session_id == session)
 }
 
 fn row_task(row: &SearchResult) -> Task {
@@ -842,9 +845,7 @@ fn keep_legacy_lease(before: &Task, after: &mut Task) {
 /// Whether `row` is a task in progress at `now` (P3-13): the handler's clock,
 /// so retired-row filtering is testable against the injected time.
 fn in_progress(row: &SearchResult, now: i64) -> bool {
-    gate::is_task(row)
-        && !gate::is_retired(&row.payload.metadata, now)
-        && gate::task_status(row) == Status::InProgress
+    gate::is_task(row) && !gate::is_retired(&row.payload.metadata, now) && claim::in_progress(row)
 }
 
 /// The namespace's in-progress tasks at `now`.
@@ -877,6 +878,10 @@ struct SessionWrite<'a> {
     namespace: &'a str,
     root: &'a Path,
     now: i64,
+    /// Whether `now` is the event's own time (`occurred_at`). Without it
+    /// `now` is when the report came in, so no claim can be made after the
+    /// event; one dated later means the clock went back.
+    timed: bool,
     did: &'a mut Outcome,
 }
 
@@ -887,19 +892,25 @@ fn is_after(t: i64, at: &str) -> bool {
 
 /// The claim `session` had on `row` at its event stamped `at`. One this same
 /// event already ended still counts, so a report sent again after a failed
-/// write sees the same claims. A report can arrive late, so a claim made
-/// after its event does not count.
-fn claim_at_event(row: &SearchResult, session: &str, at: &str) -> Option<claim::Claim> {
+/// write sees the same claims. A report can arrive late, so with `timed`
+/// (the event's own time, [`SessionWrite::timed`]) a claim made after its
+/// event does not count.
+fn claim_at_event(
+    row: &SearchResult,
+    session: &str,
+    at: &str,
+    timed: bool,
+) -> Option<claim::Claim> {
     claim::read_claim(row.payload.metadata.get("task")?).filter(|c| {
         c.holder.session_id == session
             && c.ended
                 .as_ref()
                 .is_none_or(|e| e.reason == EndReason::SessionEnded && e.at == at)
-            && !c
-                .claimed_at
-                .as_deref()
-                .and_then(stamp_epoch)
-                .is_some_and(|t| is_after(t, at))
+            && !(timed
+                && c.claimed_at
+                    .as_deref()
+                    .and_then(stamp_epoch)
+                    .is_some_and(|t| is_after(t, at)))
     })
 }
 
@@ -908,9 +919,9 @@ fn claim_at_event(row: &SearchResult, session: &str, at: &str) -> Option<claim::
 /// whose work its last message is not about. On a tie (a handover moves every
 /// claim at once) the task with the latest handoff wins, then the id. Only a
 /// claim it had at the event ([`claim_at_event`]) and a note from before it
-/// count.
-fn worked_on(rows: &[SearchResult], session: &str, at: &str) -> Option<String> {
-    let is_later = |t: i64| is_after(t, at);
+/// count; without `timed` nothing is after the event.
+fn worked_on(rows: &[SearchResult], session: &str, at: &str, timed: bool) -> Option<String> {
+    let is_later = |t: i64| timed && is_after(t, at);
     let last_act = |task: &Value, c: &claim::Claim| {
         let noted = task
             .get("history")
@@ -936,7 +947,7 @@ fn worked_on(rows: &[SearchResult], session: &str, at: &str) -> Option<String> {
     rows.iter()
         .filter_map(|row| {
             let task = row.payload.metadata.get("task")?;
-            let c = claim_at_event(row, session, at)?;
+            let c = claim_at_event(row, session, at, timed)?;
             let handoff_at = handoff_entry(task)
                 .and_then(|h| h.get("at"))
                 .and_then(Value::as_str)
@@ -980,10 +991,10 @@ async fn note_session_tasks(
     let root_str = w.root.to_string_lossy();
     let at = utc(w.now);
     // Worked out before any claim ends, from the claims the event found.
-    let target = worked_on(&rows, session, &at).and_then(|id| {
+    let target = worked_on(&rows, session, &at, w.timed).and_then(|id| {
         let held = rows
             .iter()
-            .filter(|r| claim_at_event(r, session, &at).is_some());
+            .filter(|r| claim_at_event(r, session, &at, w.timed).is_some());
         let tree = TaskTree::new(&all, w.now);
         tree.focus_above(held.collect(), &id).map(|f| f.id.clone())
     });
@@ -1159,10 +1170,10 @@ async fn compact_session(w: &mut SessionWrite<'_>, session: &str, handoff: &Hand
 /// session `old` (or its subagent) may have worked and claimed in another
 /// worktree than the one it started in, or named none.
 fn handover_candidate(task: &Task, old: &str, now: i64) -> Option<claim::Claim> {
-    if task.status() != Status::InProgress {
+    let value = task_value(task);
+    if claim::status_of(&value) != Some(Status::InProgress) {
         return None;
     }
-    let value = task_value(task);
     let c = claim::read_claim(&value).filter(|c| c.holder.session_id == old)?;
     let state = claim::liveness(Some(&c), claim::updated_at_of(Some(&value), now), now);
     let since_end = c
@@ -1366,7 +1377,7 @@ pub(crate) fn handoffs_for(
 ) -> Vec<Value> {
     let mut out = Vec::new();
     for row in rows {
-        if gate::task_status(row) != Status::InProgress {
+        if !claim::in_progress(row) {
             continue;
         }
         let Some(value) = row.payload.metadata.get("task") else {
@@ -2948,6 +2959,9 @@ mod tests {
             task.get("session_id").is_none(),
             "the lease fields must clear: {task}"
         );
+        // The report carries no time of its own, so a claim dated after it
+        // means the clock went back: the task still gets the handoff.
+        assert!(!handoff(&task).is_empty(), "{task}");
     }
 
     /// A true backward wall clock: the daemon clock is behind the claim it
@@ -2970,6 +2984,11 @@ mod tests {
         let c = claim_of(&f.store, "t-back").await;
         let ended = c.ended.clone().expect("the lease must not stay live");
         assert_eq!(ended.at, utc(NOW), "dated at the cycle anchor");
+        let task = task_of(&f.store, "t-back").await;
+        assert!(
+            !handoff(&task).is_empty(),
+            "the handoff still lands: {task}"
+        );
     }
 
     /// The report selector is guarded: only a recorded end may be reported

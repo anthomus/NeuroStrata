@@ -597,7 +597,7 @@ mod tests {
     }
 
     #[test]
-    fn a_claim_given_back_beside_a_focus_is_extra() {
+    fn a_claim_given_beside_a_focus_is_extra() {
         let held = |id: &str, parents: &[&str], at: &str| {
             claimed_at(row(id, parents, &[], "in_progress", Some("s")), at)
         };
@@ -617,7 +617,7 @@ mod tests {
         assert_eq!(
             extra(&rows, &["A", "B", "X"]),
             ["X"],
-            "of two trees given back, the one claimed first stays"
+            "of two trees given, the one claimed first stays"
         );
     }
 

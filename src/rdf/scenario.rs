@@ -117,7 +117,7 @@ pub enum ScenarioCommitOutcome {
         committed_upserts: Vec<String>,
         committed_retirements: Vec<String>,
         committed_edges: usize,
-        /// The task rows it wrote, for the claims they end or give back. Not
+        /// The task rows it wrote, for the claims they end or give. Not
         /// in the reply: the rows name their sessions.
         #[serde(skip)]
         task_deltas: Vec<crate::rdf::action::TaskDelta>,
@@ -2009,7 +2009,7 @@ pub async fn commit_scenario(
     })
 }
 
-/// A scenario's change to a task row, for the claims it ends or gives back:
+/// A scenario's change to a task row, for the claims it ends or gives:
 /// a task that is retired, or replaced by another kind of row, lets go of its
 /// tree as in `neurostrata_task_update`. `None` when neither row is a task.
 fn task_delta(

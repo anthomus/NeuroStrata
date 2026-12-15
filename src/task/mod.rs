@@ -24792,6 +24792,50 @@ exit 0
         }
     }
 
+    /// An undo that takes a task back to blocked releases the claim, as
+    /// blocking does, and the holder's claims below it go along.
+    #[tokio::test]
+    async fn an_undo_back_to_blocked_releases_the_claim_and_its_tree() {
+        let store = store_with_namespace("MyProj").await;
+        define_task_actions(&store).await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        let reply = handle_task_create(
+            json!({ "namespace": "MyProj", "title": "its subtask", "parent_id": id }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        let sub: Value = serde_json::from_str(&reply).expect("json reply");
+        let sub = sub["id"].as_str().unwrap().to_string();
+        let act = |slug: &str| {
+            json!({ "namespace": "MyProj", "action": "apply", "slug": slug,
+                    "params": { "task_id": id } })
+        };
+        assert_eq!(run_action(&store, act("pause")).await["ok"], true);
+        let unblocked = run_action(&store, act("release")).await;
+        assert_eq!(unblocked["ok"], true, "{unblocked}");
+        claim_as(&store, &id, "ses_a").await;
+        claim_as(&store, &sub, "ses_a").await;
+        assert_eq!(stored_task(&store, &sub).await["status"], "in_progress");
+
+        let out = run_action(
+            &store,
+            json!({ "namespace": "MyProj", "action": "revert", "force": true,
+                    "receipt_id": unblocked["applied"]["receipt_id"],
+                    "session_id": "ses_a" }),
+        )
+        .await;
+        assert_eq!(out["ok"], true, "{out}");
+        assert_eq!(out["released_with"], json!([sub]), "{out}");
+        let task = stored_task(&store, &id).await;
+        assert_eq!(task["status"], "blocked", "{task}");
+        assert_eq!(task["claim"]["ended"]["reason"], "released", "{task}");
+        assert!(task.get("session_id").is_none(), "{task}");
+        let below = stored_task(&store, &sub).await;
+        assert_eq!(below["status"], "open", "{below}");
+        assert_eq!(below["claim"]["ended"]["reason"], "released", "{below}");
+    }
+
     /// The current holder's undo of another session's action keeps the
     /// holder's claim. A forced undo that would also take out notes added
     /// since is refused for every other session.
@@ -41606,7 +41650,7 @@ exit 0
         }
 
         #[tokio::test]
-        async fn with_the_switch_off_a_claim_an_action_gave_back_stays() {
+        async fn with_the_switch_off_a_claim_an_action_gave_stays() {
             let store = store_with_namespace("MyProj").await;
             let (first, second) = two_old_trees(&store, "ses_a").await;
             let after = store.get("MyProj", &second).await.unwrap().unwrap().1;

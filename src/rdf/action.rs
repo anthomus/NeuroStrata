@@ -3713,9 +3713,9 @@ pub async fn revert_action(
                     crate::task::machine::Status::parse(actual_status),
                     crate::task::machine::Status::parse(&before_status),
                 ) {
-                    // The same rule as a normal transition: leaving in
-                    // progress for open or blocked, and blocking a held open
-                    // task, end the claim.
+                    // The same rule as a normal transition
+                    // (`Task::releases_claim`): leaving in progress for open
+                    // or blocked, and blocking a held open task, end the claim.
                     (Some(from), Some(to)) => {
                         crate::formal_kernel::task_step(
                             from.to_kernel(),
@@ -3724,11 +3724,11 @@ pub async fn revert_action(
                             true,
                         )
                         .is_ok()
-                            && crate::formal_kernel::task_step_ends_claim(
-                                from.to_kernel(),
-                                to.to_kernel(),
-                                !crate::task::claim::is_unheld(Some(&current_row)),
-                            )
+                            && crate::task::machine::Task {
+                                id: delta.after_id.clone(),
+                                payload: current_task.clone(),
+                            }
+                            .releases_claim(to)
                     }
                     _ => false,
                 };
