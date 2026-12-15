@@ -47,7 +47,7 @@ A task with restricted access is not shown. The page only says how many there ar
 
 While a daemon runs, it writes the page again soon after a task changes, and an open page reloads itself. "Updated" is the time of the last change on the board, so an old time does not mean that the page is behind. Without a daemon the page does not update, and the command says so.
 
-The pages are in `boards/` in NeuroStrata's config folder, `~/.config/neurostrata/boards/`, one per project, outside your repositories. To turn the board off, set `coordination.task_board` to `false`; see [Task board](ops/building.md#task-board). `--text` works either way.
+The pages are in `boards/` in NeuroStrata's config folder, `~/.config/neurostrata/boards/`, one per project, outside your repositories. To turn the board off, set `coordination.task_board` to `false`; see [Task board](ops/building.md#task-board). While it is off, the command says so and shows nothing, also with `--text`.
 
 ---
 

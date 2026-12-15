@@ -47,13 +47,15 @@ The tree is worked out from the tasks' parents and `blocked_by`, at any depth, a
 
 The task board is a local read-only page that shows the user a project's tasks. The [UI guide](../ui-guide.md#2-task-board) describes what is on it. The store stays the only record: the page is computed from the task rows, and no agent has to keep it current.
 
-When only the user can decide something, an agent puts the question on the task with `needs_user` on `neurostrata_task_update`, and the board shows it first. Agents do not read the board; they use `neurostrata_task_list`.
+When only the user can decide something, an agent puts the question on the task with `needs_user` on `neurostrata_task_update`, and the board shows it first. The task board is for the user: an agent calls `neurostrata_task_board` only when the user asks to see it, and uses `neurostrata_task_list` for its own work.
+
+**Tool.** `neurostrata_task_board` brings the project's page up to date and returns its path, and the board as text when asked. It needs no session and changes no task. `neurostrata-mcp task board` calls it. There is no HTTP route for it.
 
 **How it stays current.** The board follows the store's writes, because no event covers every task change: a claim, a release or a status change sends none. A write to a task only adds its project to a set in memory (`src/store/task_changes.rs`), so a task call never waits for the page. A loop in the daemon (`src/task/board_file.rs`) waits 2 seconds for more changes, reads the tasks of each changed project, and replaces the file if the board is different. Then it pauses for 10 seconds. A failure is logged and tried again. At its start the daemon goes through every project, since tasks may have changed without it.
 
 **One set of rules.** What counts as ready, stale or part of a tree comes from the same code that the task tools use (`src/task/board.rs`).
 
-**Switch.** `coordination.task_board: false` in the daemon's config file turns the pages off and removes them. See [Task board](../ops/building.md#task-board).
+**Switch.** `coordination.task_board: false` in the daemon's config file turns the pages off and removes them. The tool then leaves the tool list, and a call gets one line saying the board is off and in which file. See [Task board](../ops/building.md#task-board).
 
 ## The Three Soft Locks
 
