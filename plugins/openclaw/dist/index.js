@@ -3540,34 +3540,43 @@ export async function loadWorkingSet(scopeInput) {
     const active = wsScope(scopeInput);
     if (active === null)
         return wsBlankState(wsFallbackScope(scopeInput));
-    const clean = wsBlankState(active);
     const loaded = wsReadParent(active);
     if (loaded.status !== 'valid' ||
         !Object.hasOwn(loaded.parent, 'working_set'))
-        return clean;
-    const raw = loaded.parent.working_set;
+        return wsBlankState(active);
+    const held = wsHeldState(loaded.parent.working_set, active);
+    return 'state' in held ? held.state : wsBlankState(active);
+}
+/**
+ * The stored working set as `active` may use it: its own state, a newer
+ * epoch of it (adopted without what that epoch sent), or a clean state for
+ * an older epoch. A state of another project, namespace or session, or one
+ * that does not validate, comes back as a problem instead.
+ */
+function wsHeldState(raw, active) {
     const exact = wsValidateState(raw, active);
     if (exact !== null)
-        return exact;
+        return { state: exact, scope: active };
     const persisted = wsRecord(raw);
-    if (!persisted ||
-        persisted.project_id !== active.projectId ||
+    if (!persisted || !wsU32(persisted.epoch))
+        return { problem: 'malformed' };
+    if (persisted.project_id !== active.projectId ||
         persisted.namespace !== active.namespace ||
-        persisted.session_id !== active.sessionId ||
-        !wsU32(persisted.epoch) ||
-        persisted.epoch < active.epoch)
-        return clean;
+        persisted.session_id !== active.sessionId)
+        return { problem: 'held by another project, namespace or session' };
+    if (persisted.epoch < active.epoch)
+        return { state: wsBlankState(active), scope: active };
     const adoptedScope = { ...active, epoch: persisted.epoch };
     const adopted = wsValidateState(raw, adoptedScope);
     if (adopted === null)
-        return clean;
+        return { problem: 'malformed' };
     adopted.tool_output_stubs = [];
     adopted.tool_output_digests = [];
     adopted.recent_event_ids = [];
     adopted.frame_fingerprint = wsEmptyFingerprint();
     adopted.last_injected_fingerprint = wsEmptyFingerprint();
     adopted.golden_injected_fingerprint = wsEmptyFingerprint();
-    return adopted;
+    return { state: adopted, scope: adoptedScope };
 }
 /** Merge only working_set into a valid parent session file, best effort. */
 export async function persistWorkingSet(scopeInput, stateInput) {
@@ -4269,13 +4278,30 @@ export async function recordReadOutput(scopeInput, rawText, toolName, filePath, 
     const output = wsReadOutputMetadata(scope, rawText, toolName, filePath, governingIds);
     if (output === null)
         return;
-    mutateSessionFileLocked(scope.projectRoot, join(scope.projectRoot, '.NeuroStrata', 'active_session.json'), (current) => {
+    const sessionPath = join(scope.projectRoot, '.NeuroStrata', 'active_session.json');
+    // A stored working set this read cannot use stays as it is, and says why.
+    const refuse = (problem) => warnSessionFile(`recordReadOutput:${problem}:${sessionPath}`, `${sessionPath}: the working set is ${problem}; it was left as it is and the read was not recorded`);
+    mutateSessionFileLocked(scope.projectRoot, sessionPath, (current) => {
         const parent = current ?? {};
-        const held = wsValidateState(parent.working_set, scope) ?? wsBlankState(scope);
-        wsRecordToolOutput(held, scope, output);
-        const next = wsValidateState(sweepWorkingSet(held), scope);
-        if (next === null)
+        const held = Object.hasOwn(parent, 'working_set')
+            ? wsHeldState(parent.working_set, scope)
+            : { state: wsBlankState(scope), scope };
+        if ('problem' in held) {
+            refuse(held.problem);
             return undefined;
+        }
+        // A newer epoch's digest ids carry that epoch.
+        const record = held.scope.epoch === scope.epoch
+            ? output
+            : wsReadOutputMetadata(held.scope, rawText, toolName, filePath, governingIds);
+        if (record === null)
+            return undefined;
+        wsRecordToolOutput(held.state, held.scope, record);
+        const next = wsValidateState(sweepWorkingSet(held.state), held.scope);
+        if (next === null) {
+            refuse('invalid after this read was added');
+            return undefined;
+        }
         parent.working_set = next;
         return parent;
     }, WORKING_SET_MAX_ACTIVE_SESSION_BYTES);

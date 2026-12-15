@@ -10603,6 +10603,96 @@ describe('working-set read record and recall dehydration', () => {
     }
   })
 
+  /** Record one read with `stored` as the working set; return the file and warnings. */
+  async function recordOver(stored, callerScope) {
+    const root = callerScope.projectRoot
+    wsParent(root, wsState(callerScope), { working_set: stored })
+    const warnings = []
+    const origError = console.error
+    console.error = (...args) => warnings.push(args.join(' '))
+    try {
+      await recordReadOutput(callerScope, 'read text', 'read', 'src/a.ts', [])
+    } finally {
+      console.error = origError
+    }
+    const file = JSON.parse(
+      readFileSync(join(root, '.NeuroStrata', 'active_session.json'), 'utf8')
+    )
+    return { stored: file.working_set, warnings }
+  }
+
+  it('leaves a malformed working set as it is and says so', async () => {
+    const root = canonicalTempDir('ns-core-ws-read-malformed-')
+    try {
+      const scope = wsScope(root)
+      const malformed = { ...wsState(scope), roots: 'not a list' }
+      const { stored, warnings } = await recordOver(malformed, scope)
+      assert.deepEqual(stored, malformed)
+      assert.ok(
+        warnings.some((w) => w.includes('read was not recorded')),
+        warnings.join('\n')
+      )
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it("leaves another session's working set as it is and says so", async () => {
+    const root = canonicalTempDir('ns-core-ws-read-other-')
+    try {
+      const scope = wsScope(root)
+      const other = wsState(wsScope(root, { sessionId: 'other-session' }), {
+        young_gen: [wsNode('mem:kept', 'memory')]
+      })
+      const { stored, warnings } = await recordOver(other, scope)
+      assert.deepEqual(stored, other)
+      assert.ok(
+        warnings.some((w) => w.includes('read was not recorded')),
+        warnings.join('\n')
+      )
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('keeps a newer epoch and its nodes, as loading does', async () => {
+    const root = canonicalTempDir('ns-core-ws-read-epoch-')
+    try {
+      const newer = wsScope(root, { epoch: 2 })
+      const held = wsState(newer, { young_gen: [wsNode('mem:kept', 'memory')] })
+      const { stored, warnings } = await recordOver(held, wsScope(root))
+      assert.deepEqual(warnings, [])
+      assert.equal(stored.epoch, 2)
+      assert.deepEqual(
+        stored.young_gen.map((node) => node.id),
+        ['mem:kept']
+      )
+      assert.equal(stored.tool_output_digests.length, 1)
+      assert.equal(stored.tool_output_digests[0].epoch, 2)
+      const loaded = await loadWorkingSet(newer)
+      assert.equal(loaded.tool_output_digests.length, 1)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('starts over from an older epoch, as loading does', async () => {
+    const root = canonicalTempDir('ns-core-ws-read-old-epoch-')
+    try {
+      const old = wsState(wsScope(root), {
+        young_gen: [wsNode('mem:old', 'memory')]
+      })
+      const scope = wsScope(root, { epoch: 1 })
+      const { stored, warnings } = await recordOver(old, scope)
+      assert.deepEqual(warnings, [])
+      assert.equal(stored.epoch, 1)
+      assert.deepEqual(stored.young_gen, [])
+      assert.equal(stored.tool_output_digests.length, 1)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
   it('records each read once and counts repeats, without its text', async () => {
     const root = canonicalTempDir('ns-core-ws-tool-')
     try {
