@@ -3521,19 +3521,28 @@ async fn file_touch_plan(
     }
     #[cfg(test)]
     crate::task::run_task_delivery_after_plan_hook(delivered);
-    // What the session holds is read once, after every lookup: a lifecycle
-    // report during them made the epoch stale, and a stale touch leaves
-    // nothing out and records nothing, as a stale snapshot does.
-    if let (Some(scope), Some(e)) = (&scope, epoch) {
-        if delivered.epoch(scope) != e {
-            epoch = None;
+    // What the session holds is read once, after every lookup, under one
+    // lock with the epoch check: a lifecycle report during them made the
+    // epoch stale, and a stale touch leaves nothing out and records
+    // nothing, as a stale snapshot does.
+    let held = match (&scope, epoch) {
+        (Some(scope), Some(e)) => {
+            let keys = per_file
+                .iter()
+                .flatten()
+                .filter_map(|row| row["delivery_key"].as_str());
+            delivered.held_for_touch(scope, e, keys)
         }
+        _ => None,
+    };
+    if held.is_none() {
+        epoch = None;
     }
-    if let (Some(scope), Some(_)) = (&scope, epoch) {
+    if let Some(held) = held {
         for rows in &mut per_file {
             rows.retain(|row| {
                 let key = row["delivery_key"].as_str().unwrap_or_default();
-                if !delivered.suppresses_delivery(scope, key) {
+                if !held.contains(key) {
                     return true;
                 }
                 let id = row["id"].as_str().unwrap_or_default();

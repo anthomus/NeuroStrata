@@ -5898,7 +5898,8 @@ mod tests {
 
     /// Ending through either route stops suppression on the other. Resume
     /// revives only its reporting route, so a mixed-header client safely gets
-    /// the memories again until it reports Resume on the other route too.
+    /// the memories again until it reports Resume on the other route too, or
+    /// an emptying report reaches it.
     #[tokio::test]
     async fn a_resume_revives_only_its_reporting_route_after_an_end() {
         let alice = Some("alice");
@@ -5940,6 +5941,52 @@ mod tests {
         routes.end(alice).await;
         assert_eq!(routes.touch(alice).await, ["rule:a"], "alice ended");
         assert!(routes.touch(bob).await.is_empty(), "bob stays live");
+    }
+
+    /// A mixed-header client that reports on one route only: after an end and
+    /// a resume, a clear on the reporting route brings the other route back.
+    #[tokio::test]
+    async fn a_clear_on_the_reporting_route_revives_the_other_route() {
+        let alice = Some("alice");
+        for (tag, calls, reports) in [
+            ("ledger-clear-header-on-calls", alice, None),
+            ("ledger-clear-header-on-reports", None, alice),
+        ] {
+            let routes = LedgerRoutes::new(tag).await;
+            routes.report(reports, "startup").await;
+            assert_eq!(routes.touch(calls).await, ["rule:a"], "{tag}: first touch");
+            routes.end(reports).await;
+            routes.report(reports, "resume").await;
+            assert_eq!(routes.touch(calls).await, ["rule:a"], "{tag}: still ended");
+            routes.report(reports, "clear").await;
+            assert_eq!(routes.touch(calls).await, ["rule:a"], "{tag}: cleared");
+            assert!(
+                routes.touch(calls).await.is_empty(),
+                "{tag}: revived, it holds what it got"
+            );
+        }
+    }
+
+    /// A stale touch records nothing: a memory it sent goes out again on the
+    /// next touch of the resumed context.
+    #[tokio::test]
+    async fn a_stale_touch_records_nothing() {
+        let routes = LedgerRoutes::new("ledger-stale-touch-records").await;
+        routes.report(None, "startup").await;
+        let ledger = routes.state.delivered.clone();
+        let hook_ledger = ledger.clone();
+        crate::task::set_task_delivery_after_plan_hook(&ledger, move || {
+            let scope = crate::context::delivered::SessionScope::new("ns", "s1", None);
+            hook_ledger.end_session(&scope);
+            hook_ledger.begin_session_epoch(&scope, crate::context::delivered::EpochStart::Resume);
+        });
+        assert_eq!(routes.touch(None).await, ["rule:a"], "stale: sent");
+        assert_eq!(
+            routes.touch(None).await,
+            ["rule:a"],
+            "the stale touch recorded nothing"
+        );
+        assert!(routes.touch(None).await.is_empty(), "now it holds it");
     }
 
     /// #766 P2-2: the route derives the principal from the transport only.

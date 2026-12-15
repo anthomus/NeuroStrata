@@ -168,12 +168,14 @@ While a scope is ended, a file touch gets no epoch (`open_touch`): it leaves
 nothing out and records nothing, so a later process that passes the ended
 session's id cannot add to the set a `Resume` keeps. The ended mark lives only
 on a scope the ledger holds, so a `Resume` keeps the set only of a scope that
-is reported or ended. A set that file touches alone built, as after eviction,
-idle expiry, a restart or a missed `End`, starts over with a new epoch, which
-also makes any touch leased before it stale. Every path checks its epoch after
+is reported or ended, the reporting scope and each subagent scope it revives
+alike. A set that file touches alone built and no `End` reached, as after
+eviction, idle expiry or a restart, starts over with a new epoch, which also
+makes any touch leased before it stale. Every path checks its epoch after
 planning, and a stale reply leaves nothing out and records nothing: the
 snapshot, task create, claim and get, and file touch, which reads what the
-session holds once, after all its lookups. Give-backs and settles are applied
+session holds once, after all its lookups, under one lock with its epoch
+check. Give-backs and settles are applied
 before `open_reply` checks whether the session is reported, so one sent while
 the session is ended still reaches the set a `Resume` keeps.
 

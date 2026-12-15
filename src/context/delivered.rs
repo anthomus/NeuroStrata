@@ -9,7 +9,9 @@ use std::time::{Duration, Instant};
 use sha2::{Digest, Sha256};
 
 /// How a session (re)started. `Resume` keeps the agent's context, so it keeps
-/// the epoch and the delivered set; the others empty the context.
+/// the epoch and the delivered set, except a set only file touches built,
+/// which starts over (see [`DeliveredLedger::begin_session_epoch`]); the
+/// others empty the context.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EpochStart {
     Startup,
@@ -463,30 +465,36 @@ impl DeliveredLedger {
     pub fn begin_session_epoch(&self, scope: &SessionScope, start: EpochStart) -> u64 {
         let emptied = start != EpochStart::Resume;
         let mut inner = self.lock();
-        // Resume keeps delivered sets and revives only the reporting
-        // principal's subagents. The mixed-header client's other route stays
-        // ended until it reports Resume itself.
-        for s in inner.session_scopes(scope, emptied) {
-            if let Some(state) = inner.scopes.get_mut(&s) {
+        let reached = inner.session_scopes(scope, emptied);
+        // A resume keeps the set only of a scope the ledger saw reported or
+        // ended, the reporting scope and each subagent scope it revives
+        // alike. A set only file touches built, as after eviction, idle
+        // expiry or a restart, may hold what another process received, so
+        // that context starts over with a new epoch and gets it again; a
+        // touch leased before then records nothing.
+        if start == EpochStart::Resume {
+            for s in reached.iter().chain(std::iter::once(scope)) {
+                if inner
+                    .scopes
+                    .get(s)
+                    .is_some_and(|st| st.epoch != 0 && !st.reported && !st.ended)
+                {
+                    let fresh = inner.next_epoch();
+                    inner.touch(s).reset(fresh);
+                }
+            }
+        }
+        // Resume revives only the reporting principal and its subagents. The
+        // other route of a client that names its principal on one route only
+        // stays ended until it reports Resume itself or an emptying report
+        // (Startup, Clear, Compact) reaches it.
+        for s in &reached {
+            if let Some(state) = inner.scopes.get_mut(s) {
                 state.ended = false;
             }
         }
-        for s in inner.session_scopes(scope, emptied) {
-            inner.begin(&s, start);
-        }
-        // A resume keeps the set only of a session the ledger saw reported
-        // and still holds: reported, or ended by an end it heard. A set only
-        // file touches built, as after eviction, idle expiry, a restart or
-        // an end the ledger missed, may hold what another process received,
-        // so the resumed context starts over and gets it again.
-        if start == EpochStart::Resume
-            && inner
-                .scopes
-                .get(scope)
-                .is_some_and(|s| s.epoch != 0 && !s.reported && !s.ended)
-        {
-            let fresh = inner.next_epoch();
-            inner.touch(scope).reset(fresh);
+        for s in &reached {
+            inner.begin(s, start);
         }
         let epoch = inner.begin(scope, start);
         let state = inner.touch(scope);
@@ -604,6 +612,29 @@ impl DeliveredLedger {
         Some(inner.begin(scope, EpochStart::Resume))
     }
 
+    /// The keys of `keys` a file touch planned in `epoch` leaves out, read
+    /// under one lock with the epoch check: `None` when a lifecycle report
+    /// made the epoch stale, so the touch leaves nothing out.
+    pub fn held_for_touch<'k>(
+        &self,
+        scope: &SessionScope,
+        epoch: u64,
+        keys: impl IntoIterator<Item = &'k str>,
+    ) -> Option<HashSet<String>> {
+        let inner = self.lock();
+        let settle = inner.settle;
+        let state = inner.scopes.get(scope)?;
+        if state.epoch != epoch || state.ended {
+            return None;
+        }
+        Some(
+            keys.into_iter()
+                .filter(|k| state.is_delivered(k, settle))
+                .map(str::to_string)
+                .collect(),
+        )
+    }
+
     pub fn epoch(&self, scope: &SessionScope) -> u64 {
         self.lock().scopes.get(scope).map_or(0, |s| s.epoch)
     }
@@ -623,6 +654,7 @@ impl DeliveredLedger {
     /// Whether an active session already holds `key`, so a file touch should
     /// leave it out. An ended session keeps its set for a resume but
     /// suppresses nothing until a lifecycle report revives it.
+    #[cfg(test)]
     pub fn suppresses_delivery(&self, scope: &SessionScope, key: &str) -> bool {
         let inner = self.lock();
         let settle = inner.settle;
@@ -752,6 +784,16 @@ mod tests {
         );
         assert!(l.epoch(&s) > epoch, "a touch leased before records nothing");
 
+        let touched = scope("s3", None);
+        let epoch = l.open_touch(&touched).expect("opens");
+        l.record(&touched, Some(epoch), None, false, &keys("m1#a"));
+        l.end_session(&touched);
+        l.begin_session_epoch(&touched, EpochStart::Resume);
+        assert!(
+            l.is_delivered(&touched, "m1#a"),
+            "an end reached it, so it is kept"
+        );
+
         let reported = scope("s2", None);
         l.begin_session_epoch(&reported, EpochStart::Startup);
         l.mark_delivered(&reported, &keys("m1#a"));
@@ -760,6 +802,35 @@ mod tests {
         assert!(
             l.is_delivered(&reported, "m1#a"),
             "an ended session keeps it"
+        );
+    }
+
+    /// The resume rule holds for subagent scopes too: a set only touches
+    /// built starts over, one an end reached is kept.
+    #[test]
+    fn a_resume_starts_over_on_a_subagent_set_only_touches_built() {
+        let l = DeliveredLedger::new(8);
+        let (main, sub) = (scope("s1", None), scope("s1", Some("a1")));
+        let epoch = l.open_touch(&sub).expect("a subagent touch opens an epoch");
+        l.record(&sub, Some(epoch), None, false, &keys("m1#a"));
+        l.begin_session_epoch(&main, EpochStart::Resume);
+        assert!(
+            !l.is_delivered(&sub, "m1#a"),
+            "a touch-only subagent set starts over"
+        );
+        assert!(
+            l.epoch(&sub) > epoch,
+            "a subagent touch leased before records nothing"
+        );
+
+        let ended = scope("s2", Some("a1"));
+        let epoch = l.open_touch(&ended).expect("opens");
+        l.record(&ended, Some(epoch), None, false, &keys("m1#a"));
+        l.end_session(&scope("s2", None));
+        l.begin_session_epoch(&scope("s2", None), EpochStart::Resume);
+        assert!(
+            l.is_delivered(&ended, "m1#a"),
+            "an end reached it, so it is kept"
         );
     }
 
@@ -953,8 +1024,8 @@ mod tests {
 
     /// A base report does not say which name its client uses on the other
     /// route, so its clear resets the id for every named principal. Within
-    /// one principal a resume keeps the session and its subagents, and a
-    /// clear resets both.
+    /// one principal a resume after an end keeps the session and its
+    /// subagents, and a clear resets both.
     #[test]
     fn a_base_clear_resets_every_named_principal() {
         use crate::server::as_principal;
@@ -968,6 +1039,7 @@ mod tests {
             l.begin_epoch(s, EpochStart::Resume);
             l.mark_delivered(s, &keys("m1#a"));
         }
+        l.end_session(&of("admin", None));
         l.begin_session_epoch(&of("admin", None), EpochStart::Resume);
         for s in all.iter().flatten() {
             assert!(l.is_delivered(s, "m1#a"), "a resume keeps {s:?}");

@@ -143,7 +143,8 @@ impl SessionEvent {
 /// its context was emptied: a start after `startup`, `clear` or `compact`,
 /// or a compaction. Everything delivered before is then sent again. A
 /// `resume` start and a start without a reason (a new session id has nothing
-/// delivered yet) keep it. An end keeps the set but advances the epoch of
+/// delivered yet) keep it, except a set only file touches built, which
+/// starts over. An end keeps the set but advances the epoch of
 /// every scope it reaches, so a reply planned before it records nothing
 /// ([`crate::context::delivered::DeliveredLedger::end_session`] says which
 /// scopes). Every start or compaction also marks the session as reported, so
