@@ -595,12 +595,14 @@ pub fn needs_holder(now: &Value, next: &Value) -> bool {
 /// compatibility copies.
 pub const HOLDER_FIELDS: [&str; 5] = ["claim", "assignee", "session_id", "branch", "worktree"];
 
-/// Makes a task row about to be written over `current` keep who holds the
-/// task now: an undo or a scenario commit never gives a claim back or takes
-/// one away by itself. The holder fields are copied from `current`; then the
-/// status rule every transition follows applies (leaving in progress for open
-/// or blocked, and blocking a held open task, end the claim, as
-/// [`crate::formal_kernel::task_step_ends_claim`] says).
+/// Makes the task row an undo restores over `current` keep who holds the
+/// task now: an undo never gives a claim back or takes one away by itself.
+/// The holder fields are copied from `current`; then the status rule every
+/// transition follows applies (leaving in progress for open or blocked, and
+/// blocking a held open task, end the claim, as
+/// [`crate::formal_kernel::task_step_ends_claim`] says), and the claim ends
+/// as a normal release ends it ([`super::machine::apply`]). A missing status
+/// reads as open, as [`super::machine::Task::status`] reads it.
 pub fn keep_current_holder(task: &mut Map<String, Value>, current: &Value, at: &str) {
     for key in HOLDER_FIELDS {
         match current.get(key) {
@@ -608,14 +610,12 @@ pub fn keep_current_holder(task: &mut Map<String, Value>, current: &Value, at: &
             None => task.remove(key),
         };
     }
-    let status = |t: Option<&Value>| t.and_then(Value::as_str).and_then(Status::parse);
-    if let (Some(from), Some(to)) = (status(current.get("status")), status(task.get("status"))) {
-        let (from, to) = (from.to_kernel(), to.to_kernel());
-        let releases = crate::formal_kernel::task_step(from, to, true, true).is_ok()
-            && crate::formal_kernel::task_step_ends_claim(from, to, !is_unheld(Some(current)));
-        if releases {
-            clear_holder(task, EndReason::Released, at, None, false);
-        }
+    let from = super::machine::status_or_open(current.get("status")).to_kernel();
+    let to = super::machine::status_or_open(task.get("status")).to_kernel();
+    let releases = crate::formal_kernel::task_step(from, to, true, true).is_ok()
+        && crate::formal_kernel::task_step_ends_claim(from, to, !is_unheld(Some(current)));
+    if releases {
+        clear_holder(task, EndReason::Released, at, None, true);
     }
 }
 

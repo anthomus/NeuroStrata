@@ -24885,6 +24885,64 @@ exit 0
         assert!(task.get("session_id").is_none(), "{task}");
     }
 
+    /// A task row with no status reads as open, so an undo that restores it
+    /// releases the claim, as an undo back to open does, and the holder's
+    /// claims below it go along.
+    #[tokio::test]
+    async fn an_undo_back_to_a_row_without_status_releases_the_claim_and_its_tree() {
+        let store = store_with_namespace("MyProj").await;
+        define_task_actions(&store).await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        let reply = handle_task_create(
+            json!({ "namespace": "MyProj", "title": "its subtask", "parent_id": id }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        let sub: Value = serde_json::from_str(&reply).expect("json reply");
+        let sub = sub["id"].as_str().unwrap().to_string();
+        // A hand-edited or older row: no status at all.
+        let (vector, mut payload) = store.get("MyProj", &id).await.unwrap().unwrap();
+        payload.metadata["task"]
+            .as_object_mut()
+            .unwrap()
+            .remove("status");
+        store.upsert("MyProj", &id, vector, payload).await.unwrap();
+
+        let started = run_action(
+            &store,
+            json!({ "namespace": "MyProj", "action": "apply", "slug": "start",
+                    "params": { "task_id": id } }),
+        )
+        .await;
+        assert_eq!(started["ok"], true, "{started}");
+        let claimed = claim_as(&store, &id, "ses_a").await;
+        assert!(!claimed.starts_with("ERROR"), "{claimed}");
+        let claimed = claim_as(&store, &sub, "ses_a").await;
+        assert!(!claimed.starts_with("ERROR"), "{claimed}");
+        let task = stored_task(&store, &id).await;
+        assert_eq!(task["claim"]["holder"]["session_id"], "ses_a", "{task}");
+
+        let out = run_action(
+            &store,
+            json!({ "namespace": "MyProj", "action": "revert", "force": true,
+                    "receipt_id": started["applied"]["receipt_id"],
+                    "session_id": "ses_a" }),
+        )
+        .await;
+        assert_eq!(out["ok"], true, "{out}");
+        assert_eq!(out["released_with"], json!([sub]), "{out}");
+        let task = stored_task(&store, &id).await;
+        assert!(task.get("status").is_none(), "{task}");
+        assert_eq!(task["claim"]["ended"]["reason"], "released", "{task}");
+        for key in ["assignee", "session_id", "branch", "worktree"] {
+            assert!(task.get(key).is_none(), "{key}: {task}");
+        }
+        let below = stored_task(&store, &sub).await;
+        assert_eq!(below["status"], "open", "{below}");
+        assert_eq!(below["claim"]["ended"]["reason"], "released", "{below}");
+    }
+
     /// An undo whose status move releases nothing keeps the claim and its
     /// fields as they are: undoing a pause brings the task back to in
     /// progress with the claim the pause ended.
