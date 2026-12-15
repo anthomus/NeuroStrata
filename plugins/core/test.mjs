@@ -10601,24 +10601,28 @@ describe('every working-set writer follows the loader and keeps parallel changes
   }
   /** What each writer leaves in the stored working set, or returns. */
   const EFFECTS = {
-    'turn boundary': (state) => state.turn_seq === 1,
+    'turn boundary': (state) => state.turn_seq === 2,
     'context cycle': (state) => state.frame_fingerprint !== '0'.repeat(64),
-    'prompt cycle': (state) => state.turn_seq === 1,
+    'prompt cycle': (state) => state.turn_seq === 2,
     'file touches': (state) => ids(state).includes('file:src/a-0.ts'),
     'tool cycle': (state) => state.rule_window_seq === 1,
     // A block that repeats a memory already sent comes back as its pointer.
     'recall block': (state, result) =>
       result === `${MEM2_POINTER}\n` &&
-      state.evicted_stubs.some((stub) => stub.id === 'mem:mem-2'),
+      // The repeat is saved: the pointer is marked as touched this turn.
+      state.evicted_stubs.some(
+        (stub) => stub.id === 'mem:mem-2' && stub.last_touched_turn === 1
+      ),
     'read record': (state) => state.tool_output_digests.length === 1,
     'injection marks': (state) =>
       state.golden_injected_fingerprint === GOLDEN &&
       state.last_injected_fingerprint === LAST
   }
-  // mem-2 was sent before and is held as a pointer, so a recall block that
-  // repeats it is saved again (a memory held as a node saves nothing).
+  // mem-2 was sent a turn ago and is held as a pointer, so a recall block
+  // that repeats it is saved again (a memory held as a node saves nothing).
   const seeded = (scope) =>
     wsState(scope, {
+      turn_seq: 1,
       young_gen: [wsNode('mem:mem-1', 'memory')],
       evicted_stubs: [
         {
@@ -13533,6 +13537,33 @@ describe('golden rules once per epoch: workingSetInjection', () => {
       }
       assert.ok(
         errors.some((line) => line.includes('could not be locked/read')),
+        errors.join('\n')
+      )
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('golden: a mark that does not validate warns instead of failing silently (#670 P2-1)', async () => {
+    const { root, scope, path } = setup('ns-gr-invalid-')
+    try {
+      const mod = await import('./dist/index.js')
+      const before = readFileSync(path, 'utf8')
+      const errors = []
+      const original = console.error
+      console.error = (...args) => {
+        errors.push(args.map((a) => String(a)).join(' '))
+      }
+      try {
+        await mod.persistInjectionMarks(scope, 'not-a-fingerprint', null)
+      } finally {
+        console.error = original
+      }
+      assert.equal(readFileSync(path, 'utf8'), before)
+      assert.ok(
+        errors.some((line) =>
+          line.includes('rejected by working-set validation')
+        ),
         errors.join('\n')
       )
     } finally {
