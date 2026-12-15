@@ -7956,36 +7956,45 @@ pub(crate) async fn settle_action_claims(
             .filter(|_| !gate::is_retired(&p.metadata, now))
     };
     // One action can move a task twice: only the first and last state count.
-    type Moved<'d> = (&'d str, Option<String>, Option<String>, &'d MemoryPayload);
+    struct Moved<'d> {
+        id: &'d str,
+        before: Option<String>,
+        after: Option<String>,
+        first_row: &'d MemoryPayload,
+        last_row: &'d MemoryPayload,
+    }
     let mut moved: Vec<Moved<'_>> = Vec::new();
     for delta in deltas {
         let after = holder(&delta.after_payload);
-        match moved.iter_mut().find(|(id, ..)| *id == delta.task_id) {
-            Some((_, _, last, last_row)) => {
-                *last = after;
-                *last_row = &delta.after_payload;
+        match moved.iter_mut().find(|m| m.id == delta.task_id) {
+            Some(m) => {
+                m.after = after;
+                m.last_row = &delta.after_payload;
             }
-            None => moved.push((
-                &delta.task_id,
-                holder(&delta.before_payload),
+            None => moved.push(Moved {
+                id: &delta.task_id,
+                before: holder(&delta.before_payload),
                 after,
-                &delta.after_payload,
-            )),
+                first_row: &delta.before_payload,
+                last_row: &delta.after_payload,
+            }),
         }
     }
-    moved.retain(|(_, before, after, _)| before != after);
+    moved.retain(|m| m.before != m.after);
 
     let mut settled: Option<TreeRelease> = None;
-    for (root, before, _, last_row) in &moved {
-        if let Some(session) = before {
+    for m in &moved {
+        let root = m.id;
+        if let Some(session) = &m.before {
             let _session_guard = session_claim_lock(namespace, session).lock_owned().await;
             // A retired row, or one replaced by another kind of row, stays
-            // as history, claim and all, but the session file lets go of it
-            // as of a released task.
-            if last_row.memory_type != "task" || gate::is_retired(&last_row.metadata, now) {
+            // as history, but the session file lets go of it as of a
+            // released task. The roots come from the row that had the
+            // claim: a replacing row has none.
+            if m.last_row.memory_type != "task" || gate::is_retired(&m.last_row.metadata, now) {
                 let task = Task {
                     id: root.to_string(),
-                    payload: (*last_row).clone(),
+                    payload: m.first_row.clone(),
                 };
                 let roots = session_file_roots_for(&Value::Null, &task);
                 clear_finished_task_from_session_file(store, namespace, root, &roots).await;
@@ -7995,9 +8004,9 @@ pub(crate) async fn settle_action_claims(
         }
     }
     let mut given: std::collections::BTreeMap<&str, Vec<&str>> = Default::default();
-    for (id, _, after, _) in &moved {
-        if let Some(session) = after {
-            given.entry(session).or_default().push(id);
+    for m in &moved {
+        if let Some(session) = &m.after {
+            given.entry(session).or_default().push(m.id);
         }
     }
     // The switch turns off the limit to one tree, and this with it.

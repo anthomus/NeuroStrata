@@ -9752,30 +9752,49 @@ mod tests {
             claim(&store, "claims-x", "ses_a").await;
         }
 
-        #[tokio::test]
-        async fn a_scenario_that_retires_a_task_releases_its_tree() {
-            let (_tmp, store) = seeded().await;
-            // A claim from a worktree, so ses_a has a session file there.
-            let work = tempfile::tempdir().unwrap();
+        /// A git folder to claim from, so a claim's session file lands there
+        /// and never in the checkout the tests run in.
+        fn git_dir() -> tempfile::TempDir {
+            let dir = tempfile::tempdir().unwrap();
             let init = std::process::Command::new("git")
                 .arg("init")
                 .arg("-q")
-                .arg(work.path())
+                .arg(dir.path())
                 .status()
                 .unwrap();
             assert!(init.success());
-            let session_file = || -> serde_json::Value {
-                let path = work.path().join(".NeuroStrata").join("active_session.json");
-                serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
-            };
-            // Only the root's claim names the worktree, so the file names the
-            // root and the subtask's release does not clear it.
-            let args = json!({ "namespace": NS, "id": "claims-a", "session_id": "ses_a",
-                               "worktree": work.path().to_string_lossy() });
+            dir
+        }
+
+        /// Claims `id` for `session` from the worktree `dir`.
+        async fn claim_in(
+            store: &Arc<dyn VectorStore>,
+            id: &str,
+            session: &str,
+            dir: &tempfile::TempDir,
+        ) {
+            let args = json!({ "namespace": NS, "id": id, "session_id": session,
+                               "worktree": dir.path().to_string_lossy() });
             let reply = crate::task::handle_task_claim(args, store.clone()).await;
             assert!(!reply.starts_with("ERROR"), "{reply}");
-            claim(&store, "claims-a-sub", "ses_a").await;
-            assert_eq!(session_file()["task_id"], "claims-a", "{}", session_file());
+        }
+
+        fn session_file(dir: &tempfile::TempDir) -> serde_json::Value {
+            let path = dir.path().join(".NeuroStrata").join("active_session.json");
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+        }
+
+        #[tokio::test]
+        async fn a_scenario_that_retires_a_task_releases_its_tree() {
+            let (_tmp, store) = seeded().await;
+            // The root and its subtask are claimed from different worktrees,
+            // so the root's file names only the root and the subtask's
+            // release does not clear it.
+            let (work, sub_work, other_work) = (git_dir(), git_dir(), git_dir());
+            claim_in(&store, "claims-a", "ses_a", &work).await;
+            claim_in(&store, "claims-a-sub", "ses_a", &sub_work).await;
+            let file = session_file(&work);
+            assert_eq!(file["task_id"], "claims-a", "{file}");
             let stage = json!({ "action": "stage_memory", "scenario_id": "scen",
                                 "memory_id": "fact-r", "memory_type": "fact",
                                 "content": "the work is not needed",
@@ -9786,10 +9805,28 @@ mod tests {
             assert_eq!(task["status"], "open", "{task}");
             assert_eq!(task["claim"]["ended"]["reason"], "released", "{task}");
             // The retired row stays as history; the session file lets go of it.
-            let file = session_file();
+            let file = session_file(&work);
             assert!(file.get("task_id").is_none(), "{file}");
             assert!(file.get("sessions").is_none(), "{file}");
-            claim(&store, "claims-x", "ses_a").await;
+            claim_in(&store, "claims-x", "ses_a", &other_work).await;
+        }
+
+        #[tokio::test]
+        async fn a_scenario_that_replaces_a_task_clears_its_session_file() {
+            let (_tmp, store) = seeded().await;
+            let work = git_dir();
+            claim_in(&store, "claims-x", "ses_a", &work).await;
+            let file = session_file(&work);
+            assert_eq!(file["task_id"], "claims-x", "{file}");
+            // A fact at the task's id: the row that replaces it has no claim,
+            // so the worktree is found only on the row it replaced.
+            let stage = json!({ "action": "stage_memory", "scenario_id": "scen",
+                                "memory_id": "claims-x", "memory_type": "fact",
+                                "content": "the work turned out to be a fact" });
+            commit_staged(&store, stage, "ses_a").await;
+            let file = session_file(&work);
+            assert!(file.get("task_id").is_none(), "{file}");
+            assert!(file.get("sessions").is_none(), "{file}");
         }
 
         #[tokio::test]
