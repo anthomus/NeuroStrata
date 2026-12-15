@@ -224,13 +224,15 @@ fn replace_page(
     Refreshed { board, page, wrote }
 }
 
-/// The page and the board as text. The text is there whenever the tasks can
-/// be read, whatever became of the page. Without a writer there is no page.
+/// The page, and the board as text when `with_text` asks for it. The text is
+/// there whenever the tasks can be read, whatever became of the page. Without
+/// a writer there is no page.
 pub(crate) async fn page_and_text(
     writer: Option<&BoardWriter>,
     store: &Arc<dyn VectorStore>,
     namespace: &str,
-) -> anyhow::Result<(Result<PathBuf, NoPage>, String)> {
+    with_text: bool,
+) -> anyhow::Result<(Result<PathBuf, NoPage>, Option<String>)> {
     let render = |board: &Board| {
         let now = chrono::Local::now().fixed_offset();
         board::render_text(board, now)
@@ -239,18 +241,24 @@ pub(crate) async fn page_and_text(
         let rows = task_rows(store, namespace)
             .await
             .map_err(anyhow::Error::msg)?;
+        if !with_text {
+            return Ok((Err(NoPage::NoFolder), None));
+        }
         let namespace = namespace.to_string();
         let text = tokio::task::spawn_blocking(move || {
             let now = chrono::Utc::now().timestamp();
             render(&board::build(&namespace, &rows, now))
         });
-        return Ok((Err(NoPage::NoFolder), text.await?));
+        return Ok((Err(NoPage::NoFolder), Some(text.await?)));
     };
     let enabled = || super::coordination().task_board;
     let refreshed = writer.refresh(store, namespace, enabled).await?;
+    if !with_text {
+        return Ok((refreshed.page, None));
+    }
     let board = refreshed.board;
     let text = tokio::task::spawn_blocking(move || render(&board)).await?;
-    Ok((refreshed.page, text))
+    Ok((refreshed.page, Some(text)))
 }
 
 /// What a call gets while the board is turned off: one line naming the switch
@@ -259,44 +267,62 @@ pub(crate) fn switched_off_line(config: &str) -> String {
     format!("The task board is switched off (`coordination.task_board` in {config}).")
 }
 
+/// A call to the board tool while the switch is off. The server answers it
+/// with a JSON-RPC error: `line` is the message, and the data carries
+/// `no_page: {"switched_off": {"left": null}}`, so a caller can tell it from
+/// a read error without reading the words.
+#[derive(Debug, PartialEq)]
+pub(crate) struct BoardSwitchedOff {
+    pub(crate) line: String,
+}
+
+impl BoardSwitchedOff {
+    /// The error's `data`.
+    pub(crate) fn data(&self) -> serde_json::Value {
+        serde_json::json!({ "no_page": NoPage::SwitchedOff { left: None } })
+    }
+}
+
 /// `neurostrata_task_board`: brings the project's page up to date and replies
 /// `{namespace, path, no_page}`, with `text` only when the caller asks for it.
 /// It changes no task. While the switch is off the call is refused with
-/// [`switched_off_line`] and nothing is touched; the daemon's loop removes
+/// [`BoardSwitchedOff`] and nothing is touched; the daemon's loop removes
 /// the pages.
 pub(crate) async fn handle_task_board(
     args: serde_json::Value,
     store: Arc<dyn VectorStore>,
     writer: Option<&BoardWriter>,
-) -> String {
+) -> Result<String, BoardSwitchedOff> {
     let namespace = match super::required_str(&args, "namespace") {
         Ok(namespace) => namespace,
-        Err(e) => return e,
+        Err(e) => return Ok(e),
     };
     if let Err(e) = super::check_namespace(namespace) {
-        return e;
+        return Ok(e);
     }
     if !super::coordination().task_board {
         let config = super::coordination_file()
             .map(|path| path.display().to_string())
             .unwrap_or_else(|| "the config file".to_string());
-        return switched_off_line(&config);
+        return Err(BoardSwitchedOff {
+            line: switched_off_line(&config),
+        });
     }
     let as_text = args
         .get("text")
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false);
     let namespace = crate::server::resolve_namespace(&store, namespace).await;
-    let (page, text) = match page_and_text(writer, &store, &namespace).await {
+    let (page, text) = match page_and_text(writer, &store, &namespace, as_text).await {
         Ok(read) => read,
         Err(e) => {
             let why = format!("{e:#}");
             // The tasks' own error already says what to check.
-            return if why.starts_with("ERROR") {
+            return Ok(if why.starts_with("ERROR") {
                 why
             } else {
                 format!("ERROR: the task board could not be made: {why}")
-            };
+            });
         }
     };
     let (path, no_page) = match page {
@@ -309,7 +335,7 @@ pub(crate) async fn handle_task_board(
     if as_text {
         reply["text"] = serde_json::json!(text);
     }
-    super::encode(&reply)
+    Ok(super::encode(&reply))
 }
 
 /// How long [`run`] waits.
@@ -688,16 +714,30 @@ mod tests {
         };
         {
             let _off = config(false);
-            let (path, text) = page_and_text(Some(&writer), &store, NS).await.unwrap();
+            let (path, text) = page_and_text(Some(&writer), &store, NS, true)
+                .await
+                .unwrap();
+            let text = text.unwrap();
             assert_eq!(path, Err(NoPage::SwitchedOff { left: None }));
             assert!(text.contains("Example title"), "{text}");
         }
         let _on = config(true);
-        let (path, text) = page_and_text(Some(&writer), &store, NS).await.unwrap();
+        let (path, text) = page_and_text(Some(&writer), &store, NS, true)
+            .await
+            .unwrap();
+        let text = text.unwrap();
         assert_eq!(path, Ok(page(&writer)));
         assert!(text.contains("Example title"), "{text}");
-        let without_a_writer = page_and_text(None, &store, NS).await.unwrap();
-        assert_eq!(without_a_writer, (Err(NoPage::NoFolder), text));
+        let without_a_writer = page_and_text(None, &store, NS, true).await.unwrap();
+        assert_eq!(without_a_writer, (Err(NoPage::NoFolder), Some(text)));
+        let without_text = page_and_text(Some(&writer), &store, NS, false)
+            .await
+            .unwrap();
+        assert_eq!(
+            without_text,
+            (Ok(page(&writer)), None),
+            "no text unless asked"
+        );
     }
 
     #[tokio::test]
@@ -715,7 +755,10 @@ mod tests {
         let failed = writer.refresh(&store, NS, || true).await.unwrap();
         assert!(matches!(failed.page, Err(NoPage::Failed(_))), "{failed:?}");
         let _on = LimitConfig::new("{}");
-        let (failed, text) = page_and_text(Some(&writer), &store, NS).await.unwrap();
+        let (failed, text) = page_and_text(Some(&writer), &store, NS, true)
+            .await
+            .unwrap();
+        let text = text.unwrap();
         assert!(matches!(failed, Err(NoPage::Failed(_))), "{failed:?}");
         assert!(text.contains("Newer title"), "the text needs no file");
         let left = std::fs::read_dir(&writer.dir).unwrap().count();
@@ -739,7 +782,10 @@ mod tests {
         std::fs::create_dir_all(page(&writer).join("inside")).unwrap();
         let switches = json!({ "coordination": { "task_board": false } });
         let _off = LimitConfig::new(&switches.to_string());
-        let (failed, text) = page_and_text(Some(&writer), &store, NS).await.unwrap();
+        let (failed, text) = page_and_text(Some(&writer), &store, NS, true)
+            .await
+            .unwrap();
+        let text = text.unwrap();
         let Err(NoPage::SwitchedOff { left: Some(why) }) = failed else {
             panic!("{failed:?}");
         };

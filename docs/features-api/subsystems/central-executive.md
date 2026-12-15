@@ -55,7 +55,7 @@ When only the user can decide something, an agent puts the question on the task 
 
 **One set of rules.** What counts as ready, stale or part of a tree comes from the same code that the task tools use (`src/task/board.rs`).
 
-**Switch.** `coordination.task_board: false` in the daemon's config file turns the pages off and removes them. The tool then leaves the tool list, and a call gets one line saying the board is off and in which file. See [Task board](../ops/building.md#task-board).
+**Switch.** `coordination.task_board: false` in the daemon's config file turns the pages off and removes them. The tool then leaves the tool list, as a client sees the next time it lists the tools, and a call is refused with an error whose message says the board is off and in which file. See [Task board](../ops/building.md#task-board).
 
 ## The Three Soft Locks
 

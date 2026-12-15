@@ -6718,15 +6718,41 @@ mod tests {
         let config = crate::task::coordination_file().unwrap();
         for as_text in [false, true] {
             let arguments = serde_json::json!({ "namespace": "Example-Project", "text": as_text });
-            let reply = call_the_board_tool(&state, arguments).await;
-            assert_eq!(
-                reply,
-                format!(
-                    "The task board is switched off (`coordination.task_board` in {}).",
-                    config.display()
-                )
+            let params =
+                serde_json::json!({ "name": "neurostrata_task_board", "arguments": arguments });
+            let reply = mcp_through_the_daemon(&state, "tools/call", params).await;
+            assert!(reply.get("result").is_none(), "{reply}");
+            let error = &reply["error"];
+            assert_eq!(error["code"], crate::server::BOARD_SWITCHED_OFF);
+            let line = format!(
+                "The task board is switched off (`coordination.task_board` in {}).",
+                config.display()
             );
-            assert!(!reply.contains('\n'), "one line: {reply}");
+            assert_eq!(error["message"], line);
+            assert_eq!(
+                error["data"],
+                serde_json::json!({ "no_page": { "switched_off": { "left": null } } })
+            );
+        }
+        assert!(!boards.exists(), "a refused call writes no page");
+    }
+
+    #[tokio::test]
+    async fn the_board_tool_refuses_a_missing_or_malformed_namespace() {
+        use crate::task::board_file::BoardWriter;
+
+        let root = tempfile::tempdir().unwrap();
+        let boards = root.path().join("boards");
+        let mut state = state_with_one_task(root.path()).await;
+        state.board = Some(Arc::new(BoardWriter::new(boards.clone())));
+        for arguments in [
+            serde_json::json!({}),
+            serde_json::json!({ "namespace": "" }),
+            serde_json::json!({ "namespace": "../x" }),
+            serde_json::json!({ "namespace": " Example-Project " }),
+        ] {
+            let reply = call_the_board_tool(&state, arguments.clone()).await;
+            assert!(reply.starts_with("ERROR"), "{arguments}: {reply}");
         }
         assert!(!boards.exists(), "a refused call writes no page");
     }

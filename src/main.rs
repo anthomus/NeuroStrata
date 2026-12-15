@@ -2824,6 +2824,18 @@ struct BoardRead {
     live: bool,
 }
 
+impl BoardRead {
+    /// The board is switched off: there is nothing to show, and an old page
+    /// must not stand in for it.
+    fn switched_off() -> Self {
+        Self {
+            text: None,
+            page: Err(NoPage::SwitchedOff { left: None }),
+            live: false,
+        }
+    }
+}
+
 /// What neurostrata_task_board answered. A reply that is not a board, such as
 /// the line it refuses with while the board is off, is the reason there is
 /// none. The text counts also when the reply does not say what became of the
@@ -2880,7 +2892,25 @@ async fn board_from_the_daemon(namespace: &str, as_text: bool) -> Result<BoardRe
         .json::<serde_json::Value>()
         .await
         .map_err(|e| e.to_string())?;
-    if let Some(message) = reply.pointer("/error/message").and_then(|m| m.as_str()) {
+    board_in_rpc_reply(&reply, as_text)
+}
+
+/// The JSON-RPC answer to a call of neurostrata_task_board. The tool refuses
+/// a call while the board is off with an error whose code and data say so;
+/// that is the switch, not a failed read, and it is told apart by them, not
+/// by the words of the message.
+fn board_in_rpc_reply(reply: &serde_json::Value, as_text: bool) -> Result<BoardRead, String> {
+    if let Some(error) = reply.get("error") {
+        let off = error["code"] == crate::server::BOARD_SWITCHED_OFF
+            && serde_json::from_value::<NoPage>(error["data"]["no_page"].clone())
+                .is_ok_and(|no_page| matches!(no_page, NoPage::SwitchedOff { .. }));
+        if off {
+            return Ok(BoardRead {
+                live: true,
+                ..BoardRead::switched_off()
+            });
+        }
+        let message = error["message"].as_str().unwrap_or("no message");
         return Err(message.to_string());
     }
     let text = reply
@@ -2903,12 +2933,16 @@ async fn read_task_board(
             let namespace = crate::server::resolve_namespace(&store, namespace).await;
             let writer = crate::task::board_file::boards_dir()
                 .map(crate::task::board_file::BoardWriter::new);
-            let (page, text) =
-                crate::task::board_file::page_and_text(writer.as_ref(), &store, &namespace)
-                    .await
-                    .map_err(|e| format!("{e:#}"))?;
+            let (page, text) = crate::task::board_file::page_and_text(
+                writer.as_ref(),
+                &store,
+                &namespace,
+                as_text,
+            )
+            .await
+            .map_err(|e| format!("{e:#}"))?;
             Ok(BoardRead {
-                text: Some(text),
+                text,
                 page,
                 live: false,
             })
@@ -2935,9 +2969,9 @@ fn board_failure_outcome(note: String) -> BoardOutcome {
     }
 }
 
-/// `config` is the file with the switch, for when the page went because it
-/// was turned off meanwhile. `old` is a page from before with the time it is
-/// from.
+/// `config` is the file with the switch. `old` is a page from before with the
+/// time it is from. A board that is switched off shows nothing in either mode,
+/// and never an old page.
 fn board_outcome(
     namespace: &str,
     read: Result<BoardRead, String>,
@@ -2946,8 +2980,18 @@ fn board_outcome(
     old: Option<(std::path::PathBuf, String)>,
 ) -> BoardOutcome {
     let failed = board_failure_outcome;
-    let switched_off = crate::task::board_file::switched_off_line(config);
+    let switched_off = |left: Option<String>| {
+        let line = crate::task::board_file::switched_off_line(config);
+        failed(match left {
+            None => line,
+            Some(why) => format!("{line}\nIts old page could not be removed: {why}"),
+        })
+    };
     let why = match read {
+        Ok(BoardRead {
+            page: Err(NoPage::SwitchedOff { left }),
+            ..
+        }) => return switched_off(left),
         Ok(read) if as_text => {
             return BoardOutcome {
                 text: read.text,
@@ -2975,12 +3019,7 @@ fn board_outcome(
                         .to_string(),
                 )
             }
-            Err(NoPage::SwitchedOff { left: None }) => return failed(switched_off),
-            Err(NoPage::SwitchedOff { left: Some(why) }) => {
-                return failed(format!(
-                    "{switched_off}\nIts old page could not be removed: {why}"
-                ))
-            }
+            Err(NoPage::SwitchedOff { left }) => return switched_off(left),
             Err(NoPage::Failed(why)) => format!("The page could not be written: {why}"),
         },
         Err(why) => format!("The task board could not be read: {why}"),
@@ -3021,18 +3060,18 @@ async fn run_task_board(
     };
     crate::domain::validate_namespace(&namespace)?;
     let config = Config::default_path()?.display().to_string();
-    let outcome = if crate::task::coordination().task_board {
-        let read = read_task_board(probe, &namespace, as_text).await;
-        board_outcome(
-            &namespace,
-            read,
-            as_text,
-            &config,
-            old_board_page(&namespace),
-        )
+    let read = if crate::task::coordination().task_board {
+        read_task_board(probe, &namespace, as_text).await
     } else {
-        board_failure_outcome(crate::task::board_file::switched_off_line(&config))
+        Ok(BoardRead::switched_off())
     };
+    let outcome = board_outcome(
+        &namespace,
+        read,
+        as_text,
+        &config,
+        old_board_page(&namespace),
+    );
     if let Some(text) = &outcome.text {
         print!("{text}");
     }
@@ -6653,15 +6692,8 @@ mod tests {
     }
 
     #[test]
-    fn task_board_says_the_line_the_tool_refuses_with() {
-        let line = format!(
-            "The task board is switched off (`coordination.task_board` in {BOARD_CONFIG})."
-        );
-        for as_text in [false, true] {
-            let read = board_in_reply(&format!("{line}\n"), as_text);
-            assert_eq!(read.err(), Some(line.clone()));
-        }
-        let refused = board_in_reply("ERROR: 'namespace' is required.", false);
+    fn task_board_says_a_reply_that_is_not_a_board() {
+        let refused = board_in_reply("ERROR: 'namespace' is required.\n", false);
         assert_eq!(
             refused.err().as_deref(),
             Some("ERROR: 'namespace' is required.")
@@ -6673,26 +6705,81 @@ mod tests {
         let off = format!(
             "The task board is switched off (`coordination.task_board` in {BOARD_CONFIG})."
         );
+        // What `run_task_board` reads when the switch is off at its check:
+        // nothing is shown, the text neither, and no old page.
+        let [page, text, with_old] = board_outcomes(&|| Ok(BoardRead::switched_off()));
+        assert_eq!(page, board_failure(&off));
+        assert_eq!(text, board_failure(&off), "--text shows nothing while off");
+        assert_eq!(with_old, board_failure(&off), "an old page is not opened");
+
+        // Turned off while the daemon refreshed the page.
         let switched_off = |left: Option<&str>| {
             let left = left.map(str::to_string);
             board_read(Err(NoPage::SwitchedOff { left }), true)
         };
-        // Turned off between the command's check and the daemon's.
         let [page, text, with_old] = board_outcomes(&|| switched_off(None));
         assert_eq!(page, board_failure(&off));
+        assert_eq!(text, board_failure(&off));
         assert_eq!(with_old, board_failure(&off));
-        assert_eq!(text, printed_board());
 
         let [page, text, _] = board_outcomes(&|| switched_off(Some("locked")));
         let left = format!("{off}\nIts old page could not be removed: locked");
         assert_eq!(page, board_failure(&left));
-        assert_eq!(text, printed_board());
+        assert_eq!(text, board_failure(&left));
 
         assert_eq!(
             crate::task::board_file::switched_off_line(BOARD_CONFIG),
             off,
             "the command and the tool say the same line"
         );
+    }
+
+    /// The switch goes off between the command's check and the daemon's: the
+    /// tool refuses with its error, and the command shows nothing, never the
+    /// old page. The words of the message do not matter.
+    #[test]
+    fn task_board_refused_by_the_daemon_never_opens_an_old_page() {
+        let off = format!(
+            "The task board is switched off (`coordination.task_board` in {BOARD_CONFIG})."
+        );
+        let refusal = serde_json::json!({
+            "jsonrpc": "2.0", "id": 1,
+            "error": {
+                "code": crate::server::BOARD_SWITCHED_OFF,
+                "message": "worded any way at all",
+                "data": { "no_page": { "switched_off": { "left": null } } },
+            },
+        });
+        for as_text in [false, true] {
+            let read = board_in_rpc_reply(&refusal, as_text).unwrap();
+            assert_eq!(read.page, Err(NoPage::SwitchedOff { left: None }));
+            assert_eq!(read.text, None);
+        }
+        let [page, text, with_old] = board_outcomes(&|| board_in_rpc_reply(&refusal, false));
+        assert_eq!(page, board_failure(&off));
+        assert_eq!(text, board_failure(&off));
+        assert_eq!(with_old, board_failure(&off), "an old page is not opened");
+
+        // Any other error is a failed read, which may fall back to an old page.
+        let other = serde_json::json!({
+            "jsonrpc": "2.0", "id": 1,
+            "error": { "code": -32603, "message": "store busy" },
+        });
+        assert_eq!(
+            board_in_rpc_reply(&other, false).err().as_deref(),
+            Some("store busy")
+        );
+        let [_, _, with_old] = board_outcomes(&|| board_in_rpc_reply(&other, false));
+        assert_eq!(with_old.page, Some(BOARD_PAGE.into()));
+
+        let answered = serde_json::json!({
+            "jsonrpc": "2.0", "id": 1,
+            "result": { "content": [ { "type": "text", "text": serde_json::json!({
+                "namespace": "example-project", "path": BOARD_PAGE, "no_page": null,
+            }).to_string() } ] },
+        });
+        let read = board_in_rpc_reply(&answered, false).unwrap();
+        assert_eq!(read.page, Ok(BOARD_PAGE.into()));
     }
 
     #[test]

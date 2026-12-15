@@ -7792,10 +7792,13 @@ thread_local! {
 /// The config file the `coordination` switches are read from.
 pub(crate) fn coordination_file() -> Option<std::path::PathBuf> {
     #[cfg(test)]
-    let path = CLAIM_LIMIT_CONFIG.with(|path| path.borrow().clone());
+    {
+        CLAIM_LIMIT_CONFIG.with(|path| path.borrow().clone())
+    }
     #[cfg(not(test))]
-    let path = crate::config::Config::default_path().ok();
-    path
+    {
+        crate::config::Config::default_path().ok()
+    }
 }
 
 /// The `coordination` part of the config file, read anew on each call. A

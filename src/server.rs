@@ -91,6 +91,9 @@ const PARSE_ERROR: i64 = -32700;
 const INTERNAL_ERROR: i64 = -32603;
 /// The method does not exist on this server.
 const METHOD_NOT_FOUND: i64 = -32601;
+/// A call to neurostrata_task_board while `coordination.task_board` is off.
+/// In the range JSON-RPC leaves to servers.
+pub(crate) const BOARD_SWITCHED_OFF: i64 = -32001;
 
 /// Appends a daemon-memory advisory to tool-call error text when it matches
 /// known buffer-pool / OOM diagnostics, case-insensitively. Idempotent if the
@@ -2005,12 +2008,30 @@ async fn _with_watch(
                                 crate::task::handle_task_list(arguments, store.clone()).await;
                         }
                         "neurostrata_task_board" => {
-                            result_text = crate::task::board_file::handle_task_board(
+                            match crate::task::board_file::handle_task_board(
                                 arguments,
                                 store.clone(),
                                 board.as_deref(),
                             )
-                            .await;
+                            .await
+                            {
+                                Ok(text) => result_text = text,
+                                // An error, not a result: a caller tells it
+                                // from a read error by its code and data, and
+                                // no notice is appended to the line.
+                                Err(off) => {
+                                    let data = off.data();
+                                    error_response = Some(serde_json::json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "error": {
+                                            "code": BOARD_SWITCHED_OFF,
+                                            "message": off.line,
+                                            "data": data,
+                                        }
+                                    }));
+                                }
+                            }
                         }
                         "neurostrata_task_complete" => {
                             match crate::task::handle_task_complete(
@@ -27086,7 +27107,7 @@ mod tests {
     /// Clients pin this list; a silent rename orphans their wiring.
     /// Keep in sync with the entries in `process_mcp_request` -> `"tools/list"`.
     #[tokio::test]
-    async fn tools_list_carries_all_forty_tools_in_a_stable_order() {
+    async fn tools_list_carries_every_tool_in_a_stable_order() {
         let (store, _) = store_with_one_rule("probe").await;
         let ingests = Arc::new(crate::ingest_jobs::IngestJobs::new());
         let request = JsonRpcRequest {
