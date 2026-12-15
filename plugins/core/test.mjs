@@ -10786,6 +10786,29 @@ describe('every working-set writer follows the loader and keeps parallel changes
       rmSync(root, { recursive: true, force: true })
     }
   })
+  it('injection marks: leave an older epoch that does not validate as it is', async () => {
+    const m = await import('./dist/index.js')
+    const root = canonicalTempDir('ns-core-ws-writer-malformed-older-')
+    try {
+      const scope = wsScope(root, { epoch: 1 })
+      wsParent(root, wsState(scope), {
+        working_set: { ...seeded(wsScope(root)), version: 99 }
+      })
+      const before = readFileSync(sessionFile(root), 'utf8')
+      const warnings = []
+      const origError = console.error
+      console.error = (...args) => warnings.push(args.join(' '))
+      try {
+        await WRITERS['injection marks'](m, scope)
+      } finally {
+        console.error = origError
+      }
+      assert.equal(readFileSync(sessionFile(root), 'utf8'), before)
+      assert.deepEqual(warnings, [])
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
 
   it("injection marks: an older epoch of this session gives way to the caller's", async () => {
     const m = await import('./dist/index.js')
