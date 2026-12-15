@@ -23161,7 +23161,8 @@ exit 0
                 let set = before[key].as_str().is_some_and(|v| !v.is_empty());
                 assert!(set, "{status}: {key} is set before: {before}");
             }
-            assert!(claim::scope_of(Some(&before)).is_some(), "{before}");
+            let (branch, worktree) = claim::scope_of(Some(&before));
+            assert!(branch.is_some() && worktree.is_some(), "{before}");
             let reply = update_with(
                 &store,
                 &id,
@@ -23492,7 +23493,8 @@ exit 0
             let set = before[key].as_str().is_some_and(|v| !v.is_empty());
             assert!(set, "{key} is set before: {before}");
         }
-        assert!(claim::scope_of(Some(&before)).is_some(), "{before}");
+        let (branch, worktree) = claim::scope_of(Some(&before));
+        assert!(branch.is_some() && worktree.is_some(), "{before}");
         let (_, _, staged) =
             stage_task_transition_at(&id, &payload, "blocked", "waits", "op", "", 1).unwrap();
         let task = &staged.metadata["task"];
