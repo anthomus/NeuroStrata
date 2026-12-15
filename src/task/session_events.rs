@@ -485,7 +485,6 @@ pub(crate) async fn handle_session_event_at(
                             namespace: namespace.as_str(),
                             root: &root,
                             now,
-                            timed: timed_at.is_some(),
                             did: &mut did,
                         };
                         note_session_tasks(&mut w, old, &carried, false, None).await;
@@ -520,7 +519,6 @@ pub(crate) async fn handle_session_event_at(
                 namespace: namespace.as_str(),
                 root: &root,
                 now,
-                timed: timed_at.is_some(),
                 did: &mut did,
             };
             end_session(&mut w, session, &handoff, timed_at).await;
@@ -537,7 +535,6 @@ pub(crate) async fn handle_session_event_at(
                 namespace: namespace.as_str(),
                 root: &root,
                 now,
-                timed: timed_at.is_some(),
                 did: &mut did,
             };
             compact_session(&mut w, session, &handoff).await;
@@ -878,10 +875,6 @@ struct SessionWrite<'a> {
     namespace: &'a str,
     root: &'a Path,
     now: i64,
-    /// Whether `now` is the event's own time (`occurred_at`). Without it
-    /// `now` is when the report came in, so no claim can be made after the
-    /// event; one dated later means the clock went back.
-    timed: bool,
     did: &'a mut Outcome,
 }
 
@@ -892,21 +885,21 @@ fn is_after(t: i64, at: &str) -> bool {
 
 /// The claim `session` had on `row` at its event stamped `at`. One this same
 /// event already ended still counts, so a report sent again after a failed
-/// write sees the same claims. A report can arrive late, so with `timed`
-/// (the event's own time, [`SessionWrite::timed`]) a claim made after its
-/// event does not count.
+/// write sees the same claims. A report can arrive late, and a stamp later
+/// than the report's time is no evidence, so a claim dated after the event
+/// counts only with `later` (see [`worked_on`]).
 fn claim_at_event(
     row: &SearchResult,
     session: &str,
     at: &str,
-    timed: bool,
+    later: bool,
 ) -> Option<claim::Claim> {
     claim::read_claim(row.payload.metadata.get("task")?).filter(|c| {
         c.holder.session_id == session
             && c.ended
                 .as_ref()
                 .is_none_or(|e| e.reason == EndReason::SessionEnded && e.at == at)
-            && !(timed
+            && !(!later
                 && c.claimed_at
                     .as_deref()
                     .and_then(stamp_epoch)
@@ -919,9 +912,10 @@ fn claim_at_event(
 /// whose work its last message is not about. On a tie (a handover moves every
 /// claim at once) the task with the latest handoff wins, then the id. Only a
 /// claim it had at the event ([`claim_at_event`]) and a note from before it
-/// count; without `timed` nothing is after the event.
-fn worked_on(rows: &[SearchResult], session: &str, at: &str, timed: bool) -> Option<String> {
-    let is_later = |t: i64| timed && is_after(t, at);
+/// count, unless `later`: the caller asks again with it only when nothing
+/// is left without it, as when the clock went back behind every claim.
+fn worked_on(rows: &[SearchResult], session: &str, at: &str, later: bool) -> Option<String> {
+    let is_later = |t: i64| !later && is_after(t, at);
     let last_act = |task: &Value, c: &claim::Claim| {
         let noted = task
             .get("history")
@@ -947,7 +941,7 @@ fn worked_on(rows: &[SearchResult], session: &str, at: &str, timed: bool) -> Opt
     rows.iter()
         .filter_map(|row| {
             let task = row.payload.metadata.get("task")?;
-            let c = claim_at_event(row, session, at, timed)?;
+            let c = claim_at_event(row, session, at, later)?;
             let handoff_at = handoff_entry(task)
                 .and_then(|h| h.get("at"))
                 .and_then(Value::as_str)
@@ -991,10 +985,13 @@ async fn note_session_tasks(
     let root_str = w.root.to_string_lossy();
     let at = utc(w.now);
     // Worked out before any claim ends, from the claims the event found.
-    let target = worked_on(&rows, session, &at, w.timed).and_then(|id| {
+    // Stamps later than the report do not count; only when that leaves no
+    // task do they, so a clock that went back still gets its handoff.
+    let pick = |later: bool| worked_on(&rows, session, &at, later).map(|id| (id, later));
+    let target = pick(false).or_else(|| pick(true)).and_then(|(id, later)| {
         let held = rows
             .iter()
-            .filter(|r| claim_at_event(r, session, &at, w.timed).is_some());
+            .filter(|r| claim_at_event(r, session, &at, later).is_some());
         let tree = TaskTree::new(&all, w.now);
         tree.focus_above(held.collect(), &id).map(|f| f.id.clone())
     });
@@ -2959,9 +2956,25 @@ mod tests {
             task.get("session_id").is_none(),
             "the lease fields must clear: {task}"
         );
-        // The report carries no time of its own, so a claim dated after it
-        // means the clock went back: the task still gets the handoff.
+        // The only claim is dated after the report: with no other task
+        // left, it still gets the handoff.
         assert!(!handoff(&task).is_empty(), "{task}");
+    }
+
+    /// A claim dated far after the report is no evidence while another
+    /// task is left: the handoff goes on the task the session worked on.
+    #[tokio::test]
+    async fn a_future_dated_claim_does_not_take_the_handoff() {
+        let f = fixture().await;
+        seed(&f.store, "t-worked", ("ses-a", None), &f.root(), NOW - 60).await;
+        seed(&f.store, "t-ahead", ("ses-a", None), &f.root(), NOW + 4000).await;
+        let mut body = event("end", "ses-a", &f.root());
+        body["excerpt"] = json!("Wrote the parser");
+        let reply = send(&f, body, NOW).await;
+        assert_eq!(reply["ok"], json!(true), "{reply}");
+        let worked = task_of(&f.store, "t-worked").await;
+        assert!(handoff(&worked).contains("Wrote the parser"), "{worked}");
+        assert_eq!(handoff(&task_of(&f.store, "t-ahead").await), "");
     }
 
     /// A true backward wall clock: the daemon clock is behind the claim it

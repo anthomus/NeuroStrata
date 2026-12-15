@@ -24814,8 +24814,10 @@ exit 0
         assert_eq!(run_action(&store, act("pause")).await["ok"], true);
         let unblocked = run_action(&store, act("release")).await;
         assert_eq!(unblocked["ok"], true, "{unblocked}");
-        claim_as(&store, &id, "ses_a").await;
-        claim_as(&store, &sub, "ses_a").await;
+        let claimed = claim_as(&store, &id, "ses_a").await;
+        assert!(!claimed.starts_with("ERROR"), "{claimed}");
+        let claimed = claim_as(&store, &sub, "ses_a").await;
+        assert!(!claimed.starts_with("ERROR"), "{claimed}");
         assert_eq!(stored_task(&store, &sub).await["status"], "in_progress");
 
         let out = run_action(
@@ -24834,6 +24836,81 @@ exit 0
         let below = stored_task(&store, &sub).await;
         assert_eq!(below["status"], "open", "{below}");
         assert_eq!(below["claim"]["ended"]["reason"], "released", "{below}");
+    }
+
+    /// An open task that still holds a claim (as an older daemon left it)
+    /// releases it on an undo back to blocked, as blocking it does. The undo
+    /// needs no force: nothing changed the task since the action.
+    #[tokio::test]
+    async fn an_undo_that_blocks_a_held_open_task_releases_the_claim() {
+        let store = store_with_namespace("MyProj").await;
+        define_task_actions(&store).await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        let act = |slug: &str| {
+            json!({ "namespace": "MyProj", "action": "apply", "slug": slug,
+                    "params": { "task_id": id } })
+        };
+        assert_eq!(run_action(&store, act("pause")).await["ok"], true);
+        let unblocked = run_action(&store, act("release")).await;
+        assert_eq!(unblocked["ok"], true, "{unblocked}");
+        let released = stored_task(&store, &id).await;
+        let claimed = claim_as(&store, &id, "ses_a").await;
+        assert!(!claimed.starts_with("ERROR"), "{claimed}");
+        // Open under the live claim, with the action's own `updated_at`, so
+        // the undo finds the task as the action left it.
+        let (vector, mut payload) = store.get("MyProj", &id).await.unwrap().unwrap();
+        payload.metadata["task"]["status"] = json!("open");
+        payload.metadata["task"]["updated_at"] = released["updated_at"].clone();
+        store.upsert("MyProj", &id, vector, payload).await.unwrap();
+
+        let out = run_action(
+            &store,
+            json!({ "namespace": "MyProj", "action": "revert",
+                    "receipt_id": unblocked["applied"]["receipt_id"],
+                    "session_id": "ses_a" }),
+        )
+        .await;
+        assert_eq!(out["ok"], true, "{out}");
+        let task = stored_task(&store, &id).await;
+        assert_eq!(task["status"], "blocked", "{task}");
+        assert_eq!(task["claim"]["ended"]["reason"], "released", "{task}");
+        assert!(task.get("session_id").is_none(), "{task}");
+    }
+
+    /// An undo whose status move releases nothing keeps the claim and its
+    /// fields as they are: undoing a pause brings the task back to in
+    /// progress with the claim the pause ended.
+    #[tokio::test]
+    async fn an_undo_that_releases_nothing_keeps_the_claim_fields() {
+        let store = store_with_namespace("MyProj").await;
+        define_task_actions(&store).await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        let claimed = claim_as(&store, &id, "ses_a").await;
+        assert!(!claimed.starts_with("ERROR"), "{claimed}");
+        let paused = run_action(
+            &store,
+            json!({ "namespace": "MyProj", "action": "apply", "slug": "pause",
+                    "params": { "task_id": id }, "session_id": "ses_a" }),
+        )
+        .await;
+        assert_eq!(paused["ok"], true, "{paused}");
+        let blocked = stored_task(&store, &id).await;
+        assert_eq!(blocked["claim"]["ended"]["reason"], "released", "{blocked}");
+
+        let out = run_action(
+            &store,
+            json!({ "namespace": "MyProj", "action": "revert",
+                    "receipt_id": paused["applied"]["receipt_id"],
+                    "session_id": "ses_a" }),
+        )
+        .await;
+        assert_eq!(out["ok"], true, "{out}");
+        let task = stored_task(&store, &id).await;
+        assert_eq!(task["status"], "in_progress", "{task}");
+        assert_eq!(task["claim"], blocked["claim"], "{task}");
+        for key in ["assignee", "session_id", "branch", "worktree"] {
+            assert_eq!(task.get(key), blocked.get(key), "{key}: {task}");
+        }
     }
 
     /// The current holder's undo of another session's action keeps the
