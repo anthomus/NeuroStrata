@@ -7959,26 +7959,45 @@ pub(crate) async fn settle_action_claims(
             .filter(|_| !gate::is_retired(&p.metadata, now))
     };
     // One action can move a task twice: only the first and last state count.
-    let mut moved: Vec<(&str, Option<String>, Option<String>)> = Vec::new();
+    type Moved<'d> = (&'d str, Option<String>, Option<String>, &'d MemoryPayload);
+    let mut moved: Vec<Moved<'_>> = Vec::new();
     for delta in deltas {
         let after = holder(&delta.after_payload);
         match moved.iter_mut().find(|(id, ..)| *id == delta.task_id) {
-            Some((_, _, last)) => *last = after,
-            None => moved.push((&delta.task_id, holder(&delta.before_payload), after)),
+            Some((_, _, last, last_row)) => {
+                *last = after;
+                *last_row = &delta.after_payload;
+            }
+            None => moved.push((
+                &delta.task_id,
+                holder(&delta.before_payload),
+                after,
+                &delta.after_payload,
+            )),
         }
     }
-    moved.retain(|(_, before, after)| before != after);
+    moved.retain(|(_, before, after, _)| before != after);
 
     let mut settled: Option<TreeRelease> = None;
-    for (root, before, _) in &moved {
+    for (root, before, _, last_row) in &moved {
         if let Some(session) = before {
             let _session_guard = session_claim_lock(namespace, session).lock_owned().await;
+            // A retired row stays as history, claim and all, but the
+            // session file lets go of it as of a released task.
+            if gate::is_retired(&last_row.metadata, now) {
+                let task = Task {
+                    id: root.to_string(),
+                    payload: (*last_row).clone(),
+                };
+                let roots = session_file_roots_for(&Value::Null, &task);
+                clear_finished_task_from_session_file(store, namespace, root, &roots).await;
+            }
             let release = release_tree(store, namespace, root, session, now).await;
             settled.get_or_insert_with(Default::default).absorb(release);
         }
     }
     let mut given: std::collections::BTreeMap<&str, Vec<&str>> = Default::default();
-    for (id, _, after) in &moved {
+    for (id, _, after, _) in &moved {
         if let Some(session) = after {
             given.entry(session).or_default().push(id);
         }

@@ -9755,8 +9755,26 @@ mod tests {
         #[tokio::test]
         async fn a_scenario_that_retires_a_task_releases_its_tree() {
             let (_tmp, store) = seeded().await;
-            claim(&store, "claims-a", "ses_a").await;
-            claim(&store, "claims-a-sub", "ses_a").await;
+            // A claim from a worktree, so ses_a has a session file there.
+            let work = tempfile::tempdir().unwrap();
+            let init = std::process::Command::new("git")
+                .arg("init")
+                .arg("-q")
+                .arg(work.path())
+                .status()
+                .unwrap();
+            assert!(init.success());
+            let session_file = || -> serde_json::Value {
+                let path = work.path().join(".NeuroStrata").join("active_session.json");
+                serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+            };
+            for id in ["claims-a", "claims-a-sub"] {
+                let args = json!({ "namespace": NS, "id": id, "session_id": "ses_a",
+                                   "worktree": work.path().to_string_lossy() });
+                let reply = crate::task::handle_task_claim(args, store.clone()).await;
+                assert!(!reply.starts_with("ERROR"), "{reply}");
+            }
+            assert!(session_file()["task_id"].is_string(), "{}", session_file());
             let stage = json!({ "action": "stage_memory", "scenario_id": "scen",
                                 "memory_id": "fact-r", "memory_type": "fact",
                                 "content": "the work is not needed",
@@ -9766,6 +9784,9 @@ mod tests {
             let task = stored(&store, "claims-a-sub").await;
             assert_eq!(task["status"], "open", "{task}");
             assert_eq!(task["claim"]["ended"]["reason"], "released", "{task}");
+            // The retired row stays as history; the session file lets go of it.
+            let file = session_file();
+            assert!(file.get("task_id").is_none(), "{file}");
             claim(&store, "claims-x", "ses_a").await;
         }
 
