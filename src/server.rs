@@ -3595,12 +3595,20 @@ async fn file_touch_plan(
                 + units(label)
         })
         .sum();
-    // The overflow line gets what is left of the budget, up to its cap.
-    let overflow_chars = if !not_looked_up.is_empty() {
-        FILE_TOUCH_OVERFLOW_CHARS.min(max_chars.saturating_sub(headings))
-    } else {
-        0
-    };
+    // The overflow line gets what it needs, up to its cap and what is left
+    // of the budget: a short line reserves only its own length.
+    let note = (!not_looked_up.is_empty()).then(|| {
+        format!(
+            "[NeuroStrata] {} more files not looked up (at most {FILE_TOUCH_MAX_FILES} per call): {}. Call neurostrata_memories_for_file for each file.",
+            not_looked_up.len(),
+            not_looked_up.join(", ")
+        )
+    });
+    let overflow_chars = note.as_deref().map_or(0, |note| {
+        (units(note) + 1)
+            .min(FILE_TOUCH_OVERFLOW_CHARS)
+            .min(max_chars.saturating_sub(headings))
+    });
     let budget = max_chars
         .saturating_sub(headings)
         .saturating_sub(overflow_chars);
@@ -3626,12 +3634,7 @@ async fn file_touch_plan(
         }
     }
     let mut reply = serde_json::json!({"files": files});
-    if !not_looked_up.is_empty() {
-        let note = format!(
-            "[NeuroStrata] {} more files not looked up (at most {FILE_TOUCH_MAX_FILES} per call): {}. Call neurostrata_memories_for_file for each file.",
-            not_looked_up.len(),
-            not_looked_up.join(", ")
-        );
+    if let Some(note) = note {
         let mut cut = String::new();
         for c in note.chars() {
             if units(&cut) + c.len_utf16() + 1 > overflow_chars {
@@ -34748,6 +34751,56 @@ mod context_plan_tests {
                 "{reply}"
             );
         }
+    }
+
+    /// The overflow line reserves only its own length, so a rule that fits
+    /// beside it at the exact budget is sent whole.
+    #[tokio::test]
+    async fn file_touch_reserves_only_the_overflow_line_it_sends() {
+        use crate::graph_read::memories_for_file::recall_line_chars;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = test_store(&tmp).await;
+        let content = "r".repeat(200);
+        seed_rule(&store, "rule:one", vec![0.1f32; 4], "src/one.rs", &content).await;
+        let others: Vec<String> = (0..FILE_TOUCH_MAX_FILES)
+            .map(|i| format!("o{i}.rs"))
+            .collect();
+        let mut files = vec!["src/one.rs"];
+        files.extend(others.iter().map(String::as_str));
+        let units = |s: &str| s.encode_utf16().count();
+        let wide = touch(
+            &store,
+            &Default::default(),
+            &files,
+            json!({"max_bytes": 100_000}),
+        )
+        .await;
+        let overflow = wide["overflow"]
+            .as_str()
+            .expect("an overflow line")
+            .to_string();
+        assert!(
+            units(&overflow) + 1 < FILE_TOUCH_OVERFLOW_CHARS,
+            "{overflow}"
+        );
+        let budget = "[NeuroStrata Governing Memories for ]\n".len()
+            + units("src/one.rs")
+            + recall_line_chars("rule", "rule:one", &content)
+            + units(&overflow)
+            + 1;
+        let reply = touch(
+            &store,
+            &Default::default(),
+            &files,
+            json!({"max_bytes": budget}),
+        )
+        .await;
+        assert_eq!(touched_ids(&reply, 0, "memories"), ["rule:one"], "{reply}");
+        assert_eq!(
+            reply["overflow"].as_str(),
+            Some(overflow.as_str()),
+            "{reply}"
+        );
     }
 
     /// A file whose only memory was dealt to an earlier file shows no

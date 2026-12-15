@@ -167,11 +167,13 @@ suppression follows the preserved set once `Resume` revives the scope.
 While a scope is ended, a file touch gets no epoch (`open_touch`): it leaves
 nothing out and records nothing, so a later process that passes the ended
 session's id cannot add to the set a `Resume` keeps. The ended mark lives only
-on a scope the ledger holds, so a `Resume` keeps the set only of a scope that
-is reported or ended, the reporting scope and each subagent scope it revives
-alike. A set that file touches alone built and no `End` reached, as after
-eviction, idle expiry or a restart, starts over with a new epoch, which also
-makes any touch leased before it stale. Every path checks its epoch after
+on a scope the ledger holds, so a `Resume` keeps the sets of a session whose
+reporting scope is reported or ended, its subagent scopes' included (subagents
+are never reported). Otherwise, as after eviction, idle expiry or a restart,
+the reporting scope and its subagents start over with a new epoch, which also
+makes any touch leased before it stale; a subagent an `End` reached is kept.
+While a session is ended, a touch on any of its scopes, a new `agent_id`
+included, gets no epoch, so no set is built under the ended session's id. Every path checks its epoch after
 planning, and a stale reply leaves nothing out and records nothing: the
 snapshot, task create, claim and get, and file touch, which reads what the
 session holds once, after all its lookups, under one lock with its epoch

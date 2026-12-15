@@ -443,7 +443,9 @@ impl DeliveredLedger {
 
     /// Startup, Clear and Compact open a new epoch and empty the set;
     /// Resume keeps both, except that a scope's first call opens one.
-    /// Epochs are unique across the ledger. Returns the epoch.
+    /// Epochs are unique across the ledger. Returns the epoch. A lifecycle
+    /// Resume ([`Self::begin_session_epoch`]) also starts over a session the
+    /// ledger never saw reported or ended.
     pub fn begin_epoch(&self, scope: &SessionScope, start: EpochStart) -> u64 {
         self.lock().begin(scope, start)
     }
@@ -453,6 +455,11 @@ impl DeliveredLedger {
     /// subagent context reset in step costs only a second copy. Only a
     /// lifecycle report calls it: it marks the session as reported, which
     /// [`Self::open_reply`] asks for.
+    ///
+    /// A Resume keeps the sets of a session whose reporting scope is
+    /// reported or ended, its subagents' included. Otherwise (after
+    /// eviction, idle expiry or a restart) the reporting scope and its
+    /// subagents start over, except a subagent an end reached.
     ///
     /// A client may name its principal on only one of its two routes; the
     /// other then runs as the base principal. So an emptied context also
@@ -605,14 +612,19 @@ impl DeliveredLedger {
         }))
     }
 
-    /// The epoch a file touch plans in, or `None` while the session is
-    /// ended: such a touch leaves nothing out and records nothing, so a
-    /// later process that passes the ended session's id cannot add to the
-    /// set its resume keeps. Otherwise the epoch is kept, or a session's
-    /// first one opened.
+    /// The epoch a file touch plans in, or `None` while the scope or its
+    /// session is ended: such a touch leaves nothing out and records
+    /// nothing, so a later process that passes the ended session's id, with
+    /// or without a new `agent_id`, cannot add to the sets its resume keeps.
+    /// Otherwise the epoch is kept, or a scope's first one opened.
     pub fn open_touch(&self, scope: &SessionScope) -> Option<u64> {
         let mut inner = self.lock();
-        if inner.scopes.get(scope).is_some_and(|s| s.ended) {
+        let session = SessionScope {
+            agent_id: None,
+            ..scope.clone()
+        };
+        let ended = |s: &SessionScope| inner.scopes.get(s).is_some_and(|st| st.ended);
+        if ended(scope) || ended(&session) {
             return None;
         }
         Some(inner.begin(scope, EpochStart::Resume))
@@ -864,6 +876,23 @@ mod tests {
         l.begin_session_epoch(&main, EpochStart::Resume);
         assert!(l.is_delivered(&sub, "m1#a"), "a repeated resume keeps it");
         assert_eq!(l.epoch(&sub), after, "and keeps its epoch");
+    }
+
+    /// A touch on a new subagent of an ended session plans nothing, so the
+    /// resume keeps no set another process built under the session's id.
+    #[test]
+    fn a_touch_on_a_new_subagent_of_an_ended_session_plans_nothing() {
+        let l = DeliveredLedger::new(8);
+        let (main, sub) = (scope("s1", None), scope("s1", Some("a2")));
+        l.begin_session_epoch(&main, EpochStart::Startup);
+        l.end_session(&main);
+        assert_eq!(l.open_touch(&sub), None, "ended session: no epoch");
+        l.begin_session_epoch(&main, EpochStart::Resume);
+        assert!(!l.is_delivered(&sub, "m1#a"), "nothing was recorded");
+        assert!(
+            l.open_touch(&sub).is_some(),
+            "the resumed session plans again"
+        );
     }
 
     /// A stale record does not bring back an evicted scope, so it cannot
