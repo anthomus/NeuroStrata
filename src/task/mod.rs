@@ -5572,10 +5572,10 @@ pub(crate) async fn clear_finished_task_from_session_file(
 }
 
 /// The session-file roots a task finishing now may have been written to:
-/// the worktree its claim recorded, and the root the caller names.
-fn session_file_roots_for(args: &Value, task: &Task) -> Vec<std::path::PathBuf> {
-    let recorded = task
-        .claim_fields()
+/// the worktree the claim on its row `payload` recorded, and the root the
+/// caller names.
+fn session_file_roots_for(args: &Value, payload: &MemoryPayload) -> Vec<std::path::PathBuf> {
+    let recorded = claim::legacy_view_of(payload.metadata.get("task"))
         .worktree
         .filter(|s| !s.trim().is_empty())
         .map(std::path::PathBuf::from);
@@ -7889,7 +7889,7 @@ async fn take_claim_off(
     }
     let changed = change(&task)?;
     save_task(store, namespace, &task.id, vector, changed.payload).await?;
-    let roots = session_file_roots_for(&Value::Null, &task);
+    let roots = session_file_roots_for(&Value::Null, &task.payload);
     clear_finished_task_from_session_file(store, namespace, &task.id, &roots).await;
     Ok(true)
 }
@@ -7992,11 +7992,7 @@ pub(crate) async fn settle_action_claims(
             // released task. The roots come from the row that had the
             // claim: a replacing row has none.
             if m.last_row.memory_type != "task" || gate::is_retired(&m.last_row.metadata, now) {
-                let task = Task {
-                    id: root.to_string(),
-                    payload: m.first_row.clone(),
-                };
-                let roots = session_file_roots_for(&Value::Null, &task);
+                let roots = session_file_roots_for(&Value::Null, m.first_row);
                 clear_finished_task_from_session_file(store, namespace, root, &roots).await;
             }
             let release = release_tree(store, namespace, root, session, now).await;
@@ -9993,7 +9989,7 @@ pub async fn handle_task_update(
         .and_then(Value::as_array)
         .map_or(0, Vec::len);
     // Before an unclaim drops the worktree mark the claim recorded.
-    let session_roots = session_file_roots_for(&args, &task);
+    let session_roots = session_file_roots_for(&args, &task.payload);
 
     // The row of a session that ended stays in progress, so its own move back
     // to in_progress is no transition: it takes the claim up again, as
@@ -12478,7 +12474,7 @@ pub async fn handle_task_complete(
         }
     };
 
-    let session_roots = session_file_roots_for(&args, &task);
+    let session_roots = session_file_roots_for(&args, &task.payload);
     clear_finished_task_from_session_file(&store, &namespace, &id, &session_roots).await;
     // Emit after commit. Retain the outbox row until confirmed delivery:
     // clear_completion_event runs only when emit_confirmed succeeds, so a

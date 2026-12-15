@@ -9508,7 +9508,9 @@ mod tests {
         }
 
         /// A store with the actions `to-open` and `to-in-progress`, and the
-        /// tasks `claims-a`, its subtask `claims-a-sub`, and `claims-x`.
+        /// tasks `claims-a`, its subtask `claims-a-sub`, and `claims-x`. The
+        /// folder also holds the git worktree `work` that [`claim`] claims
+        /// from.
         async fn seeded() -> (tempfile::TempDir, Arc<dyn VectorStore>) {
             let tmp = tempfile::tempdir().unwrap();
             let db = tmp.path().join("db");
@@ -9551,6 +9553,7 @@ mod tests {
             for (id, payload) in rows {
                 store.upsert(NS, id, vec![0.1; 4], payload).await.unwrap();
             }
+            git_init(&tmp.path().join("work"));
             (tmp, store)
         }
 
@@ -9599,10 +9602,16 @@ mod tests {
             .await
         }
 
-        async fn claim(store: &Arc<dyn VectorStore>, id: &str, session: &str) {
-            let args = json!({ "namespace": NS, "id": id, "session_id": session });
-            let reply = crate::task::handle_task_claim(args, store.clone()).await;
-            assert!(!reply.starts_with("ERROR"), "{reply}");
+        /// Claims `id` for `session` from the worktree in `tmp` (see
+        /// [`seeded`]). A claim without a root records the process's own
+        /// checkout, whose session file the cleanup would then read.
+        async fn claim(
+            tmp: &tempfile::TempDir,
+            store: &Arc<dyn VectorStore>,
+            id: &str,
+            session: &str,
+        ) {
+            claim_in(store, id, session, &tmp.path().join("work")).await;
         }
 
         async fn stored(store: &Arc<dyn VectorStore>, id: &str) -> serde_json::Value {
@@ -9611,8 +9620,13 @@ mod tests {
         }
 
         /// As an older daemon left a task: open, with the claim still on it.
-        async fn leave_open_under_claim(store: &Arc<dyn VectorStore>, id: &str, session: &str) {
-            claim(store, id, session).await;
+        async fn leave_open_under_claim(
+            tmp: &tempfile::TempDir,
+            store: &Arc<dyn VectorStore>,
+            id: &str,
+            session: &str,
+        ) {
+            claim(tmp, store, id, session).await;
             let (vector, mut payload) = store.get(NS, id).await.unwrap().unwrap();
             payload.metadata["task"]["status"] = json!("open");
             store.upsert(NS, id, vector, payload).await.unwrap();
@@ -9631,9 +9645,9 @@ mod tests {
 
         #[tokio::test]
         async fn a_transition_action_that_releases_a_task_releases_its_tree() {
-            let (_tmp, store) = seeded().await;
-            claim(&store, "claims-a", "ses_a").await;
-            claim(&store, "claims-a-sub", "ses_a").await;
+            let (tmp, store) = seeded().await;
+            claim(&tmp, &store, "claims-a", "ses_a").await;
+            claim(&tmp, &store, "claims-a-sub", "ses_a").await;
             let reply = apply(&store, "to-open", "claims-a", "ses_a").await;
             assert_eq!(reply["outcome"], "applied", "{reply}");
             assert_eq!(reply["released_with"], json!(["claims-a-sub"]), "{reply}");
@@ -9642,26 +9656,26 @@ mod tests {
             assert_eq!(sub["claim"]["ended"]["reason"], "released", "{sub}");
             let note = &sub["history"].as_array().unwrap().last().unwrap()["note"];
             assert_eq!(note, "released with 'claims-a'");
-            claim(&store, "claims-x", "ses_a").await;
+            claim(&tmp, &store, "claims-x", "ses_a").await;
         }
 
         #[tokio::test]
         async fn undoing_a_release_does_not_give_a_session_a_second_tree() {
-            let (_tmp, store) = seeded().await;
-            claim(&store, "claims-a", "ses_a").await;
+            let (tmp, store) = seeded().await;
+            claim(&tmp, &store, "claims-a", "ses_a").await;
             let applied = apply(&store, "to-open", "claims-a", "ses_a").await;
-            claim(&store, "claims-x", "ses_a").await;
+            claim(&tmp, &store, "claims-x", "ses_a").await;
             let reply = undo(&store, &applied, "ses_a").await;
             assert_eq!(reply["claims_ended"], json!(["claims-a"]), "{reply}");
             assert_eq!(reply["released_with"], json!([]), "{reply}");
             assert_claim_ended(&stored(&store, "claims-a").await);
             let other = stored(&store, "claims-x").await;
             assert_eq!(holder(&other).as_deref(), Some("ses_a"), "{other}");
-            claim(&store, "claims-a", "ses_b").await;
+            claim(&tmp, &store, "claims-a", "ses_b").await;
 
             // A session that works on nothing else gets its claim back.
-            let (_tmp, store) = seeded().await;
-            claim(&store, "claims-a", "ses_a").await;
+            let (tmp, store) = seeded().await;
+            claim(&tmp, &store, "claims-a", "ses_a").await;
             let applied = apply(&store, "to-open", "claims-a", "ses_a").await;
             let reply = undo(&store, &applied, "ses_a").await;
             assert!(reply.get("released_with").is_none(), "{reply}");
@@ -9672,10 +9686,10 @@ mod tests {
         #[tokio::test]
         async fn starting_a_task_with_an_old_claim_does_not_give_a_second_tree() {
             for has_focus in [true, false] {
-                let (_tmp, store) = seeded().await;
-                leave_open_under_claim(&store, "claims-a", "ses_a").await;
+                let (tmp, store) = seeded().await;
+                leave_open_under_claim(&tmp, &store, "claims-a", "ses_a").await;
                 if has_focus {
-                    claim(&store, "claims-x", "ses_a").await;
+                    claim(&tmp, &store, "claims-x", "ses_a").await;
                 }
                 let reply = apply(&store, "to-in-progress", "claims-a", "ses_a").await;
                 let task = stored(&store, "claims-a").await;
@@ -9739,9 +9753,9 @@ mod tests {
 
         #[tokio::test]
         async fn a_scenario_that_releases_a_task_releases_its_tree() {
-            let (_tmp, store) = seeded().await;
-            claim(&store, "claims-a", "ses_a").await;
-            claim(&store, "claims-a-sub", "ses_a").await;
+            let (tmp, store) = seeded().await;
+            claim(&tmp, &store, "claims-a", "ses_a").await;
+            claim(&tmp, &store, "claims-a-sub", "ses_a").await;
             let reply = commit_in_scenario(&store, "to-open", "claims-a", "ses_a").await;
             assert_eq!(reply["released_with"], json!(["claims-a-sub"]), "{reply}");
             for id in ["claims-a", "claims-a-sub"] {
@@ -9749,21 +9763,25 @@ mod tests {
                 assert_eq!(task["status"], "open", "{task}");
                 assert_eq!(task["claim"]["ended"]["reason"], "released", "{task}");
             }
-            claim(&store, "claims-x", "ses_a").await;
+            claim(&tmp, &store, "claims-x", "ses_a").await;
         }
 
         /// A git folder to claim from, so a claim's session file lands there
         /// and never in the checkout the tests run in.
         fn git_dir() -> tempfile::TempDir {
             let dir = tempfile::tempdir().unwrap();
+            git_init(dir.path());
+            dir
+        }
+
+        fn git_init(dir: &std::path::Path) {
             let init = std::process::Command::new("git")
                 .arg("init")
                 .arg("-q")
-                .arg(dir.path())
+                .arg(dir)
                 .status()
                 .unwrap();
             assert!(init.success());
-            dir
         }
 
         /// Claims `id` for `session` from the worktree `dir`.
@@ -9771,10 +9789,10 @@ mod tests {
             store: &Arc<dyn VectorStore>,
             id: &str,
             session: &str,
-            dir: &tempfile::TempDir,
+            dir: &std::path::Path,
         ) {
             let args = json!({ "namespace": NS, "id": id, "session_id": session,
-                               "worktree": dir.path().to_string_lossy() });
+                               "worktree": dir.to_string_lossy() });
             let reply = crate::task::handle_task_claim(args, store.clone()).await;
             assert!(!reply.starts_with("ERROR"), "{reply}");
         }
@@ -9791,8 +9809,8 @@ mod tests {
             // so the root's file names only the root and the subtask's
             // release does not clear it.
             let (work, sub_work, other_work) = (git_dir(), git_dir(), git_dir());
-            claim_in(&store, "claims-a", "ses_a", &work).await;
-            claim_in(&store, "claims-a-sub", "ses_a", &sub_work).await;
+            claim_in(&store, "claims-a", "ses_a", work.path()).await;
+            claim_in(&store, "claims-a-sub", "ses_a", sub_work.path()).await;
             let file = session_file(&work);
             assert_eq!(file["task_id"], "claims-a", "{file}");
             let stage = json!({ "action": "stage_memory", "scenario_id": "scen",
@@ -9808,14 +9826,14 @@ mod tests {
             let file = session_file(&work);
             assert!(file.get("task_id").is_none(), "{file}");
             assert!(file.get("sessions").is_none(), "{file}");
-            claim_in(&store, "claims-x", "ses_a", &other_work).await;
+            claim_in(&store, "claims-x", "ses_a", other_work.path()).await;
         }
 
         #[tokio::test]
         async fn a_scenario_that_replaces_a_task_clears_its_session_file() {
             let (_tmp, store) = seeded().await;
             let work = git_dir();
-            claim_in(&store, "claims-x", "ses_a", &work).await;
+            claim_in(&store, "claims-x", "ses_a", work.path()).await;
             let file = session_file(&work);
             assert_eq!(file["task_id"], "claims-x", "{file}");
             // A fact at the task's id: the row that replaces it has no claim,
@@ -9831,9 +9849,9 @@ mod tests {
 
         #[tokio::test]
         async fn a_scenario_that_starts_a_task_does_not_give_a_second_tree() {
-            let (_tmp, store) = seeded().await;
-            leave_open_under_claim(&store, "claims-a", "ses_a").await;
-            claim(&store, "claims-x", "ses_a").await;
+            let (tmp, store) = seeded().await;
+            leave_open_under_claim(&tmp, &store, "claims-a", "ses_a").await;
+            claim(&tmp, &store, "claims-x", "ses_a").await;
             let reply = commit_in_scenario(&store, "to-in-progress", "claims-a", "ses_a").await;
             assert_eq!(reply["claims_ended"], json!(["claims-a"]), "{reply}");
             assert_claim_ended(&stored(&store, "claims-a").await);
