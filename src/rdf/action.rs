@@ -9470,6 +9470,7 @@ mod tests {
             namespace: ns.to_string(),
             slug: "start-work".to_string(),
             security: ActionSecurityContext {
+                session_id: None,
                 authenticated_principal: "alice".to_string(),
                 requested_principal: None,
             },
@@ -9567,21 +9568,35 @@ mod tests {
             reply
         }
 
-        async fn apply(store: &Arc<dyn VectorStore>, slug: &str, id: &str) -> serde_json::Value {
+        /// Applies `slug` to `id` from `session`, which holds the task: an
+        /// action changes a claimed task only from its holder's session.
+        async fn apply(
+            store: &Arc<dyn VectorStore>,
+            slug: &str,
+            id: &str,
+            session: &str,
+        ) -> serde_json::Value {
             let params = json!({ "task_id": id });
             act(
                 store,
-                json!({ "action": "apply", "slug": slug, "params": params }),
+                json!({ "action": "apply", "slug": slug, "params": params,
+                        "session_id": session }),
             )
             .await
         }
 
+        /// Undoes `applied` from `session`.
         async fn undo(
             store: &Arc<dyn VectorStore>,
             applied: &serde_json::Value,
+            session: &str,
         ) -> serde_json::Value {
             let receipt = &applied["applied"]["receipt_id"];
-            act(store, json!({ "action": "revert", "receipt_id": receipt })).await
+            act(
+                store,
+                json!({ "action": "revert", "receipt_id": receipt, "session_id": session }),
+            )
+            .await
         }
 
         async fn claim(store: &Arc<dyn VectorStore>, id: &str, session: &str) {
@@ -9619,7 +9634,7 @@ mod tests {
             let (_tmp, store) = seeded().await;
             claim(&store, "claims-a", "ses_a").await;
             claim(&store, "claims-a-sub", "ses_a").await;
-            let reply = apply(&store, "to-open", "claims-a").await;
+            let reply = apply(&store, "to-open", "claims-a", "ses_a").await;
             assert_eq!(reply["outcome"], "applied", "{reply}");
             assert_eq!(reply["released_with"], json!(["claims-a-sub"]), "{reply}");
             let sub = stored(&store, "claims-a-sub").await;
@@ -9634,9 +9649,9 @@ mod tests {
         async fn undoing_a_release_does_not_give_a_session_a_second_tree() {
             let (_tmp, store) = seeded().await;
             claim(&store, "claims-a", "ses_a").await;
-            let applied = apply(&store, "to-open", "claims-a").await;
+            let applied = apply(&store, "to-open", "claims-a", "ses_a").await;
             claim(&store, "claims-x", "ses_a").await;
-            let reply = undo(&store, &applied).await;
+            let reply = undo(&store, &applied, "ses_a").await;
             assert_eq!(reply["claims_ended"], json!(["claims-a"]), "{reply}");
             assert_eq!(reply["released_with"], json!([]), "{reply}");
             assert_claim_ended(&stored(&store, "claims-a").await);
@@ -9647,8 +9662,8 @@ mod tests {
             // A session that works on nothing else gets its claim back.
             let (_tmp, store) = seeded().await;
             claim(&store, "claims-a", "ses_a").await;
-            let applied = apply(&store, "to-open", "claims-a").await;
-            let reply = undo(&store, &applied).await;
+            let applied = apply(&store, "to-open", "claims-a", "ses_a").await;
+            let reply = undo(&store, &applied, "ses_a").await;
             assert!(reply.get("released_with").is_none(), "{reply}");
             let task = stored(&store, "claims-a").await;
             assert_eq!(holder(&task).as_deref(), Some("ses_a"), "{task}");
@@ -9662,7 +9677,7 @@ mod tests {
                 if has_focus {
                     claim(&store, "claims-x", "ses_a").await;
                 }
-                let reply = apply(&store, "to-in-progress", "claims-a").await;
+                let reply = apply(&store, "to-in-progress", "claims-a", "ses_a").await;
                 let task = stored(&store, "claims-a").await;
                 if has_focus {
                     assert_eq!(reply["claims_ended"], json!(["claims-a"]), "{reply}");
@@ -9675,11 +9690,13 @@ mod tests {
             }
         }
 
-        /// Stages the action `slug` on `id` in a scenario and commits it.
+        /// Stages the action `slug` on `id` in a scenario and commits it, both
+        /// from `session`, which holds the task.
         async fn commit_in_scenario(
             store: &Arc<dyn VectorStore>,
             slug: &str,
             id: &str,
+            session: &str,
         ) -> serde_json::Value {
             let mut reply = json!(null);
             for step in [
@@ -9690,6 +9707,7 @@ mod tests {
             ] {
                 let mut args = step;
                 args["namespace"] = json!(NS);
+                args["session_id"] = json!(session);
                 let embedder = Arc::new(DummyActionEmbedder);
                 let text = crate::server::handle_scenario_with_auth(
                     &args,
@@ -9702,7 +9720,7 @@ mod tests {
                 assert_eq!(reply["ok"], true, "{reply}");
             }
             assert!(
-                !reply.to_string().contains("ses_a"),
+                !reply.to_string().contains(session),
                 "no session id: {reply}"
             );
             reply
@@ -9713,7 +9731,7 @@ mod tests {
             let (_tmp, store) = seeded().await;
             claim(&store, "claims-a", "ses_a").await;
             claim(&store, "claims-a-sub", "ses_a").await;
-            let reply = commit_in_scenario(&store, "to-open", "claims-a").await;
+            let reply = commit_in_scenario(&store, "to-open", "claims-a", "ses_a").await;
             assert_eq!(reply["released_with"], json!(["claims-a-sub"]), "{reply}");
             for id in ["claims-a", "claims-a-sub"] {
                 let task = stored(&store, id).await;
@@ -9728,7 +9746,7 @@ mod tests {
             let (_tmp, store) = seeded().await;
             leave_open_under_claim(&store, "claims-a", "ses_a").await;
             claim(&store, "claims-x", "ses_a").await;
-            let reply = commit_in_scenario(&store, "to-in-progress", "claims-a").await;
+            let reply = commit_in_scenario(&store, "to-in-progress", "claims-a", "ses_a").await;
             assert_eq!(reply["claims_ended"], json!(["claims-a"]), "{reply}");
             assert_claim_ended(&stored(&store, "claims-a").await);
             let focus = stored(&store, "claims-x").await;

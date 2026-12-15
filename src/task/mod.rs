@@ -24378,8 +24378,17 @@ exit 0
         for key in ["assignee", "session_id", "worktree"] {
             assert!(payload.metadata["task"][key].is_string(), "{key} is set");
         }
-        let (_, _, staged) =
-            stage_task_transition_at(&id, &payload, "blocked", "waits", "op", "", 1).unwrap();
+        let (_, _, staged) = stage_task_transition_at(
+            &id,
+            &payload,
+            "blocked",
+            "waits",
+            "op",
+            "",
+            Some("ses_a"),
+            1,
+        )
+        .unwrap();
         let task = &staged.metadata["task"];
         assert_eq!(task["claim"]["ended"]["reason"], "released", "{task}");
         for key in ["assignee", "session_id", "branch", "worktree"] {
