@@ -487,9 +487,6 @@ export declare const WORKING_SET_MAX_TOOL_DIGESTS = 128;
 export declare const WORKING_SET_MAX_EVENT_IDS = 128;
 export declare const WORKING_SET_MAX_INJECTION_KEYS = 128;
 export declare const WORKING_SET_MAX_ACTIVE_SESSION_BYTES = 1048576;
-export declare const TOOL_GC_INLINE_THRESHOLD_BYTES = 3072;
-export declare const TOOL_GC_HEAD_BYTES = 512;
-export declare const TOOL_GC_TAIL_BYTES = 512;
 export declare const TOOL_GC_STUB_MAX_BYTES = 512;
 export declare const WORKING_SET_SUMMARY_MAX_BYTES = 512;
 export declare const WORKING_SET_FRAME_OPEN = "[NeuroStrata Active Context]";
@@ -677,18 +674,11 @@ export declare function sweepWorkingSet(stateInput: WorkingSetState): WorkingSet
 export declare function recordWorkingSetEdges(stateInput: WorkingSetState, edges: Array<Partial<WorkingSetEdge> & Pick<WorkingSetEdge, 'from' | 'to' | 'kind'>>): WorkingSetState;
 /** Advance one deterministic turn, mark touches, and retry fitting page faults. */
 export declare function advanceWorkingSetTurn(stateInput: WorkingSetState, namespace: string, sessionId: string, projectRoot: string, touched: WorkingSetTouch[], expand: WorkingSetExpansion): Promise<WorkingSetState>;
-/** Pure size-based dehydration; duplicate history belongs to the scoped helper. */
-export declare function dehydrateToolOutput(rawText: string, toolName: string, filePath: string | null, governingIds: string[]): {
-    text: string;
-    dehydrated: boolean;
-    digest?: ToolOutputDigest;
-};
-/** Scoped duplicate-aware read dehydration with digest/stub pair persistence. */
-export declare function dehydrateRepeatedReadOutput(scopeInput: WorkingSetScope, rawText: string, toolName: string, filePath: string | null, governingIds: string[]): Promise<{
-    text: string;
-    dehydrated: boolean;
-    digest?: ToolOutputDigest;
-}>;
+/**
+ * Record a read result's digest and stub for the working-set frame. The
+ * result itself always reaches the agent whole.
+ */
+export declare function recordReadOutput(scopeInput: WorkingSetScope, rawText: string, toolName: string, filePath: string | null, governingIds: string[]): Promise<void>;
 /** Render one bounded, marker-safe frame; state nodes are never demoted here. */
 export declare function renderWorkingSetFrame(state: WorkingSetState, activeSession: Record<string, unknown>, options?: {
     omitGoldenRules?: boolean;
@@ -726,9 +716,9 @@ export declare function projectWorkingSetMessages(messages: unknown[], state: Wo
     quantizedFrontier: number;
     foldedCount: number;
 };
-/** Replace or append the immutable-prefix system part in place. */
+/** Append the immutable-prefix system part, or replace the one added before. */
 export declare function upsertWorkingSetSystemPrefix(system: unknown[], tier0Text: string, marker?: string): boolean;
-/** Attach or update the volatile delta on the tail without touching prefix. */
+/** Put the one volatile delta last, without touching the host's messages. */
 export declare function upsertWorkingSetMessageTailDelta(messages: unknown[], deltaText: string): boolean;
 /** Upsert one mutable frame using context[], content, then additionalContext. */
 export declare function upsertWorkingSetFrame(sink: unknown, frame: string): boolean;
@@ -773,7 +763,7 @@ export declare function runWorkingSetPromptCycle(input: {
 }>;
 /** Mark deterministic file/symbol/memory touches without advancing the turn. */
 export declare function markWorkingSetTouches(scopeInput: WorkingSetScope, touched: WorkingSetTouch[], eventId?: string): Promise<void>;
-/** Shared tool cycle: observe touches, dehydrate text, and return one frame. */
+/** Shared tool cycle: observe touches, record the read, and return one frame. */
 export declare function runWorkingSetToolCycle(input: {
     scope: WorkingSetScope;
     turnId?: string;
@@ -786,11 +776,9 @@ export declare function runWorkingSetToolCycle(input: {
     advanceTurn: boolean;
     subagent?: boolean;
 }): Promise<{
-    replacementText: string | null;
     frame: string;
     fingerprint: string;
     goldenFingerprint?: string;
-    dehydrated: boolean;
     changed: boolean;
 }>;
 /**
@@ -1034,9 +1022,10 @@ export declare function resetSessionEpoch(sessionId: string | null | undefined):
 export declare function resetAllSessionEpochs(): void;
 /**
  * `session.hook("context")` handler. Reads `.NeuroStrata/active_session.json`
- * from the project root; when an active task exists and its baseline has not
- * been injected this epoch, injects `[NeuroStrata Active Context] ...` once.
- * Same-epoch repeat calls leave the event untouched.
+ * from the project root. An event with `system` and `messages` lists (OpenCode)
+ * gets the Golden Rules and the `[NeuroStrata Active Context]` frame on every
+ * call, because the host rebuilds both lists for each model call. Any other
+ * event gets the frame only when it changed.
  */
 export declare function sessionContextHandler(event: any, config: ResolvedConfig): Promise<void>;
 /** `session.hook("prompt")` handler: activate anchors before the model call. */
