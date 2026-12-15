@@ -3577,11 +3577,13 @@ async fn file_touch_plan(
     // whole lines, the pointer lines and, when something is left out, one
     // bounded overflow line.
     let units = |s: &str| s.encode_utf16().count();
+    // Only a file that owns a dealt memory gets a heading: a file whose
+    // memories were all dealt to an earlier file shows nothing.
     let headings: usize = files
         .iter()
-        .zip(&per_file)
-        .filter(|(_, rows)| !rows.is_empty())
-        .map(|(entry, _)| {
+        .enumerate()
+        .filter(|(n, _)| owner.values().any(|o| o == n))
+        .map(|(_, entry)| {
             let label = entry
                 .get("resolved_path")
                 .or_else(|| entry.get("path"))
@@ -34746,6 +34748,52 @@ mod context_plan_tests {
                 "{reply}"
             );
         }
+    }
+
+    /// A file whose only memory was dealt to an earlier file shows no
+    /// heading, so its heading is not charged to the budget: one heading and
+    /// the shared rule fit exactly.
+    #[tokio::test]
+    async fn file_touch_charges_no_heading_for_a_file_that_shows_nothing() {
+        use crate::graph_read::memories_for_file::recall_line_chars;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = test_store(&tmp).await;
+        let content = "shared rule";
+        store
+            .upsert(
+                "ns",
+                "rule:shared",
+                vec![0.1f32; 4],
+                crate::traits::MemoryPayload {
+                    content: content.to_string(),
+                    user_id: "test".to_string(),
+                    memory_type: "rule".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: json!({"governs": ["src/one.rs", "src/two.rs"]}),
+                },
+            )
+            .await
+            .expect("upsert rule");
+        let heading =
+            "[NeuroStrata Governing Memories for ]\n".len() + "src/one.rs".encode_utf16().count();
+        let budget = heading + recall_line_chars("rule", "rule:shared", content);
+        let ledger = crate::context::delivered::DeliveredLedger::default();
+        let reply = touch(
+            &store,
+            &ledger,
+            &["src/one.rs", "src/two.rs"],
+            json!({"max_bytes": budget}),
+        )
+        .await;
+        assert_eq!(
+            touched_ids(&reply, 0, "memories"),
+            ["rule:shared"],
+            "{reply}"
+        );
+        assert!(touched_ids(&reply, 1, "memories").is_empty(), "{reply}");
+        assert!(touched_ids(&reply, 1, "not_shown").is_empty(), "{reply}");
     }
 
     /// A patch stays within the budget, with a pointer for every memory

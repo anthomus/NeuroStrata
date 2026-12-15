@@ -466,18 +466,24 @@ impl DeliveredLedger {
         let emptied = start != EpochStart::Resume;
         let mut inner = self.lock();
         let reached = inner.session_scopes(scope, emptied);
-        // A resume keeps the set only of a scope the ledger saw reported or
-        // ended, the reporting scope and each subagent scope it revives
-        // alike. A set only file touches built, as after eviction, idle
-        // expiry or a restart, may hold what another process received, so
-        // that context starts over with a new epoch and gets it again; a
-        // touch leased before then records nothing.
+        // A resume keeps the sets of a session the ledger saw reported or
+        // ended: the reporting scope's state decides for it and for each
+        // subagent scope it revives (subagents are never reported), and a
+        // subagent an end reached is kept too. A set only file touches built,
+        // as after eviction, idle expiry or a restart, may hold what another
+        // process received, so that context starts over with a new epoch and
+        // gets it again; a touch leased before then records nothing.
         if start == EpochStart::Resume {
+            let known = inner
+                .scopes
+                .get(scope)
+                .is_some_and(|st| st.reported || st.ended);
             for s in reached.iter().chain(std::iter::once(scope)) {
-                if inner
-                    .scopes
-                    .get(s)
-                    .is_some_and(|st| st.epoch != 0 && !st.reported && !st.ended)
+                if !known
+                    && inner
+                        .scopes
+                        .get(s)
+                        .is_some_and(|st| st.epoch != 0 && !st.ended)
                 {
                     let fresh = inner.next_epoch();
                     inner.touch(s).reset(fresh);
@@ -694,10 +700,14 @@ impl DeliveredLedger {
     ) {
         let mut inner = self.lock();
         let settle = inner.settle;
-        let state = inner.touch(scope);
-        if epoch.is_some_and(|e| e != state.epoch) {
-            return;
+        // A stale reply records nothing, and must not bring back an evicted
+        // scope either: re-creating it could evict another session's set.
+        if let Some(e) = epoch {
+            if inner.scopes.get(scope).is_none_or(|st| st.epoch != e) {
+                return;
+            }
         }
+        let state = inner.touch(scope);
         if let Some(request) = request {
             match state.requests.get(request) {
                 Some((Request::GivenUp, _)) => {
@@ -768,9 +778,9 @@ mod tests {
         assert!(l.open_touch(&s).is_some(), "a resume revives it");
     }
 
-    /// A resume keeps only a set the ledger saw reported: one built by file
-    /// touches alone, as after eviction, a restart or a missed end, may
-    /// hold what another process received.
+    /// A resume keeps a set the ledger saw reported or ended: one built by
+    /// file touches alone that no end reached, as after eviction or a
+    /// restart, may hold what another process received.
     #[test]
     fn a_resume_starts_over_on_a_set_only_touches_built() {
         let (l, s) = (DeliveredLedger::new(8), scope("s1", None));
@@ -832,6 +842,48 @@ mod tests {
             l.is_delivered(&ended, "m1#a"),
             "an end reached it, so it is kept"
         );
+    }
+
+    /// A resume of a reported session keeps its subagents' sets, with or
+    /// without an end before it, and a repeated resume changes nothing.
+    #[test]
+    fn a_resume_of_a_reported_session_keeps_its_subagent_sets() {
+        let l = DeliveredLedger::new(8);
+        let (main, sub) = (scope("s1", None), scope("s1", Some("a1")));
+        l.begin_session_epoch(&main, EpochStart::Startup);
+        let epoch = l.open_touch(&sub).expect("opens");
+        l.record(&sub, Some(epoch), None, false, &keys("m1#a"));
+        l.begin_session_epoch(&main, EpochStart::Resume);
+        assert!(
+            l.is_delivered(&sub, "m1#a"),
+            "a resume with no end keeps it"
+        );
+        l.end_session(&main);
+        l.begin_session_epoch(&main, EpochStart::Resume);
+        let after = l.epoch(&sub);
+        l.begin_session_epoch(&main, EpochStart::Resume);
+        assert!(l.is_delivered(&sub, "m1#a"), "a repeated resume keeps it");
+        assert_eq!(l.epoch(&sub), after, "and keeps its epoch");
+    }
+
+    /// A stale record does not bring back an evicted scope, so it cannot
+    /// evict another session's set.
+    #[test]
+    fn a_stale_record_does_not_recreate_an_evicted_scope() {
+        let l = DeliveredLedger::new(2);
+        let (a, b, c) = (scope("a", None), scope("b", None), scope("c", None));
+        let leased = l.open_touch(&a).expect("opens");
+        for s in [&b, &c] {
+            let e = l.open_touch(s).expect("opens");
+            l.record(s, Some(e), None, false, &keys("m1#b"));
+        }
+        l.record(&a, Some(leased), None, false, &keys("m1#a"));
+        assert!(
+            !l.is_delivered(&a, "m1#a"),
+            "nothing recorded for the evicted scope"
+        );
+        assert!(l.is_delivered(&b, "m1#b"), "b keeps its set");
+        assert!(l.is_delivered(&c, "m1#b"), "c keeps its set");
     }
 
     /// A give-back sent while the session is ended still reaches the set
