@@ -4529,8 +4529,8 @@ function updateWorkingSetNow<T>(
   )
   let ran = false
   let result!: T
-  let outcome: WorkingSetSaveOutcome = 'unavailable'
-  mutateSessionFileLocked(
+  let outcome = 'unavailable' as WorkingSetSaveOutcome
+  const wrote = mutateSessionFileLocked(
     scope.projectRoot,
     sessionPath,
     (current) => {
@@ -4556,9 +4556,15 @@ function updateWorkingSetNow<T>(
     WORKING_SET_MAX_ACTIVE_SESSION_BYTES
   )
   if (!ran) {
-    const { held } = wsHeldFromParent(wsReadParent(scope).parent, scope)
+    const loaded = wsReadParent(scope)
+    const { held } = wsHeldFromParent(
+      loaded.status === 'valid' ? loaded.parent : null,
+      scope
+    )
     result = apply(held.state, held.scope).result
   }
+  // A failed write after the lock was taken is not a save.
+  if (outcome === 'saved' && !wrote) outcome = 'unavailable'
   return { result, outcome }
 }
 
@@ -4606,7 +4612,7 @@ async function updateWorkingSet<T>(
     let saved = false
     // The lock covers every writer, so a task, bridge or session-dir update
     // keeps its fields too. A lock timeout or an unreadable file warns inside.
-    mutateSessionFileLocked(
+    const wrote = mutateSessionFileLocked(
       scope.projectRoot,
       sessionPath,
       (current) => {
@@ -4624,7 +4630,8 @@ async function updateWorkingSet<T>(
       },
       WORKING_SET_MAX_ACTIVE_SESSION_BYTES
     )
-    if (!changed) return { result, outcome: saved ? 'saved' : 'unavailable' }
+    if (!changed)
+      return { result, outcome: saved && wrote ? 'saved' : 'unavailable' }
   }
   warnSessionFile(
     `updateWorkingSet:conflict:${sessionPath}`,
@@ -6524,9 +6531,12 @@ export async function runWorkingSetTurnBoundary(
   const scope = wsScope(scopeInput)
   if (!scope)
     return { frame: '', fingerprint: wsEmptyFingerprint(), changed: false }
-  const { result } = await updateWorkingSet<
+  // Remembered only once saved: an attempt that is not saved marks nothing.
+  let remember: string | null = null
+  const { result, outcome } = await updateWorkingSet<
     Awaited<ReturnType<typeof runWorkingSetTurnBoundary>>
   >(scope, async (held) => {
+    remember = null
     const before = held
     const parent = wsActiveParent(scope)
     const state = held
@@ -6585,7 +6595,7 @@ export async function runWorkingSetTurnBoundary(
         ).fingerprint === before.last_injected_fingerprint
       ) {
         final.state.last_injected_fingerprint = final.fingerprint
-        rememberWorkingSetInjection(scope, final.fingerprint)
+        remember = final.fingerprint
       }
     } else {
       // #668: a native Stop must leave both fingerprints unchanged so the next
@@ -6603,6 +6613,8 @@ export async function runWorkingSetTurnBoundary(
       }
     }
   })
+  if (outcome === 'saved' && remember !== null)
+    rememberWorkingSetInjection(scope, remember)
   return result
 }
 
@@ -6967,7 +6979,9 @@ export async function runWorkingSetToolCycle(input: {
       []
     )
   }
-  const { result } = updateWorkingSetNow<
+  // Remembered only once saved: an attempt that is not saved marks nothing.
+  let remember: string | null = null
+  const { result, outcome } = updateWorkingSetNow<
     Awaited<ReturnType<typeof runWorkingSetToolCycle>>
   >(scope, (state) => {
     const parent = wsActiveParent(scope)
@@ -6986,7 +7000,7 @@ export async function runWorkingSetToolCycle(input: {
     // would tell the main agent that its still-owed rule was already sent.
     if (changed && !input.advanceTurn && !input.subagent) {
       final.state.last_injected_fingerprint = final.fingerprint
-      rememberWorkingSetInjection(scope, final.fingerprint)
+      remember = final.fingerprint
     }
     return {
       state: final.state,
@@ -7000,6 +7014,8 @@ export async function runWorkingSetToolCycle(input: {
       }
     }
   })
+  if (outcome === 'saved' && remember !== null)
+    rememberWorkingSetInjection(scope, remember)
   return result
 }
 

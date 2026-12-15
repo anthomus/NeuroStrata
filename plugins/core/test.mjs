@@ -10566,6 +10566,19 @@ describe('every working-set writer follows the loader and keeps parallel changes
       'm.recordReadOutput(scope, `r${i}`, "read", `src/r${i}.ts`, [])',
     'injection marks': `m.persistInjectionMarks(scope, '${'a'.repeat(64)}', '${'b'.repeat(64)}')`
   }
+  /** What each writer leaves in the stored working set. */
+  const EFFECTS = {
+    'turn boundary': (state) => state.turn_seq > 0,
+    'context cycle': (state) => state.frame_fingerprint !== '0'.repeat(64),
+    'prompt cycle': (state) => state.turn_seq > 0,
+    'file touches': (state) => ids(state).includes('file:src/a-0.ts'),
+    'tool cycle': (state) => state.tool_output_digests.length > 0,
+    // A repeated recall block saves the state it loaded; its memory stays.
+    'recall block': (state) => ids(state).includes('mem:mem-1'),
+    'read record': (state) => state.tool_output_digests.length > 0,
+    'injection marks': (state) =>
+      state.golden_injected_fingerprint === 'a'.repeat(64)
+  }
   const DIST = pathToFileURL(
     resolve(REPO_ROOT, 'plugins', 'core', 'dist', 'index.js')
   ).href
@@ -10634,6 +10647,8 @@ describe('every working-set writer follows the loader and keeps parallel changes
         const kept = ids(stored(root))
         for (let i = 0; i < RACE_CALLS; i++)
           assert.ok(kept.includes(`file:src/b-${i}.ts`), `b-${i}: ${kept}`)
+        // The writer's own change was saved too.
+        assert.ok(EFFECTS[name](stored(root)), `${name} left no change`)
       } finally {
         rmSync(root, { recursive: true, force: true })
       }

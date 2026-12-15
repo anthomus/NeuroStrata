@@ -3609,7 +3609,7 @@ function updateWorkingSetNow(scope, apply) {
     let ran = false;
     let result;
     let outcome = 'unavailable';
-    mutateSessionFileLocked(scope.projectRoot, sessionPath, (current) => {
+    const wrote = mutateSessionFileLocked(scope.projectRoot, sessionPath, (current) => {
         ran = true;
         const parent = current ?? {};
         const { held } = wsHeldFromParent(parent, scope);
@@ -3630,9 +3630,13 @@ function updateWorkingSetNow(scope, apply) {
         return parent;
     }, WORKING_SET_MAX_ACTIVE_SESSION_BYTES);
     if (!ran) {
-        const { held } = wsHeldFromParent(wsReadParent(scope).parent, scope);
+        const loaded = wsReadParent(scope);
+        const { held } = wsHeldFromParent(loaded.status === 'valid' ? loaded.parent : null, scope);
         result = apply(held.state, held.scope).result;
     }
+    // A failed write after the lock was taken is not a save.
+    if (outcome === 'saved' && !wrote)
+        outcome = 'unavailable';
     return { result, outcome };
 }
 const WORKING_SET_SAVE_ATTEMPTS = 3;
@@ -3666,7 +3670,7 @@ async function updateWorkingSet(scope, compute) {
         let saved = false;
         // The lock covers every writer, so a task, bridge or session-dir update
         // keeps its fields too. A lock timeout or an unreadable file warns inside.
-        mutateSessionFileLocked(scope.projectRoot, sessionPath, (current) => {
+        const wrote = mutateSessionFileLocked(scope.projectRoot, sessionPath, (current) => {
             const parent = current ?? {};
             const now = Object.hasOwn(parent, 'working_set')
                 ? JSON.stringify(parent.working_set)
@@ -3680,7 +3684,7 @@ async function updateWorkingSet(scope, compute) {
             return parent;
         }, WORKING_SET_MAX_ACTIVE_SESSION_BYTES);
         if (!changed)
-            return { result, outcome: saved ? 'saved' : 'unavailable' };
+            return { result, outcome: saved && wrote ? 'saved' : 'unavailable' };
     }
     warnSessionFile(`updateWorkingSet:conflict:${sessionPath}`, `${sessionPath}: the working set changed under this hook ${WORKING_SET_SAVE_ATTEMPTS} times; this update was not saved`);
     return { result, outcome: 'conflict' };
@@ -5235,7 +5239,10 @@ export async function runWorkingSetTurnBoundary(scopeInput, eventId, turnId, pre
     const scope = wsScope(scopeInput);
     if (!scope)
         return { frame: '', fingerprint: wsEmptyFingerprint(), changed: false };
-    const { result } = await updateWorkingSet(scope, async (held) => {
+    // Remembered only once saved: an attempt that is not saved marks nothing.
+    let remember = null;
+    const { result, outcome } = await updateWorkingSet(scope, async (held) => {
+        remember = null;
         const before = held;
         const parent = wsActiveParent(scope);
         const state = held;
@@ -5281,7 +5288,7 @@ export async function runWorkingSetTurnBoundary(scopeInput, eventId, turnId, pre
             if (before.last_injected_fingerprint !== wsEmptyFingerprint() &&
                 renderWorkingSetFrame({ ...final.state, turn_seq: before.turn_seq }, parent).fingerprint === before.last_injected_fingerprint) {
                 final.state.last_injected_fingerprint = final.fingerprint;
-                rememberWorkingSetInjection(scope, final.fingerprint);
+                remember = final.fingerprint;
             }
         }
         else {
@@ -5300,6 +5307,8 @@ export async function runWorkingSetTurnBoundary(scopeInput, eventId, turnId, pre
             }
         };
     });
+    if (outcome === 'saved' && remember !== null)
+        rememberWorkingSetInjection(scope, remember);
     return result;
 }
 async function runWorkingSetContextCycleInternal(scopeInput, markInjected) {
@@ -5572,7 +5581,9 @@ export async function runWorkingSetToolCycle(input) {
         typeof input.rawText === 'string') {
         await recordReadOutput(scope, input.rawText, input.toolName, filePath ?? null, []);
     }
-    const { result } = updateWorkingSetNow(scope, (state) => {
+    // Remembered only once saved: an attempt that is not saved marks nothing.
+    let remember = null;
+    const { result, outcome } = updateWorkingSetNow(scope, (state) => {
         const parent = wsActiveParent(scope);
         // Tool cycles are not turns, so they leave turn_seq (the TTL clock) alone;
         // the deferred-rule window still advances on every call.
@@ -5589,7 +5600,7 @@ export async function runWorkingSetToolCycle(input) {
         // would tell the main agent that its still-owed rule was already sent.
         if (changed && !input.advanceTurn && !input.subagent) {
             final.state.last_injected_fingerprint = final.fingerprint;
-            rememberWorkingSetInjection(scope, final.fingerprint);
+            remember = final.fingerprint;
         }
         return {
             state: final.state,
@@ -5603,6 +5614,8 @@ export async function runWorkingSetToolCycle(input) {
             }
         };
     });
+    if (outcome === 'saved' && remember !== null)
+        rememberWorkingSetInjection(scope, remember);
     return result;
 }
 /**
