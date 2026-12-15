@@ -3601,7 +3601,10 @@ fn seed_expand_next_hops(namespace: &str, seeds: &[String], edges: &[Value]) -> 
 /// protocol) -> `CONFIG_WRITE_LOCK` (the atomic writer). A caller that needs
 /// several sessions' locks takes them in the order of their ids, and nothing
 /// takes a session's lock while it holds a `claim_lock`. A holder never
-/// takes a second task's `claim_lock`, and [`refresh_active_session_file`] /
+/// takes a second task's `claim_lock`, except that action apply/revert and
+/// scenario commit hold their tasks' claim locks together, taken in id
+/// order, and take no session lock while holding them.
+/// [`refresh_active_session_file`] /
 /// [`clear_finished_task_from_session_file`] never take one at all: they run
 /// under a claim-holder's guard (or a snapshot) and only reach for the session
 /// file. Following that order is what keeps claim/complete/update from
