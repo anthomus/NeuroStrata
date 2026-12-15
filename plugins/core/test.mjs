@@ -10763,6 +10763,50 @@ describe('every working-set writer follows the loader and keeps parallel changes
     }
   })
 
+  it('injection marks: leave a working set that does not validate as it is', async () => {
+    const m = await import('./dist/index.js')
+    const root = canonicalTempDir('ns-core-ws-writer-malformed-')
+    try {
+      const scope = wsScope(root)
+      wsParent(root, wsState(scope), {
+        working_set: { ...seeded(scope), version: 99 }
+      })
+      const before = readFileSync(sessionFile(root), 'utf8')
+      const warnings = []
+      const origError = console.error
+      console.error = (...args) => warnings.push(args.join(' '))
+      try {
+        await WRITERS['injection marks'](m, scope)
+      } finally {
+        console.error = origError
+      }
+      assert.equal(readFileSync(sessionFile(root), 'utf8'), before)
+      assert.deepEqual(warnings, [])
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it("injection marks: an older epoch of this session gives way to the caller's", async () => {
+    const m = await import('./dist/index.js')
+    const root = canonicalTempDir('ns-core-ws-writer-older-')
+    try {
+      const scope = wsScope(root, { epoch: 1 })
+      wsParent(root, seeded(wsScope(root)))
+      await WRITERS['injection marks'](m, scope)
+      const after = stored(root)
+      assert.equal(after.session_id, scope.sessionId)
+      assert.equal(after.epoch, 1)
+      assert.deepEqual(after.roots, [])
+      assert.deepEqual(after.young_gen, [])
+      assert.deepEqual(after.evicted_stubs, [])
+      assert.equal(after.golden_injected_fingerprint, GOLDEN)
+      assert.equal(after.last_injected_fingerprint, LAST)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
   const ZERO = '0'.repeat(64)
   /**
    * What a save over a newer epoch stores: the writer's own save in that
@@ -10865,6 +10909,13 @@ describe('every working-set writer follows the loader and keeps parallel changes
           )
         )
         assert.ok(EFFECTS[name](after, result), `${name} left no change`)
+        if (name === 'read record')
+          assert.equal(
+            after.tool_output_digests.find(
+              (digest) => digest.path_key === 'src/r0.ts'
+            ).read_count,
+            2
+          )
         if (name === 'tool cycle') {
           // The cycle saves three times (touches, read, frame); each keeps
           // what the earlier ones recorded, so its own read and event id

@@ -4459,10 +4459,15 @@ function wsHeldState(raw: unknown, active: WorkingSetScope): WorkingSetHeld {
     persisted.project_id !== active.projectId ||
     persisted.namespace !== active.namespace ||
     persisted.session_id !== active.sessionId ||
-    !wsU32(persisted.epoch) ||
-    persisted.epoch < active.epoch
+    !wsU32(persisted.epoch)
   )
     return clean
+  // An older epoch of this session is this session's, so it starts clean
+  // for the caller like any other value, but is not another session's.
+  if (persisted.epoch < active.epoch)
+    return wsValidateState(raw, { ...active, epoch: persisted.epoch }) === null
+      ? clean
+      : { ...clean, relation: 'older' }
   const adoptedScope = { ...active, epoch: persisted.epoch }
   const adopted = wsValidateState(raw, adoptedScope)
   const sent = wsValidateState(raw, adoptedScope)
@@ -4484,15 +4489,16 @@ function wsHeldState(raw: unknown, active: WorkingSetScope): WorkingSetHeld {
 
 /**
  * How a stored working set relates to the caller: its own, a newer epoch of
- * its session (adopted), absent, or anything else (another project,
- * namespace or session, an older epoch, malformed), which loads clean.
+ * its session (adopted), an older epoch of it, absent, or anything else
+ * (another project, namespace or session, malformed). All but the first two
+ * load clean.
  * `sent` is the newer epoch as stored, before adoption cleared it.
  */
 interface WorkingSetHeld {
   state: WorkingSetState
   scope: WorkingSetScope
   own: boolean
-  relation: 'own' | 'newer' | 'absent' | 'other'
+  relation: 'own' | 'newer' | 'older' | 'absent' | 'other'
   sent: WorkingSetState | null
 }
 

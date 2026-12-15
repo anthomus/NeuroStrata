@@ -3572,9 +3572,14 @@ function wsHeldState(raw, active) {
         persisted.project_id !== active.projectId ||
         persisted.namespace !== active.namespace ||
         persisted.session_id !== active.sessionId ||
-        !wsU32(persisted.epoch) ||
-        persisted.epoch < active.epoch)
+        !wsU32(persisted.epoch))
         return clean;
+    // An older epoch of this session is this session's, so it starts clean
+    // for the caller like any other value, but is not another session's.
+    if (persisted.epoch < active.epoch)
+        return wsValidateState(raw, { ...active, epoch: persisted.epoch }) === null
+            ? clean
+            : { ...clean, relation: 'older' };
     const adoptedScope = { ...active, epoch: persisted.epoch };
     const adopted = wsValidateState(raw, adoptedScope);
     const sent = wsValidateState(raw, adoptedScope);
