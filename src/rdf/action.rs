@@ -3685,9 +3685,9 @@ pub async fn revert_action(
                 // An undo restores the task as it was before the action, except
                 // who holds it: the claim and its compatibility fields stay as
                 // they are now. Only the status rule that also applies to a
-                // normal transition (in progress -> open releases the claim)
-                // can end the claim, so an undo never gives a claim back or
-                // takes one away from its holder by itself.
+                // normal transition (`claim::keep_current_holder`) can end the
+                // claim, so an undo never gives a claim back or takes one away
+                // from its holder by itself.
                 let at = chrono::DateTime::from_timestamp(now_ts, 0)
                     .unwrap_or_default()
                     .format("%Y-%m-%dT%H:%M:%SZ")
@@ -3703,44 +3703,7 @@ pub async fn revert_action(
                     .and_then(|t| t.as_object())
                     .cloned()
                     .unwrap_or_default();
-                for key in ["claim", "assignee", "session_id", "branch", "worktree"] {
-                    match current_row.get(key) {
-                        Some(v) => task.insert(key.to_string(), v.clone()),
-                        None => task.remove(key),
-                    };
-                }
-                let releases = match (
-                    crate::task::machine::Status::parse(actual_status),
-                    crate::task::machine::Status::parse(&before_status),
-                ) {
-                    // The same rule as a normal transition
-                    // (`Task::releases_claim`): leaving in progress for open
-                    // or blocked, and blocking a held open task, end the claim.
-                    (Some(from), Some(to)) => {
-                        crate::formal_kernel::task_step(
-                            from.to_kernel(),
-                            to.to_kernel(),
-                            true,
-                            true,
-                        )
-                        .is_ok()
-                            && crate::task::machine::Task {
-                                id: delta.after_id.clone(),
-                                payload: current_task.clone(),
-                            }
-                            .releases_claim(to)
-                    }
-                    _ => false,
-                };
-                if releases {
-                    crate::task::claim::clear_holder(
-                        &mut task,
-                        crate::task::claim::EndReason::Released,
-                        &at,
-                        None,
-                        false,
-                    );
-                }
+                crate::task::claim::keep_current_holder(&mut task, &current_row, &at);
                 let restored_row = serde_json::Value::Object(task);
                 // Taking out only the history entries this action added counts
                 // as a note, as adding them did; taking out any newer entry
@@ -3758,11 +3721,13 @@ pub async fn revert_action(
                         obj.insert("history".to_string(), h.clone());
                     }
                 }
+                // Claim liveness is wall time; `now_ts` is the action clock,
+                // which can run ahead of it under load.
                 if crate::task::claim::needs_holder(&compared, &restored_row) {
                     if let Some(why) = crate::task::claim::refuse_non_holder(
                         &current_row,
                         invocation.security.session_id.as_deref(),
-                        now_ts,
+                        chrono::Utc::now().timestamp(),
                     ) {
                         return Err(ActionError::PermissionDenied(format!(
                             "task {} {why}",

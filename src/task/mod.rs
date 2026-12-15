@@ -1672,8 +1672,11 @@ pub fn stage_task_transition_at(
         .get("task")
         .cloned()
         .unwrap_or_default();
+    // Claim liveness is wall time; `now_ts` may be the action clock, which
+    // can run ahead of it under load.
     if claim::needs_holder(&row, &next_row) {
-        if let Some(why) = claim::refuse_non_holder(&row, caller_session, now_ts) {
+        let wall = chrono::Utc::now().timestamp();
+        if let Some(why) = claim::refuse_non_holder(&row, caller_session, wall) {
             return Err(format!("task {id} {why}"));
         }
     }
@@ -24757,8 +24760,8 @@ exit 0
     }
 
     /// An undo never gives a released claim back, whoever makes it: the task
-    /// returns to in progress with its earlier history, and the claim stays
-    /// ended.
+    /// returns to in progress with its earlier history, the claim stays ended,
+    /// and any session can claim the task at once.
     #[tokio::test]
     async fn an_undo_never_gives_a_released_claim_back() {
         for undo_session in [Some("ses_a"), Some("ses_b"), None] {
@@ -24789,6 +24792,11 @@ exit 0
             assert_eq!(task["claim"]["ended"]["reason"], "released", "{task}");
             assert!(task.get("session_id").is_none(), "{task}");
             assert_eq!(task["history"], held["history"], "{task}");
+            // No one holds it, so another session claims it at once.
+            claim_as(&store, &id, "ses_b").await;
+            let task = stored_task(&store, &id).await;
+            assert_eq!(task["claim"]["holder"]["session_id"], "ses_b", "{task}");
+            assert!(task["claim"]["ended"].is_null(), "{task}");
         }
     }
 
@@ -24979,6 +24987,7 @@ exit 0
         define_task_actions(&store).await;
         let id = create_task(&store, "MyProj", "the work", 2).await;
         claim_as(&store, &id, "ses_a").await;
+        let held = stored_task(&store, &id).await;
         let out = run_action(
             &store,
             json!({ "namespace": "MyProj", "action": "apply", "slug": "start",
@@ -24986,6 +24995,12 @@ exit 0
         )
         .await;
         assert_eq!(out["ok"], true, "{out}");
+        let applied = stored_task(&store, &id).await;
+        assert_eq!(
+            applied["history"].as_array().unwrap().len(),
+            held["history"].as_array().unwrap().len() + 1,
+            "{applied}"
+        );
         // The holder's heartbeat renews the claim's seen_at, and nothing else.
         let (vector, mut payload) = store.get("MyProj", &id).await.unwrap().unwrap();
         let later = chrono::Utc::now().timestamp() + 600;
@@ -25010,6 +25025,7 @@ exit 0
         assert_eq!(task["status"], "in_progress", "{task}");
         assert_eq!(task["claim"], before["claim"], "{task}");
         assert_eq!(task["session_id"], "ses_a", "{task}");
+        assert_eq!(task["history"], held["history"], "{task}");
     }
 
     /// A scenario that changes only the old holder fields of a claimed task is
@@ -25075,6 +25091,65 @@ exit 0
             task["history"].as_array().unwrap().last().unwrap()["note"],
             "seen it"
         );
+    }
+
+    /// A scenario staged before a claim or a heartbeat cannot write its older
+    /// row over them: staging records the whole live row, the claim's
+    /// `seen_at` included, and the commit refuses a row changed since.
+    #[tokio::test]
+    async fn a_scenario_staged_before_a_claim_or_heartbeat_does_not_commit() {
+        for heartbeat in [false, true] {
+            let store = store_with_namespace("MyProj").await;
+            let id = create_task(&store, "MyProj", "the work", 2).await;
+            if heartbeat {
+                claim_as(&store, &id, "ses_a").await;
+            }
+            let scenario = |args: Value| {
+                let store = store.clone();
+                async move {
+                    let out =
+                        crate::server::handle_scenario_with_auth(&args, "admin", emb(), store)
+                            .await;
+                    serde_json::from_str::<Value>(&out).unwrap()
+                }
+            };
+            let (_, live) = store.get("MyProj", &id).await.unwrap().unwrap();
+            let mut metadata = live.metadata.clone();
+            metadata["task"]["history"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({ "note": "seen it" }));
+            let out = scenario(json!({ "namespace": "MyProj", "action": "create",
+                                       "scenario_id": "sc-old", "title": "note" }))
+            .await;
+            assert_eq!(out["ok"], true, "{out}");
+            let out = scenario(json!({ "namespace": "MyProj", "action": "stage_memory",
+                                       "scenario_id": "sc-old", "memory_id": id,
+                                       "memory_type": "task", "content": live.content,
+                                       "metadata": metadata }))
+            .await;
+            assert_eq!(out["ok"], true, "{out}");
+            if heartbeat {
+                let (vector, mut payload) = store.get("MyProj", &id).await.unwrap().unwrap();
+                let later = chrono::Utc::now().timestamp() + 600;
+                let at = chrono::DateTime::from_timestamp(later, 0)
+                    .unwrap()
+                    .format("%Y-%m-%dT%H:%M:%SZ")
+                    .to_string();
+                let task = payload.metadata["task"].as_object_mut().unwrap();
+                assert!(claim::touch(task, "ses_a", later, &at), "{payload:?}");
+                store.upsert("MyProj", &id, vector, payload).await.unwrap();
+            } else {
+                claim_as(&store, &id, "ses_a").await;
+            }
+            let before = stored_task(&store, &id).await;
+            let out = scenario(json!({ "namespace": "MyProj", "action": "commit",
+                                       "scenario_id": "sc-old", "session_id": "ses_a" }))
+            .await;
+            assert_eq!(out["ok"], false, "heartbeat {heartbeat}: {out}");
+            assert!(out.to_string().contains("base"), "{out}");
+            assert_eq!(stored_task(&store, &id).await, before);
+        }
     }
 
     /// A scenario that writes a task row where no live task is cannot bring
