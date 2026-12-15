@@ -487,7 +487,7 @@ pub(crate) async fn handle_session_event_at(
                             now,
                             did: &mut did,
                         };
-                        note_session_tasks(&mut w, old, &carried, false, None).await;
+                        note_session_tasks(&mut w, old, &carried, false, timed_at).await;
                     }
                 }
                 replace_session(
@@ -537,7 +537,7 @@ pub(crate) async fn handle_session_event_at(
                 now,
                 did: &mut did,
             };
-            compact_session(&mut w, session, &handoff).await;
+            compact_session(&mut w, session, &handoff, timed_at).await;
         }
     }
     did.into_reply()
@@ -964,7 +964,8 @@ fn worked_on(rows: &[SearchResult], session: &str, at: &str, later: bool) -> Opt
 /// session holds. One locked write per task. The looked-up paths are the
 /// reporting folder's (`w.root`): a task whose claim records another folder
 /// gets the note without them (P3-3), because another folder's paths are not
-/// this claim's context.
+/// this claim's context. `event_at` is the report's own time when it carried
+/// a usable one (`occurred_at`); `now` is then that time.
 async fn note_session_tasks(
     w: &mut SessionWrite<'_>,
     session: &str,
@@ -985,10 +986,14 @@ async fn note_session_tasks(
     let root_str = w.root.to_string_lossy();
     let at = utc(w.now);
     // Worked out before any claim ends, from the claims the event found.
-    // Stamps later than the report do not count; only when that leaves no
-    // task do they, so a clock that went back still gets its handoff.
+    // Stamps later than the report do not count. A report without a usable
+    // time of its own is dated when it came in, so a later stamp there means
+    // the clock went back: only for such a report, and only when nothing else
+    // is left, do they count, so it still gets its handoff. A timed report
+    // can come in late, and a claim after its event is not what it is about.
     let pick = |later: bool| worked_on(&rows, session, &at, later).map(|id| (id, later));
-    let target = pick(false).or_else(|| pick(true)).and_then(|(id, later)| {
+    let retry = || event_at.is_none().then(|| pick(true)).flatten();
+    let target = pick(false).or_else(retry).and_then(|(id, later)| {
         let held = rows
             .iter()
             .filter(|r| claim_at_event(r, session, &at, later).is_some());
@@ -1155,8 +1160,13 @@ async fn end_session(
 }
 
 /// Compaction: the handoff note only; the session keeps its claims.
-async fn compact_session(w: &mut SessionWrite<'_>, session: &str, handoff: &Handoff<'_>) {
-    note_session_tasks(w, session, handoff, false, None).await;
+async fn compact_session(
+    w: &mut SessionWrite<'_>,
+    session: &str,
+    handoff: &Handoff<'_>,
+    event_at: Option<i64>,
+) {
+    note_session_tasks(w, session, handoff, false, event_at).await;
 }
 
 /// The claim `old` held on `task` until its own end, when the kernel lets
@@ -4080,6 +4090,24 @@ mod tests {
         assert!(handoff(&task_of(&f.store, "t-then").await).contains("Wrote the parser"));
         for id in ["t-noted-since", "t-claimed-since"] {
             assert_eq!(handoff(&task_of(&f.store, id).await), "", "{id}");
+        }
+    }
+
+    /// A timed report that comes in late, when every claim of its session
+    /// is dated after its event, writes no handoff: those claims are not
+    /// what its last message was about.
+    #[tokio::test]
+    async fn a_late_timed_report_with_only_later_claims_writes_no_handoff() {
+        for kind in ["compact", "end"] {
+            let f = fixture().await;
+            seed(&f.store, "t-since", ("ses-a", None), &f.root(), NOW + 30).await;
+            seed(&f.store, "t-ahead", ("ses-a", None), &f.root(), NOW + 100).await;
+            let late = report(&f, kind, "ses-a", "Wrote the parser", NOW);
+            let reply = send(&f, late, NOW + 60).await;
+            assert_eq!(reply["ok"], json!(true), "{kind}: {reply}");
+            for id in ["t-since", "t-ahead"] {
+                assert_eq!(handoff(&task_of(&f.store, id).await), "", "{kind}: {id}");
+            }
         }
     }
 
