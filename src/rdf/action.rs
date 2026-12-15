@@ -9768,13 +9768,14 @@ mod tests {
                 let path = work.path().join(".NeuroStrata").join("active_session.json");
                 serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
             };
-            for id in ["claims-a", "claims-a-sub"] {
-                let args = json!({ "namespace": NS, "id": id, "session_id": "ses_a",
-                                   "worktree": work.path().to_string_lossy() });
-                let reply = crate::task::handle_task_claim(args, store.clone()).await;
-                assert!(!reply.starts_with("ERROR"), "{reply}");
-            }
-            assert!(session_file()["task_id"].is_string(), "{}", session_file());
+            // Only the root's claim names the worktree, so the file names the
+            // root and the subtask's release does not clear it.
+            let args = json!({ "namespace": NS, "id": "claims-a", "session_id": "ses_a",
+                               "worktree": work.path().to_string_lossy() });
+            let reply = crate::task::handle_task_claim(args, store.clone()).await;
+            assert!(!reply.starts_with("ERROR"), "{reply}");
+            claim(&store, "claims-a-sub", "ses_a").await;
+            assert_eq!(session_file()["task_id"], "claims-a", "{}", session_file());
             let stage = json!({ "action": "stage_memory", "scenario_id": "scen",
                                 "memory_id": "fact-r", "memory_type": "fact",
                                 "content": "the work is not needed",
@@ -9787,6 +9788,7 @@ mod tests {
             // The retired row stays as history; the session file lets go of it.
             let file = session_file();
             assert!(file.get("task_id").is_none(), "{file}");
+            assert!(file.get("sessions").is_none(), "{file}");
             claim(&store, "claims-x", "ses_a").await;
         }
 

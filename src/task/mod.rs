@@ -4535,11 +4535,8 @@ async fn in_progress_task(
             return Err(());
         }
     };
-    let now = chrono::Utc::now().timestamp();
-    let expired = payload
-        .metadata
-        .get("valid_to")
-        .is_some_and(|v| !v.is_null() && v.as_i64().unwrap_or(0) <= now);
+    // The same retired check as the claims and the push gate.
+    let expired = gate::is_retired(&payload.metadata, chrono::Utc::now().timestamp());
     let task = Task {
         id: id.to_string(),
         payload,
@@ -7982,9 +7979,10 @@ pub(crate) async fn settle_action_claims(
     for (root, before, _, last_row) in &moved {
         if let Some(session) = before {
             let _session_guard = session_claim_lock(namespace, session).lock_owned().await;
-            // A retired row stays as history, claim and all, but the
-            // session file lets go of it as of a released task.
-            if gate::is_retired(&last_row.metadata, now) {
+            // A retired row, or one replaced by another kind of row, stays
+            // as history, claim and all, but the session file lets go of it
+            // as of a released task.
+            if last_row.memory_type != "task" || gate::is_retired(&last_row.metadata, now) {
                 let task = Task {
                     id: root.to_string(),
                     payload: (*last_row).clone(),
