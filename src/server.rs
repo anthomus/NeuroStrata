@@ -181,7 +181,6 @@ pub(crate) fn resolve_request_principal(client_requested_principal: Option<&str>
 }
 
 #[cfg(test)]
-#[allow(clippy::too_many_arguments)]
 pub async fn process_mcp_request_with_watch(
     request: JsonRpcRequest,
     emb: Arc<dyn Embedder>,
@@ -205,7 +204,6 @@ pub async fn process_mcp_request_with_watch(
     .await
 }
 
-#[allow(clippy::too_many_arguments)]
 pub async fn process_mcp_request_with_watch_and_principal(
     request: JsonRpcRequest,
     emb: Arc<dyn Embedder>,
@@ -347,7 +345,6 @@ async fn _with_watch(
     .await
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn _with_watch_inner(
     request: JsonRpcRequest,
     emb: Arc<dyn Embedder>,
