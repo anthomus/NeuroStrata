@@ -3541,35 +3541,32 @@ export async function loadWorkingSet(scopeInput) {
     if (active === null)
         return wsBlankState(wsFallbackScope(scopeInput));
     const loaded = wsReadParent(active);
-    if (loaded.status !== 'valid' ||
-        !Object.hasOwn(loaded.parent, 'working_set'))
-        return wsBlankState(active);
-    const held = wsHeldState(loaded.parent.working_set, active);
-    return 'state' in held ? held.state : wsBlankState(active);
+    return wsHeldFromParent(loaded.status === 'valid' ? loaded.parent : null, active).held.state;
 }
 /**
- * The stored working set as `active` may use it: its own state, a newer
- * epoch of it (adopted without what that epoch sent), or a clean state for
- * an older epoch. A state of another project, namespace or session, or one
- * that does not validate, comes back as a problem instead.
+ * The working set a stored value gives `active`: its own state, a newer epoch
+ * of the same session adopted without what that epoch sent, or a clean state
+ * for anything else (another project, namespace or session, an older epoch,
+ * or a malformed value). One session file holds one working set, so a new
+ * session must be able to start over it. Every reader and writer uses this.
  */
 function wsHeldState(raw, active) {
+    const clean = { state: wsBlankState(active), scope: active };
     const exact = wsValidateState(raw, active);
     if (exact !== null)
         return { state: exact, scope: active };
     const persisted = wsRecord(raw);
-    if (!persisted || !wsU32(persisted.epoch))
-        return { problem: 'malformed' };
-    if (persisted.project_id !== active.projectId ||
+    if (!persisted ||
+        persisted.project_id !== active.projectId ||
         persisted.namespace !== active.namespace ||
-        persisted.session_id !== active.sessionId)
-        return { problem: 'held by another project, namespace or session' };
-    if (persisted.epoch < active.epoch)
-        return { state: wsBlankState(active), scope: active };
+        persisted.session_id !== active.sessionId ||
+        !wsU32(persisted.epoch) ||
+        persisted.epoch < active.epoch)
+        return clean;
     const adoptedScope = { ...active, epoch: persisted.epoch };
     const adopted = wsValidateState(raw, adoptedScope);
     if (adopted === null)
-        return { problem: 'malformed' };
+        return clean;
     adopted.tool_output_stubs = [];
     adopted.tool_output_digests = [];
     adopted.recent_event_ids = [];
@@ -3578,34 +3575,115 @@ function wsHeldState(raw, active) {
     adopted.golden_injected_fingerprint = wsEmptyFingerprint();
     return { state: adopted, scope: adoptedScope };
 }
-/** Merge only working_set into a valid parent session file, best effort. */
+/** Save `stateInput` as the working set of its session, best effort. */
 export async function persistWorkingSet(scopeInput, stateInput) {
     const scope = wsScope(scopeInput);
     if (scope === null)
         return;
-    // `~/.NeuroStrata` belongs to SynapticMesh, not to a project.
-    if (isHomeWithoutGit(scope.projectRoot))
-        return;
-    const state = wsValidateState(stateInput, scope);
-    if (state === null)
-        return;
-    // The session file's create_new/wx lock covers every writer, so a
-    // working-set persist and a task, bridge or session-dir update cannot lose
-    // each other's fields. The parent read is bounded and symlink-refusing: a
-    // file over the cap stays untouched rather than being buffered or replaced.
-    mutateSessionFileLocked(scope.projectRoot, join(scope.projectRoot, '.NeuroStrata', 'active_session.json'), (current) => {
+    updateWorkingSetNow(scope, () => ({ state: stateInput, result: undefined }));
+}
+/**
+ * The stored working set by the loader's rules, plus its text as stored, so
+ * a later save can tell whether another writer changed it meanwhile.
+ */
+function wsHeldFromParent(parent, scope) {
+    if (parent === null || !Object.hasOwn(parent, 'working_set'))
+        return { stored: undefined, held: { state: wsBlankState(scope), scope } };
+    return {
+        stored: JSON.stringify(parent.working_set),
+        held: wsHeldState(parent.working_set, scope)
+    };
+}
+function wsWarnInvalidSave(sessionPath) {
+    warnSessionFile(`updateWorkingSet:invalid:${sessionPath}`, `${sessionPath}: a working-set update did not validate and was not saved`);
+}
+/**
+ * Change the stored working set in one step under the session file lock:
+ * load it by the loader's rules (wsHeldState), apply `apply`, save. For
+ * changes that wait on nothing; `updateWorkingSet` is for those that do.
+ * When the lock or the file is unavailable (that warns inside), `apply` runs
+ * on the loaded state so the caller still gets its result; nothing is saved.
+ */
+function updateWorkingSetNow(scope, apply) {
+    const sessionPath = join(scope.projectRoot, '.NeuroStrata', 'active_session.json');
+    let ran = false;
+    let result;
+    let outcome = 'unavailable';
+    mutateSessionFileLocked(scope.projectRoot, sessionPath, (current) => {
+        ran = true;
         const parent = current ?? {};
-        const held = wsValidateState(parent.working_set, scope);
-        parent.working_set =
-            held === null
-                ? state
-                : {
-                    ...state,
-                    tool_output_stubs: held.tool_output_stubs,
-                    tool_output_digests: held.tool_output_digests
-                };
+        const { held } = wsHeldFromParent(parent, scope);
+        const out = apply(held.state, held.scope);
+        result = out.result;
+        if (out.state === null) {
+            outcome = 'nothing';
+            return undefined;
+        }
+        const next = wsValidateState(out.state, held.scope);
+        if (next === null) {
+            outcome = 'invalid';
+            wsWarnInvalidSave(sessionPath);
+            return undefined;
+        }
+        outcome = 'saved';
+        parent.working_set = next;
         return parent;
     }, WORKING_SET_MAX_ACTIVE_SESSION_BYTES);
+    if (!ran) {
+        const { held } = wsHeldFromParent(wsReadParent(scope).parent, scope);
+        result = apply(held.state, held.scope).result;
+    }
+    return { result, outcome };
+}
+const WORKING_SET_SAVE_ATTEMPTS = 3;
+/**
+ * The one way to change the stored working set. Load it by the loader's
+ * rules (wsHeldState), let `compute` change it, and save the result under
+ * the session file lock only if the stored working set is still the one
+ * loaded; otherwise compute again, up to three times. `compute` may wait on
+ * the daemon, so it runs outside the lock. A null `state` saves nothing.
+ * The outcome says whether the state was saved; every failure also warns.
+ */
+async function updateWorkingSet(scope, compute) {
+    const sessionPath = join(scope.projectRoot, '.NeuroStrata', 'active_session.json');
+    let result;
+    for (let attempt = 0; attempt < WORKING_SET_SAVE_ATTEMPTS; attempt++) {
+        const loaded = wsReadParent(scope);
+        const { stored, held } = wsHeldFromParent(loaded.status === 'valid' ? loaded.parent : null, scope);
+        const out = await compute(held.state, held.scope);
+        result = out.result;
+        if (out.state === null)
+            return { result, outcome: 'nothing' };
+        // `~/.NeuroStrata` belongs to SynapticMesh, not to a project.
+        if (isHomeWithoutGit(scope.projectRoot))
+            return { result, outcome: 'unavailable' };
+        const next = wsValidateState(out.state, held.scope);
+        if (next === null) {
+            wsWarnInvalidSave(sessionPath);
+            return { result, outcome: 'invalid' };
+        }
+        let changed = false;
+        let saved = false;
+        // The lock covers every writer, so a task, bridge or session-dir update
+        // keeps its fields too. A lock timeout or an unreadable file warns inside.
+        mutateSessionFileLocked(scope.projectRoot, sessionPath, (current) => {
+            const parent = current ?? {};
+            const now = Object.hasOwn(parent, 'working_set')
+                ? JSON.stringify(parent.working_set)
+                : undefined;
+            if (now !== stored) {
+                changed = true;
+                return undefined;
+            }
+            saved = true;
+            parent.working_set = next;
+            return parent;
+        }, WORKING_SET_MAX_ACTIVE_SESSION_BYTES);
+        if (!changed)
+            return { result, outcome: saved ? 'saved' : 'unavailable' };
+    }
+    warnSessionFile(`updateWorkingSet:conflict:${sessionPath}`, `${sessionPath}: the working set changed under this hook ${WORKING_SET_SAVE_ATTEMPTS} times; this update was not saved`);
+    return { result, outcome: 'conflict' };
 }
 // ──────────────────────────────────────────────────────────────────────
 // Bug 3: canonical tool classification
@@ -4278,33 +4356,16 @@ export async function recordReadOutput(scopeInput, rawText, toolName, filePath, 
     const output = wsReadOutputMetadata(scope, rawText, toolName, filePath, governingIds);
     if (output === null)
         return;
-    const sessionPath = join(scope.projectRoot, '.NeuroStrata', 'active_session.json');
-    // A stored working set this read cannot use stays as it is, and says why.
-    const refuse = (problem) => warnSessionFile(`recordReadOutput:${problem}:${sessionPath}`, `${sessionPath}: the working set is ${problem}; it was left as it is and the read was not recorded`);
-    mutateSessionFileLocked(scope.projectRoot, sessionPath, (current) => {
-        const parent = current ?? {};
-        const held = Object.hasOwn(parent, 'working_set')
-            ? wsHeldState(parent.working_set, scope)
-            : { state: wsBlankState(scope), scope };
-        if ('problem' in held) {
-            refuse(held.problem);
-            return undefined;
-        }
+    updateWorkingSetNow(scope, (state, heldScope) => {
         // A newer epoch's digest ids carry that epoch.
-        const record = held.scope.epoch === scope.epoch
+        const record = heldScope.epoch === scope.epoch
             ? output
-            : wsReadOutputMetadata(held.scope, rawText, toolName, filePath, governingIds);
+            : wsReadOutputMetadata(heldScope, rawText, toolName, filePath, governingIds);
         if (record === null)
-            return undefined;
-        wsRecordToolOutput(held.state, held.scope, record);
-        const next = wsValidateState(sweepWorkingSet(held.state), held.scope);
-        if (next === null) {
-            refuse('invalid after this read was added');
-            return undefined;
-        }
-        parent.working_set = next;
-        return parent;
-    }, WORKING_SET_MAX_ACTIVE_SESSION_BYTES);
+            return { state: null, result: undefined };
+        wsRecordToolOutput(state, heldScope, record);
+        return { state: sweepWorkingSet(state), result: undefined };
+    });
 }
 function wsRecallStub(state, block, memoryIds) {
     const normalized = wsNormalizedText(block);
@@ -5174,92 +5235,107 @@ export async function runWorkingSetTurnBoundary(scopeInput, eventId, turnId, pre
     const scope = wsScope(scopeInput);
     if (!scope)
         return { frame: '', fingerprint: wsEmptyFingerprint(), changed: false };
-    const before = await loadWorkingSet(scope);
-    const parent = wsActiveParent(scope);
-    const state = before;
-    // A synthetic fallback id is deliberately not recorded by wsRememberEvent
-    // (it is not a stable event identity), so it must not open a turn either:
-    // a repeated fallback id would otherwise advance the turn on every call.
-    const boundaryEventId = isSyntheticFallbackEventId(eventId)
-        ? undefined
-        : eventId;
-    if (!wsRememberEvent(state, boundaryEventId)) {
-        const rendered = renderWorkingSetFrame(state, parent);
-        return {
-            frame: rendered.text,
-            fingerprint: rendered.fingerprint,
-            goldenFingerprint: rendered.goldenFingerprint,
-            changed: false,
-            duplicateEvent: true
-        };
-    }
-    const hasTurnId = !!turnId && wsText(turnId, 128);
-    const newTurn = hasTurnId && turnId !== state.active_turn_id;
-    if (hasTurnId ? !newTurn : !boundaryEventId) {
-        if (boundaryEventId) {
-            await persistWorkingSet(scope, state);
+    const { result } = await updateWorkingSet(scope, async (held) => {
+        const before = held;
+        const parent = wsActiveParent(scope);
+        const state = held;
+        // A synthetic fallback id is deliberately not recorded by wsRememberEvent
+        // (it is not a stable event identity), so it must not open a turn either:
+        // a repeated fallback id would otherwise advance the turn on every call.
+        const boundaryEventId = isSyntheticFallbackEventId(eventId)
+            ? undefined
+            : eventId;
+        if (!wsRememberEvent(state, boundaryEventId)) {
+            const rendered = renderWorkingSetFrame(state, parent);
+            return {
+                state: null,
+                result: {
+                    frame: rendered.text,
+                    fingerprint: rendered.fingerprint,
+                    goldenFingerprint: rendered.goldenFingerprint,
+                    changed: false,
+                    duplicateEvent: true
+                }
+            };
         }
-        const rendered = renderWorkingSetFrame(state, parent);
-        return {
-            frame: rendered.text,
-            fingerprint: rendered.fingerprint,
-            goldenFingerprint: rendered.goldenFingerprint,
-            changed: false
-        };
-    }
-    const advanced = await advanceWorkingSetTurn(state, scope.namespace, scope.sessionId, scope.projectRoot, [], wsExpansion);
-    advanced.active_turn_id = newTurn ? turnId : advanced.active_turn_id;
-    const final = wsFinalize(advanced, scope, parent);
-    const changed = final.fingerprint !== before.frame_fingerprint ||
-        final.state.turn_seq !== before.turn_seq;
-    if (!preserveFingerprints) {
-        if (before.last_injected_fingerprint !== wsEmptyFingerprint() &&
-            renderWorkingSetFrame({ ...final.state, turn_seq: before.turn_seq }, parent).fingerprint === before.last_injected_fingerprint) {
-            final.state.last_injected_fingerprint = final.fingerprint;
-            rememberWorkingSetInjection(scope, final.fingerprint);
+        const hasTurnId = !!turnId && wsText(turnId, 128);
+        const newTurn = hasTurnId && turnId !== state.active_turn_id;
+        if (hasTurnId ? !newTurn : !boundaryEventId) {
+            const rendered = renderWorkingSetFrame(state, parent);
+            return {
+                state: boundaryEventId ? state : null,
+                result: {
+                    frame: rendered.text,
+                    fingerprint: rendered.fingerprint,
+                    goldenFingerprint: rendered.goldenFingerprint,
+                    changed: false
+                }
+            };
         }
-    }
-    else {
-        // #668: a native Stop must leave both fingerprints unchanged so the next
-        // tool reply still detects the frame as uninjected.
-        final.state.frame_fingerprint = before.frame_fingerprint;
-        final.state.last_injected_fingerprint = before.last_injected_fingerprint;
-    }
-    await persistWorkingSet(scope, final.state);
-    return {
-        frame: final.frame,
-        fingerprint: final.fingerprint,
-        goldenFingerprint: final.goldenFingerprint,
-        changed
-    };
+        const advanced = await advanceWorkingSetTurn(state, scope.namespace, scope.sessionId, scope.projectRoot, [], wsExpansion);
+        advanced.active_turn_id = newTurn ? turnId : advanced.active_turn_id;
+        const final = wsFinalize(advanced, scope, parent);
+        const changed = final.fingerprint !== before.frame_fingerprint ||
+            final.state.turn_seq !== before.turn_seq;
+        if (!preserveFingerprints) {
+            if (before.last_injected_fingerprint !== wsEmptyFingerprint() &&
+                renderWorkingSetFrame({ ...final.state, turn_seq: before.turn_seq }, parent).fingerprint === before.last_injected_fingerprint) {
+                final.state.last_injected_fingerprint = final.fingerprint;
+                rememberWorkingSetInjection(scope, final.fingerprint);
+            }
+        }
+        else {
+            // #668: a native Stop must leave both fingerprints unchanged so the next
+            // tool reply still detects the frame as uninjected.
+            final.state.frame_fingerprint = before.frame_fingerprint;
+            final.state.last_injected_fingerprint = before.last_injected_fingerprint;
+        }
+        return {
+            state: final.state,
+            result: {
+                frame: final.frame,
+                fingerprint: final.fingerprint,
+                goldenFingerprint: final.goldenFingerprint,
+                changed
+            }
+        };
+    });
+    return result;
 }
 async function runWorkingSetContextCycleInternal(scopeInput, markInjected) {
     const scope = wsScope(scopeInput);
     if (!scope)
         return { frame: '', fingerprint: wsEmptyFingerprint(), changed: false };
-    const state = await loadWorkingSet(scope);
-    const parent = wsActiveParent(scope);
-    const final = wsFinalize(state, scope, parent);
-    const remembered = workingSetInjectionFingerprints.get(workingSetInjectionKey(scope));
-    const changed = final.fingerprint !== state.frame_fingerprint ||
-        (final.fingerprint !== state.last_injected_fingerprint &&
-            final.fingerprint !== remembered);
-    if (!changed)
+    const { result } = updateWorkingSetNow(scope, (state) => {
+        const parent = wsActiveParent(scope);
+        const final = wsFinalize(state, scope, parent);
+        const remembered = workingSetInjectionFingerprints.get(workingSetInjectionKey(scope));
+        const changed = final.fingerprint !== state.frame_fingerprint ||
+            (final.fingerprint !== state.last_injected_fingerprint &&
+                final.fingerprint !== remembered);
+        if (!changed)
+            return {
+                state: null,
+                result: {
+                    frame: final.frame,
+                    fingerprint: final.fingerprint,
+                    goldenFingerprint: final.goldenFingerprint,
+                    changed: false
+                }
+            };
+        if (markInjected)
+            final.state.last_injected_fingerprint = final.fingerprint;
         return {
-            frame: final.frame,
-            fingerprint: final.fingerprint,
-            goldenFingerprint: final.goldenFingerprint,
-            changed: false
+            state: final.state,
+            result: {
+                frame: final.frame,
+                fingerprint: final.fingerprint,
+                goldenFingerprint: final.goldenFingerprint,
+                changed: true
+            }
         };
-    if (markInjected)
-        final.state.last_injected_fingerprint = final.fingerprint;
-    await persistWorkingSet(scope, final.state);
-    return {
-        frame: final.frame,
-        fingerprint: final.fingerprint,
-        goldenFingerprint: final.goldenFingerprint,
-        changed: true
-    };
+    });
+    return result;
 }
 /** Render current state without advancing turns or marking touches. */
 export async function runWorkingSetContextCycle(scopeInput, eventId) {
@@ -5349,96 +5425,101 @@ export async function runWorkingSetPromptCycle(input) {
     const scope = wsScope(input.scope);
     if (!scope)
         return empty;
-    const before = await loadWorkingSet(scope);
-    if (input.eventId && !wsRememberEvent(before, input.eventId))
-        return empty;
-    const newTurn = !!input.turnId &&
-        wsText(input.turnId, 128) &&
-        input.turnId !== before.active_turn_id;
-    if (input.turnId && !newTurn)
-        return empty;
-    const touches = wsPromptAnchors(input.promptText, scope.projectRoot);
-    const activation = wsSpreadActivationIds(before, touches.map((touch) => touch.id));
-    const state = await advanceWorkingSetTurn(before, scope.namespace, scope.sessionId, scope.projectRoot, touches, wsExpansion);
-    if (newTurn)
-        state.active_turn_id = input.turnId;
-    const parent = wsActiveParent(scope);
-    const final = wsFinalize(state, scope, parent);
-    const changed = final.fingerprint !== before.frame_fingerprint ||
-        final.state.turn_seq !== before.turn_seq;
-    await persistWorkingSet(scope, final.state);
-    return {
-        frame: final.frame,
-        fingerprint: final.fingerprint,
-        goldenFingerprint: final.goldenFingerprint,
-        changed,
-        activatedIds: activation.activatedIds
-    };
+    const { result } = await updateWorkingSet(scope, async (before) => {
+        if (input.eventId && !wsRememberEvent(before, input.eventId))
+            return { state: null, result: empty };
+        const newTurn = !!input.turnId &&
+            wsText(input.turnId, 128) &&
+            input.turnId !== before.active_turn_id;
+        if (input.turnId && !newTurn)
+            return { state: null, result: empty };
+        const touches = wsPromptAnchors(input.promptText, scope.projectRoot);
+        const activation = wsSpreadActivationIds(before, touches.map((touch) => touch.id));
+        const state = await advanceWorkingSetTurn(before, scope.namespace, scope.sessionId, scope.projectRoot, touches, wsExpansion);
+        if (newTurn)
+            state.active_turn_id = input.turnId;
+        const parent = wsActiveParent(scope);
+        const final = wsFinalize(state, scope, parent);
+        const changed = final.fingerprint !== before.frame_fingerprint ||
+            final.state.turn_seq !== before.turn_seq;
+        return {
+            state: final.state,
+            result: {
+                frame: final.frame,
+                fingerprint: final.fingerprint,
+                goldenFingerprint: final.goldenFingerprint,
+                changed,
+                activatedIds: activation.activatedIds
+            }
+        };
+    });
+    return result;
 }
 /** Mark deterministic file/symbol/memory touches without advancing the turn. */
 export async function markWorkingSetTouches(scopeInput, touched, eventId) {
     const scope = wsScope(scopeInput);
     if (!scope)
         return;
-    const state = await loadWorkingSet(scope);
-    if (!wsRememberEvent(state, eventId))
-        return;
-    const parent = wsActiveParent(scope);
-    for (const touch of touched) {
-        const normPath = touch.path === undefined
-            ? null
-            : wsNormalizeTouchPath(touch.path, scope.projectRoot);
-        const existing = state.roots.find((node) => node.id === touch.id ||
-            (normPath !== null &&
-                node.kind === touch.kind &&
-                node.path === normPath &&
-                node.symbol === touch.symbol)) ??
-            state.young_gen.find((node) => node.id === touch.id ||
+    updateWorkingSetNow(scope, (state) => {
+        if (!wsRememberEvent(state, eventId))
+            return { state: null, result: undefined };
+        const parent = wsActiveParent(scope);
+        for (const touch of touched) {
+            const normPath = touch.path === undefined
+                ? null
+                : wsNormalizeTouchPath(touch.path, scope.projectRoot);
+            const existing = state.roots.find((node) => node.id === touch.id ||
                 (normPath !== null &&
                     node.kind === touch.kind &&
                     node.path === normPath &&
-                    node.symbol === touch.symbol));
-        if (existing) {
-            if (existing.kind !== touch.kind)
+                    node.symbol === touch.symbol)) ??
+                state.young_gen.find((node) => node.id === touch.id ||
+                    (normPath !== null &&
+                        node.kind === touch.kind &&
+                        node.path === normPath &&
+                        node.symbol === touch.symbol));
+            if (existing) {
+                if (existing.kind !== touch.kind)
+                    continue;
+                existing.last_touched_turn = state.turn_seq;
                 continue;
-            existing.last_touched_turn = state.turn_seq;
-            continue;
-        }
-        const stubIdx = state.evicted_stubs.findIndex((stub) => stub.id === touch.id ||
-            (normPath !== null &&
-                stub.kind === touch.kind &&
-                stub.path === normPath));
-        if (stubIdx !== -1) {
-            const prior = state.evicted_stubs[stubIdx];
-            if (prior.kind !== touch.kind)
+            }
+            const stubIdx = state.evicted_stubs.findIndex((stub) => stub.id === touch.id ||
+                (normPath !== null &&
+                    stub.kind === touch.kind &&
+                    stub.path === normPath));
+            if (stubIdx !== -1) {
+                const prior = state.evicted_stubs[stubIdx];
+                if (prior.kind !== touch.kind)
+                    continue;
+                const node = wsTouchNode(touch, state.turn_seq, scope.projectRoot);
+                if (!node)
+                    continue;
+                node.governing_ids = [...prior.governing_ids];
+                if (prior.memory_type)
+                    node.memory_type = prior.memory_type;
+                const collection = IMMORTAL_KINDS.has(node.kind) || PINNED_KINDS.has(node.kind)
+                    ? 'roots'
+                    : 'young_gen';
+                node.byte_cost = Buffer.byteLength(wsCanonicalNodeLine(node, collection));
+                state.evicted_stubs.splice(stubIdx, 1);
+                if (collection === 'roots')
+                    state.roots.push(node);
+                else
+                    state.young_gen.push(node);
                 continue;
+            }
             const node = wsTouchNode(touch, state.turn_seq, scope.projectRoot);
             if (!node)
                 continue;
-            node.governing_ids = [...prior.governing_ids];
-            if (prior.memory_type)
-                node.memory_type = prior.memory_type;
-            const collection = IMMORTAL_KINDS.has(node.kind) || PINNED_KINDS.has(node.kind)
-                ? 'roots'
-                : 'young_gen';
-            node.byte_cost = Buffer.byteLength(wsCanonicalNodeLine(node, collection));
-            state.evicted_stubs.splice(stubIdx, 1);
-            if (collection === 'roots')
+            if (IMMORTAL_KINDS.has(node.kind) || PINNED_KINDS.has(node.kind))
                 state.roots.push(node);
             else
                 state.young_gen.push(node);
-            continue;
         }
-        const node = wsTouchNode(touch, state.turn_seq, scope.projectRoot);
-        if (!node)
-            continue;
-        if (IMMORTAL_KINDS.has(node.kind) || PINNED_KINDS.has(node.kind))
-            state.roots.push(node);
-        else
-            state.young_gen.push(node);
-    }
-    const final = wsFinalize(state, scope, parent);
-    await persistWorkingSet(scope, final.state);
+        const final = wsFinalize(state, scope, parent);
+        return { state: final.state, result: undefined };
+    });
 }
 /** Shared tool cycle: observe touches, record the read, and return one frame. */
 export async function runWorkingSetToolCycle(input) {
@@ -5491,34 +5572,38 @@ export async function runWorkingSetToolCycle(input) {
         typeof input.rawText === 'string') {
         await recordReadOutput(scope, input.rawText, input.toolName, filePath ?? null, []);
     }
-    const state = await loadWorkingSet(scope);
-    const parent = wsActiveParent(scope);
-    // Tool cycles are not turns, so they leave turn_seq (the TTL clock) alone;
-    // the deferred-rule window still advances on every call.
-    if (!input.advanceTurn)
-        state.rule_window_seq =
-            state.rule_window_seq === U32_MAX ? 0 : state.rule_window_seq + 1;
-    const final = wsFinalize(state, scope, parent);
-    const changed = input.advanceTurn
-        ? final.fingerprint !== beforeFingerprint &&
-            final.fingerprint !== beforeInjected
-        : final.fingerprint !== beforeInjected ||
-            final.fingerprint !== beforeFingerprint;
-    // A subagent shares its parent's session file: recording the mark here
-    // would tell the main agent that its still-owed rule was already sent.
-    if (changed && !input.advanceTurn && !input.subagent) {
-        final.state.last_injected_fingerprint = final.fingerprint;
-        rememberWorkingSetInjection(scope, final.fingerprint);
-    }
-    await persistWorkingSet(scope, final.state);
-    return {
-        frame: final.frame,
-        fingerprint: final.fingerprint,
-        goldenFingerprint: final.goldenFingerprint,
-        changed,
-        replacementText: null,
-        dehydrated: false
-    };
+    const { result } = updateWorkingSetNow(scope, (state) => {
+        const parent = wsActiveParent(scope);
+        // Tool cycles are not turns, so they leave turn_seq (the TTL clock) alone;
+        // the deferred-rule window still advances on every call.
+        if (!input.advanceTurn)
+            state.rule_window_seq =
+                state.rule_window_seq === U32_MAX ? 0 : state.rule_window_seq + 1;
+        const final = wsFinalize(state, scope, parent);
+        const changed = input.advanceTurn
+            ? final.fingerprint !== beforeFingerprint &&
+                final.fingerprint !== beforeInjected
+            : final.fingerprint !== beforeInjected ||
+                final.fingerprint !== beforeFingerprint;
+        // A subagent shares its parent's session file: recording the mark here
+        // would tell the main agent that its still-owed rule was already sent.
+        if (changed && !input.advanceTurn && !input.subagent) {
+            final.state.last_injected_fingerprint = final.fingerprint;
+            rememberWorkingSetInjection(scope, final.fingerprint);
+        }
+        return {
+            state: final.state,
+            result: {
+                frame: final.frame,
+                fingerprint: final.fingerprint,
+                goldenFingerprint: final.goldenFingerprint,
+                changed,
+                replacementText: null,
+                dehydrated: false
+            }
+        };
+    });
+    return result;
 }
 /**
  * Decide what a hook appends for the working-set frame. Golden Rule text is
@@ -5586,7 +5671,9 @@ async function workingSetInjectionInner(scope, cycle, options) {
  * Write only the injection fingerprints inside the session file lock, so a
  * parallel hook's roots and touches survive.
  */
-export async function persistInjectionMarks(scope, golden, last, fallback) {
+export async function persistInjectionMarks(scope, golden, last, 
+// Unused since the marks are saved by the loader's rules; kept for callers.
+_fallback) {
     const active = wsScope(scope);
     if (active === null)
         return;
@@ -5597,33 +5684,22 @@ export async function persistInjectionMarks(scope, golden, last, fallback) {
         warnSessionFile(`persistInjectionMarks:home:${active.projectRoot}`, `${active.projectRoot} is the home folder without a project marker; Golden Rule injection marks were not persisted and the rules may be sent again.`);
         return;
     }
-    // Synchronous: the write is done before this returns. A false result
-    // (lock not acquired, state dir refused, or an invalid state) leaves a
-    // sent frame unmarked, so it is named instead of silently retried: the
-    // failure mode is a duplicate resend, never a lost rule (#706 F2).
-    let ran = false;
-    let validated = false;
-    const persisted = mutateSessionFileLocked(active.projectRoot, join(active.projectRoot, '.NeuroStrata', 'active_session.json'), (current) => {
-        ran = true;
-        const parent = current ?? {};
-        const base = (parent.working_set ?? fallback);
-        const next = wsValidateState({
-            ...base,
+    // A mark that is not saved leaves a sent frame unmarked, so it is named
+    // instead of silently retried: the failure mode is a duplicate resend,
+    // never a lost rule (#706 F2). The stored working set is loaded by the
+    // loader's rules, like every other writer's.
+    const { outcome } = updateWorkingSetNow(active, (state) => ({
+        state: {
+            ...state,
             golden_injected_fingerprint: golden,
             ...(last === null ? {} : { last_injected_fingerprint: last })
-        }, active);
-        if (next === null)
-            return parent;
-        validated = true;
-        parent.working_set = next;
-        return parent;
-    }, WORKING_SET_MAX_ACTIVE_SESSION_BYTES);
-    if (!ran)
+        },
+        result: undefined
+    }));
+    if (outcome === 'unavailable')
         warnSessionFile(`persistInjectionMarks:unavailable:${active.projectRoot}`, 'Golden Rule injection marks could not be persisted because the session state could not be locked/read; the rules may be sent again.');
-    else if (!validated)
+    else if (outcome === 'invalid')
         warnSessionFile(`persistInjectionMarks:invalid:${active.projectRoot}`, 'Golden Rule injection marks were rejected by working-set validation; the rules may be sent again.');
-    else if (!persisted)
-        warnSessionFile(`persistInjectionMarks:${active.projectRoot}`, 'Golden Rule injection marks were not persisted; the rules may be sent again.');
 }
 // Tool output (stdout / file contents) is not user or assistant speech: intent
 // markers such as TODO:/defer found there are code or log noise, not a task
@@ -7309,16 +7385,20 @@ export function wsRecallMemoryIds(block) {
     }
     return [...new Set(ids)].slice(0, 8);
 }
-async function dehydrateWorkingSetRecall(scope, block) {
+export async function dehydrateWorkingSetRecall(scope, block) {
     if (!block)
         return block;
     try {
-        const state = await loadWorkingSet(scope);
-        const result = wsRecallStub(state, block, wsRecallMemoryIds(block));
-        if (!result.changed)
+        const active = wsScope(scope);
+        if (active === null)
             return block;
-        await persistWorkingSet(scope, sweepWorkingSet(state));
-        return result.text;
+        const { result } = updateWorkingSetNow(active, (state) => {
+            const stub = wsRecallStub(state, block, wsRecallMemoryIds(block));
+            return stub.changed
+                ? { state: sweepWorkingSet(state), result: stub.text }
+                : { state: null, result: block };
+        });
+        return result;
     }
     catch {
         return block;

@@ -10545,6 +10545,170 @@ describe('working-set GC cycles, sweep, and rendering', () => {
   })
 })
 
+describe('every working-set writer follows the loader and keeps parallel changes', () => {
+  // Enough calls that, without the lock, the two processes collide; few
+  // enough that both sides' files fit in the 32 pinned roots.
+  const RACE_CALLS = 14
+  /** Each writer, as source text a child process can run as well. */
+  const WRITERS = {
+    'turn boundary':
+      'm.runWorkingSetTurnBoundary(scope, `ev-${i}`, `turn-${i}`)',
+    'context cycle': 'm.runWorkingSetContextCycle(scope)',
+    'prompt cycle':
+      'm.runWorkingSetPromptCycle({ scope, promptText: `see src/p${i}.ts`, turnId: `pt-${i}` })',
+    'file touches':
+      'm.markWorkingSetTouches(scope, [{ id: `file:src/a-${i}.ts`, kind: "file", path: `src/a-${i}.ts` }])',
+    'tool cycle':
+      'm.runWorkingSetToolCycle({ scope, toolName: "read", toolInput: { path: `src/t${i}.ts` }, rawText: `t${i}`, outputIsText: true, isError: false, advanceTurn: false, eventId: `tc-${i}` })',
+    'recall block':
+      'm.dehydrateWorkingSetRecall(scope, `[NeuroStrata rule mem-1] rule ${i}`)',
+    'read record':
+      'm.recordReadOutput(scope, `r${i}`, "read", `src/r${i}.ts`, [])',
+    'injection marks': `m.persistInjectionMarks(scope, '${'a'.repeat(64)}', '${'b'.repeat(64)}')`
+  }
+  const DIST = pathToFileURL(
+    resolve(REPO_ROOT, 'plugins', 'core', 'dist', 'index.js')
+  ).href
+  const seeded = (scope) =>
+    wsState(scope, { young_gen: [wsNode('mem:mem-1', 'memory')] })
+  const stored = (root) =>
+    JSON.parse(
+      readFileSync(join(root, '.NeuroStrata', 'active_session.json'), 'utf8')
+    ).working_set
+  const ids = (state) =>
+    [...state.roots, ...state.young_gen, ...state.evicted_stubs].map(
+      (node) => node.id
+    )
+  async function runIn(scope, source, i = 0) {
+    const m = await import(DIST)
+    // eslint-disable-next-line no-new-func
+    return new Function('m', 'scope', 'i', `return ${source}`)(m, scope, i)
+  }
+
+  for (const [name, source] of Object.entries(WRITERS)) {
+    it(`${name}: a parallel process's touched files survive`, async () => {
+      const root = canonicalTempDir('ns-core-ws-writer-race-')
+      try {
+        const scope = wsScope(root)
+        wsParent(root, seeded(scope))
+        const script = join(root, 'writer.mjs')
+        const go = join(root, 'go')
+        writeFileSync(
+          script,
+          [
+            `import * as m from ${JSON.stringify(DIST)}`,
+            "import { existsSync, writeFileSync } from 'node:fs'",
+            'const [side, go] = process.argv.slice(2)',
+            'const scope = JSON.parse(process.env.NS_SCOPE)',
+            'writeFileSync(`${go}-${side}`, "")',
+            'while (!existsSync(go)) await new Promise((r) => setTimeout(r, 1))',
+            `for (let i = 0; i < ${RACE_CALLS}; i++) {`,
+            "  if (side === 'b')",
+            '    await m.markWorkingSetTouches(scope, [{ id: `file:src/b-${i}.ts`, kind: "file", path: `src/b-${i}.ts` }])',
+            `  else await ${source}`,
+            '}'
+          ].join('\n')
+        )
+        const writers = ['a', 'b'].map(
+          (side) =>
+            new Promise((done, fail) => {
+              const child = spawn(process.execPath, [script, side, go], {
+                env: { ...process.env, NS_SCOPE: JSON.stringify(scope) },
+                stdio: ['ignore', 'ignore', 'pipe']
+              })
+              let stderr = ''
+              child.stderr.on('data', (chunk) => (stderr += chunk))
+              child.on('error', fail)
+              child.on('close', (code) =>
+                code === 0 ? done() : fail(new Error(`${side}: ${stderr}`))
+              )
+            })
+        )
+        while (!existsSync(`${go}-a`) || !existsSync(`${go}-b`))
+          await Promise.race([
+            new Promise((r) => setTimeout(r, 1)),
+            Promise.all(writers)
+          ])
+        writeFileSync(go, '')
+        await Promise.all(writers)
+        const kept = ids(stored(root))
+        for (let i = 0; i < RACE_CALLS; i++)
+          assert.ok(kept.includes(`file:src/b-${i}.ts`), `b-${i}: ${kept}`)
+      } finally {
+        rmSync(root, { recursive: true, force: true })
+      }
+    })
+
+    it(`${name}: another session's working set gives way to a clean one`, async () => {
+      const root = canonicalTempDir('ns-core-ws-writer-other-')
+      try {
+        const scope = wsScope(root)
+        const other = seeded(wsScope(root, { sessionId: 'other-session' }))
+        other.young_gen.push(wsNode('mem:other', 'memory'))
+        wsParent(root, wsState(scope), { working_set: other })
+        await runIn(scope, source)
+        const after = stored(root)
+        if (JSON.stringify(after) === JSON.stringify(other)) {
+          // Only a writer that had nothing to save may leave it.
+          assert.equal(name, 'recall block')
+          return
+        }
+        assert.equal(after.session_id, scope.sessionId)
+        assert.ok(!ids(after).includes('mem:other'), ids(after).join())
+      } finally {
+        rmSync(root, { recursive: true, force: true })
+      }
+    })
+
+    it(`${name}: saves into a newer epoch of the same session`, async () => {
+      const root = canonicalTempDir('ns-core-ws-writer-epoch-')
+      try {
+        const newer = seeded(wsScope(root, { epoch: 2 }))
+        newer.young_gen.push(wsNode('mem:kept', 'memory'))
+        wsParent(root, newer)
+        const before = JSON.stringify(stored(root))
+        await runIn(wsScope(root), source)
+        const after = stored(root)
+        // A repeated recall block saves the same state it loaded.
+        if (name !== 'recall block')
+          assert.notEqual(JSON.stringify(after), before, 'nothing was saved')
+        assert.equal(after.epoch, 2)
+        assert.ok(ids(after).includes('mem:kept'), ids(after).join())
+      } finally {
+        rmSync(root, { recursive: true, force: true })
+      }
+    })
+  }
+
+  it('a writer that cannot take the lock warns and still answers', async () => {
+    const root = canonicalTempDir('ns-core-ws-writer-lock-')
+    try {
+      const scope = wsScope(root)
+      wsParent(root, wsState(scope))
+      const path = join(root, '.NeuroStrata', 'active_session.json')
+      const before = readFileSync(path, 'utf8')
+      writeFileSync(`${path}.lock`, JSON.stringify({ pid: process.pid }))
+      const warnings = []
+      const origError = console.error
+      console.error = (...args) => warnings.push(args.join(' '))
+      let result
+      try {
+        result = await runWorkingSetTurnBoundary(scope, 'ev-lock', 'turn-lock')
+      } finally {
+        console.error = origError
+      }
+      assert.equal(typeof result.frame, 'string')
+      assert.equal(readFileSync(path, 'utf8'), before)
+      assert.ok(
+        warnings.some((w) => w.includes('waiting for the session file lock')),
+        warnings.join('\n')
+      )
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+})
+
 describe('working-set read record and recall dehydration', () => {
   it('keeps deprecated whole-read APIs and cycle result fields compatible', async () => {
     const core = await import('./dist/index.js')
@@ -10620,40 +10784,6 @@ describe('working-set read record and recall dehydration', () => {
     )
     return { stored: file.working_set, warnings }
   }
-
-  it('leaves a malformed working set as it is and says so', async () => {
-    const root = canonicalTempDir('ns-core-ws-read-malformed-')
-    try {
-      const scope = wsScope(root)
-      const malformed = { ...wsState(scope), roots: 'not a list' }
-      const { stored, warnings } = await recordOver(malformed, scope)
-      assert.deepEqual(stored, malformed)
-      assert.ok(
-        warnings.some((w) => w.includes('read was not recorded')),
-        warnings.join('\n')
-      )
-    } finally {
-      rmSync(root, { recursive: true, force: true })
-    }
-  })
-
-  it("leaves another session's working set as it is and says so", async () => {
-    const root = canonicalTempDir('ns-core-ws-read-other-')
-    try {
-      const scope = wsScope(root)
-      const other = wsState(wsScope(root, { sessionId: 'other-session' }), {
-        young_gen: [wsNode('mem:kept', 'memory')]
-      })
-      const { stored, warnings } = await recordOver(other, scope)
-      assert.deepEqual(stored, other)
-      assert.ok(
-        warnings.some((w) => w.includes('read was not recorded')),
-        warnings.join('\n')
-      )
-    } finally {
-      rmSync(root, { recursive: true, force: true })
-    }
-  })
 
   it('keeps a newer epoch and its nodes, as loading does', async () => {
     const root = canonicalTempDir('ns-core-ws-read-epoch-')
@@ -13292,13 +13422,12 @@ describe('golden rules once per epoch: workingSetInjection', () => {
     }
   })
 
-  it('golden: a rejected mark write warns instead of failing silently (#670 P2-1)', async () => {
+  it('golden: a mark write that cannot take the lock warns instead of failing silently (#670 P2-1)', async () => {
     const { root, scope, path } = setup('ns-gr-loud-')
     try {
       const mod = await import('./dist/index.js')
-      const parent = JSON.parse(readFileSync(path, 'utf8'))
-      parent.working_set.epoch = 999
-      writeFileSync(path, JSON.stringify(parent))
+      // Another writer holds the session file lock for the whole call.
+      writeFileSync(`${path}.lock`, JSON.stringify({ pid: process.pid }))
       const errors = []
       const original = console.error
       console.error = (...args) => {
@@ -13311,9 +13440,7 @@ describe('golden rules once per epoch: workingSetInjection', () => {
         console.error = original
       }
       assert.ok(
-        errors.some((line) =>
-          line.includes('rejected by working-set validation')
-        ),
+        errors.some((line) => line.includes('could not be locked/read')),
         errors.join('\n')
       )
     } finally {

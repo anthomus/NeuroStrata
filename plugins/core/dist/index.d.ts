@@ -656,7 +656,7 @@ export declare function computeWorkingSetQuantizedFrontier(totalMessages: number
 export declare function evaluateWorkingSetStrideFold(input: WorkingSetStrideInput): WorkingSetStrideAction;
 /** Load and strictly validate the reconstructible local L1 cache. */
 export declare function loadWorkingSet(scopeInput: WorkingSetScope): Promise<WorkingSetState>;
-/** Merge only working_set into a valid parent session file, best effort. */
+/** Save `stateInput` as the working set of its session, best effort. */
 export declare function persistWorkingSet(scopeInput: WorkingSetScope, stateInput: WorkingSetState): Promise<void>;
 export declare const READ_FILE_TOOLS: Set<string>;
 export declare const MUTATING_FILE_TOOLS: Set<string>;
@@ -833,7 +833,7 @@ export declare function workingSetInjection(scope: WorkingSetScope, cycle: {
  * Write only the injection fingerprints inside the session file lock, so a
  * parallel hook's roots and touches survive.
  */
-export declare function persistInjectionMarks(scope: WorkingSetScope, golden: string, last: string | null, fallback: WorkingSetState): Promise<void>;
+export declare function persistInjectionMarks(scope: WorkingSetScope, golden: string, last: string | null, _fallback?: WorkingSetState): Promise<void>;
 export declare function isReadOnlyInspectionTool(name: string): boolean;
 export declare function isSubagentTool(name: string): boolean;
 /**
@@ -1033,6 +1033,7 @@ export declare function flushPendingDaemonAdvisory(): string | null;
  * or absent. */
 export declare function extractDaemonMemoryAdvisory(errorChannelText: string | null | undefined, nowMs?: number): string | null;
 export declare function wsRecallMemoryIds(block: string): string[];
+export declare function dehydrateWorkingSetRecall(scope: WorkingSetScope, block: string): Promise<string>;
 export interface SessionEpochState {
     epoch: number;
     baselineInjectedEpoch: number;
