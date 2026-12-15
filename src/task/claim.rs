@@ -401,12 +401,38 @@ pub fn held_by(row: &crate::traits::SearchResult, session: &str) -> bool {
     holder_session(row) == Some(session)
 }
 
+/// The task's status as every claim reader sees it. Dual-source read: a
+/// present top-level `status` is authoritative. A non-string or unparseable
+/// top-level value fails closed (None) instead of falling back to the nested
+/// `task.status`; the nested copy is read only when the top-level key is
+/// absent.
+pub fn status_of(task: &Value) -> Option<Status> {
+    match task.get("status") {
+        Some(v) => v.as_str().and_then(Status::parse),
+        None => task
+            .get("task")
+            .and_then(|x| x.get("status"))
+            .and_then(Value::as_str)
+            .and_then(Status::parse),
+    }
+}
+
+/// Whether `row` is a task in progress, by [`status_of`]: a claim on any
+/// other row keeps no task.
+pub fn in_progress(row: &crate::traits::SearchResult) -> bool {
+    row.payload
+        .metadata
+        .get("task")
+        .and_then(status_of)
+        .is_some_and(|s| s == Status::InProgress)
+}
+
 /// The session whose claim keeps `task` in progress: the claim has not ended,
 /// however old it is. `None` for a caller without a session, and for a claim
-/// left on a task that is not in progress.
+/// left on a task that is not in progress ([`status_of`]).
 pub fn holding_session(task: Option<&Value>) -> Option<String> {
     let task = task?;
-    if task.get("status").and_then(Value::as_str) != Some(Status::InProgress.as_str()) {
+    if status_of(task) != Some(Status::InProgress) {
         return None;
     }
     read_claim(task)
@@ -935,18 +961,7 @@ pub fn view_of(task: Option<&Value>, now: i64) -> Value {
     // Claim liveness governs active statuses (#678): a live claim protects its
     // holder even when the task is blocked/open. Done rows do not report a live
     // claim (terminal rows are not holder-gated by liveness in the view).
-    // Dual-source read: a present top-level `status` is authoritative. A
-    // non-string or unparseable top-level value fails closed (None) instead of
-    // falling back to the nested `task.status`; the nested copy is read only
-    // when the top-level key is absent.
-    let status = task.and_then(|t| match t.get("status") {
-        Some(v) => v.as_str().and_then(Status::parse),
-        None => t
-            .get("task")
-            .and_then(|x| x.get("status"))
-            .and_then(Value::as_str)
-            .and_then(Status::parse),
-    });
+    let status = task.and_then(status_of);
     let st = state(&c, updated_at_of(task, now), now);
     let st = match status {
         Some(Status::Done) => match st {
@@ -1303,7 +1318,7 @@ mod tests {
     #[test]
     fn a_renewed_claim_still_knows_when_it_came_back() {
         let mut c = claim(100);
-        end_claim(&mut c, EndReason::SessionEnded, &ts(50), None, None);
+        let _ = end_claim(&mut c, EndReason::SessionEnded, &ts(50), None, None);
         revive(&mut c, &ts(40));
         revive(&mut c, &ts(0));
         assert!(is_replayed_end(&c, Some(NOW - 50)), "the same end again");

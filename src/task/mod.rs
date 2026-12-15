@@ -7989,10 +7989,11 @@ pub(crate) async fn release_tree(
 }
 
 /// Brings the claims in step with an action, the undo of one, or a scenario,
-/// after it is committed and its locks are free. A task it released takes its tree along,
-/// as in task_update. A claim it gave a session that works on something else
-/// by now is ended, or the session would be in two trees. `None` when it did
-/// neither. The caller holds no session lock and no `claim_lock`.
+/// after it is committed and its locks are free. A task it released takes its
+/// tree along, as in task_update. A claim an apply or a scenario commit gave a
+/// session that works on something else by now (such as starting a task with
+/// an old claim on it) is ended, or the session would be in two trees. `None`
+/// when it did neither. The caller holds no session lock and no `claim_lock`.
 pub(crate) async fn settle_action_claims(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
@@ -8049,6 +8050,13 @@ pub(crate) async fn settle_action_claims(
             settled.get_or_insert_with(Default::default).absorb(release);
         }
     }
+    // The claims given. An undo gives none: it keeps the claim and its
+    // compatibility fields as they are now, so its delta changes the holder
+    // only by the status or retirement it restores. Such a delta can still
+    // land here (a forced undo of a retired row, or a row an older daemon
+    // left open under a live claim), and then ending the claim beside the
+    // session's focus is what the limit to one tree asks anyway, so it is
+    // harmless.
     let mut given: std::collections::BTreeMap<&str, Vec<&str>> = Default::default();
     for m in &moved {
         if let Some(session) = &m.after {
@@ -8080,7 +8088,7 @@ async fn end_claims_beside_focus(
     let rows = match task_rows(store, namespace).await {
         Ok(rows) => rows,
         Err(error) => {
-            tracing::warn!(error = %error, "could not check the claims an action gave back");
+            tracing::warn!(error = %error, "could not check the claims an action gave");
             ended.unlisted = true;
             return Some(ended);
         }
@@ -8098,7 +8106,13 @@ async fn end_claims_beside_focus(
                 .ok_or_else(|| "the claim is gone".to_string())?;
             let note = "its session was working on another task".to_string();
             let at = machine::timestamp();
-            claim::end_claim(&mut held, claim::EndReason::Released, &at, None, Some(note));
+            let outcome =
+                claim::end_claim(&mut held, claim::EndReason::Released, &at, None, Some(note));
+            // The cycle guard refuses an end dated before the claim (a clock
+            // behind it): the claim is still held, so say so, not ended.
+            if outcome == claim::EndOutcome::Suppressed {
+                return Err("its claim is dated after this clock, so it was not ended".into());
+            }
             claim::write_claim(obj, &held, None);
             Ok(task)
         })
@@ -40271,7 +40285,7 @@ exit 0
             edit_task(&store, &earlier, |t| {
                 let mut held = claim::read_claim(t).unwrap();
                 let reason = claim::EndReason::SessionEnded;
-                claim::end_claim(&mut held, reason, &machine::timestamp(), None, None);
+                let _ = claim::end_claim(&mut held, reason, &machine::timestamp(), None, None);
                 claim::write_claim(t.as_object_mut().unwrap(), &held, None);
             })
             .await;
@@ -40799,7 +40813,8 @@ exit 0
                     edit_task(&store, id, |t| {
                         let mut held = claim::read_claim(t).unwrap();
                         let reason = claim::EndReason::SessionEnded;
-                        claim::end_claim(&mut held, reason, &machine::timestamp(), None, None);
+                        let _ =
+                            claim::end_claim(&mut held, reason, &machine::timestamp(), None, None);
                         claim::write_claim(t.as_object_mut().unwrap(), &held, None);
                     })
                     .await;
@@ -40842,7 +40857,7 @@ exit 0
                     let at = stamp_secs_ago(ago);
                     let mut held = claim::read_claim(t).unwrap();
                     let reason = claim::EndReason::SessionEnded;
-                    claim::end_claim(&mut held, reason, at.as_str().unwrap(), None, None);
+                    let _ = claim::end_claim(&mut held, reason, at.as_str().unwrap(), None, None);
                     claim::write_claim(t.as_object_mut().unwrap(), &held, None);
                 })
                 .await;

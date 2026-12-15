@@ -3713,13 +3713,23 @@ pub async fn revert_action(
                     crate::task::machine::Status::parse(actual_status),
                     crate::task::machine::Status::parse(&before_status),
                 ) {
-                    (Some(from), Some(to)) => crate::formal_kernel::task_step(
-                        from.to_kernel(),
-                        to.to_kernel(),
-                        true,
-                        true,
-                    )
-                    .is_ok_and(|o| o.clear_claim),
+                    // The same rule as a normal transition: leaving in
+                    // progress for open or blocked, and blocking a held open
+                    // task, end the claim.
+                    (Some(from), Some(to)) => {
+                        crate::formal_kernel::task_step(
+                            from.to_kernel(),
+                            to.to_kernel(),
+                            true,
+                            true,
+                        )
+                        .is_ok()
+                            && crate::formal_kernel::task_step_ends_claim(
+                                from.to_kernel(),
+                                to.to_kernel(),
+                                !crate::task::claim::is_unheld(Some(&current_row)),
+                            )
+                    }
                     _ => false,
                 };
                 if releases {
@@ -9699,28 +9709,37 @@ mod tests {
             claim(&tmp, &store, "claims-x", "ses_a").await;
         }
 
+        /// An undo of a release restores the task as it was, but leaves the
+        /// claim as the release left it: ended, with no holder. So it ends no
+        /// claim of its own, and the session stays free to work on another
+        /// tree, whether it had moved on before the undo or not.
         #[tokio::test]
-        async fn undoing_a_release_does_not_give_a_session_a_second_tree() {
-            let (tmp, store) = seeded().await;
-            claim(&tmp, &store, "claims-a", "ses_a").await;
-            let applied = apply(&store, "to-open", "claims-a", "ses_a").await;
-            claim(&tmp, &store, "claims-x", "ses_a").await;
-            let reply = undo(&store, &applied, "ses_a").await;
-            assert_eq!(reply["claims_ended"], json!(["claims-a"]), "{reply}");
-            assert_eq!(reply["released_with"], json!([]), "{reply}");
-            assert_claim_ended(&stored(&store, "claims-a").await);
-            let other = stored(&store, "claims-x").await;
-            assert_eq!(holder(&other).as_deref(), Some("ses_a"), "{other}");
-            claim(&tmp, &store, "claims-a", "ses_b").await;
-
-            // A session that works on nothing else gets its claim back.
-            let (tmp, store) = seeded().await;
-            claim(&tmp, &store, "claims-a", "ses_a").await;
-            let applied = apply(&store, "to-open", "claims-a", "ses_a").await;
-            let reply = undo(&store, &applied, "ses_a").await;
-            assert!(reply.get("released_with").is_none(), "{reply}");
-            let task = stored(&store, "claims-a").await;
-            assert_eq!(holder(&task).as_deref(), Some("ses_a"), "{task}");
+        async fn undoing_a_release_leaves_the_claim_ended() {
+            for moved_on in [true, false] {
+                let (tmp, store) = seeded().await;
+                claim(&tmp, &store, "claims-a", "ses_a").await;
+                let held = stored(&store, "claims-a").await;
+                let applied = apply(&store, "to-open", "claims-a", "ses_a").await;
+                let released = stored(&store, "claims-a").await;
+                if moved_on {
+                    claim(&tmp, &store, "claims-x", "ses_a").await;
+                }
+                let reply = undo(&store, &applied, "ses_a").await;
+                assert!(reply.get("claims_ended").is_none(), "{reply}");
+                assert!(reply.get("released_with").is_none(), "{reply}");
+                let task = stored(&store, "claims-a").await;
+                assert_claim_ended(&task);
+                assert_eq!(task["claim"], released["claim"], "{task}");
+                assert!(task.get("session_id").is_none(), "{task}");
+                assert_eq!(task["history"], held["history"], "{task}");
+                if moved_on {
+                    let other = stored(&store, "claims-x").await;
+                    assert_eq!(holder(&other).as_deref(), Some("ses_a"), "{other}");
+                } else {
+                    claim(&tmp, &store, "claims-x", "ses_a").await;
+                }
+                claim(&tmp, &store, "claims-a", "ses_b").await;
+            }
         }
 
         #[tokio::test]

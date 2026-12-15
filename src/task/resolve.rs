@@ -168,7 +168,7 @@ pub fn renewal_due(
 /// Whether `session` holds `row` and its `seen_at` is due.
 fn lease_due(row: &SearchResult, session: &str, now: i64) -> bool {
     claim::held_by(row, session)
-        && gate::task_status(row) == Status::InProgress
+        && claim::in_progress(row)
         && claim_of(row)
             .is_some_and(|c| !c.legacy && c.ended.is_none() && claim::seen_at_due(&c, now))
 }
@@ -327,7 +327,7 @@ pub(super) fn returning<'a>(
     any_age: bool,
 ) -> EndedClaims<'a> {
     let ended = |r: &SearchResult| {
-        gate::task_status(r) == Status::InProgress
+        claim::in_progress(r)
             && claim_of(r).is_some_and(|c| claim::may_revive(&c, session, now, any_age))
     };
     if !rows.iter().any(ended) {
@@ -404,14 +404,11 @@ async fn renew_claim(
     let lock = super::claim_lock(task_id);
     let _guard = lock.lock().await;
     let (mut task, vector) = super::load_task(store, namespace, task_id).await?;
-    if task.status() != Status::InProgress {
+    let row = task.payload.metadata.get("task");
+    if row.and_then(claim::status_of) != Some(Status::InProgress) {
         return Ok(false);
     }
-    let held = task
-        .payload
-        .metadata
-        .get("task")
-        .and_then(claim::read_claim);
+    let held = row.and_then(claim::read_claim);
     let Some(mut c) = held.filter(|c| !c.legacy && c.holder.session_id == session) else {
         return Ok(false);
     };
@@ -739,7 +736,7 @@ mod tests {
     /// `row` with its claim closed by its session's own end.
     fn session_ended(mut row: SearchResult, at: &str) -> SearchResult {
         let mut c = claim_of(&row).unwrap();
-        claim::end_claim(&mut c, claim::EndReason::SessionEnded, at, None, None);
+        let _ = claim::end_claim(&mut c, claim::EndReason::SessionEnded, at, None, None);
         let obj = row.payload.metadata["task"].as_object_mut().unwrap();
         claim::write_claim(obj, &c, None);
         row
@@ -1221,7 +1218,7 @@ mod tests {
         claim::replace_holder(&mut parent, by, &iso(now - 60), ended);
         let mut released = claim_of(&rows[1]).unwrap();
         let reason = claim::EndReason::Released;
-        claim::end_claim(&mut released, reason, &iso(now - 60), None, None);
+        let _ = claim::end_claim(&mut released, reason, &iso(now - 60), None, None);
         for (row, c) in rows.iter_mut().zip([&parent, &released]) {
             let obj = row.payload.metadata["task"].as_object_mut().unwrap();
             claim::write_claim(obj, c, None);

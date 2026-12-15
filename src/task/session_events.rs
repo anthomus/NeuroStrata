@@ -4372,7 +4372,7 @@ mod tests {
                 put_below(&f.store, id, &["t-a"]).await;
                 let (mut task, vector) = load_task(&f.store, NS, id).await.unwrap();
                 let mut c = claim_of(&f.store, id).await;
-                claim::end_claim(&mut c, EndReason::SessionEnded, &utc(NOW), None, None);
+                let _ = claim::end_claim(&mut c, EndReason::SessionEnded, &utc(NOW), None, None);
                 claim::write_claim(task_obj_mut(&mut task.payload), &c, None);
                 save_task(&f.store, NS, id, vector, task.payload)
                     .await
