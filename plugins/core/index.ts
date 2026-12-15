@@ -3333,8 +3333,11 @@ export const WORKING_SET_MAX_TOOL_DIGESTS = 128
 export const WORKING_SET_MAX_EVENT_IDS = 128
 export const WORKING_SET_MAX_INJECTION_KEYS = 128
 export const WORKING_SET_MAX_ACTIVE_SESSION_BYTES = 1048576
+/** @deprecated Whole read results are never shortened; retained for compatibility. */
 export const TOOL_GC_INLINE_THRESHOLD_BYTES = 3072
+/** @deprecated Whole read results are never shortened; retained for compatibility. */
 export const TOOL_GC_HEAD_BYTES = 512
+/** @deprecated Whole read results are never shortened; retained for compatibility. */
 export const TOOL_GC_TAIL_BYTES = 512
 export const TOOL_GC_STUB_MAX_BYTES = 512
 export const WORKING_SET_SUMMARY_MAX_BYTES = 512
@@ -3693,19 +3696,6 @@ function wsTruncateUtf8(text: string, maxBytes: number): string {
     used += size
   }
   return out
-}
-function wsTailUtf8(text: string, maxBytes: number): string {
-  if (maxBytes <= 0) return ''
-  const chars = Array.from(text)
-  let used = 0
-  let start = chars.length
-  while (start > 0) {
-    const size = Buffer.byteLength(chars[start - 1])
-    if (used + size > maxBytes) break
-    start--
-    used += size
-  }
-  return chars.slice(start).join('')
 }
 function wsSha(text: string): string {
   return createHash('sha256').update(text, 'utf8').digest('hex')
@@ -4432,63 +4422,333 @@ export async function loadWorkingSet(
 ): Promise<WorkingSetState> {
   const active = wsScope(scopeInput)
   if (active === null) return wsBlankState(wsFallbackScope(scopeInput))
-  const clean = wsBlankState(active)
   const loaded = wsReadParent(active)
-  if (
-    loaded.status !== 'valid' ||
-    !Object.hasOwn(loaded.parent!, 'working_set')
-  )
-    return clean
-  const raw = loaded.parent!.working_set
+  return wsHeldFromParent(
+    loaded.status === 'valid' ? loaded.parent : null,
+    active
+  ).held.state
+}
+
+/**
+ * The working set a stored value gives `active`: its own state, a newer epoch
+ * of the same session adopted without what that epoch sent, or a clean state
+ * for anything else (another project, namespace or session, an older epoch,
+ * or a malformed value). One session file holds one working set, so a new
+ * session must be able to start over it. Every reader and writer uses this.
+ */
+function wsHeldState(raw: unknown, active: WorkingSetScope): WorkingSetHeld {
+  const clean: WorkingSetHeld = {
+    state: wsBlankState(active),
+    scope: active,
+    own: false,
+    relation: 'other',
+    sent: null
+  }
   const exact = wsValidateState(raw, active)
-  if (exact !== null) return exact
+  if (exact !== null)
+    return {
+      state: exact,
+      scope: active,
+      own: true,
+      relation: 'own',
+      sent: null
+    }
   const persisted = wsRecord(raw)
   if (
     !persisted ||
     persisted.project_id !== active.projectId ||
     persisted.namespace !== active.namespace ||
     persisted.session_id !== active.sessionId ||
-    !wsU32(persisted.epoch) ||
-    persisted.epoch < active.epoch
+    !wsU32(persisted.epoch)
   )
     return clean
+  // An older epoch of this session is this session's, so it starts clean
+  // for the caller like any other value, but is not another session's.
+  if (persisted.epoch < active.epoch)
+    return wsValidateState(raw, { ...active, epoch: persisted.epoch }) === null
+      ? clean
+      : { ...clean, relation: 'older' }
   const adoptedScope = { ...active, epoch: persisted.epoch }
   const adopted = wsValidateState(raw, adoptedScope)
-  if (adopted === null) return clean
+  const sent = wsValidateState(raw, adoptedScope)
+  if (adopted === null || sent === null) return clean
   adopted.tool_output_stubs = []
   adopted.tool_output_digests = []
   adopted.recent_event_ids = []
   adopted.frame_fingerprint = wsEmptyFingerprint()
   adopted.last_injected_fingerprint = wsEmptyFingerprint()
   adopted.golden_injected_fingerprint = wsEmptyFingerprint()
-  return adopted
+  return {
+    state: adopted,
+    scope: adoptedScope,
+    own: false,
+    relation: 'newer',
+    sent
+  }
 }
 
-/** Merge only working_set into a valid parent session file, best effort. */
+/**
+ * How a stored working set relates to the caller: its own, a newer epoch of
+ * its session (adopted), an older epoch of it, absent, or anything else
+ * (another project, namespace or session, malformed). All but the first two
+ * load clean.
+ * `sent` is the newer epoch as stored, before adoption cleared it.
+ */
+interface WorkingSetHeld {
+  state: WorkingSetState
+  scope: WorkingSetScope
+  own: boolean
+  relation: 'own' | 'newer' | 'older' | 'absent' | 'other'
+  sent: WorkingSetState | null
+}
+
+/**
+ * A save over a newer epoch keeps what that epoch already sent. The caller
+ * worked on the adopted view, where those records were cleared, so all it
+ * holds was recorded by this save: its event ids, reads and marks are added
+ * to the stored ones, and a read seen by both counts both times.
+ */
+function wsKeepSent(
+  next: WorkingSetState,
+  sent: WorkingSetState
+): WorkingSetState {
+  const merged = { ...next }
+  const fresh = new Map(
+    next.tool_output_digests.map((digest) => [digest.id, digest])
+  )
+  merged.tool_output_digests = [
+    ...sent.tool_output_digests.filter((digest) => !fresh.has(digest.id)),
+    ...next.tool_output_digests.map((digest) => {
+      const prior = sent.tool_output_digests.find(
+        (entry) => entry.id === digest.id
+      )
+      return prior
+        ? {
+            ...digest,
+            read_count: Math.min(U32_MAX, prior.read_count + digest.read_count)
+          }
+        : digest
+    })
+  ]
+  merged.tool_output_stubs = [
+    ...sent.tool_output_stubs.filter((stub) => !fresh.has(stub.id)),
+    ...next.tool_output_stubs
+  ]
+  wsCapToolPairs(merged)
+  merged.recent_event_ids = [
+    ...next.recent_event_ids,
+    ...sent.recent_event_ids.filter((id) => !next.recent_event_ids.includes(id))
+  ].slice(0, WORKING_SET_MAX_EVENT_IDS)
+  for (const key of [
+    'frame_fingerprint',
+    'last_injected_fingerprint',
+    'golden_injected_fingerprint'
+  ] as const)
+    if (next[key] === wsEmptyFingerprint()) merged[key] = sent[key]
+  return merged
+}
+
+/** Save `stateInput` as the working set of its session, best effort. */
 export async function persistWorkingSet(
   scopeInput: WorkingSetScope,
   stateInput: WorkingSetState
 ): Promise<void> {
   const scope = wsScope(scopeInput)
   if (scope === null) return
-  // `~/.NeuroStrata` belongs to SynapticMesh, not to a project.
-  if (isHomeWithoutGit(scope.projectRoot)) return
-  const state = wsValidateState(stateInput, scope)
-  if (state === null) return
-  // The session file's create_new/wx lock covers every writer, so a
-  // working-set persist and a task, bridge or session-dir update cannot lose
-  // each other's fields. The parent read is bounded and symlink-refusing: a
-  // file over the cap stays untouched rather than being buffered or replaced.
-  mutateSessionFileLocked(
+  // Reads recorded meanwhile in this session's own stored state are kept,
+  // as before: a caller's older copy must not erase them.
+  updateWorkingSetNow(scope, (held, _heldScope, own) => ({
+    state: own
+      ? {
+          ...stateInput,
+          tool_output_stubs: held.tool_output_stubs,
+          tool_output_digests: held.tool_output_digests
+        }
+      : stateInput,
+    result: undefined
+  }))
+}
+
+/**
+ * The stored working set by the loader's rules, plus its text as stored, so
+ * a later save can tell whether another writer changed it meanwhile.
+ */
+function wsHeldFromParent(
+  parent: Record<string, unknown> | null,
+  scope: WorkingSetScope
+): {
+  stored: string | undefined
+  held: WorkingSetHeld
+} {
+  if (parent === null || !Object.hasOwn(parent, 'working_set'))
+    return {
+      stored: undefined,
+      held: {
+        state: wsBlankState(scope),
+        scope,
+        own: false,
+        relation: 'absent',
+        sent: null
+      }
+    }
+  return {
+    stored: JSON.stringify(parent.working_set),
+    held: wsHeldState(parent.working_set, scope)
+  }
+}
+
+type WorkingSetSaveOutcome =
+  | 'saved'
+  | 'nothing'
+  | 'unavailable'
+  | 'invalid'
+  | 'conflict'
+
+function wsWarnInvalidSave(sessionPath: string): void {
+  warnSessionFile(
+    `updateWorkingSet:invalid:${sessionPath}`,
+    `${sessionPath}: a working-set update did not validate and was not saved`
+  )
+}
+
+/**
+ * Change the stored working set in one step under the session file lock:
+ * load it by the loader's rules (wsHeldState), apply `apply`, save. For
+ * changes that wait on nothing; `updateWorkingSet` is for those that do.
+ * When the lock or the file is unavailable (that warns inside), `apply` runs
+ * on the loaded state so the caller still gets its result; nothing is saved.
+ */
+function updateWorkingSetNow<T>(
+  scope: WorkingSetScope,
+  apply: (
+    state: WorkingSetState,
+    heldScope: WorkingSetScope,
+    own: boolean,
+    relation: WorkingSetHeld['relation']
+  ) => { state: WorkingSetState | null; result: T }
+): { result: T; outcome: WorkingSetSaveOutcome } {
+  const sessionPath = join(
     scope.projectRoot,
-    join(scope.projectRoot, '.NeuroStrata', 'active_session.json'),
+    '.NeuroStrata',
+    'active_session.json'
+  )
+  let ran = false
+  let result!: T
+  let outcome = 'unavailable' as WorkingSetSaveOutcome
+  const wrote = mutateSessionFileLocked(
+    scope.projectRoot,
+    sessionPath,
     (current) => {
+      ran = true
       const parent = current ?? {}
-      parent.working_set = state
+      const { held } = wsHeldFromParent(parent, scope)
+      const out = apply(held.state, held.scope, held.own, held.relation)
+      result = out.result
+      if (out.state === null) {
+        outcome = 'nothing'
+        return undefined
+      }
+      const next = wsValidateState(
+        held.sent ? wsKeepSent(out.state, held.sent) : out.state,
+        held.scope
+      )
+      if (next === null) {
+        outcome = 'invalid'
+        wsWarnInvalidSave(sessionPath)
+        return undefined
+      }
+      outcome = 'saved'
+      parent.working_set = next
       return parent
     },
     WORKING_SET_MAX_ACTIVE_SESSION_BYTES
   )
+  if (!ran) {
+    const loaded = wsReadParent(scope)
+    const { held } = wsHeldFromParent(
+      loaded.status === 'valid' ? loaded.parent : null,
+      scope
+    )
+    result = apply(held.state, held.scope, held.own, held.relation).result
+  }
+  // A failed write after the lock was taken is not a save.
+  if (outcome === 'saved' && !wrote) outcome = 'unavailable'
+  return { result, outcome }
+}
+
+const WORKING_SET_SAVE_ATTEMPTS = 3
+
+/**
+ * The one way to change the stored working set. Load it by the loader's
+ * rules (wsHeldState), let `compute` change it, and save the result under
+ * the session file lock only if the stored working set is still the one
+ * loaded; otherwise compute again, up to three times. `compute` may wait on
+ * the daemon, so it runs outside the lock. A null `state` saves nothing.
+ * The outcome says whether the state was saved; every failure also warns.
+ */
+async function updateWorkingSet<T>(
+  scope: WorkingSetScope,
+  compute: (
+    state: WorkingSetState,
+    heldScope: WorkingSetScope
+  ) => Promise<{ state: WorkingSetState | null; result: T }>
+): Promise<{ result: T; outcome: WorkingSetSaveOutcome }> {
+  const sessionPath = join(
+    scope.projectRoot,
+    '.NeuroStrata',
+    'active_session.json'
+  )
+  let result!: T
+  for (let attempt = 0; attempt < WORKING_SET_SAVE_ATTEMPTS; attempt++) {
+    const loaded = wsReadParent(scope)
+    const { stored, held } = wsHeldFromParent(
+      loaded.status === 'valid' ? loaded.parent : null,
+      scope
+    )
+    const out = await compute(held.state, held.scope)
+    result = out.result
+    if (out.state === null) return { result, outcome: 'nothing' }
+    // `~/.NeuroStrata` belongs to SynapticMesh, not to a project.
+    if (isHomeWithoutGit(scope.projectRoot))
+      return { result, outcome: 'unavailable' }
+    const next = wsValidateState(
+      held.sent ? wsKeepSent(out.state, held.sent) : out.state,
+      held.scope
+    )
+    if (next === null) {
+      wsWarnInvalidSave(sessionPath)
+      return { result, outcome: 'invalid' }
+    }
+    let changed = false
+    let saved = false
+    // The lock covers every writer, so a task, bridge or session-dir update
+    // keeps its fields too. A lock timeout or an unreadable file warns inside.
+    const wrote = mutateSessionFileLocked(
+      scope.projectRoot,
+      sessionPath,
+      (current) => {
+        const parent = current ?? {}
+        const now = Object.hasOwn(parent, 'working_set')
+          ? JSON.stringify(parent.working_set)
+          : undefined
+        if (now !== stored) {
+          changed = true
+          return undefined
+        }
+        saved = true
+        parent.working_set = next
+        return parent
+      },
+      WORKING_SET_MAX_ACTIVE_SESSION_BYTES
+    )
+    if (!changed)
+      return { result, outcome: saved && wrote ? 'saved' : 'unavailable' }
+  }
+  warnSessionFile(
+    `updateWorkingSet:conflict:${sessionPath}`,
+    `${sessionPath}: the working set changed under this hook ${WORKING_SET_SAVE_ATTEMPTS} times; this update was not saved`
+  )
+  return { result, outcome: 'conflict' }
 }
 
 // ──────────────────────────────────────────────────────────────────────
@@ -5134,16 +5394,12 @@ function wsEligibleTool(toolName: string): string | null {
 function wsToolPath(
   filePath: string | null,
   toolName: string,
-  projectRoot?: string
+  projectRoot: string
 ): string | null {
   if (toolName === 'grep' || toolName === 'glob' || toolName === 'mcp_glob')
     return '-'
   if (filePath === null || filePath.trim() === '') return null
-  return projectRoot === undefined
-    ? wsRelPath(filePath.trim())
-      ? filePath.trim()
-      : null
-    : wsNormalizeTouchPath(filePath, projectRoot)
+  return wsNormalizeTouchPath(filePath, projectRoot)
 }
 function wsGoverningIds(value: string[]): string[] | null {
   if (!Array.isArray(value) || value.length > 8) return null
@@ -5165,61 +5421,23 @@ function wsToolPointer(
       : `${base} | governing_ids=[]]`
   return Buffer.byteLength(pointer) <= TOOL_GC_STUB_MAX_BYTES ? pointer : null
 }
-function wsOutputSummary(raw: string): { head: string; tail: string } {
-  const normalized = wsNormalizedText(raw)
-  const bytes = Buffer.byteLength(normalized)
-  if (bytes <= 1024) return { head: normalized, tail: '' }
-  return {
-    head: wsTruncateUtf8(normalized, TOOL_GC_HEAD_BYTES),
-    tail: wsTailUtf8(normalized, TOOL_GC_TAIL_BYTES)
-  }
-}
-function wsDehydratedText(raw: string, pointer: string): string {
-  const { head, tail } = wsOutputSummary(raw)
-  return [
-    '[NeuroStrata GC Summary — head]',
-    head,
-    '[NeuroStrata GC Summary — tail]',
-    tail,
-    pointer,
-    ''
-  ].join('\n')
+interface ReadOutputMetadata {
+  tool: string
+  path: string
+  ids: string[]
+  bytes: number
+  sha256: string
+  pointer: string
+  id: string
 }
 
-/** Pure size-based dehydration; duplicate history belongs to the scoped helper. */
-export function dehydrateToolOutput(
-  rawText: string,
-  toolName: string,
-  filePath: string | null,
-  governingIds: string[]
-): { text: string; dehydrated: boolean; digest?: ToolOutputDigest } {
-  const tool = wsEligibleTool(toolName)
-  const path = tool === null ? null : wsToolPath(filePath, tool)
-  const ids = wsGoverningIds(governingIds)
-  if (
-    tool === null ||
-    path === null ||
-    ids === null ||
-    typeof rawText !== 'string'
-  )
-    return { text: rawText, dehydrated: false }
-  const normalized = wsNormalizedText(rawText)
-  const bytes = Buffer.byteLength(normalized)
-  if (bytes <= TOOL_GC_INLINE_THRESHOLD_BYTES)
-    return { text: rawText, dehydrated: false }
-  const sha256 = wsSha(normalized).slice(0, 12)
-  const pointer = wsToolPointer(path, sha256, bytes, ids)
-  if (pointer === null) return { text: rawText, dehydrated: false }
-  return { text: wsDehydratedText(rawText, pointer), dehydrated: true }
-}
-function wsRecordToolOutput(
-  state: WorkingSetState,
+function wsReadOutputMetadata(
   scope: WorkingSetScope,
   rawText: string,
   toolName: string,
   filePath: string | null,
   governingIds: string[]
-): { text: string; dehydrated: boolean; digest?: ToolOutputDigest } {
+): ReadOutputMetadata | null {
   const tool = wsEligibleTool(toolName)
   const path =
     tool === null ? null : wsToolPath(filePath, tool, scope.projectRoot)
@@ -5230,16 +5448,22 @@ function wsRecordToolOutput(
     ids === null ||
     typeof rawText !== 'string'
   )
-    return { text: rawText, dehydrated: false }
+    return null
   const normalized = wsNormalizedText(rawText)
   const bytes = Buffer.byteLength(normalized)
   const sha256 = wsSha(normalized).slice(0, 12)
   const pointer = wsToolPointer(path, sha256, bytes, ids)
-  if (pointer === null) return { text: rawText, dehydrated: false }
+  if (pointer === null) return null
   const id = `tool:${wsSha(`${scope.projectId}\n${scope.namespace}\n${scope.sessionId}\n${scope.epoch}\n${tool}\n${path}\n${sha256}`)}`
-  const repeated = state.tool_output_digests.some(
-    (digest) => digest.path_key === path && digest.epoch === scope.epoch
-  )
+  return { tool, path, ids, bytes, sha256, pointer, id }
+}
+
+function wsRecordToolOutput(
+  state: WorkingSetState,
+  scope: WorkingSetScope,
+  output: ReadOutputMetadata
+): void {
+  const { tool, path, ids, bytes, sha256, pointer, id } = output
   const prior = state.tool_output_digests.find((digest) => digest.id === id)
   const digest: ToolOutputDigest = {
     id,
@@ -5273,15 +5497,22 @@ function wsRecordToolOutput(
     stub
   ]
   wsCapToolPairs(state)
-  const dehydrated = repeated || bytes > TOOL_GC_INLINE_THRESHOLD_BYTES
-  return {
-    text: dehydrated ? wsDehydratedText(rawText, pointer) : rawText,
-    dehydrated,
-    digest
-  }
 }
 
-/** Scoped duplicate-aware read dehydration with digest/stub pair persistence. */
+/**
+ * @deprecated Read results always reach the agent whole. Retained for one
+ * compatibility release; callers should use runWorkingSetToolCycle.
+ */
+export function dehydrateToolOutput(
+  rawText: string,
+  _toolName: string,
+  _filePath: string | null,
+  _governingIds: string[]
+): { text: string; dehydrated: boolean; digest?: ToolOutputDigest } {
+  return { text: rawText, dehydrated: false }
+}
+
+/** @deprecated Use recordReadOutput; this compatibility wrapper never cuts text. */
 export async function dehydrateRepeatedReadOutput(
   scopeInput: WorkingSetScope,
   rawText: string,
@@ -5289,29 +5520,56 @@ export async function dehydrateRepeatedReadOutput(
   filePath: string | null,
   governingIds: string[]
 ): Promise<{ text: string; dehydrated: boolean; digest?: ToolOutputDigest }> {
+  await recordReadOutput(scopeInput, rawText, toolName, filePath, governingIds)
+  return { text: rawText, dehydrated: false }
+}
+
+/**
+ * Record a read result's digest and stub for the working-set frame. The
+ * result itself always reaches the agent whole.
+ */
+export async function recordReadOutput(
+  scopeInput: WorkingSetScope,
+  rawText: string,
+  toolName: string,
+  filePath: string | null,
+  governingIds: string[]
+): Promise<void> {
   const scope = wsScope(scopeInput)
-  if (scope === null) return { text: rawText, dehydrated: false }
-  const state = await loadWorkingSet(scope)
-  const result = wsRecordToolOutput(
-    state,
+  if (scope === null) return
+  const output = wsReadOutputMetadata(
     scope,
     rawText,
     toolName,
     filePath,
     governingIds
   )
-  const swept = sweepWorkingSet(state)
-  await persistWorkingSet(scope, swept)
-  return result
+  if (output === null) return
+  updateWorkingSetNow(scope, (state, heldScope) => {
+    // A newer epoch's digest ids carry that epoch.
+    const record =
+      heldScope.epoch === scope.epoch
+        ? output
+        : wsReadOutputMetadata(
+            heldScope,
+            rawText,
+            toolName,
+            filePath,
+            governingIds
+          )
+    if (record === null) return { state: null, result: undefined }
+    wsRecordToolOutput(state, heldScope, record)
+    return { state: sweepWorkingSet(state), result: undefined }
+  })
 }
 function wsRecallStub(
   state: WorkingSetState,
   block: string,
   memoryIds: string[]
-): { text: string; changed: boolean } {
+): { text: string; changed: boolean; stateChanged: boolean } {
   const normalized = wsNormalizedText(block)
   const ids = wsGoverningIds(memoryIds)
-  if (ids === null) return { text: block, changed: false }
+  if (ids === null) return { text: block, changed: false, stateChanged: false }
   const resident = new Set(
     [...state.roots, ...state.young_gen, ...state.evicted_stubs].map(
       (node) => node.id
@@ -5325,9 +5583,15 @@ function wsRecallStub(
   // A recall block is never cut for size: prefetchMemoriesForFile already
   // sends each memory whole or as a pointer. It turns into pointers only when
   // it repeats what the working set already holds.
-  if (!allResident && !duplicateText) return { text: block, changed: false }
+  if (!allResident && !duplicateText)
+    return { text: block, changed: false, stateChanged: false }
   const pointers: string[] = []
   const additions: WorkingSetStub[] = []
+  // A memory held as a root or young node already records the send; a stub
+  // with its id beside it would not validate, so only the pointer is used.
+  const live = new Set(
+    [...state.roots, ...state.young_gen].map((node) => node.id)
+  )
   if (ids.length > 0) {
     for (const id of ids) {
       const node: WorkingSetNode = {
@@ -5344,7 +5608,7 @@ function wsRecallStub(
       const stub = wsMakeStub(node)
       if (stub === null) continue
       pointers.push(stub.pointer)
-      additions.push(stub)
+      if (!live.has(stub.id)) additions.push(stub)
     }
   } else {
     const sha = wsSha(normalized)
@@ -5360,13 +5624,18 @@ function wsRecallStub(
     pointers.push(pointer)
     additions.push(stub)
   }
-  if (pointers.length === 0) return { text: block, changed: false }
+  if (pointers.length === 0)
+    return { text: block, changed: false, stateChanged: false }
   for (const stub of additions)
     state.evicted_stubs = [
       ...state.evicted_stubs.filter((entry) => entry.id !== stub.id),
       stub
     ]
-  return { text: [...pointers, ''].join('\n'), changed: true }
+  return {
+    text: [...pointers, ''].join('\n'),
+    changed: true,
+    stateChanged: additions.length > 0
+  }
 }
 
 function wsHeaderValue(value: unknown, maxBytes: number): string {
@@ -6381,76 +6650,91 @@ export async function runWorkingSetTurnBoundary(
   const scope = wsScope(scopeInput)
   if (!scope)
     return { frame: '', fingerprint: wsEmptyFingerprint(), changed: false }
-  const before = await loadWorkingSet(scope)
-  const parent = wsActiveParent(scope)
-  const state = before
-  // A synthetic fallback id is deliberately not recorded by wsRememberEvent
-  // (it is not a stable event identity), so it must not open a turn either:
-  // a repeated fallback id would otherwise advance the turn on every call.
-  const boundaryEventId = isSyntheticFallbackEventId(eventId)
-    ? undefined
-    : eventId
-  if (!wsRememberEvent(state, boundaryEventId)) {
-    const rendered = renderWorkingSetFrame(state, parent)
+  // Remembered only once saved: an attempt that is not saved marks nothing.
+  let remember: string | null = null
+  const { result, outcome } = await updateWorkingSet<
+    Awaited<ReturnType<typeof runWorkingSetTurnBoundary>>
+  >(scope, async (held) => {
+    remember = null
+    const before = held
+    const parent = wsActiveParent(scope)
+    const state = held
+    // A synthetic fallback id is deliberately not recorded by wsRememberEvent
+    // (it is not a stable event identity), so it must not open a turn either:
+    // a repeated fallback id would otherwise advance the turn on every call.
+    const boundaryEventId = isSyntheticFallbackEventId(eventId)
+      ? undefined
+      : eventId
+    if (!wsRememberEvent(state, boundaryEventId)) {
+      const rendered = renderWorkingSetFrame(state, parent)
+      return {
+        state: null,
+        result: {
+          frame: rendered.text,
+          fingerprint: rendered.fingerprint,
+          goldenFingerprint: rendered.goldenFingerprint,
+          changed: false,
+          duplicateEvent: true
+        }
+      }
+    }
+    const hasTurnId = !!turnId && wsText(turnId, 128)
+    const newTurn = hasTurnId && turnId !== state.active_turn_id
+    if (hasTurnId ? !newTurn : !boundaryEventId) {
+      const rendered = renderWorkingSetFrame(state, parent)
+      return {
+        state: boundaryEventId ? state : null,
+        result: {
+          frame: rendered.text,
+          fingerprint: rendered.fingerprint,
+          goldenFingerprint: rendered.goldenFingerprint,
+          changed: false
+        }
+      }
+    }
+    const advanced = await advanceWorkingSetTurn(
+      state,
+      scope.namespace,
+      scope.sessionId,
+      scope.projectRoot,
+      [],
+      wsExpansion
+    )
+    advanced.active_turn_id = newTurn ? turnId! : advanced.active_turn_id
+    const final = wsFinalize(advanced, scope, parent)
+    const changed =
+      final.fingerprint !== before.frame_fingerprint ||
+      final.state.turn_seq !== before.turn_seq
+    if (!preserveFingerprints) {
+      if (
+        before.last_injected_fingerprint !== wsEmptyFingerprint() &&
+        renderWorkingSetFrame(
+          { ...final.state, turn_seq: before.turn_seq },
+          parent
+        ).fingerprint === before.last_injected_fingerprint
+      ) {
+        final.state.last_injected_fingerprint = final.fingerprint
+        remember = final.fingerprint
+      }
+    } else {
+      // #668: a native Stop must leave both fingerprints unchanged so the next
+      // tool reply still detects the frame as uninjected.
+      final.state.frame_fingerprint = before.frame_fingerprint
+      final.state.last_injected_fingerprint = before.last_injected_fingerprint
+    }
     return {
-      frame: rendered.text,
-      fingerprint: rendered.fingerprint,
-      goldenFingerprint: rendered.goldenFingerprint,
-      changed: false,
-      duplicateEvent: true
+      state: final.state,
+      result: {
+        frame: final.frame,
+        fingerprint: final.fingerprint,
+        goldenFingerprint: final.goldenFingerprint,
+        changed
+      }
     }
-  }
-  const hasTurnId = !!turnId && wsText(turnId, 128)
-  const newTurn = hasTurnId && turnId !== state.active_turn_id
-  if (hasTurnId ? !newTurn : !boundaryEventId) {
-    if (boundaryEventId) {
-      await persistWorkingSet(scope, state)
-    }
-    const rendered = renderWorkingSetFrame(state, parent)
-    return {
-      frame: rendered.text,
-      fingerprint: rendered.fingerprint,
-      goldenFingerprint: rendered.goldenFingerprint,
-      changed: false
-    }
-  }
-  const advanced = await advanceWorkingSetTurn(
-    state,
-    scope.namespace,
-    scope.sessionId,
-    scope.projectRoot,
-    [],
-    wsExpansion
-  )
-  advanced.active_turn_id = newTurn ? turnId! : advanced.active_turn_id
-  const final = wsFinalize(advanced, scope, parent)
-  const changed =
-    final.fingerprint !== before.frame_fingerprint ||
-    final.state.turn_seq !== before.turn_seq
-  if (!preserveFingerprints) {
-    if (
-      before.last_injected_fingerprint !== wsEmptyFingerprint() &&
-      renderWorkingSetFrame(
-        { ...final.state, turn_seq: before.turn_seq },
-        parent
-      ).fingerprint === before.last_injected_fingerprint
-    ) {
-      final.state.last_injected_fingerprint = final.fingerprint
-      rememberWorkingSetInjection(scope, final.fingerprint)
-    }
-  } else {
-    // #668: a native Stop must leave both fingerprints unchanged so the next
-    // tool reply still detects the frame as uninjected.
-    final.state.frame_fingerprint = before.frame_fingerprint
-    final.state.last_injected_fingerprint = before.last_injected_fingerprint
-  }
-  await persistWorkingSet(scope, final.state)
-  return {
-    frame: final.frame,
-    fingerprint: final.fingerprint,
-    goldenFingerprint: final.goldenFingerprint,
-    changed
-  }
+  })
+  if (outcome === 'saved' && remember !== null)
+    rememberWorkingSetInjection(scope, remember)
+  return result
 }
 
 async function runWorkingSetContextCycleInternal(
@@ -6465,31 +6749,40 @@ async function runWorkingSetContextCycleInternal(
   const scope = wsScope(scopeInput)
   if (!scope)
     return { frame: '', fingerprint: wsEmptyFingerprint(), changed: false }
-  const state = await loadWorkingSet(scope)
-  const parent = wsActiveParent(scope)
-  const final = wsFinalize(state, scope, parent)
-  const remembered = workingSetInjectionFingerprints.get(
-    workingSetInjectionKey(scope)
-  )
-  const changed =
-    final.fingerprint !== state.frame_fingerprint ||
-    (final.fingerprint !== state.last_injected_fingerprint &&
-      final.fingerprint !== remembered)
-  if (!changed)
+  const { result } = updateWorkingSetNow<
+    Awaited<ReturnType<typeof runWorkingSetContextCycleInternal>>
+  >(scope, (state) => {
+    const parent = wsActiveParent(scope)
+    const final = wsFinalize(state, scope, parent)
+    const remembered = workingSetInjectionFingerprints.get(
+      workingSetInjectionKey(scope)
+    )
+    const changed =
+      final.fingerprint !== state.frame_fingerprint ||
+      (final.fingerprint !== state.last_injected_fingerprint &&
+        final.fingerprint !== remembered)
+    if (!changed)
+      return {
+        state: null,
+        result: {
+          frame: final.frame,
+          fingerprint: final.fingerprint,
+          goldenFingerprint: final.goldenFingerprint,
+          changed: false
+        }
+      }
+    if (markInjected) final.state.last_injected_fingerprint = final.fingerprint
     return {
-      frame: final.frame,
-      fingerprint: final.fingerprint,
-      goldenFingerprint: final.goldenFingerprint,
-      changed: false
+      state: final.state,
+      result: {
+        frame: final.frame,
+        fingerprint: final.fingerprint,
+        goldenFingerprint: final.goldenFingerprint,
+        changed: true
+      }
     }
-  if (markInjected) final.state.last_injected_fingerprint = final.fingerprint
-  await persistWorkingSet(scope, final.state)
-  return {
-    frame: final.frame,
-    fingerprint: final.fingerprint,
-    goldenFingerprint: final.goldenFingerprint,
-    changed: true
-  }
+  })
+  return result
 }
 
 /** Render current state without advancing turns or marking touches. */
@@ -6600,40 +6893,47 @@ export async function runWorkingSetPromptCycle(input: {
   }
   const scope = wsScope(input.scope)
   if (!scope) return empty
-  const before = await loadWorkingSet(scope)
-  if (input.eventId && !wsRememberEvent(before, input.eventId)) return empty
-  const newTurn =
-    !!input.turnId &&
-    wsText(input.turnId, 128) &&
-    input.turnId !== before.active_turn_id
-  if (input.turnId && !newTurn) return empty
-  const touches = wsPromptAnchors(input.promptText, scope.projectRoot)
-  const activation = wsSpreadActivationIds(
-    before,
-    touches.map((touch) => touch.id)
-  )
-  const state = await advanceWorkingSetTurn(
-    before,
-    scope.namespace,
-    scope.sessionId,
-    scope.projectRoot,
-    touches,
-    wsExpansion
-  )
-  if (newTurn) state.active_turn_id = input.turnId!
-  const parent = wsActiveParent(scope)
-  const final = wsFinalize(state, scope, parent)
-  const changed =
-    final.fingerprint !== before.frame_fingerprint ||
-    final.state.turn_seq !== before.turn_seq
-  await persistWorkingSet(scope, final.state)
-  return {
-    frame: final.frame,
-    fingerprint: final.fingerprint,
-    goldenFingerprint: final.goldenFingerprint,
-    changed,
-    activatedIds: activation.activatedIds
-  }
+  const { result } = await updateWorkingSet<
+    Awaited<ReturnType<typeof runWorkingSetPromptCycle>>
+  >(scope, async (before) => {
+    if (input.eventId && !wsRememberEvent(before, input.eventId))
+      return { state: null, result: empty }
+    const newTurn =
+      !!input.turnId &&
+      wsText(input.turnId, 128) &&
+      input.turnId !== before.active_turn_id
+    if (input.turnId && !newTurn) return { state: null, result: empty }
+    const touches = wsPromptAnchors(input.promptText, scope.projectRoot)
+    const activation = wsSpreadActivationIds(
+      before,
+      touches.map((touch) => touch.id)
+    )
+    const state = await advanceWorkingSetTurn(
+      before,
+      scope.namespace,
+      scope.sessionId,
+      scope.projectRoot,
+      touches,
+      wsExpansion
+    )
+    if (newTurn) state.active_turn_id = input.turnId!
+    const parent = wsActiveParent(scope)
+    const final = wsFinalize(state, scope, parent)
+    const changed =
+      final.fingerprint !== before.frame_fingerprint ||
+      final.state.turn_seq !== before.turn_seq
+    return {
+      state: final.state,
+      result: {
+        frame: final.frame,
+        fingerprint: final.fingerprint,
+        goldenFingerprint: final.goldenFingerprint,
+        changed,
+        activatedIds: activation.activatedIds
+      }
+    }
+  })
+  return result
 }
 
 /** Mark deterministic file/symbol/memory touches without advancing the turn. */
@@ -6644,71 +6944,75 @@ export async function markWorkingSetTouches(
 ): Promise<void> {
   const scope = wsScope(scopeInput)
   if (!scope) return
-  const state = await loadWorkingSet(scope)
-  if (!wsRememberEvent(state, eventId)) return
-  const parent = wsActiveParent(scope)
-  for (const touch of touched) {
-    const normPath =
-      touch.path === undefined
-        ? null
-        : wsNormalizeTouchPath(touch.path, scope.projectRoot)
-    const existing =
-      state.roots.find(
-        (node) =>
-          node.id === touch.id ||
+  updateWorkingSetNow(scope, (state) => {
+    if (!wsRememberEvent(state, eventId))
+      return { state: null, result: undefined }
+    const parent = wsActiveParent(scope)
+    for (const touch of touched) {
+      const normPath =
+        touch.path === undefined
+          ? null
+          : wsNormalizeTouchPath(touch.path, scope.projectRoot)
+      const existing =
+        state.roots.find(
+          (node) =>
+            node.id === touch.id ||
+            (normPath !== null &&
+              node.kind === touch.kind &&
+              node.path === normPath &&
+              node.symbol === touch.symbol)
+        ) ??
+        state.young_gen.find(
+          (node) =>
+            node.id === touch.id ||
+            (normPath !== null &&
+              node.kind === touch.kind &&
+              node.path === normPath &&
+              node.symbol === touch.symbol)
+        )
+      if (existing) {
+        if (existing.kind !== touch.kind) continue
+        existing.last_touched_turn = state.turn_seq
+        continue
+      }
+      const stubIdx = state.evicted_stubs.findIndex(
+        (stub) =>
+          stub.id === touch.id ||
           (normPath !== null &&
-            node.kind === touch.kind &&
-            node.path === normPath &&
-            node.symbol === touch.symbol)
-      ) ??
-      state.young_gen.find(
-        (node) =>
-          node.id === touch.id ||
-          (normPath !== null &&
-            node.kind === touch.kind &&
-            node.path === normPath &&
-            node.symbol === touch.symbol)
+            stub.kind === touch.kind &&
+            stub.path === normPath)
       )
-    if (existing) {
-      if (existing.kind !== touch.kind) continue
-      existing.last_touched_turn = state.turn_seq
-      continue
-    }
-    const stubIdx = state.evicted_stubs.findIndex(
-      (stub) =>
-        stub.id === touch.id ||
-        (normPath !== null &&
-          stub.kind === touch.kind &&
-          stub.path === normPath)
-    )
-    if (stubIdx !== -1) {
-      const prior = state.evicted_stubs[stubIdx]
-      if (prior.kind !== touch.kind) continue
+      if (stubIdx !== -1) {
+        const prior = state.evicted_stubs[stubIdx]
+        if (prior.kind !== touch.kind) continue
+        const node = wsTouchNode(touch, state.turn_seq, scope.projectRoot)
+        if (!node) continue
+        node.governing_ids = [...prior.governing_ids]
+        if (prior.memory_type) node.memory_type = prior.memory_type
+        const collection =
+          IMMORTAL_KINDS.has(node.kind) || PINNED_KINDS.has(node.kind)
+            ? 'roots'
+            : 'young_gen'
+        node.byte_cost = Buffer.byteLength(
+          wsCanonicalNodeLine(node, collection)
+        )
+        state.evicted_stubs.splice(stubIdx, 1)
+        if (collection === 'roots') state.roots.push(node)
+        else state.young_gen.push(node)
+        continue
+      }
       const node = wsTouchNode(touch, state.turn_seq, scope.projectRoot)
       if (!node) continue
-      node.governing_ids = [...prior.governing_ids]
-      if (prior.memory_type) node.memory_type = prior.memory_type
-      const collection =
-        IMMORTAL_KINDS.has(node.kind) || PINNED_KINDS.has(node.kind)
-          ? 'roots'
-          : 'young_gen'
-      node.byte_cost = Buffer.byteLength(wsCanonicalNodeLine(node, collection))
-      state.evicted_stubs.splice(stubIdx, 1)
-      if (collection === 'roots') state.roots.push(node)
+      if (IMMORTAL_KINDS.has(node.kind) || PINNED_KINDS.has(node.kind))
+        state.roots.push(node)
       else state.young_gen.push(node)
-      continue
     }
-    const node = wsTouchNode(touch, state.turn_seq, scope.projectRoot)
-    if (!node) continue
-    if (IMMORTAL_KINDS.has(node.kind) || PINNED_KINDS.has(node.kind))
-      state.roots.push(node)
-    else state.young_gen.push(node)
-  }
-  const final = wsFinalize(state, scope, parent)
-  await persistWorkingSet(scope, final.state)
+    const final = wsFinalize(state, scope, parent)
+    return { state: final.state, result: undefined }
+  })
 }
 
-/** Shared tool cycle: observe touches, dehydrate text, and return one frame. */
+/** Shared tool cycle: observe touches, record the read, and return one frame. */
 export async function runWorkingSetToolCycle(input: {
   scope: WorkingSetScope
   turnId?: string
@@ -6721,21 +7025,23 @@ export async function runWorkingSetToolCycle(input: {
   advanceTurn: boolean
   subagent?: boolean
 }): Promise<{
-  replacementText: string | null
   frame: string
   fingerprint: string
   goldenFingerprint?: string
-  dehydrated: boolean
   changed: boolean
+  /** @deprecated Results are never replaced; always null. */
+  replacementText: null
+  /** @deprecated Results are never shortened; always false. */
+  dehydrated: false
 }> {
   const scope = wsScope(input.scope)
   if (!scope)
     return {
-      replacementText: null,
       frame: '',
       fingerprint: wsEmptyFingerprint(),
-      dehydrated: false,
-      changed: false
+      changed: false,
+      replacementText: null,
+      dehydrated: false
     }
   const current = await loadWorkingSet(scope)
   const beforeFingerprint = current.frame_fingerprint
@@ -6748,12 +7054,12 @@ export async function runWorkingSetToolCycle(input: {
   ) {
     const rendered = renderWorkingSetFrame(current, wsActiveParent(scope))
     return {
-      replacementText: null,
       frame: rendered.text,
       fingerprint: rendered.fingerprint,
       goldenFingerprint: rendered.goldenFingerprint,
-      dehydrated: false,
-      changed: false
+      changed: false,
+      replacementText: null,
+      dehydrated: false
     }
   }
   const args = asRecord(input.toolInput) ?? {}
@@ -6779,51 +7085,57 @@ export async function runWorkingSetToolCycle(input: {
   } else {
     await markWorkingSetTouches(scope, touched, input.eventId)
   }
-  let replacementText: string | null = null
-  let dehydrated = false
   if (
     !input.isError &&
     input.outputIsText &&
     typeof input.rawText === 'string'
   ) {
-    const result = await dehydrateRepeatedReadOutput(
+    await recordReadOutput(
       scope,
       input.rawText,
       input.toolName,
       filePath ?? null,
       []
     )
-    dehydrated = result.dehydrated
-    if (dehydrated) replacementText = result.text
   }
-  const state = await loadWorkingSet(scope)
-  const parent = wsActiveParent(scope)
-  // Tool cycles are not turns, so they leave turn_seq (the TTL clock) alone;
-  // the deferred-rule window still advances on every call.
-  if (!input.advanceTurn)
-    state.rule_window_seq =
-      state.rule_window_seq === U32_MAX ? 0 : state.rule_window_seq + 1
-  const final = wsFinalize(state, scope, parent)
-  const changed = input.advanceTurn
-    ? final.fingerprint !== beforeFingerprint &&
-      final.fingerprint !== beforeInjected
-    : final.fingerprint !== beforeInjected ||
-      final.fingerprint !== beforeFingerprint
-  // A subagent shares its parent's session file: recording the mark here
-  // would tell the main agent that its still-owed rule was already sent.
-  if (changed && !input.advanceTurn && !input.subagent) {
-    final.state.last_injected_fingerprint = final.fingerprint
-    rememberWorkingSetInjection(scope, final.fingerprint)
-  }
-  await persistWorkingSet(scope, final.state)
-  return {
-    replacementText,
-    frame: final.frame,
-    fingerprint: final.fingerprint,
-    goldenFingerprint: final.goldenFingerprint,
-    dehydrated,
-    changed
-  }
+  // Remembered only once saved: an attempt that is not saved marks nothing.
+  let remember: string | null = null
+  const { result, outcome } = updateWorkingSetNow<
+    Awaited<ReturnType<typeof runWorkingSetToolCycle>>
+  >(scope, (state) => {
+    const parent = wsActiveParent(scope)
+    // Tool cycles are not turns, so they leave turn_seq (the TTL clock) alone;
+    // the deferred-rule window still advances on every call.
+    if (!input.advanceTurn)
+      state.rule_window_seq =
+        state.rule_window_seq === U32_MAX ? 0 : state.rule_window_seq + 1
+    const final = wsFinalize(state, scope, parent)
+    const changed = input.advanceTurn
+      ? final.fingerprint !== beforeFingerprint &&
+        final.fingerprint !== beforeInjected
+      : final.fingerprint !== beforeInjected ||
+        final.fingerprint !== beforeFingerprint
+    // A subagent shares its parent's session file: recording the mark here
+    // would tell the main agent that its still-owed rule was already sent.
+    if (changed && !input.advanceTurn && !input.subagent) {
+      final.state.last_injected_fingerprint = final.fingerprint
+      remember = final.fingerprint
+    }
+    return {
+      state: final.state,
+      result: {
+        frame: final.frame,
+        fingerprint: final.fingerprint,
+        goldenFingerprint: final.goldenFingerprint,
+        changed,
+        replacementText: null,
+        dehydrated: false
+      }
+    }
+  })
+  if (outcome === 'saved' && remember !== null)
+    rememberWorkingSetInjection(scope, remember)
+  return result
 }
 
 /**
@@ -6920,7 +7232,8 @@ export async function persistInjectionMarks(
   scope: WorkingSetScope,
   golden: string,
   last: string | null,
-  fallback: WorkingSetState
+  // Unused since the marks are saved by the loader's rules; kept for callers.
+  _fallback?: WorkingSetState
 ): Promise<void> {
   const active = wsScope(scope)
   if (active === null) return
@@ -6934,48 +7247,35 @@ export async function persistInjectionMarks(
     )
     return
   }
-  // Synchronous: the write is done before this returns. A false result
-  // (lock not acquired, state dir refused, or an invalid state) leaves a
-  // sent frame unmarked, so it is named instead of silently retried: the
-  // failure mode is a duplicate resend, never a lost rule (#706 F2).
-  let ran = false
-  let validated = false
-  const persisted = mutateSessionFileLocked(
-    active.projectRoot,
-    join(active.projectRoot, '.NeuroStrata', 'active_session.json'),
-    (current) => {
-      ran = true
-      const parent = current ?? {}
-      const base = (parent.working_set ?? fallback) as WorkingSetState
-      const next = wsValidateState(
-        {
-          ...base,
-          golden_injected_fingerprint: golden,
-          ...(last === null ? {} : { last_injected_fingerprint: last })
-        },
-        active
-      )
-      if (next === null) return parent
-      validated = true
-      parent.working_set = next
-      return parent
-    },
-    WORKING_SET_MAX_ACTIVE_SESSION_BYTES
+  // A mark that is not saved leaves a sent frame unmarked, so it is named
+  // instead of silently retried: the failure mode is a duplicate resend,
+  // never a lost rule (#706 F2). A mark records a send to this session, so
+  // it only goes into this session's own working set (or a newer epoch of
+  // it); one that belongs to another session, or does not validate, is left
+  // as it is.
+  const { outcome } = updateWorkingSetNow(
+    active,
+    (state, _heldScope, _own, relation) => ({
+      state:
+        relation === 'other'
+          ? null
+          : {
+              ...state,
+              golden_injected_fingerprint: golden,
+              ...(last === null ? {} : { last_injected_fingerprint: last })
+            },
+      result: undefined
+    })
   )
-  if (!ran)
+  if (outcome === 'unavailable')
     warnSessionFile(
       `persistInjectionMarks:unavailable:${active.projectRoot}`,
       'Golden Rule injection marks could not be persisted because the session state could not be locked/read; the rules may be sent again.'
     )
-  else if (!validated)
+  else if (outcome === 'invalid')
     warnSessionFile(
       `persistInjectionMarks:invalid:${active.projectRoot}`,
       'Golden Rule injection marks were rejected by working-set validation; the rules may be sent again.'
-    )
-  else if (!persisted)
-    warnSessionFile(
-      `persistInjectionMarks:${active.projectRoot}`,
-      'Golden Rule injection marks were not persisted; the rules may be sent again.'
     )
 }
 
@@ -7444,10 +7744,7 @@ const SESSIONLESS_PENDING_KEY: unique symbol = Symbol('sessionless')
 type PendingSessionKey = string | typeof SESSIONLESS_PENDING_KEY
 /** Insertion order of each session's pending keys: per-insert cost is
  *  O(evicted), never a rescan of the whole pool. */
-const pendingPrefetchKeysBySession = new Map<
-  PendingSessionKey,
-  Set<string>
->()
+const pendingPrefetchKeysBySession = new Map<PendingSessionKey, Set<string>>()
 /** Bound like its neighbours: a dropped confirm must not grow it forever. */
 const PENDING_PREFETCH_MAX = 64
 /** Aggregate ceiling: a process that lives through many session IDs must
@@ -7478,9 +7775,7 @@ function deletePendingPrefetch(key: string): void {
   const entry = pendingPrefetchDeliveries.get(key)
   if (entry === undefined) return
   pendingPrefetchDeliveries.delete(key)
-  const keys = pendingPrefetchKeysBySession.get(
-    pendingSessionId(entry.session)
-  )
+  const keys = pendingPrefetchKeysBySession.get(pendingSessionId(entry.session))
   if (keys === undefined) return
   keys.delete(key)
   if (keys.size === 0)
@@ -8997,17 +9292,23 @@ export function wsRecallMemoryIds(block: string): string[] {
   return [...new Set(ids)].slice(0, 8)
 }
 
-async function dehydrateWorkingSetRecall(
+export async function dehydrateWorkingSetRecall(
   scope: WorkingSetScope,
   block: string
 ): Promise<string> {
   if (!block) return block
   try {
-    const state = await loadWorkingSet(scope)
-    const result = wsRecallStub(state, block, wsRecallMemoryIds(block))
-    if (!result.changed) return block
-    await persistWorkingSet(scope, sweepWorkingSet(state))
-    return result.text
+    const active = wsScope(scope)
+    if (active === null) return block
+    const { result } = updateWorkingSetNow(active, (state) => {
+      const stub = wsRecallStub(state, block, wsRecallMemoryIds(block))
+      if (!stub.changed) return { state: null, result: block }
+      return {
+        state: stub.stateChanged ? sweepWorkingSet(state) : null,
+        result: stub.text
+      }
+    })
+    return result
   } catch {
     return block
   }
@@ -9815,10 +10116,9 @@ const executeAfterHandler = async (
     event?.isError === true ||
     targetRec?.isError === true ||
     asRecord(event?.result).isError === true
-  let replacementText: string | null = null
   if (scope) {
     try {
-      const cycle = await runWorkingSetToolCycle({
+      await runWorkingSetToolCycle({
         scope,
         turnId: asString(
           event?.turnID ?? event?.turn_id ?? meta?.turnID ?? meta?.turn_id
@@ -9831,7 +10131,6 @@ const executeAfterHandler = async (
         isError,
         advanceTurn: true
       })
-      replacementText = cycle.replacementText
     } catch {
       // Working-set collection is advisory and must not block tool execution.
     }
@@ -9918,16 +10217,14 @@ const executeAfterHandler = async (
 
   const legacyPrefix = pendingBlock ? `${pendingBlock}\n\n` : ''
   const newSuffix = suffixParts.slice(pendingBlock ? 1 : 0).join('\n\n')
-  const outputText = replacementText ?? rawText
-  const combined = outputText
-    ? `${legacyPrefix}${outputText}${newSuffix ? '\n\n' + newSuffix : ''}`
+  const combined = rawText
+    ? `${legacyPrefix}${rawText}${newSuffix ? '\n\n' + newSuffix : ''}`
     : `${legacyPrefix}${newSuffix}`
 
   // Only mutate the event when there is actually something to prepend or
   // append; otherwise leave event.result.content / output / content untouched
   // (preserving the tool's original output, including V2 content arrays).
-  const hasAnything =
-    !!pendingBlock || newSuffix !== '' || replacementText !== null
+  const hasAnything = !!pendingBlock || newSuffix !== ''
   if (hasAnything && event && typeof event === 'object') {
     // OpenCode V2: mutate event.result.content in-place (and result.output).
     // Content stays a list of parts unless the host sent a string: OpenCode
