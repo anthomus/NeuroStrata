@@ -22639,7 +22639,11 @@ exit 0
             let id = create_task(&store, "MyProj", "the work", 2).await;
             claim_from(&store, &id, "ses_a", root.path()).await;
             let before = stored_task(&store, &id).await;
-            assert!(before["worktree"].is_string());
+            for key in ["assignee", "session_id", "branch", "worktree"] {
+                let set = before[key].as_str().is_some_and(|v| !v.is_empty());
+                assert!(set, "{status}: {key} is set before: {before}");
+            }
+            assert!(claim::scope_of(Some(&before)).is_some(), "{before}");
             let reply = update_with(
                 &store,
                 &id,
@@ -22742,6 +22746,41 @@ exit 0
         assert_eq!(task["assignee"], "agent-a", "{task}");
     }
 
+    /// A release that also names an assignee ends the claim and then records
+    /// the assignee, as any status change does: an assignment is not a claim.
+    #[tokio::test]
+    async fn a_release_with_an_assignee_ends_the_claim_and_records_the_assignee() {
+        let store = store_with_namespace("MyProj").await;
+        for status in ["open", "blocked"] {
+            let id = create_task(&store, "MyProj", "the work", 2).await;
+            claim_as(&store, &id, "ses_a").await;
+            let reply = update_with(
+                &store,
+                &id,
+                json!({ "session_id": "ses_a", "status": status, "note": "hand over",
+                        "assignee": "agent-b" }),
+            )
+            .await;
+            assert!(!reply.starts_with("ERROR"), "{reply}");
+            let task = stored_task(&store, &id).await;
+            assert_eq!(task["status"], status, "{task}");
+            assert_eq!(task["claim"]["ended"]["reason"], "released", "{task}");
+            assert_eq!(task["assignee"], "agent-b", "{status}: {task}");
+            assert!(task.get("session_id").is_none(), "{status}: {task}");
+            assert!(claim::is_unheld(Some(&task)), "{status}: {task}");
+            // Any session may take it next.
+            let reply = update_with(
+                &store,
+                &id,
+                json!({ "session_id": "ses_b", "status": "in_progress", "note": "go on" }),
+            )
+            .await;
+            assert!(!reply.starts_with("ERROR"), "{status}: {reply}");
+            let task = stored_task(&store, &id).await;
+            assert_eq!(task["claim"]["holder"]["session_id"], "ses_b", "{task}");
+        }
+    }
+
     /// Blocking an open task, over the claim records a row may carry: a claim
     /// not yet ended is released, one already ended keeps its record, and
     /// afterwards no session holds the task.
@@ -22749,12 +22788,46 @@ exit 0
     async fn blocking_an_open_task_leaves_no_claim_whatever_the_row_recorded() {
         let store = store_with_namespace("MyProj").await;
         let ended_at = "2026-01-01T00:00:00Z";
-        for (shape, reason, assignee) in [
-            ("session id only", "released", None),
-            ("stale claim", "released", None),
-            ("ended claim, assigned since", "released", Some("agent-b")),
-            ("blocked before", "released", None),
-            ("finished and reopened", "completed", Some("agent-ses_a")),
+        // Each shape with what its row says before the block: the holder
+        // session and assignee fields (the model's hasSession and hasAssignee
+        // come from these, through `is_unheld` and a non-empty assignee).
+        for (shape, reason, assignee, session_before, assignee_before) in [
+            (
+                "session id only",
+                "released",
+                None,
+                Some("ses_a"),
+                Some("agent-a"),
+            ),
+            (
+                "stale claim",
+                "released",
+                None,
+                Some("ses_a"),
+                Some("agent-ses_a"),
+            ),
+            (
+                "ended claim, assigned since",
+                "released",
+                Some("agent-b"),
+                None,
+                Some("agent-b"),
+            ),
+            (
+                "ended claim, session id kept",
+                "released",
+                None,
+                Some("ses_a"),
+                None,
+            ),
+            ("blocked before", "released", None, None, None),
+            (
+                "finished and reopened",
+                "completed",
+                Some("agent-ses_a"),
+                Some("ses_a"),
+                Some("agent-ses_a"),
+            ),
         ] {
             let id = create_task(&store, "MyProj", shape, 2).await;
             let step =
@@ -22784,6 +22857,12 @@ exit 0
                     update_with(&store, &id, step("open")).await;
                     update_with(&store, &id, json!({ "assignee": "agent-b" })).await;
                 }
+                // Only the ended claim says the row is unheld: the old session
+                // field still names its holder.
+                "ended claim, session id kept" => {
+                    update_with(&store, &id, step("open")).await;
+                    edit_task(&store, &id, |t| t["session_id"] = json!("ses_a")).await;
+                }
                 "blocked before" => {
                     update_with(&store, &id, step("blocked")).await;
                     update_with(&store, &id, step("open")).await;
@@ -22807,6 +22886,20 @@ exit 0
                 already_ended,
                 "{shape}: {before}"
             );
+            assert_eq!(
+                before["session_id"].as_str(),
+                session_before,
+                "{shape}: {before}"
+            );
+            assert_eq!(
+                before["assignee"].as_str(),
+                assignee_before,
+                "{shape}: {before}"
+            );
+            if already_ended && session_before.is_some() {
+                // The ended claim alone makes the row unheld.
+                assert!(!before["claim"]["ended"].is_null(), "{shape}: {before}");
+            }
             if shape == "stale claim" {
                 let view = claim::view_of(Some(&before), chrono::Utc::now().timestamp());
                 assert_eq!(view["live"], false, "{view}");
@@ -22876,9 +22969,12 @@ exit 0
         let id = create_task(&store, "MyProj", "the work", 2).await;
         claim_from(&store, &id, "ses_a", root.path()).await;
         let (_, payload) = store.get("MyProj", &id).await.unwrap().unwrap();
-        for key in ["assignee", "session_id", "worktree"] {
-            assert!(payload.metadata["task"][key].is_string(), "{key} is set");
+        let before = payload.metadata["task"].clone();
+        for key in ["assignee", "session_id", "branch", "worktree"] {
+            let set = before[key].as_str().is_some_and(|v| !v.is_empty());
+            assert!(set, "{key} is set before: {before}");
         }
+        assert!(claim::scope_of(Some(&before)).is_some(), "{before}");
         let (_, _, staged) =
             stage_task_transition_at(&id, &payload, "blocked", "waits", "op", "", 1).unwrap();
         let task = &staged.metadata["task"];
@@ -22886,6 +22982,12 @@ exit 0
         for key in ["assignee", "session_id", "branch", "worktree"] {
             assert!(task.get(key).is_none(), "{key} stays: {task}");
         }
+        // The ended claim still says where the work was done.
+        assert_eq!(
+            claim::scope_of(Some(task)),
+            claim::scope_of(Some(&before)),
+            "{task}"
+        );
     }
 
     #[tokio::test]
