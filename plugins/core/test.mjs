@@ -9633,6 +9633,22 @@ describe('working-set GC decision and strict state', () => {
     }
   })
 
+  it('persistWorkingSet keeps reads recorded meanwhile in the stored state', async () => {
+    const root = canonicalTempDir('ns-core-ws-persist-reads-')
+    try {
+      const scope = wsScope(root)
+      wsParent(root, wsState(scope))
+      const older = await loadWorkingSet(scope)
+      await recordReadOutput(scope, 'text', 'read', 'src/a.ts', [])
+      await persistWorkingSet(scope, { ...older, turn_seq: 2 })
+      const state = await loadWorkingSet(scope)
+      assert.equal(state.turn_seq, 2)
+      assert.equal(state.tool_output_digests.length, 1)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
   it('persistWorkingSet contends on the session-file lock', async () => {
     const root = canonicalTempDir('ns-core-ws-lock-')
     try {
@@ -10546,9 +10562,6 @@ describe('working-set GC cycles, sweep, and rendering', () => {
 })
 
 describe('every working-set writer follows the loader and keeps parallel changes', () => {
-  // Enough calls that, without the lock, the two processes collide; few
-  // enough that both sides' files fit in the 32 pinned roots.
-  const RACE_CALLS = 14
   /** Each writer, as source text a child process can run as well. */
   const WRITERS = {
     'turn boundary':
@@ -10599,60 +10612,68 @@ describe('every working-set writer follows the loader and keeps parallel changes
   }
 
   for (const [name, source] of Object.entries(WRITERS)) {
-    it(`${name}: a parallel process's touched files survive`, async () => {
-      const root = canonicalTempDir('ns-core-ws-writer-race-')
-      try {
-        const scope = wsScope(root)
-        wsParent(root, seeded(scope))
-        const script = join(root, 'writer.mjs')
-        const go = join(root, 'go')
-        writeFileSync(
-          script,
-          [
-            `import * as m from ${JSON.stringify(DIST)}`,
-            "import { existsSync, writeFileSync } from 'node:fs'",
-            'const [side, go] = process.argv.slice(2)',
-            'const scope = JSON.parse(process.env.NS_SCOPE)',
-            'writeFileSync(`${go}-${side}`, "")',
-            'while (!existsSync(go)) await new Promise((r) => setTimeout(r, 1))',
-            `for (let i = 0; i < ${RACE_CALLS}; i++) {`,
-            "  if (side === 'b')",
-            '    await m.markWorkingSetTouches(scope, [{ id: `file:src/b-${i}.ts`, kind: "file", path: `src/b-${i}.ts` }])',
-            `  else await ${source}`,
-            '}'
-          ].join('\n')
-        )
-        const writers = ['a', 'b'].map(
-          (side) =>
-            new Promise((done, fail) => {
-              const child = spawn(process.execPath, [script, side, go], {
-                env: { ...process.env, NS_SCOPE: JSON.stringify(scope) },
-                stdio: ['ignore', 'ignore', 'pipe']
-              })
-              let stderr = ''
-              child.stderr.on('data', (chunk) => (stderr += chunk))
-              child.on('error', fail)
-              child.on('close', (code) =>
-                code === 0 ? done() : fail(new Error(`${side}: ${stderr}`))
-              )
+    // Read records and injection marks were already saved in one locked
+    // step before this change. A recall block did not lose this race on
+    // the old code either, so these three have no race test.
+    if (!['read record', 'injection marks', 'recall block'].includes(name))
+      it(`${name}: a change saved while it waits for the lock survives`, async () => {
+        const root = canonicalTempDir('ns-core-ws-writer-race-')
+        try {
+          const scope = wsScope(root)
+          wsParent(root, seeded(scope))
+          const path = join(root, '.NeuroStrata', 'active_session.json')
+          const script = join(root, 'writer.mjs')
+          const ready = join(root, 'ready')
+          writeFileSync(
+            script,
+            [
+              `import * as m from ${JSON.stringify(DIST)}`,
+              "import { writeFileSync } from 'node:fs'",
+              'const scope = JSON.parse(process.env.NS_SCOPE)',
+              'const i = 0',
+              `writeFileSync(${JSON.stringify(ready)}, '')`,
+              `await ${source}`
+            ].join('\n')
+          )
+          // Hold the session file lock, as another writer would, so the
+          // writer has to wait for it after it started.
+          writeFileSync(`${path}.lock`, JSON.stringify({ pid: process.pid }))
+          const writer = new Promise((done, fail) => {
+            const child = spawn(process.execPath, [script], {
+              env: { ...process.env, NS_SCOPE: JSON.stringify(scope) },
+              stdio: ['ignore', 'ignore', 'pipe']
             })
-        )
-        while (!existsSync(`${go}-a`) || !existsSync(`${go}-b`))
-          await Promise.race([
-            new Promise((r) => setTimeout(r, 1)),
-            Promise.all(writers)
-          ])
-        writeFileSync(go, '')
-        await Promise.all(writers)
-        const kept = ids(stored(root))
-        for (let i = 0; i < RACE_CALLS; i++)
-          assert.ok(kept.includes(`file:src/b-${i}.ts`), `b-${i}: ${kept}`)
-        // The writer's own change was saved too.
-        assert.ok(EFFECTS[name](stored(root)), `${name} left no change`)
-      } finally {
-        rmSync(root, { recursive: true, force: true })
-      }
-    })
+            let stderr = ''
+            child.stderr.on('data', (chunk) => (stderr += chunk))
+            child.on('error', fail)
+            child.on('close', (code) =>
+              code === 0 ? done() : fail(new Error(stderr))
+            )
+          })
+          while (!existsSync(ready))
+            await Promise.race([new Promise((r) => setTimeout(r, 5)), writer])
+          // The writer has loaded and now waits for the lock (it times out
+          // after 2.5 s). The other writer saves its change, then lets go.
+          await new Promise((r) => setTimeout(r, 400))
+          const file = JSON.parse(readFileSync(path, 'utf8'))
+          const changed = seeded(scope)
+          // Young nodes are stored in their canonical order, larger first.
+          changed.young_gen.unshift(wsNode('mem:other-writer', 'memory'))
+          file.working_set = changed
+          writeFileSync(path, JSON.stringify(file))
+          assert.ok(
+            ids(await loadWorkingSet(scope)).includes('mem:other-writer'),
+            'the other writer saved a valid state'
+          )
+          rmSync(`${path}.lock`, { force: true })
+          await writer
+          const after = stored(root)
+          assert.ok(ids(after).includes('mem:other-writer'), ids(after).join())
+          assert.ok(EFFECTS[name](after), `${name} left no change`)
+        } finally {
+          rmSync(root, { recursive: true, force: true })
+        }
+      })
 
     it(`${name}: another session's working set gives way to a clean one`, async () => {
       const root = canonicalTempDir('ns-core-ws-writer-other-')

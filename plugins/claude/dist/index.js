@@ -3551,10 +3551,10 @@ export async function loadWorkingSet(scopeInput) {
  * session must be able to start over it. Every reader and writer uses this.
  */
 function wsHeldState(raw, active) {
-    const clean = { state: wsBlankState(active), scope: active };
+    const clean = { state: wsBlankState(active), scope: active, own: false };
     const exact = wsValidateState(raw, active);
     if (exact !== null)
-        return { state: exact, scope: active };
+        return { state: exact, scope: active, own: true };
     const persisted = wsRecord(raw);
     if (!persisted ||
         persisted.project_id !== active.projectId ||
@@ -3573,14 +3573,25 @@ function wsHeldState(raw, active) {
     adopted.frame_fingerprint = wsEmptyFingerprint();
     adopted.last_injected_fingerprint = wsEmptyFingerprint();
     adopted.golden_injected_fingerprint = wsEmptyFingerprint();
-    return { state: adopted, scope: adoptedScope };
+    return { state: adopted, scope: adoptedScope, own: false };
 }
 /** Save `stateInput` as the working set of its session, best effort. */
 export async function persistWorkingSet(scopeInput, stateInput) {
     const scope = wsScope(scopeInput);
     if (scope === null)
         return;
-    updateWorkingSetNow(scope, () => ({ state: stateInput, result: undefined }));
+    // Reads recorded meanwhile in this session's own stored state are kept,
+    // as before: a caller's older copy must not erase them.
+    updateWorkingSetNow(scope, (held, _heldScope, own) => ({
+        state: own
+            ? {
+                ...stateInput,
+                tool_output_stubs: held.tool_output_stubs,
+                tool_output_digests: held.tool_output_digests
+            }
+            : stateInput,
+        result: undefined
+    }));
 }
 /**
  * The stored working set by the loader's rules, plus its text as stored, so
@@ -3588,7 +3599,10 @@ export async function persistWorkingSet(scopeInput, stateInput) {
  */
 function wsHeldFromParent(parent, scope) {
     if (parent === null || !Object.hasOwn(parent, 'working_set'))
-        return { stored: undefined, held: { state: wsBlankState(scope), scope } };
+        return {
+            stored: undefined,
+            held: { state: wsBlankState(scope), scope, own: false }
+        };
     return {
         stored: JSON.stringify(parent.working_set),
         held: wsHeldState(parent.working_set, scope)
@@ -3613,7 +3627,7 @@ function updateWorkingSetNow(scope, apply) {
         ran = true;
         const parent = current ?? {};
         const { held } = wsHeldFromParent(parent, scope);
-        const out = apply(held.state, held.scope);
+        const out = apply(held.state, held.scope, held.own);
         result = out.result;
         if (out.state === null) {
             outcome = 'nothing';
@@ -3632,7 +3646,7 @@ function updateWorkingSetNow(scope, apply) {
     if (!ran) {
         const loaded = wsReadParent(scope);
         const { held } = wsHeldFromParent(loaded.status === 'valid' ? loaded.parent : null, scope);
-        result = apply(held.state, held.scope).result;
+        result = apply(held.state, held.scope, held.own).result;
     }
     // A failed write after the lock was taken is not a save.
     if (outcome === 'saved' && !wrote)
