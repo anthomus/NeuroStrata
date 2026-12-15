@@ -1855,6 +1855,7 @@ pub async fn commit_scenario(
 
     let mut writes: Vec<crate::rdf::action::StagedMemoryWrite> = Vec::new();
     let mut committed_retirements = Vec::new();
+    let mut task_deltas = Vec::new();
     for rid in &scenario.staged_retirements {
         if scenario.staged_upserts.contains_key(rid) {
             continue;
@@ -1865,12 +1866,14 @@ pub async fn commit_scenario(
             .map_err(|e| format!("failed to read row '{rid}' during scenario commit: {e}"))?
         {
             if is_active_payload(&live_payload, now_ts) {
+                let before_payload = live_payload.clone();
                 if !live_payload.metadata.is_object() {
                     live_payload.metadata = serde_json::json!({});
                 }
                 if let Some(meta) = live_payload.metadata.as_object_mut() {
                     meta.insert("valid_to".to_string(), serde_json::json!(now_ts));
                 }
+                task_deltas.extend(task_delta(rid, before_payload, &live_payload));
                 writes.push(crate::rdf::action::StagedMemoryWrite {
                     id: rid.clone(),
                     vector: vec,
@@ -1882,31 +1885,15 @@ pub async fn commit_scenario(
     }
 
     let mut committed_upserts = Vec::new();
-    let mut task_deltas = Vec::new();
     let mut refresh_ontology_needed = false;
     for (uid, payload) in &scenario.staged_upserts {
-        if payload.memory_type == "task" {
-            let live = store
-                .get(namespace, uid)
-                .await
-                .map_err(|e| format!("failed to read row '{uid}' during scenario commit: {e}"))?;
-            // A new row had no claim before.
-            if let Some((_, before_payload)) = live {
-                let status = |p: &MemoryPayload| {
-                    let status = p.metadata.get("task").and_then(|t| t.get("status"));
-                    status
-                        .and_then(|s| s.as_str())
-                        .unwrap_or("open")
-                        .to_string()
-                };
-                task_deltas.push(crate::rdf::action::TaskDelta {
-                    task_id: uid.clone(),
-                    before_status: status(&before_payload),
-                    after_status: status(payload),
-                    before_payload,
-                    after_payload: payload.clone(),
-                });
-            }
+        let live = store
+            .get(namespace, uid)
+            .await
+            .map_err(|e| format!("failed to read row '{uid}' during scenario commit: {e}"))?;
+        // A new row had no claim before.
+        if let Some((_, before_payload)) = live {
+            task_deltas.extend(task_delta(uid, before_payload, payload));
         }
         if matches!(
             payload.memory_type.as_str(),
@@ -2002,6 +1989,33 @@ pub async fn commit_scenario(
         committed_retirements,
         committed_edges,
         task_deltas,
+    })
+}
+
+/// A scenario's change to a task row, for the claims it ends or gives back:
+/// a task that is retired, or replaced by another kind of row, lets go of its
+/// tree as in `neurostrata_task_update`. `None` when neither row is a task.
+fn task_delta(
+    task_id: &str,
+    before_payload: MemoryPayload,
+    after_payload: &MemoryPayload,
+) -> Option<crate::rdf::action::TaskDelta> {
+    if before_payload.memory_type != "task" && after_payload.memory_type != "task" {
+        return None;
+    }
+    let status = |p: &MemoryPayload| {
+        let status = p.metadata.get("task").and_then(|t| t.get("status"));
+        status
+            .and_then(|s| s.as_str())
+            .unwrap_or("open")
+            .to_string()
+    };
+    Some(crate::rdf::action::TaskDelta {
+        task_id: task_id.to_string(),
+        before_status: status(&before_payload),
+        after_status: status(after_payload),
+        before_payload,
+        after_payload: after_payload.clone(),
     })
 }
 

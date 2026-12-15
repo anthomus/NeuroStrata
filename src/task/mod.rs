@@ -7949,7 +7949,12 @@ pub(crate) async fn settle_action_claims(
     deltas: &[crate::rdf::action::TaskDelta],
     now: i64,
 ) -> Option<TreeRelease> {
-    let holder = |p: &MemoryPayload| claim::holding_session(p.metadata.get("task"));
+    // A retired row holds nothing, as in the push gate: retiring a held task
+    // lets go of it.
+    let holder = |p: &MemoryPayload| {
+        claim::holding_session(p.metadata.get("task"))
+            .filter(|_| !gate::is_retired(&p.metadata, now))
+    };
     // One action can move a task twice: only the first and last state count.
     let mut moved: Vec<(&str, Option<String>, Option<String>)> = Vec::new();
     for delta in deltas {

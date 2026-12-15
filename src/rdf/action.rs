@@ -9698,11 +9698,22 @@ mod tests {
             id: &str,
             session: &str,
         ) -> serde_json::Value {
+            let stage = json!({ "action": "apply_action", "scenario_id": "scen", "slug": slug,
+                                "params": { "task_id": id } });
+            commit_staged(store, stage, session).await
+        }
+
+        /// Creates a scenario, runs the `stage` step in it and commits it, all
+        /// from `session`.
+        async fn commit_staged(
+            store: &Arc<dyn VectorStore>,
+            stage: serde_json::Value,
+            session: &str,
+        ) -> serde_json::Value {
             let mut reply = json!(null);
             for step in [
                 json!({ "action": "create", "scenario_id": "scen", "title": "scen" }),
-                json!({ "action": "apply_action", "scenario_id": "scen", "slug": slug,
-                        "params": { "task_id": id } }),
+                stage,
                 json!({ "action": "commit", "scenario_id": "scen" }),
             ] {
                 let mut args = step;
@@ -9738,6 +9749,23 @@ mod tests {
                 assert_eq!(task["status"], "open", "{task}");
                 assert_eq!(task["claim"]["ended"]["reason"], "released", "{task}");
             }
+            claim(&store, "claims-x", "ses_a").await;
+        }
+
+        #[tokio::test]
+        async fn a_scenario_that_retires_a_task_releases_its_tree() {
+            let (_tmp, store) = seeded().await;
+            claim(&store, "claims-a", "ses_a").await;
+            claim(&store, "claims-a-sub", "ses_a").await;
+            let stage = json!({ "action": "stage_memory", "scenario_id": "scen",
+                                "memory_id": "fact-r", "memory_type": "fact",
+                                "content": "the work is not needed",
+                                "retire_id": "claims-a" });
+            let reply = commit_staged(&store, stage, "ses_a").await;
+            assert_eq!(reply["released_with"], json!(["claims-a-sub"]), "{reply}");
+            let task = stored(&store, "claims-a-sub").await;
+            assert_eq!(task["status"], "open", "{task}");
+            assert_eq!(task["claim"]["ended"]["reason"], "released", "{task}");
             claim(&store, "claims-x", "ses_a").await;
         }
 
