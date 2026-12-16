@@ -345,6 +345,12 @@ impl Default for DeliveredLedger {
 }
 
 impl DeliveredLedger {
+    /// The same for every clone of this ledger and different for any other.
+    #[cfg(test)]
+    pub(crate) fn test_id(&self) -> usize {
+        Arc::as_ptr(&self.inner) as usize
+    }
+
     pub fn new(max_sessions: usize) -> Self {
         Self::with_timing(
             max_sessions,
