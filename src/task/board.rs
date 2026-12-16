@@ -71,6 +71,7 @@ pub(crate) struct Card {
     /// Not set on a subtask: its card lists what is done without the time.
     pub(crate) done_at: Option<i64>,
     pub(crate) upstream: Option<Upstream>,
+    pub(crate) labels: Vec<String>,
     /// Every subtask at any depth, in one list.
     pub(crate) subtasks: Vec<Card>,
 }
@@ -317,6 +318,7 @@ impl<'a> Tasks<'a> {
                 _ => None,
             },
             upstream: upstream_of(row),
+            labels: labels_of(row),
             subtasks: Vec::new(),
         }
     }
@@ -499,7 +501,19 @@ fn details(card: &Card) -> Vec<Detail<'_>> {
     if let Some(upstream) = &card.upstream {
         details.extend(upstream_details(upstream));
     }
+    if !card.labels.is_empty() {
+        let labels = card.labels.iter().map(String::as_str).collect();
+        details.push(Detail::Names("labels", labels));
+    }
     details
+}
+
+fn labels_of(row: &SearchResult) -> Vec<String> {
+    let Some(labels) = task_of(row).and_then(|t| t.get("labels")?.as_array()) else {
+        return Vec::new();
+    };
+    let labels = labels.iter().filter_map(|l| l.as_str()).map(clean);
+    labels.filter(|l| !l.is_empty()).collect()
 }
 
 fn upstream_details(upstream: &Upstream) -> Vec<Detail<'_>> {
@@ -1491,6 +1505,19 @@ DONE, LAST 7 DAYS (3)
             assert!(page.contains("PR #34"), "{page}");
             assert!(!page.contains(&secret), "{page}");
         }
+    }
+
+    #[test]
+    fn the_board_shows_labels() {
+        let labels = json!(["rc20b", "upstream-pr", "", 7, "<b>"]);
+        let task = with_task(row("A", &[], &[], "open", None), "labels", labels);
+        let [html, text] = both(&board(&[task]));
+        let names = "<span class=\"names\">labels: rc20b; upstream-pr; &lt;b&gt;</span>";
+        assert!(html.contains(names), "{html}");
+        assert!(text.contains("labels: rc20b; upstream-pr; <b>"), "{text}");
+
+        let [html, text] = both(&board(&[row("B", &[], &[], "open", None)]));
+        assert!(!html.contains("labels:") && !text.contains("labels:"));
     }
 
     #[test]
