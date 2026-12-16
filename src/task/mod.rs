@@ -9726,6 +9726,10 @@ pub async fn handle_task_update(
         Ok(v) => v,
         Err(e) => return e,
     };
+    let remove_labels = match string_list(&args, "remove_labels") {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
     let blocked_by = match string_list(&args, "blocked_by") {
         Ok(v) => v,
         Err(e) => return e,
@@ -9755,10 +9759,11 @@ pub async fn handle_task_update(
         && priority.is_none()
         && assignee.is_none()
         && add_labels.is_empty()
+        && remove_labels.is_empty()
         && !has_blocked_by
         && wanted_parent.is_none()
     {
-        return "ERROR: nothing to update: pass at least one of title, status, note, priority, assignee, add_labels, blocked_by, parent_id.".to_string();
+        return "ERROR: nothing to update: pass at least one of title, status, note, priority, assignee, add_labels, remove_labels, blocked_by, parent_id.".to_string();
     }
 
     // Every field this call can write is judged before the row is loaded or
@@ -9904,6 +9909,7 @@ pub async fn handle_task_update(
         || priority.is_some()
         || assignee.is_some()
         || !add_labels.is_empty()
+        || !remove_labels.is_empty()
         || has_blocked_by
         || wanted_parent.is_some();
     if status_change || non_status_change {
@@ -10265,7 +10271,7 @@ pub async fn handle_task_update(
         if let Some(a) = &assignee {
             claim::set_assignee(obj, a);
         }
-        if !add_labels.is_empty() {
+        if !add_labels.is_empty() || !remove_labels.is_empty() {
             let mut labels: Vec<Value> = obj
                 .get("labels")
                 .and_then(|l| l.as_array())
@@ -10276,6 +10282,11 @@ pub async fn handle_task_update(
                     labels.push(json!(label));
                 }
             }
+            // Removed after the adds; a label the task lacks is not an error.
+            labels.retain(|v| {
+                !v.as_str()
+                    .is_some_and(|l| remove_labels.iter().any(|r| r == l))
+            });
             obj.insert("labels".to_string(), Value::Array(labels));
         }
         if has_blocked_by {
@@ -10625,6 +10636,10 @@ pub async fn handle_task_list(args: Value, store: Arc<dyn VectorStore>) -> Strin
         },
     };
     let assignee_filter = arg_str(&args, "assignee").map(|s| s.to_string());
+    let label_filter = match string_list(&args, "labels") {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
     let include_done = args
         .get("include_done")
         .and_then(|v| v.as_bool())
@@ -10672,6 +10687,20 @@ pub async fn handle_task_list(args: Value, store: Arc<dyn VectorStore>) -> Strin
     if let Some(who) = &assignee_filter {
         tasks.retain(|m| {
             claim::legacy_view_of(m.payload.metadata.get("task")).assignee == Some(who.as_str())
+        });
+    }
+    if !label_filter.is_empty() {
+        // A task carrying every label named.
+        tasks.retain(|m| {
+            let labels = m
+                .payload
+                .metadata
+                .get("task")
+                .and_then(|t| t.get("labels"))
+                .and_then(Value::as_array);
+            label_filter.iter().all(|want| {
+                labels.is_some_and(|ls| ls.iter().any(|l| l.as_str() == Some(want.as_str())))
+            })
         });
     }
     if !include_retired {
@@ -19010,6 +19039,101 @@ exit 0
             json!(["MyProj::parent-1"]),
             "the edge must name the row that exists, not the caller's spelling"
         );
+    }
+
+    async fn labeled_task(store: &Arc<dyn VectorStore>, title: &str, labels: Value) -> String {
+        let args =
+            json!({ "namespace": "MyProj", "title": title, "priority": 2, "labels": labels });
+        let reply = handle_task_create(args, emb(), store.clone()).await;
+        let parsed: Value = serde_json::from_str(&reply)
+            .unwrap_or_else(|e| panic!("create failed: {} -- {}", reply, e));
+        parsed["id"].as_str().expect("id").to_string()
+    }
+
+    async fn labels_of(store: &Arc<dyn VectorStore>, id: &str) -> Value {
+        let (_, payload) = store.get("MyProj", id).await.unwrap().unwrap();
+        payload.metadata["task"]["labels"].clone()
+    }
+
+    /// One update adds and removes labels: the adds land first, then the
+    /// removals, and removing a label the task lacks is not an error.
+    #[tokio::test]
+    async fn task_update_adds_then_removes_labels_in_one_call() {
+        let store = store_with_namespace("MyProj").await;
+        let id = labeled_task(&store, "the work", json!(["upstream", "keep"])).await;
+        let reply = handle_task_update(
+            json!({ "namespace": "MyProj", "id": id,
+                    "add_labels": ["review", "temp"],
+                    "remove_labels": ["upstream", "temp"] }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        assert!(!reply.starts_with("ERROR"), "{reply}");
+        assert_eq!(labels_of(&store, &id).await, json!(["keep", "review"]));
+
+        let reply = handle_task_update(
+            json!({ "namespace": "MyProj", "id": id, "remove_labels": ["never-there"] }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        assert!(!reply.starts_with("ERROR"), "{reply}");
+        assert_eq!(labels_of(&store, &id).await, json!(["keep", "review"]));
+
+        let reply = handle_task_update(
+            json!({ "namespace": "MyProj", "id": id, "remove_labels": "keep" }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        assert!(
+            reply.contains("'remove_labels' must be an array of strings"),
+            "{reply}"
+        );
+    }
+
+    /// task_list's `labels` filter keeps only tasks carrying every label
+    /// named. Before the fix the argument was not read at all and every task
+    /// came back.
+    #[tokio::test]
+    async fn task_list_filters_by_labels() {
+        let store = store_with_namespace("MyProj").await;
+        let up = labeled_task(&store, "upstream work", json!(["upstream"])).await;
+        let both = labeled_task(&store, "upstream review", json!(["upstream", "review"])).await;
+        let _other = labeled_task(&store, "local work", json!(["local"])).await;
+        let _bare = create_task(&store, "no labels", 2).await;
+        let ids = |reply: String| -> Vec<String> {
+            let list: Value = serde_json::from_str(&reply).expect("json reply");
+            let mut ids: Vec<String> = list["tasks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|t| t["id"].as_str().unwrap().to_string())
+                .collect();
+            ids.sort();
+            ids
+        };
+        let mut want = vec![up.clone(), both.clone()];
+        want.sort();
+        let listed = ids(handle_task_list(
+            json!({ "namespace": "MyProj", "labels": ["upstream"], "include_prompt_injection": false }),
+            store.clone(),
+        )
+        .await);
+        assert_eq!(listed, want);
+        let listed = ids(handle_task_list(
+            json!({ "namespace": "MyProj", "labels": ["upstream", "review"], "include_prompt_injection": false }),
+            store.clone(),
+        )
+        .await);
+        assert_eq!(listed, vec![both.clone()]);
+        let all = ids(handle_task_list(
+            json!({ "namespace": "MyProj", "include_prompt_injection": false }),
+            store.clone(),
+        )
+        .await);
+        assert_eq!(all.len(), 4, "{all:?}");
     }
 
     #[tokio::test]
