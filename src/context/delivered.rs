@@ -835,11 +835,23 @@ mod tests {
         for start in [EpochStart::Startup, EpochStart::Clear, EpochStart::Compact] {
             for reports in ["admin", "alice"] {
                 let l = DeliveredLedger::new(8);
+                // Every principal starts before any key is seeded, so no
+                // setup start can empty a scope the assertions then read.
                 for who in ["admin", "alice", "bob"] {
                     l.begin_session_epoch(&of(who, None), EpochStart::Startup);
+                }
+                for who in ["admin", "alice", "bob"] {
                     for agent in [None, Some("a1")] {
                         l.begin_epoch(&of(who, agent), EpochStart::Resume);
                         l.mark_delivered(&of(who, agent), &keys("m1#a"));
+                    }
+                }
+                for who in ["admin", "alice", "bob"] {
+                    for agent in [None, Some("a1")] {
+                        assert!(
+                            l.is_delivered(&of(who, agent), "m1#a"),
+                            "{who} {agent:?} seeded"
+                        );
                     }
                 }
                 l.begin_session_epoch(&of(reports, None), start);

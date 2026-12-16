@@ -86,16 +86,18 @@ Rules:
 6. `scope: None` is stateless: `show` is the first `limit` rows, `omitted` and
    `keys` are empty. The ledger is never read or written.
 7. The helper does not write to the ledger. The caller marks the shown keys
-   only after it has built the reply, using `ledger.mark_delivered(scope,
-   &plan.keys)`. This keeps planning testable and prevents a later reply
-   construction failure from consuming a delivery.
+   only after it has built the reply, using `ledger.record(scope,
+   Some(epoch), request, pending, &plan.keys)` with the epoch leased when
+   the reply began, so a reply that went stale records nothing. This keeps
+   planning testable and prevents a later reply construction failure from
+   consuming a delivery. `mark_delivered` is a test-only shorthand.
 
 ### 3.2 Snapshot wiring (`src/server.rs`)
 
 - Add a new entry point `get_snapshot_with_delivery(arguments, store,
   delivered)` that takes the daemon's `DeliveredLedger`. Keep
-  `handle_get_snapshot(arguments, store)` as a stateless compatibility wrapper
-  that delegates with a fresh default ledger and no scope. The dispatcher
+  `handle_get_snapshot(arguments, store)`, now test-only, as a stateless
+  wrapper that delegates with a fresh default ledger and no scope. The dispatcher
   (`src/server.rs:1772`) passes `state.delivered` to the new entry point; the
   ~20 existing direct tests keep calling the wrapper unchanged.
 - Add optional `agent_id` to the `neurostrata_get_snapshot` input schema, with

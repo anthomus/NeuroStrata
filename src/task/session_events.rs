@@ -142,11 +142,15 @@ impl SessionEvent {
 /// Starts the session's file-touch recall epoch over when the report says
 /// its context was emptied: a start after `startup`, `clear` or `compact`,
 /// or a compaction. Everything delivered before is then sent again. A
-/// `resume` start, a start without a reason (a new session id has nothing
-/// delivered yet) and an end keep it. Every start or compaction also marks
-/// the session as reported, so claims, creates and a `task_get` may leave
-/// out what it holds, until an end report. Applied before the report's folder is checked: it empties the
-/// session's set and never marks a memory as delivered.
+/// `resume` start and a start without a reason (a new session id has nothing
+/// delivered yet) keep it. An end keeps the delivered set but advances the
+/// epoch, so a reply planned before it records nothing, and stops file-touch
+/// suppression until the next start, resume, `/clear` or compaction report;
+/// it reaches the scopes [`DeliveredLedger::end_session`] names. Every start
+/// or compaction also marks the session as reported, so claims, creates and a
+/// `task_get` may leave out what it holds, until an end report. Applied
+/// before the report's folder is checked: it empties the session's set and
+/// never marks a memory as delivered.
 /// `namespace` is the report's namespace as the store resolves it, the
 /// form a file touch keys its session by.
 pub fn begin_recall_epoch(
@@ -1327,7 +1331,7 @@ mod tests {
 
     /// A start after startup, clear or compact, and a compaction, begin a
     /// new recall epoch for the session; resume, a start without a reason
-    /// and an end keep it.
+    /// and an end keep its delivered set.
     #[test]
     fn a_report_that_empties_the_context_begins_a_new_recall_epoch() {
         use crate::context::delivered::{DeliveredLedger, EpochStart, SessionScope};
