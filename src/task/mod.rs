@@ -580,33 +580,12 @@ fn first_sentence(content: &str) -> String {
     }
 }
 
-/// Byte budget for the session-start memory sections: the handoff note and
-/// the Golden Rules block. Whole rules are kept while they fit; the rest fall
-/// back to their first sentence, so the block never ends mid-sentence. The
-/// subagent block ([`SUBAGENT_PROMPT_TARGET_CHARS`]) has no such limit: this
-/// session can fetch the rest, a blank subagent has only the block.
+/// Byte budget for the session-start Golden Rules block. Whole rules are
+/// kept while they fit; the rest fall back to their first sentence, so the
+/// block never ends mid-sentence. The subagent block
+/// ([`SUBAGENT_PROMPT_TARGET_CHARS`]) has no such limit: this session can
+/// fetch the rest, a blank subagent has only the block.
 pub const SESSION_START_SECTION_MAX_BYTES: usize = 4096;
-
-/// The handoff note is the context an agent needs first, but it shares the
-/// section budget with the rules: a quarter of it is plenty for a note.
-pub const SESSION_START_HANDOFF_MAX_BYTES: usize = SESSION_START_SECTION_MAX_BYTES / 4;
-
-/// Cut `text` to at most `max_bytes`, on a character boundary ("..." marks a
-/// cut). The budget is bytes because the frame it feeds is measured in bytes,
-/// but a cut that split a multi-byte character would corrupt the frame.
-fn truncate_bytes(text: &str, max_bytes: usize) -> String {
-    if text.len() <= max_bytes {
-        return text.to_string();
-    }
-    if max_bytes <= 3 {
-        return String::new();
-    }
-    let mut end = max_bytes - 3;
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}...", &text[..end])
-}
 
 /// The note a claim's own move records when nobody supplied one.
 const CLAIM_NOTE: &str = "claim";
@@ -683,6 +662,7 @@ fn is_link_note(note: &str) -> bool {
 
 /// The latest note a person or agent wrote on a task's history: where a
 /// Breath or handoff note lands. The daemon's own notes are skipped.
+#[cfg(test)]
 pub fn latest_task_note(payload: &MemoryPayload) -> Option<String> {
     payload
         .metadata
@@ -750,19 +730,12 @@ fn golden_rules_dropped_notice(dropped: usize) -> String {
     format!("(+{dropped} more Golden Rules: call neurostrata_get_snapshot)")
 }
 
-/// The named session-start sections within one byte budget: `handoff_note`
-/// first, then `golden_rules` (whole rules while they fit, the rest by first
-/// sentence). This is the `active_session.json` pair a plugin injects.
-pub fn session_start_sections(
-    handoff_note: Option<&str>,
-    golden_rules: &[SearchResult],
-) -> (Option<String>, Vec<String>) {
-    let handoff = handoff_note
-        .map(|note| note.replace('\n', " "))
-        .map(|note| truncate_bytes(&note, SESSION_START_HANDOFF_MAX_BYTES))
-        .filter(|note| !note.is_empty());
-    let used = handoff.as_ref().map(|note| note.len() + 1).unwrap_or(0);
-    let budget = SESSION_START_SECTION_MAX_BYTES.saturating_sub(used);
+/// The session file's `golden_rules` section within its byte budget: whole
+/// rules while they fit, the rest by first sentence. A session sees its
+/// handoff only in the daemon's start reply (`handoffs`), so the file carries
+/// none.
+pub fn session_start_golden_rules(golden_rules: &[SearchResult]) -> Vec<String> {
+    let budget = SESSION_START_SECTION_MAX_BYTES;
     // J-13: reserve room for a possible dropped notice so it is never silently lost.
     let reserve = if golden_rules.is_empty() {
         0
@@ -778,7 +751,7 @@ pub fn session_start_sections(
         // The notice is part of the same budget: make room by shedding the
         // last packed lines, counting them as dropped rather than pretending
         // they were delivered.
-        let mut used = used + golden.iter().map(|line| line.len() + 1).sum::<usize>();
+        let mut used = golden.iter().map(|line| line.len() + 1).sum::<usize>();
         loop {
             let notice = golden_rules_dropped_notice(dropped);
             if used + notice.len() + 1 <= SESSION_START_SECTION_MAX_BYTES {
@@ -794,7 +767,7 @@ pub fn session_start_sections(
             }
         }
     }
-    (handoff, golden)
+    golden
 }
 
 #[cfg(test)]
@@ -816,16 +789,6 @@ mod session_start_section_tests {
             },
             evidence: None,
         }
-    }
-
-    #[test]
-    fn truncate_bytes_stays_on_a_char_boundary() {
-        // "é" is two bytes: a 5-byte budget keeps one whole char plus the
-        // ellipsis; a 4-byte budget cannot keep one, so it keeps none.
-        assert_eq!(truncate_bytes("ééé", 5), "é...");
-        assert_eq!(truncate_bytes("ééé", 4), "...");
-        assert_eq!(truncate_bytes("short", 100), "short");
-        assert_eq!(truncate_bytes("anything", 3), "");
     }
 
     #[test]
@@ -888,27 +851,21 @@ mod session_start_section_tests {
     }
 
     #[test]
-    fn session_start_sections_names_the_handoff_note_first() {
-        let note = "handoff: finish the packer";
+    fn session_start_golden_rules_renders_each_rule() {
         let rules = [rule("a", "a rule")];
-        let (handoff, golden) = session_start_sections(Some(note), &rules);
-        assert_eq!(handoff.as_deref(), Some(note));
-        assert_eq!(golden, vec!["[rule] a: a rule"]);
+        assert_eq!(session_start_golden_rules(&rules), vec!["[rule] a: a rule"]);
     }
 
     #[test]
-    fn session_start_sections_shares_one_byte_budget() {
-        let note = "n".repeat(SESSION_START_HANDOFF_MAX_BYTES * 2);
+    fn session_start_golden_rules_stay_within_the_byte_budget() {
         let rules: Vec<SearchResult> = (0..40)
             .map(|i| rule(&format!("r{i}"), &"word ".repeat(200)))
             .collect();
-        let (handoff, golden) = session_start_sections(Some(&note), &rules);
-        let handoff = handoff.expect("handoff note");
-        assert!(handoff.len() <= SESSION_START_HANDOFF_MAX_BYTES);
-        let used: usize = handoff.len() + 1 + golden.iter().map(|g| g.len() + 1).sum::<usize>();
+        let golden = session_start_golden_rules(&rules);
+        let used: usize = golden.iter().map(|g| g.len() + 1).sum::<usize>();
         assert!(
             used <= SESSION_START_SECTION_MAX_BYTES,
-            "sections within one budget: {used}"
+            "the section stays within its budget: {used}"
         );
         assert!(
             golden
@@ -2013,21 +1970,6 @@ fn natural_cmp_id(a: &str, b: &str) -> std::cmp::Ordering {
         }
     }
     ab.len().cmp(&bb.len()).then_with(|| a.cmp(b))
-}
-
-/// [`collect_golden_rules`] for a caller that must not take a failed read for
-/// "no rules": the first failed read's error.
-async fn try_collect_golden_rules(
-    store: &Arc<dyn VectorStore>,
-    namespace: &str,
-) -> anyhow::Result<Vec<SearchResult>> {
-    let global_rows = store.list("global", None, None).await?;
-    let proj_rows = if namespace == "global" {
-        Vec::new()
-    } else {
-        store.list_pinned(namespace).await?
-    };
-    Ok(golden_rules_among(global_rows, proj_rows))
 }
 
 /// The Golden Rules among the global rows and a project namespace's rows,
@@ -3322,7 +3264,6 @@ fn persist_session_file_classified(
     }
     put_session_claims(&mut active, claims);
 
-    let mut handoff = None;
     if let Some((tid, payload)) = active_task {
         let task_obj = payload.metadata.get("task");
         let incoming_ts = task_obj
@@ -3348,15 +3289,6 @@ fn persist_session_file_classified(
             (incoming_ts, existing_ts),
             (Some(incoming), Some(existing)) if incoming < existing
         );
-        // The handoff belongs to the task the top level names.
-        handoff = if demotes_newer {
-            active
-                .get("handoff_note")
-                .and_then(Value::as_str)
-                .map(String::from)
-        } else {
-            latest_task_note(payload)
-        };
         if !demotes_newer {
             active.insert("task_id".to_string(), json!(tid));
             let status = task_obj
@@ -3408,18 +3340,14 @@ fn persist_session_file_classified(
         active.insert("updated_at".to_string(), json!(machine::timestamp_millis()));
     }
 
-    // Named sections within one byte budget: the handoff note first, then the
-    // Golden Rules, whole rules while they fit and the rest by first sentence.
-    let (handoff_note, golden_strings) = session_start_sections(handoff.as_deref(), golden_rules);
-    match handoff_note {
-        Some(note) => {
-            active.insert("handoff_note".to_string(), json!(note));
-        }
-        None => {
-            active.remove("handoff_note");
-        }
-    }
-    active.insert("golden_rules".to_string(), json!(golden_strings));
+    // The Golden Rules within their byte budget. The file carries no handoff:
+    // it is one file per folder, and a session sees only its own task's
+    // handoff, in the daemon's start reply. An older daemon's copy goes.
+    active.remove("handoff_note");
+    active.insert(
+        "golden_rules".to_string(),
+        json!(session_start_golden_rules(golden_rules)),
+    );
 
     // Daemon-issued attestation: binds this session file to namespace/session/root
     // so a planted file cannot authorize End/Compact (#746). It carries an
@@ -5085,57 +5013,6 @@ pub(crate) async fn refresh_active_session_file(
         unverified,
     )
     .await;
-}
-
-/// After a note is saved on `task`: refresh each session file whose top level
-/// names it, so the next session start shows that note. A file that names
-/// another task, or an earlier holder of this one, is left as it is.
-async fn refresh_handoff_after_note(
-    store: &Arc<dyn VectorStore>,
-    namespace: &str,
-    task: &Task,
-    roots: &[std::path::PathBuf],
-) {
-    let registry_root = registry_project_root(store, namespace).await;
-    let homes = session_home_dirs();
-    let mut seen = HashSet::new();
-    let roots: Vec<&std::path::PathBuf> = roots
-        .iter()
-        .chain(registry_root.as_ref())
-        .filter(|root| seen.insert(root.join(".NeuroStrata")))
-        .filter(|root| {
-            session_root_denied(root, namespace, registry_root.as_deref(), &homes).is_none()
-                && session_root_authorized(root, namespace, registry_root.as_deref(), true)
-        })
-        .filter(|root| {
-            session_file_task_id(root).is_some_and(|(named, session)| {
-                named == task.id && file_names_current_claim(session.as_deref(), task)
-            })
-        })
-        .collect();
-    if roots.is_empty() {
-        return;
-    }
-    // The file's rules are replaced with these, so a failed read must not
-    // pass for an empty list. The note is saved on the task either way, and
-    // the next claim or snapshot here writes it to the file.
-    let golden = match try_collect_golden_rules(store, namespace).await {
-        Ok(golden) => golden,
-        Err(err) => {
-            tracing::warn!(
-                operation = "refresh_handoff_after_note",
-                task_id = %task.id,
-                error = %err,
-                "could not read the Golden Rules; leaving the session file as it is"
-            );
-            return;
-        }
-    };
-    for root in roots {
-        // Not passed as `claimed`: the refresh re-reads under the lock which
-        // task the file names, so a claim that landed meanwhile keeps its place.
-        refresh_active_session_file(store, root, namespace, &golden, None, None).await;
-    }
 }
 
 /// Classification of per-session claim entries against the store.
@@ -10482,8 +10359,6 @@ pub async fn handle_task_update(
                 .await;
             }
         }
-    } else if note.is_some() && task.status() == Status::InProgress {
-        refresh_handoff_after_note(&store, &namespace, &task, &session_roots).await;
     }
     drop(claim_guard);
     let tree_release = match &released_from {
@@ -26292,183 +26167,46 @@ exit 0
         assert!(file.get("task_id").is_none(), "{file}");
     }
 
-    async fn note_on(store: &Arc<dyn VectorStore>, id: &str, session: &str, note: &str) -> String {
-        let args = json!({ "namespace": "MyProj", "id": id, "session_id": session, "note": note });
-        let reply = handle_task_update(args, emb(), store.clone()).await;
-        assert!(reply.contains("\"appended\""), "note failed: {reply}");
-        reply
-    }
-
-    /// A claim writes its own history note, which must not hide the note the
-    /// last holder left for the next one.
+    /// The session file is one per folder, so it carries no handoff: a
+    /// session sees its own task's handoff only in the daemon's start reply.
+    /// A note saved on the claimed task does not reach the file, and the copy
+    /// an older daemon wrote is dropped on the next write. Before the rollback
+    /// the file held the latest note on whichever task it named, and every
+    /// session in the folder was shown it on every turn.
     #[tokio::test]
-    async fn session_handoff_survives_a_claim_after_a_real_note() {
+    async fn the_session_file_carries_no_handoff_note() {
         let _env_guard = crate::daemon::project_root_env_test_lock();
         let store = store_with_namespace("MyProj").await;
         let root = git_checkout();
-        let id = create_task(&store, "MyProj", "the work", 2).await;
-        note_on(&store, &id, "s1", "Next: run the parser tests").await;
-
-        claim_from(&store, &id, "s1", root.path()).await;
-        let file = stored_session(root.path());
-        assert_eq!(
-            file["handoff_note"],
-            json!("Next: run the parser tests"),
-            "{file}"
-        );
-
-        // A stale takeover adds a release and a claim entry of its own.
-        age_claim(&store, &id).await;
-        claim_from(&store, &id, "s2", root.path()).await;
-        let file = stored_session(root.path());
-        assert_eq!(file["session_id"], json!("s2"), "{file}");
-        assert_eq!(
-            file["handoff_note"],
-            json!("Next: run the parser tests"),
-            "{file}"
-        );
-    }
-
-    #[tokio::test]
-    async fn session_handoff_is_absent_when_a_task_has_only_automatic_notes() {
-        let _env_guard = crate::daemon::project_root_env_test_lock();
-        let store = store_with_namespace("MyProj").await;
-        let root = git_checkout();
+        let dir = root.path().join(".NeuroStrata");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("active_session.json"),
+            json!({ "namespace": "MyProj", "handoff_note": "an old folder-wide note" }).to_string(),
+        )
+        .unwrap();
         let id = create_task(&store, "MyProj", "the work", 2).await;
         claim_from(&store, &id, "s1", root.path()).await;
-        let renamed = handle_task_update(
-            json!({ "namespace": "MyProj", "id": id, "session_id": "s1", "title": "the real work" }),
+        let file = stored_session(root.path());
+        assert_eq!(file["task_id"], json!(id), "{file}");
+        assert!(file.get("handoff_note").is_none(), "{file}");
+
+        let reply = handle_task_update(
+            json!({ "namespace": "MyProj", "id": id, "session_id": "s1",
+                    "note": "Next: write the parser" }),
             emb(),
             store.clone(),
         )
         .await;
-        assert!(renamed.contains("renamed: '"), "{renamed}");
-        age_claim(&store, &id).await;
-        claim_from(&store, &id, "s2", root.path()).await;
-
-        let (_, payload) = store.get("MyProj", &id).await.unwrap().unwrap();
-        let history = payload.metadata["task"]["history"].as_array().unwrap();
-        assert_eq!(
-            history.len(),
-            4,
-            "claim, rename, release, claim: {history:?}"
-        );
+        assert!(reply.contains("\"appended\""), "note failed: {reply}");
+        claim_from(&store, &id, "s1", root.path()).await;
         let file = stored_session(root.path());
-        assert_eq!(file["task_id"], json!(id), "{file}");
         assert!(file.get("handoff_note").is_none(), "{file}");
-    }
-
-    /// The session-start hook reads the file without asking the daemon, so a
-    /// note saved on the active task must reach it at once. Notes are open to
-    /// every session, so another session's note counts too.
-    #[tokio::test]
-    async fn session_handoff_follows_an_update_note_on_the_active_task() {
-        let _env_guard = crate::daemon::project_root_env_test_lock();
-        let store = store_with_namespace("MyProj").await;
-        let root = git_checkout();
-        let id = create_task(&store, "MyProj", "the work", 2).await;
-        claim_from(&store, &id, "s1", root.path()).await;
-
-        note_on(&store, &id, "s1", "Next: write the parser").await;
-        let file = stored_session(root.path());
-        assert_eq!(
-            file["handoff_note"],
-            json!("Next: write the parser"),
-            "{file}"
-        );
-        assert_eq!(file["task_id"], json!(id), "{file}");
         assert!(
-            file["golden_rules"].is_array(),
-            "the rest of the file stays: {file}"
+            !file.to_string().contains("Next: write the parser"),
+            "no copy of the note anywhere in the file: {file}"
         );
-
-        note_on(&store, &id, "s9", "Parser spec moved to docs").await;
-        let file = stored_session(root.path());
-        assert_eq!(
-            file["handoff_note"],
-            json!("Parser spec moved to docs"),
-            "{file}"
-        );
-        assert_eq!(file["session_id"], json!("s1"), "{file}");
-    }
-
-    /// A failed rule read while a note is saved must not look like a project
-    /// without rules: the next session start would show none.
-    #[tokio::test]
-    async fn session_handoff_refresh_keeps_the_rules_when_they_cannot_be_read() {
-        let _env_guard = crate::daemon::project_root_env_test_lock();
-        let store = store_with_namespace("MyProj").await;
-        let rule = "Run the parser tests before a push.";
-        let payload = MemoryPayload {
-            content: rule.to_string(),
-            user_id: "kenton".to_string(),
-            memory_type: "rule".to_string(),
-            agent_name: None,
-            location: String::new(),
-            location_lines: String::new(),
-            metadata: json!({ "pinned": true }),
-        };
-        let vector = StubEmbedder.embed(rule).await.unwrap();
-        let rule_id = uuid::Uuid::new_v4().to_string();
-        store
-            .upsert("MyProj", &rule_id, vector, payload)
-            .await
-            .expect("seed the pinned rule");
-        let root = git_checkout();
-        let id = create_task(&store, "MyProj", "the work", 2).await;
-        claim_from(&store, &id, "s1", root.path()).await;
-        let before = stored_session(root.path());
-        assert!(
-            before["golden_rules"].to_string().contains(rule),
-            "{before}"
-        );
-
-        let mut faulty = FaultStore::new(store.clone());
-        faulty.fail_list = true;
-        let faulty: Arc<dyn VectorStore> = Arc::new(faulty);
-        note_on(&faulty, &id, "s1", "Next: write the parser").await;
-        let file = stored_session(root.path());
-        assert_eq!(file["golden_rules"], before["golden_rules"], "{file}");
-
-        // The note is on the task, so the next refresh shows it.
-        claim_from(&store, &id, "s1", root.path()).await;
-        let file = stored_session(root.path());
-        assert_eq!(
-            file["handoff_note"],
-            json!("Next: write the parser"),
-            "{file}"
-        );
-        assert_eq!(file["golden_rules"], before["golden_rules"], "{file}");
-    }
-
-    /// Two sessions share one folder: the file's handoff is the one of the
-    /// task its top level names, whatever the other session does.
-    #[tokio::test]
-    async fn session_handoff_of_another_sessions_task_is_not_overwritten() {
-        let _env_guard = crate::daemon::project_root_env_test_lock();
-        let store = store_with_namespace("MyProj").await;
-        let root = git_checkout();
-        let t1 = create_task(&store, "MyProj", "first session's work", 2).await;
-        let t2 = create_task(&store, "MyProj", "second session's work", 2).await;
-        claim_from(&store, &t1, "s1", root.path()).await;
-        claim_from(&store, &t2, "s2", root.path()).await;
-        note_on(&store, &t2, "s2", "second: next step").await;
-
-        note_on(&store, &t1, "s1", "first: next step").await;
-        let file = stored_session(root.path());
-        assert_eq!(file["task_id"], json!(t2), "{file}");
-        assert_eq!(file["session_id"], json!("s2"), "{file}");
-        assert_eq!(file["handoff_note"], json!("second: next step"), "{file}");
-
-        // A repeat claim of a task older than the named one keeps it too.
-        edit_task(&store, &t1, |t| {
-            t["updated_at"] = json!("2020-01-01T00:00:00Z")
-        })
-        .await;
-        claim_from(&store, &t1, "s1", root.path()).await;
-        let file = stored_session(root.path());
-        assert_eq!(file["task_id"], json!(t2), "{file}");
-        assert_eq!(file["handoff_note"], json!("second: next step"), "{file}");
+        assert!(file["golden_rules"].is_array(), "{file}");
     }
 
     /// Blocking a task removes its session's entry, as it clears the
@@ -26760,8 +26498,15 @@ exit 0
     }
 
     #[test]
-    fn persist_session_file_removes_stale_handoff_note_when_active_task_has_none() {
+    fn persist_session_file_writes_no_handoff_note_and_drops_an_old_one() {
         let root = git_checkout();
+        let dir = root.path().join(".NeuroStrata");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("active_session.json"),
+            json!({ "namespace": "MyProj", "handoff_note": "an old folder-wide note" }).to_string(),
+        )
+        .unwrap();
         let task_with_note = MemoryPayload {
             content: "first task".to_string(),
             user_id: "kenton".to_string(),
@@ -26775,7 +26520,7 @@ exit 0
                     "session_id": "ses_1",
                     "updated_at": "2026-06-01T00:00:00Z",
                     "history": [
-                        { "status": "in_progress", "note": "previous task handoff" }
+                        { "status": "in_progress", "note": "the task's handoff" }
                     ]
                 }
             }),
@@ -26790,120 +26535,12 @@ exit 0
             &std::collections::HashSet::new(),
             &session_home_dirs(),
         );
-        let after_first = stored_session(root.path());
-        assert_eq!(
-            after_first.get("handoff_note"),
-            Some(&json!("previous task handoff")),
-            "the first active task's note is persisted to active_session.json"
-        );
-
-        let task_without_note = MemoryPayload {
-            content: "second task".to_string(),
-            user_id: "kenton".to_string(),
-            memory_type: "task".to_string(),
-            agent_name: None,
-            location: String::new(),
-            location_lines: String::new(),
-            metadata: json!({
-                "task": {
-                    "status": "in_progress",
-                    "session_id": "ses_1",
-                    "updated_at": "2026-06-02T00:00:00Z",
-                    "history": [
-                        { "status": "in_progress" }
-                    ]
-                }
-            }),
-        };
-        persist_session_file_dropping_stale(
-            root.path(),
-            "MyProj",
-            &[],
-            Some(("MyProj-t2", &task_without_note)),
-            &[],
-            None,
-            &std::collections::HashSet::new(),
-            &session_home_dirs(),
-        );
-        let after_second = stored_session(root.path());
-        assert_eq!(
-            after_second.get("handoff_note"),
-            None,
-            "a previous task's handoff_note must be removed when the new active task has no note"
-        );
-    }
-
-    // #634: whitespace-only trailing note must also drop the stale persisted handoff.
-    #[test]
-    fn persist_session_file_removes_stale_handoff_note_when_latest_note_is_whitespace_only() {
-        let root = git_checkout();
-        let task_with_note = MemoryPayload {
-            content: "first task".to_string(),
-            user_id: "kenton".to_string(),
-            memory_type: "task".to_string(),
-            agent_name: None,
-            location: String::new(),
-            location_lines: String::new(),
-            metadata: json!({
-                "task": {
-                    "status": "in_progress",
-                    "session_id": "ses_1",
-                    "updated_at": "2026-06-01T00:00:00Z",
-                    "history": [
-                        { "status": "in_progress", "note": "previous task handoff" }
-                    ]
-                }
-            }),
-        };
-        persist_session_file_dropping_stale(
-            root.path(),
-            "MyProj",
-            &[],
-            Some(("MyProj-t1", &task_with_note)),
-            &[],
-            None,
-            &std::collections::HashSet::new(),
-            &session_home_dirs(),
-        );
-        assert_eq!(
-            stored_session(root.path()).get("handoff_note"),
-            Some(&json!("previous task handoff"))
-        );
-
-        let task_whitespace_note = MemoryPayload {
-            content: "second task".to_string(),
-            user_id: "kenton".to_string(),
-            memory_type: "task".to_string(),
-            agent_name: None,
-            location: String::new(),
-            location_lines: String::new(),
-            metadata: json!({
-                "task": {
-                    "status": "in_progress",
-                    "session_id": "ses_1",
-                    "updated_at": "2026-06-02T00:00:00Z",
-                    "history": [
-                        { "status": "open" },
-                        { "status": "in_progress", "note": "   \t\n  " }
-                    ]
-                }
-            }),
-        };
-        persist_session_file_dropping_stale(
-            root.path(),
-            "MyProj",
-            &[],
-            Some(("MyProj-t2", &task_whitespace_note)),
-            &[],
-            None,
-            &std::collections::HashSet::new(),
-            &session_home_dirs(),
-        );
-        let after_second = stored_session(root.path());
-        assert_eq!(
-            after_second.get("handoff_note"),
-            None,
-            "whitespace-only latest note must not keep a stale handoff_note"
+        let stored = stored_session(root.path());
+        assert_eq!(stored["task_id"], json!("MyProj-t1"), "{stored}");
+        assert!(stored.get("handoff_note").is_none(), "{stored}");
+        assert!(
+            !stored.to_string().contains("the task's handoff"),
+            "{stored}"
         );
     }
 
