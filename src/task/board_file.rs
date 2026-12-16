@@ -1069,7 +1069,10 @@ mod tests {
         // The folder proves that a session report is about this project.
         let repo = root.path().join("repo");
         std::fs::create_dir_all(repo.join(".NeuroStrata")).unwrap();
-        let marker = json!({ "namespace": NS }).to_string();
+        // A whole marker: one without its version is unreadable, and an
+        // unreadable marker refuses the folder.
+        let marker = crate::root_marker::RootConfig::new(NS);
+        let marker = serde_json::to_string(&marker).unwrap();
         std::fs::write(repo.join(".NeuroStrata/config.json"), marker).unwrap();
         let git = std::process::Command::new("git")
             .args(["init", "-q"])
