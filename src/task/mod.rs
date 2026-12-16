@@ -19102,7 +19102,7 @@ exit 0
         let up = labeled_task(&store, "upstream work", json!(["upstream"])).await;
         let both = labeled_task(&store, "upstream review", json!(["upstream", "review"])).await;
         let _other = labeled_task(&store, "local work", json!(["local"])).await;
-        let _bare = create_task(&store, "no labels", 2).await;
+        let _bare = create_task(&store, "MyProj", "no labels", 2).await;
         let ids = |reply: String| -> Vec<String> {
             let list: Value = serde_json::from_str(&reply).expect("json reply");
             let mut ids: Vec<String> = list["tasks"]
