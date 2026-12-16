@@ -5460,6 +5460,27 @@ function wsGoldenProjection(node: WorkingSetNode, summary: string): string {
   return `  - ${wsEscapeFrameToken(node.id)} | ${wsEscapeFrameToken(summary)}\n`
 }
 
+/** Truncate escaped text without cutting a `%XX` escape or a UTF-8 char. */
+function wsTruncateEscapedToken(text: string, maxBytes: number): string {
+  let out = wsTruncateUtf8(text, maxBytes)
+  const lastPercent = out.lastIndexOf('%')
+  if (lastPercent !== -1 && out.length - lastPercent < 3)
+    out = out.slice(0, lastPercent)
+  return out
+}
+
+/** The handoff note the session file carries, as the first context line. */
+function wsHandoffLine(activeSession: Record<string, unknown>): string {
+  const note = wsNormalizedText(
+    asString(activeSession.handoff_note) ?? ''
+  ).trim()
+  if (note === '') return ''
+  // J-9: escape frame tokens like other frame lines, and cap the escaped
+  // form: escaping expands a token up to 3x, so truncating first would not
+  // bound the emitted line.
+  return `[NeuroStrata Handoff] ${wsTruncateEscapedToken(wsEscapeFrameToken(note), WORKING_SET_SUMMARY_MAX_BYTES)}\n`
+}
+
 /** Render one bounded, marker-safe frame; state nodes are never demoted here. */
 export function renderWorkingSetFrame(
   state: WorkingSetState,
@@ -5473,6 +5494,7 @@ export function renderWorkingSetFrame(
 } {
   const close = `${WORKING_SET_FRAME_CLOSE}\n`
   const header = `${WORKING_SET_FRAME_OPEN} Namespace: ${wsHeaderValue(activeSession.namespace ?? state.namespace, 128)} | Active Task: ${wsHeaderValue(activeSession.task_id ?? activeSession.active_task_id, 128)} [${wsHeaderValue(activeSession.status, 32)}] | Epoch: ${state.epoch} | Turn: ${state.turn_seq}\n`
+  const handoff = wsHandoffLine(activeSession)
   const goldenHeading = '[NeuroStrata Golden Rules — ALWAYS ENFORCED]\n'
   const workingHeading = '[NeuroStrata Working Set]\n'
   const roots = [...state.roots].sort((a, b) =>
@@ -5511,7 +5533,7 @@ export function renderWorkingSetFrame(
       .map((node) => ({ node, line: wsRenderNodeLine(node, 'roots') }))
   ]
   const baseBytes = Buffer.byteLength(
-    header + goldenHeading + workingHeading + close
+    header + handoff + goldenHeading + workingHeading + close
   )
   const goldenLines: string[] = []
   // What the sent-mark fingerprint is taken over: the stable id plus the
@@ -5693,7 +5715,7 @@ export function renderWorkingSetFrame(
     }
   }
   const assemble = (golden: string): string =>
-    header + golden + workingHeading + workingLines.join('') + close
+    header + handoff + golden + workingHeading + workingLines.join('') + close
   const fullGolden = goldenHeading + goldenLines.join('')
   let fullText = assemble(fullGolden)
   let goldenFingerprint = wsSha(goldenMarkLines.join(''))
@@ -5701,7 +5723,7 @@ export function renderWorkingSetFrame(
   if (Buffer.byteLength(fullText) > WORKING_SET_MAX_FRAME_BYTES) {
     // Oversize fallback: the frame carries no rules at all.
     const fallback = (golden: string): string =>
-      `${WORKING_SET_FRAME_OPEN}\n${golden}${workingHeading}${close}`
+      `${WORKING_SET_FRAME_OPEN}\n${handoff}${golden}${workingHeading}${close}`
     fullText = fallback(goldenHeading)
     goldenFingerprint = wsSha('')
     text = options?.omitGoldenRules ? fallback('') : fullText
@@ -5797,6 +5819,9 @@ export function renderWorkingSetDeltaFrame(
   const parent = wsRecord(activeSession) ?? {}
   const close = `${WORKING_SET_FRAME_CLOSE}\n`
   const header = `${WORKING_SET_FRAME_OPEN} Namespace: ${wsHeaderValue(parent.namespace ?? state.namespace, 128)} | Active Task: ${wsHeaderValue(parent.task_id ?? parent.active_task_id, 128)} [${wsHeaderValue(parent.status, 32)}] | Epoch: ${state.epoch} | Turn: ${state.turn_seq}\n`
+  // The handoff goes here, not in tier 0: it has its own size limit, so it
+  // takes room from the roots and stubs below, never from the Golden Rules.
+  const handoff = wsHandoffLine(parent)
   const tier0Bytes = renderWorkingSetTier0Prefix(state, activeSession).usedBytes
   const maxAllowed = Math.max(0, WORKING_SET_MAX_FRAME_BYTES - tier0Bytes)
   const budget = Math.min(
@@ -5814,7 +5839,7 @@ export function renderWorkingSetDeltaFrame(
         )
       )
   const baseBytes =
-    Buffer.byteLength(header + workingHeading + close) +
+    Buffer.byteLength(header + handoff + workingHeading + close) +
     (options?.omitImmortalRules ? 0 : Buffer.byteLength(goldenHeading)) +
     goldenLines.reduce((sum, line) => sum + Buffer.byteLength(line), 0)
   const candidates: string[] = [
@@ -5845,6 +5870,7 @@ export function renderWorkingSetDeltaFrame(
   }
   let text =
     header +
+    handoff +
     (options?.omitImmortalRules ? '' : goldenHeading) +
     goldenLines.join('') +
     workingHeading +
