@@ -6512,6 +6512,9 @@ fn leave_out_delivered(
             all_held.push(v);
         }
     }
+    // Golden rules the session holds were left out before this, while the
+    // context was built: they are held back too.
+    sent.held = all_held.len();
     if !all_held.is_empty() {
         context["already_delivered"] = Value::Array(all_held);
         context["already_delivered_note"] = json!(ALREADY_DELIVERED_NOTE);
