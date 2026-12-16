@@ -37845,7 +37845,7 @@ exit 0
         let scope = SessionScope::new("probe", "s1", None);
         ledger.begin_session_epoch(&scope, EpochStart::Startup);
         let keys = leave_out_delivered(&mut first, false, &ledger, &scope);
-        ledger.record(&scope, Some(ledger.epoch(&scope)), Some("r1"), false, &keys);
+        ledger.record(&scope, Some(ledger.epoch(&scope)), Some("r1"), false, &keys.keys);
 
         // The decorated shown rules must be recognized as held (key matches).
         let (second, _) = build_task_graph_context_with_delivery(
@@ -37942,7 +37942,7 @@ exit 0
                 assert!(prompt.contains(&whole), "call {call}: no {whole}");
             }
             let keys = leave_out_delivered(&mut ctx, false, &ledger, &scope);
-            ledger.record(&scope, Some(ledger.epoch(&scope)), Some("r1"), false, &keys);
+            ledger.record(&scope, Some(ledger.epoch(&scope)), Some("r1"), false, &keys.keys);
         }
         assert_eq!(sent, 22, "the second call sends the deferred rules");
     }
@@ -38180,7 +38180,7 @@ exit 0
         });
         let keys = leave_out_delivered(&mut ctx, false, &ledger, &scope);
         assert!(
-            !keys.contains(&delivery_key("empty-1", "")),
+            !keys.keys.contains(&delivery_key("empty-1", "")),
             "an empty snippet must not record the constant key: {keys:?}"
         );
     }
@@ -38387,7 +38387,7 @@ exit 0
         let scope = SessionScope::new("probe", "s1", None);
         ledger.begin_session_epoch(&scope, EpochStart::Startup);
         let keys = leave_out_delivered(&mut first, false, &ledger, &scope);
-        ledger.record(&scope, Some(ledger.epoch(&scope)), Some("r1"), false, &keys);
+        ledger.record(&scope, Some(ledger.epoch(&scope)), Some("r1"), false, &keys.keys);
 
         // Full-mode second call: builder must not re-emit held rules, and
         // leave_out_delivered must not surface them either.
@@ -38413,7 +38413,7 @@ exit 0
         );
         // Recording should not produce duplicate spam; keys2 is for newly shown rows.
         assert!(
-            !keys2.is_empty(),
+            !keys2.keys.is_empty(),
             "newly shown deferred rule should produce delivery keys"
         );
     }
