@@ -8377,13 +8377,7 @@ async fn get_snapshot_reading_with_delivery(
         5,
     );
     #[cfg(test)]
-    if let Some(hook) = crate::task::TASK_DELIVERY_AFTER_PLAN_HOOK
-        .lock()
-        .unwrap()
-        .take()
-    {
-        hook();
-    }
+    crate::task::run_test_hook(&crate::task::TASK_DELIVERY_AFTER_PLAN_HOOK, &delivered);
     stale_epoch = stale_epoch
         || reply_lease
             .as_ref()
@@ -25710,7 +25704,7 @@ mod tests {
         let (store, ids) = store_with_six_ranked_rows("probe", false).await;
         let delivered = reported_ledger();
         let args = serde_json::json!({"namespace": "probe", "session_id": "sess-a"});
-        crate::task::set_task_delivery_after_plan_hook(|| {
+        crate::task::set_task_delivery_after_plan_hook(&delivered, || {
             std::thread::sleep(std::time::Duration::from_millis(150));
         });
         let store_a = store.clone();

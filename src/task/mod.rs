@@ -6206,6 +6206,60 @@ fn trimmed_graph_context(context: &Value) -> Value {
 /// without the daemon hearing of it.
 const ALREADY_DELIVERED_NOTE: &str = "Memories in already_delivered were sent earlier in this session. If you can't see one in your context, read it with neurostrata_get_memory.";
 
+/// Test hooks, each for the calls of one ledger: tests run at once, and a
+/// call of another test must neither run nor take a hook it did not set.
+#[cfg(test)]
+pub(crate) type TestHooks = std::sync::Mutex<Vec<(usize, Box<dyn FnOnce() + Send>)>>;
+
+#[cfg(test)]
+pub(crate) static TASK_DELIVERY_AFTER_PLAN_HOOK: TestHooks = std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+pub(crate) fn set_task_delivery_after_plan_hook(
+    ledger: &crate::context::delivered::DeliveredLedger,
+    f: impl FnOnce() + Send + 'static,
+) {
+    set_test_hook(&TASK_DELIVERY_AFTER_PLAN_HOOK, ledger, f);
+}
+
+#[cfg(test)]
+pub(crate) static TASK_CLAIM_AFTER_DECISIONS_HOOK: TestHooks = std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+pub(crate) fn set_task_claim_after_decisions_hook(
+    ledger: &crate::context::delivered::DeliveredLedger,
+    f: impl FnOnce() + Send + 'static,
+) {
+    set_test_hook(&TASK_CLAIM_AFTER_DECISIONS_HOOK, ledger, f);
+}
+
+#[cfg(test)]
+fn set_test_hook(
+    hooks: &TestHooks,
+    ledger: &crate::context::delivered::DeliveredLedger,
+    f: impl FnOnce() + Send + 'static,
+) {
+    let mut hooks = hooks.lock().unwrap();
+    hooks.retain(|(id, _)| *id != ledger.test_id());
+    hooks.push((ledger.test_id(), Box::new(f)));
+}
+
+/// Runs the hook set for `ledger`, once.
+#[cfg(test)]
+pub(crate) fn run_test_hook(
+    hooks: &TestHooks,
+    ledger: &crate::context::delivered::DeliveredLedger,
+) {
+    let hook = {
+        let mut hooks = hooks.lock().unwrap();
+        let at = hooks.iter().position(|(id, _)| *id == ledger.test_id());
+        at.map(|at| hooks.remove(at).1)
+    };
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
 /// Leaves out of a claim's or create's graph `context` each memory the
 /// session's context already holds, names their ids in `already_delivered`,
 /// and returns the ledger keys to record once the reply is built.
@@ -6214,26 +6268,6 @@ const ALREADY_DELIVERED_NOTE: &str = "Memories in already_delivered were sent ea
 /// fingerprint holds unchanged rows across short and full replies, while a
 /// content or metadata change makes it miss and resend. Snippet, short and
 /// full-form keys are recorded too, for the file-touch consumer.
-#[cfg(test)]
-pub(crate) static TASK_DELIVERY_AFTER_PLAN_HOOK: std::sync::Mutex<
-    Option<Box<dyn FnOnce() + Send>>,
-> = std::sync::Mutex::new(None);
-
-#[cfg(test)]
-pub(crate) fn set_task_delivery_after_plan_hook(f: impl FnOnce() + Send + 'static) {
-    *TASK_DELIVERY_AFTER_PLAN_HOOK.lock().unwrap() = Some(Box::new(f));
-}
-
-#[cfg(test)]
-pub(crate) static TASK_CLAIM_AFTER_DECISIONS_HOOK: std::sync::Mutex<
-    Option<Box<dyn FnOnce() + Send>>,
-> = std::sync::Mutex::new(None);
-
-#[cfg(test)]
-pub(crate) fn set_task_claim_after_decisions_hook(f: impl FnOnce() + Send + 'static) {
-    *TASK_CLAIM_AFTER_DECISIONS_HOOK.lock().unwrap() = Some(Box::new(f));
-}
-
 fn leave_out_delivered(
     context: &mut Value,
     full_rows: bool,
@@ -7444,9 +7478,7 @@ pub async fn task_create_with_delivery(
                 .as_ref()
                 .map(|rc| leave_out_delivered(&mut hits_json, full_rows, delivered, &rc.scope));
             #[cfg(test)]
-            if let Some(hook) = TASK_DELIVERY_AFTER_PLAN_HOOK.lock().unwrap().take() {
-                hook();
-            }
+            run_test_hook(&TASK_DELIVERY_AFTER_PLAN_HOOK, delivered);
             let stale_epoch = reply_scope
                 .as_ref()
                 .is_some_and(|rc| delivered.epoch(&rc.scope) != rc.epoch);
@@ -9418,9 +9450,7 @@ pub async fn task_claim_with_delivery(
         reply["root_hint"] = json!(hint);
     }
     #[cfg(test)]
-    if let Some(hook) = TASK_CLAIM_AFTER_DECISIONS_HOOK.lock().unwrap().take() {
-        hook();
-    }
+    run_test_hook(&TASK_CLAIM_AFTER_DECISIONS_HOOK, delivered);
     // Recheck after awaits: a clear/compact during them must restore full context.
     let mut stale_epoch = reply_scope
         .as_ref()
@@ -9432,9 +9462,7 @@ pub async fn task_claim_with_delivery(
         .as_ref()
         .map(|rc| leave_out_delivered(&mut hits_json, full_rows, delivered, &rc.scope));
     #[cfg(test)]
-    if let Some(hook) = TASK_DELIVERY_AFTER_PLAN_HOOK.lock().unwrap().take() {
-        hook();
-    }
+    run_test_hook(&TASK_DELIVERY_AFTER_PLAN_HOOK, delivered);
     stale_epoch = stale_epoch
         || reply_scope
             .as_ref()
@@ -10999,7 +11027,7 @@ fn refuse_unfinished_subtasks(
         return None;
     }
     let caller = caller_session.filter(|s| claim::is_session(Some(s)));
-    let held_by = |row: &SearchResult| {
+    let holder_note = |row: &SearchResult| {
         let task = row.payload.metadata.get("task");
         let holder = claim::holding_session(task)?;
         let claim = claim::read_claim(task?);
@@ -11017,7 +11045,9 @@ fn refuse_unfinished_subtasks(
         .take(LISTED_SUBTASKS)
         .map(|&row| {
             let status = gate::task_status(row).as_str();
-            let held = held_by(row).map(|h| format!(", {h}")).unwrap_or_default();
+            let held = holder_note(row)
+                .map(|h| format!(", {h}"))
+                .unwrap_or_default();
             format!("'{}' ({}, {status}{held})", row.payload.content, row.id)
         })
         .collect();
@@ -24916,6 +24946,10 @@ exit 0
         )
         .await;
         assert_eq!(started["ok"], true, "{started}");
+        // The action holds nothing, but a task in progress that was updated
+        // within the hour counts as held (main's rule): age it, so ses_a can
+        // take it.
+        age_claim(&store, &id).await;
         let claimed = claim_as(&store, &id, "ses_a").await;
         assert!(!claimed.starts_with("ERROR"), "{claimed}");
         let claimed = claim_as(&store, &sub, "ses_a").await;
@@ -37315,7 +37349,7 @@ exit 0
         // restore the full context and record nothing for the stale epoch.
         let hook_ledger = ledger.clone();
         let hook_scope = scope.clone();
-        set_task_delivery_after_plan_hook(move || {
+        set_task_delivery_after_plan_hook(&ledger, move || {
             hook_ledger.begin_epoch(&hook_scope, crate::context::delivered::EpochStart::Compact);
         });
         let stale = once_call(&store, &ledger, None, main.clone()).await;
@@ -37359,7 +37393,7 @@ exit 0
 
         let hook_ledger = ledger.clone();
         let hook_scope = scope.clone();
-        set_task_delivery_after_plan_hook(move || {
+        set_task_delivery_after_plan_hook(&ledger, move || {
             hook_ledger.begin_epoch(&hook_scope, crate::context::delivered::EpochStart::Compact);
         });
         let stale = once_call(&store, &ledger, Some(&task_id), main.clone()).await;
@@ -37398,7 +37432,7 @@ exit 0
 
         let hook_ledger = ledger.clone();
         let hook_scope = scope.clone();
-        set_task_claim_after_decisions_hook(move || {
+        set_task_claim_after_decisions_hook(&ledger, move || {
             hook_ledger.begin_epoch(&hook_scope, crate::context::delivered::EpochStart::Compact);
         });
         let stale = once_call(&store, &ledger, Some(&task_id), main.clone()).await;
@@ -37422,7 +37456,7 @@ exit 0
         assert_eq!(sent_and_held(&created), (BOTH.to_vec(), vec![]));
         let hook_ledger = ledger.clone();
         let hook_scope = scope.clone();
-        set_task_delivery_after_plan_hook(move || {
+        set_task_delivery_after_plan_hook(&ledger, move || {
             hook_ledger.begin_epoch(&hook_scope, crate::context::delivered::EpochStart::Compact);
         });
         let stale = once_call(&store, &ledger, None, main.clone()).await;
@@ -37454,7 +37488,7 @@ exit 0
         release_for_real_claim(&store, &task_id).await;
         let hook_ledger = ledger.clone();
         let hook_scope = scope.clone();
-        set_task_delivery_after_plan_hook(move || {
+        set_task_delivery_after_plan_hook(&ledger, move || {
             hook_ledger.begin_epoch(&hook_scope, crate::context::delivered::EpochStart::Compact);
         });
         let stale = once_call(&store, &ledger, Some(&task_id), main.clone()).await;
@@ -37620,7 +37654,7 @@ exit 0
             .to_string();
         release_for_real_claim(&store, &task_id).await;
 
-        set_task_delivery_after_plan_hook(|| {
+        set_task_delivery_after_plan_hook(&ledger, || {
             std::thread::sleep(std::time::Duration::from_millis(100));
         });
         let store1 = store.clone();
@@ -41110,8 +41144,16 @@ exit 0
                 edit_task(store, id, |t| {
                     let at = stamp_secs_ago(ago);
                     let mut held = claim::read_claim(t).unwrap();
+                    // An end dated before the claim belongs to an earlier
+                    // claim and is not recorded, so the claim starts earlier.
+                    let since = stamp_secs_ago(ago + 60).as_str().map(String::from);
+                    held.claimed_at = since.clone();
+                    held.last_claimed_at = since.clone();
+                    held.seen_at = since;
                     let reason = claim::EndReason::SessionEnded;
-                    let _ = claim::end_claim(&mut held, reason, at.as_str().unwrap(), None, None);
+                    let ended =
+                        claim::end_claim(&mut held, reason, at.as_str().unwrap(), None, None);
+                    assert_eq!(ended, claim::EndOutcome::Recorded);
                     claim::write_claim(t.as_object_mut().unwrap(), &held, None);
                 })
                 .await;
