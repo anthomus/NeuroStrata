@@ -7561,7 +7561,7 @@ mod tests {
             },
             &crate::events::RecursionToken::root(),
         );
-        let body = crate::handlers::handle_bus_metrics(bus).await;
+        let body = crate::handlers::handle_bus_metrics(bus, &Default::default()).await;
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap().to_string();

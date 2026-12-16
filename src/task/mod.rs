@@ -2685,16 +2685,16 @@ const RULINGS_ALREADY_DELIVERED_NOTE: &str = "Rulings in related_rulings_already
 /// Leaves out of a task_get `reply` each related ruling the session's context
 /// already holds, names them in `related_rulings_already_delivered`
 /// (`{task_id, title, task_status, at}`; current title and task_status refreshed
-/// each time), and returns the ledger keys to record once the reply is built. A
-/// ruling counts as held by the note text the agent reads.
+/// each time), and returns what to record once the reply is built. A ruling
+/// counts as held by the note text the agent reads.
 fn leave_out_delivered_rulings(
     reply: &mut Value,
     ledger: &crate::context::delivered::DeliveredLedger,
     scope: &crate::context::delivered::SessionScope,
-) -> Vec<String> {
+) -> crate::context::delivered::ReplyRows {
     use crate::context::delivered::{delivery_key, plan_once, DeliveryItem};
     let Some(rulings) = reply["related_rulings"].as_array().cloned() else {
-        return Vec::new();
+        return Default::default();
     };
     let items: Vec<DeliveryItem> = rulings
         .iter()
@@ -2731,7 +2731,7 @@ fn leave_out_delivered_rulings(
             .collect();
         reply["related_rulings_already_delivered_note"] = json!(RULINGS_ALREADY_DELIVERED_NOTE);
     }
-    plan.keys
+    plan.into()
 }
 
 /// The active task's payload with the entries of its cached
@@ -6446,7 +6446,7 @@ pub(crate) fn run_test_hook(
 
 /// Leaves out of a claim's or create's graph `context` each memory the
 /// session's context already holds, names their ids in `already_delivered`,
-/// and returns the ledger keys to record once the reply is built.
+/// and returns what to record once the reply is built.
 ///
 /// A row counts as held when the same memory was sent: the mode-independent
 /// fingerprint holds unchanged rows across short and full replies, while a
@@ -6457,7 +6457,7 @@ fn leave_out_delivered(
     full_rows: bool,
     ledger: &crate::context::delivered::DeliveredLedger,
     scope: &crate::context::delivered::SessionScope,
-) -> Vec<String> {
+) -> crate::context::delivered::ReplyRows {
     use crate::context::delivered::{delivery_key, plan_once, DeliveryItem};
     let field = |row: &Value, key: &str| row[key].as_str().unwrap_or_default().to_string();
     // The other two memory lists repeat rows of `items`.
@@ -6476,7 +6476,7 @@ fn leave_out_delivered(
         .collect();
     let plan = plan_once(ledger, Some(scope), &items, usize::MAX);
     let held: Vec<&str> = plan.omitted.iter().map(|item| item.id.as_str()).collect();
-    let mut keys = plan.keys;
+    let mut sent: crate::context::delivered::ReplyRows = plan.into();
     for list in CONTEXT_MEMORY_LISTS {
         if let Some(rows) = context[list].as_array_mut() {
             rows.retain(|row| !held.contains(&field(row, "id").as_str()));
@@ -6484,20 +6484,20 @@ fn leave_out_delivered(
                 let id = field(row, "id");
                 // Mode-independent identity: a short delivery holds the same
                 // memory in full mode, and a metadata change misses.
-                keys.push(delivery_key(&id, &metadata_fingerprint(row)));
+                sent.keys.push(delivery_key(&id, &metadata_fingerprint(row)));
                 // The text alone is what a file touch keys a memory on, so a
                 // rule sent whole here is not sent again there. An empty
                 // snippet is no text: its key would be the same constant for
                 // every snippet-less row of one id.
                 let snippet = field(row, "snippet");
                 if !snippet.is_empty() {
-                    keys.push(delivery_key(&id, &snippet));
+                    sent.keys.push(delivery_key(&id, &snippet));
                 }
                 // A full row supersets the short form, so both are recorded;
                 // only the short form is recorded for a short delivery.
-                keys.push(delivery_key(&id, &short_row_text(row)));
+                sent.keys.push(delivery_key(&id, &short_row_text(row)));
                 if full_rows {
-                    keys.push(delivery_key(&id, &full_row_text(row)));
+                    sent.keys.push(delivery_key(&id, &full_row_text(row)));
                 }
             }
         }
@@ -6516,7 +6516,7 @@ fn leave_out_delivered(
         context["already_delivered"] = Value::Array(all_held);
         context["already_delivered_note"] = json!(ALREADY_DELIVERED_NOTE);
     }
-    keys
+    sent
 }
 
 /// What a short row is keyed on: every field it shows.
@@ -7867,7 +7867,7 @@ pub async fn task_create_with_delivery(
             // No await from planning through record: hold turn so overlapping replies
             // cannot plan against the same undelivered keys.
             let _turn = delivered.reply_turn();
-            let mut keys = reply_scope
+            let mut reply_rows = reply_scope
                 .as_ref()
                 .map(|rc| leave_out_delivered(&mut hits_json, full_rows, delivered, &rc.scope));
             #[cfg(test)]
@@ -7933,7 +7933,7 @@ pub async fn task_create_with_delivery(
                                     .collect();
                                 let mut resend_ids: std::collections::HashSet<String> =
                                     std::collections::HashSet::new();
-                                if let Some(ref mut k) = keys {
+                                if let Some(ref mut r) = reply_rows {
                                     for row in held_arr.iter() {
                                         let id = row
                                             .get("id")
@@ -7961,9 +7961,12 @@ pub async fn task_create_with_delivery(
                                             continue;
                                         }
                                         resend_ids.insert(id.clone());
+                                        // Sent again after all: it counts as sent, not held.
+                                        r.sent += 1;
+                                        r.held = r.held.saturating_sub(1);
                                         // Record only keys for the form actually sent (full row).
-                                        k.push(meta_key);
-                                        k.push(full_key);
+                                        r.keys.push(meta_key);
+                                        r.keys.push(full_key);
                                     }
                                 } else {
                                     for row in held_arr.iter() {
@@ -8021,16 +8024,8 @@ pub async fn task_create_with_delivery(
                 "subagent_prompt_injection": subagent_prompt,
                 "redactions": redactions_json(&redactions),
             }));
-            if !stale_epoch {
-                if let Some((rc, keys)) = reply_scope.zip(keys) {
-                    delivered.record(
-                        &rc.scope,
-                        Some(rc.epoch),
-                        rc.request.as_deref(),
-                        rc.pending,
-                        &keys,
-                    );
-                }
+            if let Some((rc, rows)) = reply_scope.zip(reply_rows) {
+                delivered.record_context_reply(&rc, stale_epoch, &rows);
             }
             reply
         }
@@ -9868,7 +9863,7 @@ pub async fn task_claim_with_delivery(
     // No await from planning through record: hold turn so overlapping replies
     // cannot plan against the same undelivered keys.
     let _turn = delivered.reply_turn();
-    let mut keys = reply_scope
+    let mut reply_rows = reply_scope
         .as_ref()
         .map(|rc| leave_out_delivered(&mut hits_json, full_rows, delivered, &rc.scope));
     #[cfg(test)]
@@ -9931,7 +9926,7 @@ pub async fn task_claim_with_delivery(
                             .collect();
                         let mut resend_ids: std::collections::HashSet<String> =
                             std::collections::HashSet::new();
-                        if let Some(ref mut k) = keys {
+                        if let Some(ref mut r) = reply_rows {
                             for row in held_arr.iter() {
                                 let id = row
                                     .get("id")
@@ -9959,9 +9954,12 @@ pub async fn task_claim_with_delivery(
                                     continue;
                                 }
                                 resend_ids.insert(id.clone());
+                                // Sent again after all: it counts as sent, not held.
+                                r.sent += 1;
+                                r.held = r.held.saturating_sub(1);
                                 // Record only keys for the form actually sent (full row).
-                                k.push(meta_key);
-                                k.push(full_key);
+                                r.keys.push(meta_key);
+                                r.keys.push(full_key);
                             }
                         } else {
                             for row in held_arr.iter() {
@@ -10011,16 +10009,8 @@ pub async fn task_claim_with_delivery(
     }
     reply["auto_retrieved_context"] = ctx;
     let reply = encode_task_reply(reply);
-    if !stale_epoch {
-        if let Some((rc, keys)) = reply_scope.zip(keys) {
-            delivered.record(
-                &rc.scope,
-                Some(rc.epoch),
-                rc.request.as_deref(),
-                rc.pending,
-                &keys,
-            );
-        }
+    if let Some((rc, sent)) = reply_scope.zip(reply_rows) {
+        delivered.record_context_reply(&rc, stale_epoch, &sent);
     }
     reply
 }
@@ -11178,20 +11168,12 @@ pub async fn task_get_with_delivery(
         .as_ref()
         .is_some_and(|rc| delivered.epoch(&rc.scope) != rc.epoch);
     let _turn = delivered.reply_turn();
-    let keys = reply_scope
+    let rows = reply_scope
         .as_ref()
         .map(|rc| leave_out_delivered_rulings(&mut reply, delivered, &rc.scope));
     let reply = encode(&reply);
-    if !stale_epoch {
-        if let Some((rc, keys)) = reply_scope.zip(keys) {
-            delivered.record(
-                &rc.scope,
-                Some(rc.epoch),
-                rc.request.as_deref(),
-                rc.pending,
-                &keys,
-            );
-        }
+    if let Some((rc, rows)) = reply_scope.zip(rows) {
+        delivered.record_context_reply(&rc, stale_epoch, &rows);
     }
     reply
 }
@@ -23368,8 +23350,13 @@ exit 0
                 .get("related_rulings_already_delivered_note")
                 .is_none());
         }
+        // Of these calls only the main session's could leave a ruling out.
+        let counted = json!({"rows_sent": 1, "rows_held": 0});
+        assert_eq!(ledger.rows_snapshot(), counted);
         let again = read(main.clone()).await;
         assert!(ruling_notes(&again).is_empty(), "{again}");
+        let counted = json!({"rows_sent": 1, "rows_held": 1});
+        assert_eq!(ledger.rows_snapshot(), counted);
         let note = again["related_rulings_already_delivered_note"].as_str();
         assert!(note.unwrap().contains("include_history: true"), "{again}");
         let held = &again["related_rulings_already_delivered"];
@@ -38712,6 +38699,12 @@ exit 0
 
     const BOTH: [&str; 2] = ["fact-1", "rule-1"];
 
+    /// Asserts what the ledger has counted so far.
+    fn assert_counted(ledger: &crate::context::delivered::DeliveredLedger, sent: u64, held: u64) {
+        let want = json!({"rows_sent": sent, "rows_held": held});
+        assert_eq!(ledger.rows_snapshot(), want);
+    }
+
     #[tokio::test]
     async fn task_create_restores_full_context_when_epoch_changes_before_finalize() {
         let store = once_store().await;
@@ -39101,6 +39094,8 @@ exit 0
         let main = json!({"session_id": "s1"});
         let created = once_call(&store, &ledger, None, main.clone()).await;
         assert_eq!(sent_and_held(&created), (BOTH.to_vec(), vec![]));
+        // A memory shown in two lists counts once.
+        assert_counted(&ledger, 2, 0);
         let rule = &created["auto_retrieved_context"]["golden_rules"][0]["snippet"];
         assert_eq!(rule, &json!(long_rule("v1")), "a rule arrives whole");
         // A file touch keys a memory on its text: it holds the rule too.
@@ -39110,6 +39105,7 @@ exit 0
         let id = created["id"].as_str().unwrap();
         let claimed = once_call(&store, &ledger, Some(id), main.clone()).await;
         assert_eq!(sent_and_held(&claimed), (vec![], BOTH.to_vec()));
+        assert_counted(&ledger, 2, 2);
         // The block for a subagent, which holds nothing, stays complete.
         assert_eq!(
             claimed["subagent_prompt_injection"],
@@ -39123,12 +39119,15 @@ exit 0
             let reply = once_call(&store, &ledger, None, sub.clone()).await;
             assert_eq!(sent_and_held(&reply), (BOTH.to_vec(), vec![]));
         }
+        // Nothing could be held back from them, so they are not counted.
+        assert_counted(&ledger, 2, 2);
 
         // A reworded rule is sent again, the unchanged fact is not.
         let pinned = json!({"pinned": true});
         seed_once(&store, "rule-1", "rule", &long_rule("v2"), pinned).await;
         let reply = once_call(&store, &ledger, None, main.clone()).await;
         assert_eq!(sent_and_held(&reply), (vec!["rule-1"], vec!["fact-1"]));
+        assert_counted(&ledger, 3, 3);
 
         // After a compact the context is empty.
         let scope = crate::context::delivered::SessionScope::new("OnceNs", "s1", None);
