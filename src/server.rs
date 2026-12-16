@@ -752,7 +752,7 @@ async fn _with_watch_inner(
                     },
                     {
                         "name": "neurostrata_task_create",
-                        "description": "Create a tracked unit of work. Zero-Action Start: no file edits before a task exists and is claimed by this session. Task recognition: a statement of future/deferred work (TODO:, FIXME:, 'we should also', 'later we need to', 'remaining work:', 'defer'/'deferred') is a task, not a note — capture it here instead of letting it evaporate. When new work comes up, ask: can the current task be finished without it? If not, create it as a subtask with parent_id, and give it to a subagent where you can. If it can, file it here, tell the user in one line (\"Filed as TITLE. Say 'switch' to do it now.\") and carry on. If you are not sure, ask the user. When you split a task, set blocked_by on each subtask that must wait for another; the rest can run side by side. With session_id, auto_retrieved_context leaves out the memories this session's context already holds and names them in already_delivered; neurostrata_get_memory returns one whole. This needs a client that reports session starts and compactions; others, and a subagent (agent_id), get everything. Nothing is left out of subagent_prompt_injection as already delivered. Lost-reply give-back uses the same request_id/pending/settled/forget_request semantics as neurostrata_context_plan file-touch; omitting them preserves existing once-per-context behavior. Golden Rules are delivered whole in rank order up to a 6,500-byte rendered-text budget per reply; rules that do not fit are omitted and may appear on a later call (a single oversized first rule is shown whole).",
+                        "description": "Create a tracked unit of work. Zero-Action Start: no file edits before a task exists and is claimed by this session. Task recognition: a statement of future/deferred work (TODO:, FIXME:, 'we should also', 'later we need to', 'remaining work:', 'defer'/'deferred') is a task, not a note — capture it here instead of letting it evaporate. When new work comes up, ask: can the current task be finished without it? If not, create it as a subtask with parent_id, and give it to a subagent where you can. If it can, file it here, tell the user in one line (\"Filed as TITLE. Say 'switch' to do it now.\") and carry on. If you are not sure, ask the user. When you split a task, set blocked_by on each subtask that must wait for another; the rest can run side by side. With session_id, auto_retrieved_context leaves out the memories this session's context already holds and names them in already_delivered; neurostrata_get_memory returns one whole. This needs a client that reports session starts and compactions; others, and a subagent (agent_id), get everything. Nothing is left out of subagent_prompt_injection as already delivered. If you only file the task and won't work on it or hand it to a subagent now, pass include_context: false for a short reply without the context; the claim that takes the task returns it. Lost-reply give-back uses the same request_id/pending/settled/forget_request semantics as neurostrata_context_plan file-touch; omitting them preserves existing once-per-context behavior. Golden Rules are delivered whole in rank order up to a 6,500-byte rendered-text budget per reply; rules that do not fit are omitted and may appear on a later call (a single oversized first rule is shown whole).",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
@@ -773,6 +773,7 @@ async fn _with_watch_inner(
                                 "pending": { "type": "boolean", "description": "When true, record delivery keys as pending for request_id so a lost reply can be given back with forget_request or finalized with settled. Requires non-blank request_id." },
                                 "settled": { "type": "array", "items": { "type": "string" }, "description": "Request ids whose pending delivery keys are now confirmed delivered; applied before planning." },
                                 "forget_request": { "description": "Request id(s) whose recorded delivery keys should be given back before planning (e.g. after a lost MCP response).", "oneOf": [ { "type": "string" }, { "type": "array", "items": { "type": "string" } } ] },
+                                "include_context": { "type": "boolean", "description": "Defaults to true. Pass false to get only the id, the namespace, the task (without its description), redactions and a note that says where to get the context: no auto_retrieved_context, no subagent_prompt_injection, and nothing recorded as delivered. The neurostrata_task_claim that takes the task returns the context; a repeat claim by its holder does not. With false, include_metadata has no effect." },
                                 "include_metadata": { "type": "boolean", "description": "Defaults to false: each memory in auto_retrieved_context is one short row (id, memory_type, location, snippet, banners, a code row's symbol string, and a rule or fact's refs entries that name a symbol, as {file, symbol} objects as in the memory's metadata). Pass true to get every memory's full row with its metadata. subagent_prompt_injection is the same either way." },
                             },
                             "required": ["namespace", "title"]
@@ -27090,6 +27091,87 @@ mod tests {
                 "{name} must declare agent_id beside session_id: {}",
                 tool["inputSchema"]["properties"]
             );
+        }
+    }
+
+    /// task_create declares include_context as optional, and its description
+    /// says where the context it leaves out comes back.
+    #[tokio::test]
+    async fn task_create_schema_declares_include_context() {
+        let (store, _) = store_with_one_rule("probe").await;
+        let ingests = Arc::new(crate::ingest_jobs::IngestJobs::new());
+        let request = JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Some(serde_json::json!(1)),
+            method: "tools/list".to_string(),
+            params: Some(serde_json::json!({})),
+        };
+        let (bus, _seen) = recording_bus();
+        let response =
+            process_mcp_request(request, Arc::new(StubEmbedder), store, ingests, None, bus).await;
+        let tool = response["result"]["tools"]
+            .as_array()
+            .expect("tools/list returns an array")
+            .iter()
+            .find(|t| t["name"] == "neurostrata_task_create")
+            .expect("task_create is listed");
+        let schema = &tool["inputSchema"];
+        assert_eq!(schema["properties"]["include_context"]["type"], "boolean");
+        assert_eq!(
+            schema["required"],
+            serde_json::json!(["namespace", "title"])
+        );
+        let description = tool["description"].as_str().unwrap_or("");
+        assert!(
+            description.contains("include_context: false")
+                && description.contains("the claim that takes the task returns it"),
+            "{description}"
+        );
+    }
+
+    /// `include_context` reaches the handler through `tools/call`.
+    #[tokio::test]
+    async fn a_task_create_call_without_context_gets_the_short_reply() {
+        let (store, _) = store_with_one_rule("probe").await;
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join(".NeuroStrata")).unwrap();
+        for lean in [false, true] {
+            let mut arguments = serde_json::json!({
+                "namespace": "probe", "title": "file this work",
+                "project_root": tmp.path().to_string_lossy(),
+            });
+            if lean {
+                arguments["include_context"] = serde_json::json!(false);
+            }
+            let request = JsonRpcRequest {
+                jsonrpc: "2.0".to_string(),
+                id: Some(serde_json::json!(1)),
+                method: "tools/call".to_string(),
+                params: Some(serde_json::json!({
+                    "name": "neurostrata_task_create", "arguments": arguments,
+                })),
+            };
+            let ingests = Arc::new(crate::ingest_jobs::IngestJobs::new());
+            let (bus, _seen) = recording_bus();
+            let response = process_mcp_request(
+                request,
+                Arc::new(StubEmbedder),
+                store.clone(),
+                ingests,
+                None,
+                bus,
+            )
+            .await;
+            let text = response["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap_or_else(|| panic!("no text: {response}"));
+            let reply: Value =
+                serde_json::from_str(text).unwrap_or_else(|_| panic!("not JSON: {text}"));
+            assert_eq!(reply["task"]["title"], "file this work");
+            for key in ["auto_retrieved_context", "subagent_prompt_injection"] {
+                assert_eq!(reply.get(key).is_none(), lean, "{key}: {text}");
+            }
+            assert_eq!(reply.get("context_note").is_some(), lean, "{text}");
         }
     }
 
