@@ -25295,16 +25295,19 @@ exit 0
             assert_eq!(task["assignee"], "agent-b", "{status}: {task}");
             assert!(task.get("session_id").is_none(), "{status}: {task}");
             assert!(claim::is_unheld(Some(&task)), "{status}: {task}");
-            // Any session may take it next.
+            // Any session may take it next. A new session each round: one
+            // session works one task tree, so the first round's taker could
+            // not take the second task.
+            let taker = format!("ses_b_{status}");
             let reply = update_with(
                 &store,
                 &id,
-                json!({ "session_id": "ses_b", "status": "in_progress", "note": "go on" }),
+                json!({ "session_id": taker, "status": "in_progress", "note": "go on" }),
             )
             .await;
             assert!(!reply.starts_with("ERROR"), "{status}: {reply}");
             let task = stored_task(&store, &id).await;
-            assert_eq!(task["claim"]["holder"]["session_id"], "ses_b", "{task}");
+            assert_eq!(task["claim"]["holder"]["session_id"], taker, "{task}");
         }
     }
 
