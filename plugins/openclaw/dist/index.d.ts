@@ -321,9 +321,10 @@ export declare function sessionEventAuthBinding(endpoint: string, token: string 
 /**
  * Keeps a report for a retry in `active_session.json` (#467's lock). Its
  * excerpt is not written: `transcriptPath` is, and the excerpt is read from
- * it again when the report goes out.
+ * it again when the report goes out. Past `max` older ones go. Returns the
+ * report's id, or undefined when the file could not be written.
  */
-export declare function queuePendingSessionEvent(projectRoot: string, body: SessionEventBody, now?: number, transcriptPath?: string, auth?: string): boolean;
+export declare function queuePendingSessionEvent(projectRoot: string, body: SessionEventBody, now?: number, transcriptPath?: string, auth?: string, max?: number): string | undefined;
 export declare class NeuroStrataMCPClient {
     private readonly endpoint;
     private readonly token;
@@ -366,6 +367,13 @@ export declare class NeuroStrataMCPClient {
      * kept for a retry before this session's next NeuroStrata call. When an
      * earlier report finds the daemon still away, this one is queued without
      * a second request, so a hook waits for one timeout at most.
+     *
+     * An `end` is queued before any request: the harness may stop the hook of
+     * an ending session at any moment, and without its end the next session
+     * cannot take the claims over. The other kinds are queued only after a
+     * failure: their session goes on, and the daemon epoch a `compact` starts
+     * must not start twice. The end may go one over the queue's limit until
+     * its request fails: the reports ahead of it may be about to go out.
      */
     sendSessionEvent(rawBody: SessionEventBody, projectRoot: string, transcriptPath?: string): Promise<SessionEventResult>;
     /**
@@ -373,9 +381,10 @@ export declare class NeuroStrataMCPClient {
      * from the file once the daemon answers it. Returns false when the daemon
      * is away; that report and the later ones stay. Two runners may send the
      * same report: the daemon applies a replay as a no-op (an end finds the
-     * claim already ended, a start finds it already moved).
+     * claim already ended, a start finds it already moved). `before` names a
+     * queued report its caller sends itself: only the ones ahead of it go out.
      */
-    flushSessionEvents(projectRoot: string): Promise<boolean>;
+    flushSessionEvents(projectRoot: string, before?: string): Promise<boolean>;
     /** Bind the folder whose pending reports go out before the next call. */
     watchPendingSessionEvents(projectRoot: string): void;
     listToolNames(timeoutMs?: number): Promise<string[]>;

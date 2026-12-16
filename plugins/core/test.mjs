@@ -7130,11 +7130,12 @@ export function resolveHookProjectDir(harness, event) {
 export const readHarnessConfig = () => ({});
 export const usableNamespace = () => undefined;
 export function isSubagentEvent() { return false; }
-export async function initialize() {}
+let checked;
+export async function initialize(ctx) { checked = ctx.capabilityCheck; }
 export async function onTurnEnd() {}
 export async function handleHookEvent() {
   if (on("THROW")) throw new Error("boom");
-  return { ran: "handleHookEvent" };
+  return { ran: on("CHECKED") ? "checked: " + checked : "handleHookEvent" };
 }
 export default { handleHookEvent };
 `
@@ -7167,7 +7168,8 @@ export default { handleHookEvent };
           'CLAUDE_PROJECT_DIR',
           'HANDLERS',
           'THROW',
-          'THROW_EARLY'
+          'THROW_EARLY',
+          'CHECKED'
         ]) {
           delete env[name]
         }
@@ -7202,6 +7204,22 @@ export default { handleHookEvent };
       [{ copilot: 'sessionStart' }, sessionStart, 0],
       [{ copilot: 'sessionEnd', flags: ['HANDLERS', 'THROW_EARLY'] }, {}, 0],
       [{ copilot: 'sessionEnd', flags: ['HANDLERS'] }, ran, 0],
+      // SessionEnd asks the daemon nothing before its report is queued.
+      [
+        { named: 'SessionEnd', flags: ['HANDLERS', 'CHECKED'] },
+        { ran: 'checked: false' },
+        0
+      ],
+      [
+        { copilot: 'sessionEnd', flags: ['HANDLERS', 'CHECKED'] },
+        { ran: 'checked: false' },
+        0
+      ],
+      [
+        { named: 'PreCompact', flags: ['HANDLERS', 'CHECKED'] },
+        { ran: 'checked: true' },
+        0
+      ],
       [{ named: 'SessionStart' }, sessionStart, 0],
       [{ named: 'SessionStart', flags: ['HANDLERS'] }, ran, 0],
       [{ named: 'PreCompact', flags: ['HANDLERS'] }, ran, 0],
@@ -14239,9 +14257,13 @@ describe('session lifecycle reports reach the daemon', () => {
       })
       const result = await client.sendSessionEvent(body(), root)
       assert.deepEqual(result, { ok: false, status: 404 })
+      const path = join(root, '.NeuroStrata', 'active_session.json')
+      const file = existsSync(path)
+        ? JSON.parse(readFileSync(path, 'utf8'))
+        : {}
       assert.equal(
-        existsSync(join(root, '.NeuroStrata', 'active_session.json')),
-        false,
+        file.pending_events,
+        undefined,
         'an older daemon is not asked again'
       )
     } finally {
@@ -14690,10 +14712,11 @@ describe('pending lifecycle reports stay until the daemon takes them', () => {
     return root
   }
 
-  const pendingOf = (root) =>
-    JSON.parse(
-      readFileSync(join(root, '.NeuroStrata', 'active_session.json'), 'utf8')
-    ).pending_events ?? []
+  const pendingOf = (root) => {
+    const path = join(root, '.NeuroStrata', 'active_session.json')
+    if (!existsSync(path)) return []
+    return JSON.parse(readFileSync(path, 'utf8')).pending_events ?? []
+  }
 
   const report = (kind, session) => ({
     namespace: 'LifecycleNs',
@@ -14719,6 +14742,171 @@ describe('pending lifecycle reports stay until the daemon takes them', () => {
       const [kept] = pendingOf(root)
       assert.equal(kept.body.kind, 'end')
       assert.equal(typeof kept.id, 'string')
+    } finally {
+      d.close()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('an end is on disk before its request, and the next start sends it first', async () => {
+    const d = await daemon(200)
+    const root = folder()
+    const realFetch = globalThis.fetch
+    try {
+      const client = () =>
+        new LifecycleClient({
+          endpoint: d.endpoint,
+          token: 't',
+          timeoutMs: 5000
+        })
+      // The process stops mid-request: its request is never answered.
+      let requested
+      const request = new Promise((done) => (requested = done))
+      globalThis.fetch = () => {
+        requested(pendingOf(root))
+        return new Promise(() => {})
+      }
+      void client().sendSessionEvent(
+        { ...report('end', 'ses-a'), excerpt: 'said in the transcript' },
+        root,
+        '/transcripts/ses-a.jsonl'
+      )
+      const onDisk = await request
+      assert.equal(onDisk.length, 1, 'queued before the request')
+      const [kept] = onDisk
+      assert.equal(kept.body.kind, 'end')
+      assert.equal(kept.body.excerpt, undefined, 'no transcript text on disk')
+      assert.equal(kept.transcript_path, '/transcripts/ses-a.jsonl')
+      assert.equal(kept.auth, sessionEventAuthBinding(d.endpoint, 't'))
+      globalThis.fetch = realFetch
+      await client().sendSessionEvent(
+        { ...report('start', 'ses-b'), replaces: 'ses-a' },
+        root
+      )
+      assert.deepEqual(
+        d.reports.map((r) => [r.kind, r.session_id]),
+        [
+          ['end', 'ses-a'],
+          ['start', 'ses-b']
+        ]
+      )
+      assert.equal(d.reports[0].occurred_at, kept.body.occurred_at)
+      assert.deepEqual(pendingOf(root), [])
+    } finally {
+      globalThis.fetch = realFetch
+      d.close()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('an end is on disk while an older report is still being sent', async () => {
+    const d = await daemon('hang')
+    const root = folder()
+    try {
+      queuePendingSessionEvent(root, report('compact', 'ses-a'))
+      const client = new LifecycleClient({
+        endpoint: d.endpoint,
+        token: null,
+        timeoutMs: 5000
+      })
+      const sending = client.sendSessionEvent(report('end', 'ses-a'), root)
+      assert.deepEqual(
+        pendingOf(root).map((e) => e.body.kind),
+        ['compact', 'end']
+      )
+      assert.deepEqual(await sending, { ok: false, status: 0 })
+      assert.deepEqual(
+        pendingOf(root).map((e) => e.body.kind),
+        ['compact', 'end'],
+        'queued once'
+      )
+    } finally {
+      d.close()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('an end the daemon answers is sent once and leaves nothing queued', async () => {
+    for (const status of [200, 404]) {
+      const d = await daemon(status)
+      const root = folder()
+      try {
+        const client = new LifecycleClient({
+          endpoint: d.endpoint,
+          token: null,
+          timeoutMs: 5000
+        })
+        const result = await client.sendSessionEvent(
+          { ...report('end', 'ses-a'), excerpt: 'Wrote the parser.' },
+          root
+        )
+        assert.deepEqual(result, { ok: status === 200, status })
+        assert.equal(d.reports.length, 1, `${status}: sent once`)
+        assert.equal(d.reports[0].excerpt, 'Wrote the parser.')
+        assert.deepEqual(pendingOf(root), [], `${status}: nothing queued`)
+      } finally {
+        d.close()
+        rmSync(root, { recursive: true, force: true })
+      }
+    }
+  })
+
+  it('an end pushes no report out of a full queue unless the daemon is away', async () => {
+    const older = Array.from({ length: 10 }, (_, i) => `ses-${i}`)
+    for (const status of [200, 503]) {
+      const d = await daemon(status)
+      const root = folder()
+      try {
+        const now = Date.now()
+        older.forEach((id, i) =>
+          queuePendingSessionEvent(root, report('end', id), now - 10000 + i)
+        )
+        const client = new LifecycleClient({
+          endpoint: d.endpoint,
+          token: null,
+          timeoutMs: 5000
+        })
+        await client.sendSessionEvent(report('end', 'ses-last'), root)
+        const left = pendingOf(root).map((e) => e.body.session_id)
+        if (status === 200) {
+          assert.deepEqual(
+            d.reports.map((r) => r.session_id),
+            [...older, 'ses-last']
+          )
+          assert.deepEqual(left, [])
+        } else {
+          assert.deepEqual(left, [...older.slice(1), 'ses-last'])
+        }
+      } finally {
+        d.close()
+        rmSync(root, { recursive: true, force: true })
+      }
+    }
+  })
+
+  it('an end leaves a later start to its own session', async () => {
+    const d = await daemon(200)
+    const root = folder()
+    try {
+      queuePendingSessionEvent(
+        root,
+        { ...report('start', 'ses-b'), replaces: 'ses-a' },
+        Date.now() + 5000
+      )
+      const client = new LifecycleClient({
+        endpoint: d.endpoint,
+        token: null,
+        timeoutMs: 5000
+      })
+      await client.sendSessionEvent(report('end', 'ses-a'), root)
+      assert.deepEqual(
+        d.reports.map((r) => r.kind),
+        ['end']
+      )
+      assert.deepEqual(
+        pendingOf(root).map((e) => e.body.kind),
+        ['start']
+      )
     } finally {
       d.close()
       rmSync(root, { recursive: true, force: true })

@@ -219,7 +219,11 @@ async function main() {
     // override the one in .NeuroStrata/neurostrata-plugin.json.
     const namespace = process.env.NEUROSTRATA_NAMESPACE;
     const envConfig = namespace ? { namespace } : {};
-    await init({ config: { ...envConfig, ...config }, projectDir });
+    await init({
+      config: { ...envConfig, ...config },
+      projectDir,
+      capabilityCheck: noDecisionEvent !== "SessionEnd"
+    });
   }
   const handler =
     mod.handleHookEvent ??
@@ -737,6 +741,37 @@ fn ensure_claude_hook(
         entry["matcher"] = Value::String(m.to_string());
     }
     entries.push(entry);
+}
+
+/// Seconds Claude Code gives the installer's SessionEnd hook. Without a
+/// `timeout` it cancels the hook after 1.5 s. This covers node's start and
+/// the plugin's requests (1.5 s each at most) to a slow daemon.
+const CLAUDE_SESSION_END_TIMEOUT_SECS: u64 = 10;
+
+/// Gives the installer's own SessionEnd hooks
+/// [`CLAUDE_SESSION_END_TIMEOUT_SECS`] when they carry no `timeout`, so an
+/// older install gains it on refresh. A `timeout` already set stays, and a
+/// user's own hooks are left alone.
+fn ensure_claude_session_end_timeout(
+    hooks: &mut serde_json::Map<String, Value>,
+    runs: &impl Fn(&str) -> bool,
+) {
+    let Some(entries) = hooks.get_mut("SessionEnd").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for hook in entries
+        .iter_mut()
+        .filter_map(|entry| entry.get_mut("hooks").and_then(Value::as_array_mut))
+        .flatten()
+    {
+        let owned = hook
+            .get("command")
+            .and_then(Value::as_str)
+            .is_some_and(runs);
+        if owned && hook.get("timeout").is_none() {
+            hook["timeout"] = json!(CLAUDE_SESSION_END_TIMEOUT_SECS);
+        }
+    }
 }
 
 /// The order Claude hook events are read in for an older install's
@@ -3186,6 +3221,7 @@ fn wire_harness_config(
                                     ensure_claude_hook(h_obj, event, None, |_| true, &cmd, &runs);
                                 }
                             }
+                            ensure_claude_session_end_timeout(h_obj, &runs);
                             // An older installer wrote a matcher without
                             // NotebookEdit, so notebook edits skipped the
                             // guard. Widen only our own entry, and only when
@@ -5211,6 +5247,64 @@ mod tests {
     }
 
     #[test]
+    fn the_claude_session_end_hook_carries_a_timeout() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path();
+        let cfg = root.join(".claude/settings.local.json");
+        let install = || {
+            auto_install_detected_plugins(
+                root,
+                ConfigNamespace::Set("example-project"),
+                Some("claude"),
+            )
+        };
+        let read =
+            || -> Value { serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap() };
+        let write = |doc: &Value| {
+            std::fs::write(&cfg, serde_json::to_string_pretty(doc).unwrap()).unwrap();
+        };
+
+        install();
+        let fresh = read();
+        for (event, entries) in fresh["hooks"].as_object().unwrap() {
+            let want = (event == "SessionEnd").then(|| json!(CLAUDE_SESSION_END_TIMEOUT_SECS));
+            for entry in entries.as_array().unwrap() {
+                assert_eq!(entry["hooks"][0].get("timeout"), want.as_ref(), "{event}");
+            }
+        }
+
+        // An older install's entry gains it; a user's hooks stay as they are.
+        let mut older = fresh.clone();
+        let list = older["hooks"]["SessionEnd"][0]["hooks"]
+            .as_array_mut()
+            .unwrap();
+        list[0].as_object_mut().unwrap().remove("timeout");
+        let user = json!({ "type": "command", "command": "echo user-end" });
+        list.push(user.clone());
+        write(&older);
+        install();
+        let refreshed = read();
+        let list = &refreshed["hooks"]["SessionEnd"][0]["hooks"];
+        assert_eq!(
+            list[0]["timeout"],
+            json!(CLAUDE_SESSION_END_TIMEOUT_SECS),
+            "{list}"
+        );
+        assert_eq!(list[1], user);
+        assert_eq!(
+            refreshed["hooks"]["SessionEnd"].as_array().unwrap().len(),
+            1
+        );
+
+        // A limit someone set on our hook is kept.
+        let mut custom = refreshed.clone();
+        custom["hooks"]["SessionEnd"][0]["hooks"][0]["timeout"] = json!(30);
+        write(&custom);
+        install();
+        assert_eq!(read(), custom);
+    }
+
+    #[test]
     fn configured_namespace_reads_claude_config_file() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let root = tmp.path();
@@ -6085,7 +6179,8 @@ mod tests {
         // `namespace: undefined` is never passed, and `projectDir` travels
         // with it for root-lookup spelling.
         assert!(CLI_HOOK_RUNNER_MJS.contains("readHarnessConfig(HARNESS, projectDir, RUNNER_DIR)"));
-        assert!(CLI_HOOK_RUNNER_MJS.contains(", projectDir });"));
+        let runner: String = CLI_HOOK_RUNNER_MJS.split_whitespace().collect();
+        assert!(runner.contains("init({config:{...envConfig,...config},projectDir,"));
     }
 
     /// Ownership is this project's canonical runner, not any path ending in
