@@ -1041,11 +1041,17 @@ mod tests {
         p.call("task_update", by_a(json!({ "status": "open" })))
             .await;
         p.follows("release", true).await;
-        p.call("task_update", json!({ "id": c, "status": "blocked" }))
-            .await;
+        p.call(
+            "task_update",
+            json!({ "id": c, "status": "blocked", "note": "waits on a decision" }),
+        )
+        .await;
         p.follows("block", true).await;
-        p.call("task_update", json!({ "id": c, "status": "open" }))
-            .await;
+        p.call(
+            "task_update",
+            json!({ "id": c, "status": "open", "note": "the decision came" }),
+        )
+        .await;
         p.follows("unblock", true).await;
 
         p.claim(&c, "ses-c").await;
