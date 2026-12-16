@@ -2289,10 +2289,11 @@ mod tests {
         assert_eq!(c.ended.unwrap().reason, EndReason::SessionEnded);
     }
 
-    /// The notes a clear writes by itself do not hide the one an agent left:
-    /// the new session's file still shows it.
+    /// After `/clear` the new session sees its own task's handoff in the
+    /// start reply, and the folder's session file carries no copy of it. A
+    /// session starting beside it with no task of its own sees none.
     #[tokio::test]
-    async fn session_handoff_after_clear_is_the_agents_note() {
+    async fn after_clear_the_start_reply_carries_the_sessions_own_handoff() {
         let f = fixture().await;
         seed(&f.store, "t-1", ("ses-a", None), &f.root(), NOW).await;
         let (task, vector) = load_task(&f.store, NS, "t-1").await.unwrap();
@@ -2304,9 +2305,17 @@ mod tests {
         send(&f, event("end", "ses-a", &f.root()), NOW).await;
         let mut start = event("start", "ses-c", &f.root());
         start["replaces"] = json!("ses-a");
-        send(&f, start, NOW + 1).await;
+        let reply = send(&f, start, NOW + 1).await;
 
-        assert_eq!(notes(&task_of(&f.store, "t-1").await).len(), 2);
+        let handoffs = reply["handoffs"].as_array().expect("handoffs");
+        assert_eq!(handoffs.len(), 1, "{reply}");
+        assert_eq!(handoffs[0]["task_id"], json!("t-1"), "{reply}");
+        assert!(
+            handoffs[0]["note"]
+                .as_str()
+                .is_some_and(|n| n.starts_with("handoff (end, ")),
+            "{reply}"
+        );
         let path = f
             .repo
             .path()
@@ -2314,11 +2323,10 @@ mod tests {
             .join("active_session.json");
         let file: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
         assert_eq!(file["session_id"], json!("ses-c"), "{file}");
-        assert_eq!(
-            file["handoff_note"],
-            json!("Next: run the parser tests"),
-            "{file}"
-        );
+        assert!(file.get("handoff_note").is_none(), "{file}");
+
+        let other = send(&f, event("start", "ses-z", &f.root()), NOW + 2).await;
+        assert_eq!(other["handoffs"], json!([]), "{other}");
     }
 
     /// The handover, not a fallback, is how a session after `/clear` gets
