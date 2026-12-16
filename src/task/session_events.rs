@@ -479,10 +479,16 @@ pub(crate) async fn handle_session_event_at(
                         excerpt: excerpt.as_deref(),
                         paths: &paths,
                     };
-                    note_session_tasks(
-                        &store, &namespace, old, &carried, &root, false, now, None, &mut did,
-                    )
-                    .await;
+                    {
+                        let mut w = SessionWrite {
+                            store: &store,
+                            namespace: namespace.as_str(),
+                            root: &root,
+                            now,
+                            did: &mut did,
+                        };
+                        note_session_tasks(&mut w, old, &carried, false, timed_at).await;
+                    }
                 }
                 replace_session(
                     &store, &namespace, &root, old, session, &reason, &ev, now, &mut did,
@@ -508,10 +514,14 @@ pub(crate) async fn handle_session_event_at(
                 excerpt: excerpt.as_deref(),
                 paths: &paths,
             };
-            end_session(
-                &store, &namespace, session, &handoff, &root, now, timed_at, &mut did,
-            )
-            .await;
+            let mut w = SessionWrite {
+                store: &store,
+                namespace: namespace.as_str(),
+                root: &root,
+                now,
+                did: &mut did,
+            };
+            end_session(&mut w, session, &handoff, timed_at).await;
         }
         SessionEventKind::Compact => {
             let paths = looked_up_paths(&root, session);
@@ -520,7 +530,14 @@ pub(crate) async fn handle_session_event_at(
                 excerpt: excerpt.as_deref(),
                 paths: &paths,
             };
-            compact_session(&store, &namespace, session, &handoff, &root, now, &mut did).await;
+            let mut w = SessionWrite {
+                store: &store,
+                namespace: namespace.as_str(),
+                root: &root,
+                now,
+                did: &mut did,
+            };
+            compact_session(&mut w, session, &handoff, timed_at).await;
         }
     }
     did.into_reply()
@@ -783,11 +800,11 @@ fn task_value(task: &Task) -> Value {
 
 /// The claim `session` holds on `task` and has not ended.
 fn held_claim(task: &Task, session: &str) -> Option<claim::Claim> {
-    if task.status() != Status::InProgress {
+    let value = task_value(task);
+    if claim::status_of(&value) != Some(Status::InProgress) {
         return None;
     }
-    claim::read_claim(&task_value(task))
-        .filter(|c| c.ended.is_none() && c.holder.session_id == session)
+    claim::read_claim(&value).filter(|c| c.ended.is_none() && c.holder.session_id == session)
 }
 
 fn row_task(row: &SearchResult) -> Task {
@@ -825,9 +842,7 @@ fn keep_legacy_lease(before: &Task, after: &mut Task) {
 /// Whether `row` is a task in progress at `now` (P3-13): the handler's clock,
 /// so retired-row filtering is testable against the injected time.
 fn in_progress(row: &SearchResult, now: i64) -> bool {
-    gate::is_task(row)
-        && !gate::is_retired(&row.payload.metadata, now)
-        && gate::task_status(row) == Status::InProgress
+    gate::is_task(row) && !gate::is_retired(&row.payload.metadata, now) && claim::in_progress(row)
 }
 
 /// The namespace's in-progress tasks at `now`.
@@ -841,6 +856,28 @@ async fn in_progress_tasks(
     Ok(rows)
 }
 
+/// What a handoff reports: `ended` only when the session's end was actually
+/// recorded. A suppressed end that cannot be re-dated leaves the lease in
+/// place, so reporting `ended` for it would claim a release that did not
+/// happen.
+fn handoff_action(end: bool, ended: bool) -> &'static str {
+    if end && ended {
+        "ended"
+    } else {
+        "handoff"
+    }
+}
+
+/// The write context shared by the session lifecycle handlers: the store,
+/// namespace, reporting folder, clock, and outcome sink.
+struct SessionWrite<'a> {
+    store: &'a Arc<dyn VectorStore>,
+    namespace: &'a str,
+    root: &'a Path,
+    now: i64,
+    did: &'a mut Outcome,
+}
+
 /// Whether `t` is after the event stamped `at`.
 fn is_after(t: i64, at: &str) -> bool {
     stamp_epoch(at).is_some_and(|event| t > event)
@@ -848,19 +885,25 @@ fn is_after(t: i64, at: &str) -> bool {
 
 /// The claim `session` had on `row` at its event stamped `at`. One this same
 /// event already ended still counts, so a report sent again after a failed
-/// write sees the same claims. A report can arrive late, so a claim made
-/// after its event does not count.
-fn claim_at_event(row: &SearchResult, session: &str, at: &str) -> Option<claim::Claim> {
+/// write sees the same claims. A report can arrive late, and a stamp later
+/// than the report's time is no evidence, so a claim dated after the event
+/// counts only with `later` (see [`worked_on`]).
+fn claim_at_event(
+    row: &SearchResult,
+    session: &str,
+    at: &str,
+    later: bool,
+) -> Option<claim::Claim> {
     claim::read_claim(row.payload.metadata.get("task")?).filter(|c| {
         c.holder.session_id == session
             && c.ended
                 .as_ref()
                 .is_none_or(|e| e.reason == EndReason::SessionEnded && e.at == at)
-            && !c
-                .claimed_at
-                .as_deref()
-                .and_then(stamp_epoch)
-                .is_some_and(|t| is_after(t, at))
+            && !(!later
+                && c.claimed_at
+                    .as_deref()
+                    .and_then(stamp_epoch)
+                    .is_some_and(|t| is_after(t, at)))
     })
 }
 
@@ -869,9 +912,10 @@ fn claim_at_event(row: &SearchResult, session: &str, at: &str) -> Option<claim::
 /// whose work its last message is not about. On a tie (a handover moves every
 /// claim at once) the task with the latest handoff wins, then the id. Only a
 /// claim it had at the event ([`claim_at_event`]) and a note from before it
-/// count.
-fn worked_on(rows: &[SearchResult], session: &str, at: &str) -> Option<String> {
-    let is_later = |t: i64| is_after(t, at);
+/// count, unless `later`: the caller asks again with it only when nothing
+/// is left without it, as when the clock went back behind every claim.
+fn worked_on(rows: &[SearchResult], session: &str, at: &str, later: bool) -> Option<String> {
+    let is_later = |t: i64| !later && is_after(t, at);
     let last_act = |task: &Value, c: &claim::Claim| {
         let noted = task
             .get("history")
@@ -897,7 +941,7 @@ fn worked_on(rows: &[SearchResult], session: &str, at: &str) -> Option<String> {
     rows.iter()
         .filter_map(|row| {
             let task = row.payload.metadata.get("task")?;
-            let c = claim_at_event(row, session, at)?;
+            let c = claim_at_event(row, session, at, later)?;
             let handoff_at = handoff_entry(task)
                 .and_then(|h| h.get("at"))
                 .and_then(Value::as_str)
@@ -918,38 +962,42 @@ fn worked_on(rows: &[SearchResult], session: &str, at: &str) -> Option<String> {
 /// subtasks done and is where the next session goes on. A task without
 /// subtasks is its own focus. When `end` is set, ends every live claim the
 /// session holds. One locked write per task. The looked-up paths are the
-/// reporting folder's (`root`): a task whose claim records another folder
+/// reporting folder's (`w.root`): a task whose claim records another folder
 /// gets the note without them (P3-3), because another folder's paths are not
-/// this claim's context.
+/// this claim's context. `event_at` is the report's own time when it carried
+/// a usable one (`occurred_at`); `now` is then that time.
 async fn note_session_tasks(
-    store: &Arc<dyn VectorStore>,
-    namespace: &str,
+    w: &mut SessionWrite<'_>,
     session: &str,
     handoff: &Handoff<'_>,
-    root: &Path,
     end: bool,
-    now: i64,
     event_at: Option<i64>,
-    did: &mut Outcome,
 ) {
     // The whole list: a task between two claims of one tree can be open.
-    let all = match task_rows(store, namespace).await {
+    let all = match task_rows(w.store, w.namespace).await {
         Ok(all) => all,
-        Err(e) => return did.failed.push(e),
+        Err(e) => return w.did.failed.push(e),
     };
     let mut rows: Vec<SearchResult> = all
         .iter()
-        .filter(|r| in_progress(r, now))
+        .filter(|r| in_progress(r, w.now))
         .cloned()
         .collect();
-    let root_str = root.to_string_lossy();
-    let at = utc(now);
+    let root_str = w.root.to_string_lossy();
+    let at = utc(w.now);
     // Worked out before any claim ends, from the claims the event found.
-    let target = worked_on(&rows, session, &at).and_then(|id| {
+    // Stamps later than the report do not count. A report without a usable
+    // time of its own is dated when it came in, so a later stamp there means
+    // the clock went back: only for such a report, and only when nothing else
+    // is left, do they count, so it still gets its handoff. A timed report
+    // can come in late, and a claim after its event is not what it is about.
+    let pick = |later: bool| worked_on(&rows, session, &at, later).map(|id| (id, later));
+    let retry = || event_at.is_none().then(|| pick(true)).flatten();
+    let target = pick(false).or_else(retry).and_then(|(id, later)| {
         let held = rows
             .iter()
-            .filter(|r| claim_at_event(r, session, &at).is_some());
-        let tree = TaskTree::new(&all, now);
+            .filter(|r| claim_at_event(r, session, &at, later).is_some());
+        let tree = TaskTree::new(&all, w.now);
         tree.focus_above(held.collect(), &id).map(|f| f.id.clone())
     });
     // The handoff first: a harness that exits can drop the request after the
@@ -962,10 +1010,10 @@ async fn note_session_tasks(
         }
         let lock = claim_lock(&row.id);
         let _guard = lock.lock().await;
-        let (task, vector) = match load_task(store, namespace, &row.id).await {
+        let (task, vector) = match load_task(w.store, w.namespace, &row.id).await {
             Ok(found) => found,
             Err(e) => {
-                did.failed.push(format!("{}: {e}", row.id));
+                w.did.failed.push(format!("{}: {e}", row.id));
                 continue;
             }
         };
@@ -985,16 +1033,16 @@ async fn note_session_tasks(
         // and stays free to claim the usual way.
         let live = claim::liveness(
             Some(&held),
-            claim::updated_at_of(Some(&task_value(&task)), now),
-            now,
+            claim::updated_at_of(Some(&task_value(&task)), w.now),
+            w.now,
         ) == KernelClaimState::Live;
         let end = end && live;
         // The reporting folder's paths only belong on claims recorded here
         // (or with no folder recorded); see the fn doc (P3-3/P3-11).
         let (_, recorded) = claim::scope_of(Some(&task_value(&task)));
         let foreign = recorded
-            .filter(|w| !w.is_empty())
-            .is_some_and(|w| !crate::paths::same_location(&w, &root_str));
+            .filter(|folder| !folder.is_empty())
+            .is_some_and(|folder| !crate::paths::same_location(&folder, &root_str));
         let note_handoff = Handoff {
             reason: handoff.reason,
             excerpt: handoff.excerpt,
@@ -1005,7 +1053,7 @@ async fn note_session_tasks(
             &note_handoff.note(task.status().as_str(), &at),
             &mut redactions,
         );
-        let write = is_target && replaces_handoff(&task_value(&task), session, &note, now);
+        let write = is_target && replaces_handoff(&task_value(&task), session, &note, w.now);
         if !write && !end {
             continue;
         }
@@ -1024,26 +1072,78 @@ async fn note_session_tasks(
             // A claim read from the old fields becomes a claim object here,
             // so its end is recorded where the next session reads it.
             held.legacy = false;
-            claim::end_claim(&mut held, EndReason::SessionEnded, &at, None, None);
+            let outcome = claim::end_claim(&mut held, EndReason::SessionEnded, &at, None, None);
+            if outcome == claim::EndOutcome::Suppressed {
+                // The event stamp predates the claim's cycle (a backward
+                // clock or a future-dated claim), so the guard refuses it.
+                // Re-stamping at the cycle anchor is deliberate: the lease
+                // must clear, and until the clock catches up the recorded end
+                // is future-dated, which suspends the holder's revive window
+                // (revive_due) -- an accepted, documented consequence.
+                //
+                // The event carries no cycle id, so an end from an older
+                // cycle is recognisable only by its stamp or as a verbatim
+                // replay of the handoff note, and the repeat/replay check
+                // above already drops the replay. What remains is
+                // indistinguishable between clock skew and a delayed
+                // distinct-note end; this clears the live lease rather than
+                // strand it.
+                if let Some(anchor) = held.claimed_at.clone() {
+                    match claim::end_claim(&mut held, EndReason::SessionEnded, &anchor, None, None)
+                    {
+                        claim::EndOutcome::Recorded => tracing::warn!(
+                            session,
+                            task = %task.id,
+                            stamp = %at,
+                            anchor = %anchor,
+                            "handoff end stamp predates the claim cycle; end dated at the anchor"
+                        ),
+                        // Unreachable under the current guard: the retry is
+                        // entered only after a suppression, which requires a
+                        // readable anchor later than the event stamp (an
+                        // unreadable anchor records on the first call), and
+                        // the retry stamp is that anchor, accepted by
+                        // same-cycle equality. Kept for a guard-semantics
+                        // change; no end was recorded.
+                        claim::EndOutcome::Suppressed => tracing::warn!(
+                            session,
+                            task = %task.id,
+                            stamp = %at,
+                            anchor = %anchor,
+                            "handoff end retry suppressed: anchor unreadable or guard changed; no end recorded"
+                        ),
+                    }
+                } else {
+                    // Unreachable today: with no stored end and a parseable
+                    // event stamp, suppression implies a readable
+                    // claimed_at. Kept as a diagnostic if that changes.
+                    tracing::warn!(
+                        session,
+                        task = %task.id,
+                        stamp = %at,
+                        "handoff end suppressed with no readable anchor; no end recorded"
+                    );
+                }
+            }
             claim::write_claim(task_obj_mut(&mut noted.payload), &held, None);
         }
         keep_legacy_lease(&task, &mut noted);
         let task = noted;
-        if let Err(e) = save_task(store, namespace, &task.id, vector, task.payload).await {
+        if let Err(e) = save_task(w.store, w.namespace, &task.id, vector, task.payload).await {
             tracing::warn!("session {session}: handoff on {} not saved: {e}", task.id);
-            did.failed.push(format!("{}: {e}", task.id));
+            w.did.failed.push(format!("{}: {e}", task.id));
             continue;
         }
         let mut entry = Map::new();
         entry.insert("task_id".into(), json!(task.id));
         entry.insert(
             "action".into(),
-            json!(if end { "ended" } else { "handoff" }),
+            json!(handoff_action(end, held.ended.is_some())),
         );
         if !redactions.is_empty() {
             entry.insert("redactions".into(), json!(redactions));
         }
-        did.did.push(Value::Object(entry));
+        w.did.did.push(Value::Object(entry));
     }
 }
 
@@ -1051,35 +1151,22 @@ async fn note_session_tasks(
 /// claim it holds ends, in any folder of the namespace and whichever of its
 /// agents holds it. The task stays in progress; releasing it remains an explicit act.
 async fn end_session(
-    store: &Arc<dyn VectorStore>,
-    namespace: &str,
+    w: &mut SessionWrite<'_>,
     session: &str,
     handoff: &Handoff<'_>,
-    root: &Path,
-    now: i64,
     event_at: Option<i64>,
-    did: &mut Outcome,
 ) {
-    note_session_tasks(
-        store, namespace, session, handoff, root, true, now, event_at, did,
-    )
-    .await;
+    note_session_tasks(w, session, handoff, true, event_at).await;
 }
 
 /// Compaction: the handoff note only; the session keeps its claims.
 async fn compact_session(
-    store: &Arc<dyn VectorStore>,
-    namespace: &str,
+    w: &mut SessionWrite<'_>,
     session: &str,
     handoff: &Handoff<'_>,
-    root: &Path,
-    now: i64,
-    did: &mut Outcome,
+    event_at: Option<i64>,
 ) {
-    note_session_tasks(
-        store, namespace, session, handoff, root, false, now, None, did,
-    )
-    .await;
+    note_session_tasks(w, session, handoff, false, event_at).await;
 }
 
 /// The claim `old` held on `task` until its own end, when the kernel lets
@@ -1090,10 +1177,10 @@ async fn compact_session(
 /// session `old` (or its subagent) may have worked and claimed in another
 /// worktree than the one it started in, or named none.
 fn handover_candidate(task: &Task, old: &str, now: i64) -> Option<claim::Claim> {
-    if task.status() != Status::InProgress {
+    let value = task_value(task);
+    if claim::status_of(&value) != Some(Status::InProgress) {
         return None;
     }
-    let value = task_value(task);
     let c = claim::read_claim(&value).filter(|c| c.holder.session_id == old)?;
     let state = claim::liveness(Some(&c), claim::updated_at_of(Some(&value), now), now);
     let since_end = c
@@ -1297,7 +1384,7 @@ pub(crate) fn handoffs_for(
 ) -> Vec<Value> {
     let mut out = Vec::new();
     for row in rows {
-        if gate::task_status(row) != Status::InProgress {
+        if !claim::in_progress(row) {
             continue;
         }
         let Some(value) = row.payload.metadata.get("task") else {
@@ -1451,6 +1538,9 @@ mod tests {
     }
 
     /// A store whose namespace's registry root is a fresh git checkout.
+    // Legacy fixture: it holds the process-wide env lock across awaits by
+    // design (it serializes filesystem fixtures against env-mutating tests).
+    #[allow(clippy::await_holding_lock)]
     async fn fixture() -> Fixture {
         let guard = crate::daemon::project_root_env_test_lock();
         let dir = std::env::temp_dir().join(format!("ns-lifecycle-{}", uuid::Uuid::new_v4()));
@@ -1542,6 +1632,32 @@ mod tests {
         claim::read_claim(&task_of(store, id).await).expect("claim")
     }
 
+    /// Rewrites the stored claim's clocks, so a test can tell the cycle
+    /// anchor (`claimed_at`) from the last sighting (`seen_at`).
+    async fn set_claim_clock(
+        store: &Arc<dyn VectorStore>,
+        id: &str,
+        claimed_at: &str,
+        seen_at: &str,
+    ) {
+        let (vector, mut payload) = store.get(NS, id).await.unwrap().expect("task row");
+        // Edit the task inside the existing metadata object: rebuilding it
+        // would silently drop sibling keys a fixture carries.
+        let mut metadata = payload.metadata.as_object().cloned().unwrap_or_default();
+        let mut task = metadata
+            .get("task")
+            .and_then(Value::as_object)
+            .cloned()
+            .expect("task object");
+        let mut c = claim::read_claim(&Value::Object(task.clone())).expect("claim");
+        c.claimed_at = Some(claimed_at.to_string());
+        c.seen_at = Some(seen_at.to_string());
+        claim::write_claim(&mut task, &c, Some("agent"));
+        metadata.insert("task".into(), Value::Object(task));
+        payload.metadata = Value::Object(metadata);
+        store.upsert(NS, id, vector, payload).await.unwrap();
+    }
+
     fn notes(task: &Value) -> Vec<String> {
         task["history"]
             .as_array()
@@ -1595,6 +1711,13 @@ mod tests {
     impl VectorStore for FlakyStore {
         async fn init(&self, namespace: &str) -> anyhow::Result<()> {
             self.inner.init(namespace).await
+        }
+
+        async fn active_generation_snapshot(
+            &self,
+            namespace: &str,
+        ) -> anyhow::Result<Vec<(String, u64, u64)>> {
+            self.inner.active_generation_snapshot(namespace).await
         }
 
         async fn upsert(
@@ -2808,6 +2931,100 @@ mod tests {
         assert!(claim_of(&f.store, "t-admin").await.ended.is_some());
     }
 
+    /// A future-dated claim makes the event stamp predate the claim's
+    /// cycle, and the cycle guard refuses it. The lease must still end: the
+    /// end is dated at the claim's own cycle anchor (`claimed_at`), not the
+    /// later sighting, instead of leaving a live lease behind an "ended"
+    /// report.
+    #[tokio::test]
+    async fn end_session_dates_the_end_at_the_anchor_when_the_clock_rolled_back() {
+        let f = fixture().await;
+        seed(&f.store, "t-skew", ("ses-a", None), &f.root(), NOW + 100).await;
+        // The anchor is the cycle start; the sighting is later. Only
+        // claimed_at can produce the asserted end stamp.
+        set_claim_clock(&f.store, "t-skew", &utc(NOW + 100), &utc(NOW + 200)).await;
+        let body = event("end", "ses-a", &f.root());
+        let reply = handle_session_event_at(
+            SessionEvent::from_json(&body),
+            f.store.clone(),
+            "ses-a",
+            NOW + 5,
+        )
+        .await;
+        assert_eq!(reply["ok"], json!(true), "{reply}");
+        assert_eq!(reply["did"][0]["action"], json!("ended"), "{reply}");
+        let c = claim_of(&f.store, "t-skew").await;
+        let ended = c.ended.clone().expect("the lease must not stay live");
+        assert_eq!(ended.reason, EndReason::SessionEnded);
+        assert_eq!(
+            ended.at,
+            utc(NOW + 100),
+            "dated at the cycle anchor, not the sighting"
+        );
+        let task = task_of(&f.store, "t-skew").await;
+        assert!(
+            task.get("session_id").is_none(),
+            "the lease fields must clear: {task}"
+        );
+        // The only claim is dated after the report: with no other task
+        // left, it still gets the handoff.
+        assert!(!handoff(&task).is_empty(), "{task}");
+    }
+
+    /// A claim dated far after the report is no evidence while another
+    /// task is left: the handoff goes on the task the session worked on.
+    #[tokio::test]
+    async fn a_future_dated_claim_does_not_take_the_handoff() {
+        let f = fixture().await;
+        seed(&f.store, "t-worked", ("ses-a", None), &f.root(), NOW - 60).await;
+        seed(&f.store, "t-ahead", ("ses-a", None), &f.root(), NOW + 4000).await;
+        let mut body = event("end", "ses-a", &f.root());
+        body["excerpt"] = json!("Wrote the parser");
+        let reply = send(&f, body, NOW).await;
+        assert_eq!(reply["ok"], json!(true), "{reply}");
+        let worked = task_of(&f.store, "t-worked").await;
+        assert!(handoff(&worked).contains("Wrote the parser"), "{worked}");
+        assert_eq!(handoff(&task_of(&f.store, "t-ahead").await), "");
+    }
+
+    /// A true backward wall clock: the daemon clock is behind the claim it
+    /// just read, so the event stamp predates the whole cycle. The end is
+    /// still recorded, dated at the anchor, and reported as ended.
+    #[tokio::test]
+    async fn end_session_dates_the_end_at_the_anchor_when_the_wall_clock_went_back() {
+        let f = fixture().await;
+        seed(&f.store, "t-back", ("ses-b", None), &f.root(), NOW).await;
+        let body = event("end", "ses-b", &f.root());
+        let reply = handle_session_event_at(
+            SessionEvent::from_json(&body),
+            f.store.clone(),
+            "ses-b",
+            NOW - 500,
+        )
+        .await;
+        assert_eq!(reply["ok"], json!(true), "{reply}");
+        assert_eq!(reply["did"][0]["action"], json!("ended"), "{reply}");
+        let c = claim_of(&f.store, "t-back").await;
+        let ended = c.ended.clone().expect("the lease must not stay live");
+        assert_eq!(ended.at, utc(NOW), "dated at the cycle anchor");
+        let task = task_of(&f.store, "t-back").await;
+        assert!(
+            !handoff(&task).is_empty(),
+            "the handoff still lands: {task}"
+        );
+    }
+
+    /// The report selector is guarded: only a recorded end may be reported
+    /// as ended. The handler's anchor retry makes the negative branch
+    /// unreachable from a fixture, so the pure selector is tested directly.
+    #[test]
+    fn handoff_action_reports_only_a_recorded_end() {
+        assert_eq!(handoff_action(true, true), "ended");
+        assert_eq!(handoff_action(true, false), "handoff");
+        assert_eq!(handoff_action(false, true), "handoff");
+        assert_eq!(handoff_action(false, false), "handoff");
+    }
+
     /// #723 P1: a plugin presents its opaque harness session id with the
     /// daemon bearer (anonymous), so an end the reporting folder evidences
     /// is bound to that session's identity, not the caller's principal.
@@ -3876,6 +4093,24 @@ mod tests {
         }
     }
 
+    /// A timed report that comes in late, when every claim of its session
+    /// is dated after its event, writes no handoff: those claims are not
+    /// what its last message was about.
+    #[tokio::test]
+    async fn a_late_timed_report_with_only_later_claims_writes_no_handoff() {
+        for kind in ["compact", "end"] {
+            let f = fixture().await;
+            seed(&f.store, "t-since", ("ses-a", None), &f.root(), NOW + 30).await;
+            seed(&f.store, "t-ahead", ("ses-a", None), &f.root(), NOW + 100).await;
+            let late = report(&f, kind, "ses-a", "Wrote the parser", NOW);
+            let reply = send(&f, late, NOW + 60).await;
+            assert_eq!(reply["ok"], json!(true), "{kind}: {reply}");
+            for id in ["t-since", "t-ahead"] {
+                assert_eq!(handoff(&task_of(&f.store, id).await), "", "{kind}: {id}");
+            }
+        }
+    }
+
     #[tokio::test]
     async fn an_emptier_or_older_report_does_not_overwrite_the_handoff() {
         let f = fixture().await;
@@ -4197,7 +4432,7 @@ mod tests {
                 put_below(&f.store, id, &["t-a"]).await;
                 let (mut task, vector) = load_task(&f.store, NS, id).await.unwrap();
                 let mut c = claim_of(&f.store, id).await;
-                claim::end_claim(&mut c, EndReason::SessionEnded, &utc(NOW), None, None);
+                let _ = claim::end_claim(&mut c, EndReason::SessionEnded, &utc(NOW), None, None);
                 claim::write_claim(task_obj_mut(&mut task.payload), &c, None);
                 save_task(&f.store, NS, id, vector, task.payload)
                     .await
@@ -4627,7 +4862,7 @@ mod tests {
             corrupt_downgraded: false,
         };
         if let Some(at) = ended_at {
-            claim::end_claim(&mut c, EndReason::SessionEnded, &utc(at), None, None);
+            let _ = claim::end_claim(&mut c, EndReason::SessionEnded, &utc(at), None, None);
         }
         claim::write_claim(&mut task, &c, None);
         task.insert("history".into(), json!([{ "session": session, "at": utc(now - 5), "note": format!("handoff (end, {}): status in_progress.", utc(now - 5)) }]));

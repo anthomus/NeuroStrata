@@ -493,10 +493,9 @@ async fn rules_a_ruling_may_change(
         let ns = namespace.to_string();
         let note2 = note.to_string();
         let vector2 = vector.clone();
-        let search_handle =
-            tokio::spawn(
-                async move { ruling_search_round(&store2, &ns, vector2, &note2, fetch).await },
-            );
+        let search_handle = tokio::spawn(crate::store::ladybug::as_current_caller(async move {
+            ruling_search_round(&store2, &ns, vector2, &note2, fetch).await
+        }));
         let round = tokio::time::timeout_at(deadline, search_handle).await;
         let hits = match round {
             Ok(Ok(Ok(result))) => result,
@@ -588,7 +587,9 @@ async fn ruling_candidates_still_nameable(
     let store2 = Arc::clone(store);
     let ns = namespace.to_string();
     let ids2 = ids.clone();
-    let read_handle = tokio::spawn(async move { store2.get_many(&[ns.as_str()], &ids2).await });
+    let read_handle = tokio::spawn(crate::store::ladybug::as_current_caller(async move {
+        store2.get_many(&[ns.as_str()], &ids2).await
+    }));
     let fresh: HashMap<String, MemoryPayload> = match tokio::time::timeout_at(deadline, read_handle)
         .await
     {
@@ -724,7 +725,9 @@ fn first_sentence(content: &str) -> String {
 
 /// Byte budget for the session-start memory sections: the handoff note and
 /// the Golden Rules block. Whole rules are kept while they fit; the rest fall
-/// back to their first sentence, so the block never ends mid-sentence.
+/// back to their first sentence, so the block never ends mid-sentence. The
+/// subagent block ([`SUBAGENT_PROMPT_TARGET_CHARS`]) has no such limit: this
+/// session can fetch the rest, a blank subagent has only the block.
 pub const SESSION_START_SECTION_MAX_BYTES: usize = 4096;
 
 /// The handoff note is the context an agent needs first, but it shares the
@@ -1747,6 +1750,10 @@ async fn save_task(
 
 /// Pure staging helper for kinetic `TransitionTask` effects.
 /// Never writes to storage and unconditionally forbids transitioning to `done` (Lock 2).
+/// A change beyond a note (see [`claim::needs_holder`]) runs the same holder
+/// check as `neurostrata_task_update` against `caller_session`, the session
+/// the call came from; `session` is only the tag the history entry records.
+#[allow(clippy::too_many_arguments)]
 pub fn stage_task_transition_at(
     id: &str,
     payload: &MemoryPayload,
@@ -1754,6 +1761,7 @@ pub fn stage_task_transition_at(
     note: &str,
     actor: &str,
     session: &str,
+    caller_session: Option<&str>,
     now_ts: i64,
 ) -> Result<(String, String, MemoryPayload), String> {
     let target_status = machine::Status::parse(new_status)
@@ -1811,6 +1819,22 @@ pub fn stage_task_transition_at(
             if let Some(last) = history.last_mut().and_then(|e| e.as_object_mut()) {
                 last.insert("at".to_string(), serde_json::json!(now_ts));
             }
+        }
+    }
+
+    let row = payload.metadata.get("task").cloned().unwrap_or_default();
+    let next_row = next_task
+        .payload
+        .metadata
+        .get("task")
+        .cloned()
+        .unwrap_or_default();
+    // Claim liveness is wall time; `now_ts` may be the action clock, which
+    // can run ahead of it under load.
+    if claim::needs_holder(&row, &next_row) {
+        let wall = chrono::Utc::now().timestamp();
+        if let Some(why) = claim::refuse_non_holder(&row, caller_session, wall) {
+            return Err(format!("task {id} {why}"));
         }
     }
 
@@ -1895,18 +1919,30 @@ fn build_task_payload(
     (payload, redactions)
 }
 
-async fn write_task_row(
-    store: &Arc<dyn VectorStore>,
-    emb: &Arc<dyn Embedder>,
-    namespace: &str,
-    id: &str,
-    content: &str,
-    user_id: &str,
-    agent_name: Option<&str>,
+struct TaskWrite<'a> {
+    store: &'a Arc<dyn VectorStore>,
+    emb: &'a Arc<dyn Embedder>,
+    namespace: &'a str,
+    content: &'a str,
+    user_id: &'a str,
+    agent_name: Option<&'a str>,
     task_meta: Map<String, Value>,
     top_level: Map<String, Value>,
-    surface: &str,
-) -> Result<(MemoryPayload, usize), String> {
+    surface: &'a str,
+}
+
+async fn write_task_row(write: TaskWrite<'_>, id: &str) -> Result<(MemoryPayload, usize), String> {
+    let TaskWrite {
+        store,
+        emb,
+        namespace,
+        content,
+        user_id,
+        agent_name,
+        task_meta,
+        top_level,
+        surface,
+    } = write;
     if let Some(rejection) = scan_task_row_payload(
         content, user_id, agent_name, &task_meta, &top_level, surface,
     ) {
@@ -1931,18 +1967,18 @@ async fn write_task_row(
 }
 
 /// Allocates a collision-free id and writes the task.
-#[allow(clippy::too_many_arguments)]
-async fn store_new_task(
-    store: &Arc<dyn VectorStore>,
-    emb: &Arc<dyn Embedder>,
-    namespace: &str,
-    content: &str,
-    user_id: &str,
-    agent_name: Option<&str>,
-    task_meta: Map<String, Value>,
-    top_level: Map<String, Value>,
-    surface: &str,
-) -> Result<(String, MemoryPayload), String> {
+async fn store_new_task(write: TaskWrite<'_>) -> Result<(String, MemoryPayload), String> {
+    let TaskWrite {
+        store,
+        emb,
+        namespace,
+        content,
+        user_id,
+        agent_name,
+        task_meta,
+        top_level,
+        surface,
+    } = write;
     // Judge the assembled payload before the schema init below: a refused
     // creation must not leave a freshly initialized namespace behind.
     if let Some(rejection) = scan_task_row_payload(
@@ -1964,7 +2000,18 @@ async fn store_new_task(
         )
     })?;
     let (payload, _redactions) = write_task_row(
-        store, emb, namespace, &id, content, user_id, agent_name, task_meta, top_level, surface,
+        TaskWrite {
+            store,
+            emb,
+            namespace,
+            content,
+            user_id,
+            agent_name,
+            task_meta,
+            top_level,
+            surface,
+        },
+        &id,
     )
     .await?;
     Ok((id, payload))
@@ -3621,25 +3668,51 @@ fn persist_session_file_classified(
     }
 }
 
-/// The single rendered prompt used for BOTH the budget measurement and the
-/// final output, so a prompt that measures under 3,500 chars cannot grow past
-/// it in the copy that is actually emitted. Golden Rule ids/never dropped:
-/// shedding only tightens their snippet after hits/bridges/taxonomy are gone.
+/// The size the subagent block aims for, not a limit: code and doc rows, then
+/// bridges, then taxonomy give way to it. Golden Rules and other memory rows
+/// never do, so they can take the block past it.
+const SUBAGENT_PROMPT_TARGET_CHARS: usize = 3500;
+
+/// The block's one line naming what was left out to meet its target; `None`
+/// when nothing was. Only the rows have a tool that finds them again.
+fn left_out_line(rows: usize, bridges: bool, background: bool) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    if rows > 0 {
+        parts.push(format!("code or document rows ({rows})"));
+    }
+    if bridges {
+        parts.push("cross-domain bridges".to_string());
+    }
+    if background {
+        parts.push("project background".to_string());
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    let finds = if rows > 0 {
+        "; neurostrata_search_memory finds the rows"
+    } else {
+        ""
+    };
+    Some(format!(
+        "  - (left out for length: {}{finds})",
+        parts.join(", ")
+    ))
+}
+
+/// Render the subagent block; `entries` are its memory lines.
 fn render_subagent_prompt(
     namespace: &str,
     task_id: &str,
     goal: &str,
-    golden_lines: &[String],
-    kept_hits: &[String],
+    entries: &[String],
     bridges_prompt: &str,
     taxonomy_prompt: &str,
 ) -> String {
-    let mut combined: Vec<String> = golden_lines.to_vec();
-    combined.extend(kept_hits.iter().cloned());
-    let hits_block = if combined.is_empty() {
+    let hits_block = if entries.is_empty() {
         "  - (no pre-existing memories matched; run neurostrata_search_memory / neurostrata_memories_for_file as you explore)".to_string()
     } else {
-        combined.join("\n")
+        entries.join("\n")
     };
     format!(
         "### NeuroStrata Task & Graph Context (PASTE INTO ALL SUBAGENT PROMPTS)\n\
@@ -3657,17 +3730,14 @@ fn render_subagent_prompt(
     )
 }
 
-/// Rebuild the Golden Rule prompt lines at a shorter snippet length. Every
-/// rule keeps its id and its line — only the snippet shrinks (240 -> 60 min).
-fn golden_prompt_lines<'a>(
-    golden_rules: impl IntoIterator<Item = &'a SearchResult>,
-    snippet_len: usize,
-) -> Vec<String> {
+/// The Golden Rule prompt lines, each rule whole: the block is pasted into a
+/// blank subagent, which has no other copy of the rules.
+fn golden_prompt_lines(golden_rules: &[SearchResult]) -> Vec<String> {
     golden_rules
-        .into_iter()
+        .iter()
         .map(|r| {
-            let snippet: String = r.payload.content.chars().take(snippet_len).collect();
-            let presented = crate::rdf::provenance::decorate_content(&snippet, &r.payload.metadata);
+            let presented =
+                crate::rdf::provenance::decorate_content(&r.payload.content, &r.payload.metadata);
             format!(
                 "  - [GOLDEN {}] `{}`: {}",
                 r.payload.memory_type,
@@ -3754,7 +3824,10 @@ fn seed_expand_next_hops(namespace: &str, seeds: &[String], edges: &[Value]) -> 
 /// protocol) -> `CONFIG_WRITE_LOCK` (the atomic writer). A caller that needs
 /// several sessions' locks takes them in the order of their ids, and nothing
 /// takes a session's lock while it holds a `claim_lock`. A holder never
-/// takes a second task's `claim_lock`, and [`refresh_active_session_file`] /
+/// takes a second task's `claim_lock`, except that action apply/revert and
+/// scenario commit hold their tasks' claim locks together, taken in id
+/// order, and take no session lock while holding them.
+/// [`refresh_active_session_file`] /
 /// [`clear_finished_task_from_session_file`] never take one at all: they run
 /// under a claim-holder's guard (or a snapshot) and only reach for the session
 /// file. Following that order is what keeps claim/complete/update from
@@ -4685,11 +4758,8 @@ async fn in_progress_task(
             return Err(());
         }
     };
-    let now = chrono::Utc::now().timestamp();
-    let expired = payload
-        .metadata
-        .get("valid_to")
-        .is_some_and(|v| !v.is_null() && v.as_i64().unwrap_or(0) <= now);
+    // The same retired check as the claims and the push gate.
+    let expired = gate::is_retired(&payload.metadata, chrono::Utc::now().timestamp());
     let task = Task {
         id: id.to_string(),
         payload,
@@ -5725,10 +5795,10 @@ pub(crate) async fn clear_finished_task_from_session_file(
 }
 
 /// The session-file roots a task finishing now may have been written to:
-/// the worktree its claim recorded, and the root the caller names.
-fn session_file_roots_for(args: &Value, task: &Task) -> Vec<std::path::PathBuf> {
-    let recorded = task
-        .claim_fields()
+/// the worktree the claim on its row `payload` recorded, and the root the
+/// caller names.
+fn session_file_roots_for(args: &Value, payload: &MemoryPayload) -> Vec<std::path::PathBuf> {
+    let recorded = claim::legacy_view_of(payload.metadata.get("task"))
         .worktree
         .filter(|s| !s.trim().is_empty())
         .map(std::path::PathBuf::from);
@@ -5778,12 +5848,12 @@ pub async fn build_task_graph_context_with_delivery(
 ) -> (Value, String) {
     let golden_rules = collect_golden_rules(store, namespace, None).await;
     let mut golden_json = Vec::new();
-    let mut golden_lines: Vec<String> = Vec::new();
-    let mut golden_snippet_len = 240usize;
+    // Every rule, also the held and deferred ones below: the byte budget is
+    // for the session's own reply, and a subagent has no later call.
+    let golden_lines = golden_prompt_lines(&golden_rules);
     let mut seen_ids: HashSet<String> = HashSet::new();
     let mut golden_bytes: usize = 0;
     let mut shown_fresh: usize = 0;
-    let mut shown_golden: Vec<&SearchResult> = Vec::new();
     let mut held_golden_ids: Vec<String> = Vec::new();
     let mut held_golden_json: Vec<Value> = Vec::new();
 
@@ -5822,21 +5892,12 @@ pub async fn build_task_graph_context_with_delivery(
             held_golden_ids.push(r.id.clone());
             held_golden_json.push(entry.clone());
             seen_ids.insert(r.id.clone());
-            let snippet: String = r.payload.content.chars().take(240).collect();
-            let line_presented =
-                crate::rdf::provenance::decorate_content(&snippet, &r.payload.metadata);
-            golden_lines.push(format!(
-                "  - [GOLDEN {}] `{}`: {}",
-                r.payload.memory_type,
-                r.id,
-                line_presented.replace('\n', " ")
-            ));
             continue;
         }
         if shown_fresh > 0 && golden_bytes.saturating_add(rule_bytes) > TASK_GOLDEN_RULE_MAX_BYTES {
-            // Defer whole rule: exclude from this call's delivered context AND
-            // prompt (no partial leak), and do NOT record delivery keys so a
-            // later call can send it whole once budget is free.
+            // Defer whole rule: exclude from this call's delivered context, and
+            // do NOT record delivery keys so a later call can send it whole
+            // once budget is free.
             seen_ids.insert(r.id.clone());
             continue;
         }
@@ -5844,16 +5905,6 @@ pub async fn build_task_graph_context_with_delivery(
         shown_fresh += 1;
         seen_ids.insert(r.id.clone());
         golden_json.push(entry);
-        shown_golden.push(r);
-        let snippet: String = r.payload.content.chars().take(240).collect();
-        let line_presented =
-            crate::rdf::provenance::decorate_content(&snippet, &r.payload.metadata);
-        golden_lines.push(format!(
-            "  - [GOLDEN {}] `{}`: {}",
-            r.payload.memory_type,
-            r.id,
-            line_presented.replace('\n', " ")
-        ));
     }
 
     // Hybrid seed selection (R2.1): use the hybrid search path rather than raw
@@ -5881,7 +5932,9 @@ pub async fn build_task_graph_context_with_delivery(
             .unwrap_or_default()
     };
     let mut hits_json = Vec::new();
-    let mut hit_lines: Vec<String> = Vec::new();
+    // Each line with whether it is a code or doc row: only those may give way
+    // to the size.
+    let mut kept_hits: Vec<(bool, String)> = Vec::new();
     for r in raw_hits {
         if r.id == task_id
             || seen_ids.contains(&r.id)
@@ -5917,16 +5970,19 @@ pub async fn build_task_graph_context_with_delivery(
             .get("depends_on")
             .cloned()
             .unwrap_or(Value::Null);
-        hit_lines.push(format!(
-            "  - [{}] `{}` ({}): {}",
-            r.payload.memory_type,
-            r.id,
-            if r.payload.location.is_empty() {
-                "memory"
-            } else {
-                &r.payload.location
-            },
-            presented.replace('\n', " ")
+        kept_hits.push((
+            is_structural_memory(&r.payload.memory_type),
+            format!(
+                "  - [{}] `{}` ({}): {}",
+                r.payload.memory_type,
+                r.id,
+                if r.payload.location.is_empty() {
+                    "memory"
+                } else {
+                    &r.payload.location
+                },
+                presented.replace('\n', " ")
+            ),
         ));
         let mut entry = json!({
             "id": r.id,
@@ -5949,7 +6005,6 @@ pub async fn build_task_graph_context_with_delivery(
             break;
         }
     }
-    let mut kept_hits = hit_lines.clone();
     // Partition the retrieved items into reserved normative memories and structural anchors.
     let normative_memories: Vec<Value> = hits_json
         .iter()
@@ -6138,55 +6193,58 @@ pub async fn build_task_graph_context_with_delivery(
         })
         .unwrap_or_default();
 
-    // Full-prompt budget enforcement (Task 13 P1-9): one renderer for both
-    // measuring and output. Cap the Goal line, then shed in R2.4 order.
+    // One renderer for both measuring and output. Cut the Goal line, then shed
+    // in R2.4 order until the block meets its target or only Golden Rules and
+    // the at most five other memory rows are left. The line that says what was
+    // left out is added last and not measured, so it never costs more content.
     let goal: String = payload.content.chars().take(240).collect();
-    loop {
-        let candidate = render_subagent_prompt(
-            namespace,
-            task_id,
-            &goal,
-            &golden_lines,
-            &kept_hits,
-            &bridges_prompt,
-            &taxonomy_prompt,
-        );
-        if candidate.chars().count() <= 3500 {
-            break;
+    let (mut rows_out, mut bridges_out, mut background_out) = (0usize, false, false);
+    let subagent_prompt = loop {
+        let mut entries = golden_lines.clone();
+        entries.extend(kept_hits.iter().map(|(_, line)| line.clone()));
+        let render = |entries: &[String]| {
+            render_subagent_prompt(
+                namespace,
+                task_id,
+                &goal,
+                entries,
+                &bridges_prompt,
+                &taxonomy_prompt,
+            )
+        };
+        let candidate = render(&entries);
+        let chars = candidate.chars().count();
+        if chars > SUBAGENT_PROMPT_TARGET_CHARS {
+            if let Some(last) = kept_hits.iter().rposition(|(structural, _)| *structural) {
+                kept_hits.remove(last);
+                rows_out += 1;
+                continue;
+            }
+            if !bridges_prompt.is_empty() {
+                bridges_prompt = String::new();
+                bridges_out = true;
+                continue;
+            }
+            if !taxonomy_prompt.is_empty() {
+                taxonomy_prompt = String::new();
+                background_out = true;
+                continue;
+            }
+            tracing::warn!(
+                task_id,
+                chars,
+                golden_rules = golden_lines.len(),
+                "subagent prompt block is over its {SUBAGENT_PROMPT_TARGET_CHARS}-character target"
+            );
         }
-        if !kept_hits.is_empty() {
-            kept_hits.pop();
-        } else if !bridges_prompt.is_empty() {
-            bridges_prompt = String::new();
-        } else if !taxonomy_prompt.is_empty() {
-            taxonomy_prompt = String::new();
-        } else if golden_snippet_len > 60 {
-            golden_snippet_len = std::cmp::max(60, golden_snippet_len.saturating_sub(30));
-            golden_lines = golden_prompt_lines(shown_golden.iter().copied(), golden_snippet_len);
-        } else {
-            break;
+        match left_out_line(rows_out, bridges_out, background_out) {
+            Some(line) => {
+                entries.push(line);
+                break render(&entries);
+            }
+            None => break candidate,
         }
-    }
-    let mut subagent_prompt = render_subagent_prompt(
-        namespace,
-        task_id,
-        &goal,
-        &golden_lines,
-        &kept_hits,
-        &bridges_prompt,
-        &taxonomy_prompt,
-    );
-    // Review IMPORTANT-3: an extreme Golden Rule load can still exceed 3,500
-    // after every shed stage. Golden Rule ids/lines are emitted first in the
-    // hits block, so a char-boundary-safe prefix cap keeps as many as fit and
-    // never splits a UTF-8 scalar. The assert below stays as a postcondition.
-    if subagent_prompt.chars().count() > 3500 {
-        subagent_prompt = subagent_prompt.chars().take(3500).collect();
-    }
-    assert!(
-        subagent_prompt.chars().count() <= 3500,
-        "rendered subagent prompt exceeded the 3,500-char bound"
-    );
+    };
     (auto_retrieved_context, subagent_prompt)
 }
 
@@ -6205,7 +6263,7 @@ const CONTEXT_MEMORY_LISTS: [&str; 4] = [
 /// golden rule can live in `global`. A repeat claim by the session that holds
 /// the task returns no context at all, so `include_metadata` only helps on
 /// create or on the claim that takes the task.
-const TRIMMED_CONTEXT_NOTE: &str = "rows are trimmed to a snippet. One memory's whole text: neurostrata_get_memory with id and namespace (this task's namespace; a golden rule not found there is in global). Every row's details: pass include_metadata: true to neurostrata_task_create, or to the neurostrata_task_claim call that takes the task (a repeat claim by the same session returns no context)";
+const TRIMMED_CONTEXT_NOTE: &str = "golden_rules are whole; the other rows are trimmed to a snippet. One memory's whole text: neurostrata_get_memory with id and namespace (this task's namespace; a golden rule not found there is in global). Every row's details: pass include_metadata: true to neurostrata_task_create, or to the neurostrata_task_claim call that takes the task (a repeat claim by the same session returns no context)";
 
 /// One memory row as [`trimmed_graph_context`] sends it.
 fn slim_row(row: &Value) -> Value {
@@ -7490,17 +7548,17 @@ pub async fn task_create_with_delivery(
         top_level.insert("contained_by".to_string(), json!([parent]));
     }
 
-    match store_new_task(
-        &store,
-        &emb,
-        &namespace,
-        &title,
-        &user_id,
-        agent_name.as_deref(),
+    match store_new_task(TaskWrite {
+        store: &store,
+        emb: &emb,
+        namespace: &namespace,
+        content: &title,
+        user_id: &user_id,
+        agent_name: agent_name.as_deref(),
         task_meta,
         top_level,
-        "task_create",
-    )
+        surface: "task_create",
+    })
     .await
     {
         Ok((id, mut payload)) => {
@@ -7526,7 +7584,13 @@ pub async fn task_create_with_delivery(
                         json!(subagent_prompt),
                     );
                 }
-                let _ = save_task(&store, &namespace, &id, latest_vec, latest_task.payload).await;
+                // The task exists and the reply carries the block, so only the
+                // stored copy is lost: not a reason to fail the create.
+                if let Err(e) =
+                    save_task(&store, &namespace, &id, latest_vec, latest_task.payload).await
+                {
+                    tracing::warn!(error = %e, "task_create: could not store the subagent prompt block");
+                }
             }
             {
                 let obj = task_obj_mut(&mut payload);
@@ -8058,7 +8122,7 @@ async fn take_claim_off(
     }
     let changed = change(&task)?;
     save_task(store, namespace, &task.id, vector, changed.payload).await?;
-    let roots = session_file_roots_for(&Value::Null, &task);
+    let roots = session_file_roots_for(&Value::Null, &task.payload);
     clear_finished_task_from_session_file(store, namespace, &task.id, &roots).await;
     Ok(true)
 }
@@ -8108,40 +8172,78 @@ pub(crate) async fn release_tree(
 }
 
 /// Brings the claims in step with an action, the undo of one, or a scenario,
-/// after it is committed and its locks are free. A task it released takes its tree along,
-/// as in task_update. A claim it gave a session that works on something else
-/// by now is ended, or the session would be in two trees. `None` when it did
-/// neither. The caller holds no session lock and no `claim_lock`.
+/// after it is committed and its locks are free. A task it released takes its
+/// tree along, as in task_update. A claim an apply or a scenario commit gave a
+/// session that works on something else by now (such as starting a task with
+/// an old claim on it) is ended, or the session would be in two trees. `None`
+/// when it did neither. The caller holds no session lock and no `claim_lock`.
 pub(crate) async fn settle_action_claims(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
     deltas: &[crate::rdf::action::TaskDelta],
     now: i64,
 ) -> Option<TreeRelease> {
-    let holder = |p: &MemoryPayload| claim::holding_session(p.metadata.get("task"));
+    // A retired row holds nothing, as in the push gate: retiring a held task
+    // lets go of it.
+    let holder = |p: &MemoryPayload| {
+        claim::holding_session(p.metadata.get("task"))
+            .filter(|_| !gate::is_retired(&p.metadata, now))
+    };
     // One action can move a task twice: only the first and last state count.
-    let mut moved: Vec<(&str, Option<String>, Option<String>)> = Vec::new();
+    struct Moved<'d> {
+        id: &'d str,
+        before: Option<String>,
+        after: Option<String>,
+        first_row: &'d MemoryPayload,
+        last_row: &'d MemoryPayload,
+    }
+    let mut moved: Vec<Moved<'_>> = Vec::new();
     for delta in deltas {
         let after = holder(&delta.after_payload);
-        match moved.iter_mut().find(|(id, ..)| *id == delta.task_id) {
-            Some((_, _, last)) => *last = after,
-            None => moved.push((&delta.task_id, holder(&delta.before_payload), after)),
+        match moved.iter_mut().find(|m| m.id == delta.task_id) {
+            Some(m) => {
+                m.after = after;
+                m.last_row = &delta.after_payload;
+            }
+            None => moved.push(Moved {
+                id: &delta.task_id,
+                before: holder(&delta.before_payload),
+                after,
+                first_row: &delta.before_payload,
+                last_row: &delta.after_payload,
+            }),
         }
     }
-    moved.retain(|(_, before, after)| before != after);
+    moved.retain(|m| m.before != m.after);
 
     let mut settled: Option<TreeRelease> = None;
-    for (root, before, _) in &moved {
-        if let Some(session) = before {
+    for m in &moved {
+        let root = m.id;
+        if let Some(session) = &m.before {
             let _session_guard = session_claim_lock(namespace, session).lock_owned().await;
+            // A retired row, or one replaced by another kind of row, stays
+            // as history, but the session file lets go of it as of a
+            // released task. The roots come from the row that had the
+            // claim: a replacing row has none.
+            if m.last_row.memory_type != "task" || gate::is_retired(&m.last_row.metadata, now) {
+                let roots = session_file_roots_for(&Value::Null, m.first_row);
+                clear_finished_task_from_session_file(store, namespace, root, &roots).await;
+            }
             let release = release_tree(store, namespace, root, session, now).await;
             settled.get_or_insert_with(Default::default).absorb(release);
         }
     }
+    // The claims given. An undo gives none: it keeps the claim and its
+    // compatibility fields as they are now, so its delta changes the holder
+    // only by the status or retirement it restores. Such a delta can still
+    // land here (a forced undo of a retired row, or a row an older daemon
+    // left open under a live claim), and then ending the claim beside the
+    // session's focus is what the limit to one tree asks anyway, so it is
+    // harmless.
     let mut given: std::collections::BTreeMap<&str, Vec<&str>> = Default::default();
-    for (id, _, after) in &moved {
-        if let Some(session) = after {
-            given.entry(session).or_default().push(id);
+    for m in &moved {
+        if let Some(session) = &m.after {
+            given.entry(session).or_default().push(m.id);
         }
     }
     // The switch turns off the limit to one tree, and this with it.
@@ -8169,7 +8271,7 @@ async fn end_claims_beside_focus(
     let rows = match task_rows(store, namespace).await {
         Ok(rows) => rows,
         Err(error) => {
-            tracing::warn!(error = %error, "could not check the claims an action gave back");
+            tracing::warn!(error = %error, "could not check the claims an action gave");
             ended.unlisted = true;
             return Some(ended);
         }
@@ -8187,7 +8289,13 @@ async fn end_claims_beside_focus(
                 .ok_or_else(|| "the claim is gone".to_string())?;
             let note = "its session was working on another task".to_string();
             let at = machine::timestamp();
-            claim::end_claim(&mut held, claim::EndReason::Released, &at, None, Some(note));
+            let outcome =
+                claim::end_claim(&mut held, claim::EndReason::Released, &at, None, Some(note));
+            // The cycle guard refuses an end dated before the claim (a clock
+            // behind it): the claim is still held, so say so, not ended.
+            if outcome == claim::EndOutcome::Suppressed {
+                return Err("its claim is dated after this clock, so it was not ended".into());
+            }
             claim::write_claim(obj, &held, None);
             Ok(task)
         })
@@ -8909,14 +9017,23 @@ pub(crate) async fn claim_into(
             };
             // The history records who took the claim and why.
             if decision == KernelClaimDecision::ExplicitTakeover {
-                claim::end_claim(
+                let outcome = claim::end_claim(
                     &mut c,
                     claim::EndReason::TakenOver,
                     &at,
                     Some(holder.clone()),
                     takeover.map(|t| t.reason.to_string()),
                 );
+                if outcome == claim::EndOutcome::Suppressed {
+                    tracing::debug!(
+                        task = %task.id,
+                        "takeover end suppressed by cycle guard; reconciled claim kept"
+                    );
+                }
             }
+            // The holder replacement proceeds regardless: the kernel decision
+            // grants it, and the end record is history that replace_holder
+            // archives. A suppressed end therefore changes no authority.
             claim::replace_holder(&mut c, holder, &at, reason);
             c.legacy = false;
             c
@@ -10160,7 +10277,7 @@ pub async fn handle_task_update(
         .and_then(Value::as_array)
         .map_or(0, Vec::len);
     // Before an unclaim drops the worktree mark the claim recorded.
-    let session_roots = session_file_roots_for(&args, &task);
+    let session_roots = session_file_roots_for(&args, &task.payload);
 
     // The row of a session that ended stays in progress, so its own move back
     // to in_progress is no transition: it takes the claim up again, as
@@ -11266,7 +11383,14 @@ pub async fn handle_task_complete(
     let complete_lock = claim_lock(&effective_id);
     let _complete_guard = complete_lock.lock().await;
 
-    precheck::normalize_and_precheck_namespace(&*store, &namespace).await?;
+    let precheck_before = precheck::normalize_and_precheck_namespace(&*store, &namespace).await?;
+    // The precheck is the gate; its stable-snapshot census is diagnostic here.
+    // The commit-time pass below is the one the reply reports, because it is
+    // the snapshot the atomic write is validated against.
+    tracing::debug!(
+        "AC4 precheck before task load pinned {} source pointer(s)",
+        precheck_before.pinned_sources
+    );
 
     let (task, vector) = load_task(&store, &namespace, &id).await?;
     let id = task.id.clone();
@@ -12342,7 +12466,30 @@ pub async fn handle_task_complete(
     // Re-normalize and revalidate namespace targets immediately before the
     // atomic completion commit so any concurrent ingest or rule write that
     // landed while building the completion batch cannot bypass AC4.
-    precheck::normalize_and_precheck_namespace(&*store, &namespace).await?;
+    let precheck_at_commit =
+        precheck::normalize_and_precheck_namespace(&*store, &namespace).await?;
+    // The reply reports this census; log it too so a log-only operator is not
+    // left with only the earlier pass's number.
+    tracing::debug!(
+        "AC4 commit-time precheck pinned {} source pointer(s)",
+        precheck_at_commit.pinned_sources
+    );
+    if precheck_before.pinned_sources != precheck_at_commit.pinned_sources
+        || precheck_before.pinned_fingerprint != precheck_at_commit.pinned_fingerprint
+    {
+        // Structured fields, because a concurrent log cannot attribute a
+        // bare count pair to a namespace or a task. The fingerprint catches a
+        // same-count source change that the count alone would miss.
+        tracing::warn!(
+            namespace = %namespace,
+            task_id = %id,
+            early = precheck_before.pinned_sources,
+            commit = precheck_at_commit.pinned_sources,
+            early_fingerprint = precheck_before.pinned_fingerprint,
+            commit_fingerprint = precheck_at_commit.pinned_fingerprint,
+            "AC4 precheck census changed before commit"
+        );
+    }
 
     // P2-1: AC4 recheck immediately before the atomic commit. No write lock
     // is taken here: existence/activity of every referenced own-namespace
@@ -12702,7 +12849,7 @@ pub async fn handle_task_complete(
         }
     };
 
-    let session_roots = session_file_roots_for(&args, &task);
+    let session_roots = session_file_roots_for(&args, &task.payload);
     clear_finished_task_from_session_file(&store, &namespace, &id, &session_roots).await;
     // Emit after commit. Retain the outbox row until confirmed delivery:
     // clear_completion_event runs only when emit_confirmed succeeds, so a
@@ -12853,6 +13000,18 @@ pub async fn handle_task_complete(
         );
     }
     reply["waiting_memories"] = json!(waiting);
+    // Caller-visible AC4 census: the commit-time precheck's stable snapshot
+    // pinned this many source pointers. Zero is an explicit "inapplicable"
+    // answer (checked, no active sources), never a skipped check -- a store
+    // that cannot answer the snapshot blocks before this reply exists.
+    reply["ac4_precheck"] = json!({
+        "pinned_sources": precheck_at_commit.pinned_sources,
+        "generation_pinning": if precheck_at_commit.pinned_sources == 0 {
+            "inapplicable"
+        } else {
+            "pinned"
+        },
+    });
     reply["learning_hook"] = serde_json::to_value(&learning_report)
         .unwrap_or_else(|_| json!({ "errors": ["serialize learning hook report"] }));
     if !registry_warnings.is_empty() {
@@ -13294,17 +13453,17 @@ pub async fn handle_bootstrap(
     if let Some(desc) = &project_description {
         task_meta.insert("description".to_string(), json!(desc));
     }
-    let (task_id, _) = match store_new_task(
-        &store,
-        &emb,
-        &namespace,
-        title,
-        "unknown",
-        Some("neurostrata-bootstrap"),
+    let (task_id, _) = match store_new_task(TaskWrite {
+        store: &store,
+        emb: &emb,
+        namespace: &namespace,
+        content: title,
+        user_id: "unknown",
+        agent_name: Some("neurostrata-bootstrap"),
         task_meta,
-        Map::new(),
-        "task_bootstrap",
-    )
+        top_level: Map::new(),
+        surface: "task_bootstrap",
+    })
     .await
     {
         Ok(found) => found,
@@ -13348,17 +13507,17 @@ pub async fn handle_bootstrap(
             "description".to_string(),
             json!("No git detected. Find the ONE step every unit of work must pass to leave this project (CMS publish, render submission, publish script, review approval), wire `neurostrata-mcp task gate <ns> --strict` into it, and record the choice with neurostrata_add_memory (memory_type: rule)."),
         );
-        match store_new_task(
-            &store,
-            &emb,
-            &namespace,
-            gp_title,
-            "unknown",
-            Some("neurostrata-bootstrap"),
-            gp_meta,
-            Map::new(),
-            "task_bootstrap",
-        )
+        match store_new_task(TaskWrite {
+            store: &store,
+            emb: &emb,
+            namespace: &namespace,
+            content: gp_title,
+            user_id: "unknown",
+            agent_name: Some("neurostrata-bootstrap"),
+            task_meta: gp_meta,
+            top_level: Map::new(),
+            surface: "task_bootstrap",
+        })
         .await
         {
             Ok((id, _)) => tasks_created.push(json!({ "id": id, "title": gp_title })),
@@ -15120,17 +15279,17 @@ async fn new_setup_task(
     if let Some(d) = description {
         task_meta.insert("description".to_string(), json!(d));
     }
-    store_new_task(
+    store_new_task(TaskWrite {
         store,
         emb,
         namespace,
-        title,
-        "unknown",
-        None,
+        content: title,
+        user_id: "unknown",
+        agent_name: None,
         task_meta,
-        Map::new(),
-        "task_setup",
-    )
+        top_level: Map::new(),
+        surface: "task_setup",
+    })
     .await
 }
 
@@ -15704,16 +15863,18 @@ pub async fn import_beads(
             continue;
         };
         let (_, redactions) = write_task_row(
-            &store,
-            &emb,
-            namespace,
+            TaskWrite {
+                store: &store,
+                emb: &emb,
+                namespace,
+                content: &p.title,
+                user_id: p.created_by.as_deref().unwrap_or("unknown"),
+                agent_name: Some("beads-import"),
+                task_meta,
+                top_level: Map::new(),
+                surface: "task_import",
+            },
             id,
-            &p.title,
-            p.created_by.as_deref().unwrap_or("unknown"),
-            Some("beads-import"),
-            task_meta,
-            Map::new(),
-            "task_import",
         )
         .await?;
         summary.redactions += redactions;
@@ -17475,6 +17636,36 @@ exit 0
         let parsed: Value = serde_json::from_str(&reply)
             .unwrap_or_else(|e| panic!("create failed: {} -- {}", reply, e));
         parsed["id"].as_str().expect("id").to_string()
+    }
+
+    /// A memory that declares `extracted_from: [task_id]`, so Lock 2 sees the
+    /// extraction edge already present and the completion can proceed without
+    /// passing new memory content.
+    async fn seed_extraction_edge(
+        store: &Arc<dyn VectorStore>,
+        namespace: &str,
+        task_id: &str,
+    ) -> String {
+        let mem_id = uuid::Uuid::new_v4().to_string();
+        let vector = StubEmbedder.embed("the lesson").await.unwrap();
+        store
+            .upsert(
+                namespace,
+                &mem_id,
+                vector,
+                MemoryPayload {
+                    content: "the lesson".to_string(),
+                    user_id: "kenton".to_string(),
+                    memory_type: "fact".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: json!({ "extracted_from": [task_id] }),
+                },
+            )
+            .await
+            .unwrap();
+        mem_id
     }
 
     /// The trimmed context keeps every key, cuts each memory row to id,
@@ -19979,6 +20170,12 @@ exit 0
         async fn init(&self, namespace: &str) -> anyhow::Result<()> {
             self.inner.init(namespace).await
         }
+        async fn active_generation_snapshot(
+            &self,
+            namespace: &str,
+        ) -> anyhow::Result<Vec<(String, u64, u64)>> {
+            self.inner.active_generation_snapshot(namespace).await
+        }
         async fn upsert(
             &self,
             namespace: &str,
@@ -21724,6 +21921,7 @@ exit 0
             &format!("use {key}"),
             "a",
             "s",
+            None,
             1,
         )
         .expect("staged");
@@ -24643,13 +24841,754 @@ exit 0
         for key in ["assignee", "session_id", "worktree"] {
             assert!(payload.metadata["task"][key].is_string(), "{key} is set");
         }
-        let (_, _, staged) =
-            stage_task_transition_at(&id, &payload, "blocked", "waits", "op", "", 1).unwrap();
+        let (_, _, staged) = stage_task_transition_at(
+            &id,
+            &payload,
+            "blocked",
+            "waits",
+            "op",
+            "",
+            Some("ses_a"),
+            1,
+        )
+        .unwrap();
         let task = &staged.metadata["task"];
         assert_eq!(task["claim"]["ended"]["reason"], "released", "{task}");
         for key in ["assignee", "session_id", "branch", "worktree"] {
             assert!(task.get(key).is_none(), "{key} stays: {task}");
         }
+    }
+
+    /// Defines three actions on the store: `pause` blocks a task, `start`
+    /// moves it to in progress and `release` moves it back to open.
+    async fn define_task_actions(store: &Arc<dyn VectorStore>) {
+        for (slug, status) in [
+            ("pause", "blocked"),
+            ("start", "in_progress"),
+            ("release", "open"),
+        ] {
+            let out = run_action(
+                store,
+                json!({ "namespace": "MyProj", "action": "define", "definition": {
+                    "slug": slug, "title": slug, "description": slug,
+                    "required_role": "editor",
+                    "parameters": { "task_id": { "param_type": "memory_id",
+                        "required": true, "target_memory_type": "task" } },
+                    "submission_criteria": [],
+                    "effects": [{ "op": "transition_task", "target_param": "task_id",
+                        "new_status": status, "note_template": slug }]
+                } }),
+            )
+            .await;
+            assert_eq!(out["ok"], true, "define {slug}: {out}");
+        }
+    }
+
+    async fn run_action(store: &Arc<dyn VectorStore>, args: Value) -> Value {
+        let out =
+            crate::server::handle_action_with_auth(&args, "admin", emb(), store.clone()).await;
+        serde_json::from_str(&out).unwrap()
+    }
+
+    /// An action changes the status of a claimed task only from the session
+    /// that holds it, the same check `neurostrata_task_update` runs.
+    #[tokio::test]
+    async fn an_action_changes_a_claimed_task_only_from_the_holder_session() {
+        let store = store_with_namespace("MyProj").await;
+        define_task_actions(&store).await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim_as(&store, &id, "ses_a").await;
+        let call = |op: &str, session: Option<&str>| {
+            let mut args = json!({ "namespace": "MyProj", "action": op, "slug": "pause",
+                                   "params": { "task_id": id } });
+            if let Some(s) = session {
+                args["session_id"] = json!(s);
+            }
+            args
+        };
+
+        for session in [Some("ses_b"), None] {
+            let out = run_action(&store, call("apply", session)).await;
+            assert_eq!(out["ok"], false, "{session:?}: {out}");
+            let failure = &out["submission_failures"][0];
+            assert_eq!(failure["code"], "task_transition_failed", "{out}");
+            assert!(
+                failure["message"].as_str().unwrap().contains("is held by"),
+                "{out}"
+            );
+            let out = run_action(&store, call("validate", session)).await;
+            assert_eq!(out["valid"], false, "validate {session:?}: {out}");
+        }
+        let task = stored_task(&store, &id).await;
+        assert_eq!(task["status"], "in_progress", "{task}");
+        assert_eq!(task["claim"]["holder"]["session_id"], "ses_a", "{task}");
+        assert!(task["claim"]["ended"].is_null(), "{task}");
+
+        let out = run_action(&store, call("apply", Some("ses_a"))).await;
+        assert_eq!(out["ok"], true, "{out}");
+        assert_eq!(stored_task(&store, &id).await["status"], "blocked");
+    }
+
+    /// Undoing an action changes the task's status back, so it runs the same
+    /// holder check, even when forced.
+    #[tokio::test]
+    async fn undoing_an_action_on_a_claimed_task_needs_the_holder_session() {
+        let store = store_with_namespace("MyProj").await;
+        define_task_actions(&store).await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        let out = run_action(
+            &store,
+            json!({ "namespace": "MyProj", "action": "apply", "slug": "pause",
+                    "params": { "task_id": id } }),
+        )
+        .await;
+        assert_eq!(out["ok"], true, "{out}");
+        let receipt = out["applied"]["receipt_id"].as_str().unwrap().to_string();
+        // ses_c reopens the blocked task and claims it.
+        let reply = handle_task_update(
+            json!({ "namespace": "MyProj", "id": id, "status": "open",
+                    "note": "unblocked", "session_id": "ses_c" }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        assert!(!reply.starts_with("ERROR"), "{reply}");
+        let reply = claim_as(&store, &id, "ses_c").await;
+        let task = stored_task(&store, &id).await;
+        assert_eq!(task["claim"]["holder"]["session_id"], "ses_c", "{reply}");
+        assert!(task["claim"]["ended"].is_null(), "{task}");
+
+        let undo = |session: Option<&str>| {
+            let mut args = json!({ "namespace": "MyProj", "action": "revert",
+                                   "receipt_id": receipt, "force": true });
+            if let Some(s) = session {
+                args["session_id"] = json!(s);
+            }
+            args
+        };
+        for session in [Some("ses_b"), None] {
+            let out = run_action(&store, undo(session)).await;
+            assert_eq!(out["ok"], false, "{session:?}: {out}");
+            assert!(
+                out["error"].as_str().unwrap().contains("is held by"),
+                "{out}"
+            );
+        }
+        let task = stored_task(&store, &id).await;
+        assert_eq!(task["status"], "in_progress", "{task}");
+        assert_eq!(task["claim"]["holder"]["session_id"], "ses_c", "{task}");
+
+        let out = run_action(&store, undo(Some("ses_c"))).await;
+        assert_eq!(out["ok"], true, "{out}");
+        assert_eq!(stored_task(&store, &id).await["status"], "open");
+    }
+
+    /// A scenario stages a task change only from the holder's session, and a
+    /// scenario that changes a claimed task is committed only by that session.
+    #[tokio::test]
+    async fn a_scenario_changes_a_claimed_task_only_from_the_holder_session() {
+        let store = store_with_namespace("MyProj").await;
+        define_task_actions(&store).await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim_as(&store, &id, "ses_a").await;
+        let scenario = |args: Value| {
+            let store = store.clone();
+            async move {
+                let out =
+                    crate::server::handle_scenario_with_auth(&args, "admin", emb(), store).await;
+                serde_json::from_str::<Value>(&out).unwrap()
+            }
+        };
+        let out = scenario(json!({ "namespace": "MyProj", "action": "create",
+                                   "scenario_id": "sc-1", "title": "pause it" }))
+        .await;
+        assert_eq!(out["ok"], true, "{out}");
+        let stage = |session: &str| {
+            json!({ "namespace": "MyProj", "action": "apply_action", "scenario_id": "sc-1",
+                    "slug": "pause", "params": { "task_id": id }, "session_id": session })
+        };
+        let out = scenario(stage("ses_b")).await;
+        assert_eq!(out["ok"], false, "{out}");
+        assert!(out.to_string().contains("is held by"), "{out}");
+        let out = scenario(stage("ses_a")).await;
+        assert_eq!(out["ok"], true, "{out}");
+
+        let commit = |session: Option<&str>| {
+            let mut args = json!({ "namespace": "MyProj", "action": "commit",
+                                   "scenario_id": "sc-1" });
+            if let Some(s) = session {
+                args["session_id"] = json!(s);
+            }
+            args
+        };
+        for session in [Some("ses_b"), None] {
+            let out = scenario(commit(session)).await;
+            assert_eq!(out["ok"], false, "{session:?}: {out}");
+            assert!(
+                out["error"].as_str().unwrap().contains("is held by"),
+                "{out}"
+            );
+        }
+        assert_eq!(stored_task(&store, &id).await["status"], "in_progress");
+
+        let out = scenario(commit(Some("ses_a"))).await;
+        assert_eq!(out["ok"], true, "{out}");
+        assert_eq!(stored_task(&store, &id).await["status"], "blocked");
+    }
+
+    /// An undo never gives a released claim back, whoever makes it: the task
+    /// returns to in progress with its earlier history, the claim stays ended,
+    /// and any session can claim the task at once.
+    #[tokio::test]
+    async fn an_undo_never_gives_a_released_claim_back() {
+        for undo_session in [Some("ses_a"), Some("ses_b"), None] {
+            let store = store_with_namespace("MyProj").await;
+            define_task_actions(&store).await;
+            let id = create_task(&store, "MyProj", "the work", 2).await;
+            claim_as(&store, &id, "ses_a").await;
+            let held = stored_task(&store, &id).await;
+            let out = run_action(
+                &store,
+                json!({ "namespace": "MyProj", "action": "apply", "slug": "release",
+                        "params": { "task_id": id }, "session_id": "ses_a" }),
+            )
+            .await;
+            assert_eq!(out["ok"], true, "{out}");
+            let released = stored_task(&store, &id).await;
+            let mut undo = json!({ "namespace": "MyProj", "action": "revert",
+                                   "receipt_id": out["applied"]["receipt_id"] });
+            if let Some(s) = undo_session {
+                undo["session_id"] = json!(s);
+            }
+            let out = run_action(&store, undo).await;
+            assert_eq!(out["ok"], true, "{undo_session:?}: {out}");
+
+            let task = stored_task(&store, &id).await;
+            assert_eq!(task["status"], "in_progress", "{task}");
+            assert_eq!(task["claim"], released["claim"], "{undo_session:?}: {task}");
+            assert_eq!(task["claim"]["ended"]["reason"], "released", "{task}");
+            assert!(task.get("session_id").is_none(), "{task}");
+            assert_eq!(task["history"], held["history"], "{task}");
+            // No one holds it, so another session claims it at once.
+            claim_as(&store, &id, "ses_b").await;
+            let task = stored_task(&store, &id).await;
+            assert_eq!(task["claim"]["holder"]["session_id"], "ses_b", "{task}");
+            assert!(task["claim"]["ended"].is_null(), "{task}");
+        }
+    }
+
+    /// An undo that takes a task back to blocked releases the claim, as
+    /// blocking does, and the holder's claims below it go along.
+    #[tokio::test]
+    async fn an_undo_back_to_blocked_releases_the_claim_and_its_tree() {
+        let store = store_with_namespace("MyProj").await;
+        define_task_actions(&store).await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        let reply = handle_task_create(
+            json!({ "namespace": "MyProj", "title": "its subtask", "parent_id": id }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        let sub: Value = serde_json::from_str(&reply).expect("json reply");
+        let sub = sub["id"].as_str().unwrap().to_string();
+        let act = |slug: &str| {
+            json!({ "namespace": "MyProj", "action": "apply", "slug": slug,
+                    "params": { "task_id": id } })
+        };
+        assert_eq!(run_action(&store, act("pause")).await["ok"], true);
+        let unblocked = run_action(&store, act("release")).await;
+        assert_eq!(unblocked["ok"], true, "{unblocked}");
+        let claimed = claim_as(&store, &id, "ses_a").await;
+        assert!(!claimed.starts_with("ERROR"), "{claimed}");
+        let claimed = claim_as(&store, &sub, "ses_a").await;
+        assert!(!claimed.starts_with("ERROR"), "{claimed}");
+        assert_eq!(stored_task(&store, &sub).await["status"], "in_progress");
+
+        let out = run_action(
+            &store,
+            json!({ "namespace": "MyProj", "action": "revert", "force": true,
+                    "receipt_id": unblocked["applied"]["receipt_id"],
+                    "session_id": "ses_a" }),
+        )
+        .await;
+        assert_eq!(out["ok"], true, "{out}");
+        assert_eq!(out["released_with"], json!([sub]), "{out}");
+        let task = stored_task(&store, &id).await;
+        assert_eq!(task["status"], "blocked", "{task}");
+        assert_eq!(task["claim"]["ended"]["reason"], "released", "{task}");
+        assert!(task.get("session_id").is_none(), "{task}");
+        let below = stored_task(&store, &sub).await;
+        assert_eq!(below["status"], "open", "{below}");
+        assert_eq!(below["claim"]["ended"]["reason"], "released", "{below}");
+    }
+
+    /// An open task that still holds a claim (as an older daemon left it)
+    /// releases it on an undo back to blocked, as blocking it does. The undo
+    /// needs no force: nothing changed the task since the action.
+    #[tokio::test]
+    async fn an_undo_that_blocks_a_held_open_task_releases_the_claim() {
+        let store = store_with_namespace("MyProj").await;
+        define_task_actions(&store).await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        let act = |slug: &str| {
+            json!({ "namespace": "MyProj", "action": "apply", "slug": slug,
+                    "params": { "task_id": id } })
+        };
+        assert_eq!(run_action(&store, act("pause")).await["ok"], true);
+        let unblocked = run_action(&store, act("release")).await;
+        assert_eq!(unblocked["ok"], true, "{unblocked}");
+        let released = stored_task(&store, &id).await;
+        let claimed = claim_as(&store, &id, "ses_a").await;
+        assert!(!claimed.starts_with("ERROR"), "{claimed}");
+        // Open under the live claim, with the action's own `updated_at`, so
+        // the undo finds the task as the action left it.
+        let (vector, mut payload) = store.get("MyProj", &id).await.unwrap().unwrap();
+        payload.metadata["task"]["status"] = json!("open");
+        payload.metadata["task"]["updated_at"] = released["updated_at"].clone();
+        store.upsert("MyProj", &id, vector, payload).await.unwrap();
+
+        let out = run_action(
+            &store,
+            json!({ "namespace": "MyProj", "action": "revert",
+                    "receipt_id": unblocked["applied"]["receipt_id"],
+                    "session_id": "ses_a" }),
+        )
+        .await;
+        assert_eq!(out["ok"], true, "{out}");
+        let task = stored_task(&store, &id).await;
+        assert_eq!(task["status"], "blocked", "{task}");
+        assert_eq!(task["claim"]["ended"]["reason"], "released", "{task}");
+        assert!(task.get("session_id").is_none(), "{task}");
+    }
+
+    /// A task row with no status reads as open, so an undo that restores it
+    /// releases the claim, as an undo back to open does, and the holder's
+    /// claims below it go along.
+    #[tokio::test]
+    async fn an_undo_back_to_a_row_without_status_releases_the_claim_and_its_tree() {
+        let store = store_with_namespace("MyProj").await;
+        define_task_actions(&store).await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        let reply = handle_task_create(
+            json!({ "namespace": "MyProj", "title": "its subtask", "parent_id": id }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        let sub: Value = serde_json::from_str(&reply).expect("json reply");
+        let sub = sub["id"].as_str().unwrap().to_string();
+        // A hand-edited or older row: no status at all.
+        let (vector, mut payload) = store.get("MyProj", &id).await.unwrap().unwrap();
+        payload.metadata["task"]
+            .as_object_mut()
+            .unwrap()
+            .remove("status");
+        store.upsert("MyProj", &id, vector, payload).await.unwrap();
+
+        let started = run_action(
+            &store,
+            json!({ "namespace": "MyProj", "action": "apply", "slug": "start",
+                    "params": { "task_id": id } }),
+        )
+        .await;
+        assert_eq!(started["ok"], true, "{started}");
+        let claimed = claim_as(&store, &id, "ses_a").await;
+        assert!(!claimed.starts_with("ERROR"), "{claimed}");
+        let claimed = claim_as(&store, &sub, "ses_a").await;
+        assert!(!claimed.starts_with("ERROR"), "{claimed}");
+        let task = stored_task(&store, &id).await;
+        assert_eq!(task["claim"]["holder"]["session_id"], "ses_a", "{task}");
+
+        let out = run_action(
+            &store,
+            json!({ "namespace": "MyProj", "action": "revert", "force": true,
+                    "receipt_id": started["applied"]["receipt_id"],
+                    "session_id": "ses_a" }),
+        )
+        .await;
+        assert_eq!(out["ok"], true, "{out}");
+        assert_eq!(out["released_with"], json!([sub]), "{out}");
+        let task = stored_task(&store, &id).await;
+        assert!(task.get("status").is_none(), "{task}");
+        assert_eq!(task["claim"]["ended"]["reason"], "released", "{task}");
+        for key in ["assignee", "session_id", "branch", "worktree"] {
+            assert!(task.get(key).is_none(), "{key}: {task}");
+        }
+        let below = stored_task(&store, &sub).await;
+        assert_eq!(below["status"], "open", "{below}");
+        assert_eq!(below["claim"]["ended"]["reason"], "released", "{below}");
+    }
+
+    /// An undo whose status move releases nothing keeps the claim and its
+    /// fields as they are: undoing a pause brings the task back to in
+    /// progress with the claim the pause ended.
+    #[tokio::test]
+    async fn an_undo_that_releases_nothing_keeps_the_claim_fields() {
+        let store = store_with_namespace("MyProj").await;
+        define_task_actions(&store).await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        let claimed = claim_as(&store, &id, "ses_a").await;
+        assert!(!claimed.starts_with("ERROR"), "{claimed}");
+        let paused = run_action(
+            &store,
+            json!({ "namespace": "MyProj", "action": "apply", "slug": "pause",
+                    "params": { "task_id": id }, "session_id": "ses_a" }),
+        )
+        .await;
+        assert_eq!(paused["ok"], true, "{paused}");
+        let blocked = stored_task(&store, &id).await;
+        assert_eq!(blocked["claim"]["ended"]["reason"], "released", "{blocked}");
+
+        let out = run_action(
+            &store,
+            json!({ "namespace": "MyProj", "action": "revert",
+                    "receipt_id": paused["applied"]["receipt_id"],
+                    "session_id": "ses_a" }),
+        )
+        .await;
+        assert_eq!(out["ok"], true, "{out}");
+        let task = stored_task(&store, &id).await;
+        assert_eq!(task["status"], "in_progress", "{task}");
+        assert_eq!(task["claim"], blocked["claim"], "{task}");
+        for key in ["assignee", "session_id", "branch", "worktree"] {
+            assert_eq!(task.get(key), blocked.get(key), "{key}: {task}");
+        }
+    }
+
+    /// The current holder's undo of another session's action keeps the
+    /// holder's claim. A forced undo that would also take out notes added
+    /// since is refused for every other session.
+    #[tokio::test]
+    async fn undoing_another_sessions_action_keeps_the_current_holders_claim() {
+        for session in [Some("ses_c"), Some("ses_a"), Some("ses_b"), None] {
+            let store = store_with_namespace("MyProj").await;
+            define_task_actions(&store).await;
+            let id = create_task(&store, "MyProj", "the work", 2).await;
+            claim_as(&store, &id, "ses_a").await;
+            // A note-only action from ses_a: the status stays in progress.
+            let out = run_action(
+                &store,
+                json!({ "namespace": "MyProj", "action": "apply", "slug": "start",
+                        "params": { "task_id": id }, "session_id": "ses_a" }),
+            )
+            .await;
+            assert_eq!(out["ok"], true, "{out}");
+            let receipt = out["applied"]["receipt_id"].clone();
+            // ses_a lets go and ses_c takes the task: same status, another claim.
+            let reply = handle_task_update(
+                json!({ "namespace": "MyProj", "id": id, "status": "open",
+                        "note": "handing back", "session_id": "ses_a" }),
+                emb(),
+                store.clone(),
+            )
+            .await;
+            assert!(!reply.starts_with("ERROR"), "{reply}");
+            claim_as(&store, &id, "ses_c").await;
+            let held = stored_task(&store, &id).await;
+            assert_eq!(held["claim"]["holder"]["session_id"], "ses_c", "{held}");
+
+            let mut undo = json!({ "namespace": "MyProj", "action": "revert",
+                                   "receipt_id": receipt, "force": true });
+            if let Some(s) = session {
+                undo["session_id"] = json!(s);
+            }
+            let out = run_action(&store, undo).await;
+            let task = stored_task(&store, &id).await;
+            if session == Some("ses_c") {
+                assert_eq!(out["ok"], true, "{out}");
+            } else {
+                assert_eq!(out["ok"], false, "{session:?}: {out}");
+                assert!(
+                    out["error"].as_str().unwrap().contains("is held by"),
+                    "{out}"
+                );
+                assert_eq!(task, held, "{session:?}");
+            }
+            assert_eq!(task["status"], "in_progress", "{task}");
+            assert_eq!(task["claim"], held["claim"], "{session:?}: {task}");
+            for key in ["assignee", "session_id", "branch", "worktree"] {
+                assert_eq!(task.get(key), held.get(key), "{key}: {task}");
+            }
+        }
+    }
+
+    /// Undoing an action that only added a note keeps the claim the task has
+    /// now, whoever makes the undo, also after the holder's heartbeat renewed
+    /// the claim since the action.
+    #[tokio::test]
+    async fn undoing_a_note_only_action_keeps_the_holders_claim() {
+        let store = store_with_namespace("MyProj").await;
+        define_task_actions(&store).await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim_as(&store, &id, "ses_a").await;
+        let held = stored_task(&store, &id).await;
+        let out = run_action(
+            &store,
+            json!({ "namespace": "MyProj", "action": "apply", "slug": "start",
+                    "params": { "task_id": id }, "session_id": "ses_b" }),
+        )
+        .await;
+        assert_eq!(out["ok"], true, "{out}");
+        let applied = stored_task(&store, &id).await;
+        assert_eq!(
+            applied["history"].as_array().unwrap().len(),
+            held["history"].as_array().unwrap().len() + 1,
+            "{applied}"
+        );
+        // The holder's heartbeat renews the claim's seen_at, and nothing else.
+        let (vector, mut payload) = store.get("MyProj", &id).await.unwrap().unwrap();
+        let later = chrono::Utc::now().timestamp() + 600;
+        let at = chrono::DateTime::from_timestamp(later, 0)
+            .unwrap()
+            .format("%Y-%m-%dT%H:%M:%SZ")
+            .to_string();
+        let task = payload.metadata["task"].as_object_mut().unwrap();
+        assert!(claim::touch(task, "ses_a", later, &at), "{payload:?}");
+        store.upsert("MyProj", &id, vector, payload).await.unwrap();
+        let before = stored_task(&store, &id).await;
+        assert_eq!(before["claim"]["seen_at"], at.as_str(), "{before}");
+
+        let out = run_action(
+            &store,
+            json!({ "namespace": "MyProj", "action": "revert",
+                    "receipt_id": out["applied"]["receipt_id"], "session_id": "ses_b" }),
+        )
+        .await;
+        assert_eq!(out["ok"], true, "{out}");
+        let task = stored_task(&store, &id).await;
+        assert_eq!(task["status"], "in_progress", "{task}");
+        assert_eq!(task["claim"], before["claim"], "{task}");
+        assert_eq!(task["session_id"], "ses_a", "{task}");
+        assert_eq!(task["history"], held["history"], "{task}");
+    }
+
+    /// A scenario that changes only the old holder fields of a claimed task is
+    /// still a change to its holder, so only the holder's session commits it;
+    /// a scenario that only adds a note commits from any session.
+    #[tokio::test]
+    async fn a_scenario_changes_the_old_holder_fields_only_from_the_holder_session() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim_as(&store, &id, "ses_a").await;
+        let scenario = |args: Value| {
+            let store = store.clone();
+            async move {
+                let out =
+                    crate::server::handle_scenario_with_auth(&args, "admin", emb(), store).await;
+                serde_json::from_str::<Value>(&out).unwrap()
+            }
+        };
+        let (_, live) = store.get("MyProj", &id).await.unwrap().unwrap();
+        let stage = |sc: &str, change: &dyn Fn(&mut Value)| {
+            let mut metadata = live.metadata.clone();
+            change(&mut metadata["task"]);
+            json!({ "namespace": "MyProj", "action": "stage_memory", "scenario_id": sc,
+                    "memory_id": id, "memory_type": "task", "content": live.content,
+                    "metadata": metadata })
+        };
+        let holder = |t: &mut Value| t["session_id"] = json!("ses_b");
+        let note = |t: &mut Value| {
+            t["history"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({ "note": "seen it" }))
+        };
+        let changes: [(&str, &dyn Fn(&mut Value)); 2] =
+            [("sc-holder", &holder), ("sc-note", &note)];
+        for (sc, change) in changes {
+            let out = scenario(json!({ "namespace": "MyProj", "action": "create",
+                                       "scenario_id": sc, "title": sc }))
+            .await;
+            assert_eq!(out["ok"], true, "{out}");
+            let out = scenario(stage(sc, change)).await;
+            assert_eq!(out["ok"], true, "{sc}: {out}");
+        }
+        for session in [Some("ses_b"), None] {
+            let mut args = json!({ "namespace": "MyProj", "action": "commit",
+                                   "scenario_id": "sc-holder" });
+            if let Some(s) = session {
+                args["session_id"] = json!(s);
+            }
+            let out = scenario(args).await;
+            assert_eq!(out["ok"], false, "{session:?}: {out}");
+            assert!(out.to_string().contains("is held by"), "{out}");
+        }
+        assert_eq!(stored_task(&store, &id).await["session_id"], "ses_a");
+
+        let out = scenario(json!({ "namespace": "MyProj", "action": "commit",
+                                   "scenario_id": "sc-note", "session_id": "ses_b" }))
+        .await;
+        assert_eq!(out["ok"], true, "{out}");
+        let task = stored_task(&store, &id).await;
+        assert_eq!(task["session_id"], "ses_a", "{task}");
+        assert_eq!(
+            task["history"].as_array().unwrap().last().unwrap()["note"],
+            "seen it"
+        );
+    }
+
+    /// A scenario staged before a claim or a heartbeat cannot write its older
+    /// row over them: staging records the whole live row, the claim's
+    /// `seen_at` included, and the commit refuses a row changed since.
+    #[tokio::test]
+    async fn a_scenario_staged_before_a_claim_or_heartbeat_does_not_commit() {
+        for heartbeat in [false, true] {
+            let store = store_with_namespace("MyProj").await;
+            let id = create_task(&store, "MyProj", "the work", 2).await;
+            if heartbeat {
+                claim_as(&store, &id, "ses_a").await;
+            }
+            let scenario = |args: Value| {
+                let store = store.clone();
+                async move {
+                    let out =
+                        crate::server::handle_scenario_with_auth(&args, "admin", emb(), store)
+                            .await;
+                    serde_json::from_str::<Value>(&out).unwrap()
+                }
+            };
+            let (_, live) = store.get("MyProj", &id).await.unwrap().unwrap();
+            let mut metadata = live.metadata.clone();
+            metadata["task"]["history"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({ "note": "seen it" }));
+            let out = scenario(json!({ "namespace": "MyProj", "action": "create",
+                                       "scenario_id": "sc-old", "title": "note" }))
+            .await;
+            assert_eq!(out["ok"], true, "{out}");
+            let out = scenario(json!({ "namespace": "MyProj", "action": "stage_memory",
+                                       "scenario_id": "sc-old", "memory_id": id,
+                                       "memory_type": "task", "content": live.content,
+                                       "metadata": metadata }))
+            .await;
+            assert_eq!(out["ok"], true, "{out}");
+            if heartbeat {
+                let (vector, mut payload) = store.get("MyProj", &id).await.unwrap().unwrap();
+                let later = chrono::Utc::now().timestamp() + 600;
+                let at = chrono::DateTime::from_timestamp(later, 0)
+                    .unwrap()
+                    .format("%Y-%m-%dT%H:%M:%SZ")
+                    .to_string();
+                let task = payload.metadata["task"].as_object_mut().unwrap();
+                assert!(claim::touch(task, "ses_a", later, &at), "{payload:?}");
+                store.upsert("MyProj", &id, vector, payload).await.unwrap();
+            } else {
+                claim_as(&store, &id, "ses_a").await;
+            }
+            let before = stored_task(&store, &id).await;
+            let out = scenario(json!({ "namespace": "MyProj", "action": "commit",
+                                       "scenario_id": "sc-old", "session_id": "ses_a" }))
+            .await;
+            assert_eq!(out["ok"], false, "heartbeat {heartbeat}: {out}");
+            assert!(out.to_string().contains("base"), "{out}");
+            assert_eq!(stored_task(&store, &id).await, before);
+        }
+    }
+
+    /// A scenario that writes a task row where no live task is cannot bring
+    /// in another session's live claim; the claim's own session can.
+    #[tokio::test]
+    async fn a_scenario_cannot_create_a_task_claimed_by_another_session() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim_as(&store, &id, "ses_a").await;
+        let (_, claimed) = store.get("MyProj", &id).await.unwrap().unwrap();
+        let scenario = |args: Value| {
+            let store = store.clone();
+            async move {
+                let out =
+                    crate::server::handle_scenario_with_auth(&args, "admin", emb(), store).await;
+                serde_json::from_str::<Value>(&out).unwrap()
+            }
+        };
+        let out = scenario(json!({ "namespace": "MyProj", "action": "create",
+                                   "scenario_id": "sc-new", "title": "copy it" }))
+        .await;
+        assert_eq!(out["ok"], true, "{out}");
+        let out = scenario(json!({ "namespace": "MyProj", "action": "stage_memory",
+                                   "scenario_id": "sc-new", "memory_id": "task-copy",
+                                   "memory_type": "task", "content": claimed.content,
+                                   "metadata": claimed.metadata }))
+        .await;
+        assert_eq!(out["ok"], true, "{out}");
+        let commit = |session: Option<&str>| {
+            let mut args = json!({ "namespace": "MyProj", "action": "commit",
+                                   "scenario_id": "sc-new" });
+            if let Some(s) = session {
+                args["session_id"] = json!(s);
+            }
+            args
+        };
+        for session in [Some("ses_b"), None] {
+            let out = scenario(commit(session)).await;
+            assert_eq!(out["ok"], false, "{session:?}: {out}");
+            assert!(out.to_string().contains("is held by"), "{out}");
+        }
+        assert!(store.get("MyProj", "task-copy").await.unwrap().is_none());
+        let out = scenario(commit(Some("ses_a"))).await;
+        assert_eq!(out["ok"], true, "{out}");
+    }
+
+    /// A scenario that retires a claimed task is committed only by the
+    /// session holding it.
+    #[tokio::test]
+    async fn a_scenario_retires_a_claimed_task_only_from_the_holder_session() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim_as(&store, &id, "ses_a").await;
+        let scenario = |args: Value| {
+            let store = store.clone();
+            async move {
+                let out =
+                    crate::server::handle_scenario_with_auth(&args, "admin", emb(), store).await;
+                serde_json::from_str::<Value>(&out).unwrap()
+            }
+        };
+        let out = scenario(json!({ "namespace": "MyProj", "action": "create",
+                                   "scenario_id": "sc-r", "title": "retire it" }))
+        .await;
+        assert_eq!(out["ok"], true, "{out}");
+        let out = scenario(json!({ "namespace": "MyProj", "action": "stage_memory",
+                                   "scenario_id": "sc-r", "memory_id": "fact-r",
+                                   "memory_type": "fact", "content": "the work is not needed",
+                                   "retire_id": id }))
+        .await;
+        assert_eq!(out["ok"], true, "{out}");
+        for session in [Some("ses_b"), None] {
+            let mut args = json!({ "namespace": "MyProj", "action": "commit",
+                                   "scenario_id": "sc-r" });
+            if let Some(s) = session {
+                args["session_id"] = json!(s);
+            }
+            let out = scenario(args).await;
+            assert_eq!(out["ok"], false, "{session:?}: {out}");
+            assert!(
+                out["error"].as_str().unwrap().contains("is held by"),
+                "{out}"
+            );
+        }
+        assert_eq!(stored_task(&store, &id).await["status"], "in_progress");
+    }
+
+    /// The task step of an action refuses a session that does not hold the
+    /// task, and a call without a session.
+    #[tokio::test]
+    async fn an_action_step_refuses_a_session_that_does_not_hold_the_task() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim_as(&store, &id, "ses_a").await;
+        let (_, payload) = store.get("MyProj", &id).await.unwrap().unwrap();
+        let now = chrono::Utc::now().timestamp();
+        for session in [Some("ses_b"), None] {
+            let err = stage_task_transition_at(&id, &payload, "open", "go", "op", "", session, now)
+                .unwrap_err();
+            assert!(err.contains("is held by"), "{session:?}: {err}");
+        }
+        // A note without a status change stays open to every session.
+        stage_task_transition_at(&id, &payload, "in_progress", "a note", "op", "", None, now)
+            .expect("note");
     }
 
     #[tokio::test]
@@ -30038,6 +30977,266 @@ exit 0
         assert_eq!(status_of(&store, "MyProj", &id).await, Status::Done);
     }
 
+    /// The completion reply must carry the precheck's pinned-source count, so
+    /// an explicit empty snapshot is visible as inapplicable to the caller,
+    /// not only inside the precheck function.
+    #[tokio::test]
+    async fn task_complete_reply_reports_an_explicit_empty_snapshot_as_inapplicable() {
+        let real = store_with_namespace("MyProj").await;
+        let id = create_task(&real, "MyProj", "the work", 2).await;
+        claim(&real, &id).await;
+        seed_extraction_edge(&real, "MyProj", &id).await;
+
+        let store: Arc<dyn VectorStore> = Arc::new(SnapshotScriptStore::new(
+            real.clone(),
+            SnapshotAnswer::Fixed(Vec::new()),
+        ));
+        let reply = handle_task_complete(
+            json!({ "namespace": "MyProj", "id": id,
+                "session_id": "ses_a", "reason": "lesson extracted" }),
+            emb(),
+            store,
+            None,
+            quiet_bus(),
+        )
+        .await
+        .expect("an explicit empty snapshot is inapplicable, not blocking");
+
+        let parsed: Value = serde_json::from_str(&reply).expect("json reply");
+        assert_eq!(parsed["ac4_precheck"]["pinned_sources"], json!(0));
+        assert_eq!(
+            parsed["ac4_precheck"]["generation_pinning"],
+            json!("inapplicable")
+        );
+        assert_eq!(status_of(&real, "MyProj", &id).await, Status::Done);
+    }
+
+    /// A non-empty snapshot reports how many source pointers it pinned.
+    #[tokio::test]
+    async fn task_complete_reply_reports_the_pinned_source_count() {
+        let real = store_with_namespace("MyProj").await;
+        let id = create_task(&real, "MyProj", "the work", 2).await;
+        claim(&real, &id).await;
+        seed_extraction_edge(&real, "MyProj", &id).await;
+
+        let store: Arc<dyn VectorStore> = Arc::new(SnapshotScriptStore::new(
+            real.clone(),
+            SnapshotAnswer::Fixed(vec![
+                ("src/a.rs".to_string(), 3, 7),
+                ("src/b.rs".to_string(), 4, 9),
+            ]),
+        ));
+        let reply = handle_task_complete(
+            json!({ "namespace": "MyProj", "id": id,
+                "session_id": "ses_a", "reason": "lesson extracted" }),
+            emb(),
+            store,
+            None,
+            quiet_bus(),
+        )
+        .await
+        .expect("a stable non-empty snapshot passes");
+
+        let parsed: Value = serde_json::from_str(&reply).expect("json reply");
+        assert_eq!(parsed["ac4_precheck"]["pinned_sources"], json!(2));
+        assert_eq!(
+            parsed["ac4_precheck"]["generation_pinning"],
+            json!("pinned")
+        );
+        assert_eq!(status_of(&real, "MyProj", &id).await, Status::Done);
+    }
+
+    /// The reply must report the commit-time census, not the earlier one: the
+    /// first precheck sees no sources and the second sees two, so a reply wired
+    /// to the early pass would report 0 and fail.
+    #[tokio::test]
+    async fn task_complete_reply_reports_the_commit_time_census_not_the_early_one() {
+        let real = store_with_namespace("MyProj").await;
+        let id = create_task(&real, "MyProj", "the work", 2).await;
+        claim(&real, &id).await;
+        seed_extraction_edge(&real, "MyProj", &id).await;
+
+        let pinned = vec![
+            ("src/a.rs".to_string(), 3, 7),
+            ("src/b.rs".to_string(), 4, 9),
+        ];
+        let store: Arc<dyn VectorStore> = Arc::new(SnapshotScriptStore::sequence(
+            real.clone(),
+            vec![
+                SnapshotAnswer::Fixed(Vec::new()),
+                SnapshotAnswer::Fixed(Vec::new()),
+                SnapshotAnswer::Fixed(pinned.clone()),
+                SnapshotAnswer::Fixed(pinned),
+            ],
+        ));
+        let reply = handle_task_complete(
+            json!({ "namespace": "MyProj", "id": id,
+                "session_id": "ses_a", "reason": "lesson extracted" }),
+            emb(),
+            store,
+            None,
+            quiet_bus(),
+        )
+        .await
+        .expect("both stable snapshot pairs pass");
+
+        let parsed: Value = serde_json::from_str(&reply).expect("json reply");
+        assert_eq!(
+            parsed["ac4_precheck"]["pinned_sources"],
+            json!(2),
+            "the reply reports the commit-time census, not the early 0"
+        );
+        assert_eq!(
+            parsed["ac4_precheck"]["generation_pinning"],
+            json!("pinned")
+        );
+        assert_eq!(status_of(&real, "MyProj", &id).await, Status::Done);
+    }
+
+    /// The reverse of the rising case: the early census sees two sources and
+    /// the commit-time census falls to none. A reply that falls back to the
+    /// early number when the commit one is empty would report 2/"pinned", so
+    /// this pins that a falling census is reported as 0/"inapplicable".
+    #[tokio::test]
+    async fn task_complete_reply_reports_a_falling_commit_census() {
+        let real = store_with_namespace("MyProj").await;
+        let id = create_task(&real, "MyProj", "the work", 2).await;
+        claim(&real, &id).await;
+        seed_extraction_edge(&real, "MyProj", &id).await;
+
+        let pinned = vec![
+            ("src/a.rs".to_string(), 3, 7),
+            ("src/b.rs".to_string(), 4, 9),
+        ];
+        let store: Arc<dyn VectorStore> = Arc::new(SnapshotScriptStore::sequence(
+            real.clone(),
+            vec![
+                SnapshotAnswer::Fixed(pinned.clone()),
+                SnapshotAnswer::Fixed(pinned),
+                SnapshotAnswer::Fixed(Vec::new()),
+                SnapshotAnswer::Fixed(Vec::new()),
+            ],
+        ));
+        let reply = handle_task_complete(
+            json!({ "namespace": "MyProj", "id": id,
+                "session_id": "ses_a", "reason": "lesson extracted" }),
+            emb(),
+            store,
+            None,
+            quiet_bus(),
+        )
+        .await
+        .expect("both stable snapshot pairs pass");
+
+        let parsed: Value = serde_json::from_str(&reply).expect("json reply");
+        assert_eq!(
+            parsed["ac4_precheck"]["pinned_sources"],
+            json!(0),
+            "the reply reports the falling commit-time census, not the early 2"
+        );
+        assert_eq!(
+            parsed["ac4_precheck"]["generation_pinning"],
+            json!("inapplicable")
+        );
+        assert_eq!(status_of(&real, "MyProj", &id).await, Status::Done);
+    }
+
+    /// A failure that only the commit-time precheck sees must still block the
+    /// completion: the early pass succeeded, so this exercises the second leg.
+    #[tokio::test]
+    async fn task_complete_blocks_when_only_the_commit_time_snapshot_fails() {
+        let real = store_with_namespace("MyProj").await;
+        let id = create_task(&real, "MyProj", "the work", 2).await;
+        claim(&real, &id).await;
+        seed_extraction_edge(&real, "MyProj", &id).await;
+
+        let store: Arc<dyn VectorStore> = Arc::new(SnapshotScriptStore::sequence(
+            real.clone(),
+            vec![
+                SnapshotAnswer::Fixed(Vec::new()),
+                SnapshotAnswer::Fixed(Vec::new()),
+                SnapshotAnswer::Fail("commit-time snapshot unavailable".to_string()),
+            ],
+        ));
+        let err = handle_task_complete(
+            json!({ "namespace": "MyProj", "id": id,
+                "session_id": "ses_a", "reason": "lesson extracted" }),
+            emb(),
+            store,
+            None,
+            quiet_bus(),
+        )
+        .await
+        .expect_err("the commit-time precheck must block on its snapshot error");
+
+        assert!(
+            err.contains("commit-time snapshot unavailable"),
+            "the block names the commit-time snapshot error: {err}"
+        );
+        assert_eq!(
+            status_of(&real, "MyProj", &id).await,
+            Status::InProgress,
+            "a blocked completion changes nothing"
+        );
+    }
+
+    /// A store that cannot answer the snapshot still blocks completion, and
+    /// the error names the cause instead of being swallowed.
+    #[tokio::test]
+    async fn task_complete_blocks_when_the_snapshot_cannot_be_answered() {
+        let real = store_with_namespace("MyProj").await;
+        let id = create_task(&real, "MyProj", "the work", 2).await;
+        claim(&real, &id).await;
+        seed_extraction_edge(&real, "MyProj", &id).await;
+
+        let store: Arc<dyn VectorStore> = Arc::new(SnapshotScriptStore::new(
+            real.clone(),
+            SnapshotAnswer::Fail("snapshot unavailable for the test".to_string()),
+        ));
+        let err = handle_task_complete(
+            json!({ "namespace": "MyProj", "id": id,
+                "session_id": "ses_a", "reason": "lesson extracted" }),
+            emb(),
+            store,
+            None,
+            quiet_bus(),
+        )
+        .await
+        .expect_err("an unanswerable snapshot must block completion");
+
+        assert!(
+            err.contains("snapshot unavailable for the test"),
+            "the block names the snapshot error: {err}"
+        );
+        assert_eq!(
+            status_of(&real, "MyProj", &id).await,
+            Status::InProgress,
+            "a blocked completion changes nothing"
+        );
+    }
+
+    /// Exhaustion is a store error, not a panic, and it says which read and
+    /// namespace ran out: a bare panic would bypass the Result contract and
+    /// leave an operator with no count.
+    #[tokio::test]
+    async fn snapshot_script_store_reports_exhaustion_with_count_and_namespace() {
+        let real = store_with_namespace("MyProj").await;
+        let store = SnapshotScriptStore::sequence(real, vec![SnapshotAnswer::Fixed(Vec::new())]);
+        store
+            .active_generation_snapshot("MyProj")
+            .await
+            .expect("the one scripted answer serves the first read");
+        let error = store
+            .active_generation_snapshot("MyProj")
+            .await
+            .expect_err("the second read has no scripted answer");
+        let message = error.to_string();
+        assert!(
+            message.contains("read 2") && message.contains("MyProj"),
+            "exhaustion names the read count and namespace: {message}"
+        );
+    }
+
     /// Lock 2 (Path 2): linking a retired or superseded memory must not satisfy extraction.
     #[tokio::test]
     async fn task_complete_rejects_retired_or_superseded_linked_memory() {
@@ -31167,6 +32366,12 @@ exit 0
         async fn init(&self, namespace: &str) -> anyhow::Result<()> {
             self.inner.init(namespace).await
         }
+        async fn active_generation_snapshot(
+            &self,
+            namespace: &str,
+        ) -> anyhow::Result<Vec<(String, u64, u64)>> {
+            self.inner.active_generation_snapshot(namespace).await
+        }
         async fn upsert(
             &self,
             namespace: &str,
@@ -31266,6 +32471,183 @@ exit 0
         }
     }
 
+    /// What a [`SnapshotScriptStore`] answers for one active-generation
+    /// snapshot read: a row-pinned set, or the error a store that cannot
+    /// answer the contract returns.
+    #[derive(Clone)]
+    enum SnapshotAnswer {
+        Fixed(Vec<(String, u64, u64)>),
+        Fail(String),
+    }
+
+    /// Wraps a real store and scripts `active_generation_snapshot`, so a
+    /// completion test can tell an explicit empty snapshot (inapplicable)
+    /// from a non-empty one and from a store that cannot answer at all.
+    ///
+    /// Per-leg arity: one precheck read is a bracket around `list`, so it
+    /// consumes two scripted answers (before, after). A completion runs two
+    /// prechecks (early, then commit-time), so a full sequence is four
+    /// answers in that order. A fixed answer serves every call. Everything
+    /// else delegates, keeping the task machinery real.
+    struct SnapshotScriptStore {
+        inner: Arc<dyn VectorStore>,
+        fixed: Option<SnapshotAnswer>,
+        sequence: std::sync::Mutex<std::collections::VecDeque<SnapshotAnswer>>,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl SnapshotScriptStore {
+        fn new(inner: Arc<dyn VectorStore>, answer: SnapshotAnswer) -> Self {
+            Self {
+                inner,
+                fixed: Some(answer),
+                sequence: std::sync::Mutex::new(std::collections::VecDeque::new()),
+                calls: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+
+        fn sequence(inner: Arc<dyn VectorStore>, answers: Vec<SnapshotAnswer>) -> Self {
+            Self {
+                inner,
+                fixed: None,
+                sequence: std::sync::Mutex::new(answers.into()),
+                calls: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl VectorStore for SnapshotScriptStore {
+        async fn init(&self, namespace: &str) -> anyhow::Result<()> {
+            self.inner.init(namespace).await
+        }
+        async fn active_generation_snapshot(
+            &self,
+            namespace: &str,
+        ) -> anyhow::Result<Vec<(String, u64, u64)>> {
+            let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            let scripted = {
+                let mut sequence = self
+                    .sequence
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                sequence.pop_front()
+            };
+            match scripted.or_else(|| self.fixed.clone()) {
+                Some(SnapshotAnswer::Fixed(rows)) => Ok(rows),
+                Some(SnapshotAnswer::Fail(message)) => Err(anyhow::anyhow!("{message}")),
+                None => Err(anyhow::anyhow!(
+                    "SnapshotScriptStore has no scripted answer for snapshot read {call} in \
+                     namespace '{namespace}': a precheck bracket consumes two reads (before, after) \
+                     and a completion runs two prechecks (early, commit-time)"
+                )),
+            }
+        }
+        async fn upsert(
+            &self,
+            namespace: &str,
+            id: &str,
+            vector: Vec<f32>,
+            payload: MemoryPayload,
+        ) -> anyhow::Result<crate::traits::UpsertReport> {
+            self.inner.upsert(namespace, id, vector, payload).await
+        }
+        async fn search(
+            &self,
+            namespace: &str,
+            vector: Vec<f32>,
+            limit: usize,
+            include_tasks: bool,
+            include_archived: bool,
+        ) -> anyhow::Result<Vec<SearchResult>> {
+            self.inner
+                .search(namespace, vector, limit, include_tasks, include_archived)
+                .await
+        }
+        async fn delete(&self, namespace: &str, id: &str) -> anyhow::Result<()> {
+            self.inner.delete(namespace, id).await
+        }
+        async fn clear_ingested(&self, namespace: &str) -> anyhow::Result<()> {
+            self.inner.clear_ingested(namespace).await
+        }
+        async fn relink_edges(&self, namespace: &str, source_key: &str) -> anyhow::Result<usize> {
+            self.inner.relink_edges(namespace, source_key).await
+        }
+        async fn list(
+            &self,
+            namespace: &str,
+            user_id: Option<&str>,
+            memory_type: Option<&str>,
+        ) -> anyhow::Result<Vec<SearchResult>> {
+            self.inner.list(namespace, user_id, memory_type).await
+        }
+        async fn get(
+            &self,
+            namespace: &str,
+            id: &str,
+        ) -> anyhow::Result<Option<(Vec<f32>, MemoryPayload)>> {
+            self.inner.get(namespace, id).await
+        }
+        async fn relocate(
+            &self,
+            id: &str,
+            from: &str,
+            to: &str,
+        ) -> anyhow::Result<crate::traits::RelocateOutcome> {
+            self.inner.relocate(id, from, to).await
+        }
+        async fn list_namespaces(&self) -> anyhow::Result<Vec<String>> {
+            self.inner.list_namespaces().await
+        }
+        async fn export_graph(
+            &self,
+            include_retired: bool,
+            include_archived: bool,
+            project_contexts: &std::collections::HashMap<String, std::path::PathBuf>,
+            anchor_override: Option<&crate::source_context::ScopedAnchorOverride>,
+        ) -> anyhow::Result<serde_json::Value> {
+            self.inner
+                .export_graph(
+                    include_retired,
+                    include_archived,
+                    project_contexts,
+                    anchor_override,
+                )
+                .await
+        }
+        async fn increment_access_count(&self, namespace: &str, id: &str) -> anyhow::Result<()> {
+            self.inner.increment_access_count(namespace, id).await
+        }
+        async fn export_database(&self, dir: &str) -> anyhow::Result<()> {
+            self.inner.export_database(dir).await
+        }
+        async fn checkpoint(&self) -> anyhow::Result<()> {
+            self.inner.checkpoint().await
+        }
+        async fn commit_action_batch(
+            &self,
+            namespace: &str,
+            batch: crate::rdf::action::ActionWriteSet,
+        ) -> std::result::Result<(), crate::rdf::action::ActionError> {
+            self.inner.commit_action_batch(namespace, batch).await
+        }
+        fn as_intake_store(&self) -> Option<&dyn crate::traits::IntakeStore> {
+            self.inner.as_intake_store()
+        }
+        fn opened_via_recovery(&self) -> bool {
+            self.inner.opened_via_recovery()
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    impl crate::traits::AsAny for SnapshotScriptStore {
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
     /// Wraps a real store and counts vector searches, so a test can show a
     /// handler did no search work rather than only that its reply lacks a
     /// field.
@@ -31278,6 +32660,12 @@ exit 0
     impl VectorStore for SearchCountingStore {
         async fn init(&self, namespace: &str) -> anyhow::Result<()> {
             self.inner.init(namespace).await
+        }
+        async fn active_generation_snapshot(
+            &self,
+            namespace: &str,
+        ) -> anyhow::Result<Vec<(String, u64, u64)>> {
+            self.inner.active_generation_snapshot(namespace).await
         }
         async fn upsert(
             &self,
@@ -31387,6 +32775,12 @@ exit 0
     impl VectorStore for GatedFilterStore {
         async fn init(&self, namespace: &str) -> anyhow::Result<()> {
             self.inner.init(namespace).await
+        }
+        async fn active_generation_snapshot(
+            &self,
+            namespace: &str,
+        ) -> anyhow::Result<Vec<(String, u64, u64)>> {
+            self.inner.active_generation_snapshot(namespace).await
         }
         async fn upsert(
             &self,
@@ -32345,8 +33739,40 @@ exit 0
         }
     }
 
-    /// Wraps a real store and fails the upsert of one follow-up row, so a
-    /// mid-loop failure can be injected deterministically.
+    /// A create whose second write (the stored block) fails still succeeds,
+    /// with the block in its reply, and logs the failure.
+    #[tokio::test]
+    async fn create_logs_a_block_it_could_not_store() {
+        let inner = store_with_namespace("proj").await;
+        let store: Arc<dyn VectorStore> = Arc::new(FollowUpFailingStore {
+            inner: inner.clone(),
+            fail_title: "Unstored block".to_string(),
+        });
+        let logs = crate::util::CapturedLogs::default();
+        let guard = tracing::dispatcher::set_default(&logs.warn_dispatch());
+        let reply = handle_task_create(
+            json!({ "namespace": "proj", "title": "Unstored block" }),
+            emb(),
+            store,
+        )
+        .await;
+        drop(guard);
+        let reply: Value = serde_json::from_str(&reply).expect(&reply);
+        assert!(reply["subagent_prompt_injection"].is_string(), "{reply}");
+        let id = reply["id"].as_str().unwrap();
+        let (_, stored) = inner.get("proj", id).await.unwrap().expect("the task");
+        assert!(stored.metadata["task"]
+            .get("subagent_prompt_injection")
+            .is_none());
+        let logged = logs.text();
+        assert!(
+            logged.contains("could not store the subagent prompt block"),
+            "{logged}"
+        );
+    }
+
+    /// Wraps a real store and fails the upsert of one follow-up row, or of a
+    /// row that carries its prompt block, so the failure is deterministic.
     struct FollowUpFailingStore {
         inner: Arc<dyn VectorStore>,
         fail_title: String,
@@ -32356,6 +33782,15 @@ exit 0
     impl VectorStore for FollowUpFailingStore {
         async fn init(&self, namespace: &str) -> anyhow::Result<()> {
             self.inner.init(namespace).await
+        }
+        async fn active_generation_snapshot(
+            &self,
+            namespace: &str,
+        ) -> anyhow::Result<Vec<(String, u64, u64)>> {
+            // A delegating wrapper must forward every capability: the trait
+            // default fails the bracket closed, which would break callers that
+            // only meant to inject one unrelated fault.
+            self.inner.active_generation_snapshot(namespace).await
         }
         async fn upsert(
             &self,
@@ -32369,8 +33804,11 @@ exit 0
                 .get("task")
                 .and_then(|t| t.get("spawned_from"))
                 .is_some();
-            if is_follow_up && payload.content == self.fail_title {
-                anyhow::bail!("injected follow-up write failure");
+            let has_block = payload.metadata["task"]
+                .get("subagent_prompt_injection")
+                .is_some();
+            if (is_follow_up || has_block) && payload.content == self.fail_title {
+                anyhow::bail!("injected task write failure");
             }
             self.inner.upsert(namespace, id, vector, payload).await
         }
@@ -32545,17 +33983,17 @@ exit 0
         task_meta.insert("spawned_from".to_string(), json!(parent));
         task_meta.insert("follow_up_staged".to_string(), json!(true));
         task_meta.insert("status".to_string(), json!("done"));
-        let (child, _) = store_new_task(
-            &store,
-            &emb(),
-            "MyProj",
-            "legacy parked child",
-            "unknown",
-            None,
+        let (child, _) = store_new_task(TaskWrite {
+            store: &store,
+            emb: &emb(),
+            namespace: "MyProj",
+            content: "legacy parked child",
+            user_id: "unknown",
+            agent_name: None,
             task_meta,
-            Map::new(),
-            "test_follow_up",
-        )
+            top_level: Map::new(),
+            surface: "test_follow_up",
+        })
         .await
         .expect("a legacy parked child");
         assert_eq!(status_of(&store, "MyProj", &child).await, Status::Done);
@@ -32593,17 +34031,17 @@ exit 0
         task_meta.insert("spawned_from".to_string(), json!(parent2));
         task_meta.insert("follow_up_staged".to_string(), json!(true));
         task_meta.insert("status".to_string(), json!("done"));
-        let (child2, _) = store_new_task(
-            &store,
-            &emb(),
-            "MyProj",
-            "still owned child",
-            "unknown",
-            None,
+        let (child2, _) = store_new_task(TaskWrite {
+            store: &store,
+            emb: &emb(),
+            namespace: "MyProj",
+            content: "still owned child",
+            user_id: "unknown",
+            agent_name: None,
             task_meta,
-            Map::new(),
-            "test_follow_up",
-        )
+            top_level: Map::new(),
+            surface: "test_follow_up",
+        })
         .await
         .expect("a still owned child");
         let pass = activate_legacy_staged_follow_ups(&store).await;
@@ -32621,17 +34059,17 @@ exit 0
         task_meta.insert("follow_up_staged".to_string(), json!(true));
         let mut top_level = Map::new();
         top_level.insert("related_to".to_string(), json!([parent]));
-        let (child, _) = store_new_task(
-            &store,
-            &emb(),
-            "MyProj",
-            "uncommitted child",
-            "unknown",
-            None,
+        let (child, _) = store_new_task(TaskWrite {
+            store: &store,
+            emb: &emb(),
+            namespace: "MyProj",
+            content: "uncommitted child",
+            user_id: "unknown",
+            agent_name: None,
             task_meta,
             top_level,
-            "test_follow_up",
-        )
+            surface: "test_follow_up",
+        })
         .await
         .expect("a follow-up row can be staged");
 
@@ -32689,17 +34127,17 @@ exit 0
         let mut task_meta = Map::new();
         task_meta.insert("spawned_from".to_string(), json!(parent));
         task_meta.insert("follow_up_staged".to_string(), json!(true));
-        let (child, _) = store_new_task(
-            &store,
-            &emb(),
-            "MyProj",
-            "staged child",
-            "unknown",
-            None,
+        let (child, _) = store_new_task(TaskWrite {
+            store: &store,
+            emb: &emb(),
+            namespace: "MyProj",
+            content: "staged child",
+            user_id: "unknown",
+            agent_name: None,
             task_meta,
-            Map::new(),
-            "test_follow_up",
-        )
+            top_level: Map::new(),
+            surface: "test_follow_up",
+        })
         .await
         .expect("staged child");
         let before = store
@@ -34628,6 +36066,176 @@ exit 0
             prompt.contains("mem-rule-m1"),
             "prompt references M1: {prompt}"
         );
+
+        // Over the size target the code rows go, then the bridges, then the
+        // project background; the rule row stays.
+        let seed = |id: &str, kind: &str, content: String, metadata: Value| {
+            let (store, id) = (store.clone(), id.to_string());
+            let row = MemoryPayload {
+                content,
+                user_id: "owner".to_string(),
+                memory_type: kind.to_string(),
+                agent_name: None,
+                location: String::new(),
+                location_lines: String::new(),
+                metadata,
+            };
+            async move {
+                store
+                    .upsert("probe", &id, vec![0.0f32; 4], row)
+                    .await
+                    .expect("seed row");
+            }
+        };
+        let thesis = json!({"thesis_version": 1, "valid_from": 0, "thesis": {
+            "primary_domain": "testing",
+            "mission": "keep rules whole",
+            "direction": "small blocks",
+            "core_pillars": ["rules"],
+        }});
+        seed(
+            "thesis-probe",
+            "thesis",
+            "what we build".to_string(),
+            thesis,
+        )
+        .await;
+        let background = "### Project Thesis & Domain Expertise";
+        let code_row = "  - [code_ast] `";
+        let pinned = json!({"pinned": true});
+        seed("golden", "rule", "g".repeat(10), pinned.clone()).await;
+        let (_ctx, prompt) =
+            build_task_graph_context(&store, "probe", "task-1", &[0.0f32; 4], &payload).await;
+        for part in [code_row, TASK_BLOCK_BRIDGES_HEADER, background] {
+            assert!(prompt.contains(part), "{prompt}");
+        }
+        let size = prompt.chars().count();
+        assert!(size < 3500, "{prompt}");
+        let code: usize = prompt
+            .lines()
+            .filter(|line| line.starts_with(code_row))
+            .map(|line| line.chars().count() + 1)
+            .sum();
+
+        let rows = prompt.lines().filter(|l| l.starts_with(code_row)).count();
+        assert!(!prompt.contains("left out for length"), "{prompt}");
+
+        // The rule length at which the block without code rows just fits.
+        let fits = 10 + 3500 - (size - code);
+        let mut ctx = Value::Null;
+        for (len, bridges_stay, background_stays) in [
+            (fits, true, true),
+            (fits + 1, false, true),
+            (4000, false, false),
+        ] {
+            let note = left_out_line(rows, !bridges_stay, !background_stays).unwrap();
+            seed("golden", "rule", "g".repeat(len), pinned.clone()).await;
+            let (built, prompt) =
+                build_task_graph_context(&store, "probe", "task-1", &[0.0f32; 4], &payload).await;
+            assert!(!prompt.contains(code_row), "{prompt}");
+            let notes: Vec<&str> = prompt
+                .lines()
+                .filter(|line| line.contains("left out for length"))
+                .collect();
+            assert_eq!(notes, [note.as_str()], "{prompt}");
+            assert_eq!(
+                (
+                    prompt.contains(TASK_BLOCK_BRIDGES_HEADER),
+                    prompt.contains(background)
+                ),
+                (bridges_stay, background_stays),
+                "rule of {len} chars: {prompt}"
+            );
+            assert!(prompt.contains(&"g".repeat(len)), "{prompt}");
+            assert!(prompt.contains("- [rule] `mem-rule-m1`"), "{prompt}");
+            ctx = built;
+        }
+        assert!(!ctx["conceptual_bridges"].as_array().unwrap().is_empty());
+        assert!(!ctx["project_thesis"].is_null(), "{ctx}");
+    }
+
+    #[test]
+    fn legacy_global_rule_prefixes_keep_facts_eligible() {
+        for (id, content) in [
+            ("colon", "RULE: colon rule survives"),
+            ("parenthesized", "RULE (parenthesized) survives"),
+            ("project", "Project Rule: project rule survives"),
+            ("ordinary", "an ordinary global fact is not a rule"),
+        ] {
+            let row = MemoryPayload {
+                content: content.to_string(),
+                user_id: "owner".to_string(),
+                memory_type: "fact".to_string(),
+                agent_name: None,
+                location: String::new(),
+                location_lines: String::new(),
+                metadata: json!({"access_count": 0}),
+            };
+            let eligible = golden_rules_among(
+                vec![SearchResult {
+                    id: id.to_string(),
+                    score: 0.1,
+                    payload: row,
+                    evidence: None,
+                }],
+                Vec::new(),
+            );
+            assert_eq!(
+                eligible
+                    .iter()
+                    .map(|row| row.id.as_str())
+                    .collect::<Vec<_>>(),
+                if id == "ordinary" { vec![] } else { vec![id] },
+                "legacy prefix classification: {content}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn subagent_claim_renders_rules_past_the_delivery_budget() {
+        let store = temp_store().await;
+        store.init("OnceNs").await.expect("init OnceNs");
+        let huge = format!("huge: {}:end", "H".repeat(7000));
+        seed_once(&store, "rule-huge", "rule", &huge, json!({"pinned": true})).await;
+        seed_once(
+            &store,
+            "rule-later",
+            "rule",
+            "later rule survives the oversized predecessor",
+            json!({"pinned": true}),
+        )
+        .await;
+        let created = once_call(&store, &started_ledger(), None, json!({"session_id": "s1"})).await;
+        let id = created["id"].as_str().expect("created task id");
+        assert!(created["auto_retrieved_context"]["golden_rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|rule| rule["id"] != "rule-later"));
+
+        let claimed = once_call(
+            &store,
+            &started_ledger(),
+            Some(id),
+            json!({"session_id": "s1", "agent_id": "sub-oversized"}),
+        )
+        .await;
+        let prompt = claimed["subagent_prompt_injection"]
+            .as_str()
+            .expect("subagent prompt");
+        assert!(
+            prompt.contains(&huge),
+            "oversized rule arrives whole: {prompt}"
+        );
+        assert!(
+            prompt.contains("later rule survives the oversized predecessor"),
+            "a deferred later rule cannot be starved by an oversized rule: {prompt}"
+        );
+        assert!(claimed["auto_retrieved_context"]["golden_rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|rule| rule["id"] != "rule-later"));
     }
 
     #[tokio::test]
@@ -34885,10 +36493,12 @@ exit 0
             !item_ids.contains(&"gr-b"),
             "deferred golden rule must not leak as partial hit: {item_ids:?}"
         );
-        assert!(
-            !prompt.contains("gr-b"),
-            "deferred golden rule must not appear in prompt: {prompt}"
-        );
+        for (id, n) in [("gr-a", 1u8), ("gr-b", 2u8)] {
+            assert!(
+                prompt.contains(&format!("`{id}`: {n}:{big}")),
+                "the subagent block carries {id} whole: {prompt}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -35148,15 +36758,15 @@ exit 0
         );
     }
 
-    /// F4 (#764 review): deferred rules must stay absent from the shipped prompt
-    /// even when prompt shedding rebuilds golden lines. Rebuilding from the full
-    /// rule set re-introduced deferred rules as truncated snippets.
+    /// The reply budget defers rules for the session only: the subagent block
+    /// carries every rule whole, shown, deferred or already held, also past its
+    /// size target.
     #[tokio::test]
-    async fn shed_prompt_excludes_deferred_golden_rules() {
+    async fn subagent_prompt_carries_deferred_and_held_golden_rules_whole() {
         let store = temp_store().await;
         store.init("probe").await.expect("init probe");
         // 22 rules * ~340 bytes = ~7480 > 6500 budget, so some are deferred.
-        // 19 shown lines * ~400 chars > 3500 chars, so shedding triggers.
+        // All 22 lines together are > 3500 chars, so shedding triggers.
         for n in 0..22u8 {
             store
                 .upsert(
@@ -35185,37 +36795,34 @@ exit 0
             location_lines: String::new(),
             metadata: json!({}),
         };
-        let (ctx, prompt) = build_task_graph_context_with_delivery(
-            &store,
-            "probe",
-            "task-1",
-            &[0.1f32; 4],
-            &payload,
-            None,
-        )
-        .await;
-        let shown: Vec<String> = ctx["golden_rules"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(|g| g["id"].as_str().map(str::to_owned))
-            .collect();
-        assert!(shown.len() < 22, "some rules must be deferred: {shown:?}");
-        for n in 0..22u8 {
-            let id = format!("gr-{n:02}");
-            if !shown.contains(&id) {
-                assert!(
-                    !prompt.contains(&id),
-                    "deferred rule {id} must not appear in shed prompt"
-                );
-            }
-        }
-        for id in &shown {
+        let ledger = crate::context::delivered::DeliveredLedger::default();
+        let scope = crate::context::delivered::SessionScope::new("probe", "s1", None);
+        ledger.begin_session_epoch(&scope, crate::context::delivered::EpochStart::Startup);
+        let mut sent = 0;
+        for call in 1..=2 {
+            let (mut ctx, prompt) = build_task_graph_context_with_delivery(
+                &store,
+                "probe",
+                "task-1",
+                &[0.1f32; 4],
+                &payload,
+                Some((&ledger, &scope)),
+            )
+            .await;
+            let shown = ctx["golden_rules"].as_array().unwrap().len();
             assert!(
-                prompt.contains(id.as_str()),
-                "shown rule {id} missing from prompt"
+                shown > 0 && shown < 22,
+                "call {call} sends only part of the rules to the session: {shown}"
             );
+            sent += shown;
+            for n in 0..22u8 {
+                let whole = format!("`gr-{n:02}`: R{n:02}-{}", "x".repeat(320));
+                assert!(prompt.contains(&whole), "call {call}: no {whole}");
+            }
+            let keys = leave_out_delivered(&mut ctx, false, &ledger, &scope);
+            ledger.record(&scope, Some(ledger.epoch(&scope)), Some("r1"), false, &keys);
         }
+        assert_eq!(sent, 22, "the second call sends the deferred rules");
     }
 
     #[test]
@@ -36577,10 +38184,11 @@ exit 0
         assert!(!golden.is_empty(), "golden_rules must remain present");
     }
 
-    // Task 13 P1-9: a 2,500-char goal + many golden rules still renders under
-    // 3,500 chars with every Golden Rule id preserved.
+    // Task 13 P1-9: a 2,500-char goal + many golden rules: the goal is cut,
+    // every Golden Rule arrives whole (the block goes to a blank subagent),
+    // and the rules alone may take the prompt past 3,500 chars.
     #[tokio::test]
-    async fn subagent_prompt_bounded_with_long_goal_and_many_golden_rules() {
+    async fn subagent_prompt_cuts_a_long_goal_but_no_golden_rule() {
         let store = temp_store().await;
         store.init("probe").await.expect("init probe");
         let mut ids = Vec::new();
@@ -36614,34 +38222,41 @@ exit 0
             location_lines: String::new(),
             metadata: json!({}),
         };
-        let (_ctx, prompt) =
+        let (ctx, prompt) =
             build_task_graph_context(&store, "probe", "task-bound", &[0.5f32; 4], &payload).await;
-        assert!(
-            prompt.chars().count() <= 3500,
-            "prompt too long: {}",
-            prompt.chars().count()
-        );
-        for id in &ids {
-            assert!(prompt.contains(id), "golden rule id {id} was dropped");
+        assert!(!prompt.contains(&"G".repeat(241)), "the goal is cut");
+        assert!(prompt.chars().count() > 3500, "{prompt}");
+        for (i, id) in ids.iter().enumerate() {
+            let whole = format!("rule {i}: {}", "g".repeat(200));
+            assert!(
+                prompt.contains(&format!("`{id}`: {whole}")),
+                "golden rule {id} was cut or dropped"
+            );
+        }
+        // The stateless context carries them whole as well.
+        for row in ctx["golden_rules"].as_array().expect("golden_rules") {
+            let snippet = row["snippet"].as_str().unwrap();
+            assert!(snippet.ends_with(&"g".repeat(200)), "{snippet}");
         }
     }
 
-    // Review IMPORTANT-3: a pathological golden-rule load that still exceeds
-    // 3,500 after every shed stage must hard-cap gracefully (no assert panic),
-    // keeping the early Golden Rule ids and a valid UTF-8 boundary.
+    // Rules over 3,500 chars on their own: every rule still arrives whole, and
+    // the fact row stays.
     #[tokio::test]
-    async fn subagent_prompt_hard_caps_with_pathological_golden_rules() {
+    async fn subagent_prompt_past_its_target_keeps_every_rule_and_fact() {
         let store = temp_store().await;
-        store.init("probe").await.expect("init probe");
+        store.init("OnceNs").await.expect("init probe");
         let mut ids = Vec::new();
         for i in 0..28 {
             let id = format!("pathological-golden-{i}");
             ids.push(id.clone());
             store
                 .upsert(
-                    "probe",
+                    "OnceNs",
                     &id,
-                    vec![0.5f32; 4],
+                    // Farther from the query than the fact, so the fact is
+                    // always among the retrieved rows.
+                    vec![1.0, 0.0, 0.0, 0.0],
                     MemoryPayload {
                         content: format!("rule {i}: {}", "p".repeat(600)),
                         user_id: "owner".to_string(),
@@ -36655,6 +38270,7 @@ exit 0
                 .await
                 .expect("seed golden");
         }
+        seed_once(&store, "other-1", "fact", "a fact that stays", json!({})).await;
         let payload = MemoryPayload {
             content: "G".repeat(300),
             user_id: "owner".to_string(),
@@ -36664,20 +38280,158 @@ exit 0
             location_lines: String::new(),
             metadata: json!({}),
         };
-        let (_ctx, prompt) =
-            build_task_graph_context(&store, "probe", "task-pathological", &[0.5f32; 4], &payload)
-                .await;
-        assert!(
-            prompt.chars().count() <= 3500,
-            "hard cap failed: {}",
-            prompt.chars().count()
-        );
-        for id in ids.iter().take(4) {
-            assert!(prompt.contains(id), "early golden rule id {id} was dropped");
+        let logs = crate::util::CapturedLogs::default();
+        let guard = tracing::dispatcher::set_default(&logs.warn_dispatch());
+        let (ctx, prompt) = build_task_graph_context(
+            &store,
+            "OnceNs",
+            "task-pathological",
+            &[0.5f32; 4],
+            &payload,
+        )
+        .await;
+        drop(guard);
+        assert!(prompt.chars().count() > 3500, "{prompt}");
+        let logged = logs.text();
+        assert_eq!(logged.matches("over its 3500").count(), 1, "{logged}");
+        assert!(!prompt.contains("left out for length"), "{prompt}");
+        for (i, id) in ids.iter().enumerate() {
+            let whole = format!("rule {i}: {}", "p".repeat(600));
+            assert!(
+                prompt.contains(&format!("`{id}`: {whole}")),
+                "golden rule {id} was cut or dropped"
+            );
         }
-        // A truncated tail must still be valid UTF-8 (String guarantees this),
-        // and the bound must be exactly respected, not merely approximated.
-        assert_eq!(prompt.chars().count(), prompt.chars().take(3500).count());
+        let items = ctx["items"].as_array().unwrap();
+        assert!(items.iter().any(|row| row["id"] == "other-1"), "{ctx}");
+        assert!(prompt.contains("a fact that stays"), "{prompt}");
+    }
+
+    #[test]
+    fn left_out_line_names_each_part_and_a_tool_only_for_rows() {
+        for (rows, bridges, background, expected) in [
+            (0, false, false, None),
+            (
+                2,
+                false,
+                false,
+                Some("code or document rows (2); neurostrata_search_memory finds the rows"),
+            ),
+            (0, true, false, Some("cross-domain bridges")),
+            (0, false, true, Some("project background")),
+            (0, true, true, Some("cross-domain bridges, project background")),
+            (
+                1,
+                true,
+                true,
+                Some("code or document rows (1), cross-domain bridges, project background; neurostrata_search_memory finds the rows"),
+            ),
+        ] {
+            assert_eq!(
+                left_out_line(rows, bridges, background),
+                expected.map(|what| format!("  - (left out for length: {what})"))
+            );
+        }
+    }
+
+    /// Over the target, code and doc rows go one at a time, last-ranked first;
+    /// rule and fact rows stay whatever their rank.
+    #[tokio::test]
+    async fn subagent_prompt_drops_code_and_doc_rows_never_rules_or_facts() {
+        let store = temp_store().await;
+        store.init("OnceNs").await.expect("init");
+        for (id, kind) in [
+            ("row-1", "code_ast"),
+            ("row-2", "fact"),
+            ("row-3", "doc_section"),
+            ("row-4", "rule"),
+        ] {
+            seed_once(&store, id, kind, &format!("text of {id}"), json!({})).await;
+        }
+        let task = MemoryPayload {
+            content: "once fixture work".to_string(),
+            user_id: "owner".to_string(),
+            memory_type: "task".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({}),
+        };
+        // The block with a Golden Rule of `len` chars, and the code and doc
+        // rows in rank order.
+        let build = |len: usize| {
+            let (store, task) = (store.clone(), task.clone());
+            async move {
+                let pinned = json!({"pinned": true});
+                seed_once(&store, "golden", "rule", &"g".repeat(len), pinned).await;
+                let (ctx, prompt) =
+                    build_task_graph_context(&store, "OnceNs", "task-1", &[0.5f32; 4], &task).await;
+                let items = ctx["items"].as_array().unwrap();
+                assert_eq!(items.len(), 4, "{ctx}");
+                let ranked: Vec<String> = items
+                    .iter()
+                    .filter(|row| row["memory_type"] != "fact" && row["memory_type"] != "rule")
+                    .map(|row| row["id"].as_str().unwrap().to_string())
+                    .collect();
+                assert!(prompt.contains(&"g".repeat(len)), "{prompt}");
+                for id in ["row-2", "row-4"] {
+                    assert!(prompt.contains(&format!("text of {id}")), "{prompt}");
+                }
+                (ranked, prompt)
+            }
+        };
+
+        let (ranked, prompt) = build(10).await;
+        let size = prompt.chars().count();
+        assert!(size < 3500, "{prompt}");
+        for id in &ranked {
+            assert!(prompt.contains(&format!("text of {id}")), "{prompt}");
+        }
+
+        // One char over the target: one row goes, the last-ranked one. It is
+        // shorter than the line that reports it, which takes the block past
+        // the target and still costs no other row and no warning.
+        let logs = crate::util::CapturedLogs::default();
+        let guard = tracing::dispatcher::set_default(&logs.warn_dispatch());
+        let (ranked, prompt) = build(10 + 3501 - size).await;
+        drop(guard);
+        assert!(!logs.text().contains("over its 3500"), "{}", logs.text());
+        assert!(prompt.contains(&format!("text of {}", ranked[0])));
+        assert!(!prompt.contains(&format!("text of {}", ranked[1])));
+        let note = left_out_line(1, false, false).unwrap();
+        assert!(prompt.lines().any(|line| line == note), "{prompt}");
+        let total = prompt.chars().count();
+        assert!(total > 3500, "{prompt}");
+        assert!(total - (note.chars().count() + 1) <= 3500, "{prompt}");
+
+        // Far over it, both go and the rule and fact rows still stay.
+        let (ranked, prompt) = build(4000).await;
+        for id in &ranked {
+            assert!(!prompt.contains(&format!("text of {id}")), "{prompt}");
+        }
+    }
+
+    /// The block a claim returns carries every Golden Rule whole, also when
+    /// the claiming session already holds the rules: a subagent holds none.
+    #[tokio::test]
+    async fn the_prompt_injection_always_carries_every_rule() {
+        let store = once_store().await;
+        let pinned = json!({"pinned": true});
+        let two_lines = format!("{}\nsecond line", long_rule("v2"));
+        seed_once(&store, "rule-2", "rule", &two_lines, pinned).await;
+        let ledger = started_ledger();
+        let main = json!({"session_id": "s1"});
+        let stateless = json!({"session_id": "s2", "stateless": true});
+        for claimer in [main.clone(), stateless] {
+            let created = once_call(&store, &ledger, None, main.clone()).await;
+            let id = created["id"].as_str().unwrap();
+            let claimed = once_call(&store, &ledger, Some(id), claimer).await;
+            let block = claimed["subagent_prompt_injection"].as_str().unwrap();
+            for (id, text) in [("rule-1", long_rule("v1")), ("rule-2", two_lines.clone())] {
+                let line = format!("`{id}`: {}\n", text.replace('\n', " "));
+                assert!(block.contains(&line), "{block}");
+            }
+        }
     }
 
     // ── Capability C: task views + task_validate production surfaces ──────
@@ -37007,17 +38761,17 @@ exit 0
         meta.insert("spawned_from".to_string(), json!(parent));
         meta.insert("follow_up_staged".to_string(), json!(true));
         meta.insert("status".to_string(), json!("done"));
-        let (child, _) = store_new_task(
-            &store,
-            &emb(),
-            "MyProj",
-            "staged child",
-            "unknown",
-            None,
-            meta,
-            Map::new(),
-            "task_follow_up",
-        )
+        let (child, _) = store_new_task(TaskWrite {
+            store: &store,
+            emb: &emb(),
+            namespace: "MyProj",
+            content: "staged child",
+            user_id: "unknown",
+            agent_name: None,
+            task_meta: meta,
+            top_level: Map::new(),
+            surface: "task_follow_up",
+        })
         .await
         .expect("staged child");
         let before = payload_rows(&store, "MyProj").await;
@@ -37047,17 +38801,17 @@ exit 0
         let parent = create_task(&store, "MyProj", "parent", 2).await;
         let mut meta = Map::new();
         meta.insert("spawned_from".to_string(), json!(parent));
-        let (child, _) = store_new_task(
-            &store,
-            &emb(),
-            "MyProj",
-            "legacy child",
-            "unknown",
-            None,
-            meta,
-            Map::new(),
-            "task_follow_up",
-        )
+        let (child, _) = store_new_task(TaskWrite {
+            store: &store,
+            emb: &emb(),
+            namespace: "MyProj",
+            content: "legacy child",
+            user_id: "unknown",
+            agent_name: None,
+            task_meta: meta,
+            top_level: Map::new(),
+            surface: "task_follow_up",
+        })
         .await
         .expect("legacy child");
         let (_, payload) = store.get("MyProj", &child).await.unwrap().unwrap();
@@ -37229,6 +38983,14 @@ exit 0
             self.inner
                 .reconcile_declared_edges(namespace, id, rel_type, keep)
                 .await
+        }
+        async fn active_generation_snapshot(
+            &self,
+            namespace: &str,
+        ) -> anyhow::Result<Vec<(String, u64, u64)>> {
+            // Forward the row-pinned snapshot: the default fails closed, and
+            // this wrapper only injects unrelated list/get faults.
+            self.inner.active_generation_snapshot(namespace).await
         }
         async fn upsert(
             &self,
@@ -38357,6 +40119,14 @@ exit 0
             async fn init(&self, namespace: &str) -> anyhow::Result<()> {
                 self.inner.init(namespace).await
             }
+            async fn active_generation_snapshot(
+                &self,
+                namespace: &str,
+            ) -> anyhow::Result<Vec<(String, u64, u64)>> {
+                // Forward the row-pinned snapshot: the default fails closed, and
+                // this wrapper only injects a registry CAS conflict.
+                self.inner.active_generation_snapshot(namespace).await
+            }
             async fn upsert(
                 &self,
                 namespace: &str,
@@ -38553,6 +40323,12 @@ exit 0
         impl VectorStore for RegistryRaceStore {
             async fn init(&self, namespace: &str) -> anyhow::Result<()> {
                 self.inner.init(namespace).await
+            }
+            async fn active_generation_snapshot(
+                &self,
+                namespace: &str,
+            ) -> anyhow::Result<Vec<(String, u64, u64)>> {
+                self.inner.active_generation_snapshot(namespace).await
             }
             async fn upsert(
                 &self,
@@ -39040,7 +40816,7 @@ exit 0
             edit_task(&store, &earlier, |t| {
                 let mut held = claim::read_claim(t).unwrap();
                 let reason = claim::EndReason::SessionEnded;
-                claim::end_claim(&mut held, reason, &machine::timestamp(), None, None);
+                let _ = claim::end_claim(&mut held, reason, &machine::timestamp(), None, None);
                 claim::write_claim(t.as_object_mut().unwrap(), &held, None);
             })
             .await;
@@ -39568,7 +41344,8 @@ exit 0
                     edit_task(&store, id, |t| {
                         let mut held = claim::read_claim(t).unwrap();
                         let reason = claim::EndReason::SessionEnded;
-                        claim::end_claim(&mut held, reason, &machine::timestamp(), None, None);
+                        let _ =
+                            claim::end_claim(&mut held, reason, &machine::timestamp(), None, None);
                         claim::write_claim(t.as_object_mut().unwrap(), &held, None);
                     })
                     .await;
@@ -39611,7 +41388,7 @@ exit 0
                     let at = stamp_secs_ago(ago);
                     let mut held = claim::read_claim(t).unwrap();
                     let reason = claim::EndReason::SessionEnded;
-                    claim::end_claim(&mut held, reason, at.as_str().unwrap(), None, None);
+                    let _ = claim::end_claim(&mut held, reason, at.as_str().unwrap(), None, None);
                     claim::write_claim(t.as_object_mut().unwrap(), &held, None);
                 })
                 .await;
@@ -40360,7 +42137,7 @@ exit 0
         }
 
         #[tokio::test]
-        async fn with_the_switch_off_a_claim_an_action_gave_back_stays() {
+        async fn with_the_switch_off_a_claim_an_action_gave_stays() {
             let store = store_with_namespace("MyProj").await;
             let (first, second) = two_old_trees(&store, "ses_a").await;
             let after = store.get("MyProj", &second).await.unwrap().unwrap().1;

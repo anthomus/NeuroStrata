@@ -467,6 +467,12 @@ pub struct ActionSecurityContext {
     pub authenticated_principal: String,
     #[serde(default)]
     pub requested_principal: Option<String>,
+    /// The caller's session, as the harness plugin stamps it on the call. A
+    /// `TransitionTask` effect and its undo use it for the same holder check
+    /// as `neurostrata_task_update`; without one, a task with a live claim is
+    /// refused.
+    #[serde(default)]
+    pub session_id: Option<String>,
 }
 
 impl ActionSecurityContext {
@@ -511,6 +517,8 @@ pub struct ActionEvaluation {
     pub rdf_bindings: Vec<(oxrdf::Variable, oxrdf::Term)>,
     pub targets: BTreeMap<String, ActionTargetRecord>,
     pub submission_failures: Vec<ActionSubmissionFailure>,
+    /// The caller's session, for the holder check on `TransitionTask`.
+    pub caller_session: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1597,6 +1605,7 @@ pub async fn evaluate_action(
         rdf_bindings,
         targets,
         submission_failures,
+        caller_session: invocation.security.session_id.clone(),
     })
 }
 
@@ -2423,6 +2432,7 @@ pub async fn stage_action(
                         &note,
                         &eval.effective_principal,
                         &session_tag,
+                        eval.caller_session.as_deref(),
                         now_ts,
                     ) {
                         Ok(res) => res,
@@ -3615,7 +3625,6 @@ pub async fn revert_action(
                 if let Some(ref before_p) = delta.before_payload {
                     check_target_auth(before_p, &delta.after_id)?;
                 }
-
                 let expected_status = delta
                     .after_payload
                     .metadata
@@ -3673,7 +3682,66 @@ pub async fn revert_action(
                     .unwrap_or("open")
                     .to_string();
 
-                let restored_task = before_payload.clone();
+                // An undo restores the task as it was before the action, except
+                // who holds it: the claim and its compatibility fields stay as
+                // they are now. Only the status rule that also applies to a
+                // normal transition (`claim::keep_current_holder`) can end the
+                // claim, so an undo never gives a claim back or takes one away
+                // from its holder by itself.
+                let at = chrono::DateTime::from_timestamp(now_ts, 0)
+                    .unwrap_or_default()
+                    .format("%Y-%m-%dT%H:%M:%SZ")
+                    .to_string();
+                let current_row = current_task
+                    .metadata
+                    .get("task")
+                    .cloned()
+                    .unwrap_or_default();
+                let mut task = before_payload
+                    .metadata
+                    .get("task")
+                    .and_then(|t| t.as_object())
+                    .cloned()
+                    .unwrap_or_default();
+                crate::task::claim::keep_current_holder(&mut task, &current_row, &at);
+                let restored_row = serde_json::Value::Object(task);
+                // Taking out only the history entries this action added counts
+                // as a note, as adding them did; taking out any newer entry
+                // needs the holder.
+                let mut compared = current_row.clone();
+                let after_history = delta
+                    .after_payload
+                    .metadata
+                    .get("task")
+                    .and_then(|t| t.get("history"));
+                if compared.get("history") == after_history {
+                    if let (Some(obj), Some(h)) =
+                        (compared.as_object_mut(), restored_row.get("history"))
+                    {
+                        obj.insert("history".to_string(), h.clone());
+                    }
+                }
+                // Claim liveness is wall time; `now_ts` is the action clock,
+                // which can run ahead of it under load.
+                if crate::task::claim::needs_holder(&compared, &restored_row) {
+                    if let Some(why) = crate::task::claim::refuse_non_holder(
+                        &current_row,
+                        invocation.security.session_id.as_deref(),
+                        chrono::Utc::now().timestamp(),
+                    ) {
+                        return Err(ActionError::PermissionDenied(format!(
+                            "task {} {why}",
+                            delta.after_id
+                        )));
+                    }
+                }
+                let mut restored_task = before_payload.clone();
+                if !restored_task.metadata.is_object() {
+                    restored_task.metadata = serde_json::json!({});
+                }
+                if let Some(meta) = restored_task.metadata.as_object_mut() {
+                    meta.insert("task".to_string(), restored_row);
+                }
                 stage_payload(
                     &mut staged_rows,
                     &mut staged_order,
@@ -4435,6 +4503,7 @@ mod tests {
             namespace: "ns-params".to_string(),
             slug: "tune-pump".to_string(),
             security: ActionSecurityContext {
+                session_id: None,
                 authenticated_principal: "owner-1".to_string(),
                 requested_principal: None,
             },
@@ -4487,6 +4556,7 @@ mod tests {
             namespace: "ns-params".to_string(),
             slug: "tune-pump".to_string(),
             security: ActionSecurityContext {
+                session_id: None,
                 authenticated_principal: "owner-1".to_string(),
                 requested_principal: None,
             },
@@ -4558,6 +4628,7 @@ mod tests {
                 namespace: ns.to_string(),
                 slug: "connector-write-back".to_string(),
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "alice".to_string(),
                     requested_principal: None,
                 },
@@ -4723,6 +4794,7 @@ mod tests {
                 namespace: "ns-a".to_string(),
                 slug: "inspect-targets".to_string(),
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "owner-1".to_string(),
                     requested_principal: None,
                 },
@@ -4757,6 +4829,7 @@ mod tests {
                 namespace: "ns-a".to_string(),
                 slug: "inspect-targets".to_string(),
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "bob".to_string(),
                     requested_principal: None,
                 },
@@ -4862,6 +4935,7 @@ mod tests {
                 namespace: "ns-sec".to_string(),
                 slug: "update-rule".to_string(),
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "bob-viewer".to_string(),
                     requested_principal: Some("admin".to_string()),
                 },
@@ -4886,6 +4960,7 @@ mod tests {
                 namespace: "ns-sec".to_string(),
                 slug: "update-rule".to_string(),
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "bob-viewer".to_string(),
                     requested_principal: None,
                 },
@@ -4903,6 +4978,7 @@ mod tests {
                 namespace: "ns-sec".to_string(),
                 slug: "update-rule".to_string(),
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "carol-editor".to_string(),
                     requested_principal: None,
                 },
@@ -4920,6 +4996,7 @@ mod tests {
                 namespace: "ns-sec".to_string(),
                 slug: "update-rule".to_string(),
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "admin".to_string(),
                     requested_principal: Some("carol-editor".to_string()),
                 },
@@ -5198,6 +5275,7 @@ mod tests {
                     namespace: "ns-twin".to_string(),
                     slug: "adjust-valve".to_string(),
                     security: ActionSecurityContext {
+                        session_id: None,
                         authenticated_principal: "alice".to_string(),
                         requested_principal: None,
                     },
@@ -5325,6 +5403,7 @@ mod tests {
                 namespace: "ns-stage-twin".to_string(),
                 slug: "recalibrate-cooling-loop".to_string(),
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "alice".to_string(),
                     requested_principal: None,
                 },
@@ -5457,6 +5536,7 @@ mod tests {
                 namespace: ns.to_string(),
                 slug: "set-temp".to_string(),
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "alice".to_string(),
                     requested_principal: None,
                 },
@@ -5499,6 +5579,7 @@ mod tests {
                 namespace: ns.to_string(),
                 receipt_id: receipt.receipt_id.clone(),
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "alice".to_string(),
                     requested_principal: None,
                 },
@@ -5619,6 +5700,7 @@ mod tests {
                 namespace: "ns-stage-sup".to_string(),
                 slug: "supersede-and-log".to_string(),
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "alice".to_string(),
                     requested_principal: None,
                 },
@@ -5695,6 +5777,7 @@ mod tests {
                 namespace: "ns-stage-sup".to_string(),
                 slug: "supersede-and-log".to_string(),
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "alice".to_string(),
                     requested_principal: None,
                 },
@@ -5902,6 +5985,7 @@ mod tests {
                 namespace: "ns-stage-edge".to_string(),
                 slug: "link-and-transition".to_string(),
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "alice".to_string(),
                     requested_principal: None,
                 },
@@ -6049,6 +6133,7 @@ mod tests {
                 namespace: ns.to_string(),
                 slug: "link-legacy-file".to_string(),
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "alice".to_string(),
                     requested_principal: None,
                 },
@@ -6178,6 +6263,7 @@ mod tests {
                 namespace: ns.to_string(),
                 slug: "supersede-legacy-file".to_string(),
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "alice".to_string(),
                     requested_principal: None,
                 },
@@ -6307,6 +6393,7 @@ mod tests {
                 namespace: ns.to_string(),
                 slug: "transition-legacy-task".to_string(),
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "alice".to_string(),
                     requested_principal: None,
                 },
@@ -6459,6 +6546,7 @@ mod tests {
                 namespace: "ns-stage-shacl".to_string(),
                 slug: "upsert-sourceless-rule".to_string(),
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "alice".to_string(),
                     requested_principal: None,
                 },
@@ -6618,6 +6706,7 @@ mod tests {
                 namespace: "ns-batch-commit".to_string(),
                 slug: "combo-commit".to_string(),
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "alice".to_string(),
                     requested_principal: None,
                 },
@@ -6765,6 +6854,7 @@ mod tests {
                 namespace: "ns-batch-rb".to_string(),
                 slug: "rb-action".to_string(),
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "alice".to_string(),
                     requested_principal: None,
                 },
@@ -6896,6 +6986,7 @@ mod tests {
                 namespace: "ns-batch-cas".to_string(),
                 slug: "cas-action".to_string(),
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "alice".to_string(),
                     requested_principal: None,
                 },
@@ -7006,6 +7097,7 @@ mod tests {
                 namespace: "ns-batch-idx".to_string(),
                 slug: "idx-action".to_string(),
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "alice".to_string(),
                     requested_principal: None,
                 },
@@ -7328,6 +7420,7 @@ mod tests {
                 namespace: "ns-all-five".to_string(),
                 slug: "all-five-op".to_string(),
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "alice".to_string(),
                     requested_principal: None,
                 },
@@ -7369,6 +7462,7 @@ mod tests {
                 namespace: "ns-all-five".to_string(),
                 receipt_id: receipt_id.clone(),
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "alice".to_string(),
                     requested_principal: None,
                 },
@@ -7554,6 +7648,7 @@ mod tests {
                 namespace: "ns-rev-stale".to_string(),
                 slug: "set-temp".to_string(),
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "alice".to_string(),
                     requested_principal: None,
                 },
@@ -7575,6 +7670,7 @@ mod tests {
                 namespace: "ns-rev-stale".to_string(),
                 slug: "set-temp".to_string(),
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "alice".to_string(),
                     requested_principal: None,
                 },
@@ -7597,6 +7693,7 @@ mod tests {
                 namespace: "ns-rev-stale".to_string(),
                 receipt_id: receipt1_id.clone(),
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "alice".to_string(),
                     requested_principal: None,
                 },
@@ -7622,6 +7719,7 @@ mod tests {
                 namespace: "ns-rev-stale".to_string(),
                 receipt_id: receipt2_id.clone(),
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "alice".to_string(),
                     requested_principal: None,
                 },
@@ -7640,6 +7738,7 @@ mod tests {
                 namespace: "ns-rev-stale".to_string(),
                 receipt_id: receipt2_id.clone(),
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "alice".to_string(),
                     requested_principal: None,
                 },
@@ -7742,6 +7841,7 @@ mod tests {
                 namespace: "ns-force".to_string(),
                 slug: "set-temp".to_string(),
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "bob".to_string(),
                     requested_principal: None,
                 },
@@ -7763,6 +7863,7 @@ mod tests {
                 namespace: "ns-force".to_string(),
                 slug: "set-temp".to_string(),
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "bob".to_string(),
                     requested_principal: None,
                 },
@@ -7787,6 +7888,7 @@ mod tests {
                 namespace: "ns-force".to_string(),
                 receipt_id: receipt1_id.clone(),
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "bob".to_string(),
                     requested_principal: Some("admin".to_string()),
                 },
@@ -7809,6 +7911,7 @@ mod tests {
                 namespace: "ns-force".to_string(),
                 receipt_id: receipt1_id.clone(),
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "alice".to_string(),
                     requested_principal: None,
                 },
@@ -7901,6 +8004,7 @@ mod tests {
                 namespace: "ns-log".to_string(),
                 slug: "log-secret".to_string(),
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "alice".to_string(),
                     requested_principal: None,
                 },
@@ -7924,6 +8028,7 @@ mod tests {
                 namespace: "ns-log".to_string(),
                 receipt_id: r1_id.clone(),
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "alice".to_string(),
                     requested_principal: None,
                 },
@@ -7953,6 +8058,7 @@ mod tests {
                 namespace: "ns-log".to_string(),
                 slug: "log-secret".to_string(),
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "alice".to_string(),
                     requested_principal: None,
                 },
@@ -7969,6 +8075,7 @@ mod tests {
 
         // Query action_log with limit=2 and limit=10
         let sec = ActionSecurityContext {
+            session_id: None,
             authenticated_principal: "alice".to_string(),
             requested_principal: None,
         };
@@ -8097,6 +8204,7 @@ mod tests {
                 namespace: "ns-rej-val".to_string(),
                 slug: "guarded-temp".to_string(),
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "alice".to_string(),
                     requested_principal: None,
                 },
@@ -8123,6 +8231,7 @@ mod tests {
                 namespace: "ns-rej-val".to_string(),
                 slug: "guarded-temp".to_string(),
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "alice".to_string(),
                     requested_principal: None,
                 },
@@ -8180,6 +8289,7 @@ mod tests {
             ]
         });
         let sec = ActionSecurityContext {
+            session_id: None,
             authenticated_principal: "alice".to_string(),
             requested_principal: None,
         };
@@ -8263,6 +8373,7 @@ mod tests {
             &store,
             "ns-bounded-slug",
             &ActionSecurityContext {
+                session_id: None,
                 authenticated_principal: "alice".to_string(),
                 requested_principal: None,
             },
@@ -8386,6 +8497,7 @@ mod tests {
                 namespace: ns.to_string(),
                 slug: "two-step-twin".to_string(),
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "alice".to_string(),
                     requested_principal: None,
                 },
@@ -8421,6 +8533,7 @@ mod tests {
                 namespace: ns.to_string(),
                 receipt_id,
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "alice".to_string(),
                     requested_principal: None,
                 },
@@ -8542,6 +8655,7 @@ mod tests {
                 namespace: ns.to_string(),
                 slug: "two-step-task".to_string(),
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "alice".to_string(),
                     requested_principal: None,
                 },
@@ -8577,6 +8691,7 @@ mod tests {
                 namespace: ns.to_string(),
                 receipt_id: receipt_id.clone(),
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "alice".to_string(),
                     requested_principal: None,
                 },
@@ -8610,6 +8725,7 @@ mod tests {
                 namespace: ns.to_string(),
                 slug: "two-step-task".to_string(),
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "alice".to_string(),
                     requested_principal: None,
                 },
@@ -8662,6 +8778,7 @@ mod tests {
                 namespace: ns.to_string(),
                 receipt_id: stale_receipt_id,
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "alice".to_string(),
                     requested_principal: None,
                 },
@@ -8739,6 +8856,7 @@ mod tests {
             namespace: ns.to_string(),
             slug: "upsert-same".to_string(),
             security: ActionSecurityContext {
+                session_id: None,
                 authenticated_principal: "alice".to_string(),
                 requested_principal: None,
             },
@@ -8769,6 +8887,7 @@ mod tests {
                 namespace: ns.to_string(),
                 receipt_id: r1_id,
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "alice".to_string(),
                     requested_principal: None,
                 },
@@ -8803,6 +8922,7 @@ mod tests {
                 namespace: ns.to_string(),
                 receipt_id: r2_id,
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "alice".to_string(),
                     requested_principal: None,
                 },
@@ -8887,6 +9007,7 @@ mod tests {
                 namespace: ns.to_string(),
                 receipt_id: r3_id,
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "alice".to_string(),
                     requested_principal: None,
                 },
@@ -8962,6 +9083,7 @@ mod tests {
             namespace: ns.to_string(),
             slug: "legacy-topology".to_string(),
             security: ActionSecurityContext {
+                session_id: None,
                 authenticated_principal: "alice".to_string(),
                 requested_principal: None,
             },
@@ -9019,6 +9141,7 @@ mod tests {
                 namespace: ns.to_string(),
                 receipt_id,
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "alice".to_string(),
                     requested_principal: None,
                 },
@@ -9098,6 +9221,7 @@ mod tests {
             namespace: ns.to_string(),
             slug: "legacy-raw-both".to_string(),
             security: ActionSecurityContext {
+                session_id: None,
                 authenticated_principal: "alice".to_string(),
                 requested_principal: None,
             },
@@ -9160,6 +9284,7 @@ mod tests {
                 namespace: ns.to_string(),
                 receipt_id,
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "alice".to_string(),
                     requested_principal: None,
                 },
@@ -9255,6 +9380,7 @@ mod tests {
             namespace: ns.to_string(),
             slug: "lock-transition".to_string(),
             security: ActionSecurityContext {
+                session_id: None,
                 authenticated_principal: "alice".to_string(),
                 requested_principal: None,
             },
@@ -9359,6 +9485,7 @@ mod tests {
             namespace: ns.to_string(),
             slug: "start-work".to_string(),
             security: ActionSecurityContext {
+                session_id: None,
                 authenticated_principal: "alice".to_string(),
                 requested_principal: None,
             },
@@ -9396,7 +9523,9 @@ mod tests {
         }
 
         /// A store with the actions `to-open` and `to-in-progress`, and the
-        /// tasks `claims-a`, its subtask `claims-a-sub`, and `claims-x`.
+        /// tasks `claims-a`, its subtask `claims-a-sub`, and `claims-x`. The
+        /// folder also holds the git worktree `work` that [`claim`] claims
+        /// from.
         async fn seeded() -> (tempfile::TempDir, Arc<dyn VectorStore>) {
             let tmp = tempfile::tempdir().unwrap();
             let db = tmp.path().join("db");
@@ -9439,6 +9568,7 @@ mod tests {
             for (id, payload) in rows {
                 store.upsert(NS, id, vec![0.1; 4], payload).await.unwrap();
             }
+            git_init(&tmp.path().join("work"));
             (tmp, store)
         }
 
@@ -9456,27 +9586,47 @@ mod tests {
             reply
         }
 
-        async fn apply(store: &Arc<dyn VectorStore>, slug: &str, id: &str) -> serde_json::Value {
+        /// Applies `slug` to `id` from `session`, which holds the task: an
+        /// action changes a claimed task only from its holder's session.
+        async fn apply(
+            store: &Arc<dyn VectorStore>,
+            slug: &str,
+            id: &str,
+            session: &str,
+        ) -> serde_json::Value {
             let params = json!({ "task_id": id });
             act(
                 store,
-                json!({ "action": "apply", "slug": slug, "params": params }),
+                json!({ "action": "apply", "slug": slug, "params": params,
+                        "session_id": session }),
             )
             .await
         }
 
+        /// Undoes `applied` from `session`.
         async fn undo(
             store: &Arc<dyn VectorStore>,
             applied: &serde_json::Value,
+            session: &str,
         ) -> serde_json::Value {
             let receipt = &applied["applied"]["receipt_id"];
-            act(store, json!({ "action": "revert", "receipt_id": receipt })).await
+            act(
+                store,
+                json!({ "action": "revert", "receipt_id": receipt, "session_id": session }),
+            )
+            .await
         }
 
-        async fn claim(store: &Arc<dyn VectorStore>, id: &str, session: &str) {
-            let args = json!({ "namespace": NS, "id": id, "session_id": session });
-            let reply = crate::task::handle_task_claim(args, store.clone()).await;
-            assert!(!reply.starts_with("ERROR"), "{reply}");
+        /// Claims `id` for `session` from the worktree in `tmp` (see
+        /// [`seeded`]). A claim without a root records the process's own
+        /// checkout, whose session file the cleanup would then read.
+        async fn claim(
+            tmp: &tempfile::TempDir,
+            store: &Arc<dyn VectorStore>,
+            id: &str,
+            session: &str,
+        ) {
+            claim_in(store, id, session, &tmp.path().join("work")).await;
         }
 
         async fn stored(store: &Arc<dyn VectorStore>, id: &str) -> serde_json::Value {
@@ -9485,8 +9635,13 @@ mod tests {
         }
 
         /// As an older daemon left a task: open, with the claim still on it.
-        async fn leave_open_under_claim(store: &Arc<dyn VectorStore>, id: &str, session: &str) {
-            claim(store, id, session).await;
+        async fn leave_open_under_claim(
+            tmp: &tempfile::TempDir,
+            store: &Arc<dyn VectorStore>,
+            id: &str,
+            session: &str,
+        ) {
+            claim(tmp, store, id, session).await;
             let (vector, mut payload) = store.get(NS, id).await.unwrap().unwrap();
             payload.metadata["task"]["status"] = json!("open");
             store.upsert(NS, id, vector, payload).await.unwrap();
@@ -9505,10 +9660,10 @@ mod tests {
 
         #[tokio::test]
         async fn a_transition_action_that_releases_a_task_releases_its_tree() {
-            let (_tmp, store) = seeded().await;
-            claim(&store, "claims-a", "ses_a").await;
-            claim(&store, "claims-a-sub", "ses_a").await;
-            let reply = apply(&store, "to-open", "claims-a").await;
+            let (tmp, store) = seeded().await;
+            claim(&tmp, &store, "claims-a", "ses_a").await;
+            claim(&tmp, &store, "claims-a-sub", "ses_a").await;
+            let reply = apply(&store, "to-open", "claims-a", "ses_a").await;
             assert_eq!(reply["outcome"], "applied", "{reply}");
             assert_eq!(reply["released_with"], json!(["claims-a-sub"]), "{reply}");
             let sub = stored(&store, "claims-a-sub").await;
@@ -9516,42 +9671,51 @@ mod tests {
             assert_eq!(sub["claim"]["ended"]["reason"], "released", "{sub}");
             let note = &sub["history"].as_array().unwrap().last().unwrap()["note"];
             assert_eq!(note, "released with 'claims-a'");
-            claim(&store, "claims-x", "ses_a").await;
+            claim(&tmp, &store, "claims-x", "ses_a").await;
         }
 
+        /// An undo of a release restores the task as it was, but leaves the
+        /// claim as the release left it: ended, with no holder. So it ends no
+        /// claim of its own, and the session stays free to work on another
+        /// tree, whether it had moved on before the undo or not.
         #[tokio::test]
-        async fn undoing_a_release_does_not_give_a_session_a_second_tree() {
-            let (_tmp, store) = seeded().await;
-            claim(&store, "claims-a", "ses_a").await;
-            let applied = apply(&store, "to-open", "claims-a").await;
-            claim(&store, "claims-x", "ses_a").await;
-            let reply = undo(&store, &applied).await;
-            assert_eq!(reply["claims_ended"], json!(["claims-a"]), "{reply}");
-            assert_eq!(reply["released_with"], json!([]), "{reply}");
-            assert_claim_ended(&stored(&store, "claims-a").await);
-            let other = stored(&store, "claims-x").await;
-            assert_eq!(holder(&other).as_deref(), Some("ses_a"), "{other}");
-            claim(&store, "claims-a", "ses_b").await;
-
-            // A session that works on nothing else gets its claim back.
-            let (_tmp, store) = seeded().await;
-            claim(&store, "claims-a", "ses_a").await;
-            let applied = apply(&store, "to-open", "claims-a").await;
-            let reply = undo(&store, &applied).await;
-            assert!(reply.get("released_with").is_none(), "{reply}");
-            let task = stored(&store, "claims-a").await;
-            assert_eq!(holder(&task).as_deref(), Some("ses_a"), "{task}");
+        async fn undoing_a_release_leaves_the_claim_ended() {
+            for moved_on in [true, false] {
+                let (tmp, store) = seeded().await;
+                claim(&tmp, &store, "claims-a", "ses_a").await;
+                let held = stored(&store, "claims-a").await;
+                let applied = apply(&store, "to-open", "claims-a", "ses_a").await;
+                let released = stored(&store, "claims-a").await;
+                if moved_on {
+                    claim(&tmp, &store, "claims-x", "ses_a").await;
+                }
+                let reply = undo(&store, &applied, "ses_a").await;
+                assert!(reply.get("claims_ended").is_none(), "{reply}");
+                assert!(reply.get("released_with").is_none(), "{reply}");
+                let task = stored(&store, "claims-a").await;
+                assert_claim_ended(&task);
+                assert_eq!(task["claim"], released["claim"], "{task}");
+                assert!(task.get("session_id").is_none(), "{task}");
+                assert_eq!(task["history"], held["history"], "{task}");
+                if moved_on {
+                    let other = stored(&store, "claims-x").await;
+                    assert_eq!(holder(&other).as_deref(), Some("ses_a"), "{other}");
+                } else {
+                    claim(&tmp, &store, "claims-x", "ses_a").await;
+                }
+                claim(&tmp, &store, "claims-a", "ses_b").await;
+            }
         }
 
         #[tokio::test]
         async fn starting_a_task_with_an_old_claim_does_not_give_a_second_tree() {
             for has_focus in [true, false] {
-                let (_tmp, store) = seeded().await;
-                leave_open_under_claim(&store, "claims-a", "ses_a").await;
+                let (tmp, store) = seeded().await;
+                leave_open_under_claim(&tmp, &store, "claims-a", "ses_a").await;
                 if has_focus {
-                    claim(&store, "claims-x", "ses_a").await;
+                    claim(&tmp, &store, "claims-x", "ses_a").await;
                 }
-                let reply = apply(&store, "to-in-progress", "claims-a").await;
+                let reply = apply(&store, "to-in-progress", "claims-a", "ses_a").await;
                 let task = stored(&store, "claims-a").await;
                 if has_focus {
                     assert_eq!(reply["claims_ended"], json!(["claims-a"]), "{reply}");
@@ -9564,21 +9728,35 @@ mod tests {
             }
         }
 
-        /// Stages the action `slug` on `id` in a scenario and commits it.
+        /// Stages the action `slug` on `id` in a scenario and commits it, both
+        /// from `session`, which holds the task.
         async fn commit_in_scenario(
             store: &Arc<dyn VectorStore>,
             slug: &str,
             id: &str,
+            session: &str,
+        ) -> serde_json::Value {
+            let stage = json!({ "action": "apply_action", "scenario_id": "scen", "slug": slug,
+                                "params": { "task_id": id } });
+            commit_staged(store, stage, session).await
+        }
+
+        /// Creates a scenario, runs the `stage` step in it and commits it, all
+        /// from `session`.
+        async fn commit_staged(
+            store: &Arc<dyn VectorStore>,
+            stage: serde_json::Value,
+            session: &str,
         ) -> serde_json::Value {
             let mut reply = json!(null);
             for step in [
                 json!({ "action": "create", "scenario_id": "scen", "title": "scen" }),
-                json!({ "action": "apply_action", "scenario_id": "scen", "slug": slug,
-                        "params": { "task_id": id } }),
+                stage,
                 json!({ "action": "commit", "scenario_id": "scen" }),
             ] {
                 let mut args = step;
                 args["namespace"] = json!(NS);
+                args["session_id"] = json!(session);
                 let embedder = Arc::new(DummyActionEmbedder);
                 let text = crate::server::handle_scenario_with_auth(
                     &args,
@@ -9591,7 +9769,7 @@ mod tests {
                 assert_eq!(reply["ok"], true, "{reply}");
             }
             assert!(
-                !reply.to_string().contains("ses_a"),
+                !reply.to_string().contains(session),
                 "no session id: {reply}"
             );
             reply
@@ -9599,25 +9777,106 @@ mod tests {
 
         #[tokio::test]
         async fn a_scenario_that_releases_a_task_releases_its_tree() {
-            let (_tmp, store) = seeded().await;
-            claim(&store, "claims-a", "ses_a").await;
-            claim(&store, "claims-a-sub", "ses_a").await;
-            let reply = commit_in_scenario(&store, "to-open", "claims-a").await;
+            let (tmp, store) = seeded().await;
+            claim(&tmp, &store, "claims-a", "ses_a").await;
+            claim(&tmp, &store, "claims-a-sub", "ses_a").await;
+            let reply = commit_in_scenario(&store, "to-open", "claims-a", "ses_a").await;
             assert_eq!(reply["released_with"], json!(["claims-a-sub"]), "{reply}");
             for id in ["claims-a", "claims-a-sub"] {
                 let task = stored(&store, id).await;
                 assert_eq!(task["status"], "open", "{task}");
                 assert_eq!(task["claim"]["ended"]["reason"], "released", "{task}");
             }
-            claim(&store, "claims-x", "ses_a").await;
+            claim(&tmp, &store, "claims-x", "ses_a").await;
+        }
+
+        /// A git folder to claim from, so a claim's session file lands there
+        /// and never in the checkout the tests run in.
+        fn git_dir() -> tempfile::TempDir {
+            let dir = tempfile::tempdir().unwrap();
+            git_init(dir.path());
+            dir
+        }
+
+        fn git_init(dir: &std::path::Path) {
+            let init = std::process::Command::new("git")
+                .arg("init")
+                .arg("-q")
+                .arg(dir)
+                .status()
+                .unwrap();
+            assert!(init.success());
+        }
+
+        /// Claims `id` for `session` from the worktree `dir`.
+        async fn claim_in(
+            store: &Arc<dyn VectorStore>,
+            id: &str,
+            session: &str,
+            dir: &std::path::Path,
+        ) {
+            let args = json!({ "namespace": NS, "id": id, "session_id": session,
+                               "worktree": dir.to_string_lossy() });
+            let reply = crate::task::handle_task_claim(args, store.clone()).await;
+            assert!(!reply.starts_with("ERROR"), "{reply}");
+        }
+
+        fn session_file(dir: &tempfile::TempDir) -> serde_json::Value {
+            let path = dir.path().join(".NeuroStrata").join("active_session.json");
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+        }
+
+        #[tokio::test]
+        async fn a_scenario_that_retires_a_task_releases_its_tree() {
+            let (_tmp, store) = seeded().await;
+            // The root and its subtask are claimed from different worktrees,
+            // so the root's file names only the root and the subtask's
+            // release does not clear it.
+            let (work, sub_work, other_work) = (git_dir(), git_dir(), git_dir());
+            claim_in(&store, "claims-a", "ses_a", work.path()).await;
+            claim_in(&store, "claims-a-sub", "ses_a", sub_work.path()).await;
+            let file = session_file(&work);
+            assert_eq!(file["task_id"], "claims-a", "{file}");
+            let stage = json!({ "action": "stage_memory", "scenario_id": "scen",
+                                "memory_id": "fact-r", "memory_type": "fact",
+                                "content": "the work is not needed",
+                                "retire_id": "claims-a" });
+            let reply = commit_staged(&store, stage, "ses_a").await;
+            assert_eq!(reply["released_with"], json!(["claims-a-sub"]), "{reply}");
+            let task = stored(&store, "claims-a-sub").await;
+            assert_eq!(task["status"], "open", "{task}");
+            assert_eq!(task["claim"]["ended"]["reason"], "released", "{task}");
+            // The retired row stays as history; the session file lets go of it.
+            let file = session_file(&work);
+            assert!(file.get("task_id").is_none(), "{file}");
+            assert!(file.get("sessions").is_none(), "{file}");
+            claim_in(&store, "claims-x", "ses_a", other_work.path()).await;
+        }
+
+        #[tokio::test]
+        async fn a_scenario_that_replaces_a_task_clears_its_session_file() {
+            let (_tmp, store) = seeded().await;
+            let work = git_dir();
+            claim_in(&store, "claims-x", "ses_a", work.path()).await;
+            let file = session_file(&work);
+            assert_eq!(file["task_id"], "claims-x", "{file}");
+            // A fact at the task's id: the row that replaces it has no claim,
+            // so the worktree is found only on the row it replaced.
+            let stage = json!({ "action": "stage_memory", "scenario_id": "scen",
+                                "memory_id": "claims-x", "memory_type": "fact",
+                                "content": "the work turned out to be a fact" });
+            commit_staged(&store, stage, "ses_a").await;
+            let file = session_file(&work);
+            assert!(file.get("task_id").is_none(), "{file}");
+            assert!(file.get("sessions").is_none(), "{file}");
         }
 
         #[tokio::test]
         async fn a_scenario_that_starts_a_task_does_not_give_a_second_tree() {
-            let (_tmp, store) = seeded().await;
-            leave_open_under_claim(&store, "claims-a", "ses_a").await;
-            claim(&store, "claims-x", "ses_a").await;
-            let reply = commit_in_scenario(&store, "to-in-progress", "claims-a").await;
+            let (tmp, store) = seeded().await;
+            leave_open_under_claim(&tmp, &store, "claims-a", "ses_a").await;
+            claim(&tmp, &store, "claims-x", "ses_a").await;
+            let reply = commit_in_scenario(&store, "to-in-progress", "claims-a", "ses_a").await;
             assert_eq!(reply["claims_ended"], json!(["claims-a"]), "{reply}");
             assert_claim_ended(&stored(&store, "claims-a").await);
             let focus = stored(&store, "claims-x").await;

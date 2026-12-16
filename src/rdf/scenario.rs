@@ -117,7 +117,7 @@ pub enum ScenarioCommitOutcome {
         committed_upserts: Vec<String>,
         committed_retirements: Vec<String>,
         committed_edges: usize,
-        /// The task rows it wrote, for the claims they end or give back. Not
+        /// The task rows it wrote, for the claims they end or give. Not
         /// in the reply: the rows name their sessions.
         #[serde(skip)]
         task_deltas: Vec<crate::rdf::action::TaskDelta>,
@@ -1450,6 +1450,7 @@ pub async fn apply_action_in_scenario(
                     &note,
                     &effective_principal,
                     &session_tag,
+                    security.session_id.as_deref(),
                     now_ts,
                 )
                 .map_err(|e| {
@@ -1798,8 +1799,80 @@ pub async fn commit_scenario(
         });
     }
 
+    // Task handlers and actions hold the per-task lock across load -> save.
+    // Take the same locks, in id order, across the holder check and the write,
+    // so a claim made meanwhile is not overwritten by a staged row.
+    let task_ids: BTreeSet<String> = scenario
+        .staged_upserts
+        .keys()
+        .chain(scenario.staged_retirements.iter())
+        .cloned()
+        .collect();
+    let locks: Vec<_> = task_ids
+        .iter()
+        .map(|id| crate::task::claim_lock(id))
+        .collect();
+    let mut _held = Vec::with_capacity(locks.len());
+    for lock in &locks {
+        _held.push(lock.lock().await);
+    }
+    // A staged row that retires or replaces a live task, or changes it beyond
+    // a note (see `claim::needs_holder`), is a task change like
+    // `neurostrata_task_update`: it needs the same holder check, against the
+    // session committing the scenario.
+    for uid in &task_ids {
+        let live = store
+            .get(namespace, uid)
+            .await
+            .map_err(|e| format!("failed to read row '{uid}' during scenario commit: {e}"))?
+            .map(|(_vec, live)| live)
+            .filter(|live| live.memory_type == "task" && is_active_payload(live, now_ts));
+        let Some(live) = live else {
+            // No live task here, so no holder to protect, but a staged task
+            // row must not bring in another session's live claim.
+            if let Some(staged) = scenario
+                .staged_upserts
+                .get(uid)
+                .filter(|s| s.memory_type == "task")
+            {
+                let staged_task = staged.metadata.get("task").cloned().unwrap_or_default();
+                if let Some(why) = crate::task::claim::refuse_non_holder(
+                    &staged_task,
+                    security.session_id.as_deref(),
+                    now_ts,
+                ) {
+                    return Err(format!("task {uid} {why}"));
+                }
+            }
+            continue;
+        };
+        let live_task = live.metadata.get("task").cloned().unwrap_or_default();
+        let changes = match scenario.staged_upserts.get(uid) {
+            Some(staged) if staged.memory_type == "task" => crate::task::claim::needs_holder(
+                &live_task,
+                staged
+                    .metadata
+                    .get("task")
+                    .unwrap_or(&serde_json::Value::Null),
+            ),
+            // Replaced by another kind of row, or retired.
+            _ => true,
+        };
+        if !changes {
+            continue;
+        }
+        if let Some(why) = crate::task::claim::refuse_non_holder(
+            &live_task,
+            security.session_id.as_deref(),
+            now_ts,
+        ) {
+            return Err(format!("task {uid} {why}"));
+        }
+    }
+
     let mut writes: Vec<crate::rdf::action::StagedMemoryWrite> = Vec::new();
     let mut committed_retirements = Vec::new();
+    let mut task_deltas = Vec::new();
     for rid in &scenario.staged_retirements {
         if scenario.staged_upserts.contains_key(rid) {
             continue;
@@ -1810,12 +1883,14 @@ pub async fn commit_scenario(
             .map_err(|e| format!("failed to read row '{rid}' during scenario commit: {e}"))?
         {
             if is_active_payload(&live_payload, now_ts) {
+                let before_payload = live_payload.clone();
                 if !live_payload.metadata.is_object() {
                     live_payload.metadata = serde_json::json!({});
                 }
                 if let Some(meta) = live_payload.metadata.as_object_mut() {
                     meta.insert("valid_to".to_string(), serde_json::json!(now_ts));
                 }
+                task_deltas.extend(task_delta(rid, before_payload, &live_payload));
                 writes.push(crate::rdf::action::StagedMemoryWrite {
                     id: rid.clone(),
                     vector: vec,
@@ -1827,31 +1902,15 @@ pub async fn commit_scenario(
     }
 
     let mut committed_upserts = Vec::new();
-    let mut task_deltas = Vec::new();
     let mut refresh_ontology_needed = false;
     for (uid, payload) in &scenario.staged_upserts {
-        if payload.memory_type == "task" {
-            let live = store
-                .get(namespace, uid)
-                .await
-                .map_err(|e| format!("failed to read row '{uid}' during scenario commit: {e}"))?;
-            // A new row had no claim before.
-            if let Some((_, before_payload)) = live {
-                let status = |p: &MemoryPayload| {
-                    let status = p.metadata.get("task").and_then(|t| t.get("status"));
-                    status
-                        .and_then(|s| s.as_str())
-                        .unwrap_or("open")
-                        .to_string()
-                };
-                task_deltas.push(crate::rdf::action::TaskDelta {
-                    task_id: uid.clone(),
-                    before_status: status(&before_payload),
-                    after_status: status(payload),
-                    before_payload,
-                    after_payload: payload.clone(),
-                });
-            }
+        let live = store
+            .get(namespace, uid)
+            .await
+            .map_err(|e| format!("failed to read row '{uid}' during scenario commit: {e}"))?;
+        // A new row had no claim before.
+        if let Some((_, before_payload)) = live {
+            task_deltas.extend(task_delta(uid, before_payload, payload));
         }
         if matches!(
             payload.memory_type.as_str(),
@@ -1947,6 +2006,33 @@ pub async fn commit_scenario(
         committed_retirements,
         committed_edges,
         task_deltas,
+    })
+}
+
+/// A scenario's change to a task row, for the claims it ends or gives:
+/// a task that is retired, or replaced by another kind of row, lets go of its
+/// tree as in `neurostrata_task_update`. `None` when neither row is a task.
+fn task_delta(
+    task_id: &str,
+    before_payload: MemoryPayload,
+    after_payload: &MemoryPayload,
+) -> Option<crate::rdf::action::TaskDelta> {
+    if before_payload.memory_type != "task" && after_payload.memory_type != "task" {
+        return None;
+    }
+    let status = |p: &MemoryPayload| {
+        let status = p.metadata.get("task").and_then(|t| t.get("status"));
+        status
+            .and_then(|s| s.as_str())
+            .unwrap_or("open")
+            .to_string()
+    };
+    Some(crate::rdf::action::TaskDelta {
+        task_id: task_id.to_string(),
+        before_status: status(&before_payload),
+        after_status: status(after_payload),
+        before_payload,
+        after_payload: after_payload.clone(),
     })
 }
 
@@ -2097,6 +2183,7 @@ mod tests {
 
     fn admin_sec() -> ActionSecurityContext {
         ActionSecurityContext {
+            session_id: None,
             authenticated_principal: "admin".to_string(),
             requested_principal: Some("bosun".to_string()),
         }

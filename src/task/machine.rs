@@ -92,17 +92,25 @@ pub struct Task {
     pub payload: MemoryPayload,
 }
 
+/// A task row's `status` field as a status: missing or unreadable reads as
+/// open, so a hand-edited task stays claimable.
+pub fn status_or_open(status: Option<&serde_json::Value>) -> Status {
+    status
+        .and_then(|s| s.as_str())
+        .and_then(Status::parse)
+        .unwrap_or(Status::Open)
+}
+
 impl Task {
     /// The stored status. A row with no readable status reads as open rather
     /// than erroring, so a hand-edited task stays claimable.
     pub fn status(&self) -> Status {
-        self.payload
-            .metadata
-            .get("task")
-            .and_then(|t| t.get("status"))
-            .and_then(|s| s.as_str())
-            .and_then(Status::parse)
-            .unwrap_or(Status::Open)
+        status_or_open(
+            self.payload
+                .metadata
+                .get("task")
+                .and_then(|t| t.get("status")),
+        )
     }
 
     pub fn task_field(&self, key: &str) -> Option<&serde_json::Value> {

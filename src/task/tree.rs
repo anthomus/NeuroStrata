@@ -200,8 +200,8 @@ impl<'a> TaskTree<'a> {
     }
 
     /// Those of `ids` that `session` would have to give up to be left with
-    /// one focus, the latest claim first. `ids` are claims it got back; its
-    /// other claims stay, however many trees they are in.
+    /// one focus, the latest claim first. `ids` are claims an action gave it;
+    /// its other claims stay, however many trees they are in.
     pub(crate) fn beside_focus(&self, session: &str, ids: &[&str]) -> Vec<&'a SearchResult> {
         let mut held = self.tasks_held_by(session);
         let mut extra = Vec::new();
@@ -238,7 +238,7 @@ impl<'a> TaskTree<'a> {
         let ended: Vec<_> = self
             .rows
             .iter()
-            .filter(|r| gate::is_task(r) && gate::task_status(r) == Status::InProgress)
+            .filter(|r| gate::is_task(r) && claim::in_progress(r))
             .filter(|r| !gate::is_retired(&r.payload.metadata, self.now))
             .filter(|r| {
                 claim_of(r).is_some_and(|c| claim::may_revive(&c, session, self.now, any_age))
@@ -623,7 +623,7 @@ mod tests {
     }
 
     #[test]
-    fn a_claim_given_back_beside_a_focus_is_extra() {
+    fn a_claim_given_beside_a_focus_is_extra() {
         let held = |id: &str, parents: &[&str], at: &str| {
             claimed_at(row(id, parents, &[], "in_progress", Some("s")), at)
         };
@@ -643,7 +643,7 @@ mod tests {
         assert_eq!(
             extra(&rows, &["A", "B", "X"]),
             ["X"],
-            "of two trees given back, the one claimed first stays"
+            "of two trees given, the one claimed first stays"
         );
     }
 
