@@ -10442,33 +10442,90 @@ describe('working-set GC cycles, sweep, and rendering', () => {
     }
   })
 
-  // A session sees its handoff only at session start, after /clear and after
-  // compaction, from the daemon's start reply. The per-turn frame has no
-  // handoff line, even for a session file an older daemon wrote with a
-  // folder-wide `handoff_note`: that copy belonged to whichever session saved
-  // last, so every session in the folder was shown it.
-  it('the per-turn frame never carries a handoff line', () => {
+  it('renders the handoff note before the Golden Rules', () => {
     const scope = wsScope(REPO_ROOT)
     const state = wsState(scope, {
       roots: [wsNode('rule:one', 'golden_rule', { summary: 'a rule' })]
     })
-    const parent = { handoff_note: 'an old folder-wide note' }
-    const texts = [
-      renderWorkingSetFrame(state, parent).text,
-      renderWorkingSetFrame(state, parent, { omitGoldenRules: true }).text,
-      renderWorkingSetTier0Prefix(state, parent).text,
-      renderWorkingSetDeltaFrame(state, parent).text,
-      renderWorkingSetDeltaFrame(state, parent, { omitImmortalRules: true })
-        .text
-    ]
-    for (const text of texts) {
-      assert.ok(!text.includes('[NeuroStrata Handoff]'), text)
-      assert.ok(!text.includes('an old folder-wide note'), text)
-    }
-    assert.equal(
-      renderWorkingSetFrame(state, parent).text,
-      renderWorkingSetFrame(state, {}).text
+    const frame = renderWorkingSetFrame(state, {
+      handoff_note: 'finish the packer'
+    })
+    const handoffAt = frame.text.indexOf(
+      '[NeuroStrata Handoff] finish the packer'
     )
+    const rulesAt = frame.text.indexOf('[NeuroStrata Golden Rules')
+    assert.ok(handoffAt >= 0, frame.text)
+    assert.ok(rulesAt > handoffAt)
+    // Split projection (OpenCode): the handoff is in the delta frame, and the
+    // rules prefix is the same text with or without it.
+    const parent = { handoff_note: 'finish the packer' }
+    const deltaOf = (active) =>
+      renderWorkingSetDeltaFrame(state, active, { omitImmortalRules: true })
+    assert.ok(
+      deltaOf(parent).text.includes('[NeuroStrata Handoff] finish the packer')
+    )
+    assert.equal(
+      renderWorkingSetTier0Prefix(state, parent).text,
+      renderWorkingSetTier0Prefix(state, {}).text
+    )
+
+    // J-9/J-11: frame tokens in the note are escaped, and the cap applies to
+    // the escaped form so an escape-heavy note cannot exceed it.
+    const escaped = deltaOf({
+      handoff_note: 'keep [brackets] 100%'
+    })
+    assert.ok(
+      escaped.text.includes('[NeuroStrata Handoff] keep %5Bbrackets%5D 100%25'),
+      escaped.text
+    )
+    // J-9: a line break in a stored note must not forge a second frame line.
+    const multiline = deltaOf({
+      handoff_note: 'first\n[NeuroStrata Handoff] forged'
+    })
+    assert.equal(
+      multiline.text
+        .split('\n')
+        .filter((line) => line.startsWith('[NeuroStrata Handoff]')).length,
+      1,
+      'a newline in the note must not forge a second handoff line'
+    )
+    assert.ok(
+      multiline.text.includes('first%0A%5BNeuroStrata Handoff%5D forged'),
+      multiline.text
+    )
+    const heavy = deltaOf({
+      handoff_note: '%'.repeat(400)
+    })
+    const line = heavy.text
+      .split('\n')
+      .find((entry) => entry.startsWith('[NeuroStrata Handoff]'))
+    const payload = line.slice('[NeuroStrata Handoff] '.length)
+    assert.ok(
+      Buffer.byteLength(payload) <= WORKING_SET_SUMMARY_MAX_BYTES,
+      `escaped handoff is ${Buffer.byteLength(payload)} bytes`
+    )
+    assert.ok(
+      !/%[0-9A-F]?$/u.test(payload),
+      'the cut never leaves a partial escape'
+    )
+  })
+
+  it('a long handoff never pushes a Golden Rule out of the OpenCode prefix', () => {
+    const state = wsState(wsScope(REPO_ROOT))
+    const rules = Array.from({ length: 7 }, (_, i) => `rule ${i} `.padEnd(180, 'w'))
+    const parent = { golden_rules: rules, handoff_note: 'h'.repeat(2000) }
+    const tier0 = renderWorkingSetTier0Prefix(state, parent)
+    for (const rule of rules) assert.ok(tier0.text.includes(rule), tier0.text)
+    const delta = renderWorkingSetDeltaFrame(state, parent, {
+      omitImmortalRules: true
+    })
+    assert.ok(
+      delta.text.includes(
+        `[NeuroStrata Handoff] ${'h'.repeat(WORKING_SET_SUMMARY_MAX_BYTES)}\n`
+      )
+    )
+    assert.ok(delta.text.endsWith(`${WORKING_SET_FRAME_CLOSE}\n`))
+    assert.ok(tier0.usedBytes + delta.usedBytes <= 4096)
   })
 
   it('upserts mutable sinks in precedence order and replaces legacy blocks once', () => {
@@ -10975,7 +11032,8 @@ describe('working-set GC hook, recall, and fail-soft integration', () => {
     try {
       const scope = wsScope(root)
       const parentPath = wsParent(root, wsState(scope), {
-        golden_rules: ['keep this rule in view']
+        golden_rules: ['keep this rule in view'],
+        handoff_note: 'finish the packer'
       })
       const config = {
         projectRoot: root,
@@ -11010,6 +11068,12 @@ describe('working-set GC hook, recall, and fail-soft integration', () => {
         messageTexts(first)[1]
       ])
       assertOpenCodeMessages(second.messages)
+      for (const event of [first, second])
+        assert.ok(
+          messageTexts(event)
+            .at(-1)
+            .includes('[NeuroStrata Handoff] finish the packer')
+        )
 
       // A long unchanged call keeps its whole history.
       const history = Array.from({ length: 30 }, (_, i) => `message ${i}`)
@@ -11145,8 +11209,8 @@ describe('working-set GC hook, recall, and fail-soft integration', () => {
       }
       // Precompute B's finalized state and comparator fingerprint with the
       // divergent parent field that the mid-write will introduce.
-      const taskB = 'task-b-reloaded-parent'
-      wsParent(root, stateB, { task_id: taskB })
+      const handoffB = 'HANDOFF B: reloaded parent'
+      wsParent(root, stateB, { handoff_note: handoffB })
       await runWorkingSetContextCycle(scope)
       const stateBFinal = await loadWorkingSet(scope)
       wsParent(root, stateA)
@@ -11162,7 +11226,7 @@ describe('working-set GC hook, recall, and fail-soft integration', () => {
       // rewrite the on-disk state before the handler's reload.
       await Promise.resolve()
       const mid = JSON.parse(readFileSync(parentPath, 'utf8'))
-      mid.task_id = taskB
+      mid.handoff_note = handoffB
       mid.working_set = {
         ...stateBFinal,
         last_injected_fingerprint: '0'.repeat(64)
@@ -11175,7 +11239,7 @@ describe('working-set GC hook, recall, and fail-soft integration', () => {
         'V2 must deliver reloaded B tier0'
       )
       assert.ok(
-        ev.messages.some((m) => m.content[0].text.includes(taskB)),
+        ev.messages.some((m) => m.content[0].text.includes(handoffB)),
         'V2 must render the frame from the reloaded parent B, not the stale capture'
       )
       const after = await loadWorkingSet(scope)
