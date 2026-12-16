@@ -1084,9 +1084,13 @@ mod tests {
         crate::registry::cache_project_root(&p.store, Some(&emb), NS, &folder).await;
         p.claim(&a, "ses-old").await;
         p.follows("claim before /clear", true).await;
+        // The old session's end comes first: a start's word that the session
+        // it replaces ended is not proof, and a live claim never moves.
+        let ended = json!({ "kind": "end", "reason": "clear", "session_id": "ses-old" });
+        p.event(&repo, ended).await;
         let clear = json!({
             "kind": "start", "reason": "clear", "session_id": "ses-new",
-            "replaces": "ses-old", "replaced_ended": true,
+            "replaces": "ses-old",
         });
         p.event(&repo, clear).await;
         let rows = task_rows(&p.store, NS).await.unwrap();
