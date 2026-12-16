@@ -958,8 +958,10 @@ mod tests {
                 Arc::new(crate::ingest_jobs::IngestJobs::new()),
                 None,
                 self.bus.clone(),
-            )
-            .await;
+            );
+            // As the daemon's own caller, not whoever the machine's config or
+            // environment names: an action checks the caller's role.
+            let reply = crate::server::with_authenticated_principal_for_test("admin", reply).await;
             let text = reply["result"]["content"][0]["text"].as_str();
             let text = text.unwrap_or_else(|| panic!("{tool}: {reply}"));
             assert!(!text.starts_with("ERROR"), "{tool}: {text}");
