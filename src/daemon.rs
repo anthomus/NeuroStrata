@@ -5626,7 +5626,6 @@ mod tests {
     /// leaves another session alone; a case variant of the stored namespace
     /// reaches the same scope.
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)] // current-thread runtime; no task here re-takes it
     async fn a_session_event_resets_the_ledger_file_touch_reads() {
         use crate::context::delivered::{EpochStart, SessionScope};
         use axum::response::IntoResponse;

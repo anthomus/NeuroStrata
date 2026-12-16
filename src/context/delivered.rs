@@ -465,7 +465,8 @@ impl DeliveredLedger {
         let mut inner = self.lock();
         // Resume keeps delivered sets and revives only the reporting
         // principal's subagents. The mixed-header client's other route stays
-        // ended until it reports Resume itself.
+        // ended until it reports Resume itself, or either route reports an
+        // emptied context.
         for s in inner.session_scopes(scope, emptied) {
             if let Some(state) = inner.scopes.get_mut(&s) {
                 state.ended = false;
