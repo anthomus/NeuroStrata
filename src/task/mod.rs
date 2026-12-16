@@ -9623,6 +9623,30 @@ async fn drop_parent_edges(
     }
 }
 
+/// Who a `neurostrata_task_update` history entry names: the caller, never
+/// the claim's holder. The session is the caller's (empty when the call names
+/// none). The actor is the assignee the call names; without one, the row's
+/// assignee only when the caller holds the task, else `unknown`. The daemon's
+/// own entries (claims, releases, session events) name their own session.
+fn caller_attribution(
+    task: &Task,
+    calling_session: Option<&str>,
+    assignee: Option<&str>,
+) -> (String, String) {
+    let holder = claim::holding_session(task.payload.metadata.get("task"));
+    let caller_holds = calling_session.is_some() && holder.as_deref() == calling_session;
+    let actor = assignee
+        .map(str::to_string)
+        .or_else(|| {
+            task.claim_fields()
+                .assignee
+                .filter(|_| caller_holds)
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| "unknown".to_string());
+    (actor, calling_session.unwrap_or_default().to_string())
+}
+
 pub async fn handle_task_update(
     args: Value,
     emb: Arc<dyn Embedder>,
@@ -10015,14 +10039,13 @@ pub async fn handle_task_update(
             format!("renamed: '{old_title}' -> '{t}'")
         });
 
+    let (actor, session) =
+        caller_attribution(&task, calling_session.as_deref(), assignee.as_deref());
     let ctx = Ctx {
         reason: note.clone().unwrap_or_default(),
         extraction_edge_exists: false,
-        actor: assignee
-            .clone()
-            .or_else(|| task.claim_fields().assignee.map(String::from))
-            .unwrap_or_else(|| "unknown".to_string()),
-        session: task.claim_fields().session_id.unwrap_or("").to_string(),
+        actor,
+        session,
     };
 
     let mut transition: Option<Value> = None;
@@ -10190,7 +10213,6 @@ pub async fn handle_task_update(
     for reason in links.into_iter().flatten() {
         let link_ctx = Ctx {
             reason,
-            session: calling_session.clone().unwrap_or_default(),
             ..ctx.clone()
         };
         task = annotate(&task, &link_ctx);
@@ -41220,6 +41242,47 @@ exit 0
             let note = format!("blocked_by: [{one}, {two}] -> []");
             assert_eq!(cleared["appended"]["note"], json!(note), "{cleared}");
             assert_eq!(cleared["appended"]["session"], "", "{cleared}");
+        }
+
+        /// A note names the session that wrote it, not the claim's holder: a
+        /// non-holder's note is its own, a call without a session names none,
+        /// and the holder's own note still names the holder. Before the fix
+        /// every note and transition was stamped with the holder's session and
+        /// assignee.
+        #[tokio::test]
+        async fn a_note_names_the_calling_session_not_the_holder() {
+            let store = store_with_namespace("MyProj").await;
+            let id = task(&store, "the task", json!({})).await;
+            accepted(&claim_as(&store, &id, "ses_a").await);
+            let newest = |stored: Value| {
+                stored["history"]
+                    .as_array()
+                    .unwrap()
+                    .last()
+                    .unwrap()
+                    .clone()
+            };
+
+            let own = json!({ "session_id": "ses_a", "note": "the holder's note" });
+            accepted(&update_with(&store, &id, own).await);
+            let entry = newest(stored_task(&store, &id).await);
+            assert_eq!(entry["note"], "the holder's note", "{entry}");
+            assert_eq!(entry["session"], "ses_a", "{entry}");
+            assert_eq!(entry["by"], "agent-ses_a", "{entry}");
+
+            let other = json!({ "session_id": "ses_b", "note": "another session's note" });
+            accepted(&update_with(&store, &id, other).await);
+            let entry = newest(stored_task(&store, &id).await);
+            assert_eq!(entry["note"], "another session's note", "{entry}");
+            assert_eq!(entry["session"], "ses_b", "{entry}");
+            assert_eq!(entry["by"], "unknown", "{entry}");
+
+            accepted(&update_with(&store, &id, json!({ "note": "no session" })).await);
+            let entry = newest(stored_task(&store, &id).await);
+            assert_eq!(entry["note"], "no session", "{entry}");
+            assert_eq!(entry["session"], "", "{entry}");
+            assert_eq!(entry["by"], "unknown", "{entry}");
+            assert!(holds(&store, &id, "ses_a").await, "a note moves no claim");
         }
 
         /// Moving a task and starting it in one call: the claim goes by the
