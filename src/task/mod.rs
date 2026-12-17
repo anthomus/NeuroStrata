@@ -1079,10 +1079,10 @@ mod session_start_section_tests {
 
     #[test]
     fn session_start_sections_notice_passes_the_budget_only_by_its_minimal_pointer() {
-        // A first line that fits but leaves 76 bytes: less than the notice
+        // A first line that fits but leaves 74 bytes: less than the notice
         // needs to name nine ids. The notice may pass the budget by the bare
         // pointer, never by the 512-byte floor.
-        let first = "x".repeat(SESSION_START_SECTION_MAX_BYTES - 76 - 1 - "[rule] r0: ".len());
+        let first = "x".repeat(SESSION_START_SECTION_MAX_BYTES - 74 - 1 - "[rule] r0: ".len());
         let mut rules = vec![rule("r0", &first)];
         rules.extend((1..10).map(|i| rule(&format!("r{i}"), &"z".repeat(100))));
         let (_, golden) = session_start_sections(None, &rules);
