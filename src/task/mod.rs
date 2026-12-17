@@ -3389,12 +3389,11 @@ fn persist_session_file_classified(
 
     // Named sections within one byte budget: the handoff note first, then the
     // Golden Rules, whole rules while they fit and the rest by first sentence.
-    let (handoff_note, golden_strings) =
-        session_start_sections(handoff.as_deref(), golden_rules.unwrap_or(&[]));
-    // Kept rules were packed against the old handoff, so the new handoff gets
-    // only what they leave of the shared budget. The rules are never cut.
-    let handoff_note = match golden_rules {
-        Some(_) => handoff_note,
+    let (handoff_note, golden_strings) = match golden_rules {
+        Some(rules) => session_start_sections(handoff.as_deref(), rules),
+        // Kept rules were packed against the old handoff, so the new handoff
+        // gets only what they leave of the shared budget. The rules are never
+        // cut, and the note is cut once, to the smaller limit.
         None => {
             let kept: usize = active
                 .get("golden_rules")
@@ -3407,14 +3406,13 @@ fn persist_session_file_classified(
                         .sum()
                 })
                 .unwrap_or(0);
-            handoff_note
-                .map(|note| {
-                    truncate_bytes(
-                        &note,
-                        SESSION_START_SECTION_MAX_BYTES.saturating_sub(kept + 1),
-                    )
-                })
-                .filter(|note| !note.is_empty())
+            let limit = SESSION_START_HANDOFF_MAX_BYTES
+                .min(SESSION_START_SECTION_MAX_BYTES.saturating_sub(kept + 1));
+            let note = handoff
+                .as_deref()
+                .map(|note| truncate_bytes(&note.replace('\n', " "), limit))
+                .filter(|note| !note.is_empty());
+            (note, Vec::new())
         }
     };
     match handoff_note {
@@ -24518,6 +24516,7 @@ exit 0
         let file = stored_session(root.path());
         assert_eq!(file["golden_rules"], json!(kept), "{file}");
         let handoff = file["handoff_note"].as_str().expect("a handoff note");
+        assert!(!handoff.contains("......"), "cut once: {handoff}");
         let total = handoff.len() + 1 + kept.iter().map(|r| r.len() + 1).sum::<usize>();
         assert!(
             total <= SESSION_START_SECTION_MAX_BYTES,
