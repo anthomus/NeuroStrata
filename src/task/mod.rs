@@ -8918,23 +8918,36 @@ pub async fn task_claim_with_delivery(
 
 /// Who a `neurostrata_task_update` history entry names: the caller, never
 /// the claim's holder. The session is the caller's (empty when the call names
-/// none). The actor is the assignee the call names; without one, the row's
-/// assignee only when the caller holds the task, else `unknown`. The daemon's
-/// own entries (claims, releases, session events) name their own session.
+/// none, or names `"unknown"`). The actor is the assignee the call names;
+/// without one, the row's assignee when the caller holds the task. A call
+/// that claims the task (`claims`) is named as the holder it becomes: the
+/// row's assignee when an open, unheld row keeps it, else the caller's
+/// session, which the claim stores as the assignee. Anyone else is `unknown`.
+/// The daemon's own entries (claims, releases, session events) name their
+/// own session.
 fn caller_attribution(
     task: &Task,
     calling_session: Option<&str>,
     assignee: Option<&str>,
+    claims: bool,
 ) -> (String, String) {
-    let holder = claim::holder_of(task.payload.metadata.get("task"));
-    let caller_holds = calling_session.is_some() && holder == calling_session;
+    let row = task.payload.metadata.get("task");
+    let caller_holds = calling_session.is_some() && claim::holder_of(row) == calling_session;
+    let row_assignee = task
+        .claim_fields()
+        .assignee
+        .filter(|a| !claim::is_blank(Some(a)))
+        .map(str::to_string);
+    let keeps_assignee = task.status() == Status::Open && claim::is_unheld(row);
     let actor = assignee
         .map(str::to_string)
+        .or_else(|| row_assignee.clone().filter(|_| caller_holds))
         .or_else(|| {
-            task.claim_fields()
-                .assignee
-                .filter(|_| caller_holds)
-                .map(str::to_string)
+            claims.then(|| {
+                row_assignee
+                    .filter(|_| keeps_assignee)
+                    .or_else(|| calling_session.map(str::to_string))
+            })?
         })
         .unwrap_or_else(|| "unknown".to_string());
     (actor, calling_session.unwrap_or_default().to_string())
@@ -9165,9 +9178,21 @@ pub async fn handle_task_update(
             format!("renamed: '{old_title}' -> '{t}'")
         });
 
-    let calling_session = caller_session_id(arg_str(&args, "session_id"));
-    let (actor, session) =
-        caller_attribution(&task, calling_session.as_deref(), assignee.as_deref());
+    // `"unknown"` names no session (claim::is_session), so it inherits nothing.
+    let calling_session =
+        caller_session_id(arg_str(&args, "session_id")).filter(|s| claim::is_session(Some(s)));
+    // The same test as the claim below: an open or blocked row moved to
+    // in_progress by a session, when no one holds it or it was blocked.
+    let claims = target == Some(Status::InProgress)
+        && (from == Status::Open || from == Status::Blocked)
+        && calling_session.is_some()
+        && (from == Status::Blocked || claim::is_unheld(task.payload.metadata.get("task")));
+    let (actor, session) = caller_attribution(
+        &task,
+        calling_session.as_deref(),
+        assignee.as_deref(),
+        claims,
+    );
     let ctx = Ctx {
         reason: note.clone().unwrap_or_default(),
         extraction_edge_exists: false,
@@ -22464,6 +22489,112 @@ exit 0
             claim::holder_of(Some(&task)),
             Some("ses_a"),
             "a note moves no claim: {task}"
+        );
+    }
+
+    /// The newest `n` history entries of the task, oldest first.
+    async fn newest_entries(store: &Arc<dyn VectorStore>, id: &str, n: usize) -> Vec<Value> {
+        let history = stored_task(store, id).await["history"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        history[history.len().saturating_sub(n)..].to_vec()
+    }
+
+    /// Every kind of task_update entry names the caller: an explicit
+    /// assignee, a rename, a claim made by moving the task to in_progress
+    /// (open, assigned or not, and blocked over a stale claim), and a call
+    /// whose session is the `"unknown"` sentinel, which names none.
+    #[tokio::test]
+    async fn every_task_update_entry_names_the_caller() {
+        let store = store_with_namespace("MyProj").await;
+        let ok =
+            |what: &str, reply: String| assert!(!reply.starts_with("ERROR"), "{what}: {reply}");
+
+        // A call that names an assignee is recorded under it (only the
+        // holder may pass one: it also sets the row's assignee).
+        let id = create_task(&store, "MyProj", "held", 2).await;
+        claim_as(&store, &id, "ses_a").await;
+        let note = json!({ "session_id": "ses_a", "assignee": "agent-z", "note": "handing on" });
+        ok("note", update_with(&store, &id, note).await);
+        let entry = newest_entries(&store, &id, 1).await.remove(0);
+        assert_eq!(
+            (&entry["session"], &entry["by"]),
+            (&json!("ses_a"), &json!("agent-z")),
+            "{entry}"
+        );
+
+        // The holder's rename with a note: both entries are the holder's.
+        let rename = json!({ "session_id": "ses_a", "title": "held, renamed", "note": "clearer" });
+        ok("rename", update_with(&store, &id, rename).await);
+        for entry in newest_entries(&store, &id, 2).await {
+            assert_eq!(entry["session"], "ses_a", "{entry}");
+            assert_eq!(entry["by"], "agent-z", "{entry}");
+        }
+
+        // Claiming an open, unassigned task through task_update: the caller.
+        let open = create_task(&store, "MyProj", "open", 2).await;
+        let claim = json!({ "session_id": "ses_c", "status": "in_progress", "note": "go" });
+        ok("claim open", update_with(&store, &open, claim).await);
+        let entry = newest_entries(&store, &open, 1).await.remove(0);
+        assert_eq!(entry["to"], "in_progress", "{entry}");
+        assert_eq!(
+            (&entry["session"], &entry["by"]),
+            (&json!("ses_c"), &json!("ses_c")),
+            "{entry}"
+        );
+
+        // An open, unheld task keeps its assignee through the claim.
+        let assigned = create_task(&store, "MyProj", "assigned", 2).await;
+        edit_task(&store, &assigned, |t| t["assignee"] = json!("alice")).await;
+        let claim = json!({ "session_id": "ses_d", "status": "in_progress", "note": "go" });
+        ok(
+            "claim assigned",
+            update_with(&store, &assigned, claim).await,
+        );
+        let entry = newest_entries(&store, &assigned, 1).await.remove(0);
+        assert_eq!(
+            (&entry["session"], &entry["by"]),
+            (&json!("ses_d"), &json!("alice")),
+            "{entry}"
+        );
+
+        // Resuming a blocked task over a stale claim: the unblock hop and the
+        // claim hop are both the resuming session's, not the old holder's.
+        let blocked = create_task(&store, "MyProj", "blocked", 2).await;
+        claim_as(&store, &blocked, "ses_a").await;
+        let block = json!({ "session_id": "ses_a", "status": "blocked", "note": "waiting" });
+        ok("block", update_with(&store, &blocked, block).await);
+        age_claim(&store, &blocked).await;
+        let resume = json!({ "session_id": "ses_e", "status": "in_progress", "note": "unblocked" });
+        ok("resume", update_with(&store, &blocked, resume).await);
+        let hops = newest_entries(&store, &blocked, 2).await;
+        assert_eq!(hops[0]["to"], "open", "{hops:?}");
+        assert_eq!(hops[1]["to"], "in_progress", "{hops:?}");
+        for entry in hops {
+            assert_eq!(
+                (&entry["session"], &entry["by"]),
+                (&json!("ses_e"), &json!("ses_e")),
+                "{entry}"
+            );
+        }
+
+        // "unknown" names no session: it neither matches a legacy holder
+        // stored as "unknown" nor inherits that holder's assignee.
+        let legacy = create_task(&store, "MyProj", "legacy", 2).await;
+        handle_task_claim(
+            json!({ "namespace": "MyProj", "id": legacy, "assignee": "agent-a",
+                    "session_id": "unknown" }),
+            store.clone(),
+        )
+        .await;
+        let note = json!({ "session_id": "unknown", "note": "who am I" });
+        ok("unknown note", update_with(&store, &legacy, note).await);
+        let entry = newest_entries(&store, &legacy, 1).await.remove(0);
+        assert_eq!(
+            (&entry["session"], &entry["by"]),
+            (&json!(""), &json!("unknown")),
+            "{entry}"
         );
     }
 
