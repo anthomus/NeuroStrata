@@ -1535,7 +1535,7 @@ pub fn stage_task_transition_at(
     new_status: &str,
     note: &str,
     actor: &str,
-    _session: &str,
+    caller_session: Option<&str>,
     now_ts: i64,
 ) -> Result<(String, String, MemoryPayload), String> {
     let target_status = machine::Status::parse(new_status)
@@ -1571,8 +1571,7 @@ pub fn stage_task_transition_at(
         reason: crate::secrets::redact(note).0,
         extraction_edge_exists: false,
         actor: actor.to_string(),
-        // The action path has no caller session; its tag is not one.
-        caller_session: None,
+        caller_session: caller_session.map(String::from),
     };
     let mut next_task = if from_status == target_status {
         if note.trim().is_empty() {
@@ -7929,7 +7928,9 @@ pub(crate) async fn claim_into(
     let current = if real { read.clone() } else { None };
     let fields = task.claim_fields();
     let row_holder = fields.session_id.unwrap_or("").to_string();
-    let holder_assignee = fields.assignee.unwrap_or("unknown").to_string();
+    // The old holder is named by its session token, never its raw id or
+    // stored assignee.
+    let holder_assignee = claim::history_actor(None, fields.session_id);
     // The scope the row records: the compatibility copy, else the claim's
     // own (an ended claim keeps no copy).
     let own = |field: Option<&str>, kept: Option<&String>| {
@@ -8097,16 +8098,21 @@ pub(crate) async fn claim_into(
             let release_reason = if explicit {
                 format!(
                     "release: session '{}' was taken over by session '{}': {}",
-                    stale, session, why
+                    claim::history_token(Some(&stale)).unwrap_or_default(),
+                    claim::history_token(Some(&session)).unwrap_or_default(),
+                    why
                 )
             } else if stale.is_empty() {
                 "release: the holder never recorded a session".to_string()
             } else if ended {
-                format!("release: the claim by session '{}' had ended", stale)
+                format!(
+                    "release: the claim by session '{}' had ended",
+                    claim::history_token(Some(&stale)).unwrap_or_default()
+                )
             } else {
                 format!(
                     "release: session '{}' went stale after {} minutes",
-                    stale,
+                    claim::history_token(Some(&stale)).unwrap_or_default(),
                     gate::STALE_AFTER_SECS / 60
                 )
             };
@@ -8448,7 +8454,9 @@ pub async fn task_claim_with_delivery(
         return e.to_string();
     }
 
-    let assignee = arg_str(&args, "assignee").unwrap_or("unknown").to_string();
+    // A real assignee stays as given; a missing one is labelled by the
+    // caller's session token, never the raw id.
+    let assignee = claim::history_actor(arg_str(&args, "assignee"), Some(&session));
     let takeover = match args.get("takeover") {
         None | Some(Value::Null) => false,
         Some(Value::Bool(b)) => *b,
@@ -9146,10 +9154,7 @@ pub async fn handle_task_update(
     let ctx = Ctx {
         reason: note.clone().unwrap_or_default(),
         extraction_edge_exists: false,
-        actor: assignee
-            .clone()
-            .or_else(|| task.claim_fields().assignee.map(String::from))
-            .unwrap_or_else(|| "unknown".to_string()),
+        actor: claim::history_actor(assignee.as_deref(), caller_session.as_deref()),
         caller_session: caller_session.clone(),
     };
 
@@ -9165,7 +9170,9 @@ pub async fn handle_task_update(
             let unclaimed = claim::is_unheld(task.payload.metadata.get("task"));
             let unassigned = claim::is_blank(task.claim_fields().assignee);
             let new_assignee = if claiming && unclaimed && unassigned {
-                assignee.clone().or_else(|| caller_session.clone())
+                assignee
+                    .clone()
+                    .or_else(|| claim::history_token(caller_session.as_deref()))
             } else {
                 None
             };
@@ -10846,11 +10853,7 @@ pub async fn handle_task_complete(
 
     // With the edge in place the ExtractionRequired guard is satisfied.
     let from_status = task.status();
-    let actor = task
-        .claim_fields()
-        .assignee
-        .unwrap_or("unknown")
-        .to_string();
+    let actor = claim::history_actor(arg_str(&args, "assignee"), caller_session.as_deref());
     let ctx = Ctx {
         reason: reason.clone(),
         extraction_edge_exists: true,
@@ -20515,7 +20518,7 @@ exit 0
             "open",
             &format!("use {key}"),
             "a",
-            "s",
+            None,
             1,
         )
         .expect("staged");
@@ -22515,8 +22518,12 @@ exit 0
         assert!(
             notes
                 .iter()
-                .any(|n| n.contains(reason) && n.contains("ses_a")),
+                .any(|n| n.contains(reason) && n.contains(&claim::opaque_session_token("ses_a"))),
             "{notes:?}"
+        );
+        assert!(
+            notes.iter().all(|n| !n.contains("ses_a")),
+            "no raw session id in history: {notes:?}"
         );
     }
 
@@ -23328,6 +23335,136 @@ exit 0
         assert_eq!(read["claim"]["assignee"], "agent-v", "{read}");
         assert!(task.get("claim").is_none(), "{task}");
         assert!(task.get("session_id").is_none(), "{task}");
+    }
+
+    #[tokio::test]
+    async fn release_on_a_task_whose_assignee_is_a_raw_id_writes_by_from_the_caller() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "raw assignee", 2).await;
+        let reply = claim_with(&store, &id, "ses-old", json!({ "assignee": "ses-old" })).await;
+        assert!(!reply.starts_with("ERROR"), "{reply}");
+        let before = stored_task(&store, &id).await["history"]
+            .as_array()
+            .unwrap()
+            .len();
+        age_claim(&store, &id).await;
+        let reply = update_with(
+            &store,
+            &id,
+            json!({ "status": "open", "session_id": "ses-new", "note": "giving it back" }),
+        )
+        .await;
+        assert!(!reply.starts_with("ERROR"), "{reply}");
+        let task = stored_task(&store, &id).await;
+        let new_entries: Vec<&Value> = task["history"].as_array().unwrap()[before..].iter().collect();
+        assert!(!new_entries.is_empty(), "{task}");
+        let token = claim::opaque_session_token("ses-new");
+        for entry in new_entries {
+            assert_eq!(entry["by"], json!(token), "{entry}");
+            assert!(!entry.to_string().contains("ses-old"), "{entry}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_takeover_by_a_new_session_writes_by_from_the_caller_and_names_the_old_holder_by_token(
+    ) {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "takeover", 2).await;
+        claim_with(&store, &id, "ses-old", json!({ "assignee": "ses-old" })).await;
+        let before = stored_task(&store, &id).await["history"]
+            .as_array()
+            .unwrap()
+            .len();
+        age_claim(&store, &id).await;
+        let reply = claim_with(&store, &id, "ses-new", json!({ "assignee": null })).await;
+        assert!(!reply.starts_with("ERROR"), "{reply}");
+        let task = stored_task(&store, &id).await;
+        let old_token = claim::opaque_session_token("ses-old");
+        let new_token = claim::opaque_session_token("ses-new");
+        let entries = &task["history"].as_array().unwrap()[before..];
+        assert!(!entries.is_empty(), "{task}");
+        for entry in entries {
+            assert_eq!(entry["by"], json!(new_token), "{entry}");
+            assert!(!entry.to_string().contains("ses-old"), "{entry}");
+        }
+        assert!(
+            history_notes(&task)
+                .iter()
+                .any(|n| n.contains("took over a stale claim by") && n.contains(&old_token)),
+            "{task}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_fresh_claim_with_no_assignee_labels_the_task_with_the_token() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "unlabelled", 2).await;
+        let reply = handle_task_claim(
+            json!({ "namespace": "MyProj", "id": id, "session_id": "ses-1" }),
+            store.clone(),
+        )
+        .await;
+        assert!(!reply.starts_with("ERROR"), "{reply}");
+        let task = stored_task(&store, &id).await;
+        assert_eq!(task["assignee"], json!(claim::opaque_session_token("ses-1")), "{task}");
+        assert!(!task.to_string().contains("\"ses-1\"") || task["session_id"] == "ses-1");
+        let last = task["history"].as_array().unwrap().last().unwrap().clone();
+        assert_eq!(last["by"], json!(claim::opaque_session_token("ses-1")), "{last}");
+    }
+
+    #[tokio::test]
+    async fn task_update_records_the_callers_session_not_the_holders() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "two sessions", 2).await;
+        claim_as(&store, &id, "A").await;
+        let reply = update_with(
+            &store,
+            &id,
+            json!({ "session_id": "B", "note": "a note from B" }),
+        )
+        .await;
+        let task = stored_task(&store, &id).await;
+        let last = task["history"].as_array().unwrap().last().unwrap().clone();
+        assert_eq!(last["note"], "a note from B", "{reply} {task}");
+        assert_eq!(last["session_token"], json!(claim::opaque_session_token("B")), "{last}");
+        assert_ne!(last["session_token"], json!(claim::opaque_session_token("A")), "{last}");
+        assert_eq!(last["by"], json!(claim::opaque_session_token("B")), "{last}");
+    }
+
+    #[test]
+    fn an_action_transition_writes_no_session_token() {
+        let payload = MemoryPayload {
+            content: "t".into(),
+            user_id: "u".into(),
+            memory_type: "task".into(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({ "task": { "status": "open", "history": [] } }),
+        };
+        let (_, _, staged) =
+            stage_task_transition_at("t-1", &payload, "in_progress", "go", "principal-x", None, 1)
+                .expect("staged");
+        let last = staged.metadata["task"]["history"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()
+            .clone();
+        assert_eq!(last["by"], "principal-x", "{last}");
+        assert!(last.get("session_token").is_none(), "{last}");
+        assert!(last.get("session").is_none(), "{last}");
+    }
+
+    #[test]
+    fn history_actor_prefers_the_agent_then_the_token_then_unknown() {
+        assert_eq!(claim::history_actor(Some("agent-a"), Some("ses-1")), "agent-a");
+        assert_eq!(
+            claim::history_actor(Some("  "), Some("ses-1")),
+            claim::opaque_session_token("ses-1")
+        );
+        assert_eq!(claim::history_actor(None, Some("unknown")), "unknown");
+        assert_eq!(claim::history_actor(None, None), "unknown");
     }
 
     #[tokio::test]

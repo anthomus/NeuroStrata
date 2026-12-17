@@ -829,11 +829,11 @@ fn row_task(row: &SearchResult) -> Task {
     }
 }
 
-fn note_ctx(task: &Task, session: &str, note: String) -> Ctx {
+fn note_ctx(session: &str, note: String) -> Ctx {
     Ctx {
         reason: note,
         extraction_edge_exists: false,
-        actor: task.claim_fields().assignee.unwrap_or(session).to_string(),
+        actor: claim::history_actor(None, Some(session)),
         caller_session: Some(session.to_string()),
     }
 }
@@ -984,7 +984,7 @@ async fn note_session_tasks(
         let mut noted = if repeat {
             task.clone()
         } else {
-            annotate(&task, &note_ctx(&task, session, note))
+            annotate(&task, &note_ctx(session, note))
         };
         if end {
             // A claim read from the old fields becomes a claim object here,
@@ -1188,7 +1188,12 @@ async fn hand_over_session(
             continue;
         };
         let at = utc(now);
-        let raw_note = format!("session {old} replaced by {new} ({reason})");
+        let token = |s: &str| claim::history_token(Some(s)).unwrap_or_else(|| "unknown".into());
+        let raw_note = format!(
+            "session {} replaced by {} ({reason})",
+            token(old),
+            token(new)
+        );
         let note = redact_into(&raw_note, &mut Vec::new());
         let to = Holder {
             session_id: new.to_string(),
@@ -1201,7 +1206,7 @@ async fn hand_over_session(
             .1
             .filter(|w| !w.is_empty());
         claim::hand_over(&mut c, to, &at, note.clone());
-        let mut noted = annotate(&task, &note_ctx(&task, new, note));
+        let mut noted = annotate(&task, &note_ctx(new, note));
         claim::write_claim(task_obj_mut(&mut noted.payload), &c, None);
         keep_legacy_lease(&task, &mut noted);
         let task = noted;
@@ -2137,7 +2142,11 @@ mod tests {
         assert_eq!(moved.history[0].holder.session_id, "ses-a");
         assert_eq!(moved.history[0].ended.reason, EndReason::HandedOver);
         assert!(notes(&task_of(&f.store, "t-a").await)
-            .contains(&"session ses-a replaced by ses-c (clear)".to_string()));
+            .contains(&format!(
+                "session {} replaced by {} (clear)",
+                claim::opaque_session_token("ses-a"),
+                claim::opaque_session_token("ses-c")
+            )));
         assert_eq!(claim_of(&f.store, "t-b").await.holder.session_id, "ses-b");
         // The replaced session's claim in another folder moves too.
         assert_eq!(
@@ -2168,6 +2177,28 @@ mod tests {
         assert_eq!(c.ended.unwrap().reason, EndReason::SessionEnded);
     }
 
+    #[tokio::test]
+    async fn the_replacement_note_names_tokens() {
+        let f = fixture().await;
+        seed(&f.store, "t-a", ("ses-a", None), &f.root(), NOW).await;
+        send(&f, event("end", "ses-a", &f.root()), NOW).await;
+        let mut ev = event("start", "ses-c", &f.root());
+        ev["replaces"] = json!("ses-a");
+        ev["reason"] = json!("clear");
+        send(&f, ev, NOW + 5).await;
+        let task = task_of(&f.store, "t-a").await;
+        let want = format!(
+            "session {} replaced by {} (clear)",
+            claim::opaque_session_token("ses-a"),
+            claim::opaque_session_token("ses-c")
+        );
+        assert!(want.contains("sid:"), "{want}");
+        assert!(notes(&task).contains(&want), "{:?}", notes(&task));
+        assert!(is_lifecycle_note(&want));
+        let last = task["history"].as_array().unwrap().last().unwrap().clone();
+        assert_eq!(last["by"], json!(claim::opaque_session_token("ses-c")), "{last}");
+    }
+
     /// The notes a clear writes by itself do not hide the one an agent left:
     /// the new session's file still shows it.
     #[tokio::test]
@@ -2175,7 +2206,7 @@ mod tests {
         let f = fixture().await;
         seed(&f.store, "t-1", ("ses-a", None), &f.root(), NOW).await;
         let (task, vector) = load_task(&f.store, NS, "t-1").await.unwrap();
-        let ctx = note_ctx(&task, "ses-a", "Next: run the parser tests".into());
+        let ctx = note_ctx("ses-a", "Next: run the parser tests".into());
         let noted = annotate(&task, &ctx);
         save_task(&f.store, NS, "t-1", vector, noted.payload)
             .await
@@ -2247,7 +2278,7 @@ mod tests {
         );
         assert!(c.ended.is_none(), "no manufactured end record");
         assert!(
-            !notes(&task).iter().any(|n| n.contains("replaced by ses-c")),
+            !notes(&task).iter().any(|n| n.contains(&format!("replaced by {}", claim::opaque_session_token("ses-c")))),
             "no handover note"
         );
     }

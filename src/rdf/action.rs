@@ -2414,7 +2414,6 @@ pub async fn stage_action(
                     }
                 };
 
-                let session_tag = format!("action:{}", eval.definition.slug);
                 let (before_status, after_status, after_payload) =
                     match crate::task::stage_task_transition_at(
                         &target_rec.row_id,
@@ -2422,7 +2421,7 @@ pub async fn stage_action(
                         new_status,
                         &note,
                         &eval.effective_principal,
-                        &session_tag,
+                        None,
                         now_ts,
                     ) {
                         Ok(res) => res,

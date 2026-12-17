@@ -908,6 +908,17 @@ pub fn history_token(caller_session: Option<&str>) -> Option<String> {
     is_session(Some(s)).then(|| opaque_session_token(s))
 }
 
+/// The `by` of a new history entry: the caller's agent name if non-blank, else
+/// the token of its real session, else `"unknown"`. Never the stored assignee.
+pub fn history_actor(agent: Option<&str>, caller_session: Option<&str>) -> String {
+    agent
+        .map(str::trim)
+        .filter(|a| !a.is_empty())
+        .map(String::from)
+        .or_else(|| history_token(caller_session))
+        .unwrap_or_else(|| "unknown".to_string())
+}
+
 /// Whether a history `entry` was written by `caller_session`: by token, or by
 /// the raw `session` that entries written before tokens carry. A blank caller
 /// matches nothing.

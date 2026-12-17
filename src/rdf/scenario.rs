@@ -1438,14 +1438,13 @@ pub async fn apply_action_in_scenario(
                 };
                 let note = render_template_string(note_template, &bound_params)
                     .map_err(|f| ActionError::SubmissionRejected(vec![f]))?;
-                let session_tag = format!("scenario_action:{}", definition.slug);
                 let (_bstat, _astat, after_payload) = crate::task::stage_task_transition_at(
                     &task_id,
                     &before_payload,
                     new_status,
                     &note,
                     &effective_principal,
-                    &session_tag,
+                    None,
                     now_ts,
                 )
                 .map_err(|e| {
