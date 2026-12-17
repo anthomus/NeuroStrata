@@ -12386,12 +12386,38 @@ async fn handle_supersede_memory(
         return "ERROR [GLOBAL]: Refusing to supersede a memory in the machine-wide 'global' namespace. Rules there apply to every project on this machine. Pass allow_global=true only if you are certain, or supersede the project-local rule instead.".to_string();
     }
 
-    let (old_id, old_vector, mut old_payload) =
+    let lookup = || async {
         match lookup_effective_row(store.as_ref(), namespace, id).await {
-            Ok(Some((effective, vector, payload))) => (effective, vector, payload),
-            Ok(None) => return format!("No memory with id {} in namespace {}.", id, namespace),
-            Err(e) => return format!("Failed to read memory {}: {}", id, e),
-        };
+            Ok(Some(found)) => Ok(found),
+            Ok(None) => Err(format!(
+                "No memory with id {} in namespace {}.",
+                id, namespace
+            )),
+            Err(e) => Err(format!("Failed to read memory {}: {}", id, e)),
+        }
+    };
+    let (mut old_id, mut old_vector, mut old_payload) = match lookup().await {
+        Ok(found) => found,
+        Err(e) => return e,
+    };
+    // A task's replacement copies its parent, and the old row is retired in
+    // favor of it. A parent move in between could make a loop once the old
+    // id maps to the new one, so a task supersede waits for parent moves in
+    // the namespace, from a fresh read of the row through its retirement.
+    // No task claim lock is held here (see the lock order at SESSION_FILE_LOCK).
+    let parent_moves = (old_payload.memory_type == "task")
+        .then(|| crate::task::claim_lock(&crate::task::parent_moves_key(namespace)));
+    let parent_moves_guard = match &parent_moves {
+        Some(lock) => {
+            let guard = lock.lock().await;
+            (old_id, old_vector, old_payload) = match lookup().await {
+                Ok(found) => found,
+                Err(e) => return e,
+            };
+            Some(guard)
+        }
+        None => None,
+    };
     let id = old_id.as_str();
 
     // task_update checks a new parent and deletes the old one's edge; this
@@ -12717,6 +12743,7 @@ async fn handle_supersede_memory(
             new_id, id, e
         );
     }
+    drop(parent_moves_guard);
 
     // Emit site 2. After both writes, not after the first: a pulse published
     // when only the successor existed would tell subscribers the old row was
@@ -23147,6 +23174,103 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(rule.metadata["contained_by"], serde_json::json!(["epic-1"]));
+    }
+
+    /// Embeds only once released, so a test can act while a call waits on it.
+    struct GateEmbedder {
+        started: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait::async_trait]
+    impl Embedder for GateEmbedder {
+        async fn embed(&self, text: &str) -> anyhow::Result<Vec<f32>> {
+            self.started.notify_one();
+            self.release.notified().await;
+            StubEmbedder.embed(text).await
+        }
+        fn dimensions(&self) -> usize {
+            4
+        }
+    }
+
+    /// A task supersede copies the parent, then retires the old row in favor
+    /// of the new one. Parent moves in between could leave a loop once the
+    /// old id maps to the new; they wait for the supersede instead.
+    #[tokio::test]
+    async fn parent_moves_wait_for_a_task_supersede() {
+        let (store, _) = store_with_one_rule("probe").await;
+        let create = |title: &str, extra: Value| {
+            let mut args = serde_json::json!({ "namespace": "probe", "title": title });
+            args.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            crate::task::handle_task_create(args, Arc::new(StubEmbedder), store.clone())
+        };
+        let id_of = |reply: String| {
+            let reply: Value = serde_json::from_str(&reply).expect("create replies with json");
+            reply["id"].as_str().expect("id").to_string()
+        };
+        let a = id_of(create("the parent", serde_json::json!({})).await);
+        let b = id_of(create("the subtask", serde_json::json!({ "parent_id": a })).await);
+
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let gate = Arc::new(GateEmbedder {
+            started: started.clone(),
+            release: release.clone(),
+        });
+        let args = serde_json::json!({ "id": b, "namespace": "probe", "content": "the subtask, reworded" });
+        let supersede = tokio::spawn(handle_supersede_memory(
+            args,
+            gate,
+            store.clone(),
+            quiet_bus(),
+        ));
+        started.notified().await;
+
+        // Take B out of A, then put A under B.
+        let (moves_store, a_moved, b_moved) = (store.clone(), a.clone(), b.clone());
+        let moves = tokio::spawn(async move {
+            let update = |id: &str, parent: &str| {
+                crate::task::handle_task_update(
+                    serde_json::json!({ "namespace": "probe", "id": id, "parent_id": parent }),
+                    Arc::new(StubEmbedder),
+                    moves_store.clone(),
+                )
+            };
+            let out = update(&b_moved, "").await;
+            let under = update(&a_moved, &b_moved).await;
+            (out, under)
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(
+            !moves.is_finished(),
+            "a parent move ran during the supersede"
+        );
+        release.notify_one();
+        let reply = supersede.await.unwrap();
+        let b_new = new_id_from(&reply);
+        moves.await.unwrap();
+
+        // Follow each task's live parent: no chain comes back to its start.
+        async fn live_parent(store: &Arc<dyn VectorStore>, id: &str) -> Option<String> {
+            let (_, row) = store.get("probe", id).await.unwrap()?;
+            let parent = row.metadata["contained_by"][0].as_str()?.to_string();
+            let (_, parent_row) = store.get("probe", &parent).await.unwrap()?;
+            let live = parent_row.metadata["superseded_by"].as_str();
+            Some(live.map(String::from).unwrap_or(parent))
+        }
+        for start in [&a, &b_new] {
+            let mut at = start.clone();
+            for _ in 0..4 {
+                let Some(parent) = live_parent(&store, &at).await else {
+                    break;
+                };
+                assert_ne!(&parent, start, "a loop through {start}");
+                at = parent;
+            }
+        }
     }
 
     /// History is not a chain to rewrite: correct the current row instead.

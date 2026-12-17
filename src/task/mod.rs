@@ -1555,7 +1555,7 @@ async fn save_task(
     id: &str,
     vector: Vec<f32>,
     mut payload: MemoryPayload,
-) -> Result<(), String> {
+) -> Result<crate::traits::UpsertReport, String> {
     redact_task_payload(&mut payload);
     store
         .init(namespace)
@@ -1564,7 +1564,6 @@ async fn save_task(
     store
         .upsert(namespace, id, vector, payload)
         .await
-        .map(|_| ())
         .map_err(|e| format!("Failed to store task '{}': {}", id, e))
 }
 
@@ -3606,7 +3605,9 @@ fn seed_expand_next_hops(namespace: &str, seeds: &[String], edges: &[Value]) -> 
 /// -> [`SessionFileLock`] (the `<session file>.lock` protocol) ->
 /// `CONFIG_WRITE_LOCK` (the atomic writer). A parent change takes
 /// `claim_lock(parent_moves_key(namespace))` right after its task's
-/// `claim_lock` and before any of the rest. A holder never
+/// `claim_lock` and releases it before any of the rest. A task supersede
+/// (`handle_supersede_memory`) takes only the parent-moves lock, never a
+/// task's `claim_lock`, so the two cannot wait on each other. A holder never
 /// takes a second task's `claim_lock`, and [`refresh_active_session_file`] /
 /// [`clear_finished_task_from_session_file`] never take one at all: they run
 /// under a claim-holder's guard (or a snapshot) and only reach for the session
@@ -7642,7 +7643,7 @@ pub(crate) fn claim_lock(task_id: &str) -> Arc<tokio::sync::Mutex<()>> {
 
 /// The [`claim_lock`] key that serializes parent changes in `namespace`.
 /// The NUL keeps it apart from every task id.
-fn parent_moves_key(namespace: &str) -> String {
+pub(crate) fn parent_moves_key(namespace: &str) -> String {
     format!("parent-moves\u{0}{namespace}")
 }
 
@@ -9329,15 +9330,17 @@ pub async fn handle_task_update(
             return format!("ERROR: task {} {}", id, why);
         }
     }
-    // The parents the row names now, and the one it gets; `None` when the
-    // call leaves them as they are. A parent is not set on a guess: without
-    // the task list, nothing is saved.
-    let mut parent_change: Option<(Vec<String>, Option<String>)> = None;
+    // The parents the row names now, the one it gets, and whether that is a
+    // move (false: the row only swaps a replaced parent's id for its live
+    // one); `None` when the call leaves them as they are. A parent is not set
+    // on a guess: without the task list, nothing is saved.
+    let mut parent_change: Option<(Vec<String>, Option<String>, bool)> = None;
     // Parent moves in one namespace run one at a time from the task list
-    // read through the save: two opposite moves (A under B, B under A) would
-    // each pass the loop check on a list taken before the other's save.
+    // read through the save and the old edge's removal: two opposite moves
+    // (A under B, B under A) would each pass the loop check on a list taken
+    // before the other's save. A task supersede waits on the same lock.
     let parent_moves = wanted_parent.map(|_| claim_lock(&parent_moves_key(&namespace)));
-    let _parent_moves_guard = match &parent_moves {
+    let parent_moves_guard = match &parent_moves {
         Some(lock) => Some(lock.lock().await),
         None => None,
     };
@@ -9367,7 +9370,11 @@ pub async fn handle_task_update(
             {
                 return refused;
             }
-            parent_change = Some((old.into_iter().map(String::from).collect(), parent));
+            parent_change = Some((old.into_iter().map(String::from).collect(), parent, true));
+        } else if !old.iter().copied().eq(parent.as_deref()) {
+            // The same parent, but the row names a replaced id for it: store
+            // the live id so the edge follows. Not a move, so no history note.
+            parent_change = Some((old.into_iter().map(String::from).collect(), parent, false));
         }
     }
     let calling_session =
@@ -9548,14 +9555,16 @@ pub async fn handle_task_update(
     };
     let mut appended = newest(&task);
     let old_blockers = blocked_by_of(&task.payload);
+    // The same blockers in another order are no change: the stored list and
+    // its order stay, and no note is written.
+    let blockers_changed = has_blocked_by
+        && old_blockers.iter().collect::<HashSet<_>>() != blocked_by.iter().collect::<HashSet<_>>();
     let links = [
         parent_change
             .as_ref()
-            .map(|(old, new)| parent_note(old, new.as_deref())),
-        (has_blocked_by
-            && old_blockers.iter().collect::<HashSet<_>>()
-                != blocked_by.iter().collect::<HashSet<_>>())
-        .then(|| blockers_note(&old_blockers, &blocked_by)),
+            .filter(|(_, _, moved)| *moved)
+            .map(|(old, new, _)| parent_note(old, new.as_deref())),
+        blockers_changed.then(|| blockers_note(&old_blockers, &blocked_by)),
     ];
     for reason in links.into_iter().flatten() {
         let link_ctx = Ctx {
@@ -9627,23 +9636,47 @@ pub async fn handle_task_update(
             }
             obj.insert("labels".to_string(), Value::Array(labels));
         }
-        if has_blocked_by {
+        if blockers_changed {
             obj.insert("blocked_by".to_string(), json!(blocked_by));
         }
         obj.insert("updated_at".to_string(), json!(machine::timestamp()));
     }
 
-    if let Some((_, parent)) = &parent_change {
+    if let Some((_, parent, _)) = &parent_change {
         set_parent(&mut task.payload, parent.as_deref());
     }
 
-    if let Err(e) = save_task(&store, &namespace, &id, vector, task.payload.clone()).await {
-        return e;
+    let saved = match save_task(&store, &namespace, &id, vector, task.payload.clone()).await {
+        Ok(report) => report,
+        Err(e) => return e,
+    };
+    let mut warnings = Vec::new();
+    if let Some((mut old, parent, _)) = parent_change {
+        // Without the new parent's edge, the old one is the only edge left
+        // to the task: keep it rather than leave none.
+        let unwritten = parent.as_deref().and_then(|parent| {
+            saved
+                .deferred_edges
+                .iter()
+                .find(|e| e.rel_type == "CONTAINS" && e.declared_target == parent)
+        });
+        if let Some(edge) = unwritten {
+            tracing::warn!(
+                task = %id,
+                parent = %edge.declared_target,
+                resolution = ?edge.resolution,
+                "could not write the edge from a task's new parent; the old parent's edge stays"
+            );
+            warnings.push(format!(
+                "the graph edge from the new parent {} could not be written; the old parent's edge stays",
+                edge.declared_target
+            ));
+        } else {
+            old.retain(|p| Some(p) != parent.as_ref());
+            drop_parent_edges(&store, &namespace, &id, &old).await;
+        }
     }
-    if let Some((mut old, parent)) = parent_change {
-        old.retain(|p| Some(p) != parent.as_ref());
-        drop_parent_edges(&store, &namespace, &id, &old).await;
-    }
+    drop(parent_moves_guard);
     // The session file is only refreshed for a real claim: a holder-less
     // transition, or an Open row that retained another holder's attribution,
     // must not announce this caller's task.
@@ -9771,7 +9804,7 @@ pub async fn handle_task_update(
     if let Some(obj) = summary.as_object_mut() {
         obj.remove("description");
     }
-    encode(&json!({
+    let mut reply = json!({
         "id": id,
         "namespace": namespace,
         "status": task.status().as_str(),
@@ -9783,7 +9816,11 @@ pub async fn handle_task_update(
         "graph_lookup_nudge": Value::Null,
         "ruling_nudge": ruling_nudge(&id, note.as_deref(), ruling_rows.as_deref()),
         "redactions": redactions_json(&redactions),
-    }))
+    });
+    if !warnings.is_empty() {
+        reply["warnings"] = json!(warnings);
+    }
+    encode(&reply)
 }
 
 // ── tool: neurostrata_task_list ────────────────────────────────────────────
@@ -36722,6 +36759,9 @@ exit 0
         fail_get_id: Option<String>,
         /// `retire_declared_edges` fails.
         fail_retire: bool,
+        /// An upsert does not write the CONTAINS edge from this parent, and
+        /// reports it deferred, as the store does when the edge query fails.
+        fail_contains_from: Option<String>,
         fail_namespaces: bool,
         /// Clears this session's context while the namespaces are read.
         clear_on_namespaces: Option<(
@@ -36740,6 +36780,7 @@ exit 0
                 fail_list: false,
                 fail_get_id: None,
                 fail_retire: false,
+                fail_contains_from: None,
                 fail_namespaces: false,
                 clear_on_namespaces: None,
             }
@@ -36791,7 +36832,28 @@ exit 0
             vector: Vec<f32>,
             payload: MemoryPayload,
         ) -> anyhow::Result<crate::traits::UpsertReport> {
-            let report = self.inner.upsert(namespace, id, vector, payload).await?;
+            let unwritten = self.fail_contains_from.as_ref().filter(|parent| {
+                payload.metadata["contained_by"]
+                    .as_array()
+                    .is_some_and(|parents| parents.iter().any(|p| p == parent.as_str()))
+            });
+            let mut report = self.inner.upsert(namespace, id, vector, payload).await?;
+            if let Some(parent) = unwritten {
+                let task = [id.to_string()];
+                self.inner
+                    .retire_declared_edges(namespace, parent, "CONTAINS", &task)
+                    .await?;
+                report
+                    .deferred_edges
+                    .push(crate::traits::EdgeResolutionStatus {
+                        rel_type: "CONTAINS".to_string(),
+                        declared_target: parent.clone(),
+                        declaration_index: 0,
+                        resolution: crate::traits::TargetResolution::Failed(
+                            "injected edge failure".to_string(),
+                        ),
+                    });
+            }
             if self.arm_list_failure_on_upsert.as_deref() == Some(id) {
                 self.list_armed
                     .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -38519,11 +38581,24 @@ exit 0
                 let metadata = stored_metadata(&store, id).await;
                 assert_eq!(metadata["contained_by"], json!([new]));
             }
-            // The subtask that names the old row is below the new one already.
+            // The subtask that names the old row is below the new one already:
+            // no move and no note, but the row and the edge take the live id.
+            let history = stored_task(&store, &early).await["history"].clone();
             for parent in [&old, &new] {
                 let same = accepted(&set_parent_as(&store, &early, parent, None).await);
                 assert_eq!(same["appended"], Value::Null, "{same}");
+                assert_eq!(
+                    stored_metadata(&store, &early).await["contained_by"],
+                    json!([new])
+                );
+                let edges = contains_pairs(&store).await;
+                let of_early = edges.into_iter().filter(|(_, child)| *child == early);
+                assert_eq!(
+                    of_early.collect::<std::collections::BTreeSet<_>>(),
+                    pairs(&[(&new, &early)])
+                );
             }
+            assert_eq!(stored_task(&store, &early).await["history"], history);
             let loops = set_parent_as(&store, &new, &early, None).await;
             assert!(loops.contains("is a subtask of task"), "{loops}");
             let itself = set_parent_as(&store, &new, &old, None).await;
@@ -38593,13 +38668,16 @@ exit 0
             // The same values again change nothing but the note.
             accepted(&update_with(&store, &id, change).await);
             assert_eq!(history_notes(&stored_task(&store, &id).await).len(), 4);
-            // The same blockers in another order are no change either.
+            // The same blockers in another order are no change either: the
+            // stored order stays.
             let reordered = json!({ "blocked_by": [two, one] });
             accepted(&update_with(&store, &id, reordered).await);
-            assert_eq!(history_notes(&stored_task(&store, &id).await).len(), 4);
+            let stored = stored_task(&store, &id).await;
+            assert_eq!(history_notes(&stored).len(), 4);
+            assert_eq!(stored["blocked_by"], json!([one, two]), "{stored}");
             let cleared = update_with(&store, &id, json!({ "blocked_by": [] })).await;
             let cleared = accepted(&cleared);
-            let note = format!("blocked_by: [{two}, {one}] -> []");
+            let note = format!("blocked_by: [{one}, {two}] -> []");
             assert_eq!(cleared["appended"]["note"], json!(note), "{cleared}");
             assert_eq!(cleared["appended"]["session"], "", "{cleared}");
         }
@@ -38625,6 +38703,37 @@ exit 0
             accepted(&set_parent_as(&inner, &next, &b, None).await);
             let now = pairs(&[(&a, &id), (&b, &id), (&b, &next)]);
             assert_eq!(contains_pairs(&inner).await, now);
+        }
+
+        /// Without the new parent's edge, the old edge is the task's only
+        /// one, so it stays and the reply says so; the move itself stands.
+        #[tokio::test]
+        async fn a_failed_new_parent_edge_keeps_the_old_edge() {
+            let inner = store_with_namespace("MyProj").await;
+            let a = task(&inner, "first parent", json!({})).await;
+            let b = task(&inner, "second parent", json!({})).await;
+            let id = task(&inner, "moved", json!({ "parent_id": a })).await;
+            let mut fault = FaultStore::new(inner.clone());
+            fault.fail_contains_from = Some(b.clone());
+            let store: Arc<dyn VectorStore> = Arc::new(fault);
+            let reply = accepted(&set_parent_as(&store, &id, &b, None).await);
+            let warning = reply["warnings"][0].as_str().unwrap_or_default();
+            assert!(
+                warning.contains(&b) && warning.contains("could not be written"),
+                "{reply}"
+            );
+            assert_eq!(
+                reply["appended"]["note"],
+                json!(format!("parent: {a} -> {b}"))
+            );
+            let metadata = stored_metadata(&inner, &id).await;
+            assert_eq!(metadata["contained_by"], json!([b]));
+            assert_eq!(contains_pairs(&inner).await, pairs(&[(&a, &id)]));
+
+            // A move whose edge is written carries no warning.
+            let c = task(&inner, "third parent", json!({})).await;
+            let moved = accepted(&set_parent_as(&inner, &id, &c, None).await);
+            assert!(moved.get("warnings").is_none(), "{moved}");
         }
 
         /// Two opposite moves at once cannot both pass the loop check.
