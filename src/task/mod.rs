@@ -5593,14 +5593,13 @@ pub async fn build_task_graph_context_with_delivery(
 
     for r in &golden_rules {
         // Whole, not a snippet: a session is sent a rule once, so a cut copy
-        // would be the only one it gets.
-        let presented =
-            crate::rdf::provenance::decorate_content(&r.payload.content, &r.payload.metadata);
+        // would be the only one it gets. attach_presentation below adds the
+        // banner once, as a file touch does, so both key the same text.
         let mut entry = json!({
             "id": r.id,
             "memory_type": r.payload.memory_type,
             "location": r.payload.location,
-            "snippet": presented,
+            "snippet": r.payload.content,
             "_content_digest": content_digest(&r.payload.content),
             "metadata": r.payload.metadata,
         });
@@ -5722,7 +5721,8 @@ pub async fn build_task_graph_context_with_delivery(
             "id": r.id,
             "memory_type": r.payload.memory_type,
             "location": r.payload.location,
-            "snippet": presented,
+            // attach_presentation below adds the banner once.
+            "snippet": snippet,
             // Content identity survives the snippet cap; stripped from the
             // reply, it only feeds the delivery fingerprint.
             "_content_digest": content_digest(&r.payload.content),
@@ -34155,9 +34155,9 @@ exit 0
 
     /// F1 (#764 review): held budget exemption must use the same finalized
     /// (post-attach_presentation) snippet key that leave_out_delivered records.
-    /// A decorated rule (not_definition) is double-decorated in the entry; the
-    /// old pre-attach_presentation key never matched, so the rule was re-shown
-    /// and re-charged against budget on every call.
+    /// A decorated rule (not_definition) once had its banner added twice in
+    /// the entry; the old pre-attach_presentation key never matched, so the
+    /// rule was re-shown and re-charged against budget on every call.
     #[tokio::test]
     async fn decorated_golden_rule_held_key_matches_record_path() {
         use crate::context::delivered::{DeliveredLedger, EpochStart, SessionScope};
@@ -35573,6 +35573,11 @@ exit 0
             assert_eq!(sent_and_held(&reply), (vec!["fact-1"], vec!["rule-1"]));
             let sent = sent_row(&reply, "fact-1");
             assert!(sent[field].to_string().contains(shows), "{field}: {sent}");
+            // The banner is added to the item's text once, not twice.
+            let snippet = sent["snippet"].as_str().unwrap_or_default();
+            let banners = snippet.matches("[DEPRECATED").count();
+            let expected = usize::from(field == "deprecation_banner");
+            assert_eq!(banners, expected, "{field}: {snippet}");
             let reply = once_call(&store, &ledger, None, main.clone()).await;
             assert_eq!(sent_and_held(&reply), (vec![], BOTH.to_vec()));
         }

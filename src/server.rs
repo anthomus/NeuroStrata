@@ -34550,6 +34550,64 @@ mod context_plan_tests {
         assert_ids(&fresh, "memories", &["rule:a"]);
     }
 
+    /// A Golden Rule with a banner (deprecated, or a "not definition" note)
+    /// shows the banner once in a create reply, and is keyed on the same
+    /// text a file touch reads, so the touch leaves it out.
+    #[tokio::test]
+    async fn file_touch_leaves_out_a_bannered_rule_the_create_sent() {
+        for extra in [
+            json!({"deprecation": {"status": "deprecated", "reason": "retired"}}),
+            json!({"not_definition": "not the cache layer"}),
+        ] {
+            let (_tmp, store, ledger) = touch_fixture().await;
+            let (vector, mut row) = store.get("ns", "rule:a").await.expect("get").expect("row");
+            row.metadata["pinned"] = json!(true);
+            for (k, v) in extra.as_object().expect("object") {
+                row.metadata[k] = v.clone();
+            }
+            let prefix = crate::rdf::provenance::presentation_prefix(&row.metadata);
+            assert!(!prefix.is_empty(), "the fixture needs a banner: {extra}");
+            store
+                .upsert("ns", "rule:a", vector, row)
+                .await
+                .expect("pin");
+            ledger.begin_session_epoch(&touch_scope("s1"), EpochStart::Startup);
+            let created = crate::task::task_create_with_delivery(
+                json!({"namespace": "ns", "title": "touch one file", "session_id": "s1"}),
+                Arc::new(LocalStubEmbedder),
+                store.clone(),
+                &ledger,
+            )
+            .await;
+            let created: Value = serde_json::from_str(&created).expect("create json");
+            let rule = &created["auto_retrieved_context"]["golden_rules"][0];
+            assert_eq!(rule["id"], "rule:a", "{created}");
+            let snippet = rule["snippet"].as_str().expect("snippet");
+            assert!(snippet.starts_with(&prefix), "{extra}: {snippet}");
+            assert_eq!(
+                snippet.matches(prefix.as_str()).count(),
+                1,
+                "{extra}: {snippet}"
+            );
+            let held = touch(
+                &store,
+                &ledger,
+                &["src/one.rs"],
+                json!({"session_id": "s1"}),
+            )
+            .await;
+            assert!(
+                touched_ids(&held, 0, "memories").is_empty(),
+                "{extra}: {held}"
+            );
+            assert_eq!(
+                held["already_delivered"],
+                json!(["rule:a"]),
+                "{extra}: {held}"
+            );
+        }
+    }
+
     /// With a session each memory goes out once per epoch: a second touch
     /// names it in already_delivered; clear, compact and startup send it
     /// again, resume does not; another session and a subagent have their
