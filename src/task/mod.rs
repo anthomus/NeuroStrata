@@ -1727,6 +1727,9 @@ struct TaskWrite<'a> {
     task_meta: Map<String, Value>,
     top_level: Map<String, Value>,
     surface: &'a str,
+    /// The parent `top_level` names, resolved again under the parent-moves
+    /// lock after the embed, so a supersede of the parent meanwhile is seen.
+    parent: Option<&'a str>,
 }
 
 async fn write_task_row(write: TaskWrite<'_>, id: &str) -> Result<(MemoryPayload, usize), String> {
@@ -1740,6 +1743,7 @@ async fn write_task_row(write: TaskWrite<'_>, id: &str) -> Result<(MemoryPayload
         task_meta,
         top_level,
         surface,
+        parent,
     } = write;
     if let Some(rejection) = scan_task_row_payload(
         content, user_id, agent_name, &task_meta, &top_level, surface,
@@ -1751,12 +1755,26 @@ async fn write_task_row(write: TaskWrite<'_>, id: &str) -> Result<(MemoryPayload
         .init(namespace)
         .await
         .map_err(|_| "Failed to initialize table.".to_string())?;
-    let (payload, redactions) =
+    let (mut payload, redactions) =
         build_task_payload(content, user_id, agent_name, task_meta, top_level);
     let vector = emb
         .embed(&payload.content)
         .await
         .map_err(|e| format!("Failed to embed the task title: {}", e))?;
+    // Held from the parent's read through the save, never across the embed:
+    // a task supersede of the parent waits, so the row cannot name a parent
+    // that is retired before the edge to it is written.
+    let _parent_moves = match parent {
+        Some(parent) => {
+            let guard = claim_lock(&parent_moves_key(namespace)).lock_owned().await;
+            let live = checked_parent(store, namespace, parent).await?;
+            if let Some(metadata) = payload.metadata.as_object_mut() {
+                metadata.insert("contained_by".to_string(), json!([live]));
+            }
+            Some(guard)
+        }
+        None => None,
+    };
     store
         .upsert(namespace, id, vector, payload.clone())
         .await
@@ -1776,6 +1794,7 @@ async fn store_new_task(write: TaskWrite<'_>) -> Result<(String, MemoryPayload),
         task_meta,
         top_level,
         surface,
+        parent,
     } = write;
     // Judge the assembled payload before the schema init below: a refused
     // creation must not leave a freshly initialized namespace behind.
@@ -1808,6 +1827,7 @@ async fn store_new_task(write: TaskWrite<'_>) -> Result<(String, MemoryPayload),
             task_meta,
             top_level,
             surface,
+            parent,
         },
         &id,
     )
@@ -3605,9 +3625,13 @@ fn seed_expand_next_hops(namespace: &str, seeds: &[String], edges: &[Value]) -> 
 /// -> [`SessionFileLock`] (the `<session file>.lock` protocol) ->
 /// `CONFIG_WRITE_LOCK` (the atomic writer). A parent change takes
 /// `claim_lock(parent_moves_key(namespace))` right after its task's
-/// `claim_lock` and releases it before any of the rest. A task supersede
-/// (`handle_supersede_memory`) takes only the parent-moves lock, never a
-/// task's `claim_lock`, so the two cannot wait on each other. A holder never
+/// `claim_lock`, before it reads the task, and releases it before any of the
+/// rest. A task supersede (`handle_supersede_memory`) embeds first, then
+/// takes only the parent-moves lock, never a task's `claim_lock`, so the two
+/// cannot wait on each other. A create with a parent also embeds first, then
+/// takes only the parent-moves lock, from the parent's read through the
+/// save; it takes its new task's `claim_lock` only after releasing it. No
+/// embed runs under the parent-moves lock. A holder never
 /// takes a second task's `claim_lock`, and [`refresh_active_session_file`] /
 /// [`clear_finished_task_from_session_file`] never take one at all: they run
 /// under a claim-holder's guard (or a snapshot) and only reach for the session
@@ -7394,6 +7418,7 @@ pub async fn task_create_with_delivery(
         task_meta,
         top_level,
         surface: "task_create",
+        parent: parent_id.as_deref(),
     })
     .await
     {
@@ -9082,14 +9107,16 @@ fn set_parent(payload: &mut MemoryPayload, parent: Option<&str>) {
 /// row no longer names them; saving the row has only added the new parent's.
 /// Only this task's own edge goes, so a subtask that joins the same parent
 /// meanwhile, in this namespace or another, keeps its edge. A failure leaves
-/// the row right, so it is logged and not an error; the stale edge stays.
+/// the row right, so it is not an error: the stale edge stays, and each
+/// failure comes back as a reply warning.
 async fn drop_parent_edges(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
     id: &str,
     parents: &[String],
-) {
+) -> Vec<String> {
     let task = [id.to_string()];
+    let mut failed = Vec::new();
     for parent in parents {
         let dropped = store
             .retire_declared_edges(namespace, parent, "CONTAINS", &task)
@@ -9101,8 +9128,12 @@ async fn drop_parent_edges(
                 error = %error,
                 "could not delete the edge from a task's old parent; the row no longer names that parent"
             );
+            failed.push(format!(
+                "the graph edge from the old parent {parent} could not be deleted ({error}); the task no longer names that parent"
+            ));
         }
     }
+    failed
 }
 
 pub async fn handle_task_update(
@@ -9290,12 +9321,37 @@ pub async fn handle_task_update(
     // landed in between.
     let claim_mutex = claim_lock(&effective_id);
     let _claim_guard = claim_mutex.lock().await;
+    // Parent moves in one namespace run one at a time from the task's read
+    // through the save and the old edge's removal: two opposite moves (A
+    // under B, B under A) would each pass the loop check on a list taken
+    // before the other's save. A task supersede waits on the same lock, so
+    // the row read below cannot be one a supersede retires before the save.
+    let parent_moves = wanted_parent.map(|_| claim_lock(&parent_moves_key(&namespace)));
+    let parent_moves_guard = match &parent_moves {
+        Some(lock) => Some(lock.lock().await),
+        None => None,
+    };
 
     let (mut task, mut vector) = match load_task(&store, &namespace, &effective_id).await {
         Ok(found) => found,
         Err(e) => return e,
     };
     let id = task.id.clone();
+    // Saving a replaced row would bring it back: the save writes this copy
+    // over the retirement. The work goes on in the replacement.
+    if wanted_parent.is_some()
+        && gate::is_retired(&task.payload.metadata, chrono::Utc::now().timestamp())
+    {
+        return match task
+            .payload
+            .metadata
+            .get("superseded_by")
+            .and_then(Value::as_str)
+        {
+            Some(new) => format!("ERROR: task {id} was replaced by {new}. Update {new} instead."),
+            None => format!("ERROR: task {id} is retired, so its parent cannot change."),
+        };
+    }
     // A staged follow-up can still be deleted by its parent's rollback. Refuse
     // every mutation until that completion commits, so an update cannot turn
     // a child into active work (or a claimed row) underneath a rollback.
@@ -9335,15 +9391,6 @@ pub async fn handle_task_update(
     // one); `None` when the call leaves them as they are. A parent is not set
     // on a guess: without the task list, nothing is saved.
     let mut parent_change: Option<(Vec<String>, Option<String>, bool)> = None;
-    // Parent moves in one namespace run one at a time from the task list
-    // read through the save and the old edge's removal: two opposite moves
-    // (A under B, B under A) would each pass the loop check on a list taken
-    // before the other's save. A task supersede waits on the same lock.
-    let parent_moves = wanted_parent.map(|_| claim_lock(&parent_moves_key(&namespace)));
-    let parent_moves_guard = match &parent_moves {
-        Some(lock) => Some(lock.lock().await),
-        None => None,
-    };
     if let Some(wanted) = wanted_parent {
         let rows = match list_task_rows(&store, &namespace).await {
             Ok(rows) => rows,
@@ -9652,8 +9699,10 @@ pub async fn handle_task_update(
     };
     let mut warnings = Vec::new();
     if let Some((mut old, parent, _)) = parent_change {
-        // Without the new parent's edge, the old one is the only edge left
-        // to the task: keep it rather than leave none.
+        // The old edge goes even when the new one was not written: the row
+        // no longer names the old parent, and nothing would remove it later.
+        // Every save writes the row's declared edges again, so the next
+        // update of this task writes the missing one.
         let unwritten = parent.as_deref().and_then(|parent| {
             saved
                 .deferred_edges
@@ -9665,16 +9714,15 @@ pub async fn handle_task_update(
                 task = %id,
                 parent = %edge.declared_target,
                 resolution = ?edge.resolution,
-                "could not write the edge from a task's new parent; the old parent's edge stays"
+                "could not write the edge from a task's new parent; the next update of the task writes it again"
             );
             warnings.push(format!(
-                "the graph edge from the new parent {} could not be written; the old parent's edge stays",
+                "the graph edge from the new parent {} could not be written; the next update of this task writes it again",
                 edge.declared_target
             ));
-        } else {
-            old.retain(|p| Some(p) != parent.as_ref());
-            drop_parent_edges(&store, &namespace, &id, &old).await;
         }
+        old.retain(|p| Some(p) != parent.as_ref());
+        warnings.extend(drop_parent_edges(&store, &namespace, &id, &old).await);
     }
     drop(parent_moves_guard);
     // The session file is only refreshed for a real claim: a holder-less
@@ -12376,6 +12424,7 @@ pub async fn handle_bootstrap(
         task_meta,
         top_level: Map::new(),
         surface: "task_bootstrap",
+        parent: None,
     })
     .await
     {
@@ -12430,6 +12479,7 @@ pub async fn handle_bootstrap(
             task_meta: gp_meta,
             top_level: Map::new(),
             surface: "task_bootstrap",
+            parent: None,
         })
         .await
         {
@@ -14202,6 +14252,7 @@ async fn new_setup_task(
         task_meta,
         top_level: Map::new(),
         surface: "task_setup",
+        parent: None,
     })
     .await
 }
@@ -14786,6 +14837,7 @@ pub async fn import_beads(
                 task_meta,
                 top_level: Map::new(),
                 surface: "task_import",
+                parent: None,
             },
             id,
         )
@@ -31821,6 +31873,7 @@ exit 0
             task_meta,
             top_level: Map::new(),
             surface: "test_follow_up",
+            parent: None,
         })
         .await
         .expect("a legacy parked child");
@@ -31867,6 +31920,7 @@ exit 0
             task_meta,
             top_level: Map::new(),
             surface: "test_follow_up",
+            parent: None,
         })
         .await
         .expect("a still owned child");
@@ -31895,6 +31949,7 @@ exit 0
             task_meta,
             top_level,
             surface: "test_follow_up",
+            parent: None,
         })
         .await
         .expect("a follow-up row can be staged");
@@ -31963,6 +32018,7 @@ exit 0
             task_meta,
             top_level: Map::new(),
             surface: "test_follow_up",
+            parent: None,
         })
         .await
         .expect("staged child");
@@ -36597,6 +36653,7 @@ exit 0
             task_meta: meta,
             top_level: Map::new(),
             surface: "task_follow_up",
+            parent: None,
         })
         .await
         .expect("staged child");
@@ -36637,6 +36694,7 @@ exit 0
             task_meta: meta,
             top_level: Map::new(),
             surface: "task_follow_up",
+            parent: None,
         })
         .await
         .expect("legacy child");
@@ -38692,7 +38750,12 @@ exit 0
             let mut fault = FaultStore::new(inner.clone());
             fault.fail_retire = true;
             let store: Arc<dyn VectorStore> = Arc::new(fault);
-            accepted(&set_parent_as(&store, &id, &b, None).await);
+            let reply = accepted(&set_parent_as(&store, &id, &b, None).await);
+            let warning = reply["warnings"][0].as_str().unwrap_or_default();
+            assert!(
+                warning.contains(&a) && warning.contains("could not be deleted"),
+                "{reply}"
+            );
             let metadata = stored_metadata(&inner, &id).await;
             assert_eq!(metadata["contained_by"], json!([b]));
             assert!(contains_pairs(&inner)
@@ -38705,10 +38768,10 @@ exit 0
             assert_eq!(contains_pairs(&inner).await, now);
         }
 
-        /// Without the new parent's edge, the old edge is the task's only
-        /// one, so it stays and the reply says so; the move itself stands.
+        /// The old edge goes even when the new parent's edge is not written;
+        /// the reply says so, and the next update writes the new edge.
         #[tokio::test]
-        async fn a_failed_new_parent_edge_keeps_the_old_edge() {
+        async fn a_failed_new_parent_edge_is_written_by_the_next_update() {
             let inner = store_with_namespace("MyProj").await;
             let a = task(&inner, "first parent", json!({})).await;
             let b = task(&inner, "second parent", json!({})).await;
@@ -38719,7 +38782,9 @@ exit 0
             let reply = accepted(&set_parent_as(&store, &id, &b, None).await);
             let warning = reply["warnings"][0].as_str().unwrap_or_default();
             assert!(
-                warning.contains(&b) && warning.contains("could not be written"),
+                warning.contains(&b)
+                    && warning.contains("could not be written")
+                    && warning.contains("next update"),
                 "{reply}"
             );
             assert_eq!(
@@ -38728,7 +38793,11 @@ exit 0
             );
             let metadata = stored_metadata(&inner, &id).await;
             assert_eq!(metadata["contained_by"], json!([b]));
-            assert_eq!(contains_pairs(&inner).await, pairs(&[(&a, &id)]));
+            assert!(contains_pairs(&inner).await.is_empty());
+
+            // A note saves the row, and the save writes the missing edge.
+            accepted(&update_with(&inner, &id, json!({ "note": "still here" })).await);
+            assert_eq!(contains_pairs(&inner).await, pairs(&[(&b, &id)]));
 
             // A move whose edge is written carries no warning.
             let c = task(&inner, "third parent", json!({})).await;
