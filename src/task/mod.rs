@@ -711,6 +711,12 @@ fn golden_rules_left_out_notice(ids: &[String], room: usize) -> String {
         out.push_str(TAIL);
         out
     };
+    // A partial list carries "(+N more)" and the full one does not, so the
+    // length is not monotonic in `listed`: try the full list first.
+    let full = render(ids.len());
+    if full.len() <= room {
+        return full;
+    }
     let mut listed = 0;
     while listed < ids.len() && render(listed + 1).len() <= room {
         listed += 1;
@@ -745,19 +751,21 @@ pub fn session_start_sections(
         r.payload.memory_type.len() + r.id.len() + r.payload.content.len() + 5
             > SESSION_FILE_RULE_MAX_BYTES
     };
-    // Keep room for the smallest possible notice so it rides inside the budget
-    // whenever the rules leave any.
-    let reserve = if golden_rules.is_empty() {
-        0
-    } else {
+    let sendable = || golden_rules.iter().filter(|r| !too_big(r));
+    // First try the whole budget: when every rule fits, no notice is needed
+    // and none may take room from the rules.
+    let (all_golden, all_out) = pack_whole_rules(sendable(), budget, render);
+    if all_out.is_empty() && golden_rules.iter().all(|r| !too_big(r)) {
+        return (handoff, all_golden);
+    }
+    // Something is left out: keep room for the smallest possible notice so it
+    // rides inside the budget whenever the rules leave any.
+    let reserve = {
         let all: Vec<String> = golden_rules.iter().map(|r| r.id.clone()).collect();
         golden_rules_left_out_notice(&all, 0).len() + 1
     };
-    let (mut golden, packed_out) = pack_whole_rules(
-        golden_rules.iter().filter(|r| !too_big(r)),
-        budget.saturating_sub(reserve),
-        render,
-    );
+    let (mut golden, packed_out) =
+        pack_whole_rules(sendable(), budget.saturating_sub(reserve), render);
     let packed_out: HashSet<&str> = packed_out.iter().map(String::as_str).collect();
     // Rank order: one pass over the rules, not oversized-then-packed.
     let left_out: Vec<String> = golden_rules
@@ -875,12 +883,17 @@ mod session_start_section_tests {
             golden_rules_left_out_notice(&ids, 4096),
             "(Not shown here: aa, bb, cc. Read them whole with neurostrata_get_snapshot.)"
         );
-        let two = golden_rules_left_out_notice(&ids, 80);
-        assert!(
-            two.contains("(+1 more)") || two.contains("(+2 more)"),
-            "{two}"
+        // The full list is shorter than a partial one (no "(+N more)"), so it
+        // fits at 80 bytes even though listing two of three would not.
+        let all = golden_rules_left_out_notice(&ids, 80);
+        assert_eq!(
+            all,
+            "(Not shown here: aa, bb, cc. Read them whole with neurostrata_get_snapshot.)"
         );
-        assert!(two.ends_with("Read them whole with neurostrata_get_snapshot.)"));
+        // Below the full list's 76 bytes, no id fits next to "(+N more)".
+        let short = golden_rules_left_out_notice(&ids, 75);
+        assert!(short.contains("(+3 more)"), "{short}");
+        assert!(short.ends_with("Read them whole with neurostrata_get_snapshot.)"));
         let none = golden_rules_left_out_notice(&ids, 0);
         assert!(none.contains("(+3 more)") && none.contains("neurostrata_get_snapshot"));
     }
@@ -1049,6 +1062,18 @@ mod session_start_section_tests {
             rules.len(),
             "{notice}"
         );
+    }
+
+    #[test]
+    fn session_start_sections_sends_rules_that_fill_the_budget_exactly_with_no_notice() {
+        // Four lines of 1023 bytes charge 1024 each: the budget, to the byte.
+        // Nothing is left out, so no notice is needed and none may take room.
+        let rules: Vec<SearchResult> = (0..4)
+            .map(|i| rule(&format!("r{i}"), &"x".repeat(1012)))
+            .collect();
+        let (_, golden) = session_start_sections(None, &rules);
+        assert_eq!(golden.len(), 4, "{golden:?}");
+        assert!(golden.iter().all(|g| g.ends_with(&"x".repeat(1012))));
     }
 
     #[test]
