@@ -920,15 +920,19 @@ pub fn history_actor(agent: Option<&str>, caller_session: Option<&str>) -> Strin
 }
 
 /// Whether a history `entry` was written by `caller_session`: by token, or by
-/// the raw `session` that entries written before tokens carry. A blank caller
-/// matches nothing.
+/// the raw `session` that entries written before tokens carry (compared
+/// trimmed). A caller that is not a real session (blank, `"unknown"`) matches
+/// nothing, by the same test as [`history_token`].
 pub fn entry_is_from(entry: &serde_json::Value, caller_session: &str) -> bool {
-    let caller = caller_session.trim();
-    if caller.is_empty() {
+    let Some(token) = history_token(Some(caller_session)) else {
         return false;
-    }
-    entry.get("session_token").and_then(|v| v.as_str()) == Some(opaque_session_token(caller).as_str())
-        || entry.get("session").and_then(|v| v.as_str()) == Some(caller)
+    };
+    let caller = caller_session.trim();
+    entry.get("session_token").and_then(|v| v.as_str()) == Some(token.as_str())
+        || entry
+            .get("session")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| s.trim() == caller)
 }
 
 /// Deterministic opaque token for a session id. Lets callers compare session
@@ -992,18 +996,25 @@ pub fn claim_view(c: &Claim, state: KernelClaimState) -> Value {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn entry_is_from_matches_token_or_old_raw_session_and_never_blank() {
-        use serde_json::json;
         let tok = opaque_session_token("ses-1");
         assert!(entry_is_from(&json!({"session_token": tok}), "ses-1"));
         assert!(entry_is_from(&json!({"session": "ses-1"}), " ses-1"));
+        assert!(entry_is_from(&json!({"session": " ses-1 "}), "ses-1"));
         assert!(!entry_is_from(&json!({"session_token": tok}), "ses-2"));
         assert!(!entry_is_from(&json!({"session": ""}), ""));
         assert!(!entry_is_from(&json!({"session": ""}), "  "));
+        assert!(!entry_is_from(&json!({"session": "unknown"}), "unknown"));
+        assert!(!entry_is_from(&json!({"session": "  "}), "  "));
+        for anon in ["", "  ", "unknown", " unknown "] {
+            let t = opaque_session_token(anon);
+            assert!(!entry_is_from(&json!({"session_token": t}), anon), "{anon:?}");
+            assert!(!entry_is_from(&json!({"session": anon}), anon), "{anon:?}");
+        }
     }
-
-    use super::*;
 
     const NOW: i64 = 1_800_000_000;
 

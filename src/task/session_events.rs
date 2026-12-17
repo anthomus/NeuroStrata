@@ -3846,6 +3846,72 @@ mod tests {
         assert!(!repeats_handoff(&task, "ses-a", &other));
     }
 
+    #[test]
+    fn replay_dedupe_matches_a_new_entry_by_token() {
+        let note = |h: i64| format!("handoff (end, {}): status in_progress.", utc(h));
+        let task = json!({ "history": [
+            { "session_token": claim::opaque_session_token("ses-a"), "at": utc(NOW - 9), "note": note(NOW - 9) },
+        ]});
+        assert!(repeats_handoff(&task, "ses-a", &note(NOW)));
+        assert!(!repeats_handoff(&task, "ses-b", &note(NOW)));
+    }
+
+    #[test]
+    fn replay_dedupe_still_matches_an_old_raw_entry() {
+        let note = |h: i64| format!("handoff (end, {}): status in_progress.", utc(h));
+        let task = json!({ "history": [
+            { "session": "ses-a", "at": utc(NOW - 9), "note": note(NOW - 9) },
+        ]});
+        assert!(repeats_handoff(&task, "ses-a", &note(NOW)));
+        assert!(!repeats_handoff(&task, "ses-b", &note(NOW)));
+    }
+
+    #[test]
+    fn anonymous_entries_are_never_deduped() {
+        let note = |h: i64| format!("handoff (end, {}): status in_progress.", utc(h));
+        for anon in ["", "  ", "unknown"] {
+            let task = json!({ "history": [
+                { "session": anon, "at": utc(NOW - 9), "note": note(NOW - 9) },
+                { "session_token": claim::opaque_session_token(anon), "at": utc(NOW - 8), "note": note(NOW - 8) },
+                { "at": utc(NOW - 7), "note": note(NOW - 7) },
+            ]});
+            assert!(!repeats_handoff(&task, anon, &note(NOW)), "{anon:?}");
+        }
+    }
+
+    #[test]
+    fn the_replaced_note_parse_reads_tokens_and_old_raw_ids() {
+        let tok = |s: &str| claim::opaque_session_token(s);
+        let new_note = format!("session {} replaced by {} (clear)", tok("ses-a"), tok("ses-c"));
+        assert!(is_lifecycle_note(&new_note));
+        assert!(is_lifecycle_note("session ses-a replaced by ses-c (clear)"));
+        assert!(is_lifecycle_note("session unknown replaced by unknown (clear)"));
+        assert!(!is_lifecycle_note("session a b replaced by ses-c (clear)"));
+    }
+
+    /// A handover on a raw-id assignee writes the caller's token as `by`
+    /// and puts no raw session id in any entry it adds.
+    #[tokio::test]
+    async fn a_handover_on_a_raw_assignee_leaks_no_raw_id() {
+        let f = fixture().await;
+        seed(&f.store, "t-a", ("ses-old", None), &f.root(), NOW).await;
+        let before = task_of(&f.store, "t-a").await["history"]
+            .as_array()
+            .map_or(0, Vec::len);
+        send(&f, event("end", "ses-old", &f.root()), NOW).await;
+        let mut ev = event("start", "ses-new", &f.root());
+        ev["replaces"] = json!("ses-old");
+        ev["reason"] = json!("clear");
+        send(&f, ev, NOW + 5).await;
+        let task = task_of(&f.store, "t-a").await;
+        let added: Vec<&Value> = task["history"].as_array().unwrap().iter().skip(before).collect();
+        let last = added.last().expect("a handover entry");
+        assert_eq!(last["by"], json!(claim::opaque_session_token("ses-new")), "{last}");
+        for e in &added {
+            assert!(!e.to_string().contains("ses-old"), "{e}");
+        }
+    }
+
     /// P2-12: a write failure for one task mid-report reports the tasks
     /// that landed, fails retryably, and the replay finishes only the rest.
     #[tokio::test]
