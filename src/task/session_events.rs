@@ -561,7 +561,7 @@ async fn replace_session(
     if moved.is_empty() && elsewhere.is_empty() {
         return;
     }
-    let golden = super::collect_golden_rules(store, namespace, None).await;
+    let golden = super::read_golden_rules(store, namespace, None).await;
     // Another folder's session file may still map `old` to a claim that
     // moved: a refresh there drops that stale entry. It adds none for `new`,
     // whose session file is the start folder's. A folder with no session
@@ -588,7 +588,8 @@ async fn replace_session(
             );
             continue;
         }
-        super::refresh_active_session_file(store, other, namespace, &golden, None, None).await;
+        super::refresh_active_session_file_from_read(store, other, namespace, &golden, None, None)
+            .await;
     }
     if moved.is_empty() {
         return;
@@ -606,7 +607,7 @@ async fn replace_session(
     let (first, last): (Vec<_>, Vec<_>) =
         moved.iter().partition(|r| Some(&r.id) != primary.as_ref());
     for row in first.into_iter().chain(last) {
-        super::refresh_active_session_file(
+        super::refresh_active_session_file_from_read(
             store,
             root,
             namespace,

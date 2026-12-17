@@ -7693,9 +7693,9 @@ async fn get_snapshot_reading_with_delivery(
     };
     // Computed off the pre-truncation list too: global and pinned Golden Rules
     // must surface regardless of whether they made the top-5 by access_count.
-    let golden_rules =
-        crate::task::collect_golden_rules(&store, namespace, Some(&all_memories)).await;
-    let golden_section = crate::task::format_golden_rules_section(&golden_rules);
+    let golden_read = crate::task::read_golden_rules(&store, namespace, Some(&all_memories)).await;
+    let golden_section = crate::task::format_golden_rules_section(&golden_read.rules);
+    let golden_unread_notice = golden_read.unread_notice();
     // A session is shown where its own work stopped: the latest handoff of
     // the tasks it holds (one it inherited on `/clear` included) and of the
     // folder's tasks whose claim ended. Absent without a session.
@@ -7760,11 +7760,11 @@ async fn get_snapshot_reading_with_delivery(
         }
         // Serialized with claims and with the cleanup after a task ends; a
         // task is named only if its row is still in progress at write time.
-        crate::task::refresh_active_session_file(
+        crate::task::refresh_active_session_file_from_read(
             &store,
             std::path::Path::new(root_str),
             namespace,
-            &golden_rules,
+            &golden_read,
             None,
             active_task.as_deref(),
         )
@@ -8502,6 +8502,9 @@ async fn get_snapshot_reading_with_delivery(
     }
     if !golden_section.is_empty() {
         parts.push(golden_section);
+    }
+    if !golden_unread_notice.is_empty() {
+        parts.push(golden_unread_notice);
     }
     if !taxonomy_section.is_empty() {
         parts.push(taxonomy_section);
@@ -35440,6 +35443,8 @@ mod snapshot_narrow_read_tests {
         /// script a transient row-read failure followed by recovery.
         fail_full_lists_remaining: AtomicUsize,
         fail_unqualified: std::sync::atomic::AtomicBool,
+        /// When set, listing the `global` namespace fails.
+        fail_global_list: std::sync::atomic::AtomicBool,
         /// When set, every `active_generations` read alternates between two
         /// sets, so the doctor's generation bracket never settles.
         flip_generations: std::sync::atomic::AtomicBool,
@@ -35504,6 +35509,9 @@ mod snapshot_narrow_read_tests {
             u: Option<&str>,
             mt: Option<&str>,
         ) -> anyhow::Result<Vec<SearchResult>> {
+            if ns == "global" && self.fail_global_list.load(Ordering::SeqCst) {
+                anyhow::bail!("injected global list failure");
+            }
             if ns == NS && u.is_none() && mt.is_none() {
                 self.full_lists.fetch_add(1, Ordering::SeqCst);
                 self.bracket_events
@@ -35648,6 +35656,7 @@ mod snapshot_narrow_read_tests {
             fail_full_lists: std::sync::atomic::AtomicBool::new(false),
             fail_full_lists_remaining: AtomicUsize::new(0),
             fail_unqualified: std::sync::atomic::AtomicBool::new(false),
+            fail_global_list: std::sync::atomic::AtomicBool::new(false),
             flip_generations: std::sync::atomic::AtomicBool::new(false),
             fail_snapshots: std::sync::atomic::AtomicBool::new(false),
             generation_reads: AtomicUsize::new(0),
@@ -35664,6 +35673,48 @@ mod snapshot_narrow_read_tests {
         }
         seed_mixed(&inner, accessed).await;
         wrap_counting(inner)
+    }
+
+    /// A failed read of the global rules shows as one line after the Golden
+    /// Rules section, not as a project without global rules.
+    #[tokio::test]
+    async fn snapshot_names_a_failed_global_rule_read() {
+        let store = counting_store(0).await;
+        store.inner.init("global").await.unwrap();
+        store
+            .inner
+            .upsert(
+                NS,
+                "pinned-project-rule",
+                vec![0.1f32; 4],
+                MemoryPayload {
+                    content: "Always run the parser tests.".to_string(),
+                    user_id: "kenton".to_string(),
+                    memory_type: "rule".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: json!({"pinned": true}),
+                },
+            )
+            .await
+            .unwrap();
+        store.fail_global_list.store(true, Ordering::SeqCst);
+        let dyn_store: Arc<dyn VectorStore> = store.clone();
+        let text = handle_get_snapshot(json!({ "namespace": NS }), dyn_store)
+            .await
+            .expect("the snapshot answers although the global rules failed");
+        assert!(text.contains("Always run the parser tests."), "{text}");
+        assert!(
+            text.contains("(Golden Rules from global could not be read; call neurostrata_get_snapshot again.)"),
+            "{text}"
+        );
+        store.fail_global_list.store(false, Ordering::SeqCst);
+        let dyn_store: Arc<dyn VectorStore> = store.clone();
+        let text = handle_get_snapshot(json!({ "namespace": NS }), dyn_store)
+            .await
+            .expect("snapshot");
+        assert!(!text.contains("could not be read"), "{text}");
     }
 
     /// When the doctor's whole-namespace read keeps failing, the snapshot

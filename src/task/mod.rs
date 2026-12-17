@@ -1857,27 +1857,97 @@ fn is_active_golden_payload(payload: &MemoryPayload) -> bool {
     true
 }
 
-/// Collect Golden Rules across the `"global"` namespace and the target
-/// `namespace`. In `"global"`, any active rule, `guard_rule`, `pinned: true`
-/// memory, or rule-prefixed (`RULE:` / `RULE (` / `Project Rule:`) memory
-/// qualifies. In a project namespace, any active `pinned: true` memory
-/// qualifies.
-pub async fn collect_golden_rules(
+/// The Golden Rules a read found, and the namespaces whose read failed.
+/// A failed source adds no rules, so `rules` alone cannot tell "no rules"
+/// from "could not read them".
+pub struct GoldenRuleRead {
+    pub rules: Vec<SearchResult>,
+    /// Namespaces whose read failed, in the order they were read.
+    pub failed: Vec<String>,
+}
+
+impl GoldenRuleRead {
+    /// The rules to write over a stored copy, or `None` when any read failed:
+    /// a partial list must not replace a complete one.
+    pub fn complete_rules(&self) -> Option<&[SearchResult]> {
+        self.failed.is_empty().then_some(self.rules.as_slice())
+    }
+
+    /// One line per failed namespace, for a reply that shows the rules.
+    /// Empty when every read succeeded.
+    pub fn unread_notice(&self) -> String {
+        self.failed
+            .iter()
+            .map(|ns| {
+                format!(
+                    "(Golden Rules from {ns} could not be read; call neurostrata_get_snapshot again.)"
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+}
+
+/// Read Golden Rules across the `"global"` namespace and the target
+/// `namespace`, each source on its own. In `"global"`, any active rule,
+/// `guard_rule`, `pinned: true` memory, or rule-prefixed (`RULE:` / `RULE (`
+/// / `Project Rule:`) memory qualifies. In a project namespace, any active
+/// `pinned: true` memory qualifies. A source that fails to read is named in
+/// `failed` and the other still counts.
+pub async fn read_golden_rules(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
     local_memories: Option<&[SearchResult]>,
-) -> Vec<SearchResult> {
+) -> GoldenRuleRead {
+    let mut failed: Vec<String> = Vec::new();
+    let mut note_failure = |source: &str, err: &dyn std::fmt::Display| {
+        tracing::warn!(
+            operation = "read_golden_rules",
+            namespace = %source,
+            error = %err,
+            "could not read the Golden Rules from this namespace"
+        );
+        failed.push(source.to_string());
+    };
     let global_rows: Vec<SearchResult> = match local_memories {
         Some(slice) if namespace == "global" => slice.to_vec(),
-        _ => store.list("global", None, None).await.unwrap_or_default(),
+        _ => match store.list("global", None, None).await {
+            Ok(rows) => rows,
+            Err(err) => {
+                note_failure("global", &err);
+                Vec::new()
+            }
+        },
     };
     let proj_rows: Vec<SearchResult> = match local_memories {
         _ if namespace == "global" => Vec::new(),
         Some(slice) => slice.to_vec(),
         // Only pinned rows qualify here, so ask the store for those.
-        None => store.list_pinned(namespace).await.unwrap_or_default(),
+        None => match store.list_pinned(namespace).await {
+            Ok(rows) => rows,
+            Err(err) => {
+                note_failure(namespace, &err);
+                Vec::new()
+            }
+        },
     };
-    golden_rules_among(global_rows, proj_rows)
+    GoldenRuleRead {
+        rules: golden_rules_among(global_rows, proj_rows),
+        failed,
+    }
+}
+
+/// The rules of [`read_golden_rules`], for a caller that only displays them:
+/// a failed read shows as fewer rules. A caller that writes the rules
+/// somewhere must use [`read_golden_rules`] and check `failed`.
+pub async fn collect_golden_rules(
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+    local_memories: Option<&[SearchResult]>,
+) -> Vec<SearchResult> {
+    read_golden_rules(store, namespace, local_memories)
+        .await
+        .rules
 }
 
 /// Numeric-aware id tie-break (e.g. `rule-2` < `rule-10`).
@@ -1931,18 +2001,20 @@ fn natural_cmp_id(a: &str, b: &str) -> std::cmp::Ordering {
 }
 
 /// [`collect_golden_rules`] for a caller that must not take a failed read for
-/// "no rules": the first failed read's error.
+/// "no rules": an error naming the namespaces that failed.
 async fn try_collect_golden_rules(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
 ) -> anyhow::Result<Vec<SearchResult>> {
-    let global_rows = store.list("global", None, None).await?;
-    let proj_rows = if namespace == "global" {
-        Vec::new()
+    let read = read_golden_rules(store, namespace, None).await;
+    if read.failed.is_empty() {
+        Ok(read.rules)
     } else {
-        store.list_pinned(namespace).await?
-    };
-    Ok(golden_rules_among(global_rows, proj_rows))
+        Err(anyhow::anyhow!(
+            "could not read the Golden Rules from {}",
+            read.failed.join(", ")
+        ))
+    }
 }
 
 /// The Golden Rules among the global rows and a project namespace's rows,
@@ -2983,7 +3055,7 @@ fn persist_session_file_dropping_stale(
     persist_session_file_classified(
         project_root,
         namespace,
-        golden_rules,
+        Some(golden_rules),
         active_task,
         stale_session_claims,
         stale_observed_at,
@@ -2993,10 +3065,11 @@ fn persist_session_file_dropping_stale(
     );
 }
 
+/// `golden_rules` of `None` leaves the file's rules as they are.
 fn persist_session_file_classified(
     project_root: &std::path::Path,
     namespace: &str,
-    golden_rules: &[SearchResult],
+    golden_rules: Option<&[SearchResult]>,
     active_task: Option<(&str, &MemoryPayload)>,
     stale_session_claims: &[(String, String)],
     stale_observed_at: Option<i64>,
@@ -3316,7 +3389,8 @@ fn persist_session_file_classified(
 
     // Named sections within one byte budget: the handoff note first, then the
     // Golden Rules, whole rules while they fit and the rest by first sentence.
-    let (handoff_note, golden_strings) = session_start_sections(handoff.as_deref(), golden_rules);
+    let (handoff_note, golden_strings) =
+        session_start_sections(handoff.as_deref(), golden_rules.unwrap_or(&[]));
     match handoff_note {
         Some(note) => {
             active.insert("handoff_note".to_string(), json!(note));
@@ -3325,7 +3399,9 @@ fn persist_session_file_classified(
             active.remove("handoff_note");
         }
     }
-    active.insert("golden_rules".to_string(), json!(golden_strings));
+    if golden_rules.is_some() {
+        active.insert("golden_rules".to_string(), json!(golden_strings));
+    }
 
     // Daemon-issued attestation: binds this session file to namespace/session/root
     // so a planted file cannot authorize End/Compact (#746). It carries an
@@ -4758,7 +4834,7 @@ async fn revalidated_refresh_write(
 async fn persist_active_session_file_async(
     project_root: &std::path::Path,
     namespace: &str,
-    golden_rules: &[SearchResult],
+    golden_rules: Option<&[SearchResult]>,
     active_task: Option<(String, MemoryPayload)>,
     stale_session_claims: Vec<(String, String)>,
     stale_observed_at: Option<i64>,
@@ -4767,12 +4843,12 @@ async fn persist_active_session_file_async(
 ) {
     let root = project_root.to_path_buf();
     let namespace = namespace.to_string();
-    let rules = golden_rules.to_vec();
+    let rules = golden_rules.map(<[SearchResult]>::to_vec);
     if let Err(err) = tokio::task::spawn_blocking(move || {
         persist_session_file_classified(
             &root,
             &namespace,
-            &rules,
+            rules.as_deref(),
             active_task
                 .as_ref()
                 .map(|(id, payload)| (id.as_str(), payload)),
@@ -4806,6 +4882,47 @@ pub(crate) async fn refresh_active_session_file(
     project_root: &std::path::Path,
     namespace: &str,
     golden_rules: &[SearchResult],
+    claimed: Option<(&str, &MemoryPayload)>,
+    candidate: Option<&str>,
+) {
+    refresh_active_session_file_with(
+        store,
+        project_root,
+        namespace,
+        Some(golden_rules),
+        claimed,
+        candidate,
+    )
+    .await;
+}
+
+/// [`refresh_active_session_file`] for a caller that has just read the rules:
+/// the file's rules are replaced only when every read succeeded, and left as
+/// they are otherwise (the claim, the task and the handoff still refresh).
+pub(crate) async fn refresh_active_session_file_from_read(
+    store: &Arc<dyn VectorStore>,
+    project_root: &std::path::Path,
+    namespace: &str,
+    read: &GoldenRuleRead,
+    claimed: Option<(&str, &MemoryPayload)>,
+    candidate: Option<&str>,
+) {
+    refresh_active_session_file_with(
+        store,
+        project_root,
+        namespace,
+        read.complete_rules(),
+        claimed,
+        candidate,
+    )
+    .await;
+}
+
+async fn refresh_active_session_file_with(
+    store: &Arc<dyn VectorStore>,
+    project_root: &std::path::Path,
+    namespace: &str,
+    golden_rules: Option<&[SearchResult]>,
     claimed: Option<(&str, &MemoryPayload)>,
     candidate: Option<&str>,
 ) {
@@ -8582,8 +8699,8 @@ pub async fn task_claim_with_delivery(
                 )
                 .is_none()
                 {
-                    let golden = collect_golden_rules(&store, &namespace, None).await;
-                    refresh_active_session_file(
+                    let golden = read_golden_rules(&store, &namespace, None).await;
+                    refresh_active_session_file_from_read(
                         &store,
                         &root,
                         &namespace,
@@ -8688,8 +8805,8 @@ pub async fn task_claim_with_delivery(
                 "refusing to write the session file into a root that does not belong to this namespace"
             );
         } else {
-            let golden = collect_golden_rules(&store, &namespace, None).await;
-            refresh_active_session_file(
+            let golden = read_golden_rules(&store, &namespace, None).await;
+            refresh_active_session_file_from_read(
                 &store,
                 &root,
                 &namespace,
@@ -9412,8 +9529,8 @@ pub async fn handle_task_update(
                     "refusing to write the session file without positive proof that the root belongs to this namespace"
                 );
             } else {
-                let golden = collect_golden_rules(&store, &namespace, None).await;
-                refresh_active_session_file(
+                let golden = read_golden_rules(&store, &namespace, None).await;
+                refresh_active_session_file_from_read(
                     &store,
                     &root,
                     &namespace,
@@ -24203,6 +24320,135 @@ exit 0
         assert_eq!(file["golden_rules"], before["golden_rules"], "{file}");
     }
 
+    async fn seed_rule(
+        store: &Arc<dyn VectorStore>,
+        namespace: &str,
+        text: &str,
+        metadata: Value,
+        memory_type: &str,
+    ) {
+        let payload = MemoryPayload {
+            content: text.to_string(),
+            user_id: "kenton".to_string(),
+            memory_type: memory_type.to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata,
+        };
+        let vector = StubEmbedder.embed(text).await.unwrap();
+        store
+            .upsert(
+                namespace,
+                &uuid::Uuid::new_v4().to_string(),
+                vector,
+                payload,
+            )
+            .await
+            .expect("seed the rule");
+    }
+
+    #[tokio::test]
+    async fn read_golden_rules_reports_a_failed_global_read() {
+        let store = store_with_namespace("MyProj").await;
+        store.init("global").await.unwrap();
+        seed_rule(&store, "global", "RULE: global one.", json!({}), "fact").await;
+        seed_rule(
+            &store,
+            "MyProj",
+            "Project pinned one.",
+            json!({"pinned": true}),
+            "rule",
+        )
+        .await;
+
+        let mut faulty = FaultStore::new(store.clone());
+        faulty.fail_list_in = Some("global".to_string());
+        let faulty: Arc<dyn VectorStore> = Arc::new(faulty);
+        let read = read_golden_rules(&faulty, "MyProj", None).await;
+        assert_eq!(read.failed, vec!["global".to_string()]);
+        let texts: Vec<&str> = read
+            .rules
+            .iter()
+            .map(|r| r.payload.content.as_str())
+            .collect();
+        assert_eq!(texts, vec!["Project pinned one."]);
+        assert!(read.complete_rules().is_none());
+        assert_eq!(
+            read.unread_notice(),
+            "(Golden Rules from global could not be read; call neurostrata_get_snapshot again.)"
+        );
+
+        let ok = read_golden_rules(&store, "MyProj", None).await;
+        assert!(ok.failed.is_empty(), "{:?}", ok.failed);
+        assert_eq!(ok.rules.len(), 2);
+        assert!(ok.complete_rules().is_some());
+        assert!(ok.unread_notice().is_empty());
+    }
+
+    #[tokio::test]
+    async fn read_golden_rules_reports_a_failed_project_read() {
+        let store = store_with_namespace("MyProj").await;
+        store.init("global").await.unwrap();
+        seed_rule(&store, "global", "RULE: global one.", json!({}), "fact").await;
+        seed_rule(
+            &store,
+            "MyProj",
+            "Project pinned one.",
+            json!({"pinned": true}),
+            "rule",
+        )
+        .await;
+
+        let mut faulty = FaultStore::new(store.clone());
+        faulty.fail_list_in = Some("MyProj".to_string());
+        let faulty: Arc<dyn VectorStore> = Arc::new(faulty);
+        let read = read_golden_rules(&faulty, "MyProj", None).await;
+        assert_eq!(read.failed, vec!["MyProj".to_string()]);
+        let texts: Vec<&str> = read
+            .rules
+            .iter()
+            .map(|r| r.payload.content.as_str())
+            .collect();
+        assert_eq!(texts, vec!["RULE: global one."]);
+        assert!(try_collect_golden_rules(&faulty, "MyProj").await.is_err());
+    }
+
+    /// A claim that refreshes the file while the global rules cannot be read
+    /// must not shrink the file's rules to the project's.
+    #[tokio::test]
+    async fn session_file_keeps_its_rules_when_a_read_fails() {
+        let _env_guard = crate::daemon::project_root_env_test_lock();
+        let store = store_with_namespace("MyProj").await;
+        store.init("global").await.unwrap();
+        seed_rule(&store, "global", "RULE: global rule A.", json!({}), "fact").await;
+        seed_rule(
+            &store,
+            "MyProj",
+            "Project rule B.",
+            json!({"pinned": true}),
+            "rule",
+        )
+        .await;
+        let root = git_checkout();
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim_from(&store, &id, "s1", root.path()).await;
+        let before = stored_session(root.path());
+        let listed = before["golden_rules"].to_string();
+        assert!(
+            listed.contains("global rule A") && listed.contains("Project rule B"),
+            "{before}"
+        );
+
+        let mut faulty = FaultStore::new(store.clone());
+        faulty.fail_list_in = Some("global".to_string());
+        let faulty: Arc<dyn VectorStore> = Arc::new(faulty);
+        // The same session claims again: the file is refreshed.
+        claim_from(&faulty, &id, "s1", root.path()).await;
+        let file = stored_session(root.path());
+        assert_eq!(file["golden_rules"], before["golden_rules"], "{file}");
+    }
+
     /// Two sessions share one folder: the file's handoff is the one of the
     /// task its top level names, whatever the other session does.
     #[tokio::test]
@@ -27663,7 +27909,7 @@ exit 0
         super::persist_session_file_classified(
             root.path(),
             "NeuroStrata",
-            &[],
+            Some(&[]),
             None,
             &[],
             None,
@@ -36437,6 +36683,8 @@ exit 0
         arm_list_failure_after_commit: bool,
         list_armed: std::sync::atomic::AtomicBool,
         fail_list: bool,
+        /// `list` fails for this namespace only.
+        fail_list_in: Option<String>,
         fail_get_id: Option<String>,
         fail_namespaces: bool,
         /// Clears this session's context while the namespaces are read.
@@ -36454,6 +36702,7 @@ exit 0
                 arm_list_failure_after_commit: false,
                 list_armed: std::sync::atomic::AtomicBool::new(false),
                 fail_list: false,
+                fail_list_in: None,
                 fail_get_id: None,
                 fail_namespaces: false,
                 clear_on_namespaces: None,
@@ -36515,7 +36764,10 @@ exit 0
             user_id: Option<&str>,
             memory_type: Option<&str>,
         ) -> anyhow::Result<Vec<SearchResult>> {
-            if self.fail_list || self.list_armed.load(std::sync::atomic::Ordering::SeqCst) {
+            if self.fail_list
+                || self.fail_list_in.as_deref() == Some(namespace)
+                || self.list_armed.load(std::sync::atomic::Ordering::SeqCst)
+            {
                 anyhow::bail!("injected list failure");
             }
             self.inner.list(namespace, user_id, memory_type).await
