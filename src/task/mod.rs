@@ -24440,16 +24440,16 @@ exit 0
         let mut faulty = FaultStore::new(store.clone());
         faulty.fail_list_in = Some("global".to_string());
         let faulty: Arc<dyn VectorStore> = Arc::new(faulty);
-        // The same session claims again: the file is refreshed.
-        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-        claim_from(&faulty, &id, "s1", root.path()).await;
+        // The same session claims a second task: the file is refreshed.
+        let second = create_task(&store, "MyProj", "more work", 2).await;
+        claim_from(&faulty, &second, "s1", root.path()).await;
         let file = stored_session(root.path());
         assert_eq!(file["golden_rules"], before["golden_rules"], "{file}");
-        assert!(
-            file["updated_at"].as_i64() > before["updated_at"].as_i64(),
-            "the rest of the file was written: {file}"
+        assert_eq!(
+            file["task_id"],
+            json!(second),
+            "the claim was written: {file}"
         );
-        assert_eq!(file["task_id"], json!(id), "{file}");
     }
 
     /// Kept rules were packed against the old handoff: a longer new handoff
