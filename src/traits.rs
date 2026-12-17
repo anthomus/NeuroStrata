@@ -653,6 +653,22 @@ pub trait VectorStore: Send + Sync + AsAny {
         Ok(0)
     }
 
+    /// Delete only the `upsert`-stamped `rel_type` edges from `id` to the
+    /// rows of `namespace` that `drop` names, with the head row's citations
+    /// of them, in one write. Unlike [`Self::reconcile_declared_edges`] it
+    /// needs no list of the targets to keep, so an edge another caller adds
+    /// meanwhile is never caught by it. Stores without a graph projection
+    /// keep the no-op default.
+    async fn retire_declared_edges(
+        &self,
+        _namespace: &str,
+        _id: &str,
+        _rel_type: &str,
+        _drop: &[String],
+    ) -> Result<usize> {
+        Ok(0)
+    }
+
     /// Rebind one head's outgoing `rel_type` edges to `keep` without rewriting
     /// the head row.
     ///

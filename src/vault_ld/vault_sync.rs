@@ -5909,6 +5909,18 @@ mod tests {
                 .await
         }
 
+        async fn retire_declared_edges(
+            &self,
+            namespace: &str,
+            id: &str,
+            rel_type: &str,
+            drop: &[String],
+        ) -> anyhow::Result<usize> {
+            self.inner
+                .retire_declared_edges(namespace, id, rel_type, drop)
+                .await
+        }
+
         async fn relink_edges(&self, namespace: &str, source_key: &str) -> anyhow::Result<usize> {
             self.inner.relink_edges(namespace, source_key).await
         }

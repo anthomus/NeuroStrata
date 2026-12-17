@@ -11725,6 +11725,38 @@ fn reconcile_declared_edges_on(
     rel_type: &str,
     keep: &[String],
 ) -> Result<usize> {
+    retire_declared_edges_on(conn, namespace, id, rel_type, RetiredTargets::AllBut(keep))
+}
+
+/// Which of one declaration's `upsert`-owned edges a retirement deletes.
+#[derive(Clone, Copy)]
+enum RetiredTargets<'a> {
+    /// Every target the list does not name; an empty list retires them all.
+    AllBut(&'a [String]),
+    /// Only the targets the list names, and only rows of the head's own
+    /// namespace: another namespace's edge to the same head is not touched.
+    Only(&'a [String]),
+}
+
+impl RetiredTargets<'_> {
+    fn retires(&self, target: &str) -> bool {
+        match self {
+            RetiredTargets::AllBut(keep) => !keep.iter().any(|t| t == target),
+            RetiredTargets::Only(drop) => drop.iter().any(|t| t == target),
+        }
+    }
+}
+
+/// The one implementation behind [`reconcile_declared_edges_on`] and
+/// `retire_declared_edges`: deletes the selected `upsert`-owned edges and the
+/// head row's citations of them.
+fn retire_declared_edges_on(
+    conn: &Connection,
+    namespace: &str,
+    id: &str,
+    rel_type: &str,
+    targets: RetiredTargets<'_>,
+) -> Result<usize> {
     // A caller that cannot name a real relation could interpolate arbitrary
     // Cypher into the label position.
     if !is_valid_relation_name(rel_type) {
@@ -11735,34 +11767,41 @@ fn reconcile_declared_edges_on(
     // `upsert` is the only provenance this reconciler owns: mention
     // links are refreshed by their own pass, and hand-authored edges
     // have no declaration to reconcile against.
-    let mut stale_query = format!(
-        "MATCH (a:Memory {{id: '{safe_id}'}})-[r:{rel_type}]->(b:Memory) \
-         WHERE a.namespace = '{safe_ns}' AND r.extractor = 'upsert'"
-    );
-    if !keep.is_empty() {
-        let keep_list = keep
-            .iter()
+    let quoted = |ids: &[String]| {
+        ids.iter()
             .map(|t| format!("'{}'", escape_ladybug_string(t)))
             .collect::<Vec<_>>()
-            .join(", ");
-        stale_query.push_str(&format!(" AND NOT b.id IN [{keep_list}]"));
-    }
-    stale_query.push_str(" RETURN b.id");
+            .join(", ")
+    };
+    let target_filter = match targets {
+        RetiredTargets::AllBut([]) => String::new(),
+        RetiredTargets::AllBut(keep) => format!(" AND NOT b.id IN [{}]", quoted(keep)),
+        RetiredTargets::Only([]) => return Ok(0),
+        RetiredTargets::Only(drop) => format!(
+            " AND b.id IN [{}] AND b.namespace = '{safe_ns}'",
+            quoted(drop)
+        ),
+    };
+    // The delete matches the same targets the list found, by namespace too.
+    let namespace_filter = match targets {
+        RetiredTargets::AllBut(_) => String::new(),
+        RetiredTargets::Only(_) => format!(" AND b.namespace = '{safe_ns}'"),
+    };
+    let stale_query = format!(
+        "MATCH (a:Memory {{id: '{safe_id}'}})-[r:{rel_type}]->(b:Memory) \
+         WHERE a.namespace = '{safe_ns}' AND r.extractor = 'upsert'{target_filter} RETURN b.id"
+    );
     let mut stale = Vec::new();
     for row in conn.query(&stale_query)? {
         let row = row.row_result()?;
         stale.push(format!("{}", row[0]));
     }
     if !stale.is_empty() {
-        let stale_list = stale
-            .iter()
-            .map(|t| format!("'{}'", escape_ladybug_string(t)))
-            .collect::<Vec<_>>()
-            .join(", ");
+        let stale_list = quoted(&stale);
         let delete_query = format!(
             "MATCH (a:Memory {{id: '{safe_id}'}})-[r:{rel_type}]->(b:Memory) \
              WHERE a.namespace = '{safe_ns}' AND r.extractor = 'upsert' \
-             AND b.id IN [{stale_list}] AND {} DELETE r",
+             AND b.id IN [{stale_list}]{namespace_filter} AND {} DELETE r",
             non_quarantine_predicate("b")
         );
         conn.query(&delete_query)?;
@@ -11770,7 +11809,6 @@ fn reconcile_declared_edges_on(
     // Import preserves `edge_sources`, and `upsert` replaces it only
     // for a nonempty declaration, so a removed link leaves provenance
     // that cites a deleted edge. Retire that entry with the edge.
-    let keep_set: std::collections::HashSet<&str> = keep.iter().map(String::as_str).collect();
     let meta_query = format!(
         "MATCH (m:Memory) WHERE m.namespace = '{safe_ns}' AND m.id = '{safe_id}' \
          RETURN m.metadata"
@@ -11794,7 +11832,7 @@ fn reconcile_declared_edges_on(
                         source
                             .get("resolved_target")
                             .and_then(|v| v.as_str())
-                            .map(|target| keep_set.contains(target))
+                            .map(|target| !targets.retires(target))
                             .unwrap_or(true)
                     });
                     changed = sources.len() != before;
@@ -22283,6 +22321,38 @@ impl VectorStore for LadybugStore {
             "reconciling declared edges",
             Some(incoming),
             move |conn| reconcile_declared_edges_on(conn, &namespace, &id, &rel_type, &keep),
+        )
+        .await
+    }
+
+    async fn retire_declared_edges(
+        &self,
+        namespace: &str,
+        id: &str,
+        rel_type: &str,
+        drop: &[String],
+    ) -> Result<usize> {
+        reject_quarantine_namespace(namespace, "declared-edge retirement")?;
+        let namespace = namespace.to_string();
+        let id = id.to_string();
+        let rel_type = rel_type.to_string();
+        let drop = drop.to_vec();
+        // Same estimate as a reconcile: the citation rewrite serializes the
+        // head row's whole metadata column.
+        let incoming = estimate_edge_targets_bytes(&rel_type, &id, drop.iter().map(String::as_str))
+            .saturating_add(self.metadata_len_for_estimate(&namespace, &id).await?);
+        self.write_with_deadline_within_cap(
+            "retiring declared edges",
+            Some(incoming),
+            move |conn| {
+                retire_declared_edges_on(
+                    conn,
+                    &namespace,
+                    &id,
+                    &rel_type,
+                    RetiredTargets::Only(&drop),
+                )
+            },
         )
         .await
     }
@@ -42409,6 +42479,100 @@ eurostrata\src\daemon.rs",
             ordinary.metadata.get("edge_sources").is_none(),
             "an ordinary row must not gain provenance: {:?}",
             ordinary.metadata
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A targeted retire deletes only the named target's `upsert` edge and
+    /// its citation: a sibling's edge, a child's edge from another namespace
+    /// and a non-`upsert` edge to the same target all stay.
+    #[tokio::test]
+    async fn retire_deletes_only_the_named_targets_edge() {
+        let dir = std::env::temp_dir().join(format!("ns-retire-edge-{}", uuid::Uuid::new_v4()));
+        let store = LadybugStore::for_testing(&dir, 4).expect("open temp database");
+        store.init("probe").await.expect("init");
+        store.init("other").await.expect("init");
+        let v = vec![0.1, 0.2, 0.3, 0.4];
+        let cite = |target: &str| {
+            json!({"rel_type": "CONTAINS", "extractor": "upsert",
+                   "orientation": "self_to_target", "resolved_target": target})
+        };
+        let parent_meta = json!({"edge_sources": [cite("kid-a"), cite("kid-b")]});
+        store
+            .upsert(
+                "probe",
+                "parent",
+                v.clone(),
+                retired_test_payload("fact", "agent", parent_meta),
+            )
+            .await
+            .unwrap();
+        for (ns, id) in [("probe", "kid-a"), ("probe", "kid-b"), ("other", "kid-c")] {
+            store
+                .upsert(
+                    ns,
+                    id,
+                    v.clone(),
+                    retired_test_payload("fact", "agent", json!({})),
+                )
+                .await
+                .unwrap();
+        }
+        store
+            .with_conn(|conn| {
+                for (kid, extractor) in [
+                    ("kid-a", "upsert"),
+                    ("kid-b", "upsert"),
+                    ("kid-c", "upsert"),
+                    ("kid-a", "mention-detector"),
+                ] {
+                    conn.query(&format!(
+                        "MATCH (a:Memory {{id: 'parent'}}), (b:Memory {{id: '{kid}'}}) \
+                         CREATE (a)-[:CONTAINS {{source: 'probe', valid_from: 0, valid_to: 0, generation: 0, extractor: '{extractor}'}}]->(b)"
+                    ))?;
+                }
+                Ok(())
+            })
+            .await
+            .expect("seed the parent's edges");
+
+        let removed = store
+            .retire_declared_edges("probe", "parent", "CONTAINS", &["kid-a".to_string()])
+            .await
+            .unwrap();
+        assert_eq!(removed, 1);
+        // Naming a child of another namespace retires nothing.
+        let removed = store
+            .retire_declared_edges("probe", "parent", "CONTAINS", &["kid-c".to_string()])
+            .await
+            .unwrap();
+        assert_eq!(removed, 0);
+
+        let left = store
+            .with_conn(|conn| {
+                let mut left = Vec::new();
+                for row in conn.query(
+                    "MATCH (a:Memory {id: 'parent'})-[r:CONTAINS]->(b:Memory) \
+                     RETURN b.id, r.extractor",
+                )? {
+                    let row = row.row_result()?;
+                    left.push(format!("{} {}", row[0], row[1]));
+                }
+                left.sort();
+                Ok(left)
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            left,
+            ["kid-a mention-detector", "kid-b upsert", "kid-c upsert"],
+            "only the named target's upsert edge goes"
+        );
+        let (_, head) = store.get("probe", "parent").await.unwrap().unwrap();
+        assert_eq!(
+            head.metadata["edge_sources"],
+            json!([cite("kid-b")]),
+            "only the retired edge's citation goes"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -63825,6 +63989,15 @@ mod store_migration {
             .is_err());
         assert!(store
             .reconcile_declared_edges(QUARANTINE_NAMESPACE, "orphan", "RELATES_TO", &[])
+            .await
+            .is_err());
+        assert!(store
+            .retire_declared_edges(
+                QUARANTINE_NAMESPACE,
+                "orphan",
+                "RELATES_TO",
+                &["x".to_string()]
+            )
             .await
             .is_err());
         assert!(store

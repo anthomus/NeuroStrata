@@ -3604,7 +3604,9 @@ fn seed_expand_next_hops(namespace: &str, seeds: &[String], edges: &[Value]) -> 
 ///
 /// Lock order, outer to inner: `claim_lock(task_id)` -> [`SESSION_FILE_LOCK`]
 /// -> [`SessionFileLock`] (the `<session file>.lock` protocol) ->
-/// `CONFIG_WRITE_LOCK` (the atomic writer). A holder never
+/// `CONFIG_WRITE_LOCK` (the atomic writer). A parent change takes
+/// `claim_lock(parent_moves_key(namespace))` right after its task's
+/// `claim_lock` and before any of the rest. A holder never
 /// takes a second task's `claim_lock`, and [`refresh_active_session_file`] /
 /// [`clear_finished_task_from_session_file`] never take one at all: they run
 /// under a claim-holder's guard (or a snapshot) and only reach for the session
@@ -7638,6 +7640,12 @@ pub(crate) fn claim_lock(task_id: &str) -> Arc<tokio::sync::Mutex<()>> {
     lock
 }
 
+/// The [`claim_lock`] key that serializes parent changes in `namespace`.
+/// The NUL keeps it apart from every task id.
+fn parent_moves_key(namespace: &str) -> String {
+    format!("parent-moves\u{0}{namespace}")
+}
+
 /// Stable id for the durable record of a completion's Superseded pulse.
 fn completion_event_outbox_id(task_id: &str) -> String {
     uuid::Uuid::new_v5(
@@ -9069,38 +9077,28 @@ fn set_parent(payload: &mut MemoryPayload, parent: Option<&str>) {
     }
 }
 
-/// Deletes the CONTAINS edges from `parents` to a task whose saved row no
-/// longer names them; saving the row has only added the new parent's. A
-/// failure leaves the row right, so it is logged and not an error: the same
-/// call for another subtask of that parent deletes every edge that no row
-/// declares.
+/// Deletes the CONTAINS edge from each of `parents` to the task, whose saved
+/// row no longer names them; saving the row has only added the new parent's.
+/// Only this task's own edge goes, so a subtask that joins the same parent
+/// meanwhile, in this namespace or another, keeps its edge. A failure leaves
+/// the row right, so it is logged and not an error; the stale edge stays.
 async fn drop_parent_edges(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
     id: &str,
     parents: &[String],
 ) {
+    let task = [id.to_string()];
     for parent in parents {
-        // Memories of any type can name a task as their container.
-        let dropped = match store.list_metadata_containing(namespace, parent).await {
-            Ok(rows) => {
-                let keep: Vec<String> = rows
-                    .into_iter()
-                    .filter(|r| task_parents(&r.payload).contains(&parent.as_str()))
-                    .map(|r| r.id)
-                    .collect();
-                store
-                    .reconcile_declared_edges(namespace, parent, "CONTAINS", &keep)
-                    .await
-            }
-            Err(e) => Err(e),
-        };
+        let dropped = store
+            .retire_declared_edges(namespace, parent, "CONTAINS", &task)
+            .await;
         if let Err(error) = dropped {
             tracing::warn!(
                 task = id,
                 parent = %parent,
                 error = %error,
-                "could not delete the edge from a task's old parent; it goes when another subtask of that parent is moved"
+                "could not delete the edge from a task's old parent; the row no longer names that parent"
             );
         }
     }
@@ -9335,6 +9333,14 @@ pub async fn handle_task_update(
     // call leaves them as they are. A parent is not set on a guess: without
     // the task list, nothing is saved.
     let mut parent_change: Option<(Vec<String>, Option<String>)> = None;
+    // Parent moves in one namespace run one at a time from the task list
+    // read through the save: two opposite moves (A under B, B under A) would
+    // each pass the loop check on a list taken before the other's save.
+    let parent_moves = wanted_parent.map(|_| claim_lock(&parent_moves_key(&namespace)));
+    let _parent_moves_guard = match &parent_moves {
+        Some(lock) => Some(lock.lock().await),
+        None => None,
+    };
     if let Some(wanted) = wanted_parent {
         let rows = match list_task_rows(&store, &namespace).await {
             Ok(rows) => rows,
@@ -9546,8 +9552,10 @@ pub async fn handle_task_update(
         parent_change
             .as_ref()
             .map(|(old, new)| parent_note(old, new.as_deref())),
-        (has_blocked_by && old_blockers != blocked_by)
-            .then(|| blockers_note(&old_blockers, &blocked_by)),
+        (has_blocked_by
+            && old_blockers.iter().collect::<HashSet<_>>()
+                != blocked_by.iter().collect::<HashSet<_>>())
+        .then(|| blockers_note(&old_blockers, &blocked_by)),
     ];
     for reason in links.into_iter().flatten() {
         let link_ctx = Ctx {
@@ -36712,8 +36720,8 @@ exit 0
         list_armed: std::sync::atomic::AtomicBool,
         fail_list: bool,
         fail_get_id: Option<String>,
-        /// `reconcile_declared_edges` fails.
-        fail_reconcile: bool,
+        /// `retire_declared_edges` fails.
+        fail_retire: bool,
         fail_namespaces: bool,
         /// Clears this session's context while the namespaces are read.
         clear_on_namespaces: Option<(
@@ -36731,7 +36739,7 @@ exit 0
                 list_armed: std::sync::atomic::AtomicBool::new(false),
                 fail_list: false,
                 fail_get_id: None,
-                fail_reconcile: false,
+                fail_retire: false,
                 fail_namespaces: false,
                 clear_on_namespaces: None,
             }
@@ -36750,11 +36758,22 @@ exit 0
             rel_type: &str,
             keep: &[String],
         ) -> anyhow::Result<usize> {
-            if self.fail_reconcile {
-                anyhow::bail!("injected reconcile failure");
-            }
             self.inner
                 .reconcile_declared_edges(namespace, id, rel_type, keep)
+                .await
+        }
+        async fn retire_declared_edges(
+            &self,
+            namespace: &str,
+            id: &str,
+            rel_type: &str,
+            drop: &[String],
+        ) -> anyhow::Result<usize> {
+            if self.fail_retire {
+                anyhow::bail!("injected retire failure");
+            }
+            self.inner
+                .retire_declared_edges(namespace, id, rel_type, drop)
                 .await
         }
         async fn active_generation_snapshot(
@@ -38574,9 +38593,13 @@ exit 0
             // The same values again change nothing but the note.
             accepted(&update_with(&store, &id, change).await);
             assert_eq!(history_notes(&stored_task(&store, &id).await).len(), 4);
+            // The same blockers in another order are no change either.
+            let reordered = json!({ "blocked_by": [two, one] });
+            accepted(&update_with(&store, &id, reordered).await);
+            assert_eq!(history_notes(&stored_task(&store, &id).await).len(), 4);
             let cleared = update_with(&store, &id, json!({ "blocked_by": [] })).await;
             let cleared = accepted(&cleared);
-            let note = format!("blocked_by: [{one}, {two}] -> []");
+            let note = format!("blocked_by: [{two}, {one}] -> []");
             assert_eq!(cleared["appended"]["note"], json!(note), "{cleared}");
             assert_eq!(cleared["appended"]["session"], "", "{cleared}");
         }
@@ -38589,7 +38612,7 @@ exit 0
             let id = task(&inner, "moved", json!({ "parent_id": a })).await;
             let next = task(&inner, "moved later", json!({ "parent_id": a })).await;
             let mut fault = FaultStore::new(inner.clone());
-            fault.fail_reconcile = true;
+            fault.fail_retire = true;
             let store: Arc<dyn VectorStore> = Arc::new(fault);
             accepted(&set_parent_as(&store, &id, &b, None).await);
             let metadata = stored_metadata(&inner, &id).await;
@@ -38598,10 +38621,38 @@ exit 0
                 .await
                 .contains(&(a.clone(), id.clone())));
 
-            // The next move out of that parent deletes the edge left behind.
+            // The next move out of that parent deletes only its own edge.
             accepted(&set_parent_as(&inner, &next, &b, None).await);
-            let now = pairs(&[(&b, &id), (&b, &next)]);
+            let now = pairs(&[(&a, &id), (&b, &id), (&b, &next)]);
             assert_eq!(contains_pairs(&inner).await, now);
+        }
+
+        /// Two opposite moves at once cannot both pass the loop check.
+        #[tokio::test]
+        async fn opposite_moves_at_once_leave_no_loop() {
+            let store = store_with_namespace("MyProj").await;
+            let a = task(&store, "a", json!({})).await;
+            let b = task(&store, "b", json!({})).await;
+            let (a_under_b, b_under_a) = tokio::join!(
+                set_parent_as(&store, &a, &b, None),
+                set_parent_as(&store, &b, &a, None)
+            );
+            let refused: Vec<&String> = [&a_under_b, &b_under_a]
+                .into_iter()
+                .filter(|reply| reply.starts_with("ERROR"))
+                .collect();
+            assert_eq!(refused.len(), 1, "{a_under_b}\n{b_under_a}");
+            assert!(
+                refused[0].contains("is a subtask of task"),
+                "{}",
+                refused[0]
+            );
+            let a_parents = stored_metadata(&store, &a).await["contained_by"].clone();
+            let b_parents = stored_metadata(&store, &b).await["contained_by"].clone();
+            assert!(
+                a_parents != json!([b]) || b_parents != json!([a]),
+                "a loop: {a_parents} {b_parents}"
+            );
         }
 
         /// A parent is not set on a guess: without the list, nothing is saved.
