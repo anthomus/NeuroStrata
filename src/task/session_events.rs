@@ -835,6 +835,7 @@ fn note_ctx(session: &str, note: String) -> Ctx {
         extraction_edge_exists: false,
         actor: claim::history_actor(None, Some(session)),
         caller_session: Some(session.to_string()),
+        via: None,
     }
 }
 

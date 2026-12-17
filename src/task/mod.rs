@@ -1358,6 +1358,7 @@ async fn activate_staged_follow_up(
             extraction_edge_exists: false,
             actor: "system".to_string(),
             caller_session: None,
+            via: None,
         };
         payload = apply(&task, Status::Open, &ctx)
             .map_err(|e| format!("could not open follow-up {}: {}", id, e))?
@@ -1536,6 +1537,7 @@ pub fn stage_task_transition_at(
     note: &str,
     actor: &str,
     caller_session: Option<&str>,
+    via: Option<&str>,
     now_ts: i64,
 ) -> Result<(String, String, MemoryPayload), String> {
     let target_status = machine::Status::parse(new_status)
@@ -1572,6 +1574,7 @@ pub fn stage_task_transition_at(
         extraction_edge_exists: false,
         actor: actor.to_string(),
         caller_session: caller_session.map(String::from),
+        via: via.map(String::from),
     };
     let mut next_task = if from_status == target_status {
         if note.trim().is_empty() {
@@ -8531,6 +8534,7 @@ pub async fn task_claim_with_delivery(
         extraction_edge_exists: false,
         actor: assignee.clone(),
         caller_session: Some(session.clone()),
+        via: None,
     };
     // A subagent names itself beside its session; it is the holder only of a
     // task it claims that no one holds.
@@ -9157,6 +9161,7 @@ pub async fn handle_task_update(
         extraction_edge_exists: false,
         actor: claim::history_actor(assignee.as_deref(), caller_session.as_deref()),
         caller_session: caller_session.clone(),
+        via: None,
     };
 
     let mut transition: Option<Value> = None;
@@ -10863,6 +10868,7 @@ pub async fn handle_task_complete(
         extraction_edge_exists: true,
         actor,
         caller_session: history_session.clone(),
+        via: None,
     };
     let mut completed = match apply(&task, Status::Done, &ctx) {
         Ok(done) => done,
@@ -20523,6 +20529,7 @@ exit 0
             &format!("use {key}"),
             "a",
             None,
+            None,
             1,
         )
         .expect("staged");
@@ -23546,7 +23553,7 @@ exit 0
     }
 
     #[test]
-    fn an_action_transition_writes_no_session_token() {
+    fn an_action_transition_writes_via_and_no_session_token() {
         let payload = MemoryPayload {
             content: "t".into(),
             user_id: "u".into(),
@@ -23556,9 +23563,17 @@ exit 0
             location_lines: String::new(),
             metadata: json!({ "task": { "status": "open", "history": [] } }),
         };
-        let (_, _, staged) =
-            stage_task_transition_at("t-1", &payload, "in_progress", "go", "principal-x", None, 1)
-                .expect("staged");
+        let (_, _, staged) = stage_task_transition_at(
+            "t-1",
+            &payload,
+            "in_progress",
+            "go",
+            "principal-x",
+            None,
+            Some("action:demo"),
+            1,
+        )
+        .expect("staged");
         let last = staged.metadata["task"]["history"]
             .as_array()
             .unwrap()
@@ -23566,6 +23581,7 @@ exit 0
             .unwrap()
             .clone();
         assert_eq!(last["by"], "principal-x", "{last}");
+        assert_eq!(last["via"], "action:demo", "{last}");
         assert!(last.get("session_token").is_none(), "{last}");
         assert!(last.get("session").is_none(), "{last}");
     }

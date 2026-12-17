@@ -125,6 +125,9 @@ pub struct Ctx {
     /// The caller's raw session; `Some` only for a real session. History
     /// records its opaque token, never the raw id.
     pub caller_session: Option<String>,
+    /// What wrote the entry when it was not a session, e.g. `action:<slug>`.
+    /// Recorded as `via`; absent when `None`.
+    pub via: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -252,6 +255,7 @@ pub fn apply(task: &Task, to: Status, ctx: &Ctx) -> Result<Task, TransitionError
         "note": ctx.reason.as_str(),
     });
     stamp_session_token(&mut entry, ctx);
+    stamp_via(&mut entry, ctx);
     history.push(entry);
     task_obj.insert("history".into(), serde_json::Value::Array(history));
     meta.insert("task".into(), serde_json::Value::Object(task_obj));
@@ -260,6 +264,13 @@ pub fn apply(task: &Task, to: Status, ctx: &Ctx) -> Result<Task, TransitionError
         id: task.id.clone(),
         payload,
     })
+}
+
+/// Adds `via` to a history entry when something other than a session wrote it.
+fn stamp_via(entry: &mut serde_json::Value, ctx: &Ctx) {
+    if let Some(via) = ctx.via.as_deref() {
+        entry["via"] = serde_json::json!(via);
+    }
 }
 
 /// Adds `session_token` to a history entry when the caller has a real session.
@@ -301,6 +312,7 @@ pub fn annotate(task: &Task, ctx: &Ctx) -> Task {
         "note": ctx.reason.as_str(),
     });
     stamp_session_token(&mut entry, ctx);
+    stamp_via(&mut entry, ctx);
     history.push(entry);
     task_obj.insert("history".into(), serde_json::Value::Array(history));
     meta.insert("task".into(), serde_json::Value::Object(task_obj));
@@ -339,7 +351,38 @@ mod tests {
             extraction_edge_exists: false,
             actor: actor.into(),
             caller_session: s.map(String::from),
+            via: None,
         }
+    }
+
+    #[test]
+    fn a_ctx_without_via_writes_no_via_key() {
+        let t = Task {
+            id: "t".into(),
+            payload: MemoryPayload {
+                content: "t".into(),
+                user_id: "u".into(),
+                memory_type: "task".into(),
+                agent_name: None,
+                location: String::new(),
+                location_lines: String::new(),
+                metadata: serde_json::json!({ "task": { "status": "open", "history": [] } }),
+            },
+        };
+        let ctx = ctx_for("a", None);
+        let applied = apply(&t, Status::InProgress, &ctx).unwrap();
+        assert!(hist(&applied).get("via").is_none(), "{}", hist(&applied));
+        let noted = annotate(&t, &ctx);
+        assert!(hist(&noted).get("via").is_none(), "{}", hist(&noted));
+        let with_via = Ctx {
+            via: Some("action:x".into()),
+            ..ctx
+        };
+        assert_eq!(
+            hist(&apply(&t, Status::InProgress, &with_via).unwrap())["via"],
+            "action:x"
+        );
+        assert_eq!(hist(&annotate(&t, &with_via))["via"], "action:x");
     }
 
     #[test]
@@ -406,6 +449,7 @@ mod tests {
             extraction_edge_exists: false,
             actor: "agent-a".to_string(),
             caller_session: Some("ses_abc".to_string()),
+            via: None,
         }
     }
 
