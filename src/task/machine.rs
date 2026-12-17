@@ -346,12 +346,23 @@ mod tests {
     fn a_history_entry_carries_the_token_and_no_raw_session() {
         let t = annotate(&task_with("open"), &ctx_for("agent-a", Some("ses-1")));
         let h = hist(&t);
-        assert_eq!(h["session_token"], crate::task::claim::opaque_session_token("ses-1"));
+        assert_eq!(
+            h["session_token"],
+            crate::task::claim::opaque_session_token("ses-1")
+        );
         assert!(h.get("session").is_none());
         assert_eq!(h["by"], "agent-a");
-        let t = apply(&task_with("open"), Status::InProgress, &ctx_for("agent-a", Some("ses-1"))).unwrap();
+        let t = apply(
+            &task_with("open"),
+            Status::InProgress,
+            &ctx_for("agent-a", Some("ses-1")),
+        )
+        .unwrap();
         let h = hist(&t);
-        assert_eq!(h["session_token"], crate::task::claim::opaque_session_token("ses-1"));
+        assert_eq!(
+            h["session_token"],
+            crate::task::claim::opaque_session_token("ses-1")
+        );
         assert!(h.get("session").is_none());
     }
 

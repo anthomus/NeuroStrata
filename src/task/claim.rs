@@ -1011,7 +1011,10 @@ mod tests {
         assert!(!entry_is_from(&json!({"session": "  "}), "  "));
         for anon in ["", "  ", "unknown", " unknown "] {
             let t = opaque_session_token(anon);
-            assert!(!entry_is_from(&json!({"session_token": t}), anon), "{anon:?}");
+            assert!(
+                !entry_is_from(&json!({"session_token": t}), anon),
+                "{anon:?}"
+            );
             assert!(!entry_is_from(&json!({"session": anon}), anon), "{anon:?}");
         }
     }
