@@ -8610,10 +8610,10 @@ pub async fn task_claim_with_delivery(
             add_task_decisions(&mut body, &store, &namespace, &id).await;
             add_related_rulings(&mut body, &store, &namespace, &id).await;
             // Rulings go out once per context, as in task_get.
+            let _turn = delivered.reply_turn();
             let stale_epoch = reply_scope
                 .as_ref()
                 .is_some_and(|rc| delivered.epoch(&rc.scope) != rc.epoch);
-            let _turn = delivered.reply_turn();
             let keys = reply_scope
                 .as_ref()
                 .filter(|_| !stale_epoch)
@@ -21638,6 +21638,16 @@ exit 0
         let first = call(&d, s2.clone(), false).await;
         assert_eq!(ruling_notes(&first), [SLOW_CI_RULING], "{first}");
         held(&call(&c, s2, true).await);
+
+        // A ruling tied after the first claim is new: a repeat claim sends it
+        // and still leaves the one the context holds out.
+        const NEW_RULING: &str = "Owner: decided to keep the old wire format";
+        add_dated_note(&store, &a, NEW_RULING, 0).await;
+        let repeat = call(&b, json!({}), false).await;
+        assert_eq!(ruling_notes(&repeat), [NEW_RULING], "{repeat}");
+        let held_now = &repeat["related_rulings_already_delivered"];
+        assert_eq!(held_now.as_array().map(Vec::len), Some(1), "{repeat}");
+        assert_eq!(held_now[0]["task_id"], json!(a), "{repeat}");
     }
 
     async fn create_related_task(
