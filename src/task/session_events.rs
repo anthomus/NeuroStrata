@@ -1135,12 +1135,11 @@ fn handover_candidate(task: &Task, old: &str, now: i64) -> Option<claim::Claim> 
 /// `old`'s own end closed within the grace moves to `new` (the same agent
 /// id) with one write per task. Returns the moved tasks in `root` (or with
 /// no folder recorded), also those an earlier start of `new` moved, for the
-/// session-file refresh: a claim in another
-/// folder belongs in that folder's file, not this one. Also returns those
-/// other folders, once each, whose session files may still name `old`.
-/// The folder is the moved claim's own. Subagents'
-/// claims move first, so the session's own claims carry the latest update,
-/// the order the session file and the resolver both rank by.
+/// session-file refresh: a claim in another folder belongs in that folder's
+/// file, not this one. Also returns those other folders, once each, whose
+/// session files may still name `old`. The folder is the moved claim's own.
+/// Subagents' claims move first, so the session's own claims carry the latest
+/// update, the order the session file and the resolver both rank by.
 #[allow(clippy::too_many_arguments)]
 async fn hand_over_session(
     store: &Arc<dyn VectorStore>,
