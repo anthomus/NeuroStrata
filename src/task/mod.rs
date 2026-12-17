@@ -775,14 +775,15 @@ pub fn session_start_sections(
         .collect();
     if !left_out.is_empty() {
         let packed: usize = golden.iter().map(|line| line.len() + 1).sum();
-        // Only the first rule can eat into the notice's reserve (every later
-        // rule packed into budget minus reserve). When it did, the notice goes
-        // past the budget on its floor; otherwise it fits what the rules left.
-        let left = budget.saturating_sub(packed);
-        let room = if left < reserve {
+        // Only an oversized first rule can overrun the budget; the notice then
+        // takes its floor. Otherwise the notice fits what the rules left, and
+        // passes the budget only by the bare pointer when even that is too much
+        // (a first rule that fit but ate the reserve).
+        let room = if packed > budget {
             GOLDEN_RULES_NOTICE_FLOOR_BYTES
         } else {
-            left.saturating_sub(1)
+            let minimal = golden_rules_left_out_notice(&left_out, 0).len();
+            (budget - packed).saturating_sub(1).max(minimal)
         };
         golden.push(golden_rules_left_out_notice(&left_out, room));
     }
@@ -1074,6 +1075,45 @@ mod session_start_section_tests {
         let (_, golden) = session_start_sections(None, &rules);
         assert_eq!(golden.len(), 4, "{golden:?}");
         assert!(golden.iter().all(|g| g.ends_with(&"x".repeat(1012))));
+    }
+
+    #[test]
+    fn session_start_sections_notice_passes_the_budget_only_by_its_minimal_pointer() {
+        // A first line that fits but leaves 76 bytes: less than the notice
+        // needs to name nine ids. The notice may pass the budget by the bare
+        // pointer, never by the 512-byte floor.
+        let first = "x".repeat(SESSION_START_SECTION_MAX_BYTES - 76 - 1 - "[rule] r0: ".len());
+        let mut rules = vec![rule("r0", &first)];
+        rules.extend((1..10).map(|i| rule(&format!("r{i}"), &"z".repeat(100))));
+        let (_, golden) = session_start_sections(None, &rules);
+        let (notice, lines) = golden.split_last().unwrap();
+        assert_eq!(lines.len(), 1, "{golden:?}");
+        let nine: Vec<String> = (1..10).map(|i| format!("r{i}")).collect();
+        let minimal = golden_rules_left_out_notice(&nine, 0);
+        assert_eq!(notice, &minimal, "no id fits, so none is listed");
+        let total: usize = golden.iter().map(|g| g.len() + 1).sum();
+        assert!(
+            total <= SESSION_START_SECTION_MAX_BYTES + minimal.len() + 1,
+            "{total} bytes"
+        );
+    }
+
+    #[test]
+    fn session_start_sections_first_rule_that_fits_does_not_unlock_the_notice_floor() {
+        // The first line fits the budget (4031 of 4096) and eats the reserve.
+        // Three rules are left out; the notice names no more than fits.
+        let first = "x".repeat(SESSION_START_SECTION_MAX_BYTES - 65 - 1 - "[rule] r0: ".len());
+        let mut rules = vec![rule("r0", &first)];
+        rules.extend((1..4).map(|i| rule(&format!("r{i}"), &"z".repeat(100))));
+        let (_, golden) = session_start_sections(None, &rules);
+        let notice = golden.last().unwrap();
+        let ids: Vec<String> = (1..4).map(|i| format!("r{i}")).collect();
+        let minimal = golden_rules_left_out_notice(&ids, 0);
+        assert!(
+            notice.len() <= minimal.len().max(65 - 1),
+            "notice took floor room: {notice}"
+        );
+        assert_eq!(1 + notice_rule_count(notice), rules.len(), "{notice}");
     }
 
     #[test]
