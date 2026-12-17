@@ -35778,12 +35778,18 @@ mod snapshot_narrow_read_tests {
             "{before}"
         );
 
+        let updated_before = read()["updated_at"].as_i64();
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         store.fail_global_list.store(true, Ordering::SeqCst);
         let dyn_store: Arc<dyn VectorStore> = store.clone();
         handle_get_snapshot(args, dyn_store)
             .await
             .expect("snapshot");
         assert_eq!(read()["golden_rules"], before);
+        assert!(
+            read()["updated_at"].as_i64() > updated_before,
+            "the rest of the file was written"
+        );
         let _ = std::fs::remove_dir_all(&proj_root);
     }
 

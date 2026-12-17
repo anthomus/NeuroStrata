@@ -2000,23 +2000,6 @@ fn natural_cmp_id(a: &str, b: &str) -> std::cmp::Ordering {
     ab.len().cmp(&bb.len()).then_with(|| a.cmp(b))
 }
 
-/// [`collect_golden_rules`] for a caller that must not take a failed read for
-/// "no rules": an error naming the namespaces that failed.
-async fn try_collect_golden_rules(
-    store: &Arc<dyn VectorStore>,
-    namespace: &str,
-) -> anyhow::Result<Vec<SearchResult>> {
-    let read = read_golden_rules(store, namespace, None).await;
-    if read.failed.is_empty() {
-        Ok(read.rules)
-    } else {
-        Err(anyhow::anyhow!(
-            "could not read the Golden Rules from {}",
-            read.failed.join(", ")
-        ))
-    }
-}
-
 /// The Golden Rules among the global rows and a project namespace's rows,
 /// pinned first, each id and each text once.
 fn golden_rules_among(
@@ -3425,6 +3408,9 @@ fn persist_session_file_classified(
     }
     if golden_rules.is_some() {
         active.insert("golden_rules".to_string(), json!(golden_strings));
+    } else if !active.contains_key("golden_rules") {
+        // A first write with a failed read still carries the field.
+        active.insert("golden_rules".to_string(), json!(Vec::<String>::new()));
     }
 
     // Daemon-issued attestation: binds this session file to namespace/session/root
@@ -5155,18 +5141,13 @@ async fn refresh_handoff_after_note(
     if roots.is_empty() {
         return;
     }
-    // The file's rules are replaced with these, so a failed read must not
-    // pass for an empty list. The note is saved on the task either way, and
-    // the next claim or snapshot here writes it to the file.
-    let golden = match try_collect_golden_rules(store, namespace).await {
-        Ok(golden) => golden,
-        // `read_golden_rules` has logged the failed namespace.
-        Err(_) => return,
-    };
+    // A failed rule read leaves the file's rules as they are; the note still
+    // reaches the file.
+    let golden = read_golden_rules(store, namespace, None).await;
     for root in roots {
         // Not passed as `claimed`: the refresh re-reads under the lock which
         // task the file names, so a claim that landed meanwhile keeps its place.
-        refresh_active_session_file(store, root, namespace, &golden, None, None).await;
+        refresh_active_session_file_from_read(store, root, namespace, &golden, None, None).await;
     }
 }
 
@@ -24428,7 +24409,6 @@ exit 0
             .map(|r| r.payload.content.as_str())
             .collect();
         assert_eq!(texts, vec!["RULE: global one."]);
-        assert!(try_collect_golden_rules(&faulty, "MyProj").await.is_err());
     }
 
     /// A claim that refreshes the file while the global rules cannot be read
@@ -24461,9 +24441,15 @@ exit 0
         faulty.fail_list_in = Some("global".to_string());
         let faulty: Arc<dyn VectorStore> = Arc::new(faulty);
         // The same session claims again: the file is refreshed.
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         claim_from(&faulty, &id, "s1", root.path()).await;
         let file = stored_session(root.path());
         assert_eq!(file["golden_rules"], before["golden_rules"], "{file}");
+        assert!(
+            file["updated_at"].as_i64() > before["updated_at"].as_i64(),
+            "the rest of the file was written: {file}"
+        );
+        assert_eq!(file["task_id"], json!(id), "{file}");
     }
 
     /// Kept rules were packed against the old handoff: a longer new handoff
@@ -24522,6 +24508,64 @@ exit 0
             total <= SESSION_START_SECTION_MAX_BYTES,
             "handoff and kept rules share one budget: {total}"
         );
+    }
+
+    /// A note saved while the global rules cannot be read still reaches the
+    /// file; the rules stay as they are.
+    #[tokio::test]
+    async fn a_note_reaches_the_session_file_while_the_global_rules_cannot_be_read() {
+        let _env_guard = crate::daemon::project_root_env_test_lock();
+        let store = store_with_namespace("MyProj").await;
+        store.init("global").await.unwrap();
+        seed_rule(&store, "global", "RULE: global rule A.", json!({}), "fact").await;
+        seed_rule(
+            &store,
+            "MyProj",
+            "Project rule B.",
+            json!({"pinned": true}),
+            "rule",
+        )
+        .await;
+        let root = git_checkout();
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim_from(&store, &id, "s1", root.path()).await;
+        let before = stored_session(root.path());
+        assert!(
+            before["golden_rules"].to_string().contains("global rule A"),
+            "{before}"
+        );
+
+        let mut faulty = FaultStore::new(store.clone());
+        faulty.fail_list_in = Some("global".to_string());
+        let faulty: Arc<dyn VectorStore> = Arc::new(faulty);
+        note_on(&faulty, &id, "s1", "Next: write the parser").await;
+        let file = stored_session(root.path());
+        assert_eq!(
+            file["handoff_note"],
+            json!("Next: write the parser"),
+            "{file}"
+        );
+        assert_eq!(file["golden_rules"], before["golden_rules"], "{file}");
+    }
+
+    /// A first write whose rule read failed still has the field.
+    #[test]
+    fn session_file_written_without_rules_has_an_empty_rule_list() {
+        ensure_test_credential_tokens();
+        let root = git_checkout();
+        super::persist_session_file_classified(
+            root.path(),
+            "NeuroStrata",
+            None,
+            None,
+            &[],
+            None,
+            &std::collections::HashSet::new(),
+            &std::collections::HashSet::new(),
+            &session_home_dirs(),
+        );
+        let file = stored_session(root.path());
+        assert_eq!(file["golden_rules"], json!([]), "{file}");
     }
 
     /// Two sessions share one folder: the file's handoff is the one of the
