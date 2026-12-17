@@ -767,12 +767,14 @@ pub fn session_start_sections(
         .collect();
     if !left_out.is_empty() {
         let packed: usize = golden.iter().map(|line| line.len() + 1).sum();
-        // Only an oversized first rule that already filled the budget lets the
-        // notice go past it; otherwise the notice fits what the rules left.
-        let room = if packed > budget {
+        // Only the first rule can eat into the notice's reserve (every later
+        // rule packed into budget minus reserve). When it did, the notice goes
+        // past the budget on its floor; otherwise it fits what the rules left.
+        let left = budget.saturating_sub(packed);
+        let room = if left < reserve {
             GOLDEN_RULES_NOTICE_FLOOR_BYTES
         } else {
-            budget - packed - 1
+            left.saturating_sub(1)
         };
         golden.push(golden_rules_left_out_notice(&left_out, room));
     }
@@ -995,12 +997,58 @@ mod session_start_section_tests {
         ];
         let (_, golden) = session_start_sections(None, &rules);
         let notice = golden.last().unwrap();
-        let at = |id: &str| {
-            notice
-                .find(id)
-                .unwrap_or_else(|| panic!("{id} in {notice}"))
-        };
-        assert!(at(" b") < at("huge") && at("huge") < at(" c"), "{notice}");
+        let listed = notice
+            .strip_prefix("(Not shown here: ")
+            .and_then(|n| n.split_once(". Read them whole").map(|(ids, _)| ids))
+            .expect("a left-out notice");
+        let ids: Vec<&str> = listed.split(", ").collect();
+        assert_eq!(ids, vec!["b", "huge", "c"], "{notice}");
+    }
+
+    #[test]
+    fn session_start_sections_survives_a_first_rule_that_fills_the_budget_exactly() {
+        // The first line plus its newline is the whole budget: nothing is
+        // left for the notice, which then rides past it on its floor, short.
+        let first = "x".repeat(SESSION_START_SECTION_MAX_BYTES - 1 - "[rule] r000: ".len());
+        let mut rules = vec![rule("r000", &first)];
+        // Enough ids that listing every one would far exceed the floor.
+        rules.extend((1..300).map(|i| rule(&format!("r{i:03}"), "Small rule.")));
+        let (_, golden) = session_start_sections(None, &rules);
+        assert_eq!(golden.len(), 2, "{golden:?}");
+        assert!(golden[0].ends_with(&first));
+        assert!(golden[1].starts_with("(Not shown here:"), "{}", golden[1]);
+        assert!(
+            golden[1].len() <= GOLDEN_RULES_NOTICE_FLOOR_BYTES,
+            "a wrapped room listed every id: {}",
+            golden[1]
+        );
+        assert_eq!(1 + notice_rule_count(&golden[1]), rules.len());
+    }
+
+    #[test]
+    fn session_start_sections_notice_fits_when_rules_fill_up_to_its_reserve() {
+        let ids: Vec<String> = (0..30).map(|i| format!("r{i:02}")).collect();
+        let reserve = golden_rules_left_out_notice(&ids, 0).len() + 1;
+        let max = SESSION_START_SECTION_MAX_BYTES - reserve;
+        // A 100-byte first line, then one line that fills the packing room
+        // exactly, so the notice gets exactly its reserve and no more.
+        let mut rules = vec![rule("r00", &"x".repeat(100 - "[rule] r00: ".len()))];
+        let second = max - 101 - 1;
+        rules.push(rule("r01", &"y".repeat(second - "[rule] r01: ".len())));
+        rules.extend((2..30).map(|i| rule(&format!("r{i:02}"), &"z".repeat(300))));
+        let (_, golden) = session_start_sections(None, &rules);
+        let total: usize = golden.iter().map(|g| g.len() + 1).sum();
+        assert!(
+            total <= SESSION_START_SECTION_MAX_BYTES,
+            "{total}: {golden:?}"
+        );
+        let (notice, lines) = golden.split_last().unwrap();
+        assert_eq!(lines.len(), 2, "{golden:?}");
+        assert_eq!(
+            lines.len() + notice_rule_count(notice),
+            rules.len(),
+            "{notice}"
+        );
     }
 
     #[test]
