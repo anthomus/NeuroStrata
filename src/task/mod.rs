@@ -3391,6 +3391,32 @@ fn persist_session_file_classified(
     // Golden Rules, whole rules while they fit and the rest by first sentence.
     let (handoff_note, golden_strings) =
         session_start_sections(handoff.as_deref(), golden_rules.unwrap_or(&[]));
+    // Kept rules were packed against the old handoff, so the new handoff gets
+    // only what they leave of the shared budget. The rules are never cut.
+    let handoff_note = match golden_rules {
+        Some(_) => handoff_note,
+        None => {
+            let kept: usize = active
+                .get("golden_rules")
+                .and_then(Value::as_array)
+                .map(|lines| {
+                    lines
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(|line| line.len() + 1)
+                        .sum()
+                })
+                .unwrap_or(0);
+            handoff_note
+                .map(|note| {
+                    truncate_bytes(
+                        &note,
+                        SESSION_START_SECTION_MAX_BYTES.saturating_sub(kept + 1),
+                    )
+                })
+                .filter(|note| !note.is_empty())
+        }
+    };
     match handoff_note {
         Some(note) => {
             active.insert("handoff_note".to_string(), json!(note));
@@ -5136,15 +5162,8 @@ async fn refresh_handoff_after_note(
     // the next claim or snapshot here writes it to the file.
     let golden = match try_collect_golden_rules(store, namespace).await {
         Ok(golden) => golden,
-        Err(err) => {
-            tracing::warn!(
-                operation = "refresh_handoff_after_note",
-                task_id = %task.id,
-                error = %err,
-                "could not read the Golden Rules; leaving the session file as it is"
-            );
-            return;
-        }
+        // `read_golden_rules` has logged the failed namespace.
+        Err(_) => return,
     };
     for root in roots {
         // Not passed as `claimed`: the refresh re-reads under the lock which
@@ -24447,6 +24466,63 @@ exit 0
         claim_from(&faulty, &id, "s1", root.path()).await;
         let file = stored_session(root.path());
         assert_eq!(file["golden_rules"], before["golden_rules"], "{file}");
+    }
+
+    /// Kept rules were packed against the old handoff: a longer new handoff
+    /// is cut to what they leave, and the rules stay as they are.
+    #[test]
+    fn session_file_keeps_its_rules_within_the_budget_when_a_long_handoff_arrives() {
+        ensure_test_credential_tokens();
+        let root = git_checkout();
+        let ns_dir = root.path().join(".NeuroStrata");
+        std::fs::create_dir_all(&ns_dir).unwrap();
+        let kept: Vec<String> = (0..3)
+            .map(|i| format!("[rule] r{i}: {}", "w".repeat(1_300)))
+            .collect();
+        std::fs::write(
+            ns_dir.join("active_session.json"),
+            serde_json::to_string_pretty(&json!({
+                "namespace": "NeuroStrata",
+                "golden_rules": kept,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let note = "n".repeat(SESSION_START_HANDOFF_MAX_BYTES);
+        let task = MemoryPayload {
+            content: "the work".to_string(),
+            user_id: "kenton".to_string(),
+            memory_type: "task".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({
+                "task": {
+                    "status": "in_progress",
+                    "session_id": "ses-a",
+                    "history": [{"note": note}]
+                }
+            }),
+        };
+        super::persist_session_file_classified(
+            root.path(),
+            "NeuroStrata",
+            None,
+            Some(("neurostrata-a", &task)),
+            &[],
+            None,
+            &std::collections::HashSet::new(),
+            &std::collections::HashSet::new(),
+            &session_home_dirs(),
+        );
+        let file = stored_session(root.path());
+        assert_eq!(file["golden_rules"], json!(kept), "{file}");
+        let handoff = file["handoff_note"].as_str().expect("a handoff note");
+        let total = handoff.len() + 1 + kept.iter().map(|r| r.len() + 1).sum::<usize>();
+        assert!(
+            total <= SESSION_START_SECTION_MAX_BYTES,
+            "handoff and kept rules share one budget: {total}"
+        );
     }
 
     /// Two sessions share one folder: the file's handoff is the one of the

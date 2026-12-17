@@ -35717,6 +35717,76 @@ mod snapshot_narrow_read_tests {
         assert!(!text.contains("could not be read"), "{text}");
     }
 
+    /// The session file keeps the rules it lists when the global rules cannot
+    /// be read at the next snapshot.
+    #[tokio::test]
+    async fn snapshot_keeps_the_session_file_rules_when_a_global_read_fails() {
+        let store = counting_store(0).await;
+        store.inner.init("global").await.unwrap();
+        for (ns, id, text, memory_type, metadata) in [
+            (
+                "global",
+                "global-rule-a",
+                "RULE: Global rule A.",
+                "fact",
+                json!({}),
+            ),
+            (
+                NS,
+                "pinned-rule-b",
+                "Project rule B.",
+                "rule",
+                json!({"pinned": true}),
+            ),
+        ] {
+            store
+                .inner
+                .upsert(
+                    ns,
+                    id,
+                    vec![0.1f32; 4],
+                    MemoryPayload {
+                        content: text.to_string(),
+                        user_id: "kenton".to_string(),
+                        memory_type: memory_type.to_string(),
+                        agent_name: None,
+                        location: String::new(),
+                        location_lines: String::new(),
+                        metadata,
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        let proj_root =
+            std::env::temp_dir().join(format!("ns-golden-file-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(proj_root.join(".NeuroStrata")).unwrap();
+        let file = proj_root.join(".NeuroStrata").join("active_session.json");
+        let args = json!({ "namespace": NS, "project_root": proj_root.to_string_lossy() });
+        let dyn_store: Arc<dyn VectorStore> = store.clone();
+        handle_get_snapshot(args.clone(), dyn_store)
+            .await
+            .expect("snapshot");
+        let read = || -> serde_json::Value {
+            serde_json::from_str(&std::fs::read_to_string(&file).expect("session file"))
+                .expect("session file json")
+        };
+        let before = read()["golden_rules"].clone();
+        let listed = before.to_string();
+        assert!(
+            listed.contains("Global rule A") && listed.contains("Project rule B"),
+            "{before}"
+        );
+
+        store.fail_global_list.store(true, Ordering::SeqCst);
+        let dyn_store: Arc<dyn VectorStore> = store.clone();
+        handle_get_snapshot(args, dyn_store)
+            .await
+            .expect("snapshot");
+        assert_eq!(read()["golden_rules"], before);
+        let _ = std::fs::remove_dir_all(&proj_root);
+    }
+
     /// When the doctor's whole-namespace read keeps failing, the snapshot
     /// still answers, names the skipped target section, and writes no doctor
     /// state: the stored state stays as it was (so it cannot overwrite a run
