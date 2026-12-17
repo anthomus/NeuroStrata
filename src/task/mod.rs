@@ -579,12 +579,13 @@ fn first_sentence(content: &str) -> String {
 /// fetch the rest, a blank subagent has only the block.
 pub const SESSION_START_SECTION_MAX_BYTES: usize = 4096;
 
-/// The largest single rule the session file carries. A first rule over this is
-/// named in the notice instead of sent; `get_snapshot` has no such limit.
+/// The largest single rule the session file carries. A rule over this, first
+/// or not, is named in the notice instead of sent; `get_snapshot` has no such
+/// limit.
 pub const SESSION_FILE_RULE_MAX_BYTES: usize = 65536;
 
-/// Room the left-out notice may use even when the rules already filled the
-/// budget, so it can still name some of the rules it points at.
+/// Room the left-out notice may use when an oversized first rule already
+/// overran the budget, so it can still name some of the rules it points at.
 const GOLDEN_RULES_NOTICE_FLOOR_BYTES: usize = 512;
 
 /// The handoff note is the context an agent needs first, but it shares the
@@ -670,8 +671,8 @@ pub fn latest_task_note(payload: &MemoryPayload) -> Option<String> {
 /// out and the scan goes on, so a smaller rule behind it can still fit.
 /// `render` shapes one line for the caller's surface and its bytes are what the
 /// budget charges. Returns the lines and the ids left out, in rank order.
-pub fn pack_whole_rules(
-    golden_rules: &[SearchResult],
+pub fn pack_whole_rules<'a>(
+    golden_rules: impl IntoIterator<Item = &'a SearchResult>,
     max_bytes: usize,
     render: impl Fn(&SearchResult) -> String,
 ) -> (Vec<String>, Vec<String>) {
@@ -739,17 +740,10 @@ pub fn session_start_sections(
         )
     };
     // A rule too large for the file is named, not sent; the rest still pack.
-    let (mut left_out, sendable): (Vec<String>, Vec<SearchResult>) = {
-        let mut too_big = Vec::new();
-        let mut keep = Vec::new();
-        for rule in golden_rules {
-            if render(rule).len() > SESSION_FILE_RULE_MAX_BYTES {
-                too_big.push(rule.id.clone());
-            } else {
-                keep.push(rule.clone());
-            }
-        }
-        (too_big, keep)
+    // The size is the rendered line's (newline replacement keeps its length).
+    let too_big = |r: &SearchResult| {
+        r.payload.memory_type.len() + r.id.len() + r.payload.content.len() + 5
+            > SESSION_FILE_RULE_MAX_BYTES
     };
     // Keep room for the smallest possible notice so it rides inside the budget
     // whenever the rules leave any.
@@ -759,14 +753,27 @@ pub fn session_start_sections(
         let all: Vec<String> = golden_rules.iter().map(|r| r.id.clone()).collect();
         golden_rules_left_out_notice(&all, 0).len() + 1
     };
-    let (mut golden, packed_out) =
-        pack_whole_rules(&sendable, budget.saturating_sub(reserve), render);
-    left_out.extend(packed_out);
+    let (mut golden, packed_out) = pack_whole_rules(
+        golden_rules.iter().filter(|r| !too_big(r)),
+        budget.saturating_sub(reserve),
+        render,
+    );
+    let packed_out: HashSet<&str> = packed_out.iter().map(String::as_str).collect();
+    // Rank order: one pass over the rules, not oversized-then-packed.
+    let left_out: Vec<String> = golden_rules
+        .iter()
+        .filter(|r| too_big(r) || packed_out.contains(r.id.as_str()))
+        .map(|r| r.id.clone())
+        .collect();
     if !left_out.is_empty() {
         let packed: usize = golden.iter().map(|line| line.len() + 1).sum();
-        let room = budget
-            .saturating_sub(packed)
-            .max(GOLDEN_RULES_NOTICE_FLOOR_BYTES);
+        // Only an oversized first rule that already filled the budget lets the
+        // notice go past it; otherwise the notice fits what the rules left.
+        let room = if packed > budget {
+            GOLDEN_RULES_NOTICE_FLOOR_BYTES
+        } else {
+            budget - packed - 1
+        };
         golden.push(golden_rules_left_out_notice(&left_out, room));
     }
     (handoff, golden)
@@ -919,25 +926,93 @@ mod session_start_section_tests {
         assert!(handoff.len() <= SESSION_START_HANDOFF_MAX_BYTES);
         let (notice, lines) = golden.split_last().expect("rules and a notice");
         assert!(notice.starts_with("(Not shown here:"), "{notice}");
-        // Every rule line except the first stays within the shared budget,
-        // and none is a cut rule.
-        let used: usize = handoff.len() + 1 + lines.iter().map(|g| g.len() + 1).sum::<usize>();
+        // The notice rides inside the shared budget, and no rule is cut.
+        let used: usize = handoff.len() + 1 + golden.iter().map(|g| g.len() + 1).sum::<usize>();
         assert!(
-            lines.len() == 1 || used <= SESSION_START_SECTION_MAX_BYTES,
+            used <= SESSION_START_SECTION_MAX_BYTES,
             "sections within one budget: {used}"
         );
         for line in lines {
             assert!(line.ends_with(&"word ".repeat(200)), "a rule was cut");
         }
-        // The notice counts every rule it names or sums up.
-        let named = notice.matches(", ").count() + 1;
-        let more: usize = notice
-            .split("(+")
-            .nth(1)
-            .and_then(|t| t.split(' ').next())
+        assert_eq!(
+            lines.len() + notice_rule_count(notice),
+            rules.len(),
+            "{notice}"
+        );
+    }
+
+    /// How many rules a left-out notice accounts for: the ids it lists plus
+    /// the `(+N more)` it sums up. Zero listed ids is a valid notice.
+    fn notice_rule_count(notice: &str) -> usize {
+        let body = notice
+            .strip_prefix("(Not shown here:")
+            .and_then(|b| b.strip_suffix(". Read them whole with neurostrata_get_snapshot.)"))
+            .expect("a left-out notice");
+        let (listed, more) = match body.find("(+") {
+            Some(at) => (&body[..at], &body[at + 2..]),
+            None => (body, ""),
+        };
+        let more: usize = more
+            .split(' ')
+            .next()
             .and_then(|n| n.parse().ok())
             .unwrap_or(0);
-        assert_eq!(lines.len() + named + more, rules.len(), "{notice}");
+        let named = listed.split(',').filter(|id| !id.trim().is_empty()).count();
+        named + more
+    }
+
+    #[test]
+    fn session_start_sections_keeps_the_notice_inside_a_nearly_full_budget() {
+        // 10 lines of 400 bytes (401 charged) leave about 86 free bytes; the
+        // 20 rules left out cannot all be named there, so the notice must
+        // shorten itself instead of reaching for more room.
+        let rules: Vec<SearchResult> = (0..30)
+            .map(|i| rule(&format!("r{i:02}"), &"x".repeat(388)))
+            .collect();
+        let (_, golden) = session_start_sections(None, &rules);
+        let total: usize = golden.iter().map(|g| g.len() + 1).sum();
+        assert!(
+            total <= SESSION_START_SECTION_MAX_BYTES,
+            "{total} bytes: {golden:?}"
+        );
+        let (notice, lines) = golden.split_last().unwrap();
+        assert_eq!(
+            lines.len() + notice_rule_count(notice),
+            rules.len(),
+            "{notice}"
+        );
+    }
+
+    #[test]
+    fn session_start_sections_names_left_out_rules_in_rank_order() {
+        let huge = "y".repeat(SESSION_FILE_RULE_MAX_BYTES + 1);
+        let rules = vec![
+            rule("a", &"x".repeat(3900)),
+            rule("b", &"x".repeat(500)),
+            rule("huge", &huge),
+            rule("c", &"x".repeat(500)),
+        ];
+        let (_, golden) = session_start_sections(None, &rules);
+        let notice = golden.last().unwrap();
+        let at = |id: &str| {
+            notice
+                .find(id)
+                .unwrap_or_else(|| panic!("{id} in {notice}"))
+        };
+        assert!(at(" b") < at("huge") && at("huge") < at(" c"), "{notice}");
+    }
+
+    #[test]
+    fn pack_whole_rules_keeps_scanning_past_a_rule_that_does_not_fit() {
+        let rules = vec![
+            rule("s1", "small"),
+            rule("big", &"b".repeat(500)),
+            rule("s2", "small"),
+        ];
+        let (lines, left_out) = pack_whole_rules(&rules, 100, |r| r.payload.content.clone());
+        assert_eq!(lines, vec!["small".to_string(), "small".to_string()]);
+        assert_eq!(left_out, vec!["big".to_string()]);
     }
 
     #[test]
