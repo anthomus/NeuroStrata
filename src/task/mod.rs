@@ -1357,7 +1357,7 @@ async fn activate_staged_follow_up(
             reason: FOLLOW_UP_ACTIVATED_NOTE.to_string(),
             extraction_edge_exists: false,
             actor: "system".to_string(),
-            session: String::new(),
+            caller_session: None,
         };
         payload = apply(&task, Status::Open, &ctx)
             .map_err(|e| format!("could not open follow-up {}: {}", id, e))?
@@ -1535,7 +1535,7 @@ pub fn stage_task_transition_at(
     new_status: &str,
     note: &str,
     actor: &str,
-    session: &str,
+    _session: &str,
     now_ts: i64,
 ) -> Result<(String, String, MemoryPayload), String> {
     let target_status = machine::Status::parse(new_status)
@@ -1571,7 +1571,8 @@ pub fn stage_task_transition_at(
         reason: crate::secrets::redact(note).0,
         extraction_edge_exists: false,
         actor: actor.to_string(),
-        session: session.to_string(),
+        // The action path has no caller session; its tag is not one.
+        caller_session: None,
     };
     let mut next_task = if from_status == target_status {
         if note.trim().is_empty() {
@@ -8520,7 +8521,7 @@ pub async fn task_claim_with_delivery(
         reason: CLAIM_NOTE.to_string(),
         extraction_edge_exists: false,
         actor: assignee.clone(),
-        session: session.clone(),
+        caller_session: Some(session.clone()),
     };
     // A subagent names itself beside its session; it is the holder only of a
     // task it claims that no one holds.
@@ -9141,6 +9142,7 @@ pub async fn handle_task_update(
             format!("renamed: '{old_title}' -> '{t}'")
         });
 
+    let caller_session = caller_session_id(arg_str(&args, "session_id"));
     let ctx = Ctx {
         reason: note.clone().unwrap_or_default(),
         extraction_edge_exists: false,
@@ -9148,13 +9150,12 @@ pub async fn handle_task_update(
             .clone()
             .or_else(|| task.claim_fields().assignee.map(String::from))
             .unwrap_or_else(|| "unknown".to_string()),
-        session: task.claim_fields().session_id.unwrap_or("").to_string(),
+        caller_session: caller_session.clone(),
     };
 
     let mut transition: Option<Value> = None;
     match target {
         Some(to) if to != from => {
-            let caller_session = caller_session_id(arg_str(&args, "session_id"));
             let claiming =
                 to == Status::InProgress && (from == Status::Open || from == Status::Blocked);
             // A blocked row is unblocked and then claimed: the machine has no
@@ -10854,7 +10855,7 @@ pub async fn handle_task_complete(
         reason: reason.clone(),
         extraction_edge_exists: true,
         actor,
-        session: caller_session.clone().unwrap_or_default(),
+        caller_session: caller_session.clone(),
     };
     let mut completed = match apply(&task, Status::Done, &ctx) {
         Ok(done) => done,

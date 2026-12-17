@@ -901,6 +901,25 @@ pub fn touch(task: &mut Map<String, Value>, session: &str, now: i64, at: &str) -
     true
 }
 
+/// The token a history entry records for `caller_session`: `None` unless it
+/// names a real session (see [`is_session`]).
+pub fn history_token(caller_session: Option<&str>) -> Option<String> {
+    let s = caller_session?.trim();
+    is_session(Some(s)).then(|| opaque_session_token(s))
+}
+
+/// Whether a history `entry` was written by `caller_session`: by token, or by
+/// the raw `session` that entries written before tokens carry. A blank caller
+/// matches nothing.
+pub fn entry_is_from(entry: &serde_json::Value, caller_session: &str) -> bool {
+    let caller = caller_session.trim();
+    if caller.is_empty() {
+        return false;
+    }
+    entry.get("session_token").and_then(|v| v.as_str()) == Some(opaque_session_token(caller).as_str())
+        || entry.get("session").and_then(|v| v.as_str()) == Some(caller)
+}
+
 /// Deterministic opaque token for a session id. Lets callers compare session
 /// identity without exposing the raw id in task responses.
 pub fn opaque_session_token(session_id: &str) -> String {
@@ -962,6 +981,17 @@ pub fn claim_view(c: &Claim, state: KernelClaimState) -> Value {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn entry_is_from_matches_token_or_old_raw_session_and_never_blank() {
+        use serde_json::json;
+        let tok = opaque_session_token("ses-1");
+        assert!(entry_is_from(&json!({"session_token": tok}), "ses-1"));
+        assert!(entry_is_from(&json!({"session": "ses-1"}), " ses-1"));
+        assert!(!entry_is_from(&json!({"session_token": tok}), "ses-2"));
+        assert!(!entry_is_from(&json!({"session": ""}), ""));
+        assert!(!entry_is_from(&json!({"session": ""}), "  "));
+    }
+
     use super::*;
 
     const NOW: i64 = 1_800_000_000;

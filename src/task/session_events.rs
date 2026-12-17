@@ -696,7 +696,7 @@ pub(super) fn is_lifecycle_note(note: &str) -> bool {
 fn handoff_note_entry<'a>(task: &'a Value, session: &str, note: &str) -> Option<&'a Value> {
     let untimed = untimed_handoff(note)?;
     task.get("history")?.as_array()?.iter().find(|h| {
-        h.get("session").and_then(Value::as_str) == Some(session)
+        super::claim::entry_is_from(h, session)
             && h.get("note")
                 .and_then(Value::as_str)
                 .and_then(untimed_handoff)
@@ -834,7 +834,7 @@ fn note_ctx(task: &Task, session: &str, note: String) -> Ctx {
         reason: note,
         extraction_edge_exists: false,
         actor: task.claim_fields().assignee.unwrap_or(session).to_string(),
-        session: session.to_string(),
+        caller_session: Some(session.to_string()),
     }
 }
 
