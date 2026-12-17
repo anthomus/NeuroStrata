@@ -2197,6 +2197,7 @@ mod tests {
         assert!(is_lifecycle_note(&want));
         let last = task["history"].as_array().unwrap().last().unwrap().clone();
         assert_eq!(last["by"], json!(claim::opaque_session_token("ses-c")), "{last}");
+        assert!(!last.to_string().contains("ses-a"), "{last}");
     }
 
     /// The notes a clear writes by itself do not hide the one an agent left:

@@ -8098,8 +8098,8 @@ pub(crate) async fn claim_into(
             let release_reason = if explicit {
                 format!(
                     "release: session '{}' was taken over by session '{}': {}",
-                    claim::history_token(Some(&stale)).unwrap_or_default(),
-                    claim::history_token(Some(&session)).unwrap_or_default(),
+                    claim::history_actor(None, Some(&stale)),
+                    claim::history_actor(None, Some(&session)),
                     why
                 )
             } else if stale.is_empty() {
@@ -8107,12 +8107,12 @@ pub(crate) async fn claim_into(
             } else if ended {
                 format!(
                     "release: the claim by session '{}' had ended",
-                    claim::history_token(Some(&stale)).unwrap_or_default()
+                    claim::history_actor(None, Some(&stale))
                 )
             } else {
                 format!(
                     "release: session '{}' went stale after {} minutes",
-                    claim::history_token(Some(&stale)).unwrap_or_default(),
+                    claim::history_actor(None, Some(&stale)),
                     gate::STALE_AFTER_SECS / 60
                 )
             };
@@ -10847,18 +10847,21 @@ pub async fn handle_task_complete(
 
     // The completing session travels into the "done" history entry: without
     // it the claim/exclusivity trail stops at the finish line.
+    // History attribution uses the caller's own session only: the holder
+    // fallback below is for the receipt and never becomes a `by` or a token.
+    let history_session = caller_session.clone();
     let caller_session = caller_session
         .clone()
         .or_else(|| task.claim_fields().session_id.map(String::from));
 
     // With the edge in place the ExtractionRequired guard is satisfied.
     let from_status = task.status();
-    let actor = claim::history_actor(arg_str(&args, "assignee"), caller_session.as_deref());
+    let actor = claim::history_actor(arg_str(&args, "agent_name"), history_session.as_deref());
     let ctx = Ctx {
         reason: reason.clone(),
         extraction_edge_exists: true,
         actor,
-        caller_session: caller_session.clone(),
+        caller_session: history_session.clone(),
     };
     let mut completed = match apply(&task, Status::Done, &ctx) {
         Ok(done) => done,
@@ -23407,9 +23410,74 @@ exit 0
         assert!(!reply.starts_with("ERROR"), "{reply}");
         let task = stored_task(&store, &id).await;
         assert_eq!(task["assignee"], json!(claim::opaque_session_token("ses-1")), "{task}");
-        assert!(!task.to_string().contains("\"ses-1\"") || task["session_id"] == "ses-1");
+        assert_eq!(task["session_id"], "ses-1", "{task}");
+        assert_eq!(task["claim"]["holder"]["session_id"], "ses-1", "{task}");
         let last = task["history"].as_array().unwrap().last().unwrap().clone();
         assert_eq!(last["by"], json!(claim::opaque_session_token("ses-1")), "{last}");
+    }
+
+    #[tokio::test]
+    async fn reassignment_on_a_raw_id_assignee_writes_by_from_the_caller() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "reassign", 2).await;
+        claim_with(&store, &id, "ses-old", json!({ "assignee": "ses-old" })).await;
+        let before = stored_task(&store, &id).await["history"].as_array().unwrap().len();
+        age_claim(&store, &id).await;
+        let reply = update_with(
+            &store,
+            &id,
+            json!({ "session_id": "ses-new", "note": "reassigned", "assignee": "agent-z" }),
+        )
+        .await;
+        let task = stored_task(&store, &id).await;
+        let entries = &task["history"].as_array().unwrap()[before..];
+        assert!(!entries.is_empty(), "{reply} {task}");
+        for e in entries {
+            assert_eq!(e["by"], "agent-z", "{e}");
+            assert!(!e.to_string().contains("ses-old"), "{e}");
+        }
+        // Without an agent, the caller's token.
+        let reply = update_with(
+            &store,
+            &id,
+            json!({ "session_id": "ses-new", "note": "again" }),
+        )
+        .await;
+        let task = stored_task(&store, &id).await;
+        let last = task["history"].as_array().unwrap().last().unwrap().clone();
+        assert_eq!(last["by"], json!(claim::opaque_session_token("ses-new")), "{reply} {last}");
+        assert!(!last.to_string().contains("ses-old"), "{last}");
+    }
+
+    #[tokio::test]
+    async fn a_completion_writes_by_from_the_caller_never_the_holder() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "finish", 2).await;
+        claim_with(&store, &id, "ses-old", json!({ "assignee": "ses-old" })).await;
+        age_claim(&store, &id).await;
+        let r = complete_with(&store, &id, json!({ "session_id": null })).await;
+        assert!(r.is_ok(), "{r:?}");
+        let task = stored_task(&store, &id).await;
+        let last = task["history"].as_array().unwrap().last().unwrap().clone();
+        assert_eq!(last["to"], "done", "{last}");
+        assert_eq!(last["by"], "unknown", "{last}");
+        assert!(last.get("session_token").is_none(), "{last}");
+        assert!(!last.to_string().contains("ses-old"), "{last}");
+
+        let id2 = create_task(&store, "MyProj", "finish named", 2).await;
+        claim_with(&store, &id2, "ses-old", json!({ "assignee": "ses-old" })).await;
+        age_claim(&store, &id2).await;
+        let r = complete_with(
+            &store,
+            &id2,
+            json!({ "session_id": null, "agent_name": "agent-c" }),
+        )
+        .await;
+        assert!(r.is_ok(), "{r:?}");
+        let task = stored_task(&store, &id2).await;
+        let last = task["history"].as_array().unwrap().last().unwrap().clone();
+        assert_eq!(last["by"], "agent-c", "{last}");
+        assert!(last.get("session_token").is_none(), "{last}");
     }
 
     #[tokio::test]
