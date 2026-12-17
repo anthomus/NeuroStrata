@@ -2596,9 +2596,10 @@ mod tests {
         assert!(claim_of(&f.store, "t-1").await.ended.is_some());
     }
 
-    /// Subagents' claims move first, so a start cut short leaves the
-    /// session's own claim: the replay moves it, and the session file names
-    /// both tasks, the session's own first.
+    /// A subagent's claim moved in an earlier start, and the session's own
+    /// claim only ended afterwards (a late second end). The replayed start
+    /// moves the own claim, and the session file names both tasks, the
+    /// session's own first.
     #[tokio::test]
     async fn a_replayed_start_finishes_a_partial_handover() {
         let f = fixture().await;
@@ -2617,7 +2618,7 @@ mod tests {
         assert_eq!(did[0]["task_id"], json!("t-2-own"), "{reply}");
         let entry = session_entry(f.repo.path(), "ses-c").expect("entry");
         assert_eq!(entry["task_id"], json!("t-2-own"), "{entry}");
-        assert_eq!(entry["task_ids"].as_array().unwrap().len(), 2, "{entry}");
+        assert_eq!(entry["task_ids"], json!(["t-2-own", "t-1-sub"]), "{entry}");
     }
 
     /// A claim of another folder that the first start moved: the replay drops
