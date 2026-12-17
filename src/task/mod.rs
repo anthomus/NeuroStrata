@@ -23610,6 +23610,43 @@ exit 0
         assert_eq!(read["task"]["history_count"], 1, "{read}");
     }
 
+    /// A reply shows old entries with `session` and new ones with
+    /// `session_token`, each unchanged.
+    #[tokio::test]
+    async fn task_get_shows_old_session_and_new_session_token_entries() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        edit_task(&store, &id, |t| {
+            t["history"] = json!([
+                { "at": "2026-01-01T00:00:00Z", "by": "agent-old",
+                  "session": "ses_old", "note": "old entry" },
+                { "at": "2026-01-02T00:00:00Z", "by": "unknown",
+                  "note": "anonymous entry" },
+            ]);
+        })
+        .await;
+        update_with(
+            &store,
+            &id,
+            json!({ "note": "new entry", "session_id": "ses_new", "agent": "agent-new" }),
+        )
+        .await;
+        let read = read_task(&store, &id).await;
+        let history = read["task"]["history"].as_array().expect("history");
+        assert_eq!(history[0]["session"], "ses_old", "{read}");
+        assert!(history[0].get("session_token").is_none(), "{read}");
+        assert_eq!(history[1]["by"], "unknown", "{read}");
+        assert!(history[1].get("session").is_none(), "{read}");
+        assert!(history[1].get("session_token").is_none(), "{read}");
+        let new = history.last().unwrap();
+        assert_eq!(
+            new["session_token"],
+            crate::task::claim::opaque_session_token("ses_new"),
+            "{read}"
+        );
+        assert!(new.get("session").is_none(), "{read}");
+    }
+
     /// The holder's repeat claim renews `seen_at`, at most once per
     /// `SEEN_AT_REFRESH_SECS`, and never moves `claimed_at`.
     #[tokio::test]
