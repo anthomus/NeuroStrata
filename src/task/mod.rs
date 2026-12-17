@@ -2415,7 +2415,7 @@ async fn add_related_rulings(
 /// or a reply lost, without the daemon hearing of it.
 const RULINGS_ALREADY_DELIVERED_NOTE: &str = "Rulings in related_rulings_already_delivered were sent earlier in this session. If you can't see one in your context, read it with neurostrata_task_get on its task_id and include_history: true.";
 
-/// Leaves out of a task_get `reply` each related ruling the session's context
+/// Leaves out of a task_get or claim `reply` each related ruling the session's context
 /// already holds, names them in `related_rulings_already_delivered`
 /// (`{task_id, title, task_status, at}`; current title and task_status refreshed
 /// each time), and returns the ledger keys to record once the reply is built. A
@@ -8609,7 +8609,26 @@ pub async fn task_claim_with_delivery(
             drop(_claim_guard);
             add_task_decisions(&mut body, &store, &namespace, &id).await;
             add_related_rulings(&mut body, &store, &namespace, &id).await;
-            return encode_task_reply(body);
+            // Rulings go out once per context, as in task_get.
+            let stale_epoch = reply_scope
+                .as_ref()
+                .is_some_and(|rc| delivered.epoch(&rc.scope) != rc.epoch);
+            let _turn = delivered.reply_turn();
+            let keys = reply_scope
+                .as_ref()
+                .filter(|_| !stale_epoch)
+                .map(|rc| leave_out_delivered_rulings(&mut body, delivered, &rc.scope));
+            let reply = encode_task_reply(body);
+            if let Some((rc, keys)) = reply_scope.zip(keys) {
+                delivered.record(
+                    &rc.scope,
+                    Some(rc.epoch),
+                    rc.request.as_deref(),
+                    rc.pending,
+                    &keys,
+                );
+            }
+            return reply;
         }
         Ok(ClaimOutcome::Claimed {
             took_over_worktree,
@@ -8766,6 +8785,15 @@ pub async fn task_claim_with_delivery(
         || reply_scope
             .as_ref()
             .is_some_and(|rc| delivered.epoch(&rc.scope) != rc.epoch);
+    // Rulings go out once per context, as in task_get. A stale epoch keeps
+    // them all: the new context has none of them.
+    if !stale_epoch {
+        if let (Some(rc), Some(k)) = (reply_scope.as_ref(), keys.as_mut()) {
+            k.extend(leave_out_delivered_rulings(
+                &mut reply, delivered, &rc.scope,
+            ));
+        }
+    }
     let mut ctx = if stale_epoch {
         let mut restored = full_context_snapshot;
         // Stale epoch: nothing was delivered in the new epoch, so restore
@@ -21531,6 +21559,85 @@ exit 0
             reply.get("related_rulings_already_delivered").is_none(),
             "{reply}"
         );
+    }
+
+    /// Claim and task_get share one record of the rulings a context holds:
+    /// each leaves out what the other sent, a repeat claim too, until the
+    /// context is emptied. A subagent and a stateless call get everything.
+    #[tokio::test]
+    async fn task_claim_sends_a_related_ruling_once_per_context() {
+        use crate::context::delivered::{DeliveredLedger, EpochStart, SessionScope};
+        let store = store_with_namespace("MyProj").await;
+        let label = json!({ "labels": ["y"] });
+        let a = create_related_task(&store, "task a", label.clone()).await;
+        let b = create_related_task(&store, "task b", label.clone()).await;
+        let c = create_related_task(&store, "task c", label).await;
+        add_dated_note(&store, &a, SLOW_CI_RULING, 1).await;
+        let ledger = DeliveredLedger::default();
+        let scope = SessionScope::new("MyProj", "s1", None);
+        ledger.begin_session_epoch(&scope, EpochStart::Startup);
+        let call = |task: &str, extra: Value, get: bool| {
+            let (store, ledger) = (store.clone(), ledger.clone());
+            let mut args = json!({
+                "id": task,
+                "namespace": "MyProj",
+                "assignee": "agent",
+                "session_id": "s1",
+            });
+            args.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            async move {
+                let reply = if get {
+                    task_get_with_delivery(args, store, &ledger).await
+                } else {
+                    task_claim_with_delivery(args, store, &ledger).await
+                };
+                serde_json::from_str::<Value>(&reply).expect(&reply)
+            }
+        };
+        let held = |reply: &Value| {
+            assert!(ruling_notes(reply).is_empty(), "{reply}");
+            assert_eq!(
+                reply["related_rulings_already_delivered"][0]["task_id"],
+                json!(a),
+                "{reply}"
+            );
+            assert!(reply["related_rulings_already_delivered_note"].is_string());
+        };
+
+        // task_get first, then a fresh claim leaves the ruling out.
+        let read = call(&b, json!({}), true).await;
+        assert_eq!(ruling_notes(&read), [SLOW_CI_RULING], "{read}");
+        held(&call(&b, json!({}), false).await);
+        // A repeat claim by the holder leaves it out too.
+        held(&call(&b, json!({}), false).await);
+        // A subagent and a stateless call get it whole, and record nothing.
+        for whole in [json!({ "agent_id": "sub-1" }), json!({ "stateless": true })] {
+            let reply = call(&b, whole, false).await;
+            assert_eq!(ruling_notes(&reply), [SLOW_CI_RULING], "{reply}");
+            assert!(reply.get("related_rulings_already_delivered").is_none());
+        }
+        held(&call(&b, json!({}), false).await);
+
+        // After a compaction the claim sends it again, and records it, so a
+        // task_get in the new context leaves it out.
+        ledger.begin_session_epoch(&scope, EpochStart::Compact);
+        let again = call(&b, json!({}), false).await;
+        assert_eq!(ruling_notes(&again), [SLOW_CI_RULING], "{again}");
+        held(&call(&c, json!({}), true).await);
+
+        // A fresh claim records what it sent: another session's task_get
+        // after it leaves the ruling out.
+        let d = create_related_task(&store, "task d", json!({ "labels": ["y"] })).await;
+        ledger.begin_session_epoch(
+            &SessionScope::new("MyProj", "s2", None),
+            EpochStart::Startup,
+        );
+        let s2 = json!({ "session_id": "s2" });
+        let first = call(&d, s2.clone(), false).await;
+        assert_eq!(ruling_notes(&first), [SLOW_CI_RULING], "{first}");
+        held(&call(&c, s2, true).await);
     }
 
     async fn create_related_task(
