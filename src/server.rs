@@ -23600,17 +23600,23 @@ mod tests {
         let refusal = format!("ERROR: task {id} was replaced by {new_id}. Claim {new_id} instead.");
         assert_eq!(bounded(claim).await.unwrap(), refusal);
 
-        // A move to in progress is a claim too.
-        let moved = crate::task::handle_task_update(
-            serde_json::json!({
-                "namespace": "probe", "id": id, "status": "in_progress", "session_id": "ses_b"
-            }),
-            Arc::new(StubEmbedder),
-            store.clone(),
-        )
-        .await;
-        assert_eq!(moved, refusal);
-        assert_eq!(holder_of(&store, &id).await, None);
+        // A move to in progress is refused too, with a session or without.
+        let (_, before) = store.get("probe", &id).await.unwrap().unwrap();
+        for caller in [
+            serde_json::json!({ "session_id": "ses_b" }),
+            serde_json::json!({ "assignee": "agent-v" }),
+        ] {
+            let mut args =
+                serde_json::json!({ "namespace": "probe", "id": id, "status": "in_progress" });
+            args.as_object_mut()
+                .unwrap()
+                .extend(caller.as_object().unwrap().clone());
+            let moved =
+                crate::task::handle_task_update(args, Arc::new(StubEmbedder), store.clone()).await;
+            assert_eq!(moved, refusal, "{caller}");
+        }
+        let (_, after) = store.get("probe", &id).await.unwrap().unwrap();
+        assert_eq!(after.metadata, before.metadata);
 
         let reply = claim_as(store.clone(), new_id.clone(), "ses_b").await;
         let reply: Value = serde_json::from_str(&reply).expect("the claim succeeds");

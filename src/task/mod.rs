@@ -8048,6 +8048,15 @@ fn replaced_by(payload: &MemoryPayload, now: i64) -> Option<&str> {
         .filter(|_| gate::is_retired(&payload.metadata, now))
 }
 
+/// Why a replaced task can be neither claimed nor started.
+fn refuse_replaced(task: &Task, now: i64) -> Option<String> {
+    let new = replaced_by(&task.payload, now)?;
+    Some(format!(
+        "ERROR: task {} was replaced by {new}. Claim {new} instead.",
+        task.id
+    ))
+}
+
 /// The only place a claim is decided (task_claim, and task_update's
 /// open -> in_progress): the kernel judges the caller's relation to the holder
 /// and the claim's liveness, and this writes the result. `ctx` is the history
@@ -8070,11 +8079,8 @@ pub(crate) async fn claim_into(
     takeover: Option<Takeover<'_>>,
 ) -> Result<ClaimOutcome, String> {
     // The work goes on in the replacement; a claim here would hold history.
-    if let Some(new) = replaced_by(&task.payload, now) {
-        return Err(format!(
-            "ERROR: task {} was replaced by {new}. Claim {new} instead.",
-            task.id
-        ));
+    if let Some(refused) = refuse_replaced(task, now) {
+        return Err(refused);
     }
     let session = holder.session_id.clone();
     let real = claim::is_session(Some(&session));
@@ -9469,6 +9475,13 @@ pub async fn handle_task_update(
     let mut transition: Option<Value> = None;
     match target {
         Some(to) if to != from => {
+            // Checked here too: a move without a session, or of a row that
+            // keeps another holder's marks, does not go through `claim_into`.
+            if to == Status::InProgress {
+                if let Some(refused) = refuse_replaced(&task, read_at) {
+                    return refused;
+                }
+            }
             let caller_session = caller_session_id(arg_str(&args, "session_id"));
             let claiming =
                 to == Status::InProgress && (from == Status::Open || from == Status::Blocked);
