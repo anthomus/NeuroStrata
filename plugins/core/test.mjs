@@ -14528,7 +14528,7 @@ describe('session start, end and compaction reports', () => {
     }
   })
 
-  /** A daemon whose start replies follow `answer(nth start, reply)`. */
+  /** A daemon whose report replies follow `answer(nth, reply, kind)`. */
   async function startDaemon(answer) {
     const starts = []
     const server = http.createServer((req, res) => {
@@ -14543,13 +14543,16 @@ describe('session start, end and compaction reports', () => {
           return json(200, { jsonrpc: '2.0', id: 1, result: {} })
         const body = JSON.parse(text)
         starts.push(body)
-        answer(starts.length, (status, note) =>
-          json(status, {
-            ok: status === 200,
-            did: [],
-            skipped: null,
-            handoffs: note ? [{ task_id: 'task-h', note }] : []
-          })
+        answer(
+          starts.length,
+          (status, note) =>
+            json(status, {
+              ok: status === 200,
+              did: [],
+              skipped: null,
+              handoffs: note ? [{ task_id: 'task-h', note }] : []
+            }),
+          body.kind
         )
       })
     })
@@ -14596,20 +14599,38 @@ describe('session start, end and compaction reports', () => {
   })
 
   it('a start and the reports queued ahead of it share one wait, then say the handoff is missing', async () => {
-    const d = await startDaemon(() => {})
+    let queued = false
+    const d = await startDaemon((_, reply, kind) => {
+      if (kind === 'compact' && queued) setTimeout(() => reply(200), 2000)
+    })
     try {
-      // Leaves one report queued.
+      // Unanswered, so it stays queued; sent again it takes 2 s.
       await startHookStep('PreCompact', { session_id: 'ses-b' }, {})
+      queued = true
       const began = Date.now()
       const text = await startHookStep('SessionStart', startEvent, {})
       const took = Date.now() - began
       assert.equal(text, HANDOFF_NOT_LOADED)
       assert.ok(took >= SESSION_START_TIMEOUT_MS - 100, `took ${took} ms`)
-      // The queued report took the whole wait: the start was not sent too.
+      // A wait of its own for the start would make it 7 s.
+      assert.ok(took < SESSION_START_TIMEOUT_MS + 1500, `took ${took} ms`)
       assert.deepEqual(
         d.starts.map((s) => s.kind),
-        ['compact', 'compact']
+        ['compact', 'compact', 'start']
       )
+    } finally {
+      await d.close()
+    }
+  })
+
+  it('a start says the handoff is missing when the store stays busy', async () => {
+    const d = await startDaemon((_, reply) => reply(503))
+    try {
+      const began = Date.now()
+      const text = await startHookStep('SessionStart', startEvent, {})
+      assert.equal(text, HANDOFF_NOT_LOADED)
+      assert.ok(Date.now() - began < SESSION_START_TIMEOUT_MS + 1500)
+      assert.ok(d.starts.length > 2, `asked ${d.starts.length} times`)
     } finally {
       await d.close()
     }
@@ -14618,7 +14639,12 @@ describe('session start, end and compaction reports', () => {
   it('a start says so at once when no daemon listens', async () => {
     const d = await startDaemon(() => {})
     const { root } = d
-    d.root = await project('http://127.0.0.1:9/mcp')
+    // A port that was free a moment ago: the connection is refused.
+    const gone = http.createServer()
+    await new Promise((done) => gone.listen(0, '127.0.0.1', done))
+    const { port } = gone.address()
+    await new Promise((done) => gone.close(done))
+    d.root = await project(`http://127.0.0.1:${port}/mcp`)
     try {
       const began = Date.now()
       const text = await startHookStep('SessionStart', startEvent, {})

@@ -2100,7 +2100,7 @@ export function renderHandoffs(handoffs) {
 }
 const SESSION_HANDOFFS_OPEN = '[NeuroStrata Handoffs]';
 /** What the start frame says when the daemon gave no reply to read. */
-export const HANDOFF_NOT_LOADED = '[NeuroStrata] Your handoff could not be loaded. Read your task with `task_get`.';
+export const HANDOFF_NOT_LOADED = '[NeuroStrata] Your handoff could not be loaded. Read your task with `neurostrata_task_get`.';
 /** The handoffs a start reply named that no start frame showed, rendered,
  *  by session id: OpenCode has no start frame, and a start sent again from
  *  the pending queue is answered after its frame went out. */

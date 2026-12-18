@@ -321,7 +321,7 @@ export interface SessionEventResult {
  */
 export declare function renderHandoffs(handoffs: SessionHandoff[] | undefined): string;
 /** What the start frame says when the daemon gave no reply to read. */
-export declare const HANDOFF_NOT_LOADED = "[NeuroStrata] Your handoff could not be loaded. Read your task with `task_get`.";
+export declare const HANDOFF_NOT_LOADED = "[NeuroStrata] Your handoff could not be loaded. Read your task with `neurostrata_task_get`.";
 /** The binding of a daemon client: a hash of its endpoint and token. A
  *  planter who cannot read the token cannot forge an entry that matches. */
 export declare function sessionEventAuthBinding(endpoint: string, token: string | null): string;
