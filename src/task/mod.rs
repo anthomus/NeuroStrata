@@ -820,27 +820,20 @@ fn is_link_note(note: &str) -> bool {
             .is_some_and(|(old, new)| [old, new].iter().all(|list| list.is_empty() || ids(list)))
 }
 
-/// The latest note a person or agent wrote on a task's history: where a
-/// Breath or handoff note lands. The daemon's own notes are skipped.
+/// The latest note a person or agent wrote on a task's history, with its entry:
+/// where a Breath or handoff note lands. Entries without a note, blank notes and
+/// the daemon's own notes are skipped, so an earlier real note is still found.
+pub(crate) fn latest_task_note_entry(payload: &MemoryPayload) -> Option<(&Value, &str)> {
+    let history = payload.metadata.get("task")?.get("history")?.as_array()?;
+    history.iter().rev().find_map(|entry| {
+        let note = entry.get("note")?.as_str()?.trim();
+        (!note.is_empty() && !is_automatic_note(entry, note)).then_some((entry, note))
+    })
+}
+
 #[cfg(test)]
 pub fn latest_task_note(payload: &MemoryPayload) -> Option<String> {
-    payload
-        .metadata
-        .get("task")
-        .and_then(|t| t.get("history"))
-        .and_then(Value::as_array)
-        .and_then(|history| {
-            // Trailing history entries with no `note` field, blank notes and
-            // automatic ones are skipped so an earlier real note is still found.
-            history.iter().rev().find_map(|entry| {
-                entry
-                    .get("note")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|note| !note.is_empty() && !is_automatic_note(entry, note))
-                    .map(str::to_string)
-            })
-        })
+    latest_task_note_entry(payload).map(|(_, note)| note.to_string())
 }
 
 /// Pack Golden Rules into a byte budget: whole rules while they fit, then the
@@ -5644,6 +5637,9 @@ pub(crate) async fn clear_finished_task_from_session_file(
             if !changed {
                 return Ok(());
             }
+            // A copy an older daemon left is dropped on any write, also one that
+            // leaves the top-level claim alone.
+            active.remove("handoff_note");
             active.insert("updated_at".to_string(), json!(machine::timestamp_millis()));
             if let Ok(serialized) = serde_json::to_string_pretty(&Value::Object(active)) {
                 if let Err(err) = harness_plugins::write_atomically(&write_path, &serialized) {
@@ -6361,7 +6357,8 @@ fn leave_out_delivered(
                 let id = field(row, "id");
                 // Mode-independent identity: a short delivery holds the same
                 // memory in full mode, and a metadata change misses.
-                sent.keys.push(delivery_key(&id, &metadata_fingerprint(row)));
+                sent.keys
+                    .push(delivery_key(&id, &metadata_fingerprint(row)));
                 // The text alone is what a file touch keys a memory on, so a
                 // rule sent whole here is not sent again there. An empty
                 // snippet is no text: its key would be the same constant for
@@ -13598,6 +13595,7 @@ records via `neurostrata_supersede_memory`; never bulk-delete).
 - **Graph-First Lookup:** Before blind `grep`/`glob` or editing files, query `neurostrata_memories_for_file`, `neurostrata_related`, `neurostrata_trace_call_chain`, `neurostrata_impact_analysis`, `neurostrata_search_memory` (`mode`: `"hybrid"` (default), `include_references`: true), or `neurostrata_sparql_query` for `GOVERNS`, `DEPENDS_ON`, and AST `calls`/`imports` edges.
 - **Subagent Prompt Propagation:** Subagents start with a blank context window. Write the Graph-First rule into your session plan on init, and paste the `subagent_prompt_injection` block returned by `neurostrata_task_claim` into EVERY subagent prompt you spawn.
 - **Task Brief Again:** Need a claimed task's brief again (a new subagent, or after a compaction)? Call `neurostrata_task_list` with `status: "in_progress"`, `query: "<task id>"` and `include_prompt_injection: true`; without `query` you get every active task's brief.
+- **No Handoff Shown:** If no handoff is shown at session start or after a compaction, call `neurostrata_task_get` with your active task's `id` and `namespace` and read its latest notes. If none of them is an agent's note, call it again with `include_history: true`.
 - **Zero-Touch Harness Plugin Auto-Install & Hooks:** On init (`neurostrata_bootstrap`, `neurostrata_task_setup`, and `neurostrata_get_snapshot`), NeuroStrata automatically detects the active CLI/terminal agent harness (`opencode`, `openclaw`, `claude`, `hermes`, `codex`, `github-cli`), installs/wires the zero-dependency plugin under `.NeuroStrata/plugins/<harness>/`, and self-heals both `.git/hooks/pre-push` and `.git/hooks/pre-commit`.
 
 ## 5. Task vs procedure (do not confuse)
@@ -27601,6 +27599,71 @@ exit 0
         );
     }
 
+    /// The template, this repository's AGENTS.md and the skill tell an agent the
+    /// same thing to do when no handoff reached it.
+    #[test]
+    fn the_no_handoff_line_is_in_every_copy_of_the_instructions() {
+        fn line(text: &str) -> Option<&str> {
+            text.lines()
+                .find(|l| l.starts_with("- **No Handoff Shown:**"))
+        }
+        let template = agents_template("MyProj");
+        let expected = line(&template).expect("in the template");
+        for word in [
+            "`neurostrata_task_get`",
+            "`id`",
+            "`namespace`",
+            "`include_history: true`",
+        ] {
+            assert!(expected.contains(word), "{word}: {expected}");
+        }
+        assert_eq!(line(include_str!("../../AGENTS.md")), Some(expected));
+        let skill = include_str!("../../.agents/skills/neurostrata/SKILL.md");
+        assert_eq!(line(skill), Some(expected));
+    }
+
+    /// Finishing a task the top level does not name still rewrites the file,
+    /// and that write drops a handoff an older daemon copied into it.
+    #[tokio::test]
+    async fn finishing_a_task_drops_an_old_handoff_note() {
+        let store = store_with_namespace("MyProj").await;
+        let top = create_task(&store, "MyProj", "the top task", 2).await;
+        let other = create_task(&store, "MyProj", "another task", 2).await;
+        let root = git_checkout();
+        let session_path = test_session_path(root.path());
+        std::fs::create_dir_all(session_path.parent().unwrap()).unwrap();
+        let entry = |id: &str| {
+            json!({ "task_id": id, "status": "in_progress",
+                "updated_at": 1_767_225_600_i64, "task_ids": [id] })
+        };
+        std::fs::write(
+            &session_path,
+            json!({
+                "namespace": "MyProj",
+                "task_id": top,
+                "session_id": "ses_a",
+                "handoff_note": "another session's note",
+                "updated_at": "2026-01-01T00:00:00Z",
+                "sessions": { "ses_a": entry(&top), "ses_b": entry(&other) }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        clear_finished_task_from_session_file(
+            &store,
+            "MyProj",
+            &other,
+            &[root.path().to_path_buf()],
+        )
+        .await;
+
+        let file = stored_session(root.path());
+        assert!(file["sessions"].get("ses_b").is_none(), "{file}");
+        assert_eq!(file["task_id"], json!(top), "{file}");
+        assert!(file.get("handoff_note").is_none(), "{file}");
+    }
+
     /// A same-session reclaim that lands between the cleanup's row read and
     /// its write keeps its claim: the stamps carry millisecond resolution,
     /// so a reclaim inside the same second still reads as newer than the
@@ -37623,7 +37686,13 @@ exit 0
         let scope = SessionScope::new("probe", "s1", None);
         ledger.begin_session_epoch(&scope, EpochStart::Startup);
         let keys = leave_out_delivered(&mut first, false, &ledger, &scope);
-        ledger.record(&scope, Some(ledger.epoch(&scope)), Some("r1"), false, &keys.keys);
+        ledger.record(
+            &scope,
+            Some(ledger.epoch(&scope)),
+            Some("r1"),
+            false,
+            &keys.keys,
+        );
 
         // The decorated shown rules must be recognized as held (key matches).
         let (second, _) = build_task_graph_context_with_delivery(
@@ -37720,7 +37789,13 @@ exit 0
                 assert!(prompt.contains(&whole), "call {call}: no {whole}");
             }
             let keys = leave_out_delivered(&mut ctx, false, &ledger, &scope);
-            ledger.record(&scope, Some(ledger.epoch(&scope)), Some("r1"), false, &keys.keys);
+            ledger.record(
+                &scope,
+                Some(ledger.epoch(&scope)),
+                Some("r1"),
+                false,
+                &keys.keys,
+            );
         }
         assert_eq!(sent, 22, "the second call sends the deferred rules");
     }
@@ -38165,7 +38240,13 @@ exit 0
         let scope = SessionScope::new("probe", "s1", None);
         ledger.begin_session_epoch(&scope, EpochStart::Startup);
         let keys = leave_out_delivered(&mut first, false, &ledger, &scope);
-        ledger.record(&scope, Some(ledger.epoch(&scope)), Some("r1"), false, &keys.keys);
+        ledger.record(
+            &scope,
+            Some(ledger.epoch(&scope)),
+            Some("r1"),
+            false,
+            &keys.keys,
+        );
 
         // Full-mode second call: builder must not re-emit held rules, and
         // leave_out_delivered must not surface them either.

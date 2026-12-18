@@ -1349,75 +1349,114 @@ async fn hand_over_session(
     (moved, elsewhere)
 }
 
-/// The latest handoff note on a task: `{task_id, title, at, reason, note}`.
-pub(crate) fn latest_handoff(row: &SearchResult) -> Option<Value> {
-    let entry = handoff_entry(row.payload.metadata.get("task")?)?;
-    let note = entry.get("note").and_then(Value::as_str)?;
-    let reason = note
-        .strip_prefix("handoff (")
-        .and_then(|rest| rest.split(", ").next())
-        .unwrap_or("");
-    Some(json!({
+/// A handoff as a starting session is shown it.
+fn shown_handoff(row: &SearchResult, entry: &Value, reason: &str, note: &str) -> Value {
+    json!({
         "task_id": row.id,
         "title": row.payload.content,
         "at": entry.get("at").cloned().unwrap_or(Value::Null),
         "reason": reason,
         "note": note,
-    }))
+    })
 }
 
-/// The handoffs a session starting in `folder` should see: its own claimed
-/// tasks' (including one it inherited by handover), and those of in-progress
-/// tasks in the folder whose claim ended recently. Never a task another
-/// session holds, never a folder's ended claim older than
-/// [`HANDOFF_DISCLOSE_MAX_AGE_SECS`] (P2-7), and never the caller's own
-/// ended claim as a folder handoff — that is its active task, not a
-/// disclosure (P3-16). The claim's folder comes from the one derivation,
-/// `scope_of` (P3-11); a live claim with no folder recorded is the
-/// session's own everywhere, an ended one only counts in its folder. At
-/// most [`HANDOFF_MAX_ITEMS`] entries (P3-17).
+/// A task's latest automatic handoff, for showing: the [`LAST_HANDOFF`] field
+/// when it holds text, else the newest one in the history. [`handoff_entry`]
+/// reads the field as stored, because it decides what replaces it.
+pub(crate) fn latest_handoff(row: &SearchResult) -> Option<Value> {
+    let task = row.payload.metadata.get("task")?;
+    let text = |e: &Value| e.get("note").and_then(Value::as_str).map(str::to_string);
+    let entry = task
+        .get(LAST_HANDOFF)
+        .filter(|e| text(e).is_some_and(|n| !n.trim().is_empty()))
+        .or_else(|| {
+            let history = task.get("history")?.as_array()?;
+            let automatic = |e: &&Value| text(e).is_some_and(|n| n.starts_with("handoff ("));
+            history.iter().rev().find(automatic)
+        })?;
+    let note = text(entry)?;
+    let reason = note
+        .strip_prefix("handoff (")
+        .and_then(|rest| rest.split(", ").next())
+        .unwrap_or("");
+    Some(shown_handoff(row, entry, reason, &note))
+}
+
+/// The latest note an agent or person wrote on a task, as a handoff.
+fn latest_agent_handoff(row: &SearchResult) -> Option<Value> {
+    let (entry, note) = super::latest_task_note_entry(&row.payload)?;
+    Some(shown_handoff(row, entry, "note", note))
+}
+
+/// Orders handoffs by their own time. One without a readable time comes
+/// first; of two at the same time, the lower task id comes last.
+fn handoff_order(handoff: &Value) -> (Option<i64>, std::cmp::Reverse<String>) {
+    let text = |key: &str| handoff.get(key).and_then(Value::as_str);
+    (
+        text("at").and_then(stamp_epoch),
+        std::cmp::Reverse(text("task_id").unwrap_or_default().to_string()),
+    )
+}
+
+/// The handoffs a session starting in `folder` should see.
+///
+/// A session that holds tasks (one it inherited by handover included, whatever
+/// folder it was claimed from) sees one handoff at most, and only its own: the
+/// newest note an agent wrote on them, else the newest automatic handoff. An
+/// automatic one never hides an agent's, since every `/clear` writes one.
+///
+/// A session that holds none sees the automatic handoffs of in-progress tasks
+/// in the folder whose claim ended recently: never a task another session
+/// holds, never a claim that ended longer than
+/// [`HANDOFF_DISCLOSE_MAX_AGE_SECS`] ago (P2-7), never its own ended claim,
+/// which is its active task, not a disclosure (P3-16), and at most
+/// [`HANDOFF_MAX_ITEMS`] entries (P3-17). The claim's folder comes from the
+/// one derivation, `scope_of` (P3-11).
 pub(crate) fn handoffs_for(
     rows: &[SearchResult],
     session: &str,
     folder: &str,
     now: i64,
 ) -> Vec<Value> {
-    let mut out = Vec::new();
-    for row in rows {
-        if !claim::in_progress(row) {
-            continue;
-        }
-        let Some(value) = row.payload.metadata.get("task") else {
-            continue;
+    let claimed: Vec<(&SearchResult, &Value, claim::Claim)> = rows
+        .iter()
+        .filter(|row| claim::in_progress(row))
+        .filter_map(|row| {
+            let task = row.payload.metadata.get("task")?;
+            Some((row, task, claim::read_claim(task)?))
+        })
+        .collect();
+    let held: Vec<&SearchResult> = claimed
+        .iter()
+        .filter(|(_, _, c)| c.ended.is_none() && c.holder.session_id == session)
+        .map(|(row, _, _)| *row)
+        .collect();
+    if !held.is_empty() {
+        let newest = |read: fn(&SearchResult) -> Option<Value>| {
+            held.iter()
+                .filter_map(|row| read(row))
+                .max_by_key(handoff_order)
         };
-        let Some(c) = claim::read_claim(value) else {
-            continue;
-        };
-        let worktree = claim::scope_of(Some(value)).1.filter(|w| !w.is_empty());
-        let in_folder = worktree
-            .as_ref()
-            .is_some_and(|w| crate::paths::same_location(w, folder));
-        let own = c.ended.is_none()
-            && c.holder.session_id == session
-            && (worktree.is_none() || in_folder);
-        let ended_here = c.ended.is_some()
-            && c.holder.session_id != session
-            && in_folder
-            && c.ended
-                .as_ref()
-                .and_then(|e| gate::age_of_timestamp(&e.at, now))
-                .is_some_and(|age| (0..=HANDOFF_DISCLOSE_MAX_AGE_SECS).contains(&age));
-        if !(own || ended_here) {
-            continue;
-        }
-        if let Some(h) = latest_handoff(row) {
-            out.push(h);
-            if out.len() >= HANDOFF_MAX_ITEMS {
-                break;
-            }
-        }
+        return newest(latest_agent_handoff)
+            .or_else(|| newest(latest_handoff))
+            .into_iter()
+            .collect();
     }
-    out
+    claimed
+        .iter()
+        .filter(|(_, task, c)| {
+            c.holder.session_id != session
+                && claim::scope_of(Some(*task))
+                    .1
+                    .is_some_and(|w| !w.is_empty() && crate::paths::same_location(&w, folder))
+                && c.ended
+                    .as_ref()
+                    .and_then(|e| gate::age_of_timestamp(&e.at, now))
+                    .is_some_and(|age| (0..=HANDOFF_DISCLOSE_MAX_AGE_SECS).contains(&age))
+        })
+        .filter_map(|(row, _, _)| latest_handoff(row))
+        .take(HANDOFF_MAX_ITEMS)
+        .collect()
 }
 
 #[cfg(test)]
@@ -2310,12 +2349,12 @@ mod tests {
         let handoffs = reply["handoffs"].as_array().expect("handoffs");
         assert_eq!(handoffs.len(), 1, "{reply}");
         assert_eq!(handoffs[0]["task_id"], json!("t-1"), "{reply}");
-        assert!(
-            handoffs[0]["note"]
-                .as_str()
-                .is_some_and(|n| n.starts_with("handoff (end, ")),
-            "{reply}"
+        assert_eq!(
+            handoffs[0]["note"],
+            json!("Next: run the parser tests"),
+            "the agent's note, not the automatic one the end wrote: {reply}"
         );
+        assert_eq!(handoffs[0]["reason"], json!("note"), "{reply}");
         let path = f
             .repo
             .path()
@@ -4902,7 +4941,6 @@ mod tests {
             Some(NOW - HANDOFF_DISCLOSE_MAX_AGE_SECS - 1),
             NOW,
         );
-        let own_elsewhere = handoff_row("t-own-x", "ses-new", Some("/repo/two"), None, NOW);
         let own_ended = handoff_row(
             "t-own-ended",
             "ses-new",
@@ -4910,17 +4948,137 @@ mod tests {
             Some(NOW - 10),
             NOW,
         );
-        let rows = vec![recent, old, own_elsewhere, own_ended];
+        let rows = vec![recent, old, own_ended];
         let shown = handoffs_for(&rows, "ses-new", "/repo/one", NOW);
         let ids: Vec<&str> = shown.iter().filter_map(|h| h["task_id"].as_str()).collect();
         assert_eq!(ids, vec!["t-recent"], "{shown:?}");
 
-        let many: Vec<SearchResult> = (0..HANDOFF_MAX_ITEMS + 5)
-            .map(|i| handoff_row(&format!("t-{i}"), "ses-new", Some("/repo/one"), None, NOW))
-            .collect();
+        let many = |session: &str, ended: Option<i64>| -> Vec<SearchResult> {
+            (0..HANDOFF_MAX_ITEMS + 5)
+                .map(|i| handoff_row(&format!("t-{i:02}"), session, Some("/repo/one"), ended, NOW))
+                .collect()
+        };
+        let ended = many("ses-a", Some(NOW - 10));
         assert_eq!(
-            handoffs_for(&many, "ses-new", "/repo/one", NOW).len(),
+            handoffs_for(&ended, "ses-new", "/repo/one", NOW).len(),
             HANDOFF_MAX_ITEMS
         );
+        // Held tasks show one handoff, however many there are.
+        let held = handoffs_for(&many("ses-new", None), "ses-new", "/repo/one", NOW);
+        assert_eq!(held.len(), 1, "{held:?}");
+        assert_eq!(held[0]["task_id"], json!("t-00"), "a tie goes by id");
+    }
+
+    /// Adds a note an agent wrote at `at` before the row's other entries.
+    fn with_agent_note(mut row: SearchResult, note: &str, at: i64) -> SearchResult {
+        let entry = json!({ "from": "in_progress", "to": "in_progress", "by": "claude",
+            "session": "ses-new", "at": utc(at), "note": note });
+        task_obj_mut(&mut row.payload)
+            .get_mut("history")
+            .and_then(Value::as_array_mut)
+            .unwrap()
+            .insert(0, entry);
+        row
+    }
+
+    fn held_row(id: &str) -> SearchResult {
+        handoff_row(id, "ses-new", Some("/repo/one"), None, NOW)
+    }
+
+    /// An automatic handoff is written at every `/clear` and compaction, so it
+    /// is nearly always the newer one; the agent's note is still what it shows.
+    #[test]
+    fn a_held_task_shows_its_agent_note_over_a_newer_automatic_one() {
+        let note = "HANDOFF: first line\nsecond line, whole";
+        let mut row = with_agent_note(held_row("t-1"), note, NOW - 500);
+        task_obj_mut(&mut row.payload).insert(
+            LAST_HANDOFF.into(),
+            json!({ "at": utc(NOW), "session": "ses-new",
+                "note": format!("handoff (clear, {}): status in_progress.", utc(NOW)) }),
+        );
+        assert_eq!(
+            handoffs_for(&[row], "ses-new", "/repo/one", NOW),
+            vec![json!({ "task_id": "t-1", "title": "title of t-1",
+                "at": utc(NOW - 500), "reason": "note", "note": note })]
+        );
+    }
+
+    #[test]
+    fn a_held_task_without_an_agent_note_shows_its_automatic_handoff() {
+        for stored in [
+            None,
+            Some(json!({})),
+            Some(json!({"note": 5})),
+            Some(json!({"note": " "})),
+        ] {
+            let mut row = held_row("t-1");
+            if let Some(stored) = stored.clone() {
+                task_obj_mut(&mut row.payload).insert(LAST_HANDOFF.into(), stored);
+            }
+            let shown = handoffs_for(&[row], "ses-new", "/repo/one", NOW);
+            assert_eq!(shown.len(), 1, "{stored:?}");
+            assert_eq!(shown[0]["reason"], json!("end"), "{stored:?}");
+        }
+    }
+
+    /// Its own task decides, not whether that task has a handoff: a session
+    /// with work of its own is never shown another's.
+    #[test]
+    fn a_held_task_without_any_note_shows_nothing_beside_ended_tasks() {
+        let mut rows: Vec<SearchResult> = (0..HANDOFF_MAX_ITEMS)
+            .map(|i| {
+                let id = format!("t-{i:02}");
+                handoff_row(&id, "ses-a", Some("/repo/one"), Some(NOW - 60), NOW)
+            })
+            .collect();
+        let mut own = held_row("t-own");
+        task_obj_mut(&mut own.payload).insert("history".into(), json!([]));
+        rows.push(own);
+        assert!(handoffs_for(&rows, "ses-new", "/repo/one", NOW).is_empty());
+        assert_eq!(
+            handoffs_for(&rows, "ses-other", "/repo/one", NOW).len(),
+            HANDOFF_MAX_ITEMS,
+            "a session without a task still sees the folder's"
+        );
+
+        // With a note of its own it sees that one, wherever the row comes.
+        let own = with_agent_note(rows.pop().unwrap(), "Next: mine", NOW - 900);
+        rows.push(own.clone());
+        for rows in [rows.clone(), rows.into_iter().rev().collect()] {
+            let shown = handoffs_for(&rows, "ses-new", "/repo/one", NOW);
+            assert_eq!(shown.len(), 1, "{shown:?}");
+            assert_eq!(shown[0]["note"], json!("Next: mine"));
+        }
+    }
+
+    #[test]
+    fn several_held_tasks_show_one_handoff() {
+        let parent = with_agent_note(held_row("t-parent"), "the older note", NOW - 900);
+        let child = with_agent_note(held_row("t-child"), "the newer note", NOW - 300);
+        for rows in [[parent.clone(), child.clone()], [child, parent]] {
+            let shown = handoffs_for(&rows, "ses-new", "/repo/one", NOW);
+            assert_eq!(shown.len(), 1, "{shown:?}");
+            assert_eq!(shown[0]["note"], json!("the newer note"));
+        }
+        // The parent's automatic handoff (NOW - 5) is newer than the child's note.
+        let child = with_agent_note(held_row("t-child"), "only the child's", NOW - 300);
+        let shown = handoffs_for(&[held_row("t-parent"), child], "ses-new", "/repo/one", NOW);
+        assert_eq!(shown[0]["note"], json!("only the child's"), "{shown:?}");
+        // A note without a readable time gives way to one that has it.
+        let mut undated = with_agent_note(held_row("t-a"), "undated", NOW);
+        task_obj_mut(&mut undated.payload)["history"][0]["at"] = json!("soon");
+        let dated = with_agent_note(held_row("t-b"), "dated", NOW - 900);
+        let shown = handoffs_for(&[dated, undated], "ses-new", "/repo/one", NOW);
+        assert_eq!(shown[0]["note"], json!("dated"), "{shown:?}");
+    }
+
+    /// The folder limits only other sessions' handoffs.
+    #[test]
+    fn a_task_held_from_another_folder_is_still_the_sessions_own() {
+        let own = handoff_row("t-own", "ses-new", Some("/repo/two"), None, NOW);
+        let ended = handoff_row("t-a", "ses-a", Some("/repo/one"), Some(NOW - 10), NOW);
+        let shown = handoffs_for(&[ended, own], "ses-new", "/repo/one", NOW);
+        assert_eq!(shown.len(), 1, "{shown:?}");
+        assert_eq!(shown[0]["task_id"], json!("t-own"));
     }
 }

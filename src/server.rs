@@ -34404,6 +34404,27 @@ mod context_plan_tests {
         assert_eq!(handoffs[0]["title"], serde_json::json!("title task-a"));
     }
 
+    /// The snapshot and the start reply read the same handoff: the note the
+    /// session's agent wrote, and nothing of the folder's other tasks.
+    #[tokio::test]
+    async fn snapshot_shows_the_sessions_own_agent_note() {
+        let (_tmp, root) = handoff_root();
+        let ended = "handoff (end, 2026-12-08T10:00:00Z): status in_progress.";
+        let tasks = [
+            ("task-a", "ses-a", true, ended),
+            ("task-b", "ses-b", false, "Next: run the parser tests"),
+        ];
+        let store = handoff_snapshot_store(&root, &tasks).await;
+        let handoffs = snapshot_handoffs(&store, &root, "ses-b").await;
+        assert_eq!(handoffs.len(), 1, "{handoffs:?}");
+        assert_eq!(handoffs[0]["task_id"], serde_json::json!("task-b"));
+        assert_eq!(handoffs[0]["reason"], serde_json::json!("note"));
+        assert_eq!(
+            handoffs[0]["note"],
+            serde_json::json!("Next: run the parser tests")
+        );
+    }
+
     #[tokio::test]
     async fn snapshot_hides_handoffs_of_tasks_another_live_session_holds() {
         let (_tmp, root) = handoff_root();

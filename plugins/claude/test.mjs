@@ -1498,10 +1498,10 @@ import { spawn as spawnAsync } from 'node:child_process'
 
 /** Runs the hook runner without blocking this process's event loop, so a
  *  daemon stand-in in this process can answer it. */
-function runHookAsync(event, cwd, env) {
+function runHookAsync(event, cwd, env, runner = RUNNER) {
   return new Promise((done) => {
     const started = Date.now()
-    const child = spawnAsync(process.execPath, [RUNNER], { cwd, env })
+    const child = spawnAsync(process.execPath, [runner], { cwd, env })
     let stdout = ''
     let stderr = ''
     child.stdout.on('data', (c) => (stdout += c))
@@ -1631,6 +1631,58 @@ test('the working-set session start frame lists them too', async () => {
     const context = JSON.parse(run.stdout).hookSpecificOutput.additionalContext
     assert.match(context, /\[NeuroStrata Handoffs\]/)
     assert.match(context, /neurostrata-t1 \(Parser\): handoff \(clear, /)
+  } finally {
+    daemon.close()
+    rmSync(base, { recursive: true, force: true })
+  }
+})
+
+// The daemon sends the note the session's agent wrote. Each harness's own
+// runner is started here, since each puts the text in its reply itself.
+test("every runner shows the agent's note at session start, whole", async () => {
+  const note = 'HANDOFF: parser done.\nNext: run the parser tests'
+  const daemon = await lifecycleStandIn({
+    ok: true,
+    did: [],
+    skipped: null,
+    handoffs: [
+      { task_id: 'neurostrata-t1', title: 'Parser', reason: 'note', note }
+    ]
+  })
+  const { base, repo } = lifecycleRepo(daemon.endpoint)
+  try {
+    for (const [harness, source] of [
+      ['claude', 'startup'],
+      ['claude', 'clear'],
+      ['claude', 'compact'],
+      ['codex', 'startup'],
+      ['github-cli', 'startup']
+    ]) {
+      const run = await runHookAsync(
+        {
+          hook_event_name: 'SessionStart',
+          session_id: `ses-${harness}-${source}`,
+          source,
+          cwd: repo
+        },
+        repo,
+        runnerEnv({
+          CLAUDE_PROJECT_DIR: repo,
+          ...(harness === 'github-cli'
+            ? { NEUROSTRATA_HOOK_EVENT: 'sessionStart' }
+            : {})
+        }),
+        fileURLToPath(new URL(`../${harness}/cli-hook.mjs`, import.meta.url))
+      )
+      assert.equal(run.status, 0, `${harness} ${source}: ${run.stderr}`)
+      const reply = JSON.parse(run.stdout)
+      const context =
+        reply.hookSpecificOutput?.additionalContext ?? reply.additionalContext
+      assert.ok(
+        context?.includes(`- neurostrata-t1 (Parser): ${note}`),
+        `${harness} ${source}: ${run.stdout}`
+      )
+    }
   } finally {
     daemon.close()
     rmSync(base, { recursive: true, force: true })
