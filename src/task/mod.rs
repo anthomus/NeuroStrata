@@ -8918,21 +8918,21 @@ pub async fn task_claim_with_delivery(
 /// The name a task tool's caller goes by: in the history entry it adds and,
 /// when the call claims the task (`claiming`), as the assignee the claim
 /// stores. That is the assignee the call names; else the stored one when it is
-/// the caller's, or was set ahead for whoever claims; else the session of a
-/// caller that claims or held the task; else `unknown`.
+/// the caller's, or was set ahead for whoever claims; else the caller's public
+/// session token, never the raw id; `unknown` for a call without a session.
 fn caller_name(task: &Task, session: Option<&str>, named: Option<&str>, claiming: bool) -> String {
     let holder = claim::assignee_holder(task.payload.metadata.get("task"));
     let own = session.is_some() && holder.as_deref() == session;
     let stored = task
         .claim_fields()
         .assignee
-        .filter(|a| !claim::is_blank(Some(a)))
         .filter(|_| own || (claiming && holder.is_none()));
     named
-        .or(stored)
-        .or(session.filter(|_| own || claiming))
-        .unwrap_or("unknown")
-        .to_string()
+        .filter(|a| !claim::is_blank(Some(a)))
+        .or(stored.filter(|a| !claim::is_blank(Some(a))))
+        .map(str::to_string)
+        .or_else(|| session.map(claim::opaque_session_token))
+        .unwrap_or_else(|| "unknown".to_string())
 }
 
 pub async fn handle_task_update(
@@ -9330,7 +9330,8 @@ pub async fn handle_task_update(
         if let Some(p) = priority {
             obj.insert("priority".to_string(), json!(p));
         }
-        if let Some(a) = &assignee {
+        // A new claim stored its assignee already.
+        if let Some(a) = assignee.as_ref().filter(|_| !new_claim) {
             claim::set_assignee(obj, a);
         }
         if !add_labels.is_empty() {
@@ -9361,9 +9362,6 @@ pub async fn handle_task_update(
     let effective_session = task
         .claim_fields()
         .session_id
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    let caller_session = arg_str(&args, "session_id")
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
     let caller_matches_holder = matches!(
@@ -9432,7 +9430,7 @@ pub async fn handle_task_update(
     let event_id = arg_str(&args, "event_id")
         .unwrap_or(&format!("update-{}", id))
         .to_string();
-    let session_for_receipt = arg_str(&args, "session_id").unwrap_or_default().to_string();
+    let session_for_receipt = caller_session.clone().unwrap_or_default();
     {
         let mut r = TASK_RECEIPTS.lock().unwrap_or_else(|e| e.into_inner());
         let binding =
@@ -22415,7 +22413,11 @@ exit 0
         let entry = note(json!({ "session_id": "ses_b", "note": "another session's note" })).await;
         assert_eq!(entry["note"], "another session's note", "{entry}");
         assert_eq!(entry["session"], "ses_b", "{entry}");
-        assert_eq!(entry["by"], "unknown", "{entry}");
+        assert_eq!(
+            entry["by"],
+            json!(claim::opaque_session_token("ses_b")),
+            "{entry}"
+        );
 
         let entry = note(json!({ "note": "no session" })).await;
         assert_eq!(entry["note"], "no session", "{entry}");
@@ -22446,6 +22448,7 @@ exit 0
     #[tokio::test]
     async fn every_task_update_entry_names_the_caller() {
         let store = store_with_namespace("MyProj").await;
+        let token = |session: &str| json!(claim::opaque_session_token(session));
         let ok =
             |what: &str, reply: String| assert!(!reply.starts_with("ERROR"), "{what}: {reply}");
 
@@ -22470,7 +22473,7 @@ exit 0
         let entry = newest_entries(&store, &free, 1).await.remove(0);
         assert_eq!(
             (&entry["session"], &entry["by"]),
-            (&json!("ses_b"), &json!("unknown")),
+            (&json!("ses_b"), &token("ses_b")),
             "{entry}"
         );
 
@@ -22482,6 +22485,26 @@ exit 0
             assert_eq!(entry["by"], "agent-z", "{entry}");
         }
 
+        // A session that released the task is still named as itself, and a
+        // blank assignee on a claim counts as none.
+        let freed = create_task(&store, "MyProj", "freed", 2).await;
+        claim_as(&store, &freed, "ses_n").await;
+        let release = json!({ "session_id": "ses_n", "status": "open", "note": "pausing" });
+        ok("release", update_with(&store, &freed, release).await);
+        let note = json!({ "session_id": "ses_n", "note": "tests still red" });
+        ok(
+            "note after release",
+            update_with(&store, &freed, note).await,
+        );
+        let entry = newest_entries(&store, &freed, 1).await.remove(0);
+        assert_eq!(entry["by"], token("ses_n"), "{entry}");
+        let claim = json!({ "session_id": "ses_o", "status": "in_progress", "assignee": " " });
+        ok("blank assignee", update_with(&store, &freed, claim).await);
+        assert_eq!(
+            stored_task(&store, &freed).await["assignee"],
+            token("ses_o")
+        );
+
         // Claiming an open, unassigned task through task_update: the caller.
         let open = create_task(&store, "MyProj", "open", 2).await;
         let claim = json!({ "session_id": "ses_c", "status": "in_progress", "note": "go" });
@@ -22490,7 +22513,7 @@ exit 0
         assert_eq!(entry["to"], "in_progress", "{entry}");
         assert_eq!(
             (&entry["session"], &entry["by"]),
-            (&json!("ses_c"), &json!("ses_c")),
+            (&json!("ses_c"), &token("ses_c")),
             "{entry}"
         );
 
@@ -22524,14 +22547,17 @@ exit 0
         for entry in hops {
             assert_eq!(
                 (&entry["session"], &entry["by"]),
-                (&json!("ses_e"), &json!("ses_e")),
+                (&json!("ses_e"), &token("ses_e")),
                 "{entry}"
             );
         }
 
         // The claim stored the resuming session's name, so its next note
         // carries it too.
-        assert_eq!(stored_task(&store, &blocked).await["assignee"], "ses_e");
+        assert_eq!(
+            stored_task(&store, &blocked).await["assignee"],
+            token("ses_e")
+        );
         let note = json!({ "session_id": "ses_e", "note": "progress" });
         ok(
             "note after resume",
@@ -22540,7 +22566,7 @@ exit 0
         let entry = newest_entries(&store, &blocked, 1).await.remove(0);
         assert_eq!(
             (&entry["session"], &entry["by"]),
-            (&json!("ses_e"), &json!("ses_e")),
+            (&json!("ses_e"), &token("ses_e")),
             "{entry}"
         );
 
@@ -22577,7 +22603,7 @@ exit 0
         assert_eq!(stored_task(&store, &left).await["assignee"], "agent-ses_k");
         let resume = json!({ "session_id": "ses_l", "status": "in_progress", "note": "mine" });
         ok("resume left", update_with(&store, &left, resume).await);
-        assert_eq!(stored_task(&store, &left).await["assignee"], "ses_l");
+        assert_eq!(stored_task(&store, &left).await["assignee"], token("ses_l"));
 
         // The done entry and the finisher's later note name the finisher. A
         // new session that reopens and claims the task is named as itself,
@@ -22608,7 +22634,7 @@ exit 0
         let entry = newest_entries(&store, &done, 1).await.remove(0);
         assert_eq!(
             (&entry["session"], &entry["by"]),
-            (&json!("ses_h"), &json!("ses_h")),
+            (&json!("ses_h"), &token("ses_h")),
             "{entry}"
         );
 
@@ -22619,7 +22645,7 @@ exit 0
         for entry in newest_entries(&store, &done, 2).await {
             assert_eq!(
                 (&entry["session"], &entry["by"]),
-                (&json!("ses_h"), &json!("ses_h")),
+                (&json!("ses_h"), &token("ses_h")),
                 "{entry}"
             );
         }
@@ -22650,7 +22676,7 @@ exit 0
         let entry = newest_entries(&store, &taken, 1).await.remove(0);
         assert_eq!(
             (&entry["session"], &entry["by"]),
-            (&json!("ses_j"), &json!("unknown")),
+            (&json!("ses_j"), &token("ses_j")),
             "{entry}"
         );
 
