@@ -3627,11 +3627,11 @@ fn seed_expand_next_hops(namespace: &str, seeds: &[String], edges: &[Value]) -> 
 /// `claim_lock(parent_moves_key(namespace))` right after its task's
 /// `claim_lock`, before it reads the task, and releases it before any of the
 /// rest. A task supersede (`handle_supersede_memory`) embeds first, then
-/// takes only the parent-moves lock, never a task's `claim_lock`, so the two
-/// cannot wait on each other. A create with a parent also embeds first, then
-/// takes only the parent-moves lock, from the parent's read through the
-/// save; it takes its new task's `claim_lock` only after releasing it. No
-/// embed runs under the parent-moves lock. A holder never
+/// takes the old task's `claim_lock` and the parent-moves lock in that same
+/// order, and holds both through the retirement. A create with a parent also
+/// embeds first, then takes only the parent-moves lock, from the parent's read
+/// through the save; it takes its new task's `claim_lock` only after releasing
+/// it. No embed runs under the parent-moves lock. A holder never
 /// takes a second task's `claim_lock`, and [`refresh_active_session_file`] /
 /// [`clear_finished_task_from_session_file`] never take one at all: they run
 /// under a claim-holder's guard (or a snapshot) and only reach for the session
@@ -8039,6 +8039,15 @@ pub(crate) struct Takeover<'a> {
     pub holder: Option<&'a str>,
 }
 
+/// The task that replaced this one, as its row names it.
+fn replaced_by(payload: &MemoryPayload, now: i64) -> Option<&str> {
+    payload
+        .metadata
+        .get("superseded_by")
+        .and_then(Value::as_str)
+        .filter(|_| gate::is_retired(&payload.metadata, now))
+}
+
 /// The only place a claim is decided (task_claim, and task_update's
 /// open -> in_progress): the kernel judges the caller's relation to the holder
 /// and the claim's liveness, and this writes the result. `ctx` is the history
@@ -8060,6 +8069,13 @@ pub(crate) async fn claim_into(
     now: i64,
     takeover: Option<Takeover<'_>>,
 ) -> Result<ClaimOutcome, String> {
+    // The work goes on in the replacement; a claim here would hold history.
+    if let Some(new) = replaced_by(&task.payload, now) {
+        return Err(format!(
+            "ERROR: task {} was replaced by {new}. Claim {new} instead.",
+            task.id
+        ));
+    }
     let session = holder.session_id.clone();
     let real = claim::is_session(Some(&session));
     // A caller without a session keeps main's path, which has no takeover.
@@ -9339,15 +9355,9 @@ pub async fn handle_task_update(
     let id = task.id.clone();
     // Saving a replaced row would bring it back: the save writes this copy
     // over the retirement. The work goes on in the replacement.
-    if wanted_parent.is_some()
-        && gate::is_retired(&task.payload.metadata, chrono::Utc::now().timestamp())
-    {
-        return match task
-            .payload
-            .metadata
-            .get("superseded_by")
-            .and_then(Value::as_str)
-        {
+    let read_at = chrono::Utc::now().timestamp();
+    if wanted_parent.is_some() && gate::is_retired(&task.payload.metadata, read_at) {
+        return match replaced_by(&task.payload, read_at) {
             Some(new) => format!("ERROR: task {id} was replaced by {new}. Update {new} instead."),
             None => format!("ERROR: task {id} is retired, so its parent cannot change."),
         };

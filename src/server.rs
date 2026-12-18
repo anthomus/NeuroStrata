@@ -12471,18 +12471,22 @@ async fn handle_supersede_memory(
     {
         return refusal;
     }
-    // A task's replacement copies its parent, and the old row is retired in
-    // favor of it. A parent move in between could make a loop once the old
-    // id maps to the new one, so a task supersede waits for parent moves in
-    // the namespace, from a fresh read of the row through its retirement.
-    // The embed reads only the caller's content, so it runs first and never
-    // holds that namespace lock. No task claim lock is held here (see the
-    // lock order at SESSION_FILE_LOCK).
+    // A task's replacement copies the old row, which is then retired in favor
+    // of it. A claim or update in between would be missing from the copy, and
+    // a parent move could make a loop once the old id maps to the new one. So
+    // a task supersede holds the task's claim lock and the namespace's
+    // parent-moves lock (in that order, see SESSION_FILE_LOCK), from a fresh
+    // read of the row through its retirement. The embed reads only the
+    // caller's content, so it runs first and never holds either lock.
     let mut embedded: Option<Vec<f32>> = None;
-    let parent_moves = (old_payload.memory_type == "task")
-        .then(|| crate::task::claim_lock(&crate::task::parent_moves_key(namespace)));
-    let parent_moves_guard = match &parent_moves {
-        Some(lock) => {
+    let task_locks = (old_payload.memory_type == "task").then(|| {
+        (
+            crate::task::claim_lock(&old_id),
+            crate::task::claim_lock(&crate::task::parent_moves_key(namespace)),
+        )
+    });
+    let task_guards = match &task_locks {
+        Some((claims, parent_moves)) => {
             embedded = match emb.embed(content).await {
                 Ok(v) => Some(v),
                 Err(e) => {
@@ -12496,7 +12500,7 @@ async fn handle_supersede_memory(
                 &old_payload.metadata,
                 chrono::Utc::now().timestamp(),
             );
-            let guard = lock.lock().await;
+            let guards = (claims.lock().await, parent_moves.lock().await);
             (old_id, old_vector, old_payload) = match lookup().await {
                 Ok(found) => found,
                 Err(e) => return e,
@@ -12516,7 +12520,7 @@ async fn handle_supersede_memory(
             {
                 return refusal;
             }
-            Some(guard)
+            Some(guards)
         }
         None => None,
     };
@@ -12797,7 +12801,7 @@ async fn handle_supersede_memory(
             new_id, id, e
         );
     }
-    drop(parent_moves_guard);
+    drop(task_guards);
 
     // Emit site 2. After both writes, not after the first: a pulse published
     // when only the successor existed would tell subscribers the old row was
@@ -23284,6 +23288,33 @@ mod tests {
             .expect("a gated step did not finish within 60 seconds")
     }
 
+    async fn task_titled(store: &Arc<dyn VectorStore>, title: &str) -> String {
+        let reply = crate::task::handle_task_create(
+            serde_json::json!({ "namespace": "probe", "title": title }),
+            Arc::new(StubEmbedder),
+            store.clone(),
+        )
+        .await;
+        let reply: Value = serde_json::from_str(&reply).expect("create replies with json");
+        reply["id"].as_str().expect("id").to_string()
+    }
+
+    async fn claim_as(store: Arc<dyn VectorStore>, id: String, session: &str) -> String {
+        crate::task::handle_task_claim(
+            serde_json::json!({ "namespace": "probe", "id": id, "session_id": session }),
+            store,
+        )
+        .await
+    }
+
+    /// The session that holds the task, as its row records it.
+    async fn holder_of(store: &Arc<dyn VectorStore>, id: &str) -> Option<String> {
+        let (_, row) = store.get("probe", id).await.unwrap().unwrap();
+        crate::task::claim::legacy_view_of(row.metadata.get("task"))
+            .session_id
+            .map(String::from)
+    }
+
     /// Embeds only once released, so a test can act while a call waits on it.
     struct GateEmbedder {
         started: Arc<tokio::sync::Notify>,
@@ -23539,7 +23570,81 @@ mod tests {
         }
     }
 
-    /// The embed runs before the parent-moves lock, so the row can be
+    /// The replacement copies the task's claim. A claim that arrives between
+    /// that copy and the retirement waits, then is refused and names the
+    /// replacement; it must not succeed on the row that becomes history.
+    #[tokio::test]
+    async fn a_claim_during_a_task_supersede_is_sent_to_the_replacement() {
+        let (inner, _) = store_with_one_rule("probe").await;
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let store: Arc<dyn VectorStore> = Arc::new(GateStore {
+            inner,
+            armed: std::sync::atomic::AtomicBool::new(true),
+            started: started.clone(),
+            release: release.clone(),
+        });
+        let id = task_titled(&store, "the task").await;
+        let supersede = tokio::spawn(handle_supersede_memory(
+            serde_json::json!({ "id": id, "namespace": "probe", "content": "the task, reworded" }),
+            Arc::new(StubEmbedder),
+            store.clone(),
+            quiet_bus(),
+        ));
+        bounded(started.notified()).await;
+        let claim = tokio::spawn(claim_as(store.clone(), id.clone(), "ses_b"));
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(!claim.is_finished(), "a claim ran during the supersede");
+        release.notify_one();
+        let new_id = new_id_from(&bounded(supersede).await.unwrap());
+        let refusal = format!("ERROR: task {id} was replaced by {new_id}. Claim {new_id} instead.");
+        assert_eq!(bounded(claim).await.unwrap(), refusal);
+
+        // A move to in progress is a claim too.
+        let moved = crate::task::handle_task_update(
+            serde_json::json!({
+                "namespace": "probe", "id": id, "status": "in_progress", "session_id": "ses_b"
+            }),
+            Arc::new(StubEmbedder),
+            store.clone(),
+        )
+        .await;
+        assert_eq!(moved, refusal);
+        assert_eq!(holder_of(&store, &id).await, None);
+
+        let reply = claim_as(store.clone(), new_id.clone(), "ses_b").await;
+        let reply: Value = serde_json::from_str(&reply).expect("the claim succeeds");
+        assert_eq!(reply["claimed"], true);
+        assert_eq!(holder_of(&store, &new_id).await.as_deref(), Some("ses_b"));
+    }
+
+    /// The supersede reads the task again after its embed, so a claim made
+    /// meanwhile is on the replacement.
+    #[tokio::test]
+    async fn a_claim_made_during_the_embed_is_on_the_replacement() {
+        let (store, _) = store_with_one_rule("probe").await;
+        let id = task_titled(&store, "the task").await;
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let supersede = tokio::spawn(handle_supersede_memory(
+            serde_json::json!({ "id": id, "namespace": "probe", "content": "the task, reworded" }),
+            Arc::new(GateEmbedder {
+                started: started.clone(),
+                release: release.clone(),
+            }),
+            store.clone(),
+            quiet_bus(),
+        ));
+        bounded(started.notified()).await;
+        let reply = bounded(claim_as(store.clone(), id.clone(), "ses_b")).await;
+        let reply: Value = serde_json::from_str(&reply).expect("the claim succeeds");
+        assert_eq!(reply["claimed"], true);
+        release.notify_one();
+        let new_id = new_id_from(&bounded(supersede).await.unwrap());
+        assert_eq!(holder_of(&store, &new_id).await.as_deref(), Some("ses_b"));
+    }
+
+    /// The embed runs before the locks, so the row can be
     /// replaced meanwhile; the supersede then names the replacement to
     /// retry with instead of giving the old row a second successor.
     #[tokio::test]
