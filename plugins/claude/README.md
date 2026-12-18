@@ -71,7 +71,7 @@ stdin. The plugin reads it, processes it, and returns JSON on stdout with
 
 ### PreToolUse
 
-- **Task / subagent** tool calls — injects the subagent context header
+- **Agent / Task / subagent** tool calls — injects the subagent context header
   (`SUBAGENT_CONTEXT_MARKER`) into `tool_input.prompt` and returns
   `{ permissionDecision: "allow", updatedInput }`.
 - **Read** tool calls — runs `prefetchMemoriesForFile` on the touched file

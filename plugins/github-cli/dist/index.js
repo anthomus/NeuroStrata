@@ -3651,6 +3651,7 @@ export const SHELL_TOOLS = new Set([
 export const MUTATING_TOOLS = new Set([...MUTATING_FILE_TOOLS, ...SHELL_TOOLS]);
 export const SUBAGENT_TOOLS = new Set([
     'subagent',
+    'Agent',
     'Task',
     'task',
     'dispatch_agent',

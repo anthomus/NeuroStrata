@@ -1136,10 +1136,11 @@ describe('TOOL_CLASSIFICATION sets', () => {
     assert.ok(TOOL_CLASSIFICATION.SHELL_TOOLS.has('shell'))
   })
 
-  it('SUBAGENT_TOOLS contains subagent / task / Task', () => {
+  it('SUBAGENT_TOOLS contains subagent / task / Task / Agent', () => {
     assert.ok(TOOL_CLASSIFICATION.SUBAGENT_TOOLS.has('subagent'))
     assert.ok(TOOL_CLASSIFICATION.SUBAGENT_TOOLS.has('task'))
     assert.ok(TOOL_CLASSIFICATION.SUBAGENT_TOOLS.has('Task'))
+    assert.ok(TOOL_CLASSIFICATION.SUBAGENT_TOOLS.has('Agent'))
   })
 
   it('CODE_EXEC_TOOLS contains execute', () => {
@@ -1167,10 +1168,11 @@ describe('is*Tool predicates', () => {
     assert.equal(isMutatingTool('bash'), true)
     assert.equal(isMutatingTool('read'), false)
   })
-  it('isSubagentTool subagent/task/Task true, read false', () => {
+  it('isSubagentTool subagent/task/Task/Agent true, read false', () => {
     assert.equal(isSubagentTool('subagent'), true)
     assert.equal(isSubagentTool('task'), true)
     assert.equal(isSubagentTool('Task'), true)
+    assert.equal(isSubagentTool('Agent'), true)
     assert.equal(isSubagentTool('read'), false)
   })
   it('isSubagentEvent reads every host signal, not one field (#670 P2-5)', () => {
@@ -1500,6 +1502,43 @@ describe('resolveActiveTaskFromDaemon', () => {
           '### Injected daemon context'
         )
       )
+    } finally {
+      server.close()
+      resetModuleState()
+    }
+  })
+
+  it("Claude Code's Agent launch gets the block; its other fields are unchanged", async () => {
+    const { server, url } = await createMockDaemonServer()
+    try {
+      await initialize({
+        config: {
+          namespace: 'ns',
+          endpoint: url,
+          bearerToken: 'tok',
+          strictMode: true,
+          requestTimeoutMs: 2000
+        },
+        tool: { hook: async () => {} },
+        hooks: {}
+      })
+      const launch = {
+        description: 'Short task',
+        prompt: 'do the work',
+        subagent_type: 'general-purpose',
+        model: 'sonnet',
+        run_in_background: true
+      }
+      const out = await handleHookEvent({
+        hook_event_name: 'PreToolUse',
+        tool_name: 'Agent',
+        tool_input: { ...launch }
+      })
+      const { prompt, ...others } = out.hookSpecificOutput.updatedInput
+      const { prompt: brief, ...launchOthers } = launch
+      assert.ok(prompt.includes('### Injected daemon context'), prompt)
+      assert.ok(prompt.endsWith(brief), prompt)
+      assert.deepEqual(others, launchOthers)
     } finally {
       server.close()
       resetModuleState()
