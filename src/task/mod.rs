@@ -27254,13 +27254,19 @@ exit 0
         )
         .await;
         assert!(reply.contains("\"appended\""), "note failed: {reply}");
-        claim_from(&store, &id, "s1", root.path()).await;
+        // Read before the claim below, which rewrites the file.
+        for reclaim in [false, true] {
+            if reclaim {
+                claim_from(&store, &id, "s1", root.path()).await;
+            }
+            let file = stored_session(root.path());
+            assert!(file.get("handoff_note").is_none(), "{reclaim}: {file}");
+            assert!(
+                !file.to_string().contains("Next: write the parser"),
+                "{reclaim}: no copy of the note anywhere in the file: {file}"
+            );
+        }
         let file = stored_session(root.path());
-        assert!(file.get("handoff_note").is_none(), "{file}");
-        assert!(
-            !file.to_string().contains("Next: write the parser"),
-            "no copy of the note anywhere in the file: {file}"
-        );
         assert!(file["golden_rules"].is_array(), "{file}");
     }
 

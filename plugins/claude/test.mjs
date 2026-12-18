@@ -1637,9 +1637,11 @@ test('the working-set session start frame lists them too', async () => {
   }
 })
 
-// The daemon sends the note the session's agent wrote. Each harness's own
-// runner is started here, since each puts the text in its reply itself.
-test("every runner shows the agent's note at session start, whole", async () => {
+// The daemon sends the note the session's agent wrote. Each package's own
+// runner is started here, since each puts the text in its reply itself. The
+// runner the daemon installs is covered in src/task/harness_plugins.rs, and
+// OpenCode's system block in plugins/core/test.mjs.
+test("each package's runner shows the agent's note at session start, whole", async () => {
   const note = 'HANDOFF: parser done.\nNext: run the parser tests'
   const daemon = await lifecycleStandIn({
     ok: true,
@@ -1679,7 +1681,9 @@ test("every runner shows the agent's note at session start, whole", async () => 
       const context =
         reply.hookSpecificOutput?.additionalContext ?? reply.additionalContext
       assert.ok(
-        context?.includes(`- neurostrata-t1 (Parser): ${note}`),
+        context?.includes(
+          '- neurostrata-t1 (Parser): HANDOFF: parser done.\n  Next: run the parser tests'
+        ),
         `${harness} ${source}: ${run.stdout}`
       )
     }

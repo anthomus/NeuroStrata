@@ -2075,15 +2075,19 @@ function sessionEventRetriable(status) {
     return status === 0 || status >= 500;
 }
 /**
- * The handoffs a starting session should read first, one line each; empty
- * when there are none.
+ * The handoffs a starting session should read first; empty when there are
+ * none. A note is shown whole, but any session may have written it, so it
+ * cannot start a block of its own: its later lines are indented, and a
+ * `[NeuroStrata` marker in it is escaped.
  */
 export function renderHandoffs(handoffs) {
     const lines = (handoffs ?? [])
         .filter((h) => typeof h.note === 'string' && h.note.trim() !== '')
         .map((h) => {
         const title = typeof h.title === 'string' && h.title ? ` (${h.title})` : '';
-        return `- ${h.task_id ?? '?'}${title}: ${h.note}`;
+        return `- ${h.task_id ?? '?'}${title}: ${h.note}`
+            .replace(/\[(?=NeuroStrata)/giu, '%5B')
+            .replace(/\r\n|[\r\n\u2028\u2029]/gu, '\n  ');
     });
     if (lines.length === 0)
         return '';
