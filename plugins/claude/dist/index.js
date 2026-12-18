@@ -2286,12 +2286,16 @@ export class NeuroStrataMCPClient {
         this.pendingDaemonAdvisory = null;
         return advisory;
     }
-    /** `deadline` (epoch ms) replaces the client's own request limit. */
+    /** `deadline` (epoch ms) replaces the client's own request limit; reports
+     *  waiting to go out first count against it. */
     async callTool(name, args, deadline) {
         if (this.pendingRoot !== null)
-            await this.flushSessionEvents(this.pendingRoot);
+            await this.flushSessionEvents(this.pendingRoot, deadline && Math.min(deadline, Date.now() + SESSION_EVENT_TIMEOUT_MS));
+        const left = deadline && deadline - Date.now();
+        if (left !== undefined && left <= 0)
+            throw new Error(`${name} was not sent: its time limit has passed`);
         const id = ++this.requestId;
-        const response = await this.post(buildToolCallRequest(id, name, args), deadline === undefined ? undefined : Math.max(1, deadline - Date.now()));
+        const response = await this.post(buildToolCallRequest(id, name, args), left);
         // Compute the tool text once: it is the same payload the error path
         // throws on, and the daemon's advisory marker lives on the error
         // channel, so only that channel is scanned (never normal tool output).
@@ -2325,11 +2329,14 @@ export class NeuroStrataMCPClient {
      * gives `{ok: false, status: 0}` within SESSION_EVENT_TIMEOUT_MS, and an
      * older daemon without the route gives `{ok: false, status: 404}`.
      */
-    async postSessionEvent(body) {
+    async postSessionEvent(body, deadline = Infinity) {
+        const left = deadline - Date.now();
+        if (left <= 0)
+            return { ok: false, status: 0 };
         // Any report counts: which ones start a new epoch is the daemon's rule.
         this.reportsInFlight++;
         try {
-            return await this.postSessionEventOnce(body);
+            return await this.postSessionEventOnce(body, Math.min(left, SESSION_EVENT_TIMEOUT_MS));
         }
         finally {
             this.reportsInFlight--;
@@ -2346,9 +2353,9 @@ export class NeuroStrataMCPClient {
             await this.flushSessionEvents(this.pendingRoot);
         return this.pendingRoot !== null || this.reportsInFlight > 0;
     }
-    async postSessionEventOnce(body) {
+    async postSessionEventOnce(body, timeoutMs) {
         const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), SESSION_EVENT_TIMEOUT_MS);
+        const timer = setTimeout(() => controller.abort(), timeoutMs);
         try {
             const response = await fetch(sessionEventEndpoint(this.endpoint), {
                 method: 'POST',
@@ -2412,9 +2419,10 @@ export class NeuroStrataMCPClient {
      * from the file once the daemon answers it. Returns false when the daemon
      * is away; that report and the later ones stay. Two runners may send the
      * same report: the daemon applies a replay as a no-op (an end finds the
-     * claim already ended, a start finds it already moved).
+     * claim already ended, a start finds it already moved). `deadline` (epoch
+     * ms) bounds them all together; without it each has its own timeout.
      */
-    async flushSessionEvents(projectRoot) {
+    async flushSessionEvents(projectRoot, deadline) {
         const now = Date.now();
         const pending = readPendingSessionEvents(projectRoot, now);
         this.pendingRoot = null;
@@ -2426,7 +2434,7 @@ export class NeuroStrataMCPClient {
         for (const e of pending) {
             if (e.auth && e.auth !== binding)
                 continue;
-            const result = await this.postSessionEvent(pendingBody(e));
+            const result = await this.postSessionEvent(pendingBody(e), deadline);
             if (!result.ok && sessionEventRetriable(result.status)) {
                 this.pendingRoot = projectRoot;
                 return false;
@@ -7076,16 +7084,23 @@ async function taskListUntil(args, deadline) {
 async function lookUpLaunchTask(namespace, knownTaskId, sessionId) {
     const deadline = Date.now() + config.subagentLookupTimeoutMs;
     const listing = { namespace, status: 'in_progress' };
-    let taskId = sessionId ? null : knownTaskId;
+    const session = sessionId ? callerSession(sessionId).sessionId : null;
+    const projectRoot = effectiveProjectRoot(config);
+    /** 0 for a task this session does not hold in progress. */
+    const ownRank = (rec) => {
+        const rank = taskRank(rec, null, session, projectRoot);
+        return asString(rec.status) === 'in_progress' && rank >= OWN_TASK_RANK
+            ? rank
+            : 0;
+    };
+    let taskId = session ? null : knownTaskId;
     let failed = false;
     try {
-        if (sessionId) {
-            const session = callerSession(sessionId).sessionId;
-            const projectRoot = effectiveProjectRoot(config);
-            let best = OWN_TASK_RANK - 1;
+        if (session) {
+            let best = 0;
             for (const rec of await taskListUntil({ ...listing, include_prompt_injection: false }, deadline)) {
-                const rank = taskRank(rec, null, session, projectRoot);
-                if (asString(rec.status) !== 'in_progress' || rank <= best)
+                const rank = ownRank(rec);
+                if (rank <= best)
                     continue;
                 best = rank;
                 taskId = asString(rec.id) ?? null;
@@ -7096,7 +7111,10 @@ async function lookUpLaunchTask(namespace, knownTaskId, sessionId) {
             // The query also matches tasks that only mention the id.
             const own = rows.find((rec) => asString(rec.id) === taskId);
             const block = asString(own?.subagent_prompt_injection);
-            if (block)
+            // The holder can change between the two requests.
+            if (session && !(own && ownRank(own)))
+                taskId = null;
+            else if (block)
                 cachedTaskInjection.set(taskId, block);
         }
     }

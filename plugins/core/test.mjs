@@ -1776,7 +1776,7 @@ describe("a subagent launch gets only the launching session's own task", () => {
           }
         }
       })
-      await before?.()
+      await before?.(counters)
       counters.taskListArgs.length = 0
       let prompt
       if (viaOpenCode) {
@@ -1865,12 +1865,14 @@ describe("a subagent launch gets only the launching session's own task", () => {
       listing([row('task-other', 'other')]),
       {
         event: {},
-        before: () =>
-          handleHookEvent({
+        before: async (counters) => {
+          await handleHookEvent({
             hook_event_name: 'PreToolUse',
             tool_name: 'Bash',
             tool_input: { command: 'cargo build' }
           })
+          assert.equal(counters.guardArgs[0].active_task_id, 'task-other')
+        }
       }
     )
     assert.ok(prompt.includes('unclaimed (claim a task first)'), prompt)
@@ -1916,6 +1918,86 @@ describe("a subagent launch gets only the launching session's own task", () => {
     )
     assert.ok(prompt.includes('Active Task ID: `task-mine`'), prompt)
     assert.ok(!prompt.includes('### Block of'), prompt)
+  })
+
+  it('a task whose holder changes between the two requests is dropped', async () => {
+    const { prompt, asked } = await launch((args) =>
+      listing([row('task-mine', args.query ? 'other' : 'mine')])(args)
+    )
+    assert.equal(asked.length, 2)
+    assert.ok(prompt.includes('unclaimed (claim a task first)'), prompt)
+    assert.ok(!prompt.includes('task-mine'), prompt)
+  })
+
+  it('a waiting lifecycle report counts against the same limit', async () => {
+    const base = canonicalTempDir('ns-core-launch-')
+    let taskRequests = 0
+    const server = http.createServer((req, res) => {
+      let body = ''
+      req.on('data', (c) => (body += c))
+      req.on('end', () => {
+        if (req.url === '/session/event') return // never answers
+        if (body.includes('neurostrata_task_list')) taskRequests++
+        res.writeHead(503)
+        res.end()
+      })
+    })
+    await new Promise((done) => server.listen(0, '127.0.0.1', done))
+    const session = join(base, '.NeuroStrata', 'active_session.json')
+    mkdirSync(dirname(session), { recursive: true })
+    writeFileSync(
+      session,
+      JSON.stringify({
+        pending_events: [
+          {
+            id: 'pending-1',
+            at: Date.now() - 1000,
+            body: {
+              namespace: 'ns',
+              session_id: 'old',
+              folder: base,
+              kind: 'end',
+              reason: 'clear'
+            }
+          }
+        ]
+      })
+    )
+    try {
+      await initialize({
+        config: {
+          namespace: 'ns',
+          endpoint: `http://127.0.0.1:${server.address().port}/mcp`,
+          bearerToken: 'tok',
+          subagentLookupTimeoutMs: 300
+        },
+        projectDir: base
+      })
+      const started = Date.now()
+      const out = await handleHookEvent({
+        hook_event_name: 'PreToolUse',
+        session_id: 'mine',
+        cwd: base,
+        tool_name: 'Agent',
+        tool_input: { prompt: 'do the work' }
+      })
+      const took = Date.now() - started
+      const { permissionDecision, updatedInput } = out.hookSpecificOutput
+      assert.ok(took < 1000, `took ${took} ms with a 300 ms limit`)
+      assert.equal(permissionDecision, 'allow')
+      assert.ok(updatedInput.prompt.includes('could not be looked up'))
+      assert.equal(taskRequests, 0, 'nothing is asked after the limit')
+      const left = JSON.parse(readFileSync(session, 'utf8')).pending_events
+      assert.deepEqual(
+        left.map((e) => e.id),
+        ['pending-1']
+      )
+    } finally {
+      server.closeAllConnections?.()
+      server.close()
+      resetModuleState()
+      rmSync(base, { recursive: true, force: true })
+    }
   })
 
   it('the lookup may take longer than one ordinary request', async () => {

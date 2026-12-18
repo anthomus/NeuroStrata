@@ -347,14 +347,15 @@ export declare class NeuroStrataMCPClient {
     });
     /** Drain the advisory captured by the last errored callTool, if any. */
     flushPendingAdvisory(): string | null;
-    /** `deadline` (epoch ms) replaces the client's own request limit. */
+    /** `deadline` (epoch ms) replaces the client's own request limit; reports
+     *  waiting to go out first count against it. */
     callTool(name: string, args: unknown, deadline?: number): Promise<string>;
     /**
      * POSTs one lifecycle report. Never throws: a daemon that is down or hung
      * gives `{ok: false, status: 0}` within SESSION_EVENT_TIMEOUT_MS, and an
      * older daemon without the route gives `{ok: false, status: 404}`.
      */
-    postSessionEvent(body: SessionEventBody): Promise<SessionEventResult>;
+    postSessionEvent(body: SessionEventBody, deadline?: number): Promise<SessionEventResult>;
     /**
      * Whether the daemon may not know yet that the context was emptied: a
      * report is still queued after a retry, or one is in flight. A file
@@ -376,9 +377,10 @@ export declare class NeuroStrataMCPClient {
      * from the file once the daemon answers it. Returns false when the daemon
      * is away; that report and the later ones stay. Two runners may send the
      * same report: the daemon applies a replay as a no-op (an end finds the
-     * claim already ended, a start finds it already moved).
+     * claim already ended, a start finds it already moved). `deadline` (epoch
+     * ms) bounds them all together; without it each has its own timeout.
      */
-    flushSessionEvents(projectRoot: string): Promise<boolean>;
+    flushSessionEvents(projectRoot: string, deadline?: number): Promise<boolean>;
     /** Bind the folder whose pending reports go out before the next call. */
     watchPendingSessionEvents(projectRoot: string): void;
     listToolNames(timeoutMs?: number): Promise<string[]>;
