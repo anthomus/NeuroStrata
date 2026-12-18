@@ -920,20 +920,21 @@ pub fn history_actor(agent: Option<&str>, caller_session: Option<&str>) -> Strin
         .unwrap_or_else(|| "unknown".to_string())
 }
 
-/// Whether a history `entry` was written by `caller_session`: by token, or by
-/// the raw `session` that entries written before tokens carry (compared
-/// trimmed). A caller that is not a real session (blank, `"unknown"`) matches
+/// Whether a history `entry` was written by `caller_session`: by its token, or,
+/// for an entry written before tokens, by its raw `session` (compared trimmed).
+/// An entry with a token is never matched by a raw `session` beside it. A caller that is not a real session (blank, `"unknown"`) matches
 /// nothing, by the same test as [`history_token`].
 pub fn entry_is_from(entry: &serde_json::Value, caller_session: &str) -> bool {
     let Some(token) = history_token(Some(caller_session)) else {
         return false;
     };
-    let caller = caller_session.trim();
-    entry.get("session_token").and_then(|v| v.as_str()) == Some(token.as_str())
-        || entry
+    match entry.get("session_token") {
+        Some(stored) => stored.as_str() == Some(token.as_str()),
+        None => entry
             .get("session")
             .and_then(|v| v.as_str())
-            .is_some_and(|s| s.trim() == caller)
+            .is_some_and(|s| s.trim() == caller_session.trim()),
+    }
 }
 
 /// Deterministic opaque token for a session id. Lets callers compare session
@@ -1006,6 +1007,14 @@ mod tests {
         assert!(entry_is_from(&json!({"session": "ses-1"}), " ses-1"));
         assert!(entry_is_from(&json!({"session": " ses-1 "}), "ses-1"));
         assert!(!entry_is_from(&json!({"session_token": tok}), "ses-2"));
+        // A token decides alone, whatever raw session sits beside it.
+        let both = json!({"session_token": tok, "session": "ses-2"});
+        assert!(entry_is_from(&both, "ses-1"));
+        assert!(!entry_is_from(&both, "ses-2"));
+        assert!(!entry_is_from(
+            &json!({"session_token": 7, "session": "ses-2"}),
+            "ses-2"
+        ));
         assert!(!entry_is_from(&json!({"session": ""}), ""));
         assert!(!entry_is_from(&json!({"session": ""}), "  "));
         assert!(!entry_is_from(&json!({"session": "unknown"}), "unknown"));
