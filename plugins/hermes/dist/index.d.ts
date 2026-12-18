@@ -286,6 +286,9 @@ export interface SessionEventBody {
 }
 /** A hook must finish within the harness budget even when the daemon hangs. */
 export declare const SESSION_EVENT_TIMEOUT_MS = 1500;
+/** A start waits longer, in all: its reply carries the session's handoff,
+ *  which no later frame shows. */
+export declare const SESSION_START_TIMEOUT_MS = 5000;
 /** Reports kept for a retry, oldest dropped first. */
 export declare const SESSION_EVENT_PENDING_MAX = 10;
 /** A report older than this no longer describes the session; it is dropped. */
@@ -317,6 +320,8 @@ export interface SessionEventResult {
  * `[NeuroStrata` marker in it is escaped.
  */
 export declare function renderHandoffs(handoffs: SessionHandoff[] | undefined): string;
+/** What the start frame says when the daemon gave no reply to read. */
+export declare const HANDOFF_NOT_LOADED = "[NeuroStrata] Your handoff could not be loaded. Read your task with `task_get`.";
 /** The binding of a daemon client: a hash of its endpoint and token. A
  *  planter who cannot read the token cannot forge an entry that matches. */
 export declare function sessionEventAuthBinding(endpoint: string, token: string | null): string;
@@ -352,9 +357,11 @@ export declare class NeuroStrataMCPClient {
     /**
      * POSTs one lifecycle report. Never throws: a daemon that is down or hung
      * gives `{ok: false, status: 0}` within SESSION_EVENT_TIMEOUT_MS, and an
-     * older daemon without the route gives `{ok: false, status: 404}`.
+     * older daemon without the route gives `{ok: false, status: 404}`. With a
+     * `deadline` (ms) it waits until then instead, and a busy store (503) is
+     * asked again: the daemon applies a replay as a no-op.
      */
-    postSessionEvent(body: SessionEventBody): Promise<SessionEventResult>;
+    postSessionEvent(body: SessionEventBody, deadline?: number): Promise<SessionEventResult>;
     /**
      * Whether the daemon may not know yet that the context was emptied: a
      * report is still queued after a retry, or one is in flight. A file
@@ -368,7 +375,8 @@ export declare class NeuroStrataMCPClient {
      * `projectRoot`, keeping order. A report the daemon did not answer is
      * kept for a retry before this session's next NeuroStrata call. When an
      * earlier report finds the daemon still away, this one is queued without
-     * a second request, so a hook waits for one timeout at most.
+     * a second request, so a hook waits for one timeout at most. A `start`
+     * and the reports ahead of it share SESSION_START_TIMEOUT_MS.
      *
      * An `end` is queued before any request: the harness may stop the hook of
      * an ending session at any moment, and without its end the next session
@@ -385,8 +393,10 @@ export declare class NeuroStrataMCPClient {
      * same report: the daemon applies a replay as a no-op (an end finds the
      * claim already ended, a start finds it already moved). `before` names a
      * queued report its caller sends itself: only the ones ahead of it go out.
+     * `deadline` (ms) bounds them all together; without it each has its own
+     * timeout.
      */
-    flushSessionEvents(projectRoot: string, before?: string): Promise<boolean>;
+    flushSessionEvents(projectRoot: string, before?: string, deadline?: number): Promise<boolean>;
     /** Bind the folder whose pending reports go out before the next call. */
     watchPendingSessionEvents(projectRoot: string): void;
     listToolNames(timeoutMs?: number): Promise<string[]>;
@@ -1152,9 +1162,10 @@ export declare function watchOpenCodeSessions(stream: unknown, folder: string): 
 /**
  * A hook runner's lifecycle step, the same on every runner: SessionEnd and
  * PreCompact report the handoff; SessionStart reports the start and returns
- * the handoff text its frame shows. Event names match in any case (Copilot
- * CLI spells them in camelCase). Never throws; '' when there is nothing to
- * show.
+ * the handoff text its frame shows, or one line saying the handoff could not
+ * be loaded when the daemon was away or busy. Event names match in any case
+ * (Copilot CLI spells them in camelCase). Never throws; '' when there is
+ * nothing to show.
  */
 export declare function lifecycleHookStep(name: string, event: Record<string, unknown>, env?: Record<string, string | undefined>): Promise<string>;
 export declare function createHarnessPlugin(pluginId?: string, harnessName?: string): {

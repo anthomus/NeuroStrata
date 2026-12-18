@@ -2369,6 +2369,11 @@ export interface SessionEventBody {
 
 /** A hook must finish within the harness budget even when the daemon hangs. */
 export const SESSION_EVENT_TIMEOUT_MS = 1500
+/** A start waits longer, in all: its reply carries the session's handoff,
+ *  which no later frame shows. */
+export const SESSION_START_TIMEOUT_MS = 5000
+/** Pause before a start the daemon answered with a busy store goes again. */
+const SESSION_START_RETRY_GAP_MS = 250
 /** Reports kept for a retry, oldest dropped first. */
 export const SESSION_EVENT_PENDING_MAX = 10
 /** A report older than this no longer describes the session; it is dropped. */
@@ -2435,6 +2440,10 @@ export function renderHandoffs(handoffs: SessionHandoff[] | undefined): string {
 }
 
 const SESSION_HANDOFFS_OPEN = '[NeuroStrata Handoffs]'
+
+/** What the start frame says when the daemon gave no reply to read. */
+export const HANDOFF_NOT_LOADED =
+  '[NeuroStrata] Your handoff could not be loaded. Read your task with `task_get`.'
 
 /** The handoffs a start reply named that no start frame showed, rendered,
  *  by session id: OpenCode has no start frame, and a start sent again from
@@ -2786,13 +2795,33 @@ export class NeuroStrataMCPClient {
   /**
    * POSTs one lifecycle report. Never throws: a daemon that is down or hung
    * gives `{ok: false, status: 0}` within SESSION_EVENT_TIMEOUT_MS, and an
-   * older daemon without the route gives `{ok: false, status: 404}`.
+   * older daemon without the route gives `{ok: false, status: 404}`. With a
+   * `deadline` (ms) it waits until then instead, and a busy store (503) is
+   * asked again: the daemon applies a replay as a no-op.
    */
-  async postSessionEvent(body: SessionEventBody): Promise<SessionEventResult> {
+  async postSessionEvent(
+    body: SessionEventBody,
+    deadline?: number
+  ): Promise<SessionEventResult> {
     // Any report counts: which ones start a new epoch is the daemon's rule.
     this.reportsInFlight++
     try {
-      return await this.postSessionEventOnce(body)
+      if (deadline === undefined)
+        return await this.postSessionEventOnce(body, SESSION_EVENT_TIMEOUT_MS)
+      let result: SessionEventResult = { ok: false, status: 0 }
+      for (;;) {
+        const left = deadline - Date.now()
+        if (left <= 0) return result
+        result = await this.postSessionEventOnce(body, left)
+        if (
+          result.status !== 503 ||
+          deadline - Date.now() <= SESSION_START_RETRY_GAP_MS
+        )
+          return result
+        await new Promise((done) =>
+          setTimeout(done, SESSION_START_RETRY_GAP_MS)
+        )
+      }
     } finally {
       this.reportsInFlight--
     }
@@ -2811,10 +2840,11 @@ export class NeuroStrataMCPClient {
   }
 
   private async postSessionEventOnce(
-    body: SessionEventBody
+    body: SessionEventBody,
+    timeoutMs: number
   ): Promise<SessionEventResult> {
     const controller = new AbortController()
-    const timer = setTimeout(() => controller.abort(), SESSION_EVENT_TIMEOUT_MS)
+    const timer = setTimeout(() => controller.abort(), timeoutMs)
     try {
       const response = await fetch(sessionEventEndpoint(this.endpoint), {
         method: 'POST',
@@ -2854,7 +2884,8 @@ export class NeuroStrataMCPClient {
    * `projectRoot`, keeping order. A report the daemon did not answer is
    * kept for a retry before this session's next NeuroStrata call. When an
    * earlier report finds the daemon still away, this one is queued without
-   * a second request, so a hook waits for one timeout at most.
+   * a second request, so a hook waits for one timeout at most. A `start`
+   * and the reports ahead of it share SESSION_START_TIMEOUT_MS.
    *
    * An `end` is queued before any request: the harness may stop the hook of
    * an ending session at any moment, and without its end the next session
@@ -2890,11 +2921,13 @@ export class NeuroStrataMCPClient {
       else queued = queue(SESSION_EVENT_PENDING_MAX)
       if (queued) this.pendingRoot = projectRoot
     }
-    if (!(await this.flushSessionEvents(projectRoot, queued))) {
+    const deadline =
+      body.kind === 'start' ? Date.now() + SESSION_START_TIMEOUT_MS : undefined
+    if (!(await this.flushSessionEvents(projectRoot, queued, deadline))) {
       keep()
       return { ok: false, status: 0 }
     }
-    const result = await this.postSessionEvent(body)
+    const result = await this.postSessionEvent(body, deadline)
     if (!result.ok && sessionEventRetriable(result.status)) keep()
     else if (queued) dropPendingSessionEvent(projectRoot, queued, Date.now())
     return result
@@ -2907,10 +2940,13 @@ export class NeuroStrataMCPClient {
    * same report: the daemon applies a replay as a no-op (an end finds the
    * claim already ended, a start finds it already moved). `before` names a
    * queued report its caller sends itself: only the ones ahead of it go out.
+   * `deadline` (ms) bounds them all together; without it each has its own
+   * timeout.
    */
   async flushSessionEvents(
     projectRoot: string,
-    before?: string
+    before?: string,
+    deadline?: number
   ): Promise<boolean> {
     const now = Date.now()
     const pending = readPendingSessionEvents(projectRoot, now)
@@ -2926,7 +2962,7 @@ export class NeuroStrataMCPClient {
         break
       }
       if (e.auth && e.auth !== binding) continue
-      const result = await this.postSessionEvent(pendingBody(e))
+      const result = await this.postSessionEvent(pendingBody(e), deadline)
       if (!result.ok && sessionEventRetriable(result.status)) {
         this.pendingRoot = projectRoot
         return false
@@ -11171,9 +11207,10 @@ export async function watchOpenCodeSessions(
 /**
  * A hook runner's lifecycle step, the same on every runner: SessionEnd and
  * PreCompact report the handoff; SessionStart reports the start and returns
- * the handoff text its frame shows. Event names match in any case (Copilot
- * CLI spells them in camelCase). Never throws; '' when there is nothing to
- * show.
+ * the handoff text its frame shows, or one line saying the handoff could not
+ * be loaded when the daemon was away or busy. Event names match in any case
+ * (Copilot CLI spells them in camelCase). Never throws; '' when there is
+ * nothing to show.
  */
 export async function lifecycleHookStep(
   name: string,
@@ -11188,6 +11225,8 @@ export async function lifecycleHookStep(
     }
     if (lower === 'sessionstart') {
       const started = await reportSessionStart(event, env)
+      if (started && !started.ok && sessionEventRetriable(started.status))
+        return HANDOFF_NOT_LOADED
       return renderHandoffs(started?.handoffs)
     }
   } catch {

@@ -14203,7 +14203,10 @@ describe('opencode plugin package hygiene (#627)', () => {
 import {
   NeuroStrataMCPClient as LifecycleClient,
   sessionEventEndpoint,
-  SESSION_EVENT_TIMEOUT_MS
+  SESSION_EVENT_TIMEOUT_MS,
+  SESSION_START_TIMEOUT_MS,
+  HANDOFF_NOT_LOADED,
+  lifecycleHookStep as startHookStep
 } from './dist/index.js'
 
 describe('session lifecycle reports reach the daemon', () => {
@@ -14522,6 +14525,119 @@ describe('session start, end and compaction reports', () => {
       server.close()
       lifecycleReset()
       rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  /** A daemon whose start replies follow `answer(nth start, reply)`. */
+  async function startDaemon(answer) {
+    const starts = []
+    const server = http.createServer((req, res) => {
+      let text = ''
+      req.on('data', (c) => (text += c))
+      req.on('end', () => {
+        const json = (status, value) => {
+          res.writeHead(status, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify(value))
+        }
+        if (req.url !== '/session/event')
+          return json(200, { jsonrpc: '2.0', id: 1, result: {} })
+        const body = JSON.parse(text)
+        starts.push(body)
+        answer(starts.length, (status, note) =>
+          json(status, {
+            ok: status === 200,
+            did: [],
+            skipped: null,
+            handoffs: note ? [{ task_id: 'task-h', note }] : []
+          })
+        )
+      })
+    })
+    await new Promise((done) => server.listen(0, '127.0.0.1', done))
+    const endpoint = `http://127.0.0.1:${server.address().port}/mcp`
+    return {
+      starts,
+      endpoint,
+      root: await project(endpoint),
+      async close() {
+        server.closeAllConnections?.()
+        await new Promise((done) => server.close(done))
+        lifecycleReset()
+        rmSync(this.root, { recursive: true, force: true })
+      }
+    }
+  }
+  const startEvent = { session_id: 'ses-b', source: 'compact' }
+
+  it('a start waits for a slow daemon and shows its handoff', async () => {
+    const d = await startDaemon((_, reply) =>
+      setTimeout(() => reply(200, 'slow note'), SESSION_EVENT_TIMEOUT_MS + 500)
+    )
+    try {
+      const text = await startHookStep('SessionStart', startEvent, {})
+      assert.match(text, /slow note/)
+      assert.equal(d.starts.length, 1)
+    } finally {
+      await d.close()
+    }
+  })
+
+  it('a start asks a busy store again', async () => {
+    const d = await startDaemon((nth, reply) =>
+      nth < 3 ? reply(503) : reply(200, 'late note')
+    )
+    try {
+      const text = await startHookStep('SessionStart', startEvent, {})
+      assert.match(text, /late note/)
+      assert.equal(d.starts.length, 3)
+    } finally {
+      await d.close()
+    }
+  })
+
+  it('a start and the reports queued ahead of it share one wait, then say the handoff is missing', async () => {
+    const d = await startDaemon(() => {})
+    try {
+      // Leaves one report queued.
+      await startHookStep('PreCompact', { session_id: 'ses-b' }, {})
+      const began = Date.now()
+      const text = await startHookStep('SessionStart', startEvent, {})
+      const took = Date.now() - began
+      assert.equal(text, HANDOFF_NOT_LOADED)
+      assert.ok(took >= SESSION_START_TIMEOUT_MS - 100, `took ${took} ms`)
+      // The queued report took the whole wait: the start was not sent too.
+      assert.deepEqual(
+        d.starts.map((s) => s.kind),
+        ['compact', 'compact']
+      )
+    } finally {
+      await d.close()
+    }
+  })
+
+  it('a start says so at once when no daemon listens', async () => {
+    const d = await startDaemon(() => {})
+    const { root } = d
+    d.root = await project('http://127.0.0.1:9/mcp')
+    try {
+      const began = Date.now()
+      const text = await startHookStep('SessionStart', startEvent, {})
+      assert.equal(text, HANDOFF_NOT_LOADED)
+      assert.ok(Date.now() - began < SESSION_START_TIMEOUT_MS - 1000)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+      await d.close()
+    }
+  })
+
+  it('a start the daemon refused or an older daemon says nothing', async () => {
+    for (const status of [200, 403, 404]) {
+      const d = await startDaemon((_, reply) => reply(status))
+      try {
+        assert.equal(await startHookStep('SessionStart', startEvent, {}), '')
+      } finally {
+        await d.close()
+      }
     }
   })
 
