@@ -1444,8 +1444,7 @@ pub async fn apply_action_in_scenario(
                     new_status,
                     &note,
                     &effective_principal,
-                    None,
-                    Some(&format!("scenario_action:{}", definition.slug)),
+                    &format!("scenario_action:{}", definition.slug),
                     now_ts,
                 )
                 .map_err(|e| {
@@ -2076,7 +2075,7 @@ mod tests {
     #[tokio::test]
     async fn a_scenario_action_transition_names_the_action_in_via() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let store = LadybugStore::new(&tmp.path().join("db"), 4).expect("store");
+        let store = LadybugStore::new(tmp.path().join("db"), 4).expect("store");
         let ns = "scen-via";
         store.init(ns).await.expect("init");
         let sec = admin_sec();

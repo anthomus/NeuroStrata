@@ -2421,8 +2421,7 @@ pub async fn stage_action(
                         new_status,
                         &note,
                         &eval.effective_principal,
-                        None,
-                        Some(&format!("action:{}", eval.definition.slug)),
+                        &format!("action:{}", eval.definition.slug),
                         now_ts,
                     ) {
                         Ok(res) => res,

@@ -910,10 +910,11 @@ pub fn history_token(caller_session: Option<&str>) -> Option<String> {
 
 /// The `by` of a new history entry: the caller's agent name if non-blank, else
 /// the token of its real session, else `"unknown"`. Never the stored assignee.
+/// A caller that names itself by its own raw session id has given no name.
 pub fn history_actor(agent: Option<&str>, caller_session: Option<&str>) -> String {
     agent
         .map(str::trim)
-        .filter(|a| !a.is_empty())
+        .filter(|a| !a.is_empty() && Some(*a) != caller_session.map(str::trim))
         .map(String::from)
         .or_else(|| history_token(caller_session))
         .unwrap_or_else(|| "unknown".to_string())

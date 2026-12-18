@@ -3943,9 +3943,12 @@ mod tests {
     async fn a_handover_on_a_raw_assignee_leaks_no_raw_id() {
         let f = fixture().await;
         seed(&f.store, "t-a", ("ses-old", None), &f.root(), NOW).await;
-        let before = task_of(&f.store, "t-a").await["history"]
-            .as_array()
-            .map_or(0, Vec::len);
+        let (vector, mut payload) = f.store.get(NS, "t-a").await.unwrap().expect("task row");
+        payload.metadata["task"]["assignee"] = json!("ses-old");
+        f.store.upsert(NS, "t-a", vector, payload).await.unwrap();
+        let seeded = task_of(&f.store, "t-a").await;
+        assert_eq!(seeded["assignee"], "ses-old", "{seeded}");
+        let before = seeded["history"].as_array().map_or(0, Vec::len);
         send(&f, event("end", "ses-old", &f.root()), NOW).await;
         let mut ev = event("start", "ses-new", &f.root());
         ev["replaces"] = json!("ses-old");
