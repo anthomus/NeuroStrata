@@ -8916,15 +8916,15 @@ pub async fn task_claim_with_delivery(
 
 // ── tool: neurostrata_task_update ──────────────────────────────────────────
 
-/// Who a `neurostrata_task_update` history entry names: the caller, never
-/// the claim's holder. The session is the caller's (empty when the call names
-/// none, or names `"unknown"`). The actor is the assignee the call names;
-/// without one, the row's assignee when the caller holds the task. A call
-/// that claims the task (`claims`) is named as the holder it becomes: the
-/// row's assignee when an open, unheld row keeps it, else the caller's
-/// session, which the claim stores as the assignee. Anyone else is `unknown`.
-/// The daemon's own entries (claims, releases, session events) name their
-/// own session.
+/// Who a task tool's history entry names: the caller, never the claim's
+/// holder. The session is the caller's (empty when the call names none, or
+/// names `"unknown"`). The actor is the assignee the call names. Without one:
+/// for the live holder, the row's assignee, else its session; for a move to
+/// `in_progress` that claims the task (`claims`), an assignee set before the
+/// task was ever held, else the caller's session; for anyone else,
+/// `unknown`. An ended claim (a done or reopened row) holds nothing, and the
+/// assignee it left names whoever finished, not the caller. The daemon's own
+/// entries (claims, releases, session events) name their own session.
 fn caller_attribution(
     task: &Task,
     calling_session: Option<&str>,
@@ -8932,22 +8932,32 @@ fn caller_attribution(
     claims: bool,
 ) -> (String, String) {
     let row = task.payload.metadata.get("task");
-    let caller_holds = calling_session.is_some() && claim::holder_of(row) == calling_session;
+    let caller = calling_session.map(str::to_string);
+    let caller_holds = calling_session.is_some()
+        && !claim::is_unheld(row)
+        && claim::holder_of(row) == calling_session;
     let row_assignee = task
         .claim_fields()
         .assignee
         .filter(|a| !claim::is_blank(Some(a)))
         .map(str::to_string);
-    let keeps_assignee = task.status() == Status::Open && claim::is_unheld(row);
+    let never_held =
+        task.status() == Status::Open && claim::is_blank(task.claim_fields().session_id);
     let actor = assignee
         .map(str::to_string)
-        .or_else(|| row_assignee.clone().filter(|_| caller_holds))
         .or_else(|| {
-            claims.then(|| {
-                row_assignee
-                    .filter(|_| keeps_assignee)
-                    .or_else(|| calling_session.map(str::to_string))
-            })?
+            caller_holds
+                .then(|| row_assignee.clone().or_else(|| caller.clone()))
+                .flatten()
+        })
+        .or_else(|| {
+            claims
+                .then(|| {
+                    row_assignee
+                        .filter(|_| never_held)
+                        .or_else(|| caller.clone())
+                })
+                .flatten()
         })
         .unwrap_or_else(|| "unknown".to_string());
     (actor, calling_session.unwrap_or_default().to_string())
@@ -10886,24 +10896,21 @@ pub async fn handle_task_complete(
     // itself sits below, after the parent save: a follow-up failure or a
     // failed save must not announce a supersede that never landed.
 
-    // The completing session travels into the "done" history entry: without
-    // it the claim/exclusivity trail stops at the finish line.
-    let caller_session = caller_session
-        .clone()
-        .or_else(|| task.claim_fields().session_id.map(String::from));
+    // The "done" entry names the completing caller, as task_update's
+    // entries do: the holder finishing its own task is named as the holder,
+    // anyone else by its own session, and a call without one by none.
+    let completing = caller_session
+        .as_deref()
+        .filter(|s| claim::is_session(Some(s)));
+    let (actor, session) = caller_attribution(&task, completing, None, false);
 
     // With the edge in place the ExtractionRequired guard is satisfied.
     let from_status = task.status();
-    let actor = task
-        .claim_fields()
-        .assignee
-        .unwrap_or("unknown")
-        .to_string();
     let ctx = Ctx {
         reason: reason.clone(),
         extraction_edge_exists: true,
         actor,
-        session: caller_session.clone().unwrap_or_default(),
+        session,
     };
     let mut completed = match apply(&task, Status::Done, &ctx) {
         Ok(done) => done,
@@ -22578,6 +22585,81 @@ exit 0
                 "{entry}"
             );
         }
+
+        // The resuming session now holds the task with no stored assignee:
+        // its own next note names it by its session, not `unknown`.
+        let note = json!({ "session_id": "ses_e", "note": "progress" });
+        ok(
+            "note after resume",
+            update_with(&store, &blocked, note).await,
+        );
+        let entry = newest_entries(&store, &blocked, 1).await.remove(0);
+        assert_eq!(
+            (&entry["session"], &entry["by"]),
+            (&json!("ses_e"), &json!("ses_e")),
+            "{entry}"
+        );
+
+        // The same holder blocking and resuming its own task keeps its
+        // name on the resume, and its later notes are its own.
+        let own = create_task(&store, "MyProj", "own block", 2).await;
+        claim_as(&store, &own, "ses_f").await;
+        let block = json!({ "session_id": "ses_f", "status": "blocked", "note": "wait" });
+        ok("own block", update_with(&store, &own, block).await);
+        let resume = json!({ "session_id": "ses_f", "status": "in_progress", "note": "back" });
+        ok("own resume", update_with(&store, &own, resume).await);
+        let note = json!({ "session_id": "ses_f", "note": "progress" });
+        ok("own note", update_with(&store, &own, note).await);
+        let entry = newest_entries(&store, &own, 1).await.remove(0);
+        assert_eq!(entry["session"], "ses_f", "{entry}");
+        assert_ne!(entry["by"], "unknown", "{entry}");
+
+        // A finished claim holds nothing: its old session's later note is
+        // `unknown`, the done entry names the finisher, and a new session
+        // that reopens and claims the task is not named as the finisher.
+        let done = create_task(&store, "MyProj", "finished", 2).await;
+        claim_as(&store, &done, "ses_g").await;
+        let finished = complete_with(&store, &done, json!({ "session_id": "ses_g" })).await;
+        assert!(finished.is_ok(), "{finished:?}");
+        let entry = newest_entries(&store, &done, 1).await.remove(0);
+        assert_eq!(entry["to"], "done", "{entry}");
+        assert_eq!(
+            (&entry["session"], &entry["by"]),
+            (&json!("ses_g"), &json!("agent-ses_g")),
+            "{entry}"
+        );
+        let note = json!({ "session_id": "ses_g", "note": "afterthought" });
+        ok("note after done", update_with(&store, &done, note).await);
+        let entry = newest_entries(&store, &done, 1).await.remove(0);
+        assert_eq!(
+            (&entry["session"], &entry["by"]),
+            (&json!("ses_g"), &json!("unknown")),
+            "{entry}"
+        );
+        let reopen = json!({ "session_id": "ses_h", "status": "open", "note": "again" });
+        ok("reopen", update_with(&store, &done, reopen).await);
+        let claim = json!({ "session_id": "ses_h", "status": "in_progress", "note": "mine" });
+        ok("reclaim", update_with(&store, &done, claim).await);
+        let entry = newest_entries(&store, &done, 1).await.remove(0);
+        assert_eq!(
+            (&entry["session"], &entry["by"]),
+            (&json!("ses_h"), &json!("ses_h")),
+            "{entry}"
+        );
+
+        // A session that completes a task whose holder went stale is named
+        // by its own session, not as the holder.
+        let taken = create_task(&store, "MyProj", "taken over", 2).await;
+        claim_as(&store, &taken, "ses_i").await;
+        age_claim(&store, &taken).await;
+        let finished = complete_with(&store, &taken, json!({ "session_id": "ses_j" })).await;
+        assert!(finished.is_ok(), "{finished:?}");
+        let entry = newest_entries(&store, &taken, 1).await.remove(0);
+        assert_eq!(
+            (&entry["session"], &entry["by"]),
+            (&json!("ses_j"), &json!("unknown")),
+            "{entry}"
+        );
 
         // "unknown" names no session: it neither matches a legacy holder
         // stored as "unknown" nor inherits that holder's assignee.
