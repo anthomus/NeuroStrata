@@ -440,6 +440,19 @@ pub fn is_unheld(task: Option<&Value>) -> bool {
         || read_claim(t).is_some_and(|c| !c.legacy && c.ended.is_some())
 }
 
+/// The session the row's stored assignee names: its holder, or the last one
+/// when the claim ended by completion or with its session, which keep the
+/// assignee. `None` when every release since cleared it, so a stored
+/// assignee was set ahead for whoever claims next.
+pub fn assignee_holder(task: Option<&Value>) -> Option<String> {
+    let claim = read_claim(task?)?;
+    let cleared = claim
+        .ended
+        .as_ref()
+        .is_some_and(|e| !matches!(e.reason, EndReason::Completed | EndReason::SessionEnded));
+    (!cleared).then_some(claim.holder.session_id)
+}
+
 /// Sets `assignee` alone: an assignment that does not change who holds the
 /// claim (a compatibility copy, not part of `claim`).
 pub fn set_assignee(task: &mut Map<String, Value>, assignee: &str) {
