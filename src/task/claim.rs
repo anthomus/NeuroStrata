@@ -459,6 +459,11 @@ pub fn set_assignee(task: &mut Map<String, Value>, assignee: &str) {
     task.insert("assignee".into(), json!(assignee));
 }
 
+/// Removes the name an earlier holder left, for a claimer that gives none.
+pub fn clear_assignee(task: &mut Map<String, Value>) {
+    task.remove("assignee");
+}
+
 /// Ends the live claim with `reason` and leaves the old fields as they are:
 /// completion keeps them on the done row, as main does. A row without a
 /// `claim` object is left unchanged, and an ended claim keeps its reason.
@@ -1725,11 +1730,6 @@ mod tests {
             "src/task/session_events.rs",
             r#"query.get("session_id")"#,
             "session_queries.json ledger row, not a task-row compatibility field",
-        ),
-        (
-            "src/task/mod.rs",
-            r#"claim_scan.insert("assignee")"#,
-            "secret scan of task_claim's arguments",
         ),
         (
             "src/task/mod.rs",

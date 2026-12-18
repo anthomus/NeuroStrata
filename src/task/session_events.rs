@@ -833,7 +833,7 @@ fn note_ctx(task: &Task, session: &str, note: String) -> Ctx {
     Ctx {
         reason: note,
         extraction_edge_exists: false,
-        actor: task.claim_fields().assignee.unwrap_or(session).to_string(),
+        actor: super::caller_name(task.claim_fields().assignee, Some(session)),
         session: session.to_string(),
     }
 }
