@@ -2414,7 +2414,6 @@ pub async fn stage_action(
                     }
                 };
 
-                let session_tag = format!("action:{}", eval.definition.slug);
                 let (before_status, after_status, after_payload) =
                     match crate::task::stage_task_transition_at(
                         &target_rec.row_id,
@@ -2422,7 +2421,7 @@ pub async fn stage_action(
                         new_status,
                         &note,
                         &eval.effective_principal,
-                        &session_tag,
+                        &format!("action:{}", eval.definition.slug),
                         now_ts,
                     ) {
                         Ok(res) => res,
@@ -5953,6 +5952,12 @@ mod tests {
             history[0]["note"],
             json!("Blocked on upstream valve maintenance")
         );
+        // The handler path names the action in `via`, the principal in `by`,
+        // and records no session of any kind.
+        assert_eq!(history[0]["via"], json!("action:link-and-transition"));
+        assert_eq!(history[0]["by"], json!("alice"));
+        assert!(history[0].get("session").is_none(), "{}", history[0]);
+        assert!(history[0].get("session_token").is_none(), "{}", history[0]);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
