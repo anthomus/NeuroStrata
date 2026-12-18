@@ -12279,15 +12279,6 @@ async fn handle_domain_registry(
     }
 }
 
-/// Retire a memory and store its replacement, keeping both.
-///
-/// docs/COGNITIVE_ARCHITECTURE.md section 2 promises that agents never
-/// overwrite history: the old node gets a `valid_to` stamp and a new node
-/// carries the correction. Only the reading half of that was ever built --
-/// `valid_to` was filtered on but never written -- so the only correction paths
-/// were destructive rewrites, and `/edit` additionally kept the old embedding.
-/// This is the writing half. It adds rather than overwrites, so it is reachable
-/// over MCP where edit, delete and move are not.
 /// The refusals a supersede makes from the row it read. A task supersede
 /// runs them on its first read, before the embed, and again on the reread
 /// under the parent-moves lock.
@@ -12354,6 +12345,15 @@ async fn supersede_row_refusal(
     None
 }
 
+/// Retire a memory and store its replacement, keeping both.
+///
+/// docs/COGNITIVE_ARCHITECTURE.md section 2 promises that agents never
+/// overwrite history: the old node gets a `valid_to` stamp and a new node
+/// carries the correction. Only the reading half of that was ever built --
+/// `valid_to` was filtered on but never written -- so the only correction paths
+/// were destructive rewrites, and `/edit` additionally kept the old embedding.
+/// This is the writing half. It adds rather than overwrites, so it is reachable
+/// over MCP where edit, delete and move are not.
 async fn handle_supersede_memory(
     arguments: Value,
     emb: Arc<dyn Embedder>,
@@ -23276,6 +23276,14 @@ mod tests {
         assert_eq!(store.list("probe", None, None).await.unwrap().len(), rows);
     }
 
+    /// Awaits one step of a test that holds calls at a gate. A step that waits
+    /// on a lock it should not need fails here instead of hanging the run.
+    async fn bounded<T>(step: impl std::future::Future<Output = T>) -> T {
+        tokio::time::timeout(std::time::Duration::from_secs(60), step)
+            .await
+            .expect("a gated step did not finish within 60 seconds")
+    }
+
     /// Embeds only once released, so a test can act while a call waits on it.
     struct GateEmbedder {
         started: Arc<tokio::sync::Notify>,
@@ -23469,7 +23477,7 @@ mod tests {
             store.clone(),
             quiet_bus(),
         ));
-        started.notified().await;
+        bounded(started.notified()).await;
 
         // Take B out of A, then put A under B.
         let (moves_store, a_moved, b_moved) = (store.clone(), a.clone(), b.clone());
@@ -23491,9 +23499,9 @@ mod tests {
             "a parent move ran during the supersede"
         );
         release.notify_one();
-        let reply = supersede.await.unwrap();
+        let reply = bounded(supersede).await.unwrap();
         let b_new = new_id_from(&reply);
-        let (out, under) = moves.await.unwrap();
+        let (out, under) = bounded(moves).await.unwrap();
 
         // B was replaced while its move waited: the move is refused and
         // names the replacement, and B stays retired.
@@ -23560,17 +23568,17 @@ mod tests {
             store.clone(),
             quiet_bus(),
         ));
-        started.notified().await;
-        let first = handle_supersede_memory(
+        bounded(started.notified()).await;
+        let first = bounded(handle_supersede_memory(
             args("the first wording"),
             Arc::new(StubEmbedder),
             store.clone(),
             quiet_bus(),
-        )
+        ))
         .await;
         let first_id = new_id_from(&first);
         release.notify_one();
-        let refused = slow.await.unwrap();
+        let refused = bounded(slow).await.unwrap();
         assert!(
             refused.contains(&format!("replaced by {first_id} meanwhile"))
                 && refused.contains(&format!("Retry the supersede with id {first_id}")),
@@ -23607,13 +23615,13 @@ mod tests {
             serde_json::json!({ "namespace": "probe", "title": "the child", "parent_id": parent }),
             gate,
         ));
-        started.notified().await;
-        let moved = handle_supersede_memory(
+        bounded(started.notified()).await;
+        let moved = bounded(handle_supersede_memory(
             serde_json::json!({ "id": parent, "namespace": "probe", "content": "the epic, reworded" }),
             Arc::new(StubEmbedder),
             store.clone(),
             quiet_bus(),
-        )
+        ))
         .await;
         let successor = new_id_from(&moved);
         release.notify_one();
@@ -23625,7 +23633,7 @@ mod tests {
             }
         });
         let reply: Value =
-            serde_json::from_str(&slow.await.unwrap()).expect("create replies with json");
+            serde_json::from_str(&bounded(slow).await.unwrap()).expect("create replies with json");
         pass.abort();
         let child = reply["id"].as_str().expect("id").to_string();
 
