@@ -34,6 +34,7 @@ use tokio::io::{self, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use uuid::Uuid;
 
 use crate::events::{RecursionToken, ThalamicBus, ThalamicPulse};
+use crate::graph_read::memories_for_file::{not_shown_entry, split_whole_within};
 use crate::guard::{BehavioralRule, GuardValidator, ValidateResponse};
 use crate::task::intake::{
     undisposed_high_confidence_obligations, CreateReceiptRequest, Disposition,
@@ -180,6 +181,22 @@ pub(crate) fn resolve_request_principal(client_requested_principal: Option<&str>
     )
 }
 
+/// The shared services one MCP request runs against, grouped for the internal
+/// dispatch so it takes the request and the context instead of eight
+/// positional handles that are always passed together.
+struct McpRequestContext {
+    emb: Arc<dyn Embedder>,
+    store: Arc<dyn VectorStore>,
+    ingests: Arc<crate::ingest_jobs::IngestJobs>,
+    deduplication_checker: Option<Arc<crate::judgment::DeduplicationChecker>>,
+    bus: Arc<crate::events::ThalamicBus>,
+    watch: Option<Arc<crate::ingest_watch::IngestWatchService>>,
+    delivered: crate::context::delivered::DeliveredLedger,
+}
+
+// The public entry-point signature is consumed by the daemon and external
+// callers; grouping its handles would break that API, so it stays positional.
+// Retained for its tests: the daemon drives the principal-scoped variant.
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub async fn process_mcp_request_with_watch(
@@ -194,17 +211,21 @@ pub async fn process_mcp_request_with_watch(
 ) -> Value {
     _with_watch(
         request,
-        emb,
-        store,
-        ingests,
-        deduplication_checker,
-        bus,
-        watch,
-        delivered,
+        McpRequestContext {
+            emb,
+            store,
+            ingests,
+            deduplication_checker,
+            bus,
+            watch,
+            delivered,
+        },
     )
     .await
 }
 
+// The public entry-point signature is consumed by the daemon and external
+// callers; grouping its handles would break that API, so it stays positional.
 #[allow(clippy::too_many_arguments)]
 pub async fn process_mcp_request_with_watch_and_principal(
     request: JsonRpcRequest,
@@ -217,19 +238,18 @@ pub async fn process_mcp_request_with_watch_and_principal(
     delivered: crate::context::delivered::DeliveredLedger,
     authenticated_principal: String,
 ) -> Value {
+    let ctx = McpRequestContext {
+        emb,
+        store,
+        ingests,
+        deduplication_checker,
+        bus,
+        watch,
+        delivered,
+    };
     REQUEST_AUTHENTICATED_PRINCIPAL
         .scope(authenticated_principal, async move {
-            _with_watch(
-                request,
-                emb,
-                store,
-                ingests,
-                deduplication_checker,
-                bus,
-                watch,
-                delivered,
-            )
-            .await
+            _with_watch(request, ctx).await
         })
         .await
 }
@@ -247,14 +267,44 @@ pub async fn process_mcp_request(
 ) -> Value {
     _with_watch(
         request,
+        McpRequestContext {
+            emb,
+            store,
+            ingests,
+            deduplication_checker,
+            bus,
+            watch: None,
+            // No daemon behind this wrapper, so nothing outlives the call.
+            delivered: crate::context::delivered::DeliveredLedger::default(),
+        },
+    )
+    .await
+}
+
+async fn _with_watch(request: JsonRpcRequest, ctx: McpRequestContext) -> Value {
+    let McpRequestContext {
         emb,
         store,
         ingests,
         deduplication_checker,
         bus,
-        None,
-        // No daemon behind this wrapper, so nothing outlives the call.
-        crate::context::delivered::DeliveredLedger::default(),
+        watch,
+        delivered,
+    } = ctx;
+    let (label, namespace) = mcp_store_caller(&request);
+    crate::store::ladybug::with_store_caller(
+        label,
+        namespace,
+        _with_watch_inner(
+            request,
+            emb,
+            store,
+            ingests,
+            deduplication_checker,
+            bus,
+            watch,
+            delivered,
+        ),
     )
     .await
 }
@@ -316,35 +366,6 @@ mod store_caller_tests {
         assert_eq!(label, "mcp:tools/list");
         assert_eq!(namespace, None);
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn _with_watch(
-    request: JsonRpcRequest,
-    emb: Arc<dyn Embedder>,
-    store: Arc<dyn VectorStore>,
-    ingests: Arc<crate::ingest_jobs::IngestJobs>,
-    deduplication_checker: Option<Arc<crate::judgment::DeduplicationChecker>>,
-    bus: Arc<crate::events::ThalamicBus>,
-    watch: Option<Arc<crate::ingest_watch::IngestWatchService>>,
-    delivered: crate::context::delivered::DeliveredLedger,
-) -> Value {
-    let (label, namespace) = mcp_store_caller(&request);
-    crate::store::ladybug::with_store_caller(
-        label,
-        namespace,
-        _with_watch_inner(
-            request,
-            emb,
-            store,
-            ingests,
-            deduplication_checker,
-            bus,
-            watch,
-            delivered,
-        ),
-    )
-    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -745,14 +766,14 @@ async fn _with_watch_inner(
                     },
                     {
                         "name": "neurostrata_task_claim",
-                        "description": "Claim a task for this session (open -> in_progress). Refused while another live session holds it; a stale claim (no call from its holder for 60 minutes; for a claim made before claims were recorded, no task update for 60 minutes) is released and taken over. takeover: true with a reason and holder_session_id (the holding session, as the refusal names it) takes a live claim at once: use it only when the owner says the holding session is gone. A subagent of the holding session counts as the holder. With session_id, auto_retrieved_context leaves out the memories this session's context already holds and names them in already_delivered; neurostrata_get_memory returns one whole. This needs a client that reports session starts and compactions; others, and a subagent (agent_id), get everything. Nothing is left out of subagent_prompt_injection as already delivered. Lost-reply give-back uses the same request_id/pending/settled/forget_request semantics as neurostrata_context_plan file-touch; omitting them preserves existing once-per-context behavior. Golden Rules are delivered whole in rank order up to a 6,500-byte rendered-text budget per reply; rules that do not fit are omitted and may appear on a later call (a single oversized first rule is shown whole). A successful claim's reply (a refusal is an error and carries neither) lists the memories tied to the task in task_decisions and recent ruling notes from related tasks in related_rulings, as task_get does.",
+                        "description": "Claim a task for this session (open -> in_progress). Refused while another live session holds it; a stale claim (no call from its holder for 60 minutes; for a claim made before claims were recorded, no task update for 60 minutes) is released and taken over. takeover: true with a reason and holder_session_id (the holding session, as the refusal names it) takes a live claim at once: use it only when the owner says the holding session is gone. A subagent of the holding session counts as the holder. With session_id, auto_retrieved_context leaves out the memories this session's context already holds and names them in already_delivered; neurostrata_get_memory returns one whole. This needs a client that reports session starts and compactions; others, and a subagent (agent_id), get everything. Nothing is left out of subagent_prompt_injection as already delivered. Lost-reply give-back uses the same request_id/pending/settled/forget_request semantics as neurostrata_context_plan file-touch; omitting them preserves existing once-per-context behavior. Golden Rules are delivered whole in rank order up to a 6,500-byte rendered-text budget per reply; rules that do not fit are omitted and may appear on a later call (a single oversized first rule is shown whole). A successful claim's reply (a refusal is an error and carries neither) lists the memories tied to the task in task_decisions and recent ruling notes from related tasks in related_rulings, as task_get does; with session_id, a related ruling this session's context already holds is left out and named in related_rulings_already_delivered, and a ruling tied to the task after the first claim is new to the context and still sent.",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
                                 "id": { "type": "string", "description": "The task id, e.g. 'myproj-x7q2'." },
                                 "namespace": { "type": "string", "description": "The exact project name." },
                                 "assignee": { "type": "string", "description": "Who is doing the work (the agent or operator name)." },
-                                "session_id": { "type": "string", "description": "Unique id of this session; the exclusivity check compares it against the holder's." },
+                                "session_id": { "type": "string", "description": "Unique id of this session; the exclusivity check compares it against the holder's. With it, memories and related rulings this session's context already holds are left out of the reply." },
                                 "agent_id": { "type": "string", "description": "Optional id of the subagent making the call, beside its session's session_id. Recorded as the holder's agent only when the subagent claims a task no one holds." },
                                 "takeover": { "type": "boolean", "description": "Take another session's live claim at once. Only on the owner's word, when the holding session is gone; needs reason. Defaults to false." },
                                 "reason": { "type": "string", "description": "Why the claim is taken over; recorded in the claim's history. Required with takeover." },
@@ -761,7 +782,7 @@ async fn _with_watch_inner(
                                 "branch": { "type": "string", "description": "Optional caller git branch for strict push-gate scoping." },
                                 "project_root": { "type": "string", "description": "Optional caller project root path used to capture worktree and branch scope." },
                                 "event_id": { "type": "string", "description": "Optional idempotency event ID for the claim receipt." },
-                                "stateless": { "type": "boolean", "description": "Leave nothing out of auto_retrieved_context and record nothing as delivered." },
+                                "stateless": { "type": "boolean", "description": "Leave nothing out (auto_retrieved_context or related_rulings) and record nothing as delivered." },
                                 "request_id": { "type": "string", "description": "Optional caller-chosen request id for this reply. Pair with pending:true to hold delivery keys until settled; resend/give back after a lost reply with forget_request. Omit for default once-per-context delivery." },
                                 "pending": { "type": "boolean", "description": "When true, record delivery keys as pending for request_id so a lost reply can be given back with forget_request or finalized with settled. Requires non-blank request_id." },
                                 "settled": { "type": "array", "items": { "type": "string" }, "description": "Request ids whose pending delivery keys are now confirmed delivered; applied before planning." },
@@ -3356,9 +3377,7 @@ async fn file_touch_plan(
     delivered: &crate::context::delivered::DeliveredLedger,
 ) -> String {
     use crate::context::delivered::{delivery_key, EpochStart, SessionScope};
-    use crate::graph_read::memories_for_file::{
-        not_shown_entry, split_whole_within, DEFAULT_LIMIT, DEFAULT_MEMORY_TYPES,
-    };
+    use crate::graph_read::memories_for_file::{DEFAULT_LIMIT, DEFAULT_MEMORY_TYPES};
     let refuse = |error: String| serde_json::json!({"ok": false, "error": error}).to_string();
     let namespace = arguments
         .get("namespace")
@@ -3459,6 +3478,9 @@ async fn file_touch_plan(
     // Per file, its memories the session does not hold yet, in rank order.
     let mut per_file: Vec<Vec<Value>> = Vec::with_capacity(paths.len());
     let mut already_delivered: Vec<String> = Vec::new();
+    // Keys the decision above suppressed: kept out of the reply only while the
+    // ledger still holds them (see the render/record step below).
+    let mut suppressed_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
     for path in paths {
         let mut entry = serde_json::json!({"path": path, "memories": [], "not_shown": []});
         let mut rows = Vec::new();
@@ -3517,7 +3539,7 @@ async fn file_touch_plan(
                         if !already_delivered.contains(&hit.id) {
                             already_delivered.push(hit.id.clone());
                         }
-                        continue;
+                        suppressed_keys.insert(key.clone());
                     }
                     row["delivery_key"] = serde_json::json!(key);
                     rows.push(row);
@@ -3529,33 +3551,75 @@ async fn file_touch_plan(
         files.push(entry);
         per_file.push(rows);
     }
-    // Every file's first memory, then every file's second; a memory that
-    // governs two touched files is dealt once, for the first.
-    let mut owner: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-    let mut dealt: Vec<Value> = Vec::new();
-    let depth = per_file.iter().map(Vec::len).max().unwrap_or(0);
-    for turn in 0..depth {
-        for (n, rows) in per_file.iter().enumerate() {
-            if let Some(row) = rows.get(turn) {
-                let id = row["id"].as_str().unwrap_or_default().to_string();
-                if let std::collections::hash_map::Entry::Vacant(entry) = owner.entry(id) {
-                    entry.insert(n);
-                    dealt.push(row.clone());
-                }
-            }
-        }
-    }
     let max_chars = arguments
         .get("max_bytes")
         .and_then(Value::as_u64)
         .map_or(FILE_TOUCH_MAX_CHARS, |n| n as usize);
+    let (mut reply, sent) = file_touch_render(
+        &files,
+        &per_file,
+        &not_looked_up,
+        &suppressed_keys,
+        max_chars,
+        true,
+    );
+    if let (Some(scope), Some(epoch)) = (&scope, epoch) {
+        // A caller that gives up waiting names this request in
+        // forget_request, so a reply that never arrived is not recorded.
+        // A call the guard may still deny (pending) holds its keys back
+        // from suppressing other calls until it is settled; it always has
+        // a request id (checked above).
+        if delivered.record(scope, Some(epoch), request, pending, &sent) {
+            reply["already_delivered"] = serde_json::json!(already_delivered);
+        } else {
+            // The context was cleared or compacted after the lookup: nothing
+            // in it is held, so render every row again and record nothing.
+            reply = file_touch_render(
+                &files,
+                &per_file,
+                &not_looked_up,
+                &suppressed_keys,
+                max_chars,
+                false,
+            )
+            .0;
+        }
+    }
+    reply.to_string()
+}
+
+/// Renders the `file_touch` reply for `per_file` and returns the delivery keys
+/// sent whole. Rows the session already holds (`suppressed_keys`) are left out
+/// only while `suppress` holds: a refused record renders again without them,
+/// because the new context holds none of them.
+fn file_touch_render(
+    files: &[Value],
+    per_file: &[Vec<Value>],
+    not_looked_up: &[&str],
+    suppressed_keys: &std::collections::HashSet<String>,
+    max_chars: usize,
+    suppress: bool,
+) -> (Value, Vec<String>) {
+    let rows_per_file: Vec<Vec<Value>> = per_file
+        .iter()
+        .map(|rows| {
+            rows.iter()
+                .filter(|row| {
+                    !suppress
+                        || !suppressed_keys
+                            .contains(row["delivery_key"].as_str().unwrap_or_default())
+                })
+                .cloned()
+                .collect()
+        })
+        .collect();
     // The budget covers what the plugin shows: a heading per file, the
     // whole lines, the pointer lines and, when something is left out, one
     // bounded overflow line.
     let units = |s: &str| s.encode_utf16().count();
     let headings: usize = files
         .iter()
-        .zip(&per_file)
+        .zip(&rows_per_file)
         .filter(|(_, rows)| !rows.is_empty())
         .map(|(entry, _)| {
             let label = entry
@@ -3563,10 +3627,7 @@ async fn file_touch_plan(
                 .or_else(|| entry.get("path"))
                 .and_then(Value::as_str)
                 .unwrap_or_default();
-            "[NeuroStrata Governing Memories for ]
-"
-            .len()
-                + units(label)
+            "[NeuroStrata Governing Memories for ]\n".len() + units(label)
         })
         .sum();
     // The overflow line gets what is left of the budget, up to its cap.
@@ -3578,6 +3639,22 @@ async fn file_touch_plan(
     let budget = max_chars
         .saturating_sub(headings)
         .saturating_sub(overflow_chars);
+    // Every file's first memory, then every file's second; a memory that
+    // governs two touched files is dealt once, for the first.
+    let mut owner: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut dealt: Vec<Value> = Vec::new();
+    let depth = rows_per_file.iter().map(Vec::len).max().unwrap_or(0);
+    for turn in 0..depth {
+        for (n, rows) in rows_per_file.iter().enumerate() {
+            if let Some(row) = rows.get(turn) {
+                let id = row["id"].as_str().unwrap_or_default().to_string();
+                if let std::collections::hash_map::Entry::Vacant(entry) = owner.entry(id) {
+                    entry.insert(n);
+                    dealt.push(row.clone());
+                }
+            }
+        }
+    }
     // A memory goes whole only with room left for the pointer of every
     // memory after it, so the lines stay within the budget; every memory
     // left out keeps its pointer, past the budget only when the pointers
@@ -3585,6 +3662,7 @@ async fn file_touch_plan(
     let (whole, pointers) = split_whole_within(dealt, budget);
     let file_of = |row: &Value| owner[row["id"].as_str().unwrap_or_default()];
     let mut sent: Vec<String> = Vec::new();
+    let mut files = files.to_vec();
     for row in whole {
         sent.extend(row["delivery_key"].as_str().map(String::from));
         let entry = &mut files[file_of(&row)];
@@ -3617,16 +3695,7 @@ async fn file_touch_plan(
             reply["overflow"] = serde_json::json!(cut);
         }
     }
-    if let (Some(scope), Some(epoch)) = (&scope, epoch) {
-        // A caller that gives up waiting names this request in
-        // forget_request, so a reply that never arrived is not recorded.
-        // A call the guard may still deny (pending) holds its keys back
-        // from suppressing other calls until it is settled; it always has
-        // a request id (checked above).
-        delivered.record(scope, Some(epoch), request, pending, &sent);
-        reply["already_delivered"] = serde_json::json!(already_delivered);
-    }
-    reply.to_string()
+    (reply, sent)
 }
 
 /// A memory row as recall tools send it: the hit with the deprecation and
@@ -7441,6 +7510,7 @@ async fn snapshot_migration_notice(
     }
 }
 
+// Retained for its unit tests; the live path reads through the delivery seam.
 #[cfg(test)]
 async fn handle_get_snapshot(
     arguments: Value,
@@ -7462,6 +7532,7 @@ async fn get_snapshot_with_delivery(
     get_snapshot_reading_with_delivery(arguments, store, SnapshotRead::Narrow, delivered).await
 }
 
+// Retained for its unit tests; the live path reads through the delivery seam.
 #[cfg(test)]
 async fn get_snapshot_reading(
     arguments: Value,
@@ -8393,11 +8464,29 @@ async fn get_snapshot_reading_with_delivery(
         || reply_lease
             .as_ref()
             .is_some_and(|rc| delivered.epoch(&rc.scope) != rc.epoch);
-    let delivery_plan = if stale_epoch {
+    let mut delivery_plan = if stale_epoch {
         crate::context::delivered::plan_once(&delivered, None, &delivery_items, 5)
     } else {
         delivery_plan
     };
+    // Record here, before the reply is assembled: a clear or compaction that
+    // landed after the last check refuses the record, and the reply must then
+    // show everything rather than name rows the new context never got.
+    if !stale_epoch {
+        if let Some(lease) = &reply_lease {
+            let recorded = delivered.record(
+                &lease.scope,
+                Some(lease.epoch),
+                lease.request.as_deref(),
+                lease.pending,
+                &delivery_plan.keys,
+            );
+            if !recorded {
+                delivery_plan =
+                    crate::context::delivered::plan_once(&delivered, None, &delivery_items, 5);
+            }
+        }
+    }
 
     // Exclude both shown and already-delivered omitted rows from the strap so
     // a once-per-context row never reappears in the strap (spec §3.2 step 3).
@@ -8552,17 +8641,6 @@ async fn get_snapshot_reading_with_delivery(
         Some(hint) => format!("{snapshot}\n{hint}"),
         None => snapshot,
     };
-    if !stale_epoch {
-        if let Some(lease) = &reply_lease {
-            delivered.record(
-                &lease.scope,
-                Some(lease.epoch),
-                lease.request.as_deref(),
-                lease.pending,
-                &delivery_plan.keys,
-            );
-        }
-    }
     Ok(out)
 }
 
@@ -12505,10 +12583,8 @@ async fn handle_supersede_memory(
                 Ok(found) => found,
                 Err(e) => return e,
             };
-            let replaced_by = old_payload
-                .metadata
-                .get("superseded_by")
-                .and_then(Value::as_str);
+            let replaced_by =
+                crate::task::replaced_by(&old_payload, chrono::Utc::now().timestamp());
             if let Some(new_id) = replaced_by.filter(|_| was_live) {
                 return format!(
                     "Memory {} was replaced by {} meanwhile; nothing was changed. Retry the supersede with id {}.",
@@ -23622,6 +23698,71 @@ mod tests {
         let reply: Value = serde_json::from_str(&reply).expect("the claim succeeds");
         assert_eq!(reply["claimed"], true);
         assert_eq!(holder_of(&store, &new_id).await.as_deref(), Some("ses_b"));
+    }
+
+    /// The holder check would tell the caller to wait for the holder of a
+    /// task that is history; the replacement is the answer instead.
+    #[tokio::test]
+    async fn a_held_task_that_was_replaced_names_its_replacement() {
+        let (store, _) = store_with_one_rule("probe").await;
+        let id = task_titled(&store, "the task").await;
+        let update = |args: Value| {
+            let mut all = serde_json::json!({ "namespace": "probe", "id": id });
+            all.as_object_mut()
+                .unwrap()
+                .extend(args.as_object().unwrap().clone());
+            crate::task::handle_task_update(all, Arc::new(StubEmbedder), store.clone())
+        };
+        claim_as(store.clone(), id.clone(), "ses_a").await;
+        let blocked = update(serde_json::json!({
+            "status": "blocked", "note": "waiting", "session_id": "ses_a"
+        }))
+        .await;
+        assert!(!blocked.starts_with("ERROR"), "{blocked}");
+        let reply = handle_supersede_memory(
+            serde_json::json!({ "id": id, "namespace": "probe", "content": "the task, reworded" }),
+            Arc::new(StubEmbedder),
+            store.clone(),
+            quiet_bus(),
+        )
+        .await;
+        let new_id = new_id_from(&reply);
+        let (_, before) = store.get("probe", &id).await.unwrap().unwrap();
+        for caller in [
+            serde_json::json!({ "status": "in_progress", "session_id": "ses_b" }),
+            serde_json::json!({ "status": "in_progress" }),
+        ] {
+            assert_eq!(
+                update(caller.clone()).await,
+                format!("ERROR: task {id} was replaced by {new_id}. Claim {new_id} instead."),
+                "{caller}"
+            );
+        }
+        let (_, after) = store.get("probe", &id).await.unwrap().unwrap();
+        assert_eq!(after.metadata, before.metadata);
+    }
+
+    /// An imported row may carry a blank `superseded_by`, which names no
+    /// replacement: the task is live and can be superseded.
+    #[tokio::test]
+    async fn a_task_with_a_blank_successor_can_be_superseded() {
+        let (store, _) = store_with_one_rule("probe").await;
+        for blank in ["", "  "] {
+            let id = task_titled(&store, "the task").await;
+            let (vector, mut row) = store.get("probe", &id).await.unwrap().unwrap();
+            row.metadata["superseded_by"] = serde_json::json!(blank);
+            store.upsert("probe", &id, vector, row).await.unwrap();
+            let reply = handle_supersede_memory(
+                serde_json::json!({ "id": id, "namespace": "probe", "content": "the task, reworded" }),
+                Arc::new(StubEmbedder),
+                store.clone(),
+                quiet_bus(),
+            )
+            .await;
+            let new_id = new_id_from(&reply);
+            let (_, old) = store.get("probe", &id).await.unwrap().unwrap();
+            assert_eq!(old.metadata["superseded_by"], new_id.as_str(), "{reply}");
+        }
     }
 
     /// The supersede reads the task again after its embed, so a claim made
