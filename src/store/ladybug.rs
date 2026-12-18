@@ -1900,6 +1900,9 @@ pub struct LadybugStore {
     pub metrics: Arc<crate::time_series::TimeSeriesStore>,
     /// Optional disk-backed Tantivy full-text index, opened lazily.
     pub tantivy_lexical: Arc<std::sync::RwLock<Option<crate::lexical::TantivyLexicalIndex>>>,
+    /// Namespaces whose Tantivy refresh failed after a pointer change. The next
+    /// search rebuilds them: the open index may lack rows the pointer reaches.
+    tantivy_refresh_failed: std::sync::Mutex<HashSet<String>>,
     /// Embedding-space identity registry (Composite Recommendation #11):
     /// the first `EmbeddingDescriptor` recorded per namespace in `init` is
     /// authoritative for the store's lifetime; a later descriptor that fails
@@ -7460,6 +7463,7 @@ impl LadybugStore {
                 .with_anomaly_callback(std::sync::Arc::new(|_key, _sample| {})),
             ),
             tantivy_lexical: Arc::new(std::sync::RwLock::new(None)),
+            tantivy_refresh_failed: std::sync::Mutex::new(HashSet::new()),
             embedding_registry: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             embed_config_dir: crate::embed::config_dir(),
             serving_descriptor: std::sync::Mutex::new(None),
@@ -13555,6 +13559,18 @@ impl LadybugStore {
             let idx = guard.as_ref().expect("tantivy open");
             idx.rebuild_scoped(&rows_data, namespace)?
         };
+        {
+            let mut failed = self
+                .tantivy_refresh_failed
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            match namespace {
+                Some(ns) => {
+                    failed.remove(ns);
+                }
+                None => failed.clear(),
+            }
+        }
         Ok((indexed, crate::lexical::INDEX_VERSION.to_string()))
     }
 
@@ -13563,8 +13579,8 @@ impl LadybugStore {
     ///
     /// Best-effort by design: the graph flip already committed, and every
     /// lexical read re-checks the row's generation against the pointers, so a
-    /// failed refresh delays index hygiene but cannot surface a stale row. The
-    /// next load/rebuild retries.
+    /// failed refresh cannot surface a stale row. It can leave out rows the
+    /// pointer reaches again, so the next search of the namespace retries it.
     async fn refresh_lexical_after_pointer_change(&self, namespace: &str) {
         // Hold the refresh lock across invalidation and rebuild: a concurrent
         // rebuild that fetched the pre-publish rows waits here instead of
@@ -13579,6 +13595,10 @@ impl LadybugStore {
         if tantivy_open {
             if let Err(e) = self.rebuild_tantivy_lexical_locked(Some(namespace)).await {
                 tracing::warn!("lexical refresh after publish failed for {namespace}: {e}");
+                self.tantivy_refresh_failed
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(namespace.to_string());
             }
         }
     }
@@ -13774,11 +13794,17 @@ impl LadybugStore {
             return Ok(crate::traits::LexicalSearchOutcome::new(Vec::new(), false));
         }
         self.init(namespace).await?;
-        if self
-            .tantivy_lexical
-            .read()
+        let refresh_failed = self
+            .tantivy_refresh_failed
+            .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .is_none()
+            .contains(namespace);
+        if refresh_failed
+            || self
+                .tantivy_lexical
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_none()
         {
             let _ = self.rebuild_tantivy_lexical(Some(namespace)).await?;
         }
@@ -53863,6 +53889,13 @@ eurostrata\src\daemon.rs",
             store.search("gen", vec![0.5; 4], 10, false, false).await
         }
 
+        async fn tantivy_search(store: &LadybugStore) -> Result<Vec<SearchResult>> {
+            Ok(store
+                .search_tantivy_lexical("gen", "poolneedle", 10, false, false, &[], "admin")
+                .await?
+                .results)
+        }
+
         fn assert_pool_full<T>(what: &str, result: Result<T>) {
             let Err(err) = result else {
                 panic!("{what} hid a full buffer pool behind a successful reply");
@@ -53873,6 +53906,47 @@ eurostrata\src\daemon.rs",
                 message.contains("The buffer pool is full"),
                 "{what}: {message}"
             );
+        }
+
+        /// A refresh that fails after a pointer change is retried by the next
+        /// search. Otherwise a row the pointer reaches again (a rollback) stays
+        /// out of the open index, and search reports it as not there.
+        #[tokio::test]
+        async fn a_failed_lexical_refresh_is_retried_by_the_next_search() {
+            let (_dir, store, _gone, current) = store_with_a_superseded_row().await;
+            let ids = |rows: Vec<SearchResult>| -> Vec<String> {
+                rows.into_iter().map(|row| row.id).collect()
+            };
+            assert_eq!(
+                ids(tantivy_search(&store).await.expect("warm search")),
+                vec![current.clone()]
+            );
+            // As after a rollback: the pointer reaches the row, the open index
+            // does not hold it.
+            store
+                .tantivy_lexical
+                .read()
+                .unwrap()
+                .as_ref()
+                .expect("the warm search opened the index")
+                .delete_memory("gen", &current)
+                .expect("drop the row from the index");
+            assert!(tantivy_search(&store).await.expect("search").is_empty());
+
+            let faults = FaultGuard::arm(
+                &store,
+                &[fault_injection::Fault::GenerationPointersPoolFull],
+            );
+            store.refresh_lexical_after_pointer_change("gen").await;
+            drop(faults);
+
+            assert_eq!(
+                ids(tantivy_search(&store)
+                    .await
+                    .expect("search after the fault")),
+                vec![current]
+            );
+            assert!(store.tantivy_refresh_failed.lock().unwrap().is_empty());
         }
 
         /// A pointer lookup that runs out of buffer pool fails the read. Read
@@ -53892,6 +53966,12 @@ eurostrata\src\daemon.rs",
             );
             assert_eq!(
                 ids(vector_search(&store).await.expect("search")),
+                vec![current.clone()]
+            );
+            // Open the index first, so the fault below meets the search's own
+            // pointer lookup and not the one in a first rebuild.
+            assert_eq!(
+                ids(tantivy_search(&store).await.expect("warm search")),
                 vec![current.clone()]
             );
 
