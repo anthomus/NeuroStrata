@@ -25,6 +25,8 @@ export interface PluginConfig {
     tokenFile: string | null;
     strictMode: boolean;
     requestTimeoutMs: number;
+    /** Total time a subagent launch may wait for its task lookup. */
+    subagentLookupTimeoutMs: number;
     intentDetection: {
         enabled: boolean;
         injectReminder: boolean;
@@ -345,7 +347,8 @@ export declare class NeuroStrataMCPClient {
     });
     /** Drain the advisory captured by the last errored callTool, if any. */
     flushPendingAdvisory(): string | null;
-    callTool(name: string, args: unknown): Promise<string>;
+    /** `deadline` (epoch ms) replaces the client's own request limit. */
+    callTool(name: string, args: unknown, deadline?: number): Promise<string>;
     /**
      * POSTs one lifecycle report. Never throws: a daemon that is down or hung
      * gives `{ok: false, status: 0}` within SESSION_EVENT_TIMEOUT_MS, and an
@@ -954,6 +957,8 @@ export declare function detectCodeMode(ctx?: any, cfg?: PluginConfig): boolean;
 export interface SubagentHeaderOptions {
     agentId?: string | null;
     codeMode?: boolean;
+    /** The daemon did not answer, so whether a task is claimed is not known. */
+    taskLookupFailed?: boolean;
 }
 /**
  * Render a value inside a markdown backtick code span without allowing a
@@ -985,9 +990,10 @@ export declare function resolveActiveTaskFromDaemon(namespace: string, preferred
 /**
  * Prefetch governing memories for repo file paths mentioned in a subagent prompt and
  * inject the daemon's subagent_prompt_injection plus any recalled snippets into the
- * target prompt. Idempotent.
+ * target prompt. Idempotent. `sessionId` is the launching session; `taskId` counts
+ * only without one (see [lookUpLaunchTask]).
  */
-export declare function enrichAndInjectSubagentPrompt(target: Record<string, unknown>, namespace: string, taskId?: string | null): Promise<boolean>;
+export declare function enrichAndInjectSubagentPrompt(target: Record<string, unknown>, namespace: string, taskId?: string | null, sessionId?: string): Promise<boolean>;
 export declare let activeSessionId: string | null;
 export declare let activeTaskId: string | null;
 export declare let mutationsSinceNote: number;

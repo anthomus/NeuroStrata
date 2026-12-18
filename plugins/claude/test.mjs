@@ -1715,8 +1715,16 @@ test('an Agent launch gets the task context block through the runner', async () 
                   text: JSON.stringify({
                     tasks: [
                       {
+                        id: 'task-other',
+                        status: 'in_progress',
+                        session_token: 'sid:0000000000000000',
+                        worktree: repo,
+                        subagent_prompt_injection: '### Context of task-other'
+                      },
+                      {
                         id: 'task-1',
                         status: 'in_progress',
+                        session_id: 'ses-a',
                         subagent_prompt_injection: '### Context of task-1'
                       }
                     ]
@@ -1756,6 +1764,7 @@ test('an Agent launch gets the task context block through the runner', async () 
       .updatedInput
     const { prompt: brief, ...launchOthers } = launch
     assert.ok(prompt.includes('### Context of task-1'), prompt)
+    assert.ok(!prompt.includes('task-other'), prompt)
     assert.ok(prompt.endsWith(brief), prompt)
     assert.deepEqual(others, launchOthers)
   } finally {

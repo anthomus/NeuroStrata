@@ -365,6 +365,16 @@ function createMockDaemonServer({
           if (name === 'neurostrata_task_list') {
             counters.taskList++
             counters.taskListArgs.push(params.arguments ?? {})
+            if (typeof returnTask === 'function') {
+              // The reply text, or a promise of it; undefined never answers.
+              void Promise.resolve(returnTask(params.arguments ?? {})).then(
+                (text) => {
+                  if (text !== undefined)
+                    respond({ content: [{ type: 'text', text }] })
+                }
+              )
+              return
+            }
             respond({
               content: [
                 {
@@ -1491,11 +1501,13 @@ describe('resolveActiveTaskFromDaemon', () => {
       // The lean answer is not kept as "this task has no block".
       const out = await handleHookEvent({
         hook_event_name: 'PreToolUse',
+        session_id: 'sess-d1',
         tool_name: 'Task',
         tool_input: { prompt: 'do the work' }
       })
-      assert.equal(counters.taskList, 2)
-      assert.notEqual(counters.taskListArgs[1].include_prompt_injection, false)
+      assert.equal(counters.taskList, 3)
+      assert.equal(counters.taskListArgs[1].include_prompt_injection, false)
+      assert.equal(counters.taskListArgs[2].include_prompt_injection, true)
       assert.ok(
         out.hookSpecificOutput.updatedInput.prompt.includes(
           '### Injected daemon context'
@@ -1530,6 +1542,7 @@ describe('resolveActiveTaskFromDaemon', () => {
       }
       const out = await handleHookEvent({
         hook_event_name: 'PreToolUse',
+        session_id: 'sess-d1',
         tool_name: 'Agent',
         tool_input: { ...launch }
       })
@@ -1568,9 +1581,14 @@ describe('resolveActiveTaskFromDaemon', () => {
       assert.equal(counters.guardArgs[0].active_task_id, 'task-d1')
 
       const subagentInput = { prompt: 'do the work' }
-      await beforeExecFn({ tool: 'task', input: subagentInput })
-      assert.equal(counters.taskList, 2)
-      assert.notEqual(counters.taskListArgs[1].include_prompt_injection, false)
+      await beforeExecFn({
+        tool: 'task',
+        sessionID: 'sess-d1',
+        input: subagentInput
+      })
+      assert.equal(counters.taskList, 3)
+      assert.equal(counters.taskListArgs[1].include_prompt_injection, false)
+      assert.equal(counters.taskListArgs[2].include_prompt_injection, true)
       assert.ok(
         subagentInput.prompt.includes('### Injected daemon context'),
         `subagent prompt must carry the block, got ${subagentInput.prompt}`
@@ -1705,8 +1723,216 @@ describe('extractRepoFilePaths', () => {
   })
 })
 
+describe("a subagent launch gets only the launching session's own task", () => {
+  const HEADER = '### NeuroStrata Task & Graph Context'
+  const token = (sessionId) =>
+    `sid:${createHash('sha256').update(`neurostrata:session:v1:${sessionId}`).digest('hex').slice(0, 16)}`
+  const row = (id, sessionId, worktree = 'C:/elsewhere') => ({
+    id,
+    status: 'in_progress',
+    session_id: null,
+    session_token: token(sessionId),
+    worktree
+  })
+  /** Answers as the daemon does: blocks on request, `query` as a text match. */
+  const listing =
+    (rows) =>
+    ({ query, include_prompt_injection }) =>
+      JSON.stringify({
+        tasks: rows
+          .filter((r) => !query || r.id.includes(query))
+          .map((r) =>
+            include_prompt_injection === false
+              ? r
+              : { ...r, subagent_prompt_injection: `### Block of ${r.id}` }
+          )
+      })
+  const BUSY =
+    "ERROR: could not list tasks in 'ns': the database is busy: reading the database did not finish within 3s. No statement was dispatched, so retrying is safe.. Check neurostrata_list_namespaces."
+
+  /** One launch from session `mine`; `before` runs first. */
+  async function launch(
+    returnTask,
+    { event = { session_id: 'mine' }, config = {}, before, viaOpenCode } = {}
+  ) {
+    const { server, url, counters } = await createMockDaemonServer({
+      returnTask
+    })
+    try {
+      let beforeExec = null
+      await initialize({
+        config: {
+          namespace: 'ns',
+          endpoint: url,
+          bearerToken: 'tok',
+          strictMode: true,
+          requestTimeoutMs: 2000,
+          subagentLookupTimeoutMs: 2000,
+          ...config
+        },
+        hooks: {
+          beforeToolExec: async (fn) => {
+            beforeExec = fn
+          }
+        }
+      })
+      await before?.()
+      counters.taskListArgs.length = 0
+      let prompt
+      if (viaOpenCode) {
+        const input = { prompt: 'do the work' }
+        await beforeExec({ tool: 'task', input, ...event })
+        prompt = input.prompt
+      } else {
+        const out = await handleHookEvent({
+          hook_event_name: 'PreToolUse',
+          tool_name: 'Agent',
+          tool_input: { prompt: 'do the work' },
+          ...event
+        })
+        assert.equal(out.hookSpecificOutput.permissionDecision, 'allow')
+        prompt = out.hookSpecificOutput.updatedInput.prompt
+      }
+      assert.ok(prompt.startsWith(HEADER), prompt)
+      assert.ok(prompt.endsWith('do the work'), prompt)
+      return { prompt, asked: counters.taskListArgs }
+    } finally {
+      server.closeAllConnections?.()
+      server.close()
+      resetModuleState()
+    }
+  }
+
+  for (const viaOpenCode of [false, true]) {
+    const via = viaOpenCode ? 'execute.before' : 'PreToolUse'
+    const event = viaOpenCode ? { sessionID: 'mine' } : { session_id: 'mine' }
+
+    it(`${via}: another session's task in the same worktree is not injected`, async () => {
+      const { prompt, asked } = await launch(
+        listing([row('task-other', 'other', process.cwd())]),
+        { event, viaOpenCode }
+      )
+      assert.ok(prompt.includes('unclaimed (claim a task first)'), prompt)
+      assert.ok(!prompt.includes('task-other'), prompt)
+      assert.equal(asked.length, 1, 'no block is requested')
+    })
+
+    it(`${via}: the own task is found by session_token, and only its block is requested`, async () => {
+      const { prompt, asked } = await launch(
+        listing([
+          row('task-other', 'other', process.cwd()),
+          row('task-mine', 'mine'),
+          row('task-third', 'third')
+        ]),
+        { event, viaOpenCode }
+      )
+      assert.ok(prompt.includes('Active Task ID: `task-mine`'), prompt)
+      assert.ok(prompt.includes('### Block of task-mine'), prompt)
+      assert.ok(!prompt.includes('task-other'), prompt)
+      for (const args of asked) delete args.namespace
+      assert.deepEqual(asked, [
+        { status: 'in_progress', include_prompt_injection: false },
+        {
+          status: 'in_progress',
+          query: 'task-mine',
+          include_prompt_injection: true
+        }
+      ])
+    })
+  }
+
+  it('among several own tasks, the one of this worktree wins', async () => {
+    const { prompt } = await launch(
+      listing([
+        row('task-a', 'mine'),
+        row('task-b', 'mine', process.cwd()),
+        row('task-c', 'mine')
+      ])
+    )
+    assert.ok(prompt.includes('### Block of task-b'), prompt)
+  })
+
+  it('a row that only matches the query is not taken', async () => {
+    const { prompt } = await launch(
+      listing([row('task-10', 'other'), row('task-1', 'mine')])
+    )
+    assert.ok(prompt.includes('### Block of task-1\n'), prompt)
+    assert.ok(!prompt.includes('task-10'), prompt)
+  })
+
+  it('without a session id, a task the pre-edit guard picked from the listing is not injected', async () => {
+    const { prompt, asked } = await launch(
+      listing([row('task-other', 'other')]),
+      {
+        event: {},
+        before: () =>
+          handleHookEvent({
+            hook_event_name: 'PreToolUse',
+            tool_name: 'Bash',
+            tool_input: { command: 'cargo build' }
+          })
+      }
+    )
+    assert.ok(prompt.includes('unclaimed (claim a task first)'), prompt)
+    assert.ok(!prompt.includes('task-other'), prompt)
+    assert.equal(asked.length, 0)
+  })
+
+  it('a busy reply is asked again, for the listing and for the block', async () => {
+    const answer = listing([row('task-mine', 'mine')])
+    let calls = 0
+    const { prompt } = await launch((args) =>
+      ++calls % 2 === 1 ? BUSY : answer(args)
+    )
+    assert.ok(prompt.includes('### Block of task-mine'), prompt)
+    assert.equal(calls, 4)
+  })
+
+  it('a listing that never answers: the launch goes ahead and says the lookup failed', async () => {
+    const started = Date.now()
+    const { prompt } = await launch(() => undefined, {
+      config: { subagentLookupTimeoutMs: 300 }
+    })
+    assert.ok(Date.now() - started < 1500, 'the lookup has its own limit')
+    assert.ok(prompt.includes('could not be looked up'), prompt)
+    assert.ok(prompt.includes('neurostrata_task_list'), prompt)
+    assert.ok(!prompt.includes('unclaimed'), prompt)
+  })
+
+  it('a daemon that stays busy ends at the same limit', async () => {
+    const started = Date.now()
+    const { prompt } = await launch(() => BUSY, {
+      config: { subagentLookupTimeoutMs: 700 }
+    })
+    assert.ok(Date.now() - started < 1500, 'one limit for all tries')
+    assert.ok(prompt.includes('could not be looked up'), prompt)
+  })
+
+  it('when only the block fails, the header still names the task', async () => {
+    const answer = listing([row('task-mine', 'mine')])
+    const { prompt } = await launch(
+      (args) => (args.query ? undefined : answer(args)),
+      { config: { subagentLookupTimeoutMs: 400 } }
+    )
+    assert.ok(prompt.includes('Active Task ID: `task-mine`'), prompt)
+    assert.ok(!prompt.includes('### Block of'), prompt)
+  })
+
+  it('the lookup may take longer than one ordinary request', async () => {
+    const answer = listing([row('task-mine', 'mine')])
+    const { prompt } = await launch(
+      async (args) => {
+        await new Promise((done) => setTimeout(done, 400))
+        return answer(args)
+      },
+      { config: { requestTimeoutMs: 200 } }
+    )
+    assert.ok(prompt.includes('### Block of task-mine'), prompt)
+  })
+})
+
 describe('enrichAndInjectSubagentPrompt', () => {
-  it('injects header + recalls memories for repo paths (no task id -> resolves daemon)', async () => {
+  it('injects header + recalls memories for repo paths (no task id, no session id)', async () => {
     const { server, url } = await createMockDaemonServer()
     try {
       resetClientForTesting()
