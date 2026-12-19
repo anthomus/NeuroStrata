@@ -794,6 +794,7 @@ async fn _with_watch_inner(call: McpCall) -> Value {
                                 "namespace": { "type": "string", "description": "The exact project name." },
                                 "status": { "type": "string", "enum": ["open", "in_progress", "blocked", "done"], "description": "Only tasks in this state." },
                                 "assignee": { "type": "string", "description": "Only tasks claimed by this assignee." },
+                                "id": { "type": "string", "description": "Only the task with this id; the other filters still apply. Use it to get one task's subagent_prompt_injection without building the others." },
                                 "ready": { "type": "boolean", "description": "Only actionable work: open (not retired), with every blocker done. A retired blocker counts as done -- it is history, unless the row at the end of its supersession chain still carries the work." },
                                 "include_done": { "type": "boolean", "description": "Include finished tasks in the unfiltered listing." },
                                 "include_retired": { "type": "boolean", "description": "Include retired rows (superseded or expired) in the listing. They come back labelled retired: true -- history, not work." },

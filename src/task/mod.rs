@@ -9747,6 +9747,14 @@ pub async fn handle_task_list(args: Value, store: Arc<dyn VectorStore>) -> Strin
         },
     };
     let assignee_filter = arg_str(&args, "assignee").map(|s| s.to_string());
+    // A bad id is refused: read as "no id", it would build every task's block.
+    let id_filter = match args.get("id") {
+        None | Some(Value::Null) => None,
+        Some(_) => match required_str(&args, "id") {
+            Ok(id) => Some(id.to_string()),
+            Err(_) => return "ERROR: 'id' must be a task id.".to_string(),
+        },
+    };
     let include_done = args
         .get("include_done")
         .and_then(|v| v.as_bool())
@@ -9800,6 +9808,9 @@ pub async fn handle_task_list(args: Value, store: Arc<dyn VectorStore>) -> Strin
         tasks.retain(|m| {
             claim::legacy_view_of(m.payload.metadata.get("task")).assignee == Some(who.as_str())
         });
+    }
+    if let Some(id) = &id_filter {
+        tasks.retain(|m| &m.id == id);
     }
     if !include_retired {
         tasks.retain(|m| !gate::is_retired(&m.payload.metadata, now));
@@ -34289,6 +34300,34 @@ exit 0
                 .expect("seed bridge edge");
         }
         store
+    }
+
+    /// A subagent launch asks for its own task's block: the listing then holds
+    /// that row alone, so no other task's block is built.
+    #[tokio::test]
+    async fn task_list_with_an_id_returns_that_task_alone() {
+        let store = store_with_a_bridge().await;
+        let task = json!({ "status": "in_progress", "priority": 1 });
+        for id in ["probe-t1", "probe-t10"] {
+            let title = format!("work on {id}, which mentions probe-t1");
+            upsert_task_row(&store, "probe", id, &title, task.clone(), json!({})).await;
+        }
+        let list = |id: Value| {
+            let args = json!({ "namespace": "probe", "status": "in_progress", "id": id });
+            handle_task_list(args, store.clone())
+        };
+
+        let reply: Value = serde_json::from_str(&list(json!("probe-t1")).await).unwrap();
+        assert_eq!(reply["count"], 1, "{reply}");
+        assert_eq!(reply["tasks"][0]["id"], "probe-t1");
+        let block = reply["tasks"][0]["subagent_prompt_injection"].as_str();
+        assert!(block.unwrap().contains("Task ID: `probe-t1`"), "{reply}");
+
+        let reply: Value = serde_json::from_str(&list(json!("probe-t9")).await).unwrap();
+        assert_eq!(reply["count"], 0, "{reply}");
+        // A wrong type must not turn into a listing of every task.
+        let reply = list(json!(7)).await;
+        assert!(reply.starts_with("ERROR"), "{reply}");
     }
 
     /// A listing wants the prompt alone, so it skips the one-hop lookups that

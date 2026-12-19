@@ -8815,10 +8815,10 @@ async function lookUpLaunchTask(
     }
     if (taskId && !cachedTaskInjection.has(taskId)) {
       const rows = await taskListUntil(
-        { ...listing, query: taskId, include_prompt_injection: true },
+        { ...listing, id: taskId, include_prompt_injection: true },
         deadline
       )
-      // The query also matches tasks that only mention the id.
+      // A daemon from before the `id` filter lists every task.
       const own = rows.find((rec) => asString(rec.id) === taskId)
       const block = asString(own?.subagent_prompt_injection)
       // The holder can change between the two requests.

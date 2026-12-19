@@ -1734,13 +1734,13 @@ describe("a subagent launch gets only the launching session's own task", () => {
     session_token: token(sessionId),
     worktree
   })
-  /** Answers as the daemon does: blocks on request, `query` as a text match. */
+  /** Answers as the daemon does: blocks on request, `id` as an exact match. */
   const listing =
     (rows) =>
-    ({ query, include_prompt_injection }) =>
+    ({ id, include_prompt_injection }) =>
       JSON.stringify({
         tasks: rows
-          .filter((r) => !query || r.id.includes(query))
+          .filter((r) => !id || r.id === id)
           .map((r) =>
             include_prompt_injection === false
               ? r
@@ -1834,7 +1834,7 @@ describe("a subagent launch gets only the launching session's own task", () => {
         { status: 'in_progress', include_prompt_injection: false },
         {
           status: 'in_progress',
-          query: 'task-mine',
+          id: 'task-mine',
           include_prompt_injection: true
         }
       ])
@@ -1913,7 +1913,7 @@ describe("a subagent launch gets only the launching session's own task", () => {
   it('when only the block fails, the header still names the task', async () => {
     const answer = listing([row('task-mine', 'mine')])
     const { prompt } = await launch(
-      (args) => (args.query ? undefined : answer(args)),
+      (args) => (args.id ? undefined : answer(args)),
       { config: { subagentLookupTimeoutMs: 400 } }
     )
     assert.ok(prompt.includes('Active Task ID: `task-mine`'), prompt)
@@ -1922,7 +1922,7 @@ describe("a subagent launch gets only the launching session's own task", () => {
 
   it('a task whose holder changes between the two requests is dropped', async () => {
     const { prompt, asked } = await launch((args) =>
-      listing([row('task-mine', args.query ? 'other' : 'mine')])(args)
+      listing([row('task-mine', args.id ? 'other' : 'mine')])(args)
     )
     assert.equal(asked.length, 2)
     assert.ok(prompt.includes('unclaimed (claim a task first)'), prompt)
