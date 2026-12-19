@@ -23860,11 +23860,7 @@ mod tests {
         release.notify_one();
         let new_id = new_id_from(&bounded(supersede).await.unwrap());
         let refusal = format!("ERROR: task {id} was replaced by {new_id}. Claim {new_id} instead.");
-        assert_eq!(
-            bounded(claim).await.unwrap(),
-            refusal,
-            "REPLACED_TASK_CLAIMED"
-        );
+        assert_eq!(bounded(claim).await.unwrap(), refusal);
 
         // A move to in progress is refused too, with a session or without.
         let (_, before) = store.get("probe", &id).await.unwrap().unwrap();
