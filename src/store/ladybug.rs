@@ -55906,7 +55906,19 @@ eurostrata\src\daemon.rs",
 
         async fn tantivy_search(store: &LadybugStore) -> Result<Vec<SearchResult>> {
             Ok(store
-                .search_tantivy_lexical("gen", "poolneedle", 10, false, false, &[], "admin")
+                .search_tantivy_lexical(
+                    "gen",
+                    "poolneedle",
+                    10,
+                    SearchVisibility {
+                        include_tasks: false,
+                        include_archived: false,
+                    },
+                    CallerScope {
+                        domains: &[],
+                        principal: "admin",
+                    },
+                )
                 .await?
                 .results)
         }
@@ -55999,13 +56011,34 @@ eurostrata\src\daemon.rs",
             assert_pool_full(
                 "search_lexical",
                 store
-                    .search_lexical("gen", "poolneedle", 10, false, false, &[], "admin", 0)
+                    .search_lexical(crate::traits::LexicalSearchRequest {
+                        namespace: "gen",
+                        query: "poolneedle",
+                        limit: 10,
+                        include_tasks: false,
+                        include_archived: false,
+                        domains: &[],
+                        principal: "admin",
+                        fuzzy_max_distance: 0,
+                    })
                     .await,
             );
             assert_pool_full(
                 "search_tantivy_lexical",
                 store
-                    .search_tantivy_lexical("gen", "poolneedle", 10, false, false, &[], "admin")
+                    .search_tantivy_lexical(
+                        "gen",
+                        "poolneedle",
+                        10,
+                        SearchVisibility {
+                            include_tasks: false,
+                            include_archived: false,
+                        },
+                        CallerScope {
+                            domains: &[],
+                            principal: "admin",
+                        },
+                    )
                     .await,
             );
             assert_pool_full(
