@@ -48,6 +48,10 @@ Stores that project edges into a graph additionally implement the optional seam
 
 The default implementation is a no-op, so a vector-only backend is unaffected. `LadybugStore` implements it as a delete over edges stamped `extractor = 'upsert'`; mention-detector and hand-authored edges are never candidates, and an empty `keep` retires every declared edge. The vault importer calls it before each head's upsert so a removed WikiLink cannot survive as a stale `RELATES_TO` relationship; ordinary upserts that do not declare a link set are never reconciled implicitly.
 
+- `async fn retire_incoming_edges(&self, namespace: &str, id: &str, rel_type: &str, keep: &[String]) -> Result<usize>` — retire the edges this store materialised into `id` from the rows of `namespace` that `keep` does not name
+
+The default is a no-op. `LadybugStore` deletes over the same `extractor = 'upsert'` stamp, in one write. It serves a link that the target row declares: `neurostrata_task_update` calls it with the task's parent as `keep`, to delete the `CONTAINS` edges from earlier parents. Only edges into `id` go, so an edge that a concurrent write adds to a sibling, or one from a row in another namespace, is not touched.
+
 A second optional seam rebinds edges without rewriting the head:
 
 - `async fn rebind_declared_edges(&self, namespace: &str, id: &str, rel_type: &str, declared: &[String], keep: &[String]) -> Result<usize>` — materialise any missing outgoing `rel_type` edges to `keep`, then reconcile the rest; `declared` is the importing note's declaration list, positionally aligned with `keep`

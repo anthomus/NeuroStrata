@@ -644,7 +644,7 @@ async fn _with_watch_inner(call: McpCall) -> Value {
                     },
                     {
                         "name": "neurostrata_supersede_memory",
-                        "description": "Correct a memory that is wrong or out of date. Stores your new text as a new memory and retires the old one, which keeps its original wording as history and stops being returned by search. Re-embeds, so search matches the new wording and not the words you replaced. The reply ends with a similar_memories line: a JSON list of up to 5 other live memories in the namespace whose text reads like the same claim (id, memory_type, first_sentence, similarity), [] when there are none; read each one whole and supersede or archive each one that states the same claim.",
+                        "description": "Correct a memory that is wrong or out of date. Stores your new text as a new memory and retires the old one, which keeps its original wording as history and stops being returned by search. Re-embeds, so search matches the new wording and not the words you replaced. The reply ends with a similar_memories line: a JSON list of up to 5 other live memories in the namespace whose text reads like the same claim (id, memory_type, first_sentence, similarity), [] when there are none; read each one whole and supersede or archive each one that states the same claim. A task's parent is not changed here: use neurostrata_task_update with parent_id.",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
@@ -653,7 +653,7 @@ async fn _with_watch_inner(call: McpCall) -> Value {
                                 "content": { "type": "string", "description": "The corrected text, written in full. It replaces the old wording rather than being appended to it. As in neurostrata_add_memory: one topic, with its conditions, exceptions and reason; leave out status, next steps, ids, dates and history, unless they are part of the fact." },
                                 "governs": { "type": "array", "items": { "type": "string" }, "description": "Replacement structural pointers. Passed = replaces the inherited value wholesale; absent = the old value carries over and the reply names it." },
                                 "related_to": { "type": "array", "items": { "type": "string" }, "description": "Replacement related_to ids. Passed = replaces; absent = carries over and is reported." },
-                                "contained_by": { "type": "array", "items": { "type": "string" }, "description": "Replacement contained_by ids. Passed = replaces; absent = carries over and is reported." },
+                                "contained_by": { "type": "array", "items": { "type": "string" }, "description": "Replacement contained_by ids. Passed = replaces; absent = carries over and is reported. Refused on a task." },
                                 "locations": { "type": "array", "items": { "type": "object" }, "description": "Replacement anchors: [{path, lines?, symbol?, source_context?}]. source_context is opaque provenance from a configured provider; Core does not assume Git. Replaces refs wholesale and re-derives governs from the paths, exactly like add_memory." },
                                 "reason": { "type": "string", "description": "WHY this memory is being corrected, in one clause. Recorded as superseded_reason on the retired memory, so the history says what was wrong, not merely that something changed. Omit it and the reply says the history will not carry a why." },
                                 "source": { "type": ["string", "object"], "description": "Provenance of the CORRECTED text, with the same semantics add_memory's metadata.source accepts: a dated string, or {kind: owner-quote|doc|transcript|commit|derived, ref, captured_at}. Written to metadata.source on the replacement. Passed = replaces the old provenance; absent = the old one carries over and the reply names it." },
@@ -700,7 +700,7 @@ async fn _with_watch_inner(call: McpCall) -> Value {
                                 "task_type": { "type": "string", "enum": ["task", "bug", "feature", "epic"], "description": "What kind of work this is. Defaults to 'task'." },
                                 "priority": { "type": "integer", "enum": [0, 1, 2, 3, 4], "description": "0 is highest. Defaults to 2." },
                                 "labels": { "type": "array", "items": { "type": "string" }, "description": "Free-form tags carried on the record." },
-                                "parent_id": { "type": "string", "description": "Id of an existing task this one contains (epic/subtask)." },
+                                "parent_id": { "type": "string", "description": "Id of an existing task this one becomes a subtask of." },
                                 "blocked_by": { "type": "array", "items": { "type": "string" }, "description": "Ids of tasks this one waits on; a ready task has none unfinished." },
                                 "user_id": { "type": "string", "description": "Optional user identifier for audit receipts." },
                                 "agent_name": { "type": "string", "description": "Optional agent identifier for audit receipts." },
@@ -746,7 +746,7 @@ async fn _with_watch_inner(call: McpCall) -> Value {
                     },
                     {
                         "name": "neurostrata_task_update",
-                        "description": "Update a task: title (the rename surface: rewrites the task's content and re-embeds it, with the old and new wording appended to history), status (open/in_progress/blocked; while another session holds a live claim on the task, only that session may change it), a note appended to history (the Breath prompt lands here; open to every session), priority, assignee, labels, or blockers. The reply's task leaves out the description; neurostrata_task_get returns it. 'done' is rejected here on purpose: finish with neurostrata_task_complete. Notes are not searched: when a note records a decision or ruling, also save it with neurostrata_add_memory as a rule or fact (metadata.waits_on names the task it waits on). When a note reads as a ruling, the reply's ruling_nudge also names up to three stored rules or facts the ruling may change, found by searching the note: supersede the one it changes, with the exception and the owner's reason.",
+                        "description": "Update a task: title (the rename surface: rewrites the task's content and re-embeds it, with the old and new wording appended to history), status (open/in_progress/blocked; while another session holds a live claim on the task, only that session may change it), a note appended to history (the Breath prompt lands here; open to every session), priority, assignee, labels, blockers, or parent. The reply's task leaves out the description; neurostrata_task_get returns it. 'done' is rejected here on purpose: finish with neurostrata_task_complete. Notes are not searched: when a note records a decision or ruling, also save it with neurostrata_add_memory as a rule or fact (metadata.waits_on names the task it waits on). When a note reads as a ruling, the reply's ruling_nudge also names up to three stored rules or facts the ruling may change, found by searching the note: supersede the one it changes, with the exception and the owner's reason.",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
@@ -759,6 +759,7 @@ async fn _with_watch_inner(call: McpCall) -> Value {
                                 "assignee": { "type": "string", "description": "Who is working this task." },
                                 "add_labels": { "type": "array", "items": { "type": "string" }, "description": "Labels to add without replacing the existing ones." },
                                 "blocked_by": { "type": "array", "items": { "type": "string" }, "description": "Replaces the blocker list outright (an empty array clears it)." },
+                                "parent_id": { "type": "string", "description": "Id of the task this one becomes a subtask of; replaces the old parent, and an empty string removes it. Refused when that task is this one or a subtask of it." },
                                 "session_id": { "type": "string", "description": "Caller session ID to verify claim ownership." },
                                 "agent_id": { "type": "string", "description": "Optional id of the subagent making the call, beside its session's session_id. Recorded as the holder's agent only when the update claims a task no one holds (open -> in_progress)." },
                                 "event_id": { "type": "string", "description": "Optional idempotency event ID for the update receipt." },
@@ -12456,6 +12457,72 @@ async fn handle_domain_registry(
     }
 }
 
+/// The refusals a supersede makes from the row it read. A task supersede
+/// runs them on its first read, before the embed, and again on the reread
+/// under the parent-moves lock.
+async fn supersede_row_refusal(
+    arguments: &Value,
+    id: &str,
+    old_payload: &crate::traits::MemoryPayload,
+    namespace: &str,
+    bus: &ThalamicBus,
+) -> Option<String> {
+    // task_update checks a new parent and deletes the old one's edge; this
+    // would do neither.
+    if old_payload.memory_type == "task" && arguments.get("contained_by").is_some() {
+        return Some("ERROR: a task's parent is changed with neurostrata_task_update and parent_id, not by superseding it.".to_string());
+    }
+
+    // Metadata must be a JSON object for lineage stamps. Legacy scalar/string
+    // metadata silently produced success with no stamps, leaving the original
+    // active and invisible to the replacement chain.
+    if !old_payload.metadata.is_object() {
+        return Some(format!(
+            "Memory {} has legacy-shaped metadata (not a JSON object) and cannot be superseded automatically. Edit it via CLI or re-add it with object metadata first.",
+            id
+        ));
+    }
+
+    // Refuse a row that is already retired: an expiry at or before now, or a
+    // replacement already named in `superseded_by`. A still-live future
+    // expiry means the row is active and supersede should proceed; the
+    // scheduled expiry transfers to the replacement.
+    let is_already_retired =
+        crate::store::ladybug::is_retired_at(&old_payload.metadata, chrono::Utc::now().timestamp());
+    if is_already_retired {
+        // A retry after a failed durable append finds the row already retired.
+        // Re-emit the retirement from the recorded successor so a stored
+        // mutation never lacks its mesh sync record.
+        let successor = old_payload
+            .metadata
+            .get("superseded_by")
+            .and_then(|value| value.as_str())
+            .unwrap_or(id)
+            .to_string();
+        if let Err(err) = bus
+            .emit_checked(
+                ThalamicPulse::Superseded {
+                    old_id: id.to_string(),
+                    new_id: successor,
+                    namespace: namespace.to_string(),
+                },
+                &RecursionToken::root(),
+            )
+            .await
+        {
+            return Some(format!(
+                "Memory {} was already superseded, but the retry's durable sync record failed: {}. The row is unchanged; retry after the outbox is healthy.",
+                id, err
+            ));
+        }
+        return Some(format!(
+            "Memory {} was already superseded; it is history. Supersede the memory that replaced it, or add a new one.",
+            id
+        ));
+    }
+    None
+}
+
 /// Retire a memory and store its replacement, keeping both.
 ///
 /// docs/COGNITIVE_ARCHITECTURE.md section 2 promises that agents never
@@ -12563,61 +12630,79 @@ async fn handle_supersede_memory(
         return "ERROR [GLOBAL]: Refusing to supersede a memory in the machine-wide 'global' namespace. Rules there apply to every project on this machine. Pass allow_global=true only if you are certain, or supersede the project-local rule instead.".to_string();
     }
 
-    let (old_id, old_vector, mut old_payload) =
+    let lookup = || async {
         match lookup_effective_row(store.as_ref(), namespace, id).await {
-            Ok(Some((effective, vector, payload))) => (effective, vector, payload),
-            Ok(None) => return format!("No memory with id {} in namespace {}.", id, namespace),
-            Err(e) => return format!("Failed to read memory {}: {}", id, e),
-        };
+            Ok(Some(found)) => Ok(found),
+            Ok(None) => Err(format!(
+                "No memory with id {} in namespace {}.",
+                id, namespace
+            )),
+            Err(e) => Err(format!("Failed to read memory {}: {}", id, e)),
+        }
+    };
+    let (mut old_id, mut old_vector, mut old_payload) = match lookup().await {
+        Ok(found) => found,
+        Err(e) => return e,
+    };
+    if let Some(refusal) =
+        supersede_row_refusal(&arguments, &old_id, &old_payload, namespace, &bus).await
+    {
+        return refusal;
+    }
+    // A task's replacement copies the old row, which is then retired in favor
+    // of it. A claim or update in between would be missing from the copy, and
+    // a parent move could make a loop once the old id maps to the new one. So
+    // a task supersede holds the task's claim lock and the namespace's
+    // parent-moves lock (in that order, see SESSION_FILE_LOCK), from a fresh
+    // read of the row through its retirement. The embed reads only the
+    // caller's content, so it runs first and never holds either lock.
+    let mut embedded: Option<Vec<f32>> = None;
+    let task_locks = (old_payload.memory_type == "task").then(|| {
+        (
+            crate::task::claim_lock(&old_id),
+            crate::task::claim_lock(&crate::task::parent_moves_key(namespace)),
+        )
+    });
+    let task_guards = match &task_locks {
+        Some((claims, parent_moves)) => {
+            embedded = match emb.embed(content).await {
+                Ok(v) => Some(v),
+                Err(e) => {
+                    return format!(
+                        "Failed to embed the new content, nothing was changed: {}",
+                        e
+                    );
+                }
+            };
+            let was_live = !crate::store::ladybug::is_retired_at(
+                &old_payload.metadata,
+                chrono::Utc::now().timestamp(),
+            );
+            let guards = (claims.lock().await, parent_moves.lock().await);
+            (old_id, old_vector, old_payload) = match lookup().await {
+                Ok(found) => found,
+                Err(e) => return e,
+            };
+            let replaced_by =
+                crate::task::replaced_by(&old_payload, chrono::Utc::now().timestamp());
+            if let Some(new_id) = replaced_by.filter(|_| was_live) {
+                return format!(
+                    "Memory {} was replaced by {} meanwhile; nothing was changed. Retry the supersede with id {}.",
+                    old_id, new_id, new_id
+                );
+            }
+            if let Some(refusal) =
+                supersede_row_refusal(&arguments, &old_id, &old_payload, namespace, &bus).await
+            {
+                return refusal;
+            }
+            Some(guards)
+        }
+        None => None,
+    };
     let id = old_id.as_str();
 
-    // Metadata must be a JSON object for lineage stamps. Legacy scalar/string
-    // metadata silently produced success with no stamps, leaving the original
-    // active and invisible to the replacement chain.
-    if !old_payload.metadata.is_object() {
-        return format!(
-            "Memory {} has legacy-shaped metadata (not a JSON object) and cannot be superseded automatically. Edit it via CLI or re-add it with object metadata first.",
-            id
-        );
-    }
-
-    // Refuse a row that is already retired: an expiry at or before now, or a
-    // replacement already named in `superseded_by`. A still-live future
-    // expiry means the row is active and supersede should proceed; the
-    // scheduled expiry transfers to the replacement.
     let now = chrono::Utc::now().timestamp();
-    let is_already_retired = crate::store::ladybug::is_retired_at(&old_payload.metadata, now);
-    if is_already_retired {
-        // A retry after a failed durable append finds the row already retired.
-        // Re-emit the retirement from the recorded successor so a stored
-        // mutation never lacks its mesh sync record.
-        let successor = old_payload
-            .metadata
-            .get("superseded_by")
-            .and_then(|value| value.as_str())
-            .unwrap_or(id)
-            .to_string();
-        if let Err(err) = bus
-            .emit_checked(
-                ThalamicPulse::Superseded {
-                    old_id: id.to_string(),
-                    new_id: successor,
-                    namespace: namespace.to_string(),
-                },
-                &RecursionToken::root(),
-            )
-            .await
-        {
-            return format!(
-                "Memory {} was already superseded, but the retry's durable sync record failed: {}. The row is unchanged; retry after the outbox is healthy.",
-                id, err
-            );
-        }
-        return format!(
-            "Memory {} was already superseded; it is history. Supersede the memory that replaced it, or add a new one.",
-            id
-        );
-    }
 
     // Capture any future expiry to transfer to the replacement.
     let future_valid_to: Option<i64> = old_payload
@@ -12788,7 +12873,11 @@ async fn handle_supersede_memory(
         }
     }
 
-    let vector = match emb.embed(&content).await {
+    let embedded = match embedded {
+        Some(v) => Ok(v),
+        None => emb.embed(content).await,
+    };
+    let vector = match embedded {
         Ok(v) => v,
         // The whole point of superseding rather than editing: the new text gets
         // its own embedding, so search stops matching the words we replaced.
@@ -12888,6 +12977,7 @@ async fn handle_supersede_memory(
             new_id, id, e
         );
     }
+    drop(task_guards);
 
     // Emit site 2. After both writes, not after the first: a pulse published
     // when only the successor existed would tell subscribers the old row was
@@ -12948,8 +13038,9 @@ async fn handle_supersede_memory(
         ));
     }
     if !carried.is_empty() {
+        let contained_by = if old_is_task { "" } else { "contained_by/" };
         report.push_str(&format!(
-            " Carried over UNCHANGED from the old memory: {} -- to replace them pass governs/related_to/contained_by/locations/source, or state one Governs line in the prose.",
+            " Carried over UNCHANGED from the old memory: {} -- to replace them pass governs/related_to/{contained_by}locations/source, or state one Governs line in the prose.",
             carried.join(", ")
         ));
     }
@@ -23339,6 +23430,662 @@ mod tests {
             new_vector,
             StubEmbedder.embed("always use docker").await.unwrap()
         );
+    }
+
+    /// Only task_update changes a task's parent: it checks the new one and
+    /// deletes the old one's edge.
+    #[tokio::test]
+    async fn supersede_does_not_change_a_tasks_parent() {
+        let (store, rule_id) = store_with_one_rule("probe").await;
+        let mut row = payload("a task in an epic");
+        row.memory_type = "task".to_string();
+        row.metadata =
+            serde_json::json!({ "contained_by": ["epic-1"], "task": { "status": "open" } });
+        let vector = StubEmbedder.embed(&row.content).await.unwrap();
+        store.upsert("probe", "task-1", vector, row).await.unwrap();
+        let supersede = |id: &str, parent: Option<Value>| {
+            let mut args =
+                serde_json::json!({ "id": id, "namespace": "probe", "content": "new text" });
+            if let Some(parent) = parent {
+                args["contained_by"] = parent;
+            }
+            handle_supersede_memory(args, Arc::new(StubEmbedder), store.clone(), quiet_bus())
+        };
+        let (_, before) = store.get("probe", "task-1").await.unwrap().unwrap();
+        let rows = store.list("probe", None, None).await.unwrap().len();
+        for parent in [serde_json::json!(["epic-2"]), Value::Null] {
+            assert_eq!(
+                supersede("task-1", Some(parent)).await,
+                "ERROR: a task's parent is changed with neurostrata_task_update and parent_id, \
+                 not by superseding it."
+            );
+            let (_, after) = store.get("probe", "task-1").await.unwrap().unwrap();
+            assert_eq!(after.metadata, before.metadata);
+            assert_eq!(store.list("probe", None, None).await.unwrap().len(), rows);
+        }
+
+        let reply = supersede("task-1", None).await;
+        let (_, successor) = store
+            .get("probe", &new_id_from(&reply))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            successor.metadata["contained_by"],
+            serde_json::json!(["epic-1"])
+        );
+        assert!(
+            reply.contains("UNCHANGED from the old memory: contained_by")
+                && reply.contains("pass governs/related_to/locations/source"),
+            "{reply}"
+        );
+
+        let reply = supersede(&rule_id, Some(serde_json::json!(["epic-1"]))).await;
+        let (_, rule) = store
+            .get("probe", &new_id_from(&reply))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(rule.metadata["contained_by"], serde_json::json!(["epic-1"]));
+    }
+
+    /// A task supersede refuses a parent change from the row it read, before
+    /// it embeds: a failing embedder never hides the refusal.
+    #[tokio::test]
+    async fn a_task_supersede_refuses_a_parent_change_before_embedding() {
+        struct FailEmbedder;
+        #[async_trait::async_trait]
+        impl Embedder for FailEmbedder {
+            async fn embed(&self, _text: &str) -> anyhow::Result<Vec<f32>> {
+                anyhow::bail!("the embedder is down")
+            }
+            fn dimensions(&self) -> usize {
+                4
+            }
+        }
+        let (store, _) = store_with_one_rule("probe").await;
+        let mut row = payload("a task in an epic");
+        row.memory_type = "task".to_string();
+        row.metadata =
+            serde_json::json!({ "contained_by": ["epic-1"], "task": { "status": "open" } });
+        let vector = StubEmbedder.embed(&row.content).await.unwrap();
+        store.upsert("probe", "task-1", vector, row).await.unwrap();
+        let (_, before) = store.get("probe", "task-1").await.unwrap().unwrap();
+        let rows = store.list("probe", None, None).await.unwrap().len();
+
+        let reply = handle_supersede_memory(
+            serde_json::json!({
+                "id": "task-1",
+                "namespace": "probe",
+                "content": "new text",
+                "contained_by": ["epic-2"],
+            }),
+            Arc::new(FailEmbedder),
+            store.clone(),
+            quiet_bus(),
+        )
+        .await;
+        assert_eq!(
+            reply,
+            "ERROR: a task's parent is changed with neurostrata_task_update and parent_id, \
+             not by superseding it."
+        );
+        let (_, after) = store.get("probe", "task-1").await.unwrap().unwrap();
+        assert_eq!(after.metadata, before.metadata);
+        assert_eq!(store.list("probe", None, None).await.unwrap().len(), rows);
+    }
+
+    /// Awaits one step of a test that holds calls at a gate. A step that waits
+    /// on a lock it should not need fails here instead of hanging the run.
+    async fn bounded<T>(step: impl std::future::Future<Output = T>) -> T {
+        tokio::time::timeout(std::time::Duration::from_secs(60), step)
+            .await
+            .expect("a gated step did not finish within 60 seconds")
+    }
+
+    async fn task_titled(store: &Arc<dyn VectorStore>, title: &str) -> String {
+        let reply = crate::task::handle_task_create(
+            serde_json::json!({ "namespace": "probe", "title": title }),
+            Arc::new(StubEmbedder),
+            store.clone(),
+        )
+        .await;
+        let reply: Value = serde_json::from_str(&reply).expect("create replies with json");
+        reply["id"].as_str().expect("id").to_string()
+    }
+
+    async fn claim_as(store: Arc<dyn VectorStore>, id: String, session: &str) -> String {
+        crate::task::handle_task_claim(
+            serde_json::json!({ "namespace": "probe", "id": id, "session_id": session }),
+            store,
+        )
+        .await
+    }
+
+    /// The session that holds the task, as its row records it.
+    async fn holder_of(store: &Arc<dyn VectorStore>, id: &str) -> Option<String> {
+        let (_, row) = store.get("probe", id).await.unwrap().unwrap();
+        crate::task::claim::legacy_view_of(row.metadata.get("task"))
+            .session_id
+            .map(String::from)
+    }
+
+    /// Embeds only once released, so a test can act while a call waits on it.
+    struct GateEmbedder {
+        started: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait::async_trait]
+    impl Embedder for GateEmbedder {
+        async fn embed(&self, text: &str) -> anyhow::Result<Vec<f32>> {
+            self.started.notify_one();
+            self.release.notified().await;
+            StubEmbedder.embed(text).await
+        }
+        fn dimensions(&self) -> usize {
+            4
+        }
+    }
+
+    /// Holds the write of a supersede's replacement until released: that
+    /// write runs after the supersede's re-read and before the retirement.
+    struct GateStore {
+        inner: Arc<dyn VectorStore>,
+        armed: std::sync::atomic::AtomicBool,
+        started: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    }
+
+    impl crate::traits::AsAny for GateStore {
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl VectorStore for GateStore {
+        async fn init(&self, ns: &str) -> anyhow::Result<()> {
+            self.inner.init(ns).await
+        }
+        async fn reconcile_declared_edges(
+            &self,
+            ns: &str,
+            id: &str,
+            rel_type: &str,
+            keep: &[String],
+        ) -> anyhow::Result<usize> {
+            self.inner
+                .reconcile_declared_edges(ns, id, rel_type, keep)
+                .await
+        }
+        async fn list_marked_registry_rows(
+            &self,
+            ns: &str,
+            limit: usize,
+        ) -> anyhow::Result<Vec<crate::traits::SearchResult>> {
+            self.inner.list_marked_registry_rows(ns, limit).await
+        }
+        async fn retire_incoming_edges(
+            &self,
+            ns: &str,
+            id: &str,
+            rel_type: &str,
+            keep: &[String],
+        ) -> anyhow::Result<usize> {
+            self.inner
+                .retire_incoming_edges(ns, id, rel_type, keep)
+                .await
+        }
+        async fn active_generation_snapshot(
+            &self,
+            ns: &str,
+        ) -> anyhow::Result<Vec<(String, u64, u64)>> {
+            self.inner.active_generation_snapshot(ns).await
+        }
+        async fn upsert(
+            &self,
+            ns: &str,
+            id: &str,
+            v: Vec<f32>,
+            p: crate::traits::MemoryPayload,
+        ) -> anyhow::Result<crate::traits::UpsertReport> {
+            if p.metadata.get("supersedes").is_some()
+                && self.armed.swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                self.started.notify_one();
+                self.release.notified().await;
+            }
+            self.inner.upsert(ns, id, v, p).await
+        }
+        async fn search(
+            &self,
+            ns: &str,
+            v: Vec<f32>,
+            l: usize,
+            it: bool,
+            ia: bool,
+        ) -> anyhow::Result<Vec<crate::traits::SearchResult>> {
+            self.inner.search(ns, v, l, it, ia).await
+        }
+        async fn delete(&self, ns: &str, id: &str) -> anyhow::Result<()> {
+            self.inner.delete(ns, id).await
+        }
+        async fn clear_ingested(&self, ns: &str) -> anyhow::Result<()> {
+            self.inner.clear_ingested(ns).await
+        }
+        async fn relink_edges(&self, ns: &str, sk: &str) -> anyhow::Result<usize> {
+            self.inner.relink_edges(ns, sk).await
+        }
+        async fn list(
+            &self,
+            ns: &str,
+            u: Option<&str>,
+            mt: Option<&str>,
+        ) -> anyhow::Result<Vec<crate::traits::SearchResult>> {
+            self.inner.list(ns, u, mt).await
+        }
+        async fn get(
+            &self,
+            ns: &str,
+            id: &str,
+        ) -> anyhow::Result<Option<(Vec<f32>, crate::traits::MemoryPayload)>> {
+            self.inner.get(ns, id).await
+        }
+        async fn relocate(
+            &self,
+            id: &str,
+            from: &str,
+            to: &str,
+        ) -> anyhow::Result<crate::traits::RelocateOutcome> {
+            self.inner.relocate(id, from, to).await
+        }
+        async fn list_namespaces(&self) -> anyhow::Result<Vec<String>> {
+            self.inner.list_namespaces().await
+        }
+        async fn export_graph(
+            &self,
+            include_retired: bool,
+            include_archived: bool,
+            project_contexts: &std::collections::HashMap<String, std::path::PathBuf>,
+            anchor_override: Option<&crate::source_context::ScopedAnchorOverride>,
+        ) -> anyhow::Result<serde_json::Value> {
+            self.inner
+                .export_graph(
+                    include_retired,
+                    include_archived,
+                    project_contexts,
+                    anchor_override,
+                )
+                .await
+        }
+        async fn increment_access_count(&self, ns: &str, id: &str) -> anyhow::Result<()> {
+            self.inner.increment_access_count(ns, id).await
+        }
+        async fn export_database(&self, dir: &str) -> anyhow::Result<()> {
+            self.inner.export_database(dir).await
+        }
+        async fn checkpoint(&self) -> anyhow::Result<()> {
+            self.inner.checkpoint().await
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    /// A task supersede copies the parent, then retires the old row in favor
+    /// of the new one. Parent moves in between could leave a loop once the
+    /// old id maps to the new, or save the old row over its retirement; they
+    /// wait for the supersede instead. The store holds the supersede between
+    /// its re-read of the row and the retirement, the window the lock covers.
+    #[tokio::test]
+    async fn parent_moves_wait_for_a_task_supersede() {
+        let (inner, _) = store_with_one_rule("probe").await;
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let store: Arc<dyn VectorStore> = Arc::new(GateStore {
+            inner,
+            armed: std::sync::atomic::AtomicBool::new(true),
+            started: started.clone(),
+            release: release.clone(),
+        });
+        let create = |title: &str, extra: Value| {
+            let mut args = serde_json::json!({ "namespace": "probe", "title": title });
+            args.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            crate::task::handle_task_create(args, Arc::new(StubEmbedder), store.clone())
+        };
+        let id_of = |reply: String| {
+            let reply: Value = serde_json::from_str(&reply).expect("create replies with json");
+            reply["id"].as_str().expect("id").to_string()
+        };
+        let a = id_of(create("the parent", serde_json::json!({})).await);
+        let b = id_of(create("the subtask", serde_json::json!({ "parent_id": a })).await);
+
+        let args = serde_json::json!({ "id": b, "namespace": "probe", "content": "the subtask, reworded" });
+        let supersede = tokio::spawn(handle_supersede_memory(
+            args,
+            Arc::new(StubEmbedder),
+            store.clone(),
+            quiet_bus(),
+        ));
+        bounded(started.notified()).await;
+
+        // Take B out of A, then put A under B.
+        let (moves_store, a_moved, b_moved) = (store.clone(), a.clone(), b.clone());
+        let moves = tokio::spawn(async move {
+            let update = |id: &str, parent: &str| {
+                crate::task::handle_task_update(
+                    serde_json::json!({ "namespace": "probe", "id": id, "parent_id": parent }),
+                    Arc::new(StubEmbedder),
+                    moves_store.clone(),
+                )
+            };
+            let out = update(&b_moved, "").await;
+            let under = update(&a_moved, &b_moved).await;
+            (out, under)
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(
+            !moves.is_finished(),
+            "a parent move ran during the supersede"
+        );
+        release.notify_one();
+        let reply = bounded(supersede).await.unwrap();
+        let b_new = new_id_from(&reply);
+        let (out, under) = bounded(moves).await.unwrap();
+
+        // B was replaced while its move waited: the move is refused and
+        // names the replacement, and B stays retired.
+        assert!(
+            out.starts_with("ERROR") && out.contains(&format!("replaced by {b_new}")),
+            "{out}"
+        );
+        // B's replacement is under A, so A cannot go under it.
+        assert!(under.contains("is a subtask of task"), "{under}");
+        let (_, b_row) = store.get("probe", &b).await.unwrap().unwrap();
+        assert_eq!(b_row.metadata["superseded_by"], b_new.as_str());
+        assert!(
+            b_row.metadata.get("valid_to").is_some(),
+            "{}",
+            b_row.metadata
+        );
+
+        // Follow each task's live parent: no chain comes back to its start.
+        async fn live_parent(store: &Arc<dyn VectorStore>, id: &str) -> Option<String> {
+            let (_, row) = store.get("probe", id).await.unwrap()?;
+            let parent = row.metadata["contained_by"][0].as_str()?.to_string();
+            let (_, parent_row) = store.get("probe", &parent).await.unwrap()?;
+            let live = parent_row.metadata["superseded_by"].as_str();
+            Some(live.map(String::from).unwrap_or(parent))
+        }
+        for start in [&a, &b_new] {
+            let mut at = start.clone();
+            for _ in 0..4 {
+                let Some(parent) = live_parent(&store, &at).await else {
+                    break;
+                };
+                assert_ne!(&parent, start, "a loop through {start}");
+                at = parent;
+            }
+        }
+    }
+
+    /// The replacement copies the task's claim. A claim that arrives between
+    /// that copy and the retirement waits, then is refused and names the
+    /// replacement; it must not succeed on the row that becomes history.
+    #[tokio::test]
+    async fn a_claim_during_a_task_supersede_is_sent_to_the_replacement() {
+        let (inner, _) = store_with_one_rule("probe").await;
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let store: Arc<dyn VectorStore> = Arc::new(GateStore {
+            inner,
+            armed: std::sync::atomic::AtomicBool::new(true),
+            started: started.clone(),
+            release: release.clone(),
+        });
+        let id = task_titled(&store, "the task").await;
+        let supersede = tokio::spawn(handle_supersede_memory(
+            serde_json::json!({ "id": id, "namespace": "probe", "content": "the task, reworded" }),
+            Arc::new(StubEmbedder),
+            store.clone(),
+            quiet_bus(),
+        ));
+        bounded(started.notified()).await;
+        let claim = tokio::spawn(claim_as(store.clone(), id.clone(), "ses_b"));
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(!claim.is_finished(), "a claim ran during the supersede");
+        release.notify_one();
+        let new_id = new_id_from(&bounded(supersede).await.unwrap());
+        let refusal = format!("ERROR: task {id} was replaced by {new_id}. Claim {new_id} instead.");
+        assert_eq!(bounded(claim).await.unwrap(), refusal);
+
+        // A move to in progress is refused too, with a session or without.
+        let (_, before) = store.get("probe", &id).await.unwrap().unwrap();
+        for caller in [
+            serde_json::json!({ "session_id": "ses_b" }),
+            serde_json::json!({ "assignee": "agent-v" }),
+        ] {
+            let mut args =
+                serde_json::json!({ "namespace": "probe", "id": id, "status": "in_progress" });
+            args.as_object_mut()
+                .unwrap()
+                .extend(caller.as_object().unwrap().clone());
+            let moved =
+                crate::task::handle_task_update(args, Arc::new(StubEmbedder), store.clone()).await;
+            assert_eq!(moved, refusal, "{caller}");
+        }
+        let (_, after) = store.get("probe", &id).await.unwrap().unwrap();
+        assert_eq!(after.metadata, before.metadata);
+
+        let reply = claim_as(store.clone(), new_id.clone(), "ses_b").await;
+        let reply: Value = serde_json::from_str(&reply).unwrap_or_else(|_| panic!("{reply}"));
+        assert_eq!(reply["claimed"], true);
+        assert_eq!(holder_of(&store, &new_id).await.as_deref(), Some("ses_b"));
+    }
+
+    /// The holder check would tell the caller to wait for the holder of a
+    /// task that is history; the replacement is the answer instead.
+    #[tokio::test]
+    async fn a_held_task_that_was_replaced_names_its_replacement() {
+        let (store, _) = store_with_one_rule("probe").await;
+        let id = task_titled(&store, "the task").await;
+        let update = |args: Value| {
+            let mut all = serde_json::json!({ "namespace": "probe", "id": id });
+            all.as_object_mut()
+                .unwrap()
+                .extend(args.as_object().unwrap().clone());
+            crate::task::handle_task_update(all, Arc::new(StubEmbedder), store.clone())
+        };
+        claim_as(store.clone(), id.clone(), "ses_a").await;
+        let blocked = update(serde_json::json!({
+            "status": "blocked", "note": "waiting", "session_id": "ses_a"
+        }))
+        .await;
+        assert!(!blocked.starts_with("ERROR"), "{blocked}");
+        let reply = handle_supersede_memory(
+            serde_json::json!({ "id": id, "namespace": "probe", "content": "the task, reworded" }),
+            Arc::new(StubEmbedder),
+            store.clone(),
+            quiet_bus(),
+        )
+        .await;
+        let new_id = new_id_from(&reply);
+        let (_, before) = store.get("probe", &id).await.unwrap().unwrap();
+        for caller in [
+            serde_json::json!({ "status": "in_progress", "session_id": "ses_b" }),
+            serde_json::json!({ "status": "in_progress" }),
+        ] {
+            assert_eq!(
+                update(caller.clone()).await,
+                format!("ERROR: task {id} was replaced by {new_id}. Claim {new_id} instead."),
+                "{caller}"
+            );
+        }
+        let (_, after) = store.get("probe", &id).await.unwrap().unwrap();
+        assert_eq!(after.metadata, before.metadata);
+    }
+
+    /// An imported row may carry a blank `superseded_by`, which names no
+    /// replacement: the task is live and can be superseded.
+    #[tokio::test]
+    async fn a_task_with_a_blank_successor_can_be_superseded() {
+        let (store, _) = store_with_one_rule("probe").await;
+        for blank in ["", "  "] {
+            let id = task_titled(&store, "the task").await;
+            let (vector, mut row) = store.get("probe", &id).await.unwrap().unwrap();
+            row.metadata["superseded_by"] = serde_json::json!(blank);
+            store.upsert("probe", &id, vector, row).await.unwrap();
+            let reply = handle_supersede_memory(
+                serde_json::json!({ "id": id, "namespace": "probe", "content": "the task, reworded" }),
+                Arc::new(StubEmbedder),
+                store.clone(),
+                quiet_bus(),
+            )
+            .await;
+            let new_id = new_id_from(&reply);
+            let (_, old) = store.get("probe", &id).await.unwrap().unwrap();
+            assert_eq!(old.metadata["superseded_by"], new_id.as_str(), "{reply}");
+        }
+    }
+
+    /// The supersede reads the task again after its embed, so a claim made
+    /// meanwhile is on the replacement.
+    #[tokio::test]
+    async fn a_claim_made_during_the_embed_is_on_the_replacement() {
+        let (store, _) = store_with_one_rule("probe").await;
+        let id = task_titled(&store, "the task").await;
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let supersede = tokio::spawn(handle_supersede_memory(
+            serde_json::json!({ "id": id, "namespace": "probe", "content": "the task, reworded" }),
+            Arc::new(GateEmbedder {
+                started: started.clone(),
+                release: release.clone(),
+            }),
+            store.clone(),
+            quiet_bus(),
+        ));
+        bounded(started.notified()).await;
+        let reply = bounded(claim_as(store.clone(), id.clone(), "ses_b")).await;
+        let reply: Value = serde_json::from_str(&reply).unwrap_or_else(|_| panic!("{reply}"));
+        assert_eq!(reply["claimed"], true);
+        release.notify_one();
+        let new_id = new_id_from(&bounded(supersede).await.unwrap());
+        assert_eq!(holder_of(&store, &new_id).await.as_deref(), Some("ses_b"));
+    }
+
+    /// The embed runs before the locks, so the row can be
+    /// replaced meanwhile; the supersede then names the replacement to
+    /// retry with instead of giving the old row a second successor.
+    #[tokio::test]
+    async fn a_task_replaced_during_the_embed_is_not_superseded_again() {
+        let (store, _) = store_with_one_rule("probe").await;
+        let reply = crate::task::handle_task_create(
+            serde_json::json!({ "namespace": "probe", "title": "the task" }),
+            Arc::new(StubEmbedder),
+            store.clone(),
+        )
+        .await;
+        let reply: Value = serde_json::from_str(&reply).expect("create replies with json");
+        let id = reply["id"].as_str().expect("id").to_string();
+
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let gate = Arc::new(GateEmbedder {
+            started: started.clone(),
+            release: release.clone(),
+        });
+        let args =
+            |text: &str| serde_json::json!({ "id": id, "namespace": "probe", "content": text });
+        let slow = tokio::spawn(handle_supersede_memory(
+            args("the slow wording"),
+            gate,
+            store.clone(),
+            quiet_bus(),
+        ));
+        bounded(started.notified()).await;
+        let first = bounded(handle_supersede_memory(
+            args("the first wording"),
+            Arc::new(StubEmbedder),
+            store.clone(),
+            quiet_bus(),
+        ))
+        .await;
+        let first_id = new_id_from(&first);
+        release.notify_one();
+        let refused = bounded(slow).await.unwrap();
+        assert!(
+            refused.contains(&format!("replaced by {first_id} meanwhile"))
+                && refused.contains(&format!("Retry the supersede with id {first_id}")),
+            "{refused}"
+        );
+        let (_, row) = store.get("probe", &id).await.unwrap().unwrap();
+        assert_eq!(row.metadata["superseded_by"], first_id.as_str());
+    }
+
+    /// A parent superseded while task_create embeds is read again under the
+    /// parent-moves lock: the new task names the replacement, and its only
+    /// CONTAINS edge comes from it.
+    #[tokio::test]
+    async fn a_parent_superseded_during_create_is_followed_to_its_successor() {
+        let (store, _) = store_with_one_rule("probe").await;
+        let create = |args: Value, emb: Arc<dyn Embedder>| {
+            crate::task::handle_task_create(args, emb, store.clone())
+        };
+        let reply = create(
+            serde_json::json!({ "namespace": "probe", "title": "the epic" }),
+            Arc::new(StubEmbedder),
+        )
+        .await;
+        let reply: Value = serde_json::from_str(&reply).expect("create replies with json");
+        let parent = reply["id"].as_str().expect("id").to_string();
+
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let gate = Arc::new(GateEmbedder {
+            started: started.clone(),
+            release: release.clone(),
+        });
+        let slow = tokio::spawn(create(
+            serde_json::json!({ "namespace": "probe", "title": "the child", "parent_id": parent }),
+            gate,
+        ));
+        bounded(started.notified()).await;
+        let moved = bounded(handle_supersede_memory(
+            serde_json::json!({ "id": parent, "namespace": "probe", "content": "the epic, reworded" }),
+            Arc::new(StubEmbedder),
+            store.clone(),
+            quiet_bus(),
+        ))
+        .await;
+        let successor = new_id_from(&moved);
+        release.notify_one();
+        // Embeds after the write (the reply's context lookup) pass straight through.
+        let pass = tokio::spawn(async move {
+            loop {
+                started.notified().await;
+                release.notify_one();
+            }
+        });
+        let reply: Value =
+            serde_json::from_str(&bounded(slow).await.unwrap()).expect("create replies with json");
+        pass.abort();
+        let child = reply["id"].as_str().expect("id").to_string();
+
+        let (_, row) = store.get("probe", &child).await.unwrap().unwrap();
+        assert_eq!(row.metadata["contained_by"], serde_json::json!([successor]));
+        let into_child: Vec<String> = store
+            .list_edges("probe")
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|(_, rel, to, _)| rel == "CONTAINS" && *to == child)
+            .map(|(from, ..)| from)
+            .collect();
+        assert_eq!(into_child, vec![successor]);
     }
 
     /// History is not a chain to rewrite: correct the current row instead.

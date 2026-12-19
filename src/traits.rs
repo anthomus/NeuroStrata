@@ -704,6 +704,22 @@ pub trait VectorStore: Send + Sync + AsAny {
         Ok(0)
     }
 
+    /// Delete the `upsert`-stamped `rel_type` edges into `id` from every row
+    /// of `namespace` that `keep` does not name, in one write. It is
+    /// [`Self::reconcile_declared_edges`] for a link the target declares (a
+    /// task's parent): only the edges into `id` go, so a sibling that joins or
+    /// leaves the same parent meanwhile is never touched. Stores without a
+    /// graph projection keep the no-op default.
+    async fn retire_incoming_edges(
+        &self,
+        _namespace: &str,
+        _id: &str,
+        _rel_type: &str,
+        _keep: &[String],
+    ) -> Result<usize> {
+        Ok(0)
+    }
+
     /// Rebind one head's outgoing `rel_type` edges to `keep` without rewriting
     /// the head row.
     ///

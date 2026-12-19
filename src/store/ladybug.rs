@@ -11970,6 +11970,49 @@ fn reconcile_declared_edges_on(
     Ok(stale.len())
 }
 
+/// Deletes the `upsert`-owned `rel_type` edges into `id` from the rows of
+/// `namespace` that `keep` does not name. The row that declares such an edge is
+/// `id` itself, so its own save rewrites the citation; no other row changes.
+fn retire_incoming_edges_on(
+    conn: &Connection,
+    namespace: &str,
+    id: &str,
+    rel_type: &str,
+    keep: &[String],
+) -> Result<usize> {
+    // As above: the relation goes into the label position.
+    if !is_valid_relation_name(rel_type) {
+        anyhow::bail!("invalid relation name for edge retirement: {rel_type}");
+    }
+    let safe_ns = escape_ladybug_string(namespace);
+    let safe_id = escape_ladybug_string(id);
+    let keep_filter = if keep.is_empty() {
+        String::new()
+    } else {
+        let keep_list = keep
+            .iter()
+            .map(|t| format!("'{}'", escape_ladybug_string(t)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(" AND NOT a.id IN [{keep_list}]")
+    };
+    let stale = format!(
+        "MATCH (a:Memory)-[r:{rel_type}]->(b:Memory {{id: '{safe_id}'}}) \
+         WHERE a.namespace = '{safe_ns}' AND b.namespace = '{safe_ns}' \
+         AND r.extractor = 'upsert'{keep_filter} AND {}",
+        non_quarantine_predicate("a")
+    );
+    let mut found = 0;
+    for row in conn.query(&format!("{stale} RETURN a.id"))? {
+        row.row_result()?;
+        found += 1;
+    }
+    if found > 0 {
+        conn.query(&format!("{stale} DELETE r"))?;
+    }
+    Ok(found)
+}
+
 impl LadybugStore {
     /// Public wrapper for internal list — used by SPARQL projection.
     pub async fn list_memories(
@@ -23271,6 +23314,27 @@ impl VectorStore for LadybugStore {
             "reconciling declared edges",
             Some(incoming),
             move |conn| reconcile_declared_edges_on(conn, &namespace, &id, &rel_type, &keep),
+        )
+        .await
+    }
+
+    async fn retire_incoming_edges(
+        &self,
+        namespace: &str,
+        id: &str,
+        rel_type: &str,
+        keep: &[String],
+    ) -> Result<usize> {
+        reject_quarantine_namespace(namespace, "incoming-edge retirement")?;
+        let namespace = namespace.to_string();
+        let id = id.to_string();
+        let rel_type = rel_type.to_string();
+        let keep = keep.to_vec();
+        let incoming = estimate_edge_targets_bytes(&rel_type, &id, keep.iter().map(String::as_str));
+        self.write_with_deadline_within_cap(
+            "retiring incoming edges",
+            Some(incoming),
+            move |conn| retire_incoming_edges_on(conn, &namespace, &id, &rel_type, &keep),
         )
         .await
     }
@@ -44214,6 +44278,84 @@ eurostrata\src\daemon.rs",
             ordinary.metadata.get("edge_sources").is_none(),
             "an ordinary row must not gain provenance: {:?}",
             ordinary.metadata
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Retiring a row's incoming edges deletes every `upsert` edge the keep
+    /// list does not name, and nothing else: the kept parent's edge, a
+    /// sibling's, one from another namespace and a non-`upsert` one all stay.
+    #[tokio::test]
+    async fn retire_incoming_deletes_only_unkept_upsert_edges() {
+        let dir = std::env::temp_dir().join(format!("ns-retire-edge-{}", uuid::Uuid::new_v4()));
+        let store = LadybugStore::for_testing(&dir, 4).expect("open temp database");
+        store.init("probe").await.expect("init");
+        store.init("other").await.expect("init");
+        for (ns, id) in [
+            ("probe", "old-a"),
+            ("probe", "old-b"),
+            ("probe", "new"),
+            ("other", "foreign"),
+            ("probe", "kid"),
+            ("probe", "sibling"),
+        ] {
+            let payload = retired_test_payload("fact", "agent", json!({}));
+            store
+                .upsert(ns, id, vec![0.1, 0.2, 0.3, 0.4], payload)
+                .await
+                .unwrap();
+        }
+        store
+            .with_conn(|conn| {
+                for (parent, kid, extractor) in [
+                    ("old-a", "kid", "upsert"),
+                    ("old-b", "kid", "upsert"),
+                    ("new", "kid", "upsert"),
+                    ("foreign", "kid", "upsert"),
+                    ("old-a", "kid", "mention-detector"),
+                    ("old-a", "sibling", "upsert"),
+                ] {
+                    conn.query(&format!(
+                        "MATCH (a:Memory {{id: '{parent}'}}), (b:Memory {{id: '{kid}'}}) \
+                         CREATE (a)-[:CONTAINS {{source: 'probe', valid_from: 0, valid_to: 0, generation: 0, extractor: '{extractor}'}}]->(b)"
+                    ))?;
+                }
+                Ok(())
+            })
+            .await
+            .expect("seed the edges");
+
+        let keep = ["new".to_string()];
+        for expected in [2, 0] {
+            let removed = store
+                .retire_incoming_edges("probe", "kid", "CONTAINS", &keep)
+                .await
+                .unwrap();
+            assert_eq!(removed, expected);
+        }
+
+        let left = store
+            .with_conn(|conn| {
+                let mut left = Vec::new();
+                for row in conn.query(
+                    "MATCH (a:Memory)-[r:CONTAINS]->(b:Memory) RETURN a.id, b.id, r.extractor",
+                )? {
+                    let row = row.row_result()?;
+                    left.push(format!("{} {} {}", row[0], row[1], row[2]));
+                }
+                left.sort();
+                Ok(left)
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            left,
+            [
+                "foreign kid upsert",
+                "new kid upsert",
+                "old-a kid mention-detector",
+                "old-a sibling upsert",
+            ]
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -67346,6 +67488,10 @@ mod store_migration {
             .is_err());
         assert!(store
             .reconcile_declared_edges(QUARANTINE_NAMESPACE, "orphan", "RELATES_TO", &[])
+            .await
+            .is_err());
+        assert!(store
+            .retire_incoming_edges(QUARANTINE_NAMESPACE, "orphan", "RELATES_TO", &[])
             .await
             .is_err());
         assert!(store
