@@ -2005,6 +2005,46 @@ describe("a subagent launch gets only the launching session's own task", () => {
     assert.ok(prompt.includes(CONTEXT_MISSING), prompt)
   })
 
+  it('a read-only subagent is told too, without tools to call', async () => {
+    const out = await launch(
+      () => JSON.stringify({ tasks: [row('task-mine', 'mine')] }),
+      {
+        event: {
+          session_id: 'mine',
+          tool_input: { prompt: 'do the work', subagent_type: 'Explore' }
+        }
+      }
+    )
+    assert.ok(
+      out.prompt.includes('- (Task context could not be loaded)\n'),
+      out.prompt
+    )
+  })
+
+  it("an OpenCode child session gets its own claim, not its sibling's", async () => {
+    const taken = { ...row('task-a', 'mine', process.cwd()), agent_id: 'sub-1' }
+    const from = (sessionID) =>
+      launch(listing([taken, row('task-b', 'mine')]), {
+        event: { sessionID },
+        viaOpenCode: true,
+        before: () => {
+          for (const child of ['sub-1', 'sub-2'])
+            recordSessionParent(child, 'mine')
+        }
+      })
+    for (const [session, task] of [
+      ['sub-1', 'task-a'],
+      ['sub-2', 'task-b'],
+      ['mine', 'task-b']
+    ]) {
+      const { prompt } = await from(session)
+      assert.ok(
+        prompt.includes(`### Block of ${task}`),
+        `${session}: ${prompt}`
+      )
+    }
+  })
+
   it("a subagent's claim is not given to another subagent", async () => {
     const taken = { ...row('task-a', 'mine', process.cwd()), agent_id: 'sub-1' }
     const mine = row('task-b', 'mine')

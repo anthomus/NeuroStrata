@@ -6203,7 +6203,7 @@ export const PREFETCH_MAX_CHARS = 6500;
  */
 export const LEGACY_FILE_TOUCH_MAX_FILES = 6;
 /** One file's governing memories as a plain memories_for_file lookup. */
-function memoriesForFileText(namespace, path, maxChars = PREFETCH_MAX_CHARS, projectRoot) {
+function memoriesForFileText(namespace, path, maxChars = PREFETCH_MAX_CHARS, projectRoot, deadline) {
     if (!mcpClient)
         return Promise.reject(new Error('no MCP client'));
     return mcpClient.callTool('neurostrata_memories_for_file', {
@@ -6212,7 +6212,7 @@ function memoriesForFileText(namespace, path, maxChars = PREFETCH_MAX_CHARS, pro
         limit: 5,
         max_chars: maxChars,
         ...(projectRoot ? { project_root: projectRoot } : {})
-    });
+    }, deadline);
 }
 /** Whether OpenCode's event stream reports this plugin's session
  *  lifecycle (compaction included). */
@@ -6806,7 +6806,7 @@ export async function restorePrefetchDelivery(namespace, recalls) {
     }
     await Promise.all([...bySession.values()].map(([session, requests]) => giveBackRequests(namespace, session, [...new Set(requests)])));
 }
-async function recallMemoriesForSubagentFile(namespace, filePath, seenInPrompt) {
+async function recallMemoriesForSubagentFile(namespace, filePath, seenInPrompt, deadline) {
     const normalized = filePath.trim();
     if (normalized === '')
         return [];
@@ -6814,7 +6814,9 @@ async function recallMemoriesForSubagentFile(namespace, filePath, seenInPrompt) 
         return [];
     let entries;
     try {
-        const text = await memoriesForFileText(namespace, normalized);
+        const text = await memoriesForFileText(namespace, normalized, PREFETCH_MAX_CHARS, undefined, 
+        // Never longer than an ordinary request.
+        Math.min(deadline, Date.now() + config.requestTimeoutMs));
         try {
             recordLocalSessionQuery(namespace, 'neurostrata_memories_for_file', normalized);
         }
@@ -6923,10 +6925,9 @@ function buildSubagentContextHeaderInternal(namespace, taskId, extraContext, opt
         lookupRule =
             '- Mandatory Graph-First Lookup Rule: Before editing any file, check whether its path and governing memory IDs (`mem-...`) are already listed in the auto-injected context block in your prompt. For any file you touch that is NOT listed in that block, call `neurostrata_memories_for_file` first (or `neurostrata_search_memory` / `neurostrata_related`).\n';
     }
-    const contextMissing = taskId &&
-        options?.taskLookupFailed &&
-        !isReadOnlySubagentAgent(options.agentId)
-        ? '- (Task context could not be loaded: call neurostrata_get_snapshot and neurostrata_search_memory)\n'
+    // A read-only subagent has no NeuroStrata tools to call.
+    const contextMissing = taskId && options?.taskLookupFailed
+        ? `- (Task context could not be loaded${isReadOnlySubagentAgent(options.agentId) ? '' : ': call neurostrata_get_snapshot and neurostrata_search_memory'})\n`
         : '';
     return (`${SUBAGENT_CONTEXT_MARKER} (AUTO-INJECTED BY NEUROSTRATA PLUGIN)\n` +
         `- Namespace: \`${markdownCodeSpanValue(namespace)}\` | Active Task ID: \`${markdownCodeSpanValue(taskLabel)}\`\n` +
@@ -7272,7 +7273,7 @@ export async function enrichAndInjectSubagentPrompt(target, namespace, taskId, s
         if (Date.now() >= launch.deadline)
             break;
         try {
-            const snippets = await recallMemoriesForSubagentFile(namespace, fp, seenInPrompt);
+            const snippets = await recallMemoriesForSubagentFile(namespace, fp, seenInPrompt, launch.deadline);
             extraLines.push(...snippets);
         }
         catch {
@@ -8832,7 +8833,7 @@ export async function handleHookEvent(event) {
         // task_claim / get_snapshot get the session's project folder as
         // `worktree`; the allow below carries the changed input.
         addSessionWorktree(toolNameRaw, toolInput, effectiveProjectRoot(config));
-        stampHarnessSessionId(toolNameRaw, toolInput, eventSessionId, asString(event.agent_id));
+        stampHarnessSessionId(toolNameRaw, toolInput, eventSessionId, touchSession.agentId);
         // Track native task mutation tools (claim/update/complete) for state bookkeeping.
         trackNativeTaskToolCall(toolNameRaw, firstRecord(toolInput), asRecord(event), asString(event.cwd) ?? effectiveProjectRoot(config));
         // Code execution: inspect OpenCode V2 Code Mode to update task/session state.

@@ -8226,7 +8226,13 @@ pub(crate) async fn claim_into(
             // A legacy claim has no seen_at to renew: it keeps main's rule
             // until a write makes it a claim object.
             let due = !held.legacy && claim::seen_at_due(&held, now);
-            if !(revive || due || backfilled) {
+            // The session itself claims what its subagent took: it is the
+            // session's own from here on, so its launches get the task.
+            let taken_back = holder.agent_id.is_none() && held.holder.agent_id.is_some();
+            if taken_back {
+                held.holder.agent_id = None;
+            }
+            if !(revive || due || backfilled || taken_back) {
                 return Ok(ClaimOutcome::Held {
                     wrote: false,
                     scope,
@@ -35522,13 +35528,15 @@ exit 0
         assert!(before[0].get("agent_id").is_none(), "{}", before[0]);
         assert_eq!(before[1]["agent_id"], "sub-1", "{}", before[1]);
 
+        // The session claims it itself: the task is its own again.
         let args = json!({
-            "id": ids[1], "namespace": "MyProj", "session_id": "s2",
-            "status": "open", "note": "done here",
+            "id": ids[1], "namespace": "MyProj", "assignee": "agent-a",
+            "session_id": "s2", "project_root": root.path().to_string_lossy(),
         });
-        handle_task_update(args, emb(), store.clone()).await;
+        handle_task_claim(args, store.clone()).await;
         let after = rows().await;
         assert!(after[1].get("agent_id").is_none(), "{}", after[1]);
+        assert_eq!(after[1]["session_token"], before[1]["session_token"]);
     }
 
     /// A listing wants the prompt alone, so it skips the one-hop lookups that
