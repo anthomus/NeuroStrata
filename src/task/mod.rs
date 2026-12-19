@@ -6925,11 +6925,16 @@ async fn record_graph_query_inner(
         }
     }
     // This runs on every graph-first lookup. It used to list the WHOLE
-    // namespace each time (+50 to +300 MB per call in the daemon log); name only the rows it needs: the task rows, the
-    // registry row by its fixed id, and directory rows only when the registry
-    // row has no project root.
-    let Ok(rows) = store.list(&ns, None, Some("task")).await else {
-        return;
+    // namespace each time (+50 to +300 MB per call in the daemon log); name only the rows it needs: the task rows
+    // when one of them is counted, the registry row by its fixed id, and
+    // directory rows only when the registry row has no project root.
+    let rows = if count_task {
+        let Ok(rows) = store.list(&ns, None, Some("task")).await else {
+            return;
+        };
+        rows
+    } else {
+        Vec::new()
     };
     let now = chrono::Utc::now().timestamp();
     // A search hint is free text written to the task's recent_queries stamp
