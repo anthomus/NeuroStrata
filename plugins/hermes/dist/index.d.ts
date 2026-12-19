@@ -992,8 +992,8 @@ export declare function resolveActiveTaskFromDaemon(namespace: string, preferred
 /**
  * Prefetch governing memories for repo file paths mentioned in a subagent prompt and
  * inject the daemon's subagent_prompt_injection plus any recalled snippets into the
- * target prompt. Idempotent. `sessionId` is the launching session; `taskId` counts
- * only without one (see [lookUpLaunchTask]).
+ * target prompt. Idempotent. `sessionId` is the launching session, whose own tasks
+ * come before `taskId` (see [lookUpLaunchTask]).
  */
 export declare function enrichAndInjectSubagentPrompt(target: Record<string, unknown>, namespace: string, taskId?: string | null, sessionId?: string): Promise<boolean>;
 export declare let activeSessionId: string | null;

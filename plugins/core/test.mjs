@@ -1753,7 +1753,13 @@ describe("a subagent launch gets only the launching session's own task", () => {
   /** One launch from session `mine`; `before` runs first. */
   async function launch(
     returnTask,
-    { event = { session_id: 'mine' }, config = {}, before, viaOpenCode } = {}
+    {
+      event = { session_id: 'mine' },
+      config = {},
+      before,
+      viaOpenCode,
+      projectDir
+    } = {}
   ) {
     const { server, url, counters } = await createMockDaemonServer({
       returnTask
@@ -1770,6 +1776,7 @@ describe("a subagent launch gets only the launching session's own task", () => {
           subagentLookupTimeoutMs: 2000,
           ...config
         },
+        projectDir,
         hooks: {
           beforeToolExec: async (fn) => {
             beforeExec = fn
@@ -1851,6 +1858,70 @@ describe("a subagent launch gets only the launching session's own task", () => {
     )
     assert.ok(prompt.includes('### Block of task-b'), prompt)
   })
+
+  for (const viaOpenCode of [false, true]) {
+    const via = viaOpenCode ? 'execute.before' : 'PreToolUse'
+    const event = viaOpenCode ? { sessionID: 'mine' } : { session_id: 'mine' }
+    const rows = [row('task-a', 'mine', process.cwd()), row('task-b', 'mine')]
+
+    it(`${via}: among several own tasks, the one claimed last wins`, async () => {
+      const { prompt } = await launch(listing(rows), {
+        event,
+        viaOpenCode,
+        before: () =>
+          handleHookEvent({
+            hook_event_name: 'PreToolUse',
+            tool_name: 'neurostrata_task_claim',
+            tool_input: { id: 'task-b', namespace: 'ns' },
+            session_id: 'mine'
+          })
+      })
+      assert.ok(prompt.includes('### Block of task-b'), prompt)
+    })
+
+    it(`${via}: a fresh process reads the claimed task from the session file`, async () => {
+      const root = canonicalTempDir('ns-core-launch-own-')
+      try {
+        mkdirSync(join(root, '.NeuroStrata'), { recursive: true })
+        writeFileSync(
+          join(root, '.NeuroStrata', 'active_session.json'),
+          JSON.stringify({
+            task_id: 'task-other',
+            sessions: {
+              mine: { task_id: 'task-b', status: 'in_progress' },
+              other: { task_id: 'task-other', status: 'in_progress' }
+            }
+          })
+        )
+        const { prompt } = await launch(
+          listing([row('task-other', 'other', root), ...rows]),
+          { event, viaOpenCode, projectDir: root }
+        )
+        assert.ok(prompt.includes('### Block of task-b'), prompt)
+      } finally {
+        rmSync(root, { recursive: true, force: true })
+      }
+    })
+
+    it(`${via}: a recorded task another session holds now is not taken`, async () => {
+      const { prompt } = await launch(
+        listing([row('task-a', 'mine'), row('task-b', 'other')]),
+        {
+          event,
+          viaOpenCode,
+          before: () =>
+            handleHookEvent({
+              hook_event_name: 'PreToolUse',
+              tool_name: 'neurostrata_task_claim',
+              tool_input: { id: 'task-b', namespace: 'ns' },
+              session_id: 'mine'
+            })
+        }
+      )
+      assert.ok(prompt.includes('### Block of task-a'), prompt)
+      assert.ok(!prompt.includes('task-b'), prompt)
+    })
+  }
 
   it('a row that only matches the query is not taken', async () => {
     const { prompt } = await launch(

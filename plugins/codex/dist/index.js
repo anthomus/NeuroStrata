@@ -7076,21 +7076,25 @@ async function taskListUntil(args, deadline) {
 }
 /**
  * The task a subagent launch belongs to, and its prompt block. With a session
- * id it is a task that session holds, never another session's; without one,
- * `knownTaskId`. The rows are listed without blocks first, then the one block
- * is asked for: the daemon runs a search per block. Both calls share one time
- * limit, and a failure never stops the launch.
+ * id it is a task that session holds, never another session's: of several, the
+ * one its session file names, else `knownTaskId`. Without one, `knownTaskId`.
+ * The rows are listed without blocks first, then the one block is asked for:
+ * the daemon runs a search per block. Both calls share one time limit, and a
+ * failure never stops the launch.
  */
 async function lookUpLaunchTask(namespace, knownTaskId, sessionId) {
     const deadline = Date.now() + config.subagentLookupTimeoutMs;
     const listing = { namespace, status: 'in_progress' };
     const session = sessionId ? callerSession(sessionId).sessionId : null;
     const projectRoot = effectiveProjectRoot(config);
+    const current = session
+        ? (readActiveTaskId(projectRoot, session) ?? knownTaskId)
+        : null;
     /** 0 for a task this session does not hold in progress. */
     const ownRank = (rec) => {
-        const rank = taskRank(rec, null, session, projectRoot);
-        return asString(rec.status) === 'in_progress' && rank >= OWN_TASK_RANK
-            ? rank
+        const held = taskRank(rec, null, session, projectRoot) >= OWN_TASK_RANK;
+        return held && asString(rec.status) === 'in_progress'
+            ? taskRank(rec, current, session, projectRoot)
             : 0;
     };
     let taskId = session ? null : knownTaskId;
@@ -7127,8 +7131,8 @@ async function lookUpLaunchTask(namespace, knownTaskId, sessionId) {
 /**
  * Prefetch governing memories for repo file paths mentioned in a subagent prompt and
  * inject the daemon's subagent_prompt_injection plus any recalled snippets into the
- * target prompt. Idempotent. `sessionId` is the launching session; `taskId` counts
- * only without one (see [lookUpLaunchTask]).
+ * target prompt. Idempotent. `sessionId` is the launching session, whose own tasks
+ * come before `taskId` (see [lookUpLaunchTask]).
  */
 export async function enrichAndInjectSubagentPrompt(target, namespace, taskId, sessionId) {
     if (typeof target.prompt !== 'string' ||
