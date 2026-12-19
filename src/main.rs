@@ -1120,6 +1120,11 @@ pub(crate) enum ActionCommands {
         /// Optional requested principal
         #[arg(long)]
         principal: Option<String>,
+        /// The caller's session: a task with a live claim changes status
+        /// only for the session holding it, as with `neurostrata_task_update`;
+        /// a note on the same status is open to every session
+        #[arg(long)]
+        session_id: Option<String>,
     },
     /// Execute a kinetic ActionType atomically and record a private receipt
     Apply {
@@ -1133,6 +1138,11 @@ pub(crate) enum ActionCommands {
         /// Optional requested principal
         #[arg(long)]
         principal: Option<String>,
+        /// The caller's session: a task with a live claim changes status
+        /// only for the session holding it, as with `neurostrata_task_update`;
+        /// a note on the same status is open to every session
+        #[arg(long)]
+        session_id: Option<String>,
     },
     /// Revert a previously applied action receipt
     Revert {
@@ -1146,6 +1156,10 @@ pub(crate) enum ActionCommands {
         /// Optional requested principal
         #[arg(long)]
         principal: Option<String>,
+        /// The caller's session. Kept for compatibility: an undo never
+        /// changes a task, so it does not change what is undone
+        #[arg(long)]
+        session_id: Option<String>,
     },
     /// List redacted active action receipts in a namespace
     Log {
@@ -1184,12 +1198,14 @@ fn action_command_to_json(action: &ActionCommands) -> anyhow::Result<serde_json:
             slug,
             params,
             principal,
+            session_id,
         } => {
             let params_val: serde_json::Value = serde_json::from_str(params)
                 .map_err(|e| anyhow::anyhow!("Invalid params JSON: {e}"))?;
             let mut body = serde_json::json!({
                 "namespace": namespace,
                 "action": "validate",
+                "session_id": session_id,
                 "slug": slug,
                 "params": params_val,
             });
@@ -1203,12 +1219,14 @@ fn action_command_to_json(action: &ActionCommands) -> anyhow::Result<serde_json:
             slug,
             params,
             principal,
+            session_id,
         } => {
             let params_val: serde_json::Value = serde_json::from_str(params)
                 .map_err(|e| anyhow::anyhow!("Invalid params JSON: {e}"))?;
             let mut body = serde_json::json!({
                 "namespace": namespace,
                 "action": "apply",
+                "session_id": session_id,
                 "slug": slug,
                 "params": params_val,
             });
@@ -1222,10 +1240,12 @@ fn action_command_to_json(action: &ActionCommands) -> anyhow::Result<serde_json:
             receipt_id,
             force,
             principal,
+            session_id,
         } => {
             let mut body = serde_json::json!({
                 "namespace": namespace,
                 "action": "revert",
+                "session_id": session_id,
                 "receipt_id": receipt_id,
                 "force": force,
             });
@@ -1333,6 +1353,10 @@ enum ScenarioCommands {
         /// Optional requested principal
         #[arg(long)]
         principal: Option<String>,
+        /// The caller's session. Kept for compatibility: a scenario never
+        /// stages a task change, so it does not change what is staged
+        #[arg(long)]
+        session_id: Option<String>,
     },
     /// Evaluate a SPARQL query over the merged live + scenario RDF dataset
     #[command(name = "eval")]
@@ -1369,6 +1393,10 @@ enum ScenarioCommands {
         /// Optional requested principal
         #[arg(long)]
         principal: Option<String>,
+        /// The caller's session. Kept for compatibility: a commit never
+        /// writes task rows, so it does not change what is committed
+        #[arg(long)]
+        session_id: Option<String>,
     },
     /// Drop a scenario overlay without touching the live store
     Drop {
@@ -1495,12 +1523,14 @@ fn scenario_command_to_json(scenario: &ScenarioCommands) -> anyhow::Result<serde
             slug,
             params,
             principal,
+            session_id,
         } => {
             let params_val: serde_json::Value = serde_json::from_str(params)
                 .map_err(|e| anyhow::anyhow!("Invalid params JSON: {e}"))?;
             let mut body = serde_json::json!({
                 "namespace": namespace,
                 "action": "apply_action",
+                "session_id": session_id,
                 "scenario_id": scenario_id,
                 "slug": slug,
                 "params": params_val,
@@ -1542,10 +1572,12 @@ fn scenario_command_to_json(scenario: &ScenarioCommands) -> anyhow::Result<serde
             scenario_id,
             enforce_shacl,
             principal,
+            session_id,
         } => {
             let mut body = serde_json::json!({
                 "namespace": namespace,
                 "action": "commit",
+                "session_id": session_id,
                 "scenario_id": scenario_id,
                 "enforce_shacl_on_commit": enforce_shacl,
             });
@@ -4433,6 +4465,54 @@ mod tests {
             !missing.exists(),
             "the refusal happens before the dry-run walk touches the tree"
         );
+    }
+
+    /// The `action` and `scenario` examples in the CLI reference parse as
+    /// written: optional `[...]` parts left out, each `<placeholder>` one
+    /// word. A changed argument order breaks this test, not the reader.
+    #[test]
+    fn the_cli_reference_action_and_scenario_examples_parse() {
+        let doc = include_str!("../docs/features-api/cli-reference.md");
+        // One word (`1`) per `<placeholder>`; optional `[...]` parts left out, or
+        // kept so a renamed flag fails too.
+        let argv = |line: &str, optional: bool| {
+            let (mut out, mut depth, mut placeholder) = (String::new(), 0, false);
+            for c in line.chars() {
+                match c {
+                    '[' => depth += 1,
+                    ']' => depth -= 1,
+                    _ if depth > 0 && !optional => {}
+                    '<' => {
+                        placeholder = true;
+                        // A digit reads as a number and as text.
+                        out.push('1');
+                    }
+                    '>' => placeholder = false,
+                    '\'' => {}
+                    _ if placeholder => {}
+                    _ => out.push(c),
+                }
+            }
+            out
+        };
+        let mut checked = 0;
+        for line in doc.lines() {
+            let line = line.split("  #").next().unwrap_or_default().trim();
+            let ours = line.starts_with("neurostrata-mcp action ")
+                || line.starts_with("neurostrata-mcp scenario ");
+            if !ours || line.ends_with('\\') {
+                continue;
+            }
+            for optional in [false, true] {
+                let words = argv(line, optional);
+                let words: Vec<&str> = words.split_whitespace().collect();
+                if let Err(e) = Cli::try_parse_from(&words) {
+                    panic!("{line} (optional parts: {optional})\n{e}");
+                }
+            }
+            checked += 1;
+        }
+        assert!(checked >= 12, "only {checked} examples found");
     }
 
     #[test]
@@ -7622,6 +7702,69 @@ mod tests {
                 assert!(force);
             }
             other => panic!("expected Action::Revert, got {:?}", other),
+        }
+
+        // The caller's session reaches the request, for the holder check.
+        for args in [
+            vec![
+                "action",
+                "apply",
+                "MyProj",
+                "pause",
+                "--session-id",
+                "ses_a",
+            ],
+            vec![
+                "action",
+                "validate",
+                "MyProj",
+                "pause",
+                "--session-id",
+                "ses_a",
+            ],
+            vec![
+                "action",
+                "revert",
+                "MyProj",
+                "rec-1",
+                "--session-id",
+                "ses_a",
+            ],
+        ] {
+            let cli = Cli::try_parse_from(std::iter::once("neurostrata-mcp").chain(args.clone()))
+                .expect("action parses");
+            let Some(Commands::Action { action }) = cli.command else {
+                panic!("expected Action for {args:?}");
+            };
+            let body = action_command_to_json(&action).unwrap();
+            assert_eq!(body["session_id"], "ses_a", "{args:?}: {body}");
+        }
+        for args in [
+            vec![
+                "scenario",
+                "apply-action",
+                "MyProj",
+                "sc-1",
+                "pause",
+                "--session-id",
+                "ses_a",
+            ],
+            vec![
+                "scenario",
+                "commit",
+                "MyProj",
+                "sc-1",
+                "--session-id",
+                "ses_a",
+            ],
+        ] {
+            let cli = Cli::try_parse_from(std::iter::once("neurostrata-mcp").chain(args.clone()))
+                .expect("scenario parses");
+            let Some(Commands::Scenario { scenario }) = cli.command else {
+                panic!("expected Scenario for {args:?}");
+            };
+            let body = scenario_command_to_json(&scenario).unwrap();
+            assert_eq!(body["session_id"], "ses_a", "{args:?}: {body}");
         }
 
         let log = Cli::try_parse_from([

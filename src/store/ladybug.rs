@@ -73409,6 +73409,7 @@ mod ontology_projection_tx_tests {
         let security = crate::rdf::action::ActionSecurityContext {
             authenticated_principal: "admin".to_string(),
             requested_principal: Some("bosun".to_string()),
+            session_id: None,
         };
         create_scenario(
             &store,
