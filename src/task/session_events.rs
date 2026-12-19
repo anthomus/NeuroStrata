@@ -1096,6 +1096,34 @@ async fn compact_session(w: &mut SessionWrite<'_>, session: &str, handoff: &Hand
     note_session_tasks(w, session, handoff, false, None).await;
 }
 
+/// The folder `task`'s claim recorded, by the one derivation (`scope_of`,
+/// P3-11), when it is not `root`. None for a claim in `root` or with no folder.
+fn claim_folder_outside(task: &Task, root: &str) -> Option<String> {
+    claim::scope_of(Some(&task_value(task)))
+        .1
+        .filter(|w| !w.is_empty() && !crate::paths::same_location(w, root))
+}
+
+/// Adds `folder` unless the list already names that location.
+fn push_folder(folders: &mut Vec<String>, folder: String) {
+    if !folders
+        .iter()
+        .any(|f| crate::paths::same_location(f, &folder))
+    {
+        folders.push(folder);
+    }
+}
+
+/// Whether an earlier start already moved `task`'s claim from `old` to `new`,
+/// and `new` still holds it.
+fn already_handed_over(task: &Task, old: &str, new: &str) -> bool {
+    held_claim(task, new).is_some_and(|c| {
+        c.history.last().is_some_and(|past| {
+            past.holder.session_id == old && past.ended.reason == claim::EndReason::HandedOver
+        })
+    })
+}
+
 /// The claim `old` held on `task` until its own end, when the kernel lets
 /// it be handed over now: the daemon recorded that end within the grace. A
 /// claim `old` still holds never moves; the start's word that it replaces
@@ -1120,12 +1148,12 @@ fn handover_candidate(task: &Task, old: &str, now: i64) -> Option<claim::Claim> 
 /// Start replacing `old`: every claim, in any folder of the namespace, that
 /// `old`'s own end closed within the grace moves to `new` (the same agent
 /// id) with one write per task. Returns the moved tasks in `root` (or with
-/// no folder recorded), for the session-file refresh: a claim in another
-/// folder belongs in that folder's file, not this one. Also returns those
-/// other folders, once each, whose session files may still name `old`.
-/// The folder is the moved claim's own. Subagents'
-/// claims move first, so the session's own claims carry the latest update,
-/// the order the session file and the resolver both rank by.
+/// no folder recorded), also those an earlier start of `new` moved, for the
+/// session-file refresh: a claim in another folder belongs in that folder's
+/// file, not this one. Also returns those other folders, once each, whose
+/// session files may still name `old`. The folder is the moved claim's own.
+/// Subagents' claims move first, so the session's own claims carry the latest
+/// update, the order the session file and the resolver both rank by.
 #[allow(clippy::too_many_arguments)]
 async fn hand_over_session(
     store: &Arc<dyn VectorStore>,
@@ -1170,7 +1198,10 @@ async fn hand_over_session(
             ));
         }
     }
-    rows.retain(|row| handover_candidate(&row_task(row), old, now).is_some());
+    rows.retain(|row| {
+        let task = row_task(row);
+        already_handed_over(&task, old, new) || handover_candidate(&task, old, now).is_some()
+    });
     rows.sort_by_key(|row| {
         claim::read_claim(&task_value(&row_task(row))).is_some_and(|c| c.holder.agent_id.is_none())
     });
@@ -1184,6 +1215,21 @@ async fn hand_over_session(
                 continue;
             }
         };
+        // A start whose client hung up may have moved the claim without
+        // writing the session file. Its replay returns the task for that
+        // write and does not save it again.
+        if already_handed_over(&task, old, new) {
+            match claim_folder_outside(&task, &root_str) {
+                Some(w) => push_folder(&mut elsewhere, w),
+                None => moved.push(SearchResult {
+                    id: task.id,
+                    score: 0.0,
+                    payload: task.payload,
+                    evidence: None,
+                }),
+            }
+            continue;
+        }
         let Some(mut c) = handover_candidate(&task, old, now) else {
             // Raced between listing and the lock (P3-15): the holder is
             // live again — report the start as not applied so it replays.
@@ -1209,11 +1255,7 @@ async fn hand_over_session(
             agent_id: c.holder.agent_id.clone(),
         };
         c.legacy = false;
-        // The claim's folder by the one derivation (`scope_of`, P3-11), not
-        // a re-derivation beside `claim.rs`.
-        let folder = claim::scope_of(Some(&task_value(&task)))
-            .1
-            .filter(|w| !w.is_empty());
+        let folder = claim_folder_outside(&task, &root_str);
         claim::hand_over(&mut c, to, &at, note.clone());
         let mut noted = annotate(&task, &note_ctx(&task, new, note));
         claim::write_claim(task_obj_mut(&mut noted.payload), &c, None);
@@ -1229,10 +1271,8 @@ async fn hand_over_session(
         }
         did.did
             .push(json!({ "task_id": task.id, "action": "handed_over", "from": old }));
-        if let Some(w) = folder.filter(|w| !crate::paths::same_location(w, &root_str)) {
-            if !elsewhere.iter().any(|e| crate::paths::same_location(e, &w)) {
-                elsewhere.push(w);
-            }
+        if let Some(w) = folder {
+            push_folder(&mut elsewhere, w);
             continue;
         }
         moved.push(SearchResult {
@@ -2522,6 +2562,113 @@ mod tests {
             ids.contains(&"t-1-own") && ids.contains(&"t-2-sub"),
             "{file}"
         );
+    }
+
+    /// A start of `ses-c` replacing `ses-a` that stops right after the claims
+    /// moved, before any session file is written.
+    async fn interrupted_start(f: &Fixture, now: i64) {
+        let mut did = Outcome::default();
+        hand_over_session(
+            &f.store,
+            NS,
+            f.repo.path(),
+            "ses-a",
+            "ses-c",
+            "clear",
+            now,
+            &mut did,
+        )
+        .await;
+    }
+
+    /// The plugin gives a start 1.5 s; when it hangs up, the daemon may have
+    /// moved the claims but not yet written the session file. The replayed
+    /// start writes it, so the new session's own end is accepted later.
+    #[tokio::test]
+    async fn a_replayed_start_writes_the_session_file_the_first_one_did_not() {
+        let f = fixture().await;
+        seed(&f.store, "t-1", ("ses-a", None), &f.root(), NOW).await;
+        send(&f, event("end", "ses-a", &f.root()), NOW + 1).await;
+        // The first start stops right after the claims moved.
+        interrupted_start(&f, NOW + 2).await;
+        assert_eq!(claim_of(&f.store, "t-1").await.holder.session_id, "ses-c");
+        assert!(!session_evidenced_in_root(f.repo.path(), NS, "ses-c"));
+        let moved = task_of(&f.store, "t-1").await;
+
+        let mut start = event("start", "ses-c", &f.root());
+        start["replaces"] = json!("ses-a");
+        let reply = send(&f, start, NOW + 4).await;
+        assert_eq!(reply["did"], json!([]), "{reply}");
+        assert_eq!(
+            task_of(&f.store, "t-1").await,
+            moved,
+            "the task is not written again"
+        );
+        assert!(session_evidenced_in_root(f.repo.path(), NS, "ses-c"));
+
+        let end = SessionEvent::from_json(&event("end", "ses-c", &f.root()));
+        let reply = handle_session_event_at(end, f.store.clone(), "anonymous", NOW + 9).await;
+        assert_eq!(reply["skipped"], json!(null), "{reply}");
+        assert!(claim_of(&f.store, "t-1").await.ended.is_some());
+    }
+
+    /// A subagent's claim moved in an earlier start, and the session's own
+    /// claim only ended afterwards (a late second end). The replayed start
+    /// moves the own claim, and the session file names both tasks, the
+    /// session's own first.
+    #[tokio::test]
+    async fn a_replayed_start_finishes_a_partial_handover() {
+        let f = fixture().await;
+        let sub = ("ses-a", Some("agent-1"));
+        seed(&f.store, "t-1-sub", sub, &f.root(), NOW).await;
+        send(&f, event("end", "ses-a", &f.root()), NOW + 1).await;
+        interrupted_start(&f, NOW + 2).await;
+        seed(&f.store, "t-2-own", ("ses-a", None), &f.root(), NOW).await;
+        send(&f, event("end", "ses-a", &f.root()), NOW + 3).await;
+
+        let mut start = event("start", "ses-c", &f.root());
+        start["replaces"] = json!("ses-a");
+        let reply = send(&f, start, NOW + 4).await;
+        let did = reply["did"].as_array().unwrap();
+        assert_eq!(did.len(), 1, "{reply}");
+        assert_eq!(did[0]["task_id"], json!("t-2-own"), "{reply}");
+        let entry = session_entry(f.repo.path(), "ses-c").expect("entry");
+        assert_eq!(entry["task_id"], json!("t-2-own"), "{entry}");
+        assert_eq!(entry["task_ids"], json!(["t-2-own", "t-1-sub"]), "{entry}");
+    }
+
+    /// A claim of another folder that the first start moved: the replay drops
+    /// the old session's entry from that folder's file, and the start folder's
+    /// file does not name the task.
+    #[tokio::test]
+    async fn a_replayed_start_refreshes_another_folders_session_file() {
+        let f = fixture().await;
+        let other = git_repo();
+        crate::root_marker::write_new_marker(
+            other.path(),
+            &crate::root_marker::RootConfig::new(NS),
+        )
+        .expect("write the root marker");
+        std::fs::write(
+            other.path().join(".NeuroStrata").join("active_session.json"),
+            json!({
+                "namespace": NS,
+                "sessions": { "ses-a": { "task_id": "t-sub", "task_ids": ["t-sub"], "updated_at": 1 } }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let folder = other.path().to_string_lossy().into_owned();
+        seed(&f.store, "t-sub", ("ses-a", Some("agent-1")), &folder, NOW).await;
+        send(&f, event("end", "ses-a", &f.root()), NOW + 1).await;
+        interrupted_start(&f, NOW + 2).await;
+        assert!(session_entry(other.path(), "ses-a").is_some());
+
+        let mut start = event("start", "ses-c", &f.root());
+        start["replaces"] = json!("ses-a");
+        send(&f, start, NOW + 4).await;
+        assert!(session_entry(other.path(), "ses-a").is_none());
+        assert!(!session_evidenced_in_root(f.repo.path(), NS, "ses-c"));
     }
 
     /// An in-progress task with a legacy claim (the old fields only) that
