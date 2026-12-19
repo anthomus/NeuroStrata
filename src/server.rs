@@ -14469,6 +14469,10 @@ async fn handle_search_memory(
             })
             .await
     };
+    let busy = outcome_res
+        .as_ref()
+        .err()
+        .and_then(crate::store::ladybug::store_busy_message);
     if let Ok(outcome) = outcome_res {
         let mode = outcome.mode;
         let mut results = outcome.results;
@@ -14748,7 +14752,8 @@ async fn handle_search_memory(
             }
         }
     } else {
-        finalize_search_report("Failed to search database.".to_string(), &arguments, &[])
+        let report = busy.unwrap_or_else(|| "Failed to search database.".to_string());
+        finalize_search_report(report, &arguments, &[])
     }
 }
 
@@ -18923,6 +18928,27 @@ mod tests {
             text, "Failed to search database.",
             "the search path no longer hits ARRAY_DISTANCE's integer-array binder error: {text}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_search_refused_by_a_busy_store_says_so() {
+        for mode in ["hybrid", "vector"] {
+            let (store, _) = store_with_one_rule("probe").await;
+            let held = crate::traits::VectorStore::as_any(store.as_ref())
+                .downcast_ref::<crate::store::LadybugStore>()
+                .unwrap()
+                .hold_turn_for_tests()
+                .await;
+            let text = handle_search_memory(
+                serde_json::json!({ "namespace": "probe", "query": "podman", "mode": mode }),
+                Arc::new(StubEmbedder),
+                store,
+            )
+            .await;
+            drop(held);
+            assert!(text.starts_with("the database is busy: "), "{mode}: {text}");
+            assert!(text.contains("retrying is safe"), "{mode}: {text}");
+        }
     }
 
     #[tokio::test]
