@@ -258,6 +258,42 @@ fn rows_by_id<'a>(
     Ok(rows)
 }
 
+/// The most rows a filtered listing reads by key. At 650 rows that takes half
+/// the time of one scan for whole rows; every further row adds a lookup.
+const LISTED_ROWS_BY_KEY: usize = 1500;
+
+type RowIter<'a> = Box<dyn Iterator<Item = Result<(String, MemoryPayload)>> + 'a>;
+
+/// The rows that match `condition`, for a caller inside a store turn.
+///
+/// The engine reads every returned column for the whole scan, also of the rows
+/// the condition leaves out. So the scan returns ids only and the rows are read
+/// by key, unless more than `by_key` match and one scan is cheaper. No write
+/// can come between the two reads: the turn keeps writers out.
+fn rows_where<'a>(conn: &'a Connection, condition: &str, by_key: usize) -> Result<RowIter<'a>> {
+    if by_key > 0 {
+        let mut ids = Vec::new();
+        for row in conn.query(&format!(
+            "MATCH (m:Memory) WHERE {condition} RETURN m.id LIMIT {}",
+            by_key + 1
+        ))? {
+            ids.push(format!("{}", row.row_result()?[0]));
+        }
+        if ids.len() <= by_key {
+            let mut found = rows_by_id(conn, None, ids.iter().map(String::as_str))?;
+            return Ok(Box::new(
+                ids.into_iter()
+                    .filter_map(move |id| found.remove(&id).map(|row| Ok((id, row)))),
+            ));
+        }
+    }
+    let query = format!("MATCH (m:Memory) WHERE {condition} RETURN m.id, m.content, m.user_id, m.memory_type, m.agent_name, m.location, m.location_lines, m.metadata");
+    Ok(Box::new(conn.query(&query)?.map(|row| {
+        let row = row.row_result()?;
+        Ok((format!("{}", row[0]), payload_of_row(&row)))
+    })))
+}
+
 /// The stored id a qualified id reads from when no row carries that id itself:
 /// `LadybugStore::resolve_legacy_alias` for a caller already inside a turn.
 /// `legacy_alias_in_conn` is the writer's form and refuses protected rows,
@@ -12738,58 +12774,33 @@ impl LadybugStore {
             where_parts.extend(conditions);
             let where_clause = where_parts.join(" AND ");
 
-            let query = format!("MATCH (m:Memory) WHERE {} RETURN m.id, m.content, m.user_id, m.memory_type, m.agent_name, m.location, m.location_lines, m.metadata", where_clause);
-
-            let result = conn.query(&query)?;
+            let by_key = if filtered { LISTED_ROWS_BY_KEY } else { 0 };
+            let rows = rows_where(conn, &where_clause, by_key)?;
             let mut results = Vec::new();
 
-            for row in result {
-                let row = row.row_result()?;
-                let id: String = format!("{}", row[0]);
-                let content: String = format!("{}", row[1]);
-                let uid: String = format!("{}", row[2]);
-                let memory_type: String = format!("{}", row[3]);
-                let agent_name: String = format!("{}", row[4]);
-                let location: String = format!("{}", row[5]);
-                let location_lines: String = format!("{}", row[6]);
-                let metadata_str: String = format!("{}", row[7]);
-
-                let metadata_val: Value = match serde_json::from_str(&metadata_str) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        if !metadata_str.trim().is_empty() {
-                            tracing::warn!("corrupt metadata JSON in store row: {e}");
-                        }
-                        Value::Null
-                    }
-                };
+            for row in rows {
+                let (id, payload) = row?;
 
                 // Wave 2.1 row filter: same generation-scoped reachability the
                 // search path applies, so diagnostics never see superseded rows.
                 if is_active_scoped_row(
                     &id,
                     &namespace,
-                    &memory_type,
-                    &metadata_val,
+                    &payload.memory_type,
+                    &payload.metadata,
                     &by_source,
                     &active_set,
                     max_code_gen,
-                ).is_none() {
+                )
+                .is_none()
+                {
                     continue;
                 }
 
                 let sr = SearchResult {
                     id: id.clone(),
                     score: 0.0,
-                    payload: MemoryPayload {
-                        content,
-                        user_id: uid,
-                        memory_type,
-                        agent_name: Some(agent_name),
-                        location,
-                        location_lines,
-                        metadata: metadata_val,
-                    },
+                    payload,
                     evidence: None,
                 };
 
@@ -12797,9 +12808,7 @@ impl LadybugStore {
                 // generation for each logical id. Unscoped rows (bare_id_of
                 // returns None) are never deduped.
                 if let Some(bare) = bare_id_of(&id) {
-                    let gen = split_scoped_id(&id)
-                        .map(|(_, g, _)| g)
-                        .unwrap_or(0);
+                    let gen = split_scoped_id(&id).map(|(_, g, _)| g).unwrap_or(0);
                     match best_by_bare.get(&bare) {
                         Some(&(existing_gen, idx)) if gen > existing_gen => {
                             results[idx] = sr.clone();
@@ -25111,6 +25120,23 @@ impl VectorStore for LadybugStore {
                 ));
             }
             Ok(out)
+        })
+        .await
+    }
+
+    async fn is_registered_namespace(&self, namespace: &str) -> Result<bool> {
+        let query = format!(
+            "MATCH (m:Memory) WHERE m.id = '{}' AND m.namespace = '{}' RETURN m.id",
+            crate::registry::registry_row_id(namespace),
+            escape_ladybug_string(namespace)
+        );
+        self.with_conn(move |conn| {
+            Ok(conn
+                .query(&query)?
+                .next()
+                .map(|row| row.row_result())
+                .transpose()?
+                .is_some())
         })
         .await
     }
@@ -43925,6 +43951,90 @@ eurostrata\src\daemon.rs",
         assert!(idx.expand_domain("auth").contains(&"tls".to_string()));
     }
 
+    /// Read by key or in one scan, a listing is the same rows.
+    #[tokio::test]
+    async fn rows_read_by_key_are_the_rows_one_scan_returns() {
+        let dir = std::env::temp_dir().join(format!("ns-rows-where-{}", uuid::Uuid::new_v4()));
+        let store = LadybugStore::for_testing(&dir, 4).expect("open temp database");
+        store.init("probe").await.expect("create the schema");
+        for (namespace, id, memory_type) in [
+            ("probe", "a", "task"),
+            ("probe", "b", "task"),
+            ("probe", "c", "task"),
+            ("probe", "d", "fact"),
+            ("other", "e", "task"),
+        ] {
+            let mut row = retired_test_payload(memory_type, "owner", json!({"title": id}));
+            row.content = format!("text of {id}");
+            row.location = format!("src/{id}.rs");
+            store
+                .upsert(namespace, id, vec![1.0, 0.0, 0.0, 0.0], row)
+                .await
+                .unwrap();
+        }
+        // One scan; by key, with room to spare and exactly full; too many.
+        for by_key in [0, 10, 3, 2] {
+            let mut rows = store
+                .with_conn(move |conn| {
+                    rows_where(
+                        conn,
+                        "m.namespace = 'probe' AND m.memory_type = 'task'",
+                        by_key,
+                    )?
+                    .collect::<Result<Vec<_>>>()
+                })
+                .await
+                .unwrap();
+            rows.sort_by(|x, y| x.0.cmp(&y.0));
+            let ids: Vec<&str> = rows.iter().map(|(id, _)| id.as_str()).collect();
+            assert_eq!(ids, ["a", "b", "c"], "by_key {by_key}");
+            for (id, row) in &rows {
+                let alone = store.get("probe", id).await.unwrap().unwrap().1;
+                assert_eq!(
+                    serde_json::to_value(row).unwrap(),
+                    serde_json::to_value(alone).unwrap(),
+                    "{id}, by_key {by_key}"
+                );
+            }
+        }
+    }
+
+    /// The short way for `resolve_namespace`: it may only answer yes for the
+    /// exact spelling, or a case variant would be used as given.
+    #[tokio::test]
+    async fn only_the_exact_name_of_a_namespace_is_registered() {
+        let dir = std::env::temp_dir().join(format!("ns-registered-{}", uuid::Uuid::new_v4()));
+        let store = LadybugStore::for_testing(&dir, 4).expect("open temp database");
+        store.init("Probe").await.expect("create the schema");
+        let row = |metadata| MemoryPayload {
+            content: "text".to_string(),
+            user_id: "system".to_string(),
+            memory_type: "fact".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata,
+        };
+        let vector = vec![1.0, 0.0, 0.0, 0.0];
+        let registry = row(crate::registry::registry_metadata_v2(&[]));
+        let id = crate::registry::registry_row_id("Probe");
+        store
+            .upsert("Probe", &id, vector.clone(), registry)
+            .await
+            .unwrap();
+        store
+            .upsert("plain", "a-fact", vector, row(json!({})))
+            .await
+            .unwrap();
+        assert!(store.is_registered_namespace("Probe").await.unwrap());
+        for name in ["probe", "plain", "absent", "Pro'be"] {
+            assert!(
+                !store.is_registered_namespace(name).await.unwrap(),
+                "{name}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn refresh_ontology_keeps_the_cached_index_when_the_store_is_busy() {
         let _busy_count = READ_TURNS_BUSY_TEST_LOCK.lock().await;
@@ -60470,139 +60580,46 @@ impl LadybugStore {
         }
         let namespace_owned = namespace.to_string();
         let loaded = self
-            .with_conn(
-                move |conn: &Connection| -> Result<OntologyLoad> {
-                    let safe_ns = escape_ladybug_string(&namespace_owned);
-                    let mut registry = None;
-                    if let Some((id, payload)) = active_registry_row_in_conn(
-                        conn,
-                        &namespace_owned,
-                        chrono::Utc::now().timestamp(),
-                    )? {
-                        // Registry authority is shared with the catalog. Read/ambiguity
-                        // errors fail this load so the outer refresh path preserves the
-                        // last good cache instead of silently dropping registry input.
-                        registry = Some((id, payload.metadata));
-                    }
+            .with_conn(move |conn: &Connection| -> Result<OntologyLoad> {
+                let safe_ns = escape_ladybug_string(&namespace_owned);
+                // Registry authority is shared with the catalog. Read/ambiguity
+                // errors fail this load so the outer refresh path preserves the
+                // last good cache instead of silently dropping registry input.
+                let registry = active_registry_row_in_conn(
+                    conn,
+                    &namespace_owned,
+                    chrono::Utc::now().timestamp(),
+                )?
+                .map(|(id, payload)| (id, payload.metadata));
 
-                    let mut actions = Vec::new();
-                    let action_query = format!(
-                        "MATCH (m:Memory) WHERE m.namespace = '{}' AND m.memory_type = 'action_type' RETURN m.id, m.content, m.user_id, m.agent_name, m.location, m.location_lines, m.metadata",
-                        safe_ns
-                    );
-                    if let Ok(rows) = conn.query(&action_query) {
-                        for row in rows {
-                            let row = row.row_result()?;
-                            let id = format!("{}", row[0]);
-                            let content = format!("{}", row[1]);
-                            let user_id = format!("{}", row[2]);
-                            let agent_name_str = format!("{}", row[3]);
-                            let location = format!("{}", row[4]);
-                            let location_lines = format!("{}", row[5]);
-                            let meta_str = format!("{}", row[6]);
-                            let metadata = serde_json::from_str::<serde_json::Value>(&meta_str)
-                                .unwrap_or_else(|_| serde_json::json!({}));
-                            actions.push((
-                                id,
-                                MemoryPayload {
-                                    content,
-                                    user_id,
-                                    memory_type: "action_type".to_string(),
-                                    agent_name: if agent_name_str.is_empty()
-                                        || agent_name_str == "unknown"
-                                    {
-                                        None
-                                    } else {
-                                        Some(agent_name_str)
-                                    },
-                                    location,
-                                    location_lines,
-                                    metadata,
-                                },
-                            ));
-                        }
+                // Most projects hold few such rows or none, and the engine
+                // reads every returned column for the whole scan: ids first.
+                // Ontology rows are authoritative index input: a failed read
+                // keeps the last good cache instead of silently refreshing as
+                // if the namespace had no such rows.
+                let mut actions = Vec::new();
+                let mut concepts = Vec::new();
+                let mut ontologies = Vec::new();
+                let condition = format!(
+                    "m.namespace = '{safe_ns}' AND m.memory_type IN ['action_type', 'concept', '{ONTOLOGY_MEMORY_TYPE}']"
+                );
+                for row in rows_where(conn, &condition, LISTED_ROWS_BY_KEY)? {
+                    let (id, mut payload) = row?;
+                    payload.agent_name = payload
+                        .agent_name
+                        .filter(|name| !name.is_empty() && name != "unknown");
+                    if payload.metadata.is_null() {
+                        payload.metadata = serde_json::json!({});
                     }
-
-                    let mut concepts = Vec::new();
-                    let concept_query = format!(
-                        "MATCH (m:Memory) WHERE m.namespace = '{}' AND m.memory_type = 'concept' RETURN m.id, m.content, m.user_id, m.agent_name, m.location, m.location_lines, m.metadata",
-                        safe_ns
-                    );
-                    if let Ok(rows) = conn.query(&concept_query) {
-                        for row in rows {
-                            let row = row.row_result()?;
-                            let id = format!("{}", row[0]);
-                            let content = format!("{}", row[1]);
-                            let user_id = format!("{}", row[2]);
-                            let agent_name_str = format!("{}", row[3]);
-                            let location = format!("{}", row[4]);
-                            let location_lines = format!("{}", row[5]);
-                            let meta_str = format!("{}", row[6]);
-                            let metadata = serde_json::from_str::<serde_json::Value>(&meta_str)
-                                .unwrap_or_else(|_| serde_json::json!({}));
-                            concepts.push((
-                                id,
-                                MemoryPayload {
-                                    content,
-                                    user_id,
-                                    memory_type: "concept".to_string(),
-                                    agent_name: if agent_name_str.is_empty()
-                                        || agent_name_str == "unknown"
-                                    {
-                                        None
-                                    } else {
-                                        Some(agent_name_str)
-                                    },
-                                    location,
-                                    location_lines,
-                                    metadata,
-                                },
-                            ));
-                        }
+                    match payload.memory_type.as_str() {
+                        "concept" => concepts.push((id, payload)),
+                        "action_type" => actions.push((id, payload)),
+                        _ => ontologies.push((id, payload)),
                     }
+                }
 
-                    // Ontology rows are authoritative index input: a failed
-                    // read keeps the last good cache instead of silently
-                    // refreshing as if the namespace had no ontology rows.
-                    let mut ontologies = Vec::new();
-                    let ontology_query = format!(
-                        "MATCH (m:Memory) WHERE m.namespace = '{}' AND m.memory_type = '{}' RETURN m.id, m.content, m.user_id, m.agent_name, m.location, m.location_lines, m.metadata",
-                        safe_ns, ONTOLOGY_MEMORY_TYPE
-                    );
-                    for row in conn.query(&ontology_query)? {
-                        let row = row.row_result()?;
-                        let id = format!("{}", row[0]);
-                        let content = format!("{}", row[1]);
-                        let user_id = format!("{}", row[2]);
-                        let agent_name_str = format!("{}", row[3]);
-                        let location = format!("{}", row[4]);
-                        let location_lines = format!("{}", row[5]);
-                        let meta_str = format!("{}", row[6]);
-                        let metadata = serde_json::from_str::<serde_json::Value>(&meta_str)
-                            .unwrap_or_else(|_| serde_json::json!({}));
-                        ontologies.push((
-                            id,
-                            MemoryPayload {
-                                content,
-                                user_id,
-                                memory_type: ONTOLOGY_MEMORY_TYPE.to_string(),
-                                agent_name: if agent_name_str.is_empty()
-                                    || agent_name_str == "unknown"
-                                {
-                                    None
-                                } else {
-                                    Some(agent_name_str)
-                                },
-                                location,
-                                location_lines,
-                                metadata,
-                            },
-                        ));
-                    }
-
-                    Ok((registry, actions, concepts, ontologies))
-                },
-            )
+                Ok((registry, actions, concepts, ontologies))
+            })
             .await;
         let (registry, action_rows, concept_rows, ontology_rows) = match loaded {
             Ok(loaded) => loaded,

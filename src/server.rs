@@ -14797,6 +14797,11 @@ pub(crate) async fn lookup_effective_row(
 }
 
 pub(crate) async fn resolve_namespace(store: &Arc<dyn VectorStore>, requested: &str) -> String {
+    // Nearly every call names a registered namespace exactly, and an exact name
+    // always wins. A refused read falls through: the listing may still answer.
+    if matches!(store.is_registered_namespace(requested).await, Ok(true)) {
+        return requested.to_string();
+    }
     match store.list_namespaces().await {
         Ok(existing) => {
             // An exact name always wins. Only when nothing matches exactly does
