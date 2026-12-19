@@ -422,7 +422,7 @@ async fn search_inner(
             // row is validated against the source that owns it (not just any
             // active generation in the namespace). Read once per search.
             let (by_source, active_set, max_code_gen) =
-                active_generations_by_source_of(conn, &namespace);
+                active_generations_by_source_of(conn, &namespace)?;
 
             // LadybugDB (the embedder) has no OFFSET, so we over-fetch with a larger LIMIT and
             // filter/trim in Rust. The multiplier bounds cost: at most
@@ -1870,18 +1870,28 @@ pub struct LadybugStore {
     ///
     /// Taking a turn here converts a random failure into a short wait. Writes
     /// are milliseconds now that checkpointing has left the request path, and
-    /// the caller's deadline covers the wait as well as the write. The
-    /// checkpoint deliberately does NOT take this lock: it waits for
-    /// transactions to drain, so holding writers out for its duration would
-    /// recreate the stall it was moved out of the request path to avoid.
-    write_lock: Arc<tokio::sync::Mutex<()>>,
+    /// the caller's deadline covers the wait as well as the write.
+    ///
+    /// Writers and checkpoints take the write side and exclude everyone, so a
+    /// checkpoint never runs beside a read or a write; readers take the
+    /// read side and share it with other readers, never with a writer (see
+    /// `read_with_turn_within`). tokio's RwLock is fair, so a queued writer
+    /// is not starved by a stream of readers.
+    store_turn: Arc<tokio::sync::RwLock<()>>,
+    /// Bounds how many reads are inside the engine at once (see
+    /// [`MAX_CONCURRENT_READS`]). Shared by every handle on one database,
+    /// like `store_turn`, because the buffer pool belongs to the database.
+    read_permits: Arc<tokio::sync::Semaphore>,
+    /// Which reads overlapped (see [`ReadOverlap`]). Shared by every handle
+    /// on one database, like `read_permits`.
+    read_overlap: Arc<ReadOverlap>,
     /// Monotonic count of writes dispatched on this database, shared by every
-    /// handle opened on the same file (it lives beside `write_lock`). The
+    /// handle opened on the same file (it lives beside `store_turn`). The
     /// row-identity audit samples it around its keyset walk: a balanced
     /// insert+delete leaves COUNT(*) unchanged, but it cannot hide a moved
     /// write generation (#579).
     write_generation: Arc<std::sync::atomic::AtomicU64>,
-    /// Who holds `write_lock` now, shared like the lock.
+    /// Who holds `store_turn` now, shared like the turn.
     turn_holder: HolderSlot,
     /// Set once the tables exist. init() is called on the way into add, move
     /// and -- because it is cheap to write and expensive to mean -- every
@@ -1917,6 +1927,9 @@ pub struct LadybugStore {
     pub metrics: Arc<crate::time_series::TimeSeriesStore>,
     /// Optional disk-backed Tantivy full-text index, opened lazily.
     pub tantivy_lexical: Arc<std::sync::RwLock<Option<crate::lexical::TantivyLexicalIndex>>>,
+    /// Namespaces whose Tantivy refresh failed after a pointer change. The next
+    /// search rebuilds them: the open index may lack rows the pointer reaches.
+    tantivy_refresh_failed: std::sync::Mutex<HashSet<String>>,
     /// Embedding-space identity registry (Composite Recommendation #11):
     /// the first `EmbeddingDescriptor` recorded per namespace in `init` is
     /// authoritative for the store's lifetime; a later descriptor that fails
@@ -2201,20 +2214,22 @@ fn read_store_state_for_path(path: &std::path::Path) -> crate::model_choice::Sto
 /// opens would let a stale classification survive a changed embedder
 /// configuration.
 struct DbAliasState {
-    write_lock: Arc<tokio::sync::Mutex<()>>,
+    store_turn: Arc<tokio::sync::RwLock<()>>,
+    read_permits: Arc<tokio::sync::Semaphore>,
+    read_overlap: Arc<ReadOverlap>,
     /// Bumped by every write turn on this database, so an observer (the
     /// row-identity audit) can witness writes that leave row counts
     /// unchanged. Shared across this process's handles exactly like
-    /// `write_lock` (#579). It is an in-process witness, not a cross-process
+    /// `store_turn` (#579). It is an in-process witness, not a cross-process
     /// one: a writer in another process is serialized by the engine's own
     /// file lock, which this counter cannot observe.
     write_generation: Arc<std::sync::atomic::AtomicU64>,
-    /// Who holds `write_lock` right now. Shared exactly like the lock, so
-    /// every alias of one file reports the same holder.
+    /// Who holds `store_turn` right now. Shared exactly like the turn, so
+    /// every alias of one file reports the same holders.
     turn_holder: HolderSlot,
     /// Bumped by every alias rewrite on this database, so each handle can
     /// detect that its cached alias map predates a publication on a sibling
-    /// handle. Shared exactly like `write_lock`; a different database has its
+    /// handle. Shared exactly like `store_turn`; a different database has its
     /// own epoch.
     legacy_alias_epoch: Arc<std::sync::atomic::AtomicU64>,
 }
@@ -2356,7 +2371,7 @@ pub(crate) async fn in_background<F: std::future::Future>(job: &str, fut: F) -> 
 /// [`LadybugStore::watch_held_turn`]) and when it is released.
 const LONG_TURN_WARN: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// The current owner of a store turn.
+/// One call inside the store turn.
 #[derive(Debug, Clone)]
 struct TurnHolder {
     token: u64,
@@ -2413,21 +2428,23 @@ const BUSY_WARN_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5
 /// Who holds one store's turn, and when a busy wait on it was last logged.
 #[derive(Default)]
 struct TurnSlot {
-    holder: std::sync::Mutex<Option<TurnHolder>>,
+    /// Oldest first: one writer, or up to [`MAX_CONCURRENT_READS`] readers.
+    holders: std::sync::Mutex<Vec<TurnHolder>>,
     last_busy_warn: std::sync::Mutex<Option<std::time::Instant>>,
 }
 
 type HolderSlot = Arc<TurnSlot>;
 
+/// The holder that has been inside longest: the one a waiting call names.
 fn read_holder(slot: &HolderSlot) -> Option<TurnHolder> {
-    slot.holder
+    slot.holders
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .clone()
+        .first()
+        .cloned()
 }
 
-/// Records the holder in the slot while it lives and clears it on drop, but
-/// only if the slot still names this mark's token.
+/// Lists its holder in the slot while it lives and takes it out on drop.
 struct HolderMark {
     slot: HolderSlot,
     token: u64,
@@ -2442,14 +2459,17 @@ impl HolderMark {
     ) -> Self {
         static NEXT_TOKEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let token = NEXT_TOKEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        *slot.holder.lock().unwrap_or_else(|e| e.into_inner()) = Some(TurnHolder {
-            token,
-            what,
-            site,
-            caller,
-            since: std::time::Instant::now(),
-            seen: None,
-        });
+        slot.holders
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(TurnHolder {
+                token,
+                what,
+                site,
+                caller,
+                since: std::time::Instant::now(),
+                seen: None,
+            });
         Self {
             slot: Arc::clone(slot),
             token,
@@ -2458,20 +2478,17 @@ impl HolderMark {
 }
 
 impl HolderMark {
-    /// Clears the slot if it still names this mark and returns what it held.
-    /// Later calls (and the drop) do nothing: tokens start at 1, so 0 means
-    /// already released.
+    /// Takes this mark's holder out of the slot and returns it. Later calls
+    /// (and the drop) do nothing: tokens start at 1, so 0 means already
+    /// released.
     fn release(&mut self) -> Option<TurnHolder> {
         let token = std::mem::take(&mut self.token);
         if token == 0 {
             return None;
         }
-        let mut slot = self.slot.holder.lock().unwrap_or_else(|e| e.into_inner());
-        if slot.as_ref().is_some_and(|h| h.token == token) {
-            slot.take()
-        } else {
-            None
-        }
+        let mut holders = self.slot.holders.lock().unwrap_or_else(|e| e.into_inner());
+        let at = holders.iter().position(|h| h.token == token)?;
+        Some(holders.remove(at))
     }
 }
 
@@ -2492,13 +2509,19 @@ impl Drop for HolderMark {
 /// The store turn plus its holder mark. The pair travels together into the
 /// blocking task, so a caller that stops waiting cannot clear the slot while
 /// its statement still runs.
-struct StoreTurn {
+struct StoreTurn<G> {
     mark: HolderMark,
-    guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+    guard: Option<G>,
 }
 
-impl StoreTurn {
-    fn new(mark: HolderMark, guard: tokio::sync::OwnedMutexGuard<()>) -> Self {
+/// A writer's or checkpoint's turn: it excludes everyone else.
+type WriteTurn = StoreTurn<tokio::sync::OwnedRwLockWriteGuard<()>>;
+
+/// A reader's turn: it excludes writers and shares with other readers.
+type ReadTurn = StoreTurn<ReadGuard>;
+
+impl<G> StoreTurn<G> {
+    fn new(mark: HolderMark, guard: G) -> Self {
         Self {
             mark,
             guard: Some(guard),
@@ -2506,10 +2529,10 @@ impl StoreTurn {
     }
 }
 
-impl Drop for StoreTurn {
-    /// The slot is cleared before the turn is released, so the next holder's
-    /// mark is never overwritten; the long-turn warning is written after the
-    /// release, so a slow log sink does not hold the turn.
+impl<G> Drop for StoreTurn<G> {
+    /// The mark leaves the slot before the turn is released, so the next
+    /// holder is never listed behind one that is gone; the long-turn warning
+    /// is written after the release, so a slow log sink does not hold the turn.
     fn drop(&mut self) {
         let released = self.mark.release();
         drop(self.guard.take());
@@ -2535,31 +2558,28 @@ fn warn_if_still_held(slot: &HolderSlot, logged: &mut Option<(u64, std::time::Du
     }
 }
 
-/// Waits up to `budget` for the store turn. A caller that gives up hears who
-/// held the turn when its wait began, and who holds it now if that changed.
-async fn wait_for_turn(
-    lock: Arc<tokio::sync::Mutex<()>>,
+/// Waits up to `budget` for a side of the store turn: `try_now` takes it if it
+/// is free, `wait` queues for it. A caller that gives up hears who held the
+/// turn when its wait began, and who holds it now if that changed.
+async fn wait_for_turn<G>(
+    try_now: impl FnOnce() -> Option<G>,
+    wait: impl std::future::Future<Output = Result<G>>,
     slot: &HolderSlot,
     what: &'static str,
     budget: std::time::Duration,
     viewer: Option<&StoreCaller>,
-) -> Result<tokio::sync::OwnedMutexGuard<()>> {
-    // Fails while anyone holds the turn or waits for it, so this is no way
-    // around the queue. It spares a free turn the copy of its holder.
-    if let Ok(guard) = Arc::clone(&lock).try_lock_owned() {
+) -> Result<G> {
+    // Fails while a holder this side cannot share with is inside, and while
+    // anyone queues, so this is no way around the queue. It spares a free
+    // turn the copy of its holder.
+    if let Some(guard) = try_now() {
         return Ok(guard);
     }
     let waited_on = read_holder(slot).map(|mut holder| {
         holder.seen = Some(std::time::Instant::now());
         holder
     });
-    let mut outcome = bounded(
-        what,
-        budget,
-        false,
-        async move { Ok(lock.lock_owned().await) },
-    )
-    .await;
+    let mut outcome = bounded(what, budget, false, wait).await;
     if let Err(err) = outcome.as_mut() {
         annotate_store_busy(err, slot, waited_on.as_ref(), viewer);
     }
@@ -2633,7 +2653,9 @@ fn db_alias_state(path: &std::path::Path) -> Arc<DbAliasState> {
         .entry(key)
         .or_insert_with(|| {
             Arc::new(DbAliasState {
-                write_lock: Arc::new(tokio::sync::Mutex::new(())),
+                store_turn: Arc::new(tokio::sync::RwLock::new(())),
+                read_permits: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_READS)),
+                read_overlap: Arc::new(ReadOverlap::default()),
                 write_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
                 turn_holder: HolderSlot::default(),
                 legacy_alias_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -3409,13 +3431,28 @@ fn estimate_action_write_bytes(
     })
 }
 
+/// The text of an error that says the engine ran out of buffer pool, or `None`
+/// for any other error. The whole chain is checked: a caller's `.context(..)`
+/// hides the engine's message from `to_string()`, so the matching cause is
+/// then appended to the outer text.
+fn pool_full_text(e: &anyhow::Error) -> Option<String> {
+    const POOL_FULL: &str = "buffer pool is full";
+    let outer = e.to_string();
+    if outer.contains(POOL_FULL) {
+        return Some(outer);
+    }
+    e.chain()
+        .map(ToString::to_string)
+        .find(|cause| cause.contains(POOL_FULL))
+        .map(|cause| format!("{outer}: {cause}"))
+}
+
 /// An engine error that says the buffer pool was too small, with what to do
 /// about it. Any other error passes through unchanged.
 fn explain_engine_error(e: anyhow::Error) -> anyhow::Error {
-    let text = e.to_string();
-    if !text.contains("buffer pool is full") {
+    let Some(text) = pool_full_text(&e) else {
         return e;
-    }
+    };
     let bytes = BUFFER_POOL_BYTES_IN_USE.load(std::sync::atomic::Ordering::Relaxed);
     let in_use = if bytes == 0 {
         "engine-sized".to_string()
@@ -3523,11 +3560,10 @@ fn stop_checkpoints_after_pool_failure(
     err: &anyhow::Error,
     explicit: bool,
 ) {
-    let text = err.to_string();
-    if !text.contains("buffer pool is full")
-        || !(explicit || text.contains("post-commit checkpoint failed"))
-        || !latch.engage(explicit)
-    {
+    let Some(text) = pool_full_text(err) else {
+        return;
+    };
+    if !(explicit || text.contains("post-commit checkpoint failed")) || !latch.engage(explicit) {
         return;
     }
     if let Err(e) = conn.query("CALL auto_checkpoint=false") {
@@ -3583,8 +3619,8 @@ enum CheckpointRun {
 }
 
 /// Our CHECKPOINT, skipped once checkpoints are stopped and stopping them on
-/// a buffer-pool failure. Runs under the connection lock, so a write that
-/// stopped them while this waited is seen.
+/// a buffer-pool failure. Every caller holds the write side of `store_turn`,
+/// so a write that stopped them while this waited is seen.
 fn guarded_checkpoint(conn: &Connection, latch: &CheckpointLatch) -> CheckpointRun {
     let was_stopped = latch.is_stopped();
     if was_stopped && !latch.take_probe() {
@@ -7468,7 +7504,9 @@ impl LadybugStore {
             db: Arc::new(db),
             dirty: Arc::new(Dirty::default()),
             checkpoints,
-            write_lock: Arc::clone(&alias_state.write_lock),
+            store_turn: Arc::clone(&alias_state.store_turn),
+            read_permits: Arc::clone(&alias_state.read_permits),
+            read_overlap: Arc::clone(&alias_state.read_overlap),
             write_generation: Arc::clone(&alias_state.write_generation),
             turn_holder: Arc::clone(&alias_state.turn_holder),
             schema_ready: std::sync::atomic::AtomicBool::new(false),
@@ -7488,6 +7526,7 @@ impl LadybugStore {
                 .with_anomaly_callback(std::sync::Arc::new(|_key, _sample| {})),
             ),
             tantivy_lexical: Arc::new(std::sync::RwLock::new(None)),
+            tantivy_refresh_failed: std::sync::Mutex::new(HashSet::new()),
             embedding_registry: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             embed_config_dir: crate::embed::config_dir(),
             serving_descriptor: std::sync::Mutex::new(None),
@@ -8447,7 +8486,7 @@ impl LadybugStore {
     /// under that instance's writer's turn; a write landing after it
     /// — from a primed non-canonical writer in this instance, or,
     /// needing no priming at all, from a second `LadybugStore`
-    /// instance on the same database, whose `write_lock` is a
+    /// instance on the same database, whose `store_turn` is a
     /// different per-Self lock — must never be stamped over as if
     /// the store were pristine. An earlier shape of this step
     /// re-attested inside a fresh writer's turn but executed the
@@ -8462,7 +8501,7 @@ impl LadybugStore {
     /// writer turn of this instance ends between the attestation and
     /// the stamp, and the stamp is never consumed from a result
     /// parked across the turn boundary. That guarantee is scoped to
-    /// writers sharing this instance's turn: `write_lock` is
+    /// writers sharing this instance's turn: `store_turn` is
     /// per-`Self`, so a second `LadybugStore` instance co-open on
     /// the same database is outside it. Whether co-open is possible
     /// at all is unproven in-tree; the cross-instance residual is
@@ -8943,7 +8982,7 @@ impl LadybugStore {
         T: Send + 'static,
         F: Fn(&Connection) -> Result<T> + Clone + Send + 'static,
     {
-        let write_lock = Arc::clone(&self.write_lock);
+        let store_turn = Arc::clone(&self.store_turn);
         let caller = current_store_caller();
         let write_generation = Arc::clone(&self.write_generation);
         let db = self.db.clone();
@@ -8973,7 +9012,8 @@ impl LadybugStore {
         let queue_wait_budget = write_queue_wait_budget();
         write_generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let guard = wait_for_turn(
-            write_lock,
+            || Arc::clone(&store_turn).try_write_owned().ok(),
+            async { Ok(Arc::clone(&store_turn).write_owned().await) },
             &self.turn_holder,
             what,
             queue_wait_budget,
@@ -9078,9 +9118,10 @@ impl LadybugStore {
             }
 
             // The turn orders our own writers and the file lock orders every
-            // other handle that honours the cap. A background checkpoint can
-            // still collide at the engine, so wait and retry rather than
-            // handing the caller a failure it can do nothing about.
+            // other handle that honours the cap. A write transaction opened
+            // outside the turn can still collide at the engine, so wait and
+            // retry rather than handing the caller a failure it can do
+            // nothing about.
             let mut attempt = 0;
             loop {
                 let (returned, result) = Self::write_owning_turn(
@@ -9143,10 +9184,10 @@ impl LadybugStore {
         db: Arc<Database>,
         latch: CheckpointLatch,
         dirty: Option<Arc<Dirty>>,
-        turn: StoreTurn,
+        turn: WriteTurn,
         cap_guard: Option<Arc<std::fs::File>>,
         f: F,
-    ) -> Result<(StoreTurn, Result<T>)>
+    ) -> Result<(WriteTurn, Result<T>)>
     where
         T: Send + 'static,
         F: FnOnce(&Connection) -> Result<T> + Send + 'static,
@@ -9201,10 +9242,11 @@ impl LadybugStore {
         what: &'static str,
         budget: std::time::Duration,
         site: &'static std::panic::Location<'static>,
-    ) -> Result<StoreTurn> {
+    ) -> Result<WriteTurn> {
         let caller = current_store_caller();
         let guard = wait_for_turn(
-            Arc::clone(&self.write_lock),
+            || Arc::clone(&self.store_turn).try_write_owned().ok(),
+            async { Ok(Arc::clone(&self.store_turn).write_owned().await) },
             &self.turn_holder,
             what,
             budget,
@@ -9228,6 +9270,53 @@ impl LadybugStore {
                 warn_if_still_held(&slot, &mut logged);
             }
         }
+    }
+
+    /// Waits for a read turn: a read permit (see [`MAX_CONCURRENT_READS`])
+    /// and then the shared side of the store turn, both inside one bounded
+    /// budget, so time spent waiting for a permit counts against the same
+    /// deadline as waiting out a writer.
+    ///
+    /// The permit is taken first so a reader queued for a permit does not
+    /// already hold the read side and keep a waiting writer out. Nothing is
+    /// dispatched here, so giving up leaks nothing.
+    async fn acquire_read_turn_within(
+        &self,
+        what: &'static str,
+        budget: std::time::Duration,
+        site: &'static std::panic::Location<'static>,
+    ) -> Result<ReadTurn> {
+        let caller = current_store_caller();
+        let guard = wait_for_turn(
+            || {
+                let permit = Arc::clone(&self.read_permits).try_acquire_owned().ok()?;
+                let shared = Arc::clone(&self.store_turn).try_read_owned().ok()?;
+                Some(ReadGuard {
+                    _shared: shared,
+                    _permit: permit,
+                })
+            },
+            async {
+                let permit = Arc::clone(&self.read_permits)
+                    .acquire_owned()
+                    .await
+                    .map_err(|e| anyhow::anyhow!("the read permits were closed: {e}"))?;
+                let shared = Arc::clone(&self.store_turn).read_owned().await;
+                Ok(ReadGuard {
+                    _shared: shared,
+                    _permit: permit,
+                })
+            },
+            &self.turn_holder,
+            what,
+            budget,
+            caller.as_ref(),
+        )
+        .await?;
+        Ok(StoreTurn::new(
+            HolderMark::claim(&self.turn_holder, what, site, caller),
+            guard,
+        ))
     }
 
     /// Runs one read with a bounded wait for the turn.
@@ -9264,17 +9353,21 @@ impl LadybugStore {
     {
         let db = self.db.clone();
         let latch = self.checkpoints.clone();
-        // Held across the engine call on purpose: lbug's C++
-        // DictionaryColumn::scan / BufferManager::optimisticRead segfaults
-        // when a read Connection races a concurrent write Connection on the
-        // same Database, so a reader must not enter the engine while a
-        // writer holds the turn. As in `write_owning_turn`, the guard lives
-        // inside the blocking task, so a dropped await cannot release it
-        // while a statement is still running.
+        let read_overlap = Arc::clone(&self.read_overlap);
+        // Reads share the turn, writes exclude it. Commit 76be834a made every
+        // read take the turn across the engine call because lbug 0.20.4
+        // segfaulted in DictionaryColumn::scan / BufferManager::optimisticRead
+        // when a read Connection raced a concurrent write Connection on the
+        // same Database. That rule stands: a reader never enters the engine
+        // while a writer holds the turn. Readers no longer queue behind each
+        // other, only behind writers, and at most MAX_CONCURRENT_READS of
+        // them are inside the engine at once. As in `write_owning_turn`, the
+        // guard lives inside the blocking task, so a dropped await cannot
+        // release it while a statement is still running.
         #[cfg(test)]
         self.read_attempts
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let turn = match self.acquire_write_turn_within(what, budget, site).await {
+        let turn = match self.acquire_read_turn_within(what, budget, site).await {
             Ok(turn) => turn,
             Err(err) => {
                 if is_store_busy(&err) {
@@ -9295,15 +9388,21 @@ impl LadybugStore {
             if let Err(e) = crate::crash::install_alt_stack() {
                 tracing::warn!("install_alt_stack failed: {e}");
             }
+            let running = RunningRead::start(read_overlap);
+            let mut overlapped = false;
             let outcome = (|| -> Result<T> {
-                let conn = Connection::new(&db)?;
+                let conn =
+                    Connection::new(&db).inspect_err(|_| overlapped = running.overlapped())?;
                 let result = f(&conn);
+                // Asked before anything else: a read that starts while this
+                // one's error is handled did not compete with it for pages.
+                overlapped = running.overlapped();
                 if let Err(e) = &result {
                     stop_checkpoints_after_pool_failure(&conn, &latch, e, false);
                 }
                 result
             })()
-            .map_err(explain_engine_error);
+            .map_err(|e| read_pool_full_as_busy(what, budget, overlapped, explain_engine_error(e)));
             // Counted here rather than after the await: the await is what a
             // deadline drops, and the whole question is whether the work
             // outlives the caller that stopped waiting for it.
@@ -9312,6 +9411,43 @@ impl LadybugStore {
         })
         .await
         .map_err(|e| anyhow::anyhow!("the database thread did not finish: {}", e))?
+    }
+
+    /// Runs our CHECKPOINT with the store to itself: it holds the write side
+    /// of the turn inside the blocking task, so no read or write of this
+    /// process runs beside it. It waits for the turn no longer than a read
+    /// does, so a checkpoint never holds up reads queued behind it for long;
+    /// the periodic caller tries again later.
+    async fn checkpoint_holding_the_turn(&self) -> Result<CheckpointRun> {
+        let turn = match self
+            .acquire_write_turn_within(
+                "checkpointing the database",
+                READ_TURN_BUDGET,
+                std::panic::Location::caller(),
+            )
+            .await
+        {
+            Ok(turn) => turn,
+            Err(err) => {
+                if is_store_busy(&err) {
+                    READ_TURNS_BUSY.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                return Err(err);
+            }
+        };
+        let latch = self.checkpoints.clone();
+        // No dirty mark and no cap guard: a checkpoint is not a write that a
+        // later checkpoint must flush, and it must run on a full store.
+        let (_turn, run) = Self::write_owning_turn(
+            self.db.clone(),
+            latch.clone(),
+            None,
+            turn,
+            None,
+            move |conn| Ok(guarded_checkpoint(conn, &latch)),
+        )
+        .await?;
+        run
     }
 
     /// Runs one piece of database work on a blocking thread.
@@ -9348,10 +9484,10 @@ impl LadybugStore {
             .await
     }
 
-    /// Tests only: take the store turn, as a long read elsewhere would.
+    /// Tests only: take the store turn, as a long write elsewhere would.
     #[cfg(test)]
-    pub(crate) async fn hold_turn_for_tests(&self) -> tokio::sync::OwnedMutexGuard<()> {
-        Arc::clone(&self.write_lock).lock_owned().await
+    pub(crate) async fn hold_turn_for_tests(&self) -> tokio::sync::OwnedRwLockWriteGuard<()> {
+        Arc::clone(&self.store_turn).write_owned().await
     }
 }
 
@@ -10254,34 +10390,50 @@ fn exact_target_in_namespace_exists(conn: &Connection, namespace: &str, id: &str
     Ok(rows.next().map(|r| r.row_result()).transpose()?.is_some())
 }
 
-/// The generation currently active for one source (`0` = none published).
-fn active_generation_of_source(conn: &Connection, namespace: &str, source_key: &str) -> u64 {
-    let key = crate::parser::ingest::generation_key(namespace, source_key);
-    let query = format!(
-        "MATCH (g:IngestGeneration) WHERE g.id = '{}' RETURN g.active_generation",
-        escape_ladybug_string(&key)
-    );
-    match conn.query(&query) {
-        Ok(mut rows) => match rows.next() {
-            Some(row) => match row.row_result() {
-                Ok(row) => format!("{}", row[0]).parse::<i64>().unwrap_or(0).max(0) as u64,
-                Err(e) => {
-                    // Disposition: mirror this query's failure handling (warn, report none).
-                    tracing::warn!(
-                        "active_generation_of_source query failed for ({namespace}, {source_key}): {e}"
-                    );
-                    0
-                }
-            },
-            None => 0,
-        },
-        Err(e) => {
-            tracing::warn!(
-                "active_generation_of_source query failed for ({namespace}, {source_key}): {e}"
-            );
-            0
+/// Lets a failed generation-pointer read degrade to "no generations", except
+/// when the engine ran out of buffer pool.
+///
+/// A store without the pointer table yet has nothing superseded, so most
+/// failures may read as "no generations". A full pool says nothing about the
+/// pointers: reading it as empty would return superseded rows as current, or
+/// hide current ones, in a reply that looks like a success. That error goes to
+/// the caller, and a read that overlapped another reports it as busy
+/// ([`read_pool_full_as_busy`]).
+fn no_generations_unless_pool_full<T: Default>(what: &str, read: Result<T>) -> Result<T> {
+    match read {
+        Err(e) if pool_full_text(&e).is_none() => {
+            tracing::warn!("{what} query failed: {e}");
+            Ok(T::default())
         }
+        read => read,
     }
+}
+
+/// The generation currently active for one source (`0` = none published, or
+/// the read failed for any reason but a full buffer pool).
+fn active_generation_of_source(
+    conn: &Connection,
+    namespace: &str,
+    source_key: &str,
+) -> Result<u64> {
+    let read = || -> Result<u64> {
+        let key = crate::parser::ingest::generation_key(namespace, source_key);
+        let query = format!(
+            "MATCH (g:IngestGeneration) WHERE g.id = '{}' RETURN g.active_generation",
+            escape_ladybug_string(&key)
+        );
+        let row = query_generation_pointers(conn, &query)?
+            .next()
+            .map(|row| row.row_result())
+            .transpose()?;
+        Ok(row.map_or(0, |row| {
+            format!("{}", row[0]).parse::<i64>().unwrap_or(0).max(0) as u64
+        }))
+    };
+    no_generations_unless_pool_full(
+        &format!("active_generation_of_source ({namespace}, {source_key})"),
+        read(),
+    )
 }
 
 /// The most recently published generation for a namespace across all sources.
@@ -10289,49 +10441,25 @@ fn active_generation_of_source(conn: &Connection, namespace: &str, source_key: &
 /// carried: the latest tree is the best available answer. A query that cannot
 /// run reports `0` rather than failing, so resolution degrades to "no
 /// generation" instead of erroring out of a write it is only trying to guide.
-fn active_generation_of(conn: &Connection, namespace: &str) -> u64 {
-    let query = format!(
-        "MATCH (g:IngestGeneration) WHERE g.namespace = '{}' AND g.active_generation > 0 RETURN g.active_generation",
-        escape_ladybug_string(namespace)
-    );
-    match conn.query(&query) {
-        Ok(rows) => {
-            let mut latest: u64 = 0;
-            for row in rows {
-                let row = match row.row_result() {
-                    Ok(row) => row,
-                    Err(e) => {
-                        // Disposition: mirror this query's failure handling (warn, report none).
-                        tracing::warn!("active_generation_of query failed for {namespace}: {e}");
-                        return 0;
-                    }
-                };
-                if let Ok(g) = format!("{}", row[0]).parse::<i64>() {
-                    if g > 0 {
-                        latest = latest.max(g as u64);
-                    }
-                }
-            }
-            latest
-        }
-        Err(e) => {
-            tracing::warn!("active_generation_of query failed for {namespace}: {e}");
-            0
-        }
-    }
+/// Only a full buffer pool is an error: the target is then unresolved, not
+/// missing.
+fn active_generation_of(conn: &Connection, namespace: &str) -> Result<u64> {
+    let latest =
+        active_generations_checked(conn, namespace).map(|gens| gens.into_iter().max().unwrap_or(0));
+    no_generations_unless_pool_full(&format!("active_generation_of {namespace}"), latest)
 }
 
 /// The set of active generations for a namespace, one per source that has
 /// published. Read surfaces (`list`, `export_graph`) drop rows from a
 /// superseded generation against this set.
-fn active_generations_of(conn: &Connection, namespace: &str) -> std::collections::HashSet<u64> {
-    match active_generations_checked(conn, namespace) {
-        Ok(gens) => gens,
-        Err(e) => {
-            tracing::warn!("active_generations_of query failed: {e}");
-            std::collections::HashSet::new()
-        }
-    }
+fn active_generations_of(
+    conn: &Connection,
+    namespace: &str,
+) -> Result<std::collections::HashSet<u64>> {
+    no_generations_unless_pool_full(
+        "active_generations_of",
+        active_generations_checked(conn, namespace),
+    )
 }
 
 /// Fallible active-generation read for destructive operations.
@@ -10348,7 +10476,7 @@ fn active_generations_checked(
         escape_ladybug_string(namespace)
     );
     let mut gens = std::collections::HashSet::new();
-    for row in conn.query(&query)? {
+    for row in query_generation_pointers(conn, &query)? {
         let row = row.row_result()?;
         if let Ok(g) = format!("{}", row[0]).parse::<i64>() {
             if g > 0 {
@@ -10558,53 +10686,48 @@ fn clear_abandoned_staging(conn: &Connection, namespace: &str, now: i64) -> Resu
 /// rows per namespace (e.g. `source_key = "docs" -> 3`, `source_key = "dirA" ->
 /// 5`); a `doc_section` row must match *its* source's active generation, not
 /// just any active generation in the namespace.
+///
+/// A read that fails part way reports no pointers at all, like a failed query:
+/// a partial set would let generation filters hide current rows or expose
+/// superseded ones. A full buffer pool is returned as an error.
 pub(crate) fn active_generations_by_source_of(
     conn: &Connection,
     namespace: &str,
-) -> (
+) -> Result<GenerationPointers> {
+    let read = || -> Result<GenerationPointers> {
+        let query = format!(
+            "MATCH (g:IngestGeneration) WHERE g.namespace = '{}' AND g.active_generation > 0 RETURN g.source_key, g.active_generation",
+            escape_ladybug_string(namespace)
+        );
+        let mut by_source = HashMap::new();
+        let mut active_set = std::collections::HashSet::new();
+        let mut max_non_doc: Option<i64> = None;
+        for row in query_generation_pointers(conn, &query)? {
+            let row = row.row_result()?;
+            let source_key = format!("{}", row[0]);
+            let gen = match format!("{}", row[1]).parse::<i64>() {
+                Ok(g) if g > 0 => g,
+                _ => continue,
+            };
+            by_source.insert(source_key.clone(), gen);
+            active_set.insert(gen);
+            if source_key != "docs" {
+                max_non_doc = Some(max_non_doc.unwrap_or(0).max(gen));
+            }
+        }
+        Ok((by_source, active_set, max_non_doc))
+    };
+    no_generations_unless_pool_full("active_generations_by_source_of", read())
+}
+
+/// What [`active_generations_by_source_of`] reads: the active generation per
+/// source, the namespace-wide active set, and the highest active generation
+/// among non-`"docs"` sources.
+pub(crate) type GenerationPointers = (
     HashMap<String, i64>,
     std::collections::HashSet<i64>,
     Option<i64>,
-) {
-    let query = format!(
-        "MATCH (g:IngestGeneration) WHERE g.namespace = '{}' AND g.active_generation > 0 RETURN g.source_key, g.active_generation",
-        escape_ladybug_string(namespace)
-    );
-    let mut by_source = HashMap::new();
-    let mut active_set = std::collections::HashSet::new();
-    let mut max_non_doc: Option<i64> = None;
-    match conn.query(&query) {
-        Ok(rows) => {
-            for row in rows {
-                let row = match row.row_result() {
-                    Ok(row) => row,
-                    Err(e) => {
-                        // A row that fails to materialize reports the same empty
-                        // state as a failed query: a partial pointer set would
-                        // let generation filters hide current rows or expose
-                        // superseded ones.
-                        tracing::warn!("active_generations_by_source_of query failed: {e}");
-                        return (HashMap::new(), std::collections::HashSet::new(), None);
-                    }
-                };
-                let source_key = format!("{}", row[0]);
-                let gen = match format!("{}", row[1]).parse::<i64>() {
-                    Ok(g) if g > 0 => g,
-                    _ => continue,
-                };
-                by_source.insert(source_key.clone(), gen);
-                active_set.insert(gen);
-                if source_key != "docs" {
-                    max_non_doc = Some(max_non_doc.unwrap_or(0).max(gen));
-                }
-            }
-        }
-        Err(e) => {
-            tracing::warn!("active_generations_by_source_of query failed: {e}");
-        }
-    }
-    (by_source, active_set, max_non_doc)
-}
+);
 
 /// Row filter for generation-scoped reads (`search_inner`, `list`, SPARQL
 /// projection). Returns `Some(full_id)` when the row is reachable and `None`
@@ -10700,14 +10823,27 @@ pub(crate) struct ActiveGenerations {
 }
 
 impl ActiveGenerations {
-    pub(crate) fn read(conn: &Connection, namespace: &str) -> Self {
+    pub(crate) fn read(conn: &Connection, namespace: &str) -> Result<Self> {
         let (by_source, active_set, max_code_gen) =
-            active_generations_by_source_of(conn, namespace);
-        Self {
+            active_generations_by_source_of(conn, namespace)?;
+        Ok(Self {
             by_source,
             active_set,
             max_code_gen,
-        }
+        })
+    }
+
+    /// `namespace`'s generations from `cache`, read on first use.
+    fn cached<'a>(
+        cache: &'a mut HashMap<String, Self>,
+        conn: &Connection,
+        namespace: &str,
+    ) -> Result<&'a Self> {
+        use std::collections::hash_map::Entry;
+        Ok(match cache.entry(namespace.to_string()) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => entry.insert(Self::read(conn, namespace)?),
+        })
     }
 
     /// Same rule as `is_active_scoped_row`: false for a row of a superseded
@@ -11021,40 +11157,29 @@ fn bare_ids_with_a_newer_active_twin(
 /// The active `(namespace, generation)` pairs across every namespace, for the
 /// whole-graph read surface (`export_graph`). A generation-scoped node whose
 /// pair is absent was superseded by a later publish and is dropped.
-fn all_active_generations(conn: &Connection) -> std::collections::HashSet<(String, u64)> {
-    let query = "MATCH (g:IngestGeneration) WHERE g.active_generation > 0 RETURN g.namespace, g.active_generation";
-    let mut pairs = std::collections::HashSet::new();
-    match conn.query(query) {
-        Ok(rows) => {
-            for row in rows {
-                let row = match row.row_result() {
-                    Ok(row) => row,
-                    Err(e) => {
-                        // A row that fails to materialize reports the same empty
-                        // state as a failed query: a partial pair set would let
-                        // generation filters hide current rows or expose
-                        // superseded ones.
-                        tracing::warn!("all_active_generations query failed: {e}");
-                        return std::collections::HashSet::new();
-                    }
-                };
-                let ns = if let lbug::Value::String(s) = &row[0] {
-                    s.clone()
-                } else {
-                    continue;
-                };
-                if let Ok(g) = format!("{}", row[1]).parse::<i64>() {
-                    if g > 0 {
-                        pairs.insert((ns, g as u64));
-                    }
+///
+/// A read that fails part way reports no pairs at all, like a failed query. A
+/// full buffer pool is returned as an error.
+fn all_active_generations(conn: &Connection) -> Result<std::collections::HashSet<(String, u64)>> {
+    let read = || -> Result<std::collections::HashSet<(String, u64)>> {
+        let query = "MATCH (g:IngestGeneration) WHERE g.active_generation > 0 RETURN g.namespace, g.active_generation";
+        let mut pairs = std::collections::HashSet::new();
+        for row in query_generation_pointers(conn, query)? {
+            let row = row.row_result()?;
+            let ns = if let lbug::Value::String(s) = &row[0] {
+                s.clone()
+            } else {
+                continue;
+            };
+            if let Ok(g) = format!("{}", row[1]).parse::<i64>() {
+                if g > 0 {
+                    pairs.insert((ns, g as u64));
                 }
             }
         }
-        Err(e) => {
-            tracing::warn!("all_active_generations query failed: {e}");
-        }
-    }
-    pairs
+        Ok(pairs)
+    };
+    no_generations_unless_pool_full("all_active_generations", read())
 }
 
 /// The ids a namespace actually holds, indexed so a declaration can be resolved
@@ -12617,7 +12742,7 @@ impl LadybugStore {
             // row is validated against the source that owns it (not just any
             // active generation in the namespace). Read once per search.
             let (by_source, active_set, max_code_gen) =
-                active_generations_by_source_of(conn, &namespace);
+                active_generations_by_source_of(conn, &namespace)?;
 
             let mut best_by_bare: HashMap<String, (u64, usize)> = HashMap::new();
 
@@ -13340,7 +13465,7 @@ impl LadybugStore {
                     );
                     let rows = conn.query(&query)?;
                     // #149: load only rows the active pointers still reach.
-                    let active = ActiveGenerations::read(conn, &namespace_owned);
+                    let active = ActiveGenerations::read(conn, &namespace_owned)?;
                     let mut docs = Vec::new();
                     for row in rows {
                         let row = row.row_result()?;
@@ -13520,9 +13645,7 @@ impl LadybugStore {
                         location_lines,
                         metadata,
                     };
-                    let active = snapshots
-                        .entry(ns.clone())
-                        .or_insert_with(|| ActiveGenerations::read(conn, &ns));
+                    let active = ActiveGenerations::cached(&mut snapshots, conn, &ns)?;
                     let source = row_source_key(&payload.metadata);
                     if !active.reaches_source(&id, &ns, &payload.memory_type, source) {
                         continue;
@@ -13542,6 +13665,18 @@ impl LadybugStore {
             let idx = guard.as_ref().expect("tantivy open");
             idx.rebuild_scoped(&rows_data, namespace)?
         };
+        {
+            let mut failed = self
+                .tantivy_refresh_failed
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            match namespace {
+                Some(ns) => {
+                    failed.remove(ns);
+                }
+                None => failed.clear(),
+            }
+        }
         Ok((indexed, crate::lexical::INDEX_VERSION.to_string()))
     }
 
@@ -13550,8 +13685,8 @@ impl LadybugStore {
     ///
     /// Best-effort by design: the graph flip already committed, and every
     /// lexical read re-checks the row's generation against the pointers, so a
-    /// failed refresh delays index hygiene but cannot surface a stale row. The
-    /// next load/rebuild retries.
+    /// failed refresh cannot surface a stale row. It can leave out rows the
+    /// pointer reaches again, so the next search of the namespace retries it.
     async fn refresh_lexical_after_pointer_change(&self, namespace: &str) {
         // Hold the refresh lock across invalidation and rebuild: a concurrent
         // rebuild that fetched the pre-publish rows waits here instead of
@@ -13566,6 +13701,10 @@ impl LadybugStore {
         if tantivy_open {
             if let Err(e) = self.rebuild_tantivy_lexical_locked(Some(namespace)).await {
                 tracing::warn!("lexical refresh after publish failed for {namespace}: {e}");
+                self.tantivy_refresh_failed
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(namespace.to_string());
             }
         }
     }
@@ -13766,11 +13905,17 @@ impl LadybugStore {
             return Ok(crate::traits::LexicalSearchOutcome::new(Vec::new(), false));
         }
         self.init(namespace).await?;
-        if self
-            .tantivy_lexical
-            .read()
+        let refresh_failed = self
+            .tantivy_refresh_failed
+            .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .is_none()
+            .contains(namespace);
+        if refresh_failed
+            || self
+                .tantivy_lexical
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_none()
         {
             let _ = self.rebuild_tantivy_lexical(Some(namespace)).await?;
         }
@@ -13779,7 +13924,7 @@ impl LadybugStore {
         // for hydration (per-source re-check).
         let ns_owned = namespace.to_string();
         let active = self
-            .with_conn(move |conn| Ok(ActiveGenerations::read(conn, &ns_owned)))
+            .with_conn(move |conn| ActiveGenerations::read(conn, &ns_owned))
             .await?;
         // With no pointer rows, the predicate keeps every scoped row, so the
         // query filter must be skipped too: passing an empty set would admit
@@ -13903,7 +14048,7 @@ impl LadybugStore {
         // ACL revoke cannot survive into the response.
         let recheck_ns = namespace.to_string();
         let current = self
-            .with_conn(move |conn| Ok(ActiveGenerations::read(conn, &recheck_ns)))
+            .with_conn(move |conn| ActiveGenerations::read(conn, &recheck_ns))
             .await?;
         let before_revalidation = results.len();
         let results = revalidate_lexical_results(
@@ -14380,6 +14525,10 @@ mod fault_injection {
         /// An incident edge table's `table_info` probe fails while reading the
         /// evidence used to recover a NULL namespace (`#4`).
         EdgeTableInfoProbe,
+        /// A generation-pointer read runs out of buffer pool.
+        GenerationPointersPoolFull,
+        /// A generation-pointer read fails with any other engine error.
+        GenerationPointersRead,
         /// The managed ontology projection drop fails after the delete it
         /// accompanies, so only the caller's transaction can restore both.
         OntologyProjectionDrop,
@@ -14563,6 +14712,26 @@ macro_rules! fault_injected {
             false
         }
     }};
+}
+
+/// Runs a query that reads active-generation pointers. Every reader of them
+/// goes through here, so a test can fail that read on its own.
+fn query_generation_pointers<'a>(
+    conn: &Connection<'a>,
+    query: &str,
+) -> Result<lbug::QueryResult<'a>> {
+    if fault_injected!(GenerationPointersPoolFull) {
+        return Err(anyhow::anyhow!(
+            "Buffer manager exception: Unable to allocate memory! The buffer pool is full and no \
+             memory could be freed!"
+        ));
+    }
+    if fault_injected!(GenerationPointersRead) {
+        return Err(anyhow::anyhow!(
+            "Binder exception: Table IngestGeneration does not exist."
+        ));
+    }
+    Ok(conn.query(query)?)
 }
 
 /// What the store-open migration did (`#408`).
@@ -19559,7 +19728,7 @@ pub(crate) async fn revalidate_lexical_snapshot_page(
 ) -> Result<Vec<crate::traits::SearchResult>> {
     let recheck_ns = namespace.to_string();
     let active = store
-        .with_conn(move |conn| Ok(ActiveGenerations::read(conn, &recheck_ns)))
+        .with_conn(move |conn| ActiveGenerations::read(conn, &recheck_ns))
         .await?;
     let expanded = expanded_lexical_domains(store, namespace, domains).await;
     revalidate_lexical_results(
@@ -19699,7 +19868,7 @@ pub(crate) async fn search_lexical_paged(
     let cap_restricted = requested_limit > limit;
     let ns_owned = namespace.to_string();
     let mut active = store
-        .with_conn(move |conn| Ok(ActiveGenerations::read(conn, &ns_owned)))
+        .with_conn(move |conn| ActiveGenerations::read(conn, &ns_owned))
         .await?;
     let expanded = expanded_lexical_domains(store, namespace, domains).await;
     let now = chrono::Utc::now().timestamp();
@@ -19774,7 +19943,7 @@ pub(crate) async fn search_lexical_paged(
         // flipped an active generation in the meantime.
         let recheck_ns = namespace.to_string();
         let current = store
-            .with_conn(move |conn| Ok(ActiveGenerations::read(conn, &recheck_ns)))
+            .with_conn(move |conn| ActiveGenerations::read(conn, &recheck_ns))
             .await?;
         let removed = retain_reachable_lexical_results(&mut results, &current, namespace);
         active = current;
@@ -19841,7 +20010,7 @@ pub(crate) async fn search_lexical_paged(
         examined = offset.saturating_add(fallback_examined);
         let recheck_ns = namespace.to_string();
         let current = store
-            .with_conn(move |conn| Ok(ActiveGenerations::read(conn, &recheck_ns)))
+            .with_conn(move |conn| ActiveGenerations::read(conn, &recheck_ns))
             .await?;
         retain_reachable_lexical_results(&mut fallback_results, &current, namespace);
         results = fallback_results;
@@ -19854,7 +20023,7 @@ pub(crate) async fn search_lexical_paged(
 
     let recheck_ns = namespace.to_string();
     let current = store
-        .with_conn(move |conn| Ok(ActiveGenerations::read(conn, &recheck_ns)))
+        .with_conn(move |conn| ActiveGenerations::read(conn, &recheck_ns))
         .await?;
     let before_revalidation = results.len();
     let results = revalidate_lexical_results(
@@ -20857,7 +21026,7 @@ impl VectorStore for LadybugStore {
             // stamp — from a primed non-canonical writer in this
             // instance, or, with no priming at all, from a second
             // LadybugStore instance on the same database, whose
-            // per-Self `write_lock` shares no turn with this one —
+            // per-Self `store_turn` shares no turn with this one —
             // and the stamp alone re-checks only cached state and
             // serving == configured, so it would record a pristine
             // identity over live data (overseer panel condition 3,
@@ -23139,7 +23308,7 @@ impl VectorStore for LadybugStore {
         // The turn is held across the CHECKPOINT and every file copy, so a
         // writer of this process cannot interleave a write between the
         // flush and the copies (issue #95). It cannot travel through
-        // `with_conn`: that takes `write_lock` itself, and tokio's Mutex
+        // `with_conn`: that takes `store_turn` itself, and tokio's RwLock
         // is not reentrant — so the turn is acquired here, handed to the
         // blocking task through `write_owning_turn`, and kept for the
         // copies below. An external writer (another process, or the same
@@ -23198,10 +23367,7 @@ impl VectorStore for LadybugStore {
         // The duration and success of every real checkpoint is recorded so
         // `compute_storage_status` reports actual hygiene, not constants.
         let started = std::time::Instant::now();
-        let latch = self.checkpoints.clone();
-        let run = self
-            .with_conn(move |conn| Ok(guarded_checkpoint(conn, &latch)))
-            .await;
+        let run = self.checkpoint_holding_the_turn().await;
         let outcome = match run {
             // The latch skipped it: no CHECKPOINT ran, so nothing is recorded
             // as a failed one. The latch counted the skip itself (#211).
@@ -24686,7 +24852,7 @@ impl VectorStore for LadybugStore {
         }
         let namespace = namespace.to_string();
         let source_key = source_key.to_string();
-        self.with_conn(move |conn| Ok(active_generation_of_source(conn, &namespace, &source_key)))
+        self.with_conn(move |conn| active_generation_of_source(conn, &namespace, &source_key))
             .await
     }
 
@@ -24748,7 +24914,7 @@ impl VectorStore for LadybugStore {
         }
         let namespace = namespace.to_string();
         self.with_conn(move |conn| {
-            let active = ActiveGenerations::read(conn, &namespace);
+            let active = ActiveGenerations::read(conn, &namespace)?;
             let prefix = crate::parser::ingest::generation_scoped_id(&namespace, generation, "");
             let query = format!(
                 "MATCH (m:Memory) WHERE m.namespace = '{}' AND m.id STARTS WITH '{}' RETURN m.id, m.memory_type, m.location, m.metadata",
@@ -25045,7 +25211,7 @@ impl VectorStore for LadybugStore {
             // Every id actually pushed into `nodes`: edges must never dangle
             // toward an unexported, superseded, archived or conflicting row.
             let mut exported_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
-            let active_gens = all_active_generations(conn);
+            let active_gens = all_active_generations(conn)?;
             let query_nodes = "MATCH (n:Memory) RETURN n.id, n.namespace, n.memory_type, n.content, n.location, n.metadata;";
             let result_nodes = conn.query(query_nodes)?;
 
@@ -25523,7 +25689,7 @@ fn edge_hits_from_rows(
             },
             conn,
             now,
-        ) {
+        )? {
             census.note(&id, key, fan_type == "directory");
         }
         // The join read this hit's fan-out in full, whether or not the hit
@@ -26062,7 +26228,7 @@ fn census_target_key(
     census_target: CensusTarget<'_>,
     conn: &Connection,
     now: i64,
-) -> Option<(String, String, String)> {
+) -> Result<Option<(String, String, String)>> {
     let CensusTarget {
         target,
         target_ns,
@@ -26076,7 +26242,7 @@ fn census_target_key(
         || is_mesh_conflicting(metadata)
         || is_registry_row(metadata)
     {
-        return None;
+        return Ok(None);
     }
     let owner_ns = split_scoped_id(target)
         .map(|(ns, _, _)| ns)
@@ -26086,11 +26252,9 @@ fn census_target_key(
                 .map(|(ns, _)| ns.to_string())
         })
         .unwrap_or_else(|| target_ns.to_string());
-    let active = active_by_ns
-        .entry(owner_ns.clone())
-        .or_insert_with(|| ActiveGenerations::read(conn, &owner_ns));
+    let active = ActiveGenerations::cached(active_by_ns, conn, &owner_ns)?;
     if !active.reaches(target, &owner_ns, target_type, metadata) {
-        return None;
+        return Ok(None);
     }
     let source_key = row_source_key(metadata).unwrap_or("").to_string();
     let raw_path = if location.is_empty() {
@@ -26103,7 +26267,7 @@ fn census_target_key(
         .map(|(f, _)| f)
         .unwrap_or(raw_path)
         .to_string();
-    Some((owner_ns, source_key, file_path))
+    Ok(Some((owner_ns, source_key, file_path)))
 }
 
 /// The distinct-file census of a hit set.
@@ -26195,7 +26359,8 @@ fn read_fan_out(
                 },
                 conn,
                 now,
-            ) else {
+            )?
+            else {
                 continue;
             };
             census.note(&id, key, target_type == "directory");
@@ -26302,7 +26467,8 @@ fn read_fallback_fan_out(
             },
             conn,
             now,
-        ) else {
+        )?
+        else {
             continue;
         };
         census.note(&id, key, target_type == "directory");
@@ -26732,20 +26898,22 @@ impl LadybugStore {
                 // same set `list` reads).
                 let active_gens: std::collections::HashSet<u64> = match &source {
                     Some(s) => {
-                        let g = active_generation_of_source(conn, &ns, s);
+                        let g = active_generation_of_source(conn, &ns, s)?;
                         if g > 0 {
                             [g].into_iter().collect()
                         } else {
                             std::collections::HashSet::new()
                         }
                     }
-                    None => active_generations_of(conn, &ns),
+                    None => active_generations_of(conn, &ns)?,
                 };
                 // Read in the same store turn as `active_gens`. A failed read
                 // is `None`: the fallback then keeps other worktrees' pins out.
+                // A full buffer pool fails the read instead, as it does above.
                 let published_gens = match &source {
                     Some(_) => match active_generations_checked(conn, &ns) {
                         Ok(gens) => Some(gens),
+                        Err(error) if pool_full_text(&error).is_some() => return Err(error),
                         Err(error) => {
                             tracing::warn!(
                                 "memories_for_file could not read published generations: {error}"
@@ -27163,7 +27331,7 @@ impl LadybugStore {
         let forms = forms.to_vec();
         self.with_conn(move |conn| {
             let safe_ns = escape_ladybug_string(&namespace);
-            let active_gens = active_generations_of(conn, &namespace);
+            let active_gens = active_generations_of(conn, &namespace)?;
             let now = chrono::Utc::now().timestamp();
 
             let parse_meta = |raw: &str| -> Value {
@@ -27330,7 +27498,7 @@ fn fetch_related_subgraph(
 
     let safe_ns = escape_ladybug_string(namespace);
     let now = chrono::Utc::now().timestamp();
-    let active_gens = active_generations_of(conn, namespace);
+    let active_gens = active_generations_of(conn, namespace)?;
     let generation = active_gens.iter().copied().max().unwrap_or(0);
 
     let allowed: std::collections::HashSet<&str> = if relations.is_empty() {
@@ -27740,14 +27908,14 @@ impl LadybugStore {
                 let now = chrono::Utc::now().timestamp();
                 let active_gens: std::collections::HashSet<u64> = match &source_str {
                     Some(s) => {
-                        let g = active_generation_of_source(conn, &ns, s);
+                        let g = active_generation_of_source(conn, &ns, s)?;
                         if g > 0 {
                             [g].into_iter().collect()
                         } else {
                             std::collections::HashSet::new()
                         }
                     }
-                    None => active_generations_of(conn, &ns),
+                    None => active_generations_of(conn, &ns)?,
                 };
                 let mut related: Vec<Value> = Vec::new();
                 let mut seen: HashSet<String> = HashSet::new();
@@ -28951,7 +29119,8 @@ pub static ENGINE_CALLS_FINISHED: std::sync::atomic::AtomicU64 =
 pub static WRITES_ABANDONED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Times the engine refused a second write transaction.
 pub static WRITE_COLLISIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-/// Reads that gave up waiting for the store turn before an engine call began.
+/// Reads and checkpoints that gave up waiting for the store turn before an
+/// engine call began.
 pub static READ_TURNS_BUSY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Held by every test that makes a read give up busy, so the test that
 /// counts [`READ_TURNS_BUSY`] sees only its own increment. Async-aware, so
@@ -29018,6 +29187,114 @@ pub fn engine_stats() -> String {
         WRITE_COLLISIONS.load(Relaxed),
         READ_TURNS_BUSY.load(Relaxed)
     )
+}
+
+/// How many reads may be inside the engine at once. Reads share the store
+/// turn, but every read scan pins pages in the one buffer pool: on lbug
+/// 0.23.1, 8 concurrent readers on a 1.27 GB copy of a real store
+/// (768-wide vectors) with a 512 MiB buffer pool failed some reads with
+/// "buffer pool is full" even with no writer. 4 keeps reads concurrent
+/// without that. A read that still runs out of pool beside another read is
+/// reported busy ([`read_pool_full_as_busy`]), so its caller retries.
+const MAX_CONCURRENT_READS: usize = 4;
+
+/// What a [`ReadTurn`] holds: the shared side of the store turn plus one read
+/// permit.
+struct ReadGuard {
+    _shared: tokio::sync::OwnedRwLockReadGuard<()>,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+/// Tells a read whether any other read on the same database was inside the
+/// engine at some point while it ran, including one that has since finished.
+#[derive(Default)]
+struct ReadOverlap {
+    counts: std::sync::Mutex<ReadCounts>,
+}
+
+#[derive(Default)]
+struct ReadCounts {
+    /// Reads inside the engine now.
+    running: usize,
+    /// Reads that ever entered it.
+    started: u64,
+}
+
+impl ReadOverlap {
+    fn lock(&self) -> std::sync::MutexGuard<'_, ReadCounts> {
+        self.counts.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// One read inside the engine, from just before it opens its connection until
+/// this drops.
+struct RunningRead {
+    reads: Arc<ReadOverlap>,
+    /// Another read was already running when this one started.
+    joined_others: bool,
+    /// `ReadCounts::started` just after this read started.
+    started: u64,
+}
+
+impl RunningRead {
+    fn start(reads: Arc<ReadOverlap>) -> Self {
+        let (joined_others, started) = {
+            let mut counts = reads.lock();
+            let joined_others = counts.running > 0;
+            counts.running += 1;
+            counts.started += 1;
+            (joined_others, counts.started)
+        };
+        Self {
+            reads,
+            joined_others,
+            started,
+        }
+    }
+
+    /// Whether another read has overlapped this one so far: it was running
+    /// when this one started, or has started since.
+    fn overlapped(&self) -> bool {
+        self.joined_others || self.reads.lock().started != self.started
+    }
+}
+
+impl Drop for RunningRead {
+    fn drop(&mut self) {
+        self.reads.lock().running -= 1;
+    }
+}
+
+/// A read that ran out of buffer pool while another read overlapped it is
+/// reported as [`StoreBusy`], so callers retry it like any busy store: the
+/// other read may have held the pages it needed, and a read changes nothing.
+/// A read that had the pool to itself does not fit it, and a retry would fail
+/// the same way, so it keeps the engine's error. Any other error passes
+/// through unchanged.
+///
+/// `overlapped` is [`RunningRead::overlapped`] as of the end of the statement.
+fn read_pool_full_as_busy(
+    what: &str,
+    budget: std::time::Duration,
+    overlapped: bool,
+    e: anyhow::Error,
+) -> anyhow::Error {
+    let Some(text) = pool_full_text(&e) else {
+        return e;
+    };
+    if !overlapped {
+        return e;
+    }
+    StoreBusy {
+        operation: what.to_string(),
+        budget,
+        // The statement has ended and changed nothing, so a caller may retry
+        // it as freely as one that was never sent.
+        dispatched: false,
+        held_by: None,
+        reason: Some(text),
+    }
+    .into()
 }
 
 /// How long a read may wait for the store's one turn before it is told the
@@ -29283,7 +29560,10 @@ fn resolve_target_on_write(
     if namespace == QUARANTINE_NAMESPACE {
         return crate::traits::TargetResolution::Missing;
     }
-    let active_gen = active_generation_of(conn, namespace);
+    let active_gen = match active_generation_of(conn, namespace) {
+        Ok(generation) => generation,
+        Err(e) => return crate::traits::TargetResolution::Failed(e.to_string()),
+    };
     let candidates = declared_target_candidates(namespace, active_gen, declared)
         .iter()
         .map(|c| format!("'{}'", escape_ladybug_string(c)))
@@ -29327,10 +29607,15 @@ pub struct StoreBusy {
     budget: std::time::Duration,
     /// Whether the deadline fired after a statement was dispatched. A caller
     /// that only failed to acquire the turn must not be told a statement may
-    /// still be running: nothing was sent to the engine.
+    /// still be running: nothing was sent to the engine. False too with a
+    /// `reason`: that read has ended.
     dispatched: bool,
     /// Who held the turn when this caller gave up, as this caller may see it.
     held_by: Option<String>,
+    /// Why the store was busy when it was not a timeout: a read that ran out
+    /// of buffer pool beside another read ([`read_pool_full_as_busy`]).
+    /// `None` means the turn or the statement outstayed `budget`.
+    reason: Option<String>,
 }
 
 impl std::fmt::Display for StoreBusy {
@@ -29340,6 +29625,15 @@ impl std::fmt::Display for StoreBusy {
         } else {
             format!("{}ms", self.budget.as_millis())
         };
+        if let Some(reason) = &self.reason {
+            return write!(
+                f,
+                "the database is busy: {} ran out of buffer pool, and at least one other read \
+                 ran at the same time and may have been using it ({}). A read changes nothing, \
+                 so retrying is safe.",
+                self.operation, reason
+            );
+        }
         let recovery = if self.dispatched {
             "The statement may still be running, so read the record back before retrying."
         } else {
@@ -29369,6 +29663,7 @@ impl StoreBusy {
             budget: READ_TURN_BUDGET,
             dispatched,
             held_by: None,
+            reason: None,
         })
     }
 }
@@ -29403,6 +29698,7 @@ pub(crate) fn store_busy_error_for_test(
         budget,
         dispatched,
         held_by: None,
+        reason: None,
     }
     .into()
 }
@@ -29504,6 +29800,7 @@ async fn bounded<T>(
             budget: limit,
             dispatched,
             held_by: None,
+            reason: None,
         }
         .into()),
     }
@@ -30081,7 +30378,7 @@ eurostrata\src\daemon.rs",
 
         // A caller that gave up while queued dispatched nothing, so it must
         // not mark the store dirty for a checkpoint to flush.
-        let held = Arc::clone(&store.write_lock).lock_owned().await;
+        let held = Arc::clone(&store.store_turn).write_owned().await;
         let queued = store.with_ontobug_catalog(|_| Ok::<(), ontobug::Error>(()));
         let timed_out = tokio::time::timeout(std::time::Duration::from_millis(20), queued).await;
         assert!(timed_out.is_err(), "a held turn must not be acquired");
@@ -39075,7 +39372,7 @@ eurostrata\src\daemon.rs",
         // Hold the writer turn so the audit is mid-walk when the replacement
         // is submitted, then release it. The replacement keeps COUNT(*)
         // equal, so only the write generation can witness it.
-        let held = Arc::clone(&store.write_lock).lock_owned().await;
+        let held = Arc::clone(&store.store_turn).write_owned().await;
         let audit_fut = store.audit_row_identity_at_init();
         let write_fut = store.put_record(
             "probe",
@@ -43845,7 +44142,7 @@ eurostrata\src\daemon.rs",
             "the successful refresh seeds the cache"
         );
 
-        let held = Arc::clone(&store.write_lock).lock_owned().await;
+        let held = Arc::clone(&store.store_turn).write_owned().await;
         store.refresh_ontology("probe").await;
         drop(held);
 
@@ -47376,7 +47673,7 @@ eurostrata\src\daemon.rs",
 
         // One row lands through a second LadybugStore instance on
         // the same database — the cross-instance shape (N1): that
-        // instance's per-Self write_lock shares no turn with the
+        // instance's per-Self store_turn shares no turn with the
         // instance that will run the stamp step. The fixtures
         // support sequential handles only, so the writer is dropped
         // before the stamping instance opens; the state the stamp
@@ -52045,8 +52342,16 @@ eurostrata\src\daemon.rs",
         let shared = db_alias_state(&database);
         let first_state = std::sync::Arc::clone(&first.store_state);
         assert!(
-            Arc::ptr_eq(&first.write_lock, &shared.write_lock),
+            Arc::ptr_eq(&first.store_turn, &shared.store_turn),
             "the constructor must assign the shared writer to each handle"
+        );
+        assert!(
+            Arc::ptr_eq(&first.read_permits, &shared.read_permits),
+            "the read cap is per database, not per handle"
+        );
+        assert!(
+            Arc::ptr_eq(&first.read_overlap, &shared.read_overlap),
+            "a read must see overlapping reads from every handle"
         );
         assert!(
             std::sync::Arc::strong_count(&first_state) >= 1,
@@ -52067,8 +52372,16 @@ eurostrata\src\daemon.rs",
         );
         let second = LadybugStore::for_testing(&alias, 4).unwrap();
         assert!(
-            Arc::ptr_eq(&second.write_lock, &shared.write_lock),
+            Arc::ptr_eq(&second.store_turn, &shared.store_turn),
             "a store opened through the alias must inherit the same writer"
+        );
+        assert!(
+            Arc::ptr_eq(&second.read_permits, &shared.read_permits),
+            "the read cap is per database, not per handle"
+        );
+        assert!(
+            Arc::ptr_eq(&second.read_overlap, &shared.read_overlap),
+            "a read must see overlapping reads from every handle"
         );
         assert!(
             !Arc::ptr_eq(&first_state, &second.store_state),
@@ -54637,7 +54950,7 @@ eurostrata\src\daemon.rs",
             .await
             .unwrap();
         let active = store
-            .with_conn(|conn| Ok(ActiveGenerations::read(conn, "probe")))
+            .with_conn(|conn| ActiveGenerations::read(conn, "probe"))
             .await
             .unwrap();
         let kept = revalidate_lexical_results(
@@ -54686,7 +54999,7 @@ eurostrata\src\daemon.rs",
             .await
             .unwrap();
         let active = store
-            .with_conn(|conn| Ok(ActiveGenerations::read(conn, "probe")))
+            .with_conn(|conn| ActiveGenerations::read(conn, "probe"))
             .await
             .unwrap();
         let kept = revalidate_lexical_results(
@@ -54728,7 +55041,7 @@ eurostrata\src\daemon.rs",
             evidence: None,
         };
         let active = store
-            .with_conn(|conn| Ok(ActiveGenerations::read(conn, "probe")))
+            .with_conn(|conn| ActiveGenerations::read(conn, "probe"))
             .await
             .unwrap();
         let kept = revalidate_lexical_results(
@@ -54908,8 +55221,9 @@ eurostrata\src\daemon.rs",
     /// caller gave up still leaves the dirty flag set so the next checkpoint
     /// flushes it.
     mod store_busy {
+        use super::super::store_migration::FaultGuard;
         use super::super::*;
-        use super::{retired_test_payload, retired_test_store, PROBE_SOURCE};
+        use super::{generation_payload, retired_test_payload, retired_test_store, PROBE_SOURCE};
         use serde_json::json;
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::mpsc;
@@ -54942,7 +55256,7 @@ eurostrata\src\daemon.rs",
         #[tokio::test]
         async fn a_turn_wait_past_its_budget_returns_typed_store_busy() {
             let (_dir, store) = fresh_store().await;
-            let held = Arc::clone(&store.write_lock).lock_owned().await;
+            let held = Arc::clone(&store.store_turn).write_owned().await;
 
             let err = match store
                 .acquire_write_turn_within(
@@ -54969,7 +55283,7 @@ eurostrata\src\daemon.rs",
         async fn store_busy_is_recoverable_in_under_five_seconds() {
             let _busy_count = READ_TURNS_BUSY_TEST_LOCK.lock().await;
             let (_dir, store) = fresh_store().await;
-            let held = Arc::clone(&store.write_lock).lock_owned().await;
+            let held = Arc::clone(&store.store_turn).write_owned().await;
 
             let busy = match store
                 .read_with_turn_within("reading a memory", Duration::from_millis(20), |_| Ok(7u8))
@@ -54996,7 +55310,7 @@ eurostrata\src\daemon.rs",
         async fn a_read_behind_a_held_turn_reports_busy_not_empty() {
             let _busy_count = READ_TURNS_BUSY_TEST_LOCK.lock().await;
             let (_dir, store) = fresh_store().await;
-            let held = Arc::clone(&store.write_lock).lock_owned().await;
+            let held = Arc::clone(&store.store_turn).write_owned().await;
             let busy_before = READ_TURNS_BUSY.load(Ordering::Relaxed);
 
             let err = match store
@@ -55010,9 +55324,10 @@ eurostrata\src\daemon.rs",
             };
 
             assert!(is_store_busy(&err), "{err:?}");
-            assert_eq!(
-                READ_TURNS_BUSY.load(Ordering::Relaxed),
-                busy_before + 1,
+            // At least one: the counter is process-wide, and other tests in
+            // this module add to it at the same time.
+            assert!(
+                READ_TURNS_BUSY.load(Ordering::Relaxed) > busy_before,
                 "read contention must be visible in engine statistics"
             );
             assert!(
@@ -55028,7 +55343,7 @@ eurostrata\src\daemon.rs",
         async fn active_generations_behind_a_held_turn_report_busy() {
             let _busy_count = READ_TURNS_BUSY_TEST_LOCK.lock().await;
             let (_dir, store) = fresh_store().await;
-            let held = Arc::clone(&store.write_lock).lock_owned().await;
+            let held = Arc::clone(&store.store_turn).write_owned().await;
 
             let err = match store.active_generations_public("probe").await {
                 Ok(gens) => panic!("a held turn returned generations {gens:?}"),
@@ -55043,7 +55358,7 @@ eurostrata\src\daemon.rs",
         async fn mention_symbol_ids_behind_a_held_turn_report_busy() {
             let _busy_count = READ_TURNS_BUSY_TEST_LOCK.lock().await;
             let (_dir, store) = fresh_store().await;
-            let held = Arc::clone(&store.write_lock).lock_owned().await;
+            let held = Arc::clone(&store.store_turn).write_owned().await;
 
             let err = match store.mention_symbol_ids("probe").await {
                 Ok(ids) => panic!("a held turn returned symbol ids {ids:?}"),
@@ -55058,7 +55373,7 @@ eurostrata\src\daemon.rs",
         async fn shape_warnings_behind_a_held_turn_report_busy() {
             let _busy_count = READ_TURNS_BUSY_TEST_LOCK.lock().await;
             let (_dir, store) = fresh_store().await;
-            let held = Arc::clone(&store.write_lock).lock_owned().await;
+            let held = Arc::clone(&store.store_turn).write_owned().await;
 
             let err = match store.shape_warnings("probe").await {
                 Ok(warnings) => panic!("a held turn returned shape warnings {warnings:?}"),
@@ -55086,6 +55401,7 @@ eurostrata\src\daemon.rs",
                 budget: Duration::from_secs(3),
                 dispatched: true,
                 held_by: None,
+                reason: None,
             })
             .context("outer context");
             assert!(is_store_busy(&wrapped), "{wrapped:?}");
@@ -55109,12 +55425,14 @@ eurostrata\src\daemon.rs",
                 budget: Duration::from_millis(5),
                 dispatched: false,
                 held_by: None,
+                reason: None,
             });
             let post = anyhow::Error::new(StoreBusy {
                 operation: "recording a guard rule hit".to_string(),
                 budget: Duration::from_millis(5),
                 dispatched: true,
                 held_by: None,
+                reason: None,
             });
 
             assert!(is_store_busy(&pre));
@@ -55165,7 +55483,7 @@ eurostrata\src\daemon.rs",
                 "the seeded cache must hold the symbol"
             );
 
-            let held = Arc::clone(&store.write_lock).lock_owned().await;
+            let held = Arc::clone(&store.store_turn).write_owned().await;
             let err = store
                 .mention_symbol_ids("probe")
                 .await
@@ -55201,7 +55519,7 @@ eurostrata\src\daemon.rs",
         async fn get_behind_a_held_turn_reports_busy_not_a_missing_row() {
             let _busy_count = READ_TURNS_BUSY_TEST_LOCK.lock().await;
             let (_dir, store) = fresh_store().await;
-            let held = Arc::clone(&store.write_lock).lock_owned().await;
+            let held = Arc::clone(&store.store_turn).write_owned().await;
 
             let err = store
                 .get("probe", "missing-row")
@@ -55217,7 +55535,7 @@ eurostrata\src\daemon.rs",
         #[tokio::test]
         async fn write_with_deadline_behind_a_held_turn_reports_busy() {
             let (_dir, store) = fresh_store().await;
-            let held = Arc::clone(&store.write_lock).lock_owned().await;
+            let held = Arc::clone(&store.store_turn).write_owned().await;
             let _timeout_guard = WriteTimeoutEnvGuard::set("1");
 
             let outcome = store
@@ -55239,7 +55557,7 @@ eurostrata\src\daemon.rs",
         async fn reads_recover_once_the_turn_is_released() {
             let _busy_count = READ_TURNS_BUSY_TEST_LOCK.lock().await;
             let (_dir, store) = fresh_store().await;
-            let held = Arc::clone(&store.write_lock).lock_owned().await;
+            let held = Arc::clone(&store.store_turn).write_owned().await;
 
             let busy = match store
                 .read_with_turn_within("reading a memory", Duration::from_millis(20), |_| Ok(42u64))
@@ -55256,6 +55574,708 @@ eurostrata\src\daemon.rs",
                 .await
                 .expect("the read recovers once the turn is released");
             assert_eq!(value, 42);
+        }
+
+        /// Starts a read whose statement stays inside the engine, holding its
+        /// read turn, until the returned sender fires (or five seconds pass).
+        /// Returns once the statement is running.
+        async fn start_held_read(
+            store: &Arc<LadybugStore>,
+        ) -> (mpsc::Sender<()>, tokio::task::JoinHandle<Result<u8>>) {
+            start_held_read_ending(store, || Ok(1u8)).await
+        }
+
+        /// [`start_held_read`] with the statement's result chosen by the test.
+        async fn start_held_read_ending(
+            store: &Arc<LadybugStore>,
+            end: impl FnOnce() -> Result<u8> + Send + 'static,
+        ) -> (mpsc::Sender<()>, tokio::task::JoinHandle<Result<u8>>) {
+            let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+            let (release_tx, release_rx) = mpsc::channel::<()>();
+            let reader = Arc::clone(store);
+            let handle = tokio::spawn(async move {
+                reader
+                    .read_with_turn_within("holding a read", Duration::from_secs(5), move |_| {
+                        let _ = started_tx.send(());
+                        let _ = release_rx.recv_timeout(Duration::from_secs(5));
+                        end()
+                    })
+                    .await
+            });
+            tokio::time::timeout(Duration::from_secs(5), started_rx.recv())
+                .await
+                .expect("the held read starts")
+                .expect("the held read signals its start");
+            (release_tx, handle)
+        }
+
+        /// Reads share the turn: a read whose statement is still inside the
+        /// engine does not make a second read wait.
+        #[tokio::test]
+        async fn a_read_does_not_wait_for_another_read() {
+            let (_dir, store) = fresh_store().await;
+            let store = Arc::new(store);
+            let (release, first) = start_held_read(&store).await;
+
+            let value = store
+                .read_with_turn_within("reading a memory", Duration::from_millis(20), |_| Ok(9u8))
+                .await
+                .expect("a second read runs while the first is still in the engine");
+            assert_eq!(value, 9);
+
+            release.send(()).expect("release the first read");
+            assert_eq!(first.await.expect("join").expect("first read"), 1);
+        }
+
+        /// Writes still exclude reads, both ways: a read waits while a
+        /// writer holds the turn, and a write waits while a read holds it.
+        #[tokio::test]
+        async fn reads_and_writes_exclude_each_other() {
+            let (_dir, store) = fresh_store().await;
+            let store = Arc::new(store);
+
+            let writer = Arc::clone(&store.store_turn).write_owned().await;
+            let err = store
+                .read_with_turn_within("reading a memory", Duration::from_millis(20), |_| Ok(0u8))
+                .await
+                .expect_err("a read must wait while a writer holds the turn");
+            assert!(is_store_busy(&err), "{err:?}");
+            drop(writer);
+
+            let (release, reader) = start_held_read(&store).await;
+            let err = match store
+                .acquire_write_turn_within(
+                    "writing a memory",
+                    Duration::from_millis(20),
+                    std::panic::Location::caller(),
+                )
+                .await
+            {
+                Ok(_) => panic!("a write must wait while a read holds the turn"),
+                Err(e) => e,
+            };
+            let message = store_busy_message(&err).expect("busy");
+            assert!(
+                message.contains("Turn held by holding a read at "),
+                "{message}"
+            );
+            assert!(
+                Arc::clone(&store.store_turn).try_write().is_err(),
+                "the read still holds its share of the turn"
+            );
+
+            release.send(()).expect("release the read");
+            assert_eq!(reader.await.expect("join").expect("held read"), 1);
+            store
+                .acquire_write_turn_within(
+                    "writing a memory",
+                    Duration::from_secs(5),
+                    std::panic::Location::caller(),
+                )
+                .await
+                .expect("the write gets the turn once the read has ended");
+        }
+
+        /// At most MAX_CONCURRENT_READS reads are inside the engine at once;
+        /// the next one waits for a permit within its own budget.
+        #[tokio::test]
+        async fn a_read_past_the_cap_waits_for_a_permit() {
+            assert_eq!(MAX_CONCURRENT_READS, 4);
+            let (_dir, store) = fresh_store().await;
+            let store = Arc::new(store);
+            let mut held = Vec::new();
+            for _ in 0..MAX_CONCURRENT_READS {
+                held.push(start_held_read(&store).await);
+            }
+            let busy_before = READ_TURNS_BUSY.load(Ordering::Relaxed);
+
+            let err = store
+                .read_with_turn_within("reading a memory", Duration::from_millis(20), |_| Ok(0u8))
+                .await
+                .expect_err("the read past the cap must wait for a permit");
+            assert!(is_store_busy(&err), "{err:?}");
+            assert!(
+                READ_TURNS_BUSY.load(Ordering::Relaxed) > busy_before,
+                "waiting for a permit is read contention and must be counted"
+            );
+
+            let (release, first) = held.remove(0);
+            release.send(()).expect("release one read");
+            assert_eq!(first.await.expect("join").expect("held read"), 1);
+            let value = store
+                .read_with_turn_within("reading a memory", Duration::from_secs(5), |_| Ok(5u8))
+                .await
+                .expect("a freed permit lets the waiting read in");
+            assert_eq!(value, 5);
+
+            for (release, handle) in held {
+                release.send(()).expect("release a read");
+                assert_eq!(handle.await.expect("join").expect("held read"), 1);
+            }
+        }
+
+        fn pool_full_error() -> anyhow::Error {
+            anyhow::anyhow!(
+                "Buffer manager exception: Unable to allocate memory! The buffer pool is full and \
+                 no memory could be freed!"
+            )
+        }
+
+        fn assert_busy_for_want_of_pool(err: &anyhow::Error) {
+            assert!(is_store_busy(err), "{err:?}");
+            let message = store_busy_message(err).expect("busy message");
+            assert!(
+                message.starts_with(
+                    "the database is busy: holding a read ran out of buffer pool, and at least \
+                     one other read ran at the same time"
+                ),
+                "{message}"
+            );
+            assert!(message.contains("The buffer pool is full"), "{message}");
+            assert!(message.contains("retrying is safe"), "{message}");
+            // The guard's busy retry covers it.
+            assert!(is_store_busy_pre_dispatch(err), "{err:?}");
+        }
+
+        /// A read that runs out of buffer pool with the pool to itself cannot
+        /// succeed on a retry, so it reports the engine's error. A read that
+        /// ended before it started is not an overlap.
+        #[tokio::test]
+        async fn a_read_alone_that_runs_out_of_buffer_pool_keeps_the_engine_error() {
+            let (_dir, store) = fresh_store().await;
+            store
+                .read_with_turn_within("reading a memory", Duration::from_secs(5), |_| Ok(1u8))
+                .await
+                .expect("an earlier read");
+
+            let err = store
+                .read_with_turn_within("reading a memory", Duration::from_secs(5), |_| {
+                    Err::<u8, _>(pool_full_error())
+                })
+                .await
+                .expect_err("the read failed");
+            assert!(!is_store_busy(&err), "{err:?}");
+            let message = err.to_string();
+            assert!(message.contains("The buffer pool is full"), "{message}");
+            assert!(message.contains("store.buffer_pool_bytes"), "{message}");
+        }
+
+        /// The other read was running first and is still running.
+        #[tokio::test]
+        async fn a_read_that_runs_out_of_buffer_pool_beside_another_is_busy() {
+            let (_dir, store) = fresh_store().await;
+            let store = Arc::new(store);
+            let (release_other, other) = start_held_read(&store).await;
+            let (release, failing) =
+                start_held_read_ending(&store, || Err(pool_full_error())).await;
+
+            release.send(()).expect("release the failing read");
+            let err = failing.await.expect("join").expect_err("the read failed");
+            assert_busy_for_want_of_pool(&err);
+
+            // Overlap alone makes no other failure busy.
+            let ordinary = store
+                .read_with_turn_within("reading a memory", Duration::from_secs(5), |_| {
+                    Err::<u8, _>(anyhow::anyhow!("Binder exception: no such table"))
+                })
+                .await
+                .expect_err("the read failed");
+            assert!(!is_store_busy(&ordinary), "{ordinary:?}");
+
+            release_other.send(()).expect("release the other read");
+            assert_eq!(other.await.expect("join").expect("other read"), 1);
+        }
+
+        /// The other read overlapped but has ended by the time this one
+        /// fails, whichever of the two started first.
+        #[tokio::test]
+        async fn an_overlapping_read_that_finished_first_still_makes_it_busy() {
+            let (_dir, store) = fresh_store().await;
+            let store = Arc::new(store);
+
+            // The other read starts first.
+            let (release_other, other) = start_held_read(&store).await;
+            let (release, failing) =
+                start_held_read_ending(&store, || Err(pool_full_error())).await;
+            release_other.send(()).expect("release the other read");
+            assert_eq!(other.await.expect("join").expect("other read"), 1);
+            release.send(()).expect("release the failing read");
+            let err = failing.await.expect("join").expect_err("the read failed");
+            assert_busy_for_want_of_pool(&err);
+
+            // The other read starts second.
+            let (release, failing) =
+                start_held_read_ending(&store, || Err(pool_full_error())).await;
+            store
+                .read_with_turn_within("reading a memory", Duration::from_secs(5), |_| Ok(1u8))
+                .await
+                .expect("a read that starts and ends inside the failing one");
+            release.send(()).expect("release the failing read");
+            let err = failing.await.expect("join").expect_err("the read failed");
+            assert_busy_for_want_of_pool(&err);
+        }
+
+        /// A pool-full error that starts another read each time it is formatted.
+        struct ReadStartsWhileFormatted(Arc<ReadOverlap>);
+
+        impl std::fmt::Display for ReadStartsWhileFormatted {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                drop(RunningRead::start(Arc::clone(&self.0)));
+                write!(f, "{}", pool_full_error())
+            }
+        }
+
+        impl std::fmt::Debug for ReadStartsWhileFormatted {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                std::fmt::Display::fmt(self, f)
+            }
+        }
+
+        impl std::error::Error for ReadStartsWhileFormatted {}
+
+        /// A read that starts after the failed statement ended, while its error
+        /// is still being handled, did not overlap it.
+        #[tokio::test]
+        async fn a_read_that_starts_after_the_statement_failed_is_not_an_overlap() {
+            let (_dir, store) = fresh_store().await;
+            let reads = Arc::clone(&store.read_overlap);
+            let before = reads.lock().started;
+            let failing = Arc::clone(&reads);
+            let err = store
+                .read_with_turn_within("reading a memory", Duration::from_secs(5), move |_| {
+                    Err::<u8, _>(anyhow::Error::new(ReadStartsWhileFormatted(failing)))
+                })
+                .await
+                .expect_err("the read failed");
+            assert!(
+                reads.lock().started > before + 1,
+                "handling the error must have started another read"
+            );
+            assert!(!is_store_busy(&err), "{err:?}");
+            assert!(err.to_string().contains("store.buffer_pool_bytes"), "{err}");
+        }
+
+        /// A store whose `src/gone.rs` row belongs to a superseded generation.
+        /// Returns that row's id and the id of the current `src/a.rs` row.
+        async fn store_with_a_superseded_row() -> (tempfile::TempDir, LadybugStore, String, String)
+        {
+            use crate::traits::VectorStore;
+
+            let (dir, store) = fresh_store().await;
+            store.init("gen").await.expect("init");
+            let scoped = crate::parser::ingest::generation_scoped_id;
+            let mut published = Vec::new();
+            for rows in [
+                &[
+                    ("src/a.rs", "poolneedle old"),
+                    ("src/gone.rs", "poolneedle gone"),
+                ][..],
+                &[("src/a.rs", "poolneedle current")][..],
+            ] {
+                let generation = store
+                    .begin_generation("gen", PROBE_SOURCE)
+                    .await
+                    .expect("begin");
+                for (path, content) in rows {
+                    // Vector search skips rows with a zero embedding.
+                    store
+                        .upsert(
+                            "gen",
+                            &scoped("gen", generation, path),
+                            vec![0.5; 4],
+                            generation_payload(content, PROBE_SOURCE, json!({})),
+                        )
+                        .await
+                        .expect("stage a row");
+                }
+                store
+                    .publish_generation("gen", PROBE_SOURCE, generation)
+                    .await
+                    .expect("publish");
+                published.push(generation);
+            }
+            let gone = scoped("gen", published[0], "src/gone.rs");
+            let current = scoped("gen", published[1], "src/a.rs");
+            (dir, store, gone, current)
+        }
+
+        async fn vector_search(store: &LadybugStore) -> Result<Vec<SearchResult>> {
+            use crate::traits::VectorStore;
+            store.search("gen", vec![0.5; 4], 10, false, false).await
+        }
+
+        async fn tantivy_search(store: &LadybugStore) -> Result<Vec<SearchResult>> {
+            Ok(store
+                .search_tantivy_lexical(
+                    "gen",
+                    "poolneedle",
+                    10,
+                    SearchVisibility {
+                        include_tasks: false,
+                        include_archived: false,
+                    },
+                    CallerScope {
+                        domains: &[],
+                        principal: "admin",
+                    },
+                )
+                .await?
+                .results)
+        }
+
+        fn assert_pool_full<T>(what: &str, result: Result<T>) {
+            let Err(err) = result else {
+                panic!("{what} hid a full buffer pool behind a successful reply");
+            };
+            assert!(!is_store_busy(&err), "{what}: no other read ran: {err:?}");
+            let message = err.to_string();
+            assert!(
+                message.contains("The buffer pool is full"),
+                "{what}: {message}"
+            );
+        }
+
+        /// A refresh that fails after a pointer change is retried by the next
+        /// search. Otherwise a row the pointer reaches again (a rollback) stays
+        /// out of the open index, and search reports it as not there.
+        #[tokio::test]
+        async fn a_failed_lexical_refresh_is_retried_by_the_next_search() {
+            let (_dir, store, _gone, current) = store_with_a_superseded_row().await;
+            let ids = |rows: Vec<SearchResult>| -> Vec<String> {
+                rows.into_iter().map(|row| row.id).collect()
+            };
+            assert_eq!(
+                ids(tantivy_search(&store).await.expect("warm search")),
+                vec![current.clone()]
+            );
+            // As after a rollback: the pointer reaches the row, the open index
+            // does not hold it.
+            store
+                .tantivy_lexical
+                .read()
+                .unwrap()
+                .as_ref()
+                .expect("the warm search opened the index")
+                .delete_memory("gen", &current)
+                .expect("drop the row from the index");
+            assert!(tantivy_search(&store).await.expect("search").is_empty());
+
+            let faults = FaultGuard::arm(
+                &store,
+                &[fault_injection::Fault::GenerationPointersPoolFull],
+            );
+            store.refresh_lexical_after_pointer_change("gen").await;
+            drop(faults);
+
+            assert_eq!(
+                ids(tantivy_search(&store)
+                    .await
+                    .expect("search after the fault")),
+                vec![current]
+            );
+            assert!(store.tantivy_refresh_failed.lock().unwrap().is_empty());
+        }
+
+        /// A pointer lookup that runs out of buffer pool fails the read. Read
+        /// as "no generations" it would return superseded rows as current.
+        #[tokio::test]
+        async fn a_pool_full_generation_lookup_fails_the_read() {
+            use crate::graph_read::traversal::CrossNamespacePolicy;
+            use crate::traits::VectorStore;
+
+            let (_dir, store, gone, current) = store_with_a_superseded_row().await;
+            let ids = |rows: Vec<SearchResult>| -> Vec<String> {
+                rows.into_iter().map(|row| row.id).collect()
+            };
+            assert_eq!(
+                ids(store.list("gen", None, None).await.expect("list")),
+                vec![current.clone()]
+            );
+            assert_eq!(
+                ids(vector_search(&store).await.expect("search")),
+                vec![current.clone()]
+            );
+            // Open the index first, so the fault below meets the search's own
+            // pointer lookup and not the one in a first rebuild.
+            assert_eq!(
+                ids(tantivy_search(&store).await.expect("warm search")),
+                vec![current.clone()]
+            );
+
+            let faults = FaultGuard::arm(
+                &store,
+                &[fault_injection::Fault::GenerationPointersPoolFull],
+            );
+            assert_pool_full("list", store.list("gen", None, None).await);
+            assert_pool_full("search", vector_search(&store).await);
+            assert_pool_full(
+                "search_lexical",
+                store
+                    .search_lexical(crate::traits::LexicalSearchRequest {
+                        namespace: "gen",
+                        query: "poolneedle",
+                        limit: 10,
+                        include_tasks: false,
+                        include_archived: false,
+                        domains: &[],
+                        principal: "admin",
+                        fuzzy_max_distance: 0,
+                    })
+                    .await,
+            );
+            assert_pool_full(
+                "search_tantivy_lexical",
+                store
+                    .search_tantivy_lexical(
+                        "gen",
+                        "poolneedle",
+                        10,
+                        SearchVisibility {
+                            include_tasks: false,
+                            include_archived: false,
+                        },
+                        CallerScope {
+                            domains: &[],
+                            principal: "admin",
+                        },
+                    )
+                    .await,
+            );
+            assert_pool_full(
+                "export_graph",
+                store
+                    .export_graph(false, false, &HashMap::new(), None)
+                    .await,
+            );
+            assert_pool_full(
+                "generation_summary",
+                store.generation_summary("gen", 1).await,
+            );
+            assert_pool_full(
+                "active_generation",
+                store.active_generation("gen", PROBE_SOURCE).await,
+            );
+            assert_pool_full(
+                "resolve_canonical_file_seed_id",
+                store
+                    .resolve_canonical_file_seed_id("gen", &["src/a.rs".to_string()])
+                    .await,
+            );
+            for source in [None, Some(PROBE_SOURCE)] {
+                assert_pool_full(
+                    "memories_for_file",
+                    store
+                        .raw_memories_for_single_form(
+                            "gen",
+                            source,
+                            "src/a.rs",
+                            None,
+                            true,
+                            &[],
+                            &[],
+                        )
+                        .await,
+                );
+            }
+            assert_pool_full(
+                "related",
+                store
+                    .with_conn(|conn| {
+                        fetch_related_subgraph(
+                            conn,
+                            "gen",
+                            "src/a.rs",
+                            &[],
+                            1,
+                            &CrossNamespacePolicy::default(),
+                            &Default::default(),
+                        )
+                    })
+                    .await,
+            );
+            let sparql = crate::rdf::sparql::project_sparql_dataset_with_meta_async(
+                "gen", false, false, &store,
+            )
+            .await
+            .expect_err("the SPARQL projection hid a full buffer pool");
+            assert!(sparql.contains("The buffer pool is full"), "{sparql}");
+            // On write the target is unresolved, not missing: a missing one
+            // would get a stub file node.
+            let resolution = store
+                .with_conn(|conn| Ok(resolve_target_on_write(conn, "gen", "src/a.rs")))
+                .await
+                .expect("resolve");
+            assert!(
+                matches!(resolution, crate::traits::TargetResolution::Failed(_)),
+                "{resolution:?}"
+            );
+
+            drop(faults);
+            assert_eq!(
+                ids(store.list("gen", None, None).await.expect("list")),
+                vec![current],
+                "the superseded {gone} must stay hidden once the pool has room"
+            );
+        }
+
+        /// The same failure beside another read is busy, so callers retry it.
+        #[tokio::test]
+        async fn a_pool_full_generation_lookup_beside_another_read_is_busy() {
+            use crate::traits::VectorStore;
+
+            let (_dir, store, _, _) = store_with_a_superseded_row().await;
+            let store = Arc::new(store);
+            let _faults = FaultGuard::arm(
+                &store,
+                &[fault_injection::Fault::GenerationPointersPoolFull],
+            );
+            let (release_other, other) = start_held_read(&store).await;
+
+            let list = store
+                .list("gen", None, None)
+                .await
+                .expect_err("list hid a full buffer pool");
+            assert!(is_store_busy(&list), "{list:?}");
+            let search = vector_search(&store)
+                .await
+                .expect_err("search hid a full buffer pool");
+            assert!(is_store_busy(&search), "{search:?}");
+
+            release_other.send(()).expect("release the other read");
+            assert_eq!(other.await.expect("join").expect("other read"), 1);
+        }
+
+        /// Any other failed pointer lookup still reads as "nothing superseded".
+        #[tokio::test]
+        async fn another_failed_generation_lookup_still_degrades() {
+            use crate::traits::VectorStore;
+
+            let (_dir, store, gone, current) = store_with_a_superseded_row().await;
+            let _faults =
+                FaultGuard::arm(&store, &[fault_injection::Fault::GenerationPointersRead]);
+            for (what, rows) in [
+                ("list", store.list("gen", None, None).await.expect("list")),
+                ("search", vector_search(&store).await.expect("search")),
+            ] {
+                let ids: Vec<&str> = rows.iter().map(|row| row.id.as_str()).collect();
+                assert!(ids.contains(&gone.as_str()), "{what}: {ids:?}");
+                assert!(ids.contains(&current.as_str()), "{what}: {ids:?}");
+            }
+            assert_eq!(
+                store
+                    .active_generation("gen", PROBE_SOURCE)
+                    .await
+                    .expect("read"),
+                0
+            );
+        }
+
+        /// Context a read adds to the engine's error does not hide it, in
+        /// either outcome.
+        #[tokio::test]
+        async fn a_wrapped_pool_error_is_still_detected() {
+            let (_dir, store) = fresh_store().await;
+            let store = Arc::new(store);
+
+            let err = store
+                .read_with_turn_within("reading a memory", Duration::from_secs(5), |_| {
+                    Err::<u8, _>(pool_full_error().context("loading the rows"))
+                })
+                .await
+                .expect_err("the read failed");
+            assert!(!is_store_busy(&err), "{err:?}");
+            let message = err.to_string();
+            assert!(message.starts_with("loading the rows: "), "{message}");
+            assert!(message.contains("The buffer pool is full"), "{message}");
+            assert!(message.contains("store.buffer_pool_bytes"), "{message}");
+
+            let (release_other, other) = start_held_read(&store).await;
+            let (release, failing) = start_held_read_ending(&store, || {
+                Err(pool_full_error().context("loading the rows"))
+            })
+            .await;
+            release.send(()).expect("release the failing read");
+            let err = failing.await.expect("join").expect_err("the read failed");
+            assert_busy_for_want_of_pool(&err);
+            release_other.send(()).expect("release the other read");
+            assert_eq!(other.await.expect("join").expect("other read"), 1);
+        }
+
+        /// A checkpoint has the store to itself: it does not start beside a
+        /// running read, and giving up keeps the dirty mark for the next try.
+        #[tokio::test]
+        async fn a_checkpoint_waits_for_a_running_read() {
+            use crate::traits::VectorStore;
+            // A busy checkpoint is recorded as a failed one.
+            let _guard = super::super::checkpoint_latch_tests::counter_lock();
+            let (_dir, store) = fresh_store().await;
+            let store = Arc::new(store);
+            store.dirty.mark();
+            let (release, reader) = start_held_read(&store).await;
+
+            let err = store
+                .checkpoint()
+                .await
+                .expect_err("a checkpoint must not run beside a read");
+            assert!(is_store_busy(&err), "{err:?}");
+            assert!(
+                store.is_dirty(),
+                "a checkpoint that never ran must leave the store dirty"
+            );
+
+            release.send(()).expect("release the read");
+            assert_eq!(reader.await.expect("join").expect("held read"), 1);
+            store
+                .checkpoint()
+                .await
+                .expect("the checkpoint runs once the read has ended");
+            assert!(!store.is_dirty(), "the checkpoint flushed the writes");
+        }
+
+        /// No read enters the engine while a checkpoint is in it. The
+        /// checkpoint is kept there by a write transaction opened outside the
+        /// turn: the engine waits up to five seconds for it to end.
+        #[tokio::test]
+        async fn a_read_waits_for_a_running_checkpoint() {
+            use crate::traits::VectorStore;
+            let _guard = super::super::checkpoint_latch_tests::counter_lock();
+            let (_dir, store) = fresh_store().await;
+            let store = Arc::new(store);
+            let db = Arc::clone(&store.db);
+            let blocker = Connection::new(&db).expect("raw connection");
+            blocker
+                .query("BEGIN TRANSACTION")
+                .expect("open a write transaction");
+
+            let checkpoint = {
+                let store = Arc::clone(&store);
+                tokio::spawn(async move { store.checkpoint().await })
+            };
+            wait_until(
+                || Arc::clone(&store.store_turn).try_read().is_err(),
+                Duration::from_secs(5),
+            )
+            .await;
+
+            let err = store
+                .read_with_turn_within("reading a memory", Duration::from_millis(20), |_| Ok(0u8))
+                .await
+                .expect_err("a read must wait while a checkpoint holds the turn");
+            assert!(is_store_busy(&err), "{err:?}");
+            assert!(!checkpoint.is_finished(), "the checkpoint is still running");
+
+            blocker
+                .query("ROLLBACK")
+                .expect("end the write transaction");
+            checkpoint
+                .await
+                .expect("join")
+                .expect("the checkpoint finishes");
+            let value = store
+                .read_with_turn_within("reading a memory", Duration::from_secs(5), |_| Ok(3u8))
+                .await
+                .expect("the read runs once the checkpoint has ended");
+            assert_eq!(value, 3);
         }
 
         /// Runs `write_with_deadline` until its blocking statement has started,
@@ -55323,7 +56343,7 @@ eurostrata\src\daemon.rs",
         #[tokio::test]
         async fn a_write_cancelled_before_dispatch_neither_dispatches_nor_marks_dirty() {
             let (_dir, store) = fresh_store().await;
-            let held = Arc::clone(&store.write_lock).lock_owned().await;
+            let held = Arc::clone(&store.store_turn).write_owned().await;
             let dispatched = Arc::new(AtomicBool::new(false));
             let flag = Arc::clone(&dispatched);
 
@@ -55363,18 +56383,18 @@ eurostrata\src\daemon.rs",
             // The caller is gone, but the statement is still running and must
             // keep the turn until it actually finishes.
             assert!(
-                Arc::clone(&store.write_lock).try_lock().is_err(),
+                Arc::clone(&store.store_turn).try_write().is_err(),
                 "the turn was released while the statement was still running"
             );
 
             release_tx.send(()).expect("release the statement");
             wait_until(
-                || Arc::clone(&store.write_lock).try_lock().is_ok(),
+                || Arc::clone(&store.store_turn).try_write().is_ok(),
                 Duration::from_secs(2),
             )
             .await;
             assert!(
-                Arc::clone(&store.write_lock).try_lock().is_ok(),
+                Arc::clone(&store.store_turn).try_write().is_ok(),
                 "the turn is free once the statement has ended"
             );
         }
@@ -55438,6 +56458,7 @@ eurostrata\src\daemon.rs",
                     budget: Duration::from_millis(250),
                     dispatched: true,
                     held_by: None,
+                    reason: None,
                 }
                 .into()
             };
@@ -55526,7 +56547,11 @@ mod turn_holder_tests {
     }
 
     /// A store turn held through `slot`, as the read and write paths hold it.
-    fn turn(slot: &HolderSlot, what: &'static str, caller: Option<StoreCaller>) -> StoreTurn {
+    fn turn(
+        slot: &HolderSlot,
+        what: &'static str,
+        caller: Option<StoreCaller>,
+    ) -> StoreTurn<tokio::sync::OwnedMutexGuard<()>> {
         let guard = Arc::new(tokio::sync::Mutex::new(()))
             .try_lock_owned()
             .expect("the turn is free");
@@ -55547,6 +56572,7 @@ mod turn_holder_tests {
             budget: Duration::from_millis(250),
             dispatched: false,
             held_by: None,
+            reason: None,
         }
         .into()
     }
@@ -55577,8 +56603,11 @@ mod turn_holder_tests {
         );
         assert!(text.contains("(mcp:a ns=alpha)"), "{text}");
 
-        // A later holder overwrites the slot; the earlier mark must not clear it.
+        // A second reader shares the turn: the oldest is named while it is
+        // inside, and its mark takes out only itself.
         let second = HolderMark::claim(&slot, "second", site, None);
+        let text = described(&slot).expect("both hold");
+        assert!(text.starts_with("first at "), "{text}");
         drop(first);
         let text = described(&slot).expect("second still holds");
         assert!(text.starts_with("second at "), "{text}");
@@ -55640,8 +56669,8 @@ mod turn_holder_tests {
             caller("mcp:neurostrata_context_plan", Some("other-project")),
         );
         {
-            let mut held = slot.holder.lock().unwrap();
-            let holder = held.as_mut().expect("held");
+            let mut held = slot.holders.lock().unwrap();
+            let holder = held.first_mut().expect("held");
             holder.since = std::time::Instant::now()
                 .checked_sub(LONG_TURN_WARN + Duration::from_secs(1))
                 .expect("the clock is past three seconds");
@@ -55673,8 +56702,8 @@ mod turn_holder_tests {
             guard,
         );
         {
-            let mut held = slot.holder.lock().unwrap();
-            let holder = held.as_mut().expect("held");
+            let mut held = slot.holders.lock().unwrap();
+            let holder = held.first_mut().expect("held");
             holder.since = std::time::Instant::now()
                 .checked_sub(LONG_TURN_WARN + Duration::from_secs(1))
                 .expect("the clock is past three seconds");
@@ -55961,8 +56990,8 @@ mod turn_holder_tests {
             logs.text()
         };
         let held_for = |secs: u64| {
-            let mut held = slot.holder.lock().unwrap();
-            held.as_mut().expect("held").since = std::time::Instant::now()
+            let mut held = slot.holders.lock().unwrap();
+            held.first_mut().expect("held").since = std::time::Instant::now()
                 .checked_sub(Duration::from_secs(secs))
                 .expect("the clock is past a minute");
         };
@@ -56002,8 +57031,8 @@ mod turn_holder_tests {
             .await
             .expect("turn is free");
         {
-            let mut held = store.turn_holder.holder.lock().unwrap();
-            held.as_mut().expect("held").since = std::time::Instant::now()
+            let mut held = store.turn_holder.holders.lock().unwrap();
+            held.first_mut().expect("held").since = std::time::Instant::now()
                 .checked_sub(Duration::from_secs(60))
                 .expect("the clock is past a minute");
         }
@@ -56258,7 +57287,7 @@ mod turn_holder_tests {
 
         // Let the statement finish so the turn is free before cleanup.
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        while Arc::clone(&store.write_lock).try_lock_owned().is_err() {
+        while Arc::clone(&store.store_turn).try_write_owned().is_err() {
             assert!(std::time::Instant::now() < deadline, "turn never released");
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -56310,7 +57339,7 @@ mod turn_holder_tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         // The slot clears just before the turn guard drops, so the turn follows shortly.
-        while Arc::clone(&store.write_lock).try_lock_owned().is_err() {
+        while Arc::clone(&store.store_turn).try_write_owned().is_err() {
             assert!(
                 std::time::Instant::now() < deadline,
                 "the turn was never released"
@@ -59067,7 +60096,7 @@ impl LadybugStore {
         }
     }
 
-    /// Executes `f` against an `ontobug::Catalog` while holding `self.write_lock`
+    /// Executes `f` against an `ontobug::Catalog` while holding `self.store_turn`
     /// across both schema initialization and the caller's catalog operation.
     ///
     /// Only the explicit catalog `project` operator command uses this wrapper:
@@ -64888,12 +65917,12 @@ mod store_migration {
     /// RAII fault plan for one store's engine work. Dropping the guard disarms
     /// the plan, so a panicking assertion can never leave a stale plan behind
     /// for a later store allocation.
-    struct FaultGuard {
+    pub(super) struct FaultGuard {
         key: usize,
     }
 
     impl FaultGuard {
-        fn arm(store: &LadybugStore, faults: &[fault_injection::Fault]) -> Self {
+        pub(super) fn arm(store: &LadybugStore, faults: &[fault_injection::Fault]) -> Self {
             let key = store.test_fault_key();
             fault_injection::arm(key, faults);
             Self { key }
@@ -67077,7 +68106,7 @@ mod store_migration {
         let store = open(&db);
         store.init("ns").await.expect("init store");
 
-        let _held = store.write_lock.clone().lock_owned().await;
+        let _held = store.store_turn.clone().write_owned().await;
         let start = std::time::Instant::now();
         let err = store
             .write_with_deadline_migration("held migration", |_conn| Ok(()))
@@ -67110,7 +68139,7 @@ mod store_migration {
         let store = open(&db);
         store.init("ns").await.expect("init store");
 
-        let held = store.write_lock.clone().lock_owned().await;
+        let held = store.store_turn.clone().write_owned().await;
         let releaser = tokio::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_millis(150)).await;
             drop(held);
