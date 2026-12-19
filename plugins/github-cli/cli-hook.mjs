@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto'
 import { readFileSync, realpathSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { isDeepStrictEqual } from 'node:util'
 import plugin, {
   initialize,
   isSubagentEvent,
@@ -115,28 +116,49 @@ function noOpReply(name) {
   return {}
 }
 
+// Copilot sends toolArgs as an object or as its JSON text, and core reads
+// arguments only from an object. Other text is passed on as it came.
+function toolArguments(event) {
+  const args = event.toolArgs ?? event.tool_args ?? event.tool_input ?? {}
+  if (typeof args !== 'string') return args
+  try {
+    const parsed = JSON.parse(args)
+    if (isArguments(parsed)) return parsed
+  } catch {}
+  return args
+}
+
+function isArguments(value) {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
 function normalizedPreToolUse(event) {
   return {
     ...event,
     hook_event_name: 'PreToolUse',
     session_id: event.sessionId ?? event.session_id,
     tool_name: event.toolName ?? event.tool_name,
-    tool_input: event.toolArgs ?? event.tool_args ?? event.tool_input ?? {},
+    tool_input: toolArguments(event),
     // mapPreToolUseReply keeps no recall text, so none is looked up.
     recall_dropped: true
   }
 }
 
-function mapPreToolUseReply(reply) {
+// modifiedArgs replaces the call's arguments, so it is sent only when the
+// plugin changed arguments it could read.
+function mapPreToolUseReply(reply, event) {
   const hook = reply?.hookSpecificOutput ?? {}
+  const sent = toolArguments(event)
+  const changed =
+    hook.updatedInput !== undefined &&
+    isArguments(sent) &&
+    !isDeepStrictEqual(hook.updatedInput, sent)
   return {
     permissionDecision: hook.permissionDecision,
     ...(hook.permissionDecisionReason
       ? { permissionDecisionReason: hook.permissionDecisionReason }
       : {}),
-    ...(hook.updatedInput !== undefined
-      ? { modifiedArgs: hook.updatedInput }
-      : {})
+    ...(changed ? { modifiedArgs: hook.updatedInput } : {})
   }
 }
 
@@ -169,7 +191,7 @@ async function postToolUseReply(projectDir, event) {
     turnId: asString(event.turnId ?? event.turn_id),
     eventId: resultEventId(event),
     toolName: asString(event.toolName ?? event.tool_name) ?? '',
-    toolInput: event.toolArgs ?? event.tool_args ?? event.tool_input ?? {},
+    toolInput: toolArguments(event),
     rawText: rawText ?? null,
     outputIsText: rawText !== undefined,
     isError: !successful,
@@ -254,7 +276,9 @@ async function main() {
       ? await mod.lifecycleHookStep(name, event, process.env).catch(() => '')
       : ''
   if (name === 'preToolUse') {
-    out = mapPreToolUseReply(await handler(normalizedPreToolUse(event)))
+    // Core adds to the arguments it is given; the event keeps its own copy.
+    const reply = await handler(normalizedPreToolUse(structuredClone(event)))
+    out = mapPreToolUseReply(reply, event)
   } else if (name === 'PreToolUse') {
     out = await handler(event)
   } else if (name === 'sessionStart') {

@@ -710,6 +710,92 @@ test('working-set GC sessionStart preToolUse and agentStop preserve native shape
   }
 })
 
+test('preToolUse keeps the arguments of a JSON-string toolArgs (#830)', () => {
+  const root = canonicalTempDir('ns-github-string-args-')
+  try {
+    writeGithubWorkingSetParent(root)
+    const pre = (toolName, toolArgs) =>
+      runGithubReply(
+        { sessionId: 'ses-github-gc', toolName, toolArgs },
+        'preToolUse',
+        root
+      ).reply
+    const session_id = 'ses-github-gc'
+    const calls = {
+      neurostrata_task_update: { id: 'task-github-gc', note: 'a "quoted" é' },
+      neurostrata_action: { action: 'apply', namespace: 'N', params: { n: 1 } },
+      neurostrata_scenario: { operation: 'list', namespace: 'N' }
+    }
+    for (const [tool, args] of Object.entries(calls)) {
+      for (const sent of [args, JSON.stringify(args)]) {
+        const reply = pre(tool, sent)
+        assert.equal(reply.permissionDecision, 'allow', tool)
+        // What the tool runs with; a stamped tool also gets the session id.
+        const ran = reply.modifiedArgs ?? args
+        assert.deepEqual({ ...ran, session_id }, { ...args, session_id }, tool)
+      }
+    }
+    assert.deepEqual(
+      pre(
+        'neurostrata_task_update',
+        JSON.stringify(calls.neurostrata_task_update)
+      ).modifiedArgs,
+      { ...calls.neurostrata_task_update, session_id }
+    )
+    // Input the plugin did not change, or cannot read as an object, is not
+    // sent back.
+    const stamped = { id: 'task-github-gc', session_id }
+    for (const [tool, args] of [
+      ['view', { path: 'src/a.ts' }],
+      ['view', '{"path":"src/a.ts"}'],
+      ['neurostrata_task_get', stamped],
+      ['neurostrata_task_get', JSON.stringify(stamped)],
+      ['neurostrata_task_get', 'not json'],
+      ['neurostrata_task_get', '["a"]'],
+      ['view', 'null']
+    ]) {
+      assert.deepEqual(pre(tool, args), { permissionDecision: 'allow' }, args)
+    }
+  } finally {
+    resetModuleState()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('postToolUse records the read of a JSON-string toolArgs like an object one (#830)', () => {
+  const readState = (toolArgs) => {
+    const root = canonicalTempDir('ns-github-string-read-')
+    try {
+      writeGithubWorkingSetParent(root)
+      runGithubReply(
+        {
+          sessionId: 'ses-github-gc',
+          toolCallId: 'tool-github-1',
+          toolName: 'read',
+          toolArgs,
+          toolResult: { resultType: 'success', textResultForLlm: 'text' }
+        },
+        'postToolUse',
+        root
+      )
+      const { tool_output_digests } = JSON.parse(
+        readFileSync(join(root, '.NeuroStrata', 'active_session.json'), 'utf8')
+      ).working_set
+      return tool_output_digests
+    } finally {
+      resetModuleState()
+      rmSync(root, { recursive: true, force: true })
+    }
+  }
+  const args = { path: 'src/a.ts' }
+  const digests = readState(args)
+  assert.equal(digests.length, 1)
+  assert.deepEqual(
+    readState(JSON.stringify(args)).map((d) => Object.keys(d)),
+    digests.map((d) => Object.keys(d))
+  )
+})
+
 // ── PR #400: event-specific hook failure replies ────────────────────────
 test('hook runner replies in the shape of the failing event (#400)', async () => {
   const { spawnSync } = await import('node:child_process')
