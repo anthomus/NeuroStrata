@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import http from 'node:http'
-import { spawnSync } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -704,6 +704,187 @@ test('working-set GC sessionStart preToolUse and agentStop preserve native shape
       ).reply,
       {}
     )
+  } finally {
+    resetModuleState()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('preToolUse keeps the arguments of a JSON-string toolArgs (#830)', () => {
+  const root = canonicalTempDir('ns-github-string-args-')
+  try {
+    writeGithubWorkingSetParent(root)
+    const pre = (toolName, toolArgs) =>
+      runGithubReply(
+        { sessionId: 'ses-github-gc', toolName, toolArgs },
+        'preToolUse',
+        root
+      ).reply
+    const session_id = 'ses-github-gc'
+    const calls = {
+      neurostrata_task_update: { id: 'task-github-gc', note: 'a "quoted" é' },
+      neurostrata_action: { action: 'apply', namespace: 'N', params: { n: 1 } },
+      neurostrata_scenario: { operation: 'list', namespace: 'N' }
+    }
+    for (const [tool, args] of Object.entries(calls)) {
+      for (const sent of [args, JSON.stringify(args)]) {
+        const reply = pre(tool, sent)
+        assert.equal(reply.permissionDecision, 'allow', tool)
+        // A stamped tool gets the session id added, and nothing else changes.
+        if (reply.modifiedArgs !== undefined) {
+          assert.deepEqual(reply.modifiedArgs, { ...args, session_id }, tool)
+        }
+      }
+    }
+    assert.deepEqual(
+      pre(
+        'neurostrata_task_update',
+        JSON.stringify(calls.neurostrata_task_update)
+      ).modifiedArgs,
+      { ...calls.neurostrata_task_update, session_id }
+    )
+    // Input the plugin did not change, or cannot read as an object, is not
+    // sent back.
+    const stamped = { id: 'task-github-gc', session_id }
+    for (const [tool, args] of [
+      ['view', { path: 'src/a.ts' }],
+      ['view', '{"path":"src/a.ts"}'],
+      ['neurostrata_task_get', stamped],
+      ['neurostrata_task_get', JSON.stringify(stamped)],
+      ['neurostrata_task_get', 'not json'],
+      ['neurostrata_task_get', '["a"]'],
+      ['view', 'null']
+    ]) {
+      assert.deepEqual(pre(tool, args), { permissionDecision: 'allow' }, args)
+    }
+
+    const edit = { path: 'src/a.ts', content: 'x' }
+    const denied = pre('write', JSON.stringify(edit))
+    assert.equal(denied.permissionDecision, 'deny')
+    assert.equal(denied.modifiedArgs, undefined)
+    assert.deepEqual(denied, pre('write', edit))
+
+    const brief = { prompt: 'Read the docs', agent_type: 'explore' }
+    const { prompt, ...rest } = pre('task', JSON.stringify(brief)).modifiedArgs
+    assert.match(prompt, /NeuroStrata Task & Graph Context/)
+    assert.ok(prompt.includes(brief.prompt))
+    assert.deepEqual(rest, { agent_type: 'explore' })
+
+    // The PreToolUse spelling, and an event that names itself nowhere.
+    const note = calls.neurostrata_task_update
+    const tool = 'neurostrata_task_update'
+    const named = { tool_name: tool, hook_event_name: 'PreToolUse' }
+    for (const [event, name] of [
+      [named, 'tool_input'],
+      [{ toolName: tool }, 'toolArgs'],
+      [{ toolName: tool }, 'tool_args'],
+      [{ toolName: tool }, 'input'],
+      [{ toolName: tool }, 'args']
+    ]) {
+      const hook = (input) =>
+        runGithubReply({ session_id, ...event, [name]: input }, '', root).reply
+          .hookSpecificOutput
+      for (const sent of [note, JSON.stringify(note)]) {
+        assert.deepEqual(hook(sent).updatedInput, { ...note, session_id }, name)
+      }
+      for (const same of ['not json', { ...note, session_id }]) {
+        assert.equal(hook(same).permissionDecision, 'allow', name)
+        assert.equal(hook(same).updatedInput, undefined, name)
+      }
+    }
+  } finally {
+    resetModuleState()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('the guard checks an edit sent as a JSON string like an object one (#830)', async () => {
+  const root = canonicalTempDir('ns-github-string-edit-')
+  const checked = []
+  const server = http.createServer((req, res) => {
+    let body = ''
+    req.on('data', (chunk) => (body += chunk))
+    req.on('end', () => {
+      const { id, params } = JSON.parse(body)
+      if (params?.name === 'neurostrata_guard_validate') {
+        checked.push(params.arguments)
+      }
+      const verdict = { bucket: 'DeterministicReject', reasons: ['stub'] }
+      const text = JSON.stringify({ verdict })
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(
+        JSON.stringify({
+          jsonrpc: '2.0',
+          id,
+          result: { content: [{ type: 'text', text }] }
+        })
+      )
+    })
+  })
+  try {
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+    writeGithubWorkingSetParent(root)
+    const { port } = server.address()
+    writeFileSync(
+      join(root, '.NeuroStrata', 'neurostrata-plugin.json'),
+      JSON.stringify({ endpoint: `http://127.0.0.1:${port}/mcp` })
+    )
+    const edit = { path: 'src/a.ts', content: 'x' }
+    for (const toolArgs of [edit, JSON.stringify(edit)]) {
+      const env = { ...process.env, NEUROSTRATA_HOOK_EVENT: 'preToolUse' }
+      delete env.NEUROSTRATA_NAMESPACE
+      delete env.CLAUDE_PROJECT_DIR
+      // Not spawnSync: the stub answers from this process.
+      const child = spawn(process.execPath, [GITHUB_RUNNER], { cwd: root, env })
+      let stdout = ''
+      child.stdout.on('data', (chunk) => (stdout += chunk))
+      child.stdin.end(
+        JSON.stringify({
+          sessionId: 'ses-github-gc',
+          toolName: 'write',
+          toolArgs
+        })
+      )
+      await new Promise((resolve) => child.on('close', resolve))
+      const reply = JSON.parse(stdout)
+      assert.equal(reply.permissionDecision, 'deny')
+      assert.match(reply.permissionDecisionReason, /stub/)
+    }
+    assert.equal(checked.length, 2)
+    assert.deepEqual(JSON.parse(checked[0].payload), edit)
+    assert.deepEqual(checked[1], checked[0])
+  } finally {
+    server.close()
+    resetModuleState()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('postToolUse records the read of a JSON-string toolArgs like an object one (#830)', () => {
+  const root = canonicalTempDir('ns-github-string-read-')
+  const recorded = (toolArgs) => {
+    rmSync(join(root, '.NeuroStrata'), { recursive: true, force: true })
+    writeGithubWorkingSetParent(root)
+    runGithubReply(
+      {
+        sessionId: 'ses-github-gc',
+        toolCallId: 'tool-github-1',
+        toolName: 'read',
+        toolArgs,
+        toolResult: { resultType: 'success', textResultForLlm: 'text' }
+      },
+      'postToolUse',
+      root
+    )
+    return JSON.parse(
+      readFileSync(join(root, '.NeuroStrata', 'active_session.json'), 'utf8')
+    ).working_set.tool_output_digests
+  }
+  try {
+    const args = { path: 'src/a.ts' }
+    const digests = recorded(args)
+    assert.equal(digests.length, 1)
+    assert.deepEqual(recorded(JSON.stringify(args)), digests)
   } finally {
     resetModuleState()
     rmSync(root, { recursive: true, force: true })
