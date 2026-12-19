@@ -440,10 +440,48 @@ pub fn is_unheld(task: Option<&Value>) -> bool {
         || read_claim(t).is_some_and(|c| !c.legacy && c.ended.is_some())
 }
 
+/// The session the row's stored assignee names: its holder, or the last one
+/// when the claim ended by completion or with its session, which keep the
+/// assignee. `None` when every release since cleared it, so a stored
+/// assignee was set ahead for whoever claims next.
+pub fn assignee_holder(task: Option<&Value>) -> Option<String> {
+    let claim = read_claim(task?)?;
+    let cleared = claim
+        .ended
+        .as_ref()
+        .is_some_and(|e| !matches!(e.reason, EndReason::Completed | EndReason::SessionEnded));
+    (!cleared).then_some(claim.holder.session_id)
+}
+
+/// Whether `assignee`, passed or stored, is the agent's name for a caller in
+/// `session`: not blank, `unknown` or that session's own id.
+pub fn is_name(assignee: &str, session: Option<&str>) -> bool {
+    !is_blank(Some(assignee)) && assignee != "unknown" && Some(assignee) != session
+}
+
+/// The stored assignee when it is an agent's name. Older versions stored a
+/// placeholder for a claimer without one: `unknown`, or its session id, which
+/// a handover then left behind for the next holder.
+pub fn stored_name(task: Option<&Value>) -> Option<String> {
+    let name = legacy_view_of(task)
+        .assignee
+        .map(str::trim)
+        .filter(|a| is_name(a, None))?;
+    let is_session_id = task.and_then(read_claim).is_some_and(|c| {
+        c.holder.session_id == name || c.history.iter().any(|h| h.holder.session_id == name)
+    });
+    (!is_session_id).then(|| name.to_string())
+}
+
 /// Sets `assignee` alone: an assignment that does not change who holds the
 /// claim (a compatibility copy, not part of `claim`).
 pub fn set_assignee(task: &mut Map<String, Value>, assignee: &str) {
     task.insert("assignee".into(), json!(assignee));
+}
+
+/// Removes the name an earlier holder left, for a claimer that gives none.
+pub fn clear_assignee(task: &mut Map<String, Value>) {
+    task.remove("assignee");
 }
 
 /// Ends the live claim with `reason` and leaves the old fields as they are:
@@ -1712,11 +1750,6 @@ mod tests {
             "src/task/session_events.rs",
             r#"query.get("session_id")"#,
             "session_queries.json ledger row, not a task-row compatibility field",
-        ),
-        (
-            "src/task/mod.rs",
-            r#"claim_scan.insert("assignee")"#,
-            "secret scan of task_claim's arguments",
         ),
         (
             "src/task/mod.rs",

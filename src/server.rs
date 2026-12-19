@@ -759,7 +759,7 @@ async fn _with_watch_inner(call: McpCall) -> Value {
                                 "assignee": { "type": "string", "description": "Who is working this task." },
                                 "add_labels": { "type": "array", "items": { "type": "string" }, "description": "Labels to add without replacing the existing ones." },
                                 "blocked_by": { "type": "array", "items": { "type": "string" }, "description": "Replaces the blocker list outright (an empty array clears it)." },
-                                "session_id": { "type": "string", "description": "Caller session ID to verify claim ownership." },
+                                "session_id": { "type": "string", "description": "Caller session ID to verify claim ownership. The history entry this call adds is recorded under it; without it, under no session." },
                                 "agent_id": { "type": "string", "description": "Optional id of the subagent making the call, beside its session's session_id. Recorded as the holder's agent only when the update claims a task no one holds (open -> in_progress)." },
                                 "event_id": { "type": "string", "description": "Optional idempotency event ID for the update receipt." },
                             },
@@ -828,7 +828,7 @@ async fn _with_watch_inner(call: McpCall) -> Value {
                                 },
                                 "follow_up_tasks": { "type": "array", "items": { "type": "object", "properties": { "title": { "type": "string" }, "description": { "type": "string" }, "task_type": { "type": "string", "enum": ["task", "bug", "feature", "epic"] }, "priority": { "type": "integer", "enum": [0,1,2,3,4] }, "labels": { "type": "array", "items": { "type": "string" } } }, "required": ["title"] }, "description": "Optional list of follow-up tasks to create after this task is done. Each becomes an open task with spawned_from=parent and a related_to edge." },
                                 "link_memory_id": { "type": "string", "description": "Bind an already-written memory to this task via EXTRACTED_FROM. Its vector is reused as-is; linking never re-embeds." },
-                                "session_id": { "type": "string", "description": "Caller session ID to verify claim ownership." },
+                                "session_id": { "type": "string", "description": "Caller session ID to verify claim ownership. The history entry this call adds is recorded under it; without it, under no session." },
                                 "agent_id": { "type": "string", "description": "Optional id of the subagent making the call, beside its session's session_id. Accepted for symmetry with claim and update and secret-scanned like them, but it does not change completion's holder check: that check is by session alone, so any subagent of the holder session counts as the holder." },
                                 "user_id": { "type": "string", "description": "Optional user identifier for audit receipts." },
                                 "agent_name": { "type": "string", "description": "Optional agent identifier for audit receipts." },
@@ -7600,6 +7600,17 @@ async fn get_snapshot_reading(
     .await
 }
 
+/// Runs once inside the next snapshot's reply turn. Not per thread: a test
+/// may spawn its snapshot.
+#[cfg(test)]
+static SNAPSHOT_AFTER_PLAN_HOOK: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(test)]
+fn set_snapshot_after_plan_hook(f: impl FnOnce() + Send + 'static) {
+    *SNAPSHOT_AFTER_PLAN_HOOK.lock().unwrap() = Some(Box::new(f));
+}
+
 async fn get_snapshot_reading_with_delivery(
     arguments: Value,
     store: Arc<dyn VectorStore>,
@@ -8493,11 +8504,7 @@ async fn get_snapshot_reading_with_delivery(
         5,
     );
     #[cfg(test)]
-    if let Some(hook) = crate::task::TASK_DELIVERY_AFTER_PLAN_HOOK
-        .lock()
-        .unwrap()
-        .take()
-    {
+    if let Some(hook) = SNAPSHOT_AFTER_PLAN_HOOK.lock().unwrap().take() {
         hook();
     }
     stale_epoch = stale_epoch
@@ -26047,7 +26054,7 @@ mod tests {
         struct ClearHookOnDrop;
         impl Drop for ClearHookOnDrop {
             fn drop(&mut self) {
-                *crate::task::TASK_DELIVERY_AFTER_PLAN_HOOK
+                *SNAPSHOT_AFTER_PLAN_HOOK
                     .lock()
                     .unwrap_or_else(|e| e.into_inner()) = None;
             }
@@ -26055,7 +26062,7 @@ mod tests {
         let _clear_hook = ClearHookOnDrop;
         let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-        crate::task::set_task_delivery_after_plan_hook(move || {
+        set_snapshot_after_plan_hook(move || {
             let _ = entered_tx.send(());
             let _ = release_rx.recv();
         });
@@ -26164,7 +26171,7 @@ mod tests {
         let scope = crate::context::delivered::SessionScope::new("probe", "sess-a", None);
         let hook_ledger = delivered.clone();
         let hook_scope = scope.clone();
-        crate::task::set_task_delivery_after_plan_hook(move || {
+        set_snapshot_after_plan_hook(move || {
             hook_ledger.end_session(&hook_scope);
             hook_ledger
                 .begin_session_epoch(&hook_scope, crate::context::delivered::EpochStart::Resume);

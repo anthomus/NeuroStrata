@@ -847,7 +847,10 @@ fn note_ctx(task: &Task, session: &str, note: String) -> Ctx {
     Ctx {
         reason: note,
         extraction_edge_exists: false,
-        actor: task.claim_fields().assignee.unwrap_or(session).to_string(),
+        actor: super::caller_name(
+            claim::stored_name(task.payload.metadata.get("task")).as_deref(),
+            Some(session),
+        ),
         session: session.to_string(),
     }
 }
@@ -2212,6 +2215,36 @@ mod tests {
             json!("Next: run the parser tests"),
             "{file}"
         );
+    }
+
+    /// The daemon's own notes on a claim without a name are by the session's
+    /// public token, also when an older version stored a placeholder.
+    #[tokio::test]
+    async fn daemon_notes_on_an_unnamed_claim_are_by_the_session_token() {
+        for stored in [Value::Null, json!("unknown"), json!("ses-a")] {
+            let f = fixture().await;
+            seed(&f.store, "t-1", ("ses-a", None), &f.root(), NOW).await;
+            let (mut task, vector) = load_task(&f.store, NS, "t-1").await.unwrap();
+            task.payload.metadata["task"]["assignee"] = stored.clone();
+            save_task(&f.store, NS, "t-1", vector, task.payload)
+                .await
+                .unwrap();
+            send(&f, event("end", "ses-a", &f.root()), NOW).await;
+            let mut start = event("start", "ses-c", &f.root());
+            start["replaces"] = json!("ses-a");
+            send(&f, start, NOW + 1).await;
+
+            let task = task_of(&f.store, "t-1").await;
+            let entries = task["history"].as_array().unwrap();
+            let written: Vec<_> = entries
+                .iter()
+                .rev()
+                .take(2)
+                .map(|e| (e["session"].clone(), e["by"].clone()))
+                .collect();
+            let by_token = |s: &str| (json!(s), json!(claim::opaque_session_token(s)));
+            assert_eq!(written, [by_token("ses-c"), by_token("ses-a")], "{stored}");
+        }
     }
 
     /// The handover, not a fallback, is how a session after `/clear` gets
