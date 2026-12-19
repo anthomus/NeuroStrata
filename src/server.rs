@@ -26054,7 +26054,7 @@ mod tests {
         struct ClearHookOnDrop;
         impl Drop for ClearHookOnDrop {
             fn drop(&mut self) {
-                *crate::task::TASK_DELIVERY_AFTER_PLAN_HOOK
+                *SNAPSHOT_AFTER_PLAN_HOOK
                     .lock()
                     .unwrap_or_else(|e| e.into_inner()) = None;
             }
