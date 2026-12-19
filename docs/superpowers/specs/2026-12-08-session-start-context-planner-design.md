@@ -36,7 +36,8 @@ reaches the agent:
 `src/task/mod.rs` exposes `SESSION_START_SECTION_MAX_BYTES` (4096) for the two
 named sections written to `.NeuroStrata/active_session.json`:
 
-- `handoff_note`: the latest note on the active task's history, rendered
+- `handoff_note`: the latest note a person or agent wrote on the active
+  task's history (notes the daemon writes by itself are skipped), rendered
   first. It is capped at `SESSION_START_HANDOFF_MAX_BYTES` (a quarter of the
   section budget) with `truncate_bytes`, which cuts on a character boundary
   and marks a cut with `...`.
@@ -64,8 +65,10 @@ diverge.
 
 The core plugin reads the named sections. `wsHandoffLine` renders
 `[NeuroStrata Handoff] ...` immediately after the frame header and before the
-Golden Rules heading, in both the full working-set frame and the tier-0
-prefix. Golden rules remain immortal nodes; the frame keeps as many as fit.
+Golden Rules heading in the full working-set frame. On OpenCode it goes into
+the tier-2 delta frame, with its own 512-byte limit. The tier-0 prefix holds
+Golden Rules only, so a handoff never pushes a rule out of it. Golden rules
+remain immortal nodes; the frame keeps as many as fit.
 
 ## 3. Item 8: session start on every harness
 

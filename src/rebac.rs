@@ -51,9 +51,10 @@ pub fn check(predicate: &str, user: &str, resource: &str) -> bool {
 
 /// Returns the process/request-authenticated principal for this runtime.
 /// Precedence:
-/// 1. NEUROSTRATA_PRINCIPAL env var, trimmed, non-empty => exact value.
-/// 2. If NEUROSTRATA_STRICT_REBAC is set (non-empty and not "0"/"false"), return
-///    "anonymous" (strict mode is fail-closed and overrides any config default).
+/// 1. If NEUROSTRATA_STRICT_REBAC is set (non-empty and not "0"/"false"), return
+///    "anonymous": strict mode is fail-closed and overrides every other source,
+///    the NEUROSTRATA_PRINCIPAL env var included (#707 P2-3).
+/// 2. NEUROSTRATA_PRINCIPAL env var, trimmed, non-empty => exact value.
 /// 3. Config.default_principal (from ~/.config/neurostrata/config.json), trimmed,
 ///    non-empty => exact value (fail-soft on missing/invalid file).
 /// 4. "anonymous" when nothing is configured (no implicit admin bypass).
@@ -61,12 +62,6 @@ pub fn check(predicate: &str, user: &str, resource: &str) -> bool {
 /// Note: `src/rebac.rs` is compiled standalone into `tests/shacl_validation_test.rs` via `#[path = "../src/rebac.rs"]`,
 /// so `src/rebac.rs` MUST NOT depend on `crate::config` (which is not included in `tests/shacl_validation_test.rs`).
 pub fn current_authenticated_principal() -> String {
-    if let Ok(v) = std::env::var("NEUROSTRATA_PRINCIPAL") {
-        let trimmed = v.trim();
-        if !trimmed.is_empty() {
-            return trimmed.to_string();
-        }
-    }
     let strict = std::env::var("NEUROSTRATA_STRICT_REBAC")
         .ok()
         .map(|v| {
@@ -75,7 +70,23 @@ pub fn current_authenticated_principal() -> String {
         })
         .unwrap_or(false);
     if strict {
+        // Never override strict mode silently: an operator who set both must
+        // learn which one won.
+        let overridden = std::env::var("NEUROSTRATA_PRINCIPAL")
+            .map(|v| !v.trim().is_empty())
+            .unwrap_or(false);
+        if overridden {
+            tracing::warn!(
+                "NEUROSTRATA_STRICT_REBAC is set: ignoring the NEUROSTRATA_PRINCIPAL override"
+            );
+        }
         return "anonymous".to_string();
+    }
+    if let Ok(v) = std::env::var("NEUROSTRATA_PRINCIPAL") {
+        let trimmed = v.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
     }
     if let Some(cfg_principal) = read_default_principal_from_config_json() {
         return cfg_principal;
@@ -129,10 +140,10 @@ pub fn extract_visible_to(metadata: &Value) -> Vec<String> {
                 .filter_map(|v| {
                     if let Some(s) = v.as_str() {
                         Some(s.to_string())
-                    } else if let Some(p) = v.get("principal").and_then(|p| p.as_str()) {
-                        Some(p.to_string())
                     } else {
-                        None
+                        v.get("principal")
+                            .and_then(|p| p.as_str())
+                            .map(|p| p.to_string())
                     }
                 })
                 .collect();
@@ -466,6 +477,14 @@ pub(crate) mod tests {
             std::env::remove_var(key);
             Self { key, prev }
         }
+        /// Change the value while keeping the original snapshot for `Drop`.
+        pub(crate) fn update(&mut self, val: &str) {
+            std::env::set_var(self.key, val);
+        }
+        /// Remove the key while keeping the original snapshot for `Drop`.
+        pub(crate) fn clear(&mut self) {
+            std::env::remove_var(self.key);
+        }
     }
     impl Drop for EnvGuard {
         fn drop(&mut self) {
@@ -523,13 +542,56 @@ pub(crate) mod tests {
         }
     }
 
+    // Called by the ENV_LOCK poison regression test in src/server.rs.
     #[test]
-    fn current_authenticated_principal_trims_and_ignores_empty() {
-        let _lock = ENV_LOCK.lock().unwrap();
+    pub(crate) fn current_authenticated_principal_trims_and_ignores_empty() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _home = HomeGuard::empty();
         let _p = EnvGuard::set("NEUROSTRATA_PRINCIPAL", "  alice  ");
         let _s = EnvGuard::unset("NEUROSTRATA_STRICT_REBAC");
         assert_eq!(current_authenticated_principal(), "alice");
+    }
+
+    /// #723 J-P1-5: a panicking env-mutating test must restore the variable
+    /// through its RAII guard and must not make later env tests panic on the
+    /// poisoned lock. Exercises the real lock and the converted site.
+    #[test]
+    fn a_panicking_env_test_restores_env_and_does_not_poison_other_tests() {
+        let key = "NEUROSTRATA_STRICT_REBAC";
+        let prev = {
+            let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            std::env::var(key).ok()
+        };
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let _restore = EnvGuard::set(key, "1");
+            panic!("simulated env test failure");
+        }));
+        assert!(panicked.is_err(), "the simulated test must panic");
+        assert_eq!(
+            std::env::var(key).ok(),
+            prev,
+            "a panicking env test must not leave the variable mutated"
+        );
+        assert!(
+            ENV_LOCK.is_poisoned(),
+            "the panic must have poisoned the lock so recovery is exercised"
+        );
+        // The real converted site and a fresh lock acquisition both recover.
+        strict_mode_overrides_the_env_principal();
+        current_authenticated_principal_trims_and_ignores_empty();
+        drop(ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner()));
+    }
+
+    /// #707 P2-3: strict mode is fail-closed and must not be overridable by the
+    /// principal env var -- an override to "admin" included.
+    #[test]
+    pub(crate) fn strict_mode_overrides_the_env_principal() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = HomeGuard::empty();
+        let _p = EnvGuard::set("NEUROSTRATA_PRINCIPAL", "admin");
+        let _s = EnvGuard::set("NEUROSTRATA_STRICT_REBAC", "1");
+        assert_eq!(current_authenticated_principal(), "anonymous");
     }
 
     // resolve_mcp_principal removed (dead in production; server::resolve_request_principal
@@ -538,9 +600,10 @@ pub(crate) mod tests {
     // (kept out of rebac.rs because integration-test shims compile this module without mod server).
 
     /// #683: when nothing is configured, the default is non-privileged.
+    // Called by the ENV_LOCK poison regression test in src/server.rs.
     #[test]
-    fn default_principal_without_config_or_env_is_not_admin() {
-        let _lock = ENV_LOCK.lock().unwrap();
+    pub(crate) fn default_principal_without_config_or_env_is_not_admin() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _home = HomeGuard::empty();
         let _p = EnvGuard::unset("NEUROSTRATA_PRINCIPAL");
         let _s = EnvGuard::unset("NEUROSTRATA_STRICT_REBAC");

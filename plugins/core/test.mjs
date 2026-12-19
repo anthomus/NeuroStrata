@@ -1,4 +1,4 @@
-import { describe, it, beforeEach, afterEach } from 'node:test'
+import { describe, it, beforeEach, afterEach, mock } from 'node:test'
 import assert from 'node:assert/strict'
 import http from 'node:http'
 import { createHash } from 'node:crypto'
@@ -21,7 +21,11 @@ import {
 import { tmpdir, homedir } from 'node:os'
 import { join, isAbsolute, relative, resolve, dirname, sep } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
-import { execFileSync as execFileSyncTop, spawn } from 'node:child_process'
+import {
+  execFileSync as execFileSyncTop,
+  spawn,
+  spawnSync
+} from 'node:child_process'
 
 // Windows cannot execute a .sh file directly (EFTYPE). Production hook
 // execution uses git's own shell, so resolve Git Bash through `git
@@ -160,6 +164,7 @@ import {
   isFileTouchTool,
   isMutatingTool,
   isSubagentTool,
+  isSubagentEvent,
   isCodeExecTool,
   adapterStatus,
   pendingRecallBlocks,
@@ -167,11 +172,17 @@ import {
   prefetchMemoriesForFiles,
   formatFileTouchRecallBlocks,
   pendingPrefetchCountForTesting,
+  pendingPrefetchCountForSessionForTesting,
+  pendingPrefetchRefusalCountForTesting,
+  pendingPrefetchLimitsForTesting,
+  seedOversizePendingPrefetchForTesting,
   extractFilePaths,
   cachedTaskInjection,
   cachedSubagentPromptByTask,
   PREFETCH_MAX_CHARS,
   sessionContextHandler,
+  persistInjectionMarks,
+  recordSessionParent,
   sessionOwnParent,
   readActiveTaskId,
   sessionCompactionHandler,
@@ -203,9 +214,6 @@ import {
   WORKING_SET_MAX_EVENT_IDS,
   WORKING_SET_MAX_INJECTION_KEYS,
   WORKING_SET_MAX_ACTIVE_SESSION_BYTES,
-  TOOL_GC_INLINE_THRESHOLD_BYTES,
-  TOOL_GC_HEAD_BYTES,
-  TOOL_GC_TAIL_BYTES,
   TOOL_GC_STUB_MAX_BYTES,
   STARTUP_CAPABILITY_TIMEOUT_MS,
   WORKING_SET_SUMMARY_MAX_BYTES,
@@ -217,8 +225,7 @@ import {
   advanceWorkingSetTurn,
   sweepWorkingSet,
   evaluateWorkingSetEviction,
-  dehydrateToolOutput,
-  dehydrateRepeatedReadOutput,
+  recordReadOutput,
   renderWorkingSetFrame,
   renderWorkingSetTier0Prefix,
   upsertWorkingSetFrame,
@@ -262,6 +269,7 @@ function createMockDaemonServer({
 } = {}) {
   const counters = {
     memoriesForFile: 0,
+    memoriesForFileLookups: 0,
     taskList: 0,
     guardValidate: 0,
     taskCandidates: 0,
@@ -318,6 +326,8 @@ function createMockDaemonServer({
               name === 'neurostrata_context_plan'
                 ? (args.files ?? [])
                 : [args.path].filter((p) => typeof p === 'string')
+            if (name === 'neurostrata_memories_for_file')
+              counters.memoriesForFileLookups++
             counters.memoriesForFile += paths.length
             counters.memoriesForFilePaths.push(...paths)
             const bodyFor = (path) => ({
@@ -1162,6 +1172,23 @@ describe('is*Tool predicates', () => {
     assert.equal(isSubagentTool('Task'), true)
     assert.equal(isSubagentTool('read'), false)
   })
+  it('isSubagentEvent reads every host signal, not one field (#670 P2-5)', () => {
+    for (const event of [
+      { agent_id: 'a' },
+      { agentId: 'a' },
+      { subagent: true },
+      { is_subagent: true },
+      { parent_tool_use_id: 'call-1' },
+      { parentToolUseId: 'call-1' },
+      { subagent_type: 'explore' },
+      { subagentType: 'explore' }
+    ])
+      assert.equal(isSubagentEvent(event), true, JSON.stringify(event))
+    assert.equal(isSubagentEvent({}), false)
+    assert.equal(isSubagentEvent(null), false)
+    // An agent type alone is what a main agent can carry too: not proof.
+    assert.equal(isSubagentEvent({ agent_type: 'general-purpose' }), false)
+  })
   it('isCodeExecTool execute true, write false', () => {
     assert.equal(isCodeExecTool('execute'), true)
     assert.equal(isCodeExecTool('write'), false)
@@ -1289,6 +1316,38 @@ describe('handleHookEvent / handleClaudeHookEvent alias', () => {
           '[NeuroStrata Governing Memories for src/foo.ts]'
         )
       )
+    } finally {
+      server.close()
+      resetModuleState()
+    }
+  })
+
+  it('PreToolUse file-touch prefetch canonicalizes child session to parent', async () => {
+    const { server, url, counters } = await createMockDaemonServer()
+    try {
+      resetClientForTesting()
+      const ctx = {
+        config: {
+          namespace: 'pref-ns',
+          endpoint: url,
+          bearerToken: 'tok',
+          strictMode: false,
+          requestTimeoutMs: 2000
+        },
+        tool: { hook: async () => {} },
+        hooks: {}
+      }
+      await initialize(ctx)
+      recordSessionParent('ses-child', 'ses-parent')
+      await handleHookEvent({
+        hook_event_name: 'PreToolUse',
+        tool_name: 'read',
+        tool_input: { file_path: 'src/foo.ts' },
+        session_id: 'ses-child'
+      })
+      const plan = counters.contextPlanArgs.at(-1)
+      assert.equal(plan.session_id, 'ses-parent')
+      assert.equal(plan.agent_id, 'ses-child')
     } finally {
       server.close()
       resetModuleState()
@@ -1728,7 +1787,7 @@ describe('file touch through context_plan', () => {
     return mock
   }
 
-  it('an older daemon still recalls the first file', async () => {
+  it('an older daemon falls back to recalling every requested file', async () => {
     const root = mkdtempSync(join(tmpdir(), 'ns-core-old-'))
     mkdirSync(join(root, '.NeuroStrata'))
     const { server, counters } = await touchDaemon({ oldPlanner: true }, root)
@@ -1740,10 +1799,17 @@ describe('file touch through context_plan', () => {
       )
       assert.deepEqual(
         recalls.map((r) => [r.path, r.snippets.length]),
-        [['src/foo.ts', 1]]
+        [
+          ['src/foo.ts', 1],
+          ['src/bar.ts', 1]
+        ]
       )
       assert.equal(counters.contextPlanArgs.length, 1)
-      assert.equal(counters.memoriesForFile, 3, '2 planned + 1 looked up')
+      assert.equal(
+        counters.memoriesForFile,
+        4,
+        '1 context_plan + 2 per-file fallback lookups'
+      )
     } finally {
       server.close()
       resetModuleState()
@@ -1841,6 +1907,245 @@ describe('file touch through context_plan', () => {
     }
   })
 
+  it('bounds the pending pool per session, never evicting another session', async () => {
+    const { server, counters } = await touchDaemon({ ledger: new Map() })
+    try {
+      // Each session's first touch leaves one pending entry. A global
+      // oldest-first eviction drops s-0's only entry once the 65th session
+      // inserts; a per-session bound has nothing to evict.
+      const recalls = []
+      for (let i = 0; i < 65; i++) {
+        const [recall] = await prefetchMemoriesForFiles(
+          'pref-ns',
+          [`src/session-${i}.ts`],
+          { sessionId: `s-${i}` }
+        )
+        recalls.push(recall)
+      }
+      assert.equal(
+        pendingPrefetchCountForTesting(),
+        65,
+        'every session keeps its own entry'
+      )
+      await restorePrefetchDelivery('pref-ns', [recalls[0]])
+      const back = counters.contextPlanArgs.at(-1)
+      assert.equal(back.session_id, 's-0')
+      assert.deepEqual(
+        back.forget_request,
+        [recalls[0].request],
+        'another session must not evict the oldest session entry'
+      )
+    } finally {
+      for (let i = 0; i < 65; i++) incrementSessionEpoch(`s-${i}`)
+      server.close()
+      resetModuleState()
+    }
+  })
+
+  it('bounds the pending pool across sessions without emptying any session', async () => {
+    // No ledger: the mock would dedup the same delivery_key within a session
+    // and never produce the entries needed to cross the aggregate cap.
+    const { server, counters } = await touchDaemon()
+    const { perSession, total } = pendingPrefetchLimitsForTesting()
+    const sessionCount = Math.ceil(total / perSession) + 1
+    const sessions = Array.from(
+      { length: sessionCount },
+      (_, i) => `flood-${i}`
+    )
+    try {
+      // Enough sessions at the per-session cap to cross the aggregate cap:
+      // the global bound must shed entries without draining a whole session.
+      const lastRecalls = []
+      for (const sid of sessions) {
+        let recall
+        for (let i = 0; i < perSession + 1; i++) {
+          ;[recall] = await prefetchMemoriesForFiles(
+            'pref-ns',
+            [`src/${sid}-${i}.ts`],
+            { sessionId: sid }
+          )
+        }
+        lastRecalls.push([sid, recall])
+      }
+      assert.equal(
+        pendingPrefetchCountForTesting(),
+        total,
+        `aggregate bound is ${total} across all sessions`
+      )
+      // Each session keeps its most recent undelivered recall: eviction
+      // takes from the largest holder, so a flood cannot steal another
+      // session's only/most-recent recall.
+      for (const [sid, recall] of lastRecalls) {
+        await restorePrefetchDelivery('pref-ns', [recall])
+        const back = counters.contextPlanArgs.at(-1)
+        assert.equal(back.session_id, sid, `lost give-back for ${sid}`)
+        assert.deepEqual(back.forget_request, [recall.request])
+      }
+    } finally {
+      for (const sid of sessions) incrementSessionEpoch(sid)
+      server.close()
+      resetModuleState()
+    }
+  })
+
+  it('keeps a quiet session single recall when a flood hits the aggregate cap', async () => {
+    const { server, counters } = await touchDaemon()
+    const { perSession, total } = pendingPrefetchLimitsForTesting()
+    const floodSessions = Math.ceil(total / perSession)
+    try {
+      // Quiet session records one recall first; then other sessions flood the
+      // aggregate cap. Eviction must take from the largest holder and never a
+      // session's last entry, so the quiet session's only recall survives.
+      const [quietRecall] = await prefetchMemoriesForFiles(
+        'pref-ns',
+        ['src/quiet.ts'],
+        { sessionId: 'quiet' }
+      )
+      assert.ok(quietRecall)
+      for (let s = 0; s < floodSessions; s++) {
+        for (let i = 0; i < perSession; i++) {
+          await prefetchMemoriesForFiles('pref-ns', [`src/f-${s}-${i}.ts`], {
+            sessionId: `flood-${s}`
+          })
+        }
+      }
+      assert.equal(
+        pendingPrefetchCountForTesting(),
+        total,
+        `aggregate bound is ${total} across all sessions`
+      )
+      await restorePrefetchDelivery('pref-ns', [quietRecall])
+      const back = counters.contextPlanArgs.at(-1)
+      assert.equal(back.session_id, 'quiet')
+      assert.deepEqual(
+        back.forget_request,
+        [quietRecall.request],
+        'quiet session single recall must survive flood eviction'
+      )
+    } finally {
+      incrementSessionEpoch('quiet')
+      for (let s = 0; s < 8; s++) incrementSessionEpoch(`flood-${s}`)
+      server.close()
+      resetModuleState()
+    }
+  })
+
+  it('refuses an incoming insert when every session holds only its last entry', async () => {
+    const { server, counters } = await touchDaemon()
+    const { total } = pendingPrefetchLimitsForTesting()
+    const sessions = Array.from({ length: total + 1 }, (_, i) => `solo-${i}`)
+    try {
+      const recalls = []
+      for (const sid of sessions) {
+        const [recall] = await prefetchMemoriesForFiles(
+          'pref-ns',
+          [`src/${sid}.ts`],
+          { sessionId: sid }
+        )
+        recalls.push([sid, recall])
+      }
+      assert.equal(
+        pendingPrefetchCountForTesting(),
+        total,
+        'aggregate bound holds without evicting any last entry'
+      )
+      assert.equal(
+        pendingPrefetchRefusalCountForTesting(),
+        1,
+        'the refused insert is counted, not silently dropped'
+      )
+      // Exact survivor identity: first `total` singletons remain; incoming
+      // one is refused.
+      const restoredSessions = new Set()
+      for (const [sid, recall] of recalls) {
+        const before = counters.contextPlanArgs.length
+        await restorePrefetchDelivery('pref-ns', [recall])
+        const after = counters.contextPlanArgs.length
+        if (after > before) {
+          const back = counters.contextPlanArgs.at(-1)
+          assert.equal(
+            back.session_id,
+            sid,
+            `wrong session restored for ${sid}`
+          )
+          assert.deepEqual(back.forget_request, [recall.request])
+          restoredSessions.add(sid)
+        }
+      }
+      const expectedSurvivors = new Set(sessions.slice(0, total))
+      assert.deepEqual(
+        [...restoredSessions].sort(),
+        [...expectedSurvivors].sort(),
+        'exact survivor identity must be the first singleton sessions'
+      )
+      assert.equal(
+        restoredSessions.has(`solo-${total}`),
+        false,
+        'the refused session must never deliver'
+      )
+      // Pop semantics: all survivors consumed; refused entry was never stored.
+      assert.equal(pendingPrefetchCountForTesting(), 0, 'all survivors popped')
+      const before = counters.contextPlanArgs.length
+      await restorePrefetchDelivery('pref-ns', [recalls.at(-1)[1]])
+      assert.equal(
+        counters.contextPlanArgs.length,
+        before,
+        'refused incoming singleton must not deliver on restore (pop)'
+      )
+      // Count/peek semantics: still absent after failed restore attempt.
+      assert.equal(
+        pendingPrefetchCountForTesting(),
+        0,
+        'refused singleton remains absent'
+      )
+    } finally {
+      for (const sid of sessions) incrementSessionEpoch(sid)
+      server.close()
+      resetModuleState()
+    }
+  })
+
+  it('keeps a real __default__ session out of the sessionless reset bucket', async () => {
+    const { server } = await touchDaemon()
+    try {
+      await prefetchMemoriesForFiles('pref-ns', ['src/default-session.ts'], {
+        sessionId: '__default__'
+      })
+      assert.equal(pendingPrefetchCountForSessionForTesting('__default__'), 1)
+      incrementSessionEpoch(undefined)
+      assert.equal(
+        pendingPrefetchCountForSessionForTesting('__default__'),
+        1,
+        'a sessionless reset must not clear a real __default__ session'
+      )
+    } finally {
+      incrementSessionEpoch('__default__')
+      server.close()
+      resetModuleState()
+    }
+  })
+
+  it('restores the per-session bound from an oversize prestate in one insert', async () => {
+    const { server } = await touchDaemon()
+    const { perSession } = pendingPrefetchLimitsForTesting()
+    try {
+      seedOversizePendingPrefetchForTesting('oversize', perSession + 5)
+      await prefetchMemoriesForFiles('pref-ns', ['src/oversize.ts'], {
+        sessionId: 'oversize'
+      })
+      assert.equal(
+        pendingPrefetchCountForSessionForTesting('oversize'),
+        perSession,
+        'an oversize prestate must be corrected to the bound, not by one'
+      )
+      assert.ok(pendingPrefetchCountForTesting() <= perSession)
+    } finally {
+      incrementSessionEpoch('oversize')
+      server.close()
+      resetModuleState()
+    }
+  })
+
   it('sends every touched file in one file_touch call, in the session', async () => {
     const { server, counters } = await touchDaemon()
     try {
@@ -1881,7 +2186,7 @@ describe('file touch through context_plan', () => {
     }
   })
 
-  it('an older daemon looks up the first file with the whole budget', async () => {
+  it('an older daemon looks up every requested file with the whole budget', async () => {
     const budgets = []
     const roots = []
     const server = http.createServer((req, res) => {
@@ -1926,19 +2231,62 @@ describe('file touch through context_plan', () => {
         tool: { hook: async () => {} },
         hooks: {}
       })
-      const files = Array.from({ length: 8 }, (_, i) => `src/f${i}.ts`)
+      const files = Array.from({ length: 6 }, (_, i) => `src/f${i}.ts`)
       const recalls = await prefetchMemoriesForFiles('pref-ns', files, {
         projectRoot: '/work/tree-b'
       })
-      assert.deepEqual(budgets, [PREFETCH_MAX_CHARS])
-      assert.deepEqual(roots, ['/work/tree-b'], 'names the caller worktree')
+      assert.deepEqual(budgets, Array(6).fill(PREFETCH_MAX_CHARS))
+      assert.deepEqual(
+        roots,
+        Array(6).fill('/work/tree-b'),
+        'names the caller worktree'
+      )
       assert.deepEqual(
         recalls.map((r) => r.path),
-        ['src/f0.ts']
+        files
       )
     } finally {
       server.close()
       resetModuleState()
+    }
+  })
+
+  it('an older daemon looks up at most 6 files and names the rest', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'ns-core-cap-'))
+    mkdirSync(join(root, '.NeuroStrata'))
+    const { server, counters } = await touchDaemon({ oldPlanner: true }, root)
+    try {
+      // The daemon's file-touch cap (FILE_TOUCH_MAX_FILES).
+      const fallbackCap = 6
+      const files = Array.from({ length: 8 }, (_, i) => `src/f${i}.ts`)
+      const recalls = await prefetchMemoriesForFiles('pref-ns', files, {
+        sessionId: 's-old'
+      })
+      assert.equal(
+        counters.memoriesForFileLookups,
+        fallbackCap,
+        'the fallback keeps the daemon file-touch cap'
+      )
+      assert.deepEqual(
+        counters.memoriesForFilePaths.slice(files.length),
+        files.slice(0, fallbackCap)
+      )
+      // Every requested file is still shown; the ones past the cap are
+      // named rather than silently dropped.
+      assert.deepEqual(
+        recalls.map((r) => r.path),
+        files
+      )
+      assert.deepEqual(
+        recalls.slice(0, fallbackCap).map((r) => r.snippets.length),
+        Array(fallbackCap).fill(1)
+      )
+      assert.ok(recalls[6].snippets[0].includes('Not looked up for src/f6.ts'))
+      assert.ok(recalls[7].snippets[0].includes('Not looked up for src/f7.ts'))
+    } finally {
+      server.close()
+      resetModuleState()
+      rmSync(root, { recursive: true, force: true })
     }
   })
 
@@ -1948,7 +2296,7 @@ describe('file touch through context_plan', () => {
       const touch = () =>
         prefetchMemoriesForFiles('pref-ns', ['src/foo.ts'], { sessionId: 's1' })
       const [first] = await touch()
-      confirmPrefetchDelivery('pref-ns', [first])
+      await confirmPrefetchDelivery('pref-ns', [first])
       for (let i = 0; i < 20; i++) await touch()
       // The one-file wrapper (Hermes, OpenClaw) confirms what it returns.
       const shown = await prefetchMemoriesForFile('pref-ns', 'src/foo.ts', {
@@ -2081,7 +2429,7 @@ describe('file touch through context_plan', () => {
         sessionId: 's1'
       })
       assert.equal(counters.contextPlanArgs[0].pending, undefined)
-      confirmPrefetchDelivery('pref-ns', [read])
+      await confirmPrefetchDelivery('pref-ns', [read])
       const [again] = await prefetchMemoriesForFiles(
         'pref-ns',
         ['src/foo.ts'],
@@ -2101,14 +2449,38 @@ describe('file touch through context_plan', () => {
         { sessionId: 's2' }
       )
       assert.ok(concurrent.snippets.length > 0, 'the read still gets the rule')
-      confirmPrefetchDelivery('pref-ns', [concurrent])
-      // The edit is allowed: settled with the next touch, then held.
-      confirmPrefetchDelivery('pref-ns', [edit])
+      await confirmPrefetchDelivery('pref-ns', [concurrent])
+      // The edit is allowed: settled immediately on daemon (V9), then held.
+      const beforeSettle = counters.contextPlanArgs.length
+      await confirmPrefetchDelivery('pref-ns', [edit])
+      const settleCall = counters.contextPlanArgs[beforeSettle]
+      assert.deepEqual(settleCall.settled, [edit.request])
+      assert.deepEqual(settleCall.files, [])
       const [next] = await prefetchMemoriesForFiles('pref-ns', ['src/foo.ts'], {
         sessionId: 's2'
       })
-      assert.deepEqual(counters.contextPlanArgs.at(-1).settled, [edit.request])
       assert.deepEqual(next.snippets, [])
+    } finally {
+      server.close()
+      resetModuleState()
+    }
+  })
+
+  it('settles a confirmed pending touch immediately via daemon (V9)', async () => {
+    const { server, counters } = await touchDaemon({ ledger: new Map() })
+    try {
+      const [edit] = await prefetchMemoriesForFiles('pref-ns', ['src/foo.ts'], {
+        sessionId: 's1',
+        pending: true
+      })
+      const before = counters.contextPlanArgs.length
+      await confirmPrefetchDelivery('pref-ns', [edit])
+      const settle = counters.contextPlanArgs[before]
+      assert.ok(settle, 'settle call sent')
+      assert.deepEqual(settle.files, [])
+      assert.equal(settle.session_id, 's1')
+      assert.deepEqual(settle.settled, [edit.request])
+      assert.equal(counters.contextPlanArgs.length, before + 1)
     } finally {
       server.close()
       resetModuleState()
@@ -2510,6 +2882,269 @@ describe('extractFilePaths', () => {
     ].join('\n')
     assert.deepEqual(extractFilePaths({ diff }), ['src/a.rs'])
   })
+  it('pairs diff headers: a `+++ b/` content line is not a file (#666 V18)', () => {
+    const diff = [
+      'diff --git a/src/real.ts b/src/real.ts',
+      '--- a/src/real.ts',
+      '+++ b/src/real.ts',
+      '@@ -1 +1 @@',
+      '+ok',
+      '+++ b/evil.ts',
+      'diff --git a/src/gone.ts b/src/gone.ts',
+      '--- a/src/gone.ts',
+      '+++ /dev/null',
+      '@@ -1 +1 @@',
+      '-bye',
+      'diff --git a/src/new.ts b/src/new.ts',
+      '--- /dev/null',
+      '+++ b/src/new.ts',
+      '@@ -0,0 +1 @@',
+      '+hi'
+    ].join('\n')
+    assert.deepEqual(extractFilePaths({ diff }), [
+      'src/real.ts',
+      'src/gone.ts',
+      'src/new.ts'
+    ])
+  })
+  it('does not mint files from paired ---/+++ content decoys without patch structure', () => {
+    const diff = [
+      'some log output:',
+      '--- a/evil.ts',
+      '+++ b/evil.ts',
+      'not a real hunk follows',
+      '--- /dev/null',
+      '+++ b/also-evil.ts',
+      'still not a diff'
+    ].join('\n')
+    assert.deepEqual(extractFilePaths({ diff }), [])
+  })
+  it('rejects decoy ---/+++ pair followed by non-hunk @@ line', () => {
+    const diff = [
+      '--- a/evil.ts',
+      '+++ b/evil.ts',
+      '@@ this is not a real hunk header @@',
+      '+looks like content'
+    ].join('\n')
+    assert.deepEqual(extractFilePaths({ diff }), [])
+  })
+  it('rejects decoy ---/+++ pair preceded by prose starting with index', () => {
+    const diff = [
+      'index of files in this release:',
+      '--- a/evil.ts',
+      '+++ b/evil.ts',
+      'plain text follows'
+    ].join('\n')
+    assert.deepEqual(extractFilePaths({ diff }), [])
+  })
+  it('rejects *** marker lines in plain text without Begin Patch envelope', () => {
+    const text = [
+      'notes:',
+      '*** Update File: plugins/core/index.ts',
+      '*** Add File: plugins/core/evil.ts',
+      '*** Move to: plugins/core/moved.ts'
+    ].join('\n')
+    assert.deepEqual(extractFilePaths({ patchText: text }), [])
+  })
+  it('rejects decoy pair anchored by invalid index line shapes', () => {
+    for (const prev of [
+      'index abcdef1..abcdef2 trailing prose here',
+      'index a..b 100644',
+      'index 1..2'
+    ]) {
+      const diff = [prev, '--- a/evil.ts', '+++ b/evil.ts', '+x'].join('\n')
+      assert.deepEqual(extractFilePaths({ diff }), [], prev)
+    }
+  })
+  it('rejects decoy pair anchored by bare diff metadata prefixes', () => {
+    for (const prev of [
+      'diff --git',
+      'diff --git foo',
+      'old mode',
+      'copy to '
+    ]) {
+      const diff = [prev, '--- a/evil.ts', '+++ b/evil.ts', '+x'].join('\n')
+      assert.deepEqual(extractFilePaths({ diff }), [], prev)
+    }
+  })
+  it('rejects pathological diff --git anchor in linear time (CodeQL #136)', () => {
+    const evil = 'diff --git a/a a/' + ' a/'.repeat(2000)
+    const diff = [evil, '--- a/evil.ts', '+++ b/evil.ts', '+x'].join('\n')
+    const t0 = Date.now()
+    assert.deepEqual(extractFilePaths({ diff }), [])
+    assert.ok(
+      Date.now() - t0 < 500,
+      'pathological diff --git must be rejected quickly'
+    )
+  })
+  it('rejects decoy pair with invalid hunk headers', () => {
+    for (const hunk of [
+      '@@@ -1,1 +1,1 @@@',
+      '@@ -1 +1 @@trailing-junk',
+      '@@ -1 +1',
+      '@@ junk @@'
+    ]) {
+      const diff = ['--- a/evil.ts', '+++ b/evil.ts', hunk, '+x'].join('\n')
+      assert.deepEqual(extractFilePaths({ diff }), [], hunk)
+    }
+  })
+  it('requires real Begin/End envelope pair (no suffix, no unpaired begin)', () => {
+    const suffixBegin = [
+      '*** Begin Patch please',
+      '*** Update File: a/evil.ts',
+      '*** End Patch'
+    ].join('\n')
+    assert.deepEqual(extractFilePaths({ patchText: suffixBegin }), [])
+    const noEnd = ['*** Begin Patch', '*** Update File: a/evil.ts'].join('\n')
+    assert.deepEqual(extractFilePaths({ patchText: noEnd }), [])
+  })
+  it('accepts raw multi-file Codex fragment without envelope (N2 recall)', () => {
+    const frag = [
+      '*** Update File: src/a.ts',
+      '@@ -1 +1 @@',
+      '-a',
+      '+b',
+      '*** Add File: src/b.ts',
+      '+hello'
+    ].join('\n')
+    assert.deepEqual(extractFilePaths({ patchText: frag }), [
+      'src/a.ts',
+      'src/b.ts'
+    ])
+  })
+  it('rejects single marker line with no patch structure (N2 prose mint)', () => {
+    const text = '*** Update File: plugins/core/index.ts'
+    assert.deepEqual(extractFilePaths({ patchText: text }), [])
+  })
+  it('rejects two marker lines without patch structure (raw fragment)', () => {
+    const text = ['*** Update File: src/a.ts', '*** Add File: src/b.ts'].join(
+      '\n'
+    )
+    assert.deepEqual(extractFilePaths({ patchText: text }), [])
+  })
+  it('rejects marker plus bullet line as raw fragment', () => {
+    const text = ['*** Update File: src/a.ts', '- bullet point'].join('\n')
+    assert.deepEqual(extractFilePaths({ patchText: text }), [])
+  })
+  it('rejects marker plus junk @@ line as raw fragment', () => {
+    const text = ['*** Update File: src/a.ts', '@@ not a hunk @@'].join('\n')
+    assert.deepEqual(extractFilePaths({ patchText: text }), [])
+  })
+  it('rejects marker plus loose diff --git line as raw fragment', () => {
+    const text = ['*** Update File: src/a.ts', 'diff --git foo bar'].join('\n')
+    assert.deepEqual(extractFilePaths({ patchText: text }), [])
+  })
+  it('rejects marker plus stray End Patch without Begin', () => {
+    const text = ['*** Update File: src/a.ts', '*** End Patch'].join('\n')
+    assert.deepEqual(extractFilePaths({ patchText: text }), [])
+  })
+  it('does not re-enter on a second unterminated Begin envelope', () => {
+    const text = [
+      '*** Begin Patch',
+      '*** Update File: src/a.ts',
+      '*** End Patch',
+      '*** Begin Patch',
+      '*** Update File: src/b.ts'
+    ].join('\n')
+    assert.deepEqual(extractFilePaths({ patchText: text }), ['src/a.ts'])
+  })
+  it('rejects ---/+++ pair anchored only by a lone Begin', () => {
+    const text = [
+      '*** Begin Patch',
+      '--- a/evil.ts',
+      '+++ b/evil.ts',
+      '+x'
+    ].join('\n')
+    assert.deepEqual(extractFilePaths({ patchText: text }), [])
+  })
+  it('positive controls: real git header/mode/similarity/rename anchors', () => {
+    const anchors = [
+      ['diff --git a/src/g.ts b/src/g.ts', 'src/g.ts'],
+      ['old mode 100644', 'src/m.ts'],
+      ['similarity index 90%', 'src/s.ts'],
+      ['rename from src/r.ts', 'src/r.ts']
+    ]
+    for (const [anchor, path] of anchors) {
+      const diff = [anchor, `--- a/${path}`, `+++ b/${path}`, '+x'].join('\n')
+      assert.deepEqual(extractFilePaths({ diff }), [path], anchor)
+    }
+  })
+  it('positive controls: valid hunk/index/envelope anchor real paths', () => {
+    const hunk = [
+      '--- a/src/x.ts',
+      '+++ b/src/x.ts',
+      '@@ -1,1 +1,1 @@',
+      '-a',
+      '+b'
+    ].join('\n')
+    assert.deepEqual(extractFilePaths({ diff: hunk }), ['src/x.ts'])
+    const idx = [
+      'index abcdef1..abcdef2 100644',
+      '--- a/src/y.ts',
+      '+++ b/src/y.ts',
+      '+x'
+    ].join('\n')
+    assert.deepEqual(extractFilePaths({ diff: idx }), ['src/y.ts'])
+    const env = [
+      '*** Begin Patch',
+      '*** Update File: src/z.ts',
+      '*** End Patch'
+    ].join('\n')
+    assert.deepEqual(extractFilePaths({ patchText: env }), ['src/z.ts'])
+  })
+  it('strips git header timestamps and prefixes from diff paths', () => {
+    const diff = [
+      '--- a/src/x.ts\t2026-01-01 00:00:00.000000000 +0000',
+      '+++ b/src/x.ts\t2026-01-01 00:00:00.000000000 +0000',
+      '@@ -1 +1 @@',
+      '-a',
+      '+b'
+    ].join('\n')
+    assert.deepEqual(extractFilePaths({ diff }), ['src/x.ts'])
+  })
+  it('keeps a/ and b/ on literal patch-marker paths', () => {
+    // `*** Update File:` names a real path: a file may be `a/src/x.ts`.
+    for (const prefix of ['a/', 'b/']) {
+      assert.deepEqual(
+        extractFilePaths({
+          command: patch([`*** Update File: ${prefix}src/x.ts`])
+        }),
+        [`${prefix}src/x.ts`]
+      )
+      assert.deepEqual(
+        extractFilePaths({
+          command: patch([`*** Add File: ${prefix}src/y.ts`])
+        }),
+        [`${prefix}src/y.ts`]
+      )
+    }
+    assert.deepEqual(
+      extractFilePaths({
+        command: patch([
+          '*** Update File: a/src/from.ts\n*** Move to: b/src/to.ts'
+        ])
+      }),
+      ['a/src/from.ts', 'b/src/to.ts']
+    )
+  })
+  it('parses adversarial padding in linear time (ReDoS regression)', () => {
+    const n = 200_000
+    for (const text of [
+      '\t'.repeat(n),
+      `*** Move to:${' '.repeat(n)}`,
+      `--- ${' '.repeat(n)}`,
+      `+++ ${' '.repeat(n)}`,
+      `*** Update${' '.repeat(n)}File:`
+    ]) {
+      const started = Date.now()
+      const found = extractFilePaths({ diff: text })
+      const elapsed = Date.now() - started
+      assert.deepEqual(found, [], JSON.stringify(text.slice(0, 14)))
+      assert.ok(elapsed < 2_000, `${text.slice(0, 14)} took ${elapsed}ms`)
+    }
+    const padded = `--- ${' '.repeat(n)}src/a.ts\n+++ ${' '.repeat(n)}src/a.ts\n@@ -1 +1 @@`
+    assert.deepEqual(extractFilePaths({ diff: padded }), ['src/a.ts'])
+  })
   it('prefers a named path over patch text, and finds nothing in a shell command', () => {
     assert.deepEqual(
       extractFilePaths({
@@ -2743,6 +3378,70 @@ describe('OpenCode handlers join a relative tool path onto the ctx folder', () =
       await h['execute.before']({ tool: 'read', input: { path: 'lib.rs' } })
       await h['execute.after'](afterRead('lib.rs'))
       assert.equal(counters.contextPlanArgs.length, 1)
+    } finally {
+      server.close()
+      rmSync(root, { recursive: true, force: true })
+      resetModuleState()
+    }
+  })
+
+  it('sends the canonical session and the subagent as agent_id (before/after paths)', async () => {
+    const { server, url, counters } = await createMockDaemonServer()
+    const root = mkdtempSync(join(tmpdir(), 'ns-oc-agent-'))
+    try {
+      const h = await startOpenCode(url, root, { v2: true })
+      // An OpenCode subagent runs as a child session: the daemon reads the
+      // pair (top-level session + subagent) from one file-touch call.
+      recordSessionParent('ses-child', 'ses-parent')
+      await h['execute.before']({
+        tool: 'read',
+        input: { path: 'lib.rs' },
+        sessionID: 'ses-child'
+      })
+      const before = counters.contextPlanArgs.at(-1)
+      assert.equal(before.session_id, 'ses-parent')
+      assert.equal(before.agent_id, 'ses-child')
+      // The after hook canonicalizes the session the same way.
+      recordSessionParent('ses-child2', 'ses-parent2')
+      await h['execute.after']({
+        ...afterRead('other.rs'),
+        sessionID: 'ses-child2'
+      })
+      const after = counters.contextPlanArgs.at(-1)
+      assert.equal(after.session_id, 'ses-parent2')
+      assert.equal(after.agent_id, 'ses-child2')
+    } finally {
+      server.close()
+      rmSync(root, { recursive: true, force: true })
+      resetModuleState()
+    }
+  })
+
+  it('awaits the settle before the before-handler returns', async () => {
+    const { server, url, counters } = await createMockDaemonServer()
+    const root = mkdtempSync(join(tmpdir(), 'ns-oc-settle-'))
+    try {
+      const h = await startOpenCode(url, root, { v2: true, strict: true })
+      const out = await h['execute.before']({
+        tool: 'write',
+        input: { path: 'lib.rs', content: 'x' },
+        sessionID: 'ses-settle'
+      })
+      const settle = counters.contextPlanArgs.find(
+        (args) => Array.isArray(args.settled) && args.settled.length > 0
+      )
+      assert.ok(
+        settle,
+        'the settle call must reach the daemon before the handler returns'
+      )
+      assert.deepEqual(settle.files, [])
+      assert.equal(settle.session_id, 'ses-settle')
+      assert.equal(
+        counters.contextPlanArgs.indexOf(settle),
+        counters.contextPlanArgs.length - 1,
+        'settle is the last daemon call of the touch'
+      )
+      assert.ok(out?.additionalContext, 'the recall block is still returned')
     } finally {
       server.close()
       rmSync(root, { recursive: true, force: true })
@@ -5615,7 +6314,7 @@ describe('round-8: Codex apply_patch extraction, decoded ledger matching, and ba
           }
         }
       })
-      const patch = '*** Update File: src/codex.rs\n@@\n-a\n+b\n'
+      const patch = '*** Update File: src/codex.rs\n@@ -1 +1 @@\n-a\n+b\n'
       const result = await beforeExecFn({ tool: 'apply_patch', input: patch })
       assert.ok(
         counters.memoriesForFile >= 1,
@@ -5655,7 +6354,7 @@ describe('round-8: Codex apply_patch extraction, decoded ledger matching, and ba
       const result = await handleHookEvent({
         hook_event_name: 'PreToolUse',
         tool_name: 'apply_patch',
-        input: '*** Add File: src/new.rs\n+hello\n'
+        input: '*** Add File: src/new.rs\n@@ -0,0 +1 @@\n+hello\n'
       })
       assert.ok(
         counters.memoriesForFile >= 1,
@@ -5692,7 +6391,7 @@ describe('round-8: Codex apply_patch extraction, decoded ledger matching, and ba
         tool: { hook: async () => {} },
         hooks: {}
       })
-      const patch = '*** Update File: src/codex.rs\n@@\n-a\n+b\n'
+      const patch = '*** Update File: src/codex.rs\n@@ -1 +1 @@\n-a\n+b\n'
       await handleHookEvent({
         hook_event_name: 'PreToolUse',
         tool_name: 'apply_patch',
@@ -5771,7 +6470,7 @@ describe('round-8: Codex apply_patch extraction, decoded ledger matching, and ba
           }
         }
       })
-      const patch = '*** Update File: src/codex.rs\n@@\n-a\n+b\n'
+      const patch = '*** Update File: src/codex.rs\n@@ -1 +1 @@\n-a\n+b\n'
       await beforeExecFn({ tool: 'apply_patch', input: patch })
       assert.equal(counters.guardValidate, 1)
       const payload = counters.guardArgs[0].payload
@@ -6423,6 +7122,7 @@ export function resolveHookProjectDir(harness, event) {
 }
 export const readHarnessConfig = () => ({});
 export const usableNamespace = () => undefined;
+export function isSubagentEvent() { return false; }
 export async function initialize() {}
 export async function onTurnEnd() {}
 export async function handleHookEvent() {
@@ -6608,11 +7308,12 @@ export async function runWorkingSetContextCycle() { return { changed: false } }
 export async function runWorkingSetPromptCycle() { return { changed: false } }
 export async function runWorkingSetToolCycle(args) {
   appendFileSync(process.env.NS_CAPTURE, JSON.stringify(args) + '\\n')
-  return { replacementText: null, changed: false }
+  return { changed: false }
 }
 export function resolveHookProjectDir(_harness, event) { return event.cwd ?? process.cwd() }
 export function readHarnessConfig() { return {} }
 export function usableNamespace() { return undefined }
+export function isSubagentEvent() { return false }
 export async function initialize() {}
 export async function onTurnEnd() {}
 export default {}
@@ -6670,7 +7371,9 @@ export default {}
 
       // J-22: all-empty text parts are not successful text output either.
       rmSync(capture, { force: true })
-      await runPost({ tool_response: { content: [{ type: 'text', text: '' }] } })
+      await runPost({
+        tool_response: { content: [{ type: 'text', text: '' }] }
+      })
       ;[call] = calls()
       assert.equal(call.rawText, null)
       assert.equal(call.outputIsText, false)
@@ -6825,6 +7528,32 @@ describe('Task 1.1: sessionContextHandler / sessionCompactionHandler epoch behav
     } finally {
       rmSync(tmpDir, { recursive: true, force: true })
       resetClientForTesting()
+    }
+  })
+})
+
+describe('sessionContextHandler golden mark', () => {
+  it('records the Golden Rule mark for a non-V2 context event (#670 P2-6)', async () => {
+    const root = canonicalTempDir('ns-core-ctx-mark-')
+    try {
+      const scope = wsScope(root)
+      const path = wsParent(root, wsState(scope))
+      const config = {
+        projectRoot: root,
+        namespace: 'NeuroStrata',
+        intentDetection: { enabled: true, injectReminder: true }
+      }
+      const ev = { sessionID: scope.sessionId }
+      await sessionContextHandler(ev, config)
+      assert.match(ev.additionalContext, /always claim first/)
+      const saved = JSON.parse(readFileSync(path, 'utf8')).working_set
+      assert.match(saved.golden_injected_fingerprint, /^[0-9a-f]{64}$/)
+      assert.notEqual(saved.golden_injected_fingerprint, '0'.repeat(64))
+      const mod = await import('./dist/index.js')
+      const next = await mod.workingSetInjection(scope, { changed: true })
+      assert.ok(!next.includes('always claim first'))
+    } finally {
+      rmSync(root, { recursive: true, force: true })
     }
   })
 })
@@ -7507,6 +8236,45 @@ describe('resolveActiveTaskFromDaemon session/worktree scoping', () => {
         res.taskId,
         'same-session',
         'session specificity outranks worktree specificity'
+      )
+    })
+  })
+
+  it('matches redacted session rows via opaque session_token (no raw session_id leak)', async () => {
+    const { createHash } = await import('node:crypto')
+    const tokenFor = (sid) =>
+      `sid:${createHash('sha256').update(`neurostrata:session:v1:${sid}`).digest('hex').slice(0, 16)}`
+    const tasks = [
+      {
+        id: 'foreign-same-worktree',
+        session_id: null,
+        session_token: tokenFor('ses-other'),
+        worktree: root,
+        status: 'in_progress',
+        subagent_prompt_injection: 'FOREIGN'
+      },
+      {
+        id: 'mine-redacted',
+        session_id: null,
+        session_token: tokenFor('ses-mine'),
+        worktree: '/tmp/other-wt',
+        status: 'in_progress',
+        subagent_prompt_injection: 'MINE'
+      }
+    ]
+    await withDaemon(tasks, async () => {
+      await seedSession('ses-mine')
+      const res = await resolveActiveTaskFromDaemon('scope-ns')
+      assert.equal(
+        res.taskId,
+        'mine-redacted',
+        'opaque session_token must preserve session-aware selection'
+      )
+      assert.equal(res.promptInjection, 'MINE')
+      assert.equal(
+        getTrackingState().activeSessionId,
+        'ses-mine',
+        'raw active session id must not be replaced by token'
       )
     })
   })
@@ -8780,16 +9548,10 @@ describe('working-set GC decision and strict state', () => {
         WORKING_SET_MAX_EVENT_IDS,
         WORKING_SET_MAX_INJECTION_KEYS,
         WORKING_SET_MAX_ACTIVE_SESSION_BYTES,
-        TOOL_GC_INLINE_THRESHOLD_BYTES,
-        TOOL_GC_HEAD_BYTES,
-        TOOL_GC_TAIL_BYTES,
         TOOL_GC_STUB_MAX_BYTES,
         WORKING_SET_SUMMARY_MAX_BYTES
       ],
-      [
-        4096, 3, 192, 32, 64, 128, 128, 128, 128, 128, 1048576, 3072, 512, 512,
-        512, 512
-      ]
+      [4096, 3, 192, 32, 64, 128, 128, 128, 128, 128, 1048576, 512, 512]
     )
   })
 
@@ -8866,6 +9628,132 @@ describe('working-set GC decision and strict state', () => {
       const trailingScope = wsScope(`${root}/`)
       assert.equal(trailingScope.projectId, scope.projectId)
       assert.equal((await loadWorkingSet(trailingScope)).turn_seq, 2)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('persistWorkingSet leaves a working set from another identity untouched', async () => {
+    const root = canonicalTempDir('ns-core-ws-persist-foreign-')
+    try {
+      const scope = wsScope(root)
+      const path = wsParent(
+        root,
+        wsState(scope, {
+          namespace: 'Other',
+          roots: [wsNode('rule:abc', 'golden_rule')]
+        })
+      )
+      const before = readFileSync(path, 'utf8')
+      const warnings = []
+      const original = console.error
+      console.error = (...args) => warnings.push(args.join(' '))
+      try {
+        await persistWorkingSet(scope, { ...wsState(scope), turn_seq: 5 })
+      } finally {
+        console.error = original
+      }
+      assert.equal(readFileSync(path, 'utf8'), before)
+      assert.ok(
+        warnings.some((line) =>
+          line.includes('another project, namespace or session')
+        ),
+        `expected an identity warning, got ${JSON.stringify(warnings)}`
+      )
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('persistWorkingSet leaves a valid newer-epoch working set in place', async () => {
+    const root = canonicalTempDir('ns-core-ws-persist-newer-')
+    try {
+      const scope = wsScope(root)
+      const path = wsParent(
+        root,
+        wsState(scope, {
+          epoch: 1,
+          turn_seq: 4,
+          roots: [wsNode('rule:abc', 'golden_rule')]
+        })
+      )
+      const before = readFileSync(path, 'utf8')
+      const warnings = []
+      const original = console.error
+      console.error = (...args) => warnings.push(args.join(' '))
+      try {
+        await persistWorkingSet(scope, { ...wsState(scope), turn_seq: 9 })
+      } finally {
+        console.error = original
+      }
+      assert.equal(readFileSync(path, 'utf8'), before)
+      assert.ok(
+        warnings.some((line) => line.includes('newer epoch')),
+        `expected a newer-epoch warning, got ${JSON.stringify(warnings)}`
+      )
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('persistWorkingSet leaves a malformed newer-epoch working set untouched', async () => {
+    const root = canonicalTempDir('ns-core-ws-persist-malformed-')
+    try {
+      const scope = wsScope(root)
+      const path = wsParent(
+        root,
+        wsState(scope, { epoch: 1, roots: 'not-an-array' })
+      )
+      const before = readFileSync(path, 'utf8')
+      const warnings = []
+      const original = console.error
+      console.error = (...args) => warnings.push(args.join(' '))
+      try {
+        await persistWorkingSet(scope, { ...wsState(scope), turn_seq: 9 })
+      } finally {
+        console.error = original
+      }
+      assert.equal(readFileSync(path, 'utf8'), before)
+      assert.ok(
+        warnings.some((line) => line.includes('newer epoch')),
+        `expected a newer-epoch warning, got ${JSON.stringify(warnings)}`
+      )
+      assert.ok(
+        !warnings.some((line) =>
+          line.includes('another project, namespace or session')
+        ),
+        `malformed same-identity state must not be called foreign: ${warnings.join('\n')}`
+      )
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('persistWorkingSet restarts a malformed same-epoch working set as blank', async () => {
+    const root = canonicalTempDir('ns-core-ws-persist-same-malformed-')
+    try {
+      const scope = wsScope(root)
+      const path = wsParent(root, wsState(scope, { roots: 'not-an-array' }))
+      const warnings = []
+      const original = console.error
+      console.error = (...args) => warnings.push(args.join(' '))
+      try {
+        await persistWorkingSet(scope, { ...wsState(scope), turn_seq: 9 })
+      } finally {
+        console.error = original
+      }
+      const saved = JSON.parse(readFileSync(path, 'utf8')).working_set
+      assert.equal(saved.epoch, 0)
+      assert.deepEqual(saved.roots, [])
+      assert.equal(saved.turn_seq, 9)
+      assert.ok(
+        !warnings.some(
+          (line) =>
+            line.includes('newer epoch') ||
+            line.includes('another project, namespace or session')
+        ),
+        `same-epoch malformed state is ours to restart: ${warnings.join('\n')}`
+      )
     } finally {
       rmSync(root, { recursive: true, force: true })
     }
@@ -9223,6 +10111,158 @@ describe('working-set GC decision and strict state', () => {
       )
       const older = await loadWorkingSet(wsScope(root, { epoch: 1 }))
       assert.deepEqual(older.roots, [])
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  const wsWriterRuns = [
+    [
+      'persistWorkingSet',
+      async (scope) =>
+        persistWorkingSet(scope, { ...wsState(scope), turn_seq: 9 })
+    ],
+    [
+      'recordReadOutput',
+      async (scope) =>
+        recordReadOutput(scope, 'read text', 'read', 'src/a.ts', [])
+    ],
+    [
+      'persistInjectionMarks',
+      async (scope) =>
+        persistInjectionMarks(scope, 'a'.repeat(64), null, wsState(scope))
+    ]
+  ]
+  for (const [label, makeState] of [
+    ['a non-record', () => 'not-a-working-set'],
+    ['a mistyped identity', (scope) => wsState(scope, { project_id: 42 })],
+    [
+      'a missing identity',
+      (scope) => {
+        const state = wsState(scope)
+        delete state.session_id
+        return state
+      }
+    ],
+    ['a non-u32 epoch', (scope) => wsState(scope, { epoch: 4294967296 })]
+  ]) {
+    it(`leaves ${label} working set untouched at every writer`, async () => {
+      for (const [writer, run] of wsWriterRuns) {
+        const root = canonicalTempDir('ns-core-ws-refuse-')
+        try {
+          const scope = wsScope(root)
+          const path = wsParent(root, makeState(scope))
+          const before = readFileSync(path, 'utf8')
+          const warnings = []
+          const original = console.error
+          console.error = (...args) => warnings.push(args.join(' '))
+          try {
+            await run(scope)
+          } finally {
+            console.error = original
+          }
+          assert.equal(
+            readFileSync(path, 'utf8'),
+            before,
+            `${writer} must not overwrite ${label}`
+          )
+          assert.ok(
+            warnings.some(
+              (line) =>
+                line.includes('newer epoch') ||
+                line.includes('no verifiable owner') ||
+                line.includes('another project, namespace or session')
+            ),
+            `${writer} must warn for ${label}: ${warnings.join('\n')}`
+          )
+          assert.ok(
+            !warnings.some((line) =>
+              line.includes('rejected by working-set validation')
+            ),
+            `${writer} must not mislabel ${label} as a validation rejection: ${warnings.join('\n')}`
+          )
+        } finally {
+          rmSync(root, { recursive: true, force: true })
+        }
+      }
+    })
+  }
+
+  for (const [writer, run, assertSaved] of [
+    [
+      'persistWorkingSet',
+      async (scope) =>
+        persistWorkingSet(scope, { ...wsState(scope), turn_seq: 9 }),
+      (saved) => assert.equal(saved.turn_seq, 9)
+    ],
+    [
+      'recordReadOutput',
+      async (scope) =>
+        recordReadOutput(scope, 'read text', 'read', 'src/a.ts', []),
+      (saved) => {
+        assert.equal(saved.tool_output_digests.length, 1)
+        assert.equal(saved.tool_output_digests[0].epoch, 2)
+      }
+    ],
+    [
+      'persistInjectionMarks',
+      async (scope) =>
+        persistInjectionMarks(scope, 'a'.repeat(64), null, wsState(scope)),
+      (saved) => assert.equal(saved.golden_injected_fingerprint, 'a'.repeat(64))
+    ]
+  ]) {
+    it(`supersedes a valid older-epoch working set at ${writer}`, async () => {
+      const root = canonicalTempDir('ns-core-ws-older-writer-')
+      try {
+        const scope = wsScope(root, { epoch: 2 })
+        const path = wsParent(
+          root,
+          wsState(scope, {
+            epoch: 1,
+            turn_seq: 5,
+            roots: [wsNode('rule:abc', 'golden_rule')]
+          })
+        )
+        const warnings = []
+        const original = console.error
+        console.error = (...args) => warnings.push(args.join(' '))
+        try {
+          await run(scope)
+        } finally {
+          console.error = original
+        }
+        const saved = JSON.parse(readFileSync(path, 'utf8')).working_set
+        assert.equal(saved.epoch, 2)
+        assert.deepEqual(saved.roots, [])
+        assertSaved(saved)
+        assert.ok(
+          !warnings.some(
+            (line) =>
+              line.includes('newer epoch') ||
+              line.includes('another project, namespace or session')
+          ),
+          `an older state is superseded, not refused: ${warnings.join('\n')}`
+        )
+      } finally {
+        rmSync(root, { recursive: true, force: true })
+      }
+    })
+  }
+
+  it('views a foreign working set as blank without overwriting it', async () => {
+    const root = canonicalTempDir('ns-core-ws-foreign-view-')
+    try {
+      const scope = wsScope(root)
+      const path = wsParent(
+        root,
+        wsState(scope, {
+          namespace: 'Other',
+          roots: [wsNode('rule:abc', 'golden_rule')]
+        })
+      )
+      const before = readFileSync(path, 'utf8')
+      assert.deepEqual(await loadWorkingSet(scope), wsState(scope))
+      assert.equal(readFileSync(path, 'utf8'), before)
     } finally {
       rmSync(root, { recursive: true, force: true })
     }
@@ -9783,45 +10823,351 @@ describe('working-set GC cycles, sweep, and rendering', () => {
   })
 })
 
-describe('working-set tool-output and recall dehydration', () => {
-  it('normalizes CRLF and dehydrates only eligible output over 3072 bytes', () => {
-    const raw = `head\r\n${'🙂'.repeat(2000)}`
-    const result = dehydrateToolOutput(raw, ' Read ', 'src/a.ts', ['rule-1'])
-    assert.equal(result.dehydrated, true)
-    assert.ok(result.text.includes('[NeuroStrata GC Summary — head]'))
-    assert.ok(result.text.includes('[NeuroStrata GC Summary — tail]'))
-    assert.ok(result.text.includes('[NeuroStrata GC Stub ->'))
-    assert.ok(!result.text.includes('\r'))
-    assert.equal(
-      dehydrateToolOutput('tiny', 'edit', 'src/a.ts', []).dehydrated,
-      false
-    )
-    assert.equal(
-      dehydrateToolOutput('x'.repeat(3073), 'unknown', null, []).dehydrated,
-      false
-    )
-    assert.equal(
-      dehydrateToolOutput('x'.repeat(3073), 'grep', null, []).text.includes(
-        'path=-'
-      ),
-      true
-    )
+describe('working-set read record and recall dehydration', () => {
+  it('keeps deprecated whole-read APIs and cycle result fields compatible', async () => {
+    const core = await import('./dist/index.js')
+    assert.equal(typeof core.dehydrateToolOutput, 'function')
+    assert.equal(typeof core.dehydrateRepeatedReadOutput, 'function')
+    assert.equal(core.TOOL_GC_INLINE_THRESHOLD_BYTES, 3072)
+    assert.equal(core.TOOL_GC_HEAD_BYTES, 512)
+    assert.equal(core.TOOL_GC_TAIL_BYTES, 512)
+    const raw = `HEAD${'x'.repeat(4000)}TAIL`
+    assert.deepEqual(core.dehydrateToolOutput(raw, 'read', 'src/a.ts', []), {
+      text: raw,
+      dehydrated: false
+    })
+    const root = canonicalTempDir('ns-core-ws-compat-')
+    try {
+      const scope = wsScope(root)
+      wsParent(root, wsState(scope))
+      const repeated = await core.dehydrateRepeatedReadOutput(
+        scope,
+        raw,
+        'read',
+        'src/a.ts',
+        []
+      )
+      assert.deepEqual(repeated, { text: raw, dehydrated: false })
+      assert.equal((await loadWorkingSet(scope)).tool_output_digests.length, 1)
+      const cycle = await runWorkingSetToolCycle({
+        scope,
+        toolName: 'read',
+        toolInput: { path: 'src/b.ts' },
+        rawText: raw,
+        outputIsText: true,
+        isError: false,
+        advanceTurn: true
+      })
+      assert.equal(cycle.replacementText, null)
+      assert.equal(cycle.dehydrated, false)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
   })
 
-  it('records first small reads inline and produces deterministic repeated-read stubs', async () => {
+  it('records the first read in a fresh session without a working set', async () => {
+    const root = canonicalTempDir('ns-core-ws-cold-read-')
+    try {
+      const scope = wsScope(root)
+      wsParent(root, wsState(scope), { working_set: undefined })
+      await recordReadOutput(scope, 'first read', 'read', 'src/a.ts', [])
+      const state = await loadWorkingSet(scope)
+      assert.equal(state.tool_output_digests.length, 1)
+      assert.equal(state.tool_output_stubs.length, 1)
+      assert.equal(state.tool_output_digests[0].read_count, 1)
+      assert.ok(!JSON.stringify(state).includes('first read'))
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('restarts a definitively malformed same-scope working set', async () => {
+    const root = canonicalTempDir('ns-core-ws-malformed-read-')
+    try {
+      const scope = wsScope(root)
+      wsParent(root, wsState(scope, { roots: 'not-an-array' }))
+      await recordReadOutput(scope, 'read text', 'read', 'src/a.ts', [])
+      const state = await loadWorkingSet(scope)
+      assert.deepEqual(state.roots, [])
+      assert.equal(state.tool_output_digests.length, 1)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('leaves a newer-epoch working set untouched when recording a read', async () => {
+    const root = canonicalTempDir('ns-core-ws-epoch-read-')
+    try {
+      const scope = wsScope(root)
+      const path = wsParent(
+        root,
+        wsState(scope, {
+          epoch: 1,
+          roots: [wsNode('rule:abc', 'golden_rule')]
+        })
+      )
+      const before = readFileSync(path, 'utf8')
+      const warnings = []
+      const original = console.error
+      console.error = (...args) => warnings.push(args.join(' '))
+      try {
+        await recordReadOutput(scope, 'read text', 'read', 'src/a.ts', [])
+      } finally {
+        console.error = original
+      }
+      assert.equal(readFileSync(path, 'utf8'), before)
+      assert.ok(
+        warnings.some((line) => line.includes('newer epoch')),
+        `expected a newer-epoch warning, got ${JSON.stringify(warnings)}`
+      )
+      // The read path still adopts the newer state without stamping anything.
+      const state = await loadWorkingSet(scope)
+      assert.equal(state.epoch, 1)
+      assert.deepEqual(
+        state.roots.map((node) => node.id),
+        ['rule:abc']
+      )
+      assert.equal(state.tool_output_digests.length, 0)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('leaves a malformed newer-epoch same-scope working set untouched', async () => {
+    const root = canonicalTempDir('ns-core-ws-malformed-newer-read-')
+    try {
+      const scope = wsScope(root)
+      const path = wsParent(
+        root,
+        wsState(scope, { epoch: 1, roots: 'not-an-array' })
+      )
+      const before = readFileSync(path, 'utf8')
+      const warnings = []
+      const original = console.error
+      console.error = (...args) => warnings.push(args.join(' '))
+      try {
+        await recordReadOutput(scope, 'read text', 'read', 'src/a.ts', [])
+      } finally {
+        console.error = original
+      }
+      assert.equal(readFileSync(path, 'utf8'), before)
+      assert.ok(
+        warnings.some((line) => line.includes('newer epoch')),
+        `expected a newer-epoch warning, got ${JSON.stringify(warnings)}`
+      )
+      assert.ok(
+        !warnings.some((line) =>
+          line.includes('another project, namespace or session')
+        ),
+        `malformed same-identity state must not be called foreign: ${warnings.join('\n')}`
+      )
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('views a malformed newer-epoch working set as blank without touching it', async () => {
+    const root = canonicalTempDir('ns-core-ws-load-malformed-newer-')
+    try {
+      const scope = wsScope(root)
+      const path = wsParent(
+        root,
+        wsState(scope, { epoch: 1, roots: 'not-an-array' })
+      )
+      const before = readFileSync(path, 'utf8')
+      const warnings = []
+      const original = console.error
+      console.error = (...args) => warnings.push(args.join(' '))
+      let state
+      try {
+        state = await loadWorkingSet(scope)
+      } finally {
+        console.error = original
+      }
+      // The raw newer-epoch object is unvalidated: returning it would make
+      // every render/touch/mark call site throw on its malformed fields.
+      assert.deepEqual(state, wsState(scope))
+      assert.ok(Array.isArray(state.roots))
+      assert.equal(readFileSync(path, 'utf8'), before)
+      assert.ok(
+        warnings.some((line) => line.includes('newer epoch')),
+        `expected a newer-epoch warning, got ${JSON.stringify(warnings)}`
+      )
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('warns instead of dropping a read record when the swept working set fails validation', async () => {
+    const root = canonicalTempDir('ns-core-ws-sweep-invalid-')
+    try {
+      const scope = wsScope(root)
+      const id = `tool:${'a'.repeat(64)}`
+      const sha = 'b'.repeat(12)
+      const pointer = `[NeuroStrata GC Stub -> path=src/a.ts | sha256=${sha} | bytes=10 | governing_ids=[]]`
+      const digest = {
+        id,
+        project_id: scope.projectId,
+        path_key: 'src/a.ts',
+        tool_name: 'read',
+        sha256: sha,
+        bytes: 10,
+        epoch: scope.epoch,
+        last_touched_turn: 0,
+        read_count: 1
+      }
+      const stub = {
+        id,
+        tool_name: 'read',
+        rel_path: 'src/a.ts',
+        sha256: sha,
+        bytes: 10,
+        epoch: scope.epoch,
+        last_touched_turn: 0,
+        governing_ids: [],
+        pointer,
+        byte_cost: Buffer.byteLength(`${pointer}\n`)
+      }
+      // Strict validation accepts a duplicated pair, but the tool-pair cap
+      // collapses digests by id without deduplicating stubs: recording one
+      // more read leaves more stubs than digests, which the post-sweep
+      // validation refuses.
+      const path = wsParent(
+        root,
+        wsState(scope, {
+          tool_output_digests: [digest, digest],
+          tool_output_stubs: [stub, stub]
+        })
+      )
+      const before = readFileSync(path, 'utf8')
+      const warnings = []
+      const original = console.error
+      console.error = (...args) => warnings.push(args.join(' '))
+      try {
+        await recordReadOutput(scope, 'read text', 'read', 'src/b.ts', [])
+      } finally {
+        console.error = original
+      }
+      assert.equal(readFileSync(path, 'utf8'), before)
+      assert.ok(
+        warnings.some((line) => line.includes('failed validation')),
+        `expected a post-sweep validation warning, got ${JSON.stringify(warnings)}`
+      )
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  for (const [label, overrides] of [
+    ['project', { project_id: 'f'.repeat(64) }],
+    ['namespace', { namespace: 'Other' }],
+    ['session', { session_id: 'other-session' }]
+  ]) {
+    it(`leaves a working set from another ${label} untouched`, async () => {
+      const root = canonicalTempDir(`ns-core-ws-other-${label}-`)
+      try {
+        const scope = wsScope(root)
+        const path = wsParent(
+          root,
+          wsState(scope, {
+            roots: [wsNode('rule:abc', 'golden_rule')],
+            ...overrides
+          })
+        )
+        const before = readFileSync(path, 'utf8')
+        const warnings = []
+        const original = console.error
+        console.error = (...args) => warnings.push(args.join(' '))
+        try {
+          await recordReadOutput(scope, 'read text', 'read', 'src/a.ts', [])
+        } finally {
+          console.error = original
+        }
+        assert.equal(readFileSync(path, 'utf8'), before)
+        assert.ok(
+          warnings.some((line) =>
+            line.includes('another project, namespace or session')
+          ),
+          `expected an identity warning, got ${JSON.stringify(warnings)}`
+        )
+      } finally {
+        rmSync(root, { recursive: true, force: true })
+      }
+    })
+  }
+
+  it('leaves an unreadable working set untouched when recording a read', async () => {
+    const root = canonicalTempDir('ns-core-ws-unreadable-read-')
+    try {
+      const scope = wsScope(root)
+      const path = wsParent(root, wsState(scope, { epoch: 4294967296 }))
+      const before = readFileSync(path, 'utf8')
+      const warnings = []
+      const original = console.error
+      console.error = (...args) => warnings.push(args.join(' '))
+      try {
+        await recordReadOutput(scope, 'read text', 'read', 'src/a.ts', [])
+      } finally {
+        console.error = original
+      }
+      assert.equal(readFileSync(path, 'utf8'), before)
+      assert.ok(
+        warnings.some((line) =>
+          line.includes('holds a working set with no verifiable owner or epoch')
+        ),
+        `expected an unreadable warning, got ${JSON.stringify(warnings)}`
+      )
+      const saved = JSON.parse(readFileSync(path, 'utf8')).working_set
+      assert.equal(saved.epoch, 4294967296)
+      assert.equal(saved.golden_injected_fingerprint, '0'.repeat(64))
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('golden: read rejection does not persist golden mark', async () => {
+    const root = canonicalTempDir('ns-core-ws-foreign-golden-read-')
+    try {
+      const scope = wsScope(root)
+      const path = wsParent(
+        root,
+        wsState(scope, {
+          namespace: 'Other',
+          golden_injected_fingerprint: 'a'.repeat(64)
+        })
+      )
+      const before = readFileSync(path, 'utf8')
+      const warnings = []
+      const original = console.error
+      console.error = (...args) => warnings.push(args.join(' '))
+      try {
+        await recordReadOutput(scope, 'read text', 'read', 'src/a.ts', [])
+      } finally {
+        console.error = original
+      }
+      assert.equal(readFileSync(path, 'utf8'), before)
+      assert.ok(
+        warnings.some((line) =>
+          line.includes('another project, namespace or session')
+        ),
+        `expected an identity warning, got ${JSON.stringify(warnings)}`
+      )
+      const saved = JSON.parse(readFileSync(path, 'utf8')).working_set
+      assert.equal(saved.golden_injected_fingerprint, 'a'.repeat(64))
+      assert.equal(saved.tool_output_digests.length, 0)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('records each read once and counts repeats, without its text', async () => {
     const root = canonicalTempDir('ns-core-ws-tool-')
     try {
       const scope = wsScope(root)
       wsParent(root, wsState(scope))
-      const first = await dehydrateRepeatedReadOutput(
-        scope,
-        'tiny\r\ntext',
-        'Read',
-        'src/a.ts',
-        ['rule-1']
-      )
-      assert.equal(first.dehydrated, false)
-      assert.equal(first.text, 'tiny\r\ntext')
+      await recordReadOutput(scope, 'tiny\r\ntext', 'Read', 'src/a.ts', [
+        'rule-1'
+      ])
       const firstState = await loadWorkingSet(scope)
       assert.equal(firstState.tool_output_digests.length, 1)
       assert.equal(firstState.tool_output_stubs.length, 1)
@@ -9836,25 +11182,10 @@ describe('working-set tool-output and recall dehydration', () => {
         'sha256',
         'tool_name'
       ])
-      const second = await dehydrateRepeatedReadOutput(
-        scope,
-        'tiny\r\ntext',
-        'read',
-        'src/a.ts',
-        ['rule-1']
-      )
-      assert.equal(second.dehydrated, true)
-      assert.ok(second.text.includes('[NeuroStrata GC Stub ->'))
-      assert.ok(second.text.includes('tiny\ntext'))
-      assert.ok(!second.text.includes('\r'))
-      const third = await dehydrateRepeatedReadOutput(
-        scope,
-        'tiny\r\ntext',
-        'read',
-        'src/a.ts',
-        ['rule-1']
-      )
-      assert.equal(third.text, second.text)
+      for (let i = 0; i < 2; i++)
+        await recordReadOutput(scope, 'tiny\r\ntext', 'read', 'src/a.ts', [
+          'rule-1'
+        ])
       const state = await loadWorkingSet(scope)
       assert.equal(state.tool_output_digests[0].read_count, 3)
       assert.ok(!JSON.stringify(state).includes('tiny'))
@@ -9879,14 +11210,7 @@ describe('working-set tool-output and recall dehydration', () => {
       const ids = []
       for (const scope of variants) {
         wsParent(scope.projectRoot, wsState(scope))
-        const result = await dehydrateRepeatedReadOutput(
-          scope,
-          'same output',
-          'read',
-          'src/a.ts',
-          []
-        )
-        assert.equal(result.dehydrated, false)
+        await recordReadOutput(scope, 'same output', 'read', 'src/a.ts', [])
         const digest = (await loadWorkingSet(scope)).tool_output_digests[0]
         assert.match(digest.id, /^tool:[0-9a-f]{64}$/)
         assert.equal(digest.project_id, scope.projectId)
@@ -9898,7 +11222,7 @@ describe('working-set tool-output and recall dehydration', () => {
     }
   })
 
-  it('keeps mutating, errored, unknown, and non-text cycle output unchanged', async () => {
+  it('records no mutating, errored, unknown, or non-text cycle output', async () => {
     const root = canonicalTempDir('ns-core-ws-shapes-')
     try {
       const scope = wsScope(root)
@@ -9935,16 +11259,62 @@ describe('working-set tool-output and recall dehydration', () => {
           advanceTurn: false,
           ...input
         })
-        assert.equal(result.replacementText, null)
-        assert.equal(result.dehydrated, false)
         assert.ok(Buffer.byteLength(result.frame) <= 4096)
       }
+      assert.deepEqual((await loadWorkingSet(scope)).tool_output_digests, [])
     } finally {
       rmSync(root, { recursive: true, force: true })
     }
   })
 
-  it('replaces large eligible text without persisting raw or restricted output', async () => {
+  it('keeps concurrent read records despite interleaved file touches', async () => {
+    const root = canonicalTempDir('ns-core-ws-read-writers-')
+    try {
+      const scope = wsScope(root)
+      wsParent(root, wsState(scope))
+      const dist = pathToFileURL(
+        resolve(REPO_ROOT, 'plugins', 'core', 'dist', 'index.js')
+      ).href
+      const script = join(root, 'writer.mjs')
+      writeFileSync(
+        script,
+        [
+          `import { recordReadOutput, markWorkingSetTouches } from ${JSON.stringify(dist)}`,
+          "import { join } from 'node:path'",
+          'const [root, side] = process.argv.slice(2)',
+          'const scope = JSON.parse(process.env.NS_SCOPE)',
+          'for (let i = 0; i < 8; i++) {',
+          '  const path = `src/${side}-${i}.ts`',
+          '  await markWorkingSetTouches(scope, [{ id: `file:${path}`, kind: "file", path }], `touch-${side}-${i}`)',
+          '  await recordReadOutput(scope, `text-${side}-${i}`, "read", path, [])',
+          '}'
+        ].join('\n')
+      )
+      const run = (side) =>
+        new Promise((resolveRun, rejectRun) => {
+          const child = spawn(process.execPath, [script, root, side], {
+            env: { ...process.env, NS_SCOPE: JSON.stringify(scope) }
+          })
+          let stderr = ''
+          child.stderr.on('data', (chunk) => {
+            stderr += String(chunk)
+          })
+          child.on('error', rejectRun)
+          child.on('close', (code) => {
+            if (code === 0) resolveRun()
+            else rejectRun(new Error(`writer ${side}: ${stderr}`))
+          })
+        })
+      await Promise.all([run('a'), run('b')])
+      const state = await loadWorkingSet(scope)
+      assert.equal(state.tool_output_digests.length, 16)
+      assert.equal(state.tool_output_stubs.length, 16)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('records a large read without persisting its text', async () => {
     const root = canonicalTempDir('ns-core-ws-privacy-')
     try {
       const scope = wsScope(root)
@@ -9959,8 +11329,7 @@ describe('working-set tool-output and recall dehydration', () => {
         isError: false,
         advanceTurn: true
       })
-      assert.equal(result.dehydrated, true)
-      assert.ok(result.replacementText.includes('[NeuroStrata GC Stub ->'))
+      assert.equal((await loadWorkingSet(scope)).tool_output_digests.length, 1)
       const persisted = readFileSync(
         join(root, '.NeuroStrata/active_session.json'),
         'utf8'
@@ -9968,6 +11337,152 @@ describe('working-set tool-output and recall dehydration', () => {
       assert.ok(!persisted.includes('raw-secret-'))
       assert.ok(!persisted.includes('x'.repeat(100)))
       assert.ok(Buffer.byteLength(result.frame) <= 4096)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('every runner leaves read results whole', () => {
+  const RAW = Array.from({ length: 400 }, (_, i) => `line ${i + 1}`).join('\n')
+  const SESSION = 'session-ws'
+
+  /** One read as each CLI sends it to its hook runner. */
+  const EVENTS = {
+    claude: (path, extra, text) => ({
+      hook_event_name: 'PostToolUse',
+      session_id: SESSION,
+      tool_name: 'Read',
+      tool_input: { file_path: path, ...extra },
+      tool_response: text
+    }),
+    codex: (path, extra, text) => ({
+      hook_event_name: 'PostToolUse',
+      session_id: SESSION,
+      tool_name: 'read',
+      tool_input: { path, ...extra },
+      tool_response: text
+    }),
+    opencode: (path, extra, text) => ({
+      hook_event_name: 'PostToolUse',
+      session_id: SESSION,
+      tool_name: 'read',
+      tool_input: { path, ...extra },
+      tool_response: text
+    }),
+    'github-cli': (path, extra, text) => ({
+      sessionId: SESSION,
+      toolName: 'view',
+      toolArgs: { path, ...extra },
+      toolResult: { resultType: 'success', textResultForLlm: text }
+    })
+  }
+
+  function seed(root) {
+    const scope = wsScope(root)
+    wsParent(root, wsState(scope))
+    writeFileSync(
+      join(root, '.NeuroStrata', 'neurostrata-plugin.json'),
+      JSON.stringify({
+        namespace: 'NeuroStrata',
+        endpoint: 'http://127.0.0.1:1/mcp',
+        requestTimeoutMs: 50
+      })
+    )
+    return scope
+  }
+
+  for (const harness of Object.keys(EVENTS))
+    it(`${harness}: no reply replaces a result, repeats included`, async () => {
+      const root = canonicalTempDir(`ns-core-whole-${harness}-`)
+      try {
+        const scope = seed(root)
+        const run = (event, name) => {
+          const env = { ...process.env, CLAUDE_PROJECT_DIR: root }
+          delete env.NEUROSTRATA_NAMESPACE
+          delete env.NEUROSTRATA_HOOK_EVENT
+          if (harness === 'github-cli') env.NEUROSTRATA_HOOK_EVENT = name
+          const child = spawnSync(
+            process.execPath,
+            [
+              fileURLToPath(
+                new URL(`../${harness}/cli-hook.mjs`, import.meta.url)
+              )
+            ],
+            {
+              input: JSON.stringify({ ...event, cwd: root }),
+              cwd: root,
+              env,
+              encoding: 'utf8',
+              timeout: 30000
+            }
+          )
+          assert.equal(child.status, 0, child.stderr)
+          return child.stdout
+        }
+        let call = 0
+        const read = (extra, text, event = {}) => {
+          const id = `call-${++call}`
+          const out = run(
+            {
+              ...EVENTS[harness]('src/a.ts', extra, text),
+              tool_use_id: id,
+              toolCallId: id,
+              ...event
+            },
+            'postToolUse'
+          )
+          for (const word of ['updatedToolOutput', 'modifiedResult', 'line 1'])
+            assert.ok(!out.includes(word), `read ${call}: ${out}`)
+        }
+        read({}, RAW)
+        read({ offset: 100, limit: 41 }, 'lines 100-140')
+        read({}, `${RAW}\nchanged`)
+        read({}, RAW)
+        read({}, RAW)
+        read({}, RAW, { agent_id: 'sub-1' })
+        run(
+          {
+            hook_event_name: 'SessionStart',
+            session_id: SESSION,
+            sessionId: SESSION,
+            source: 'compact'
+          },
+          'sessionStart'
+        )
+        read({}, RAW)
+        // The reads did reach the working set, so the replies prove something.
+        const { working_set: state } = JSON.parse(
+          readFileSync(join(root, '.NeuroStrata', 'active_session.json'))
+        )
+        assert.equal(state.session_id, scope.sessionId)
+        assert.ok(state.tool_output_digests.length > 0)
+      } finally {
+        rmSync(root, { recursive: true, force: true })
+      }
+    })
+
+  it('loads a session file written by an older plugin and ignores its reset marker', async () => {
+    const root = canonicalTempDir('ns-core-whole-old-')
+    try {
+      const scope = seed(root)
+      for (let i = 0; i < 2; i++)
+        await recordReadOutput(scope, RAW, 'read', 'src/a.ts', [])
+      writeFileSync(join(root, '.NeuroStrata', 'reads-reset-0123456789ab'), '')
+      const before = await loadWorkingSet(scope)
+      assert.equal(before.tool_output_digests[0].read_count, 2)
+      assert.equal(before.tool_output_stubs.length, 1)
+      await runWorkingSetToolCycle({
+        scope,
+        toolName: 'read',
+        toolInput: { path: 'src/a.ts' },
+        rawText: RAW,
+        outputIsText: true,
+        isError: false,
+        advanceTurn: false
+      })
+      const after = await loadWorkingSet(scope)
+      assert.equal(after.tool_output_digests[0].read_count, 3)
     } finally {
       rmSync(root, { recursive: true, force: true })
     }
@@ -10226,6 +11741,423 @@ describe('working-set GC hook, recall, and fail-soft integration', () => {
     }
   })
 
+  it('V2 manifest-only tier-0 (over-cap) does not persist golden mark', async () => {
+    const root = canonicalTempDir('ns-core-ws-v2-manifest-golden-')
+    try {
+      const scope = wsScope(root)
+      const bigRules = Array.from(
+        { length: 40 },
+        (_, i) => `RULE-${i}: ${'x'.repeat(200)}`
+      )
+      const parentPath = wsParent(root, wsState(scope), {
+        golden_rules: bigRules
+      })
+      const config = {
+        projectRoot: root,
+        namespace: 'NeuroStrata',
+        intentDetection: { enabled: false, injectReminder: false }
+      }
+      const ev = {
+        sessionID: scope.sessionId,
+        system: [{ type: 'text', text: 'host system' }],
+        messages: [OpenCodeMessage.user('hello')]
+      }
+      await sessionContextHandler(ev, config)
+      const after = await loadWorkingSet(scope)
+      assert.equal(
+        after.golden_injected_fingerprint,
+        '0'.repeat(64),
+        'manifest-only tier-0 must not persist full golden mark'
+      )
+      // but delivery did happen (tier0 was inserted)
+      assert.ok(
+        ev.system.some((p) =>
+          String(p.text || '').includes('[NeuroStrata Golden Rule Manifest]')
+        )
+      )
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+      resetModuleState()
+    }
+  })
+
+  it('V2 reload-divergence: delivers reloaded B tier0, persists B golden, remembers B frame', async () => {
+    const root = canonicalTempDir('ns-core-ws-v2-diverge-')
+    try {
+      const scope = wsScope(root)
+      const stateA = wsState(scope, {
+        roots: [wsNode('rule-a', 'golden_rule', { summary: 'RULE A: cycle' })]
+      })
+      const stateB = wsState(scope, {
+        roots: [
+          wsNode('rule-b', 'golden_rule', { summary: 'RULE B: reloaded' })
+        ]
+      })
+      const parentPath = wsParent(root, stateA)
+      const config = {
+        projectRoot: root,
+        namespace: 'NeuroStrata',
+        intentDetection: { enabled: false, injectReminder: false }
+      }
+      // Precompute B's finalized state and comparator fingerprint with the
+      // divergent parent field that the mid-write will introduce.
+      const handoffB = 'HANDOFF B: reloaded parent'
+      wsParent(root, stateB, { handoff_note: handoffB })
+      await runWorkingSetContextCycle(scope)
+      const stateBFinal = await loadWorkingSet(scope)
+      wsParent(root, stateA)
+      const activeA = JSON.parse(readFileSync(parentPath, 'utf8'))
+
+      const ev = {
+        sessionID: scope.sessionId,
+        system: [{ type: 'text', text: 'host system' }],
+        messages: [OpenCodeMessage.user('hello')]
+      }
+      const pending = sessionContextHandler(ev, config)
+      // Deterministic seam: one microtask lets the cycle persist and suspend;
+      // rewrite the on-disk state before the handler's reload.
+      await Promise.resolve()
+      const mid = JSON.parse(readFileSync(parentPath, 'utf8'))
+      mid.handoff_note = handoffB
+      mid.working_set = {
+        ...stateBFinal,
+        last_injected_fingerprint: '0'.repeat(64)
+      }
+      writeFileSync(parentPath, JSON.stringify(mid, null, 2))
+      await pending
+
+      assert.ok(
+        ev.system.some((p) => String(p.text || '').includes('RULE B')),
+        'V2 must deliver reloaded B tier0'
+      )
+      assert.ok(
+        ev.system.some((p) => String(p.text || '').includes(handoffB)),
+        'V2 must render tier0 from the reloaded parent B, not the stale capture'
+      )
+      const after = await loadWorkingSet(scope)
+      const tier0B = renderWorkingSetTier0Prefix(after, activeA)
+      assert.equal(
+        after.golden_injected_fingerprint,
+        tier0B.goldenFingerprint,
+        'V2 must persist reloaded B tier0 golden fingerprint, not cycle A'
+      )
+      assert.equal(
+        after.golden_injected_fingerprint,
+        renderWorkingSetFrame(stateBFinal, activeA).goldenFingerprint,
+        'B tier0 golden fingerprint is B frame golden fingerprint'
+      )
+      // Next unchanged context cycle must not resend (remembered B frame).
+      const beforeSecond = readFileSync(parentPath, 'utf8')
+      const ev2 = {
+        sessionID: scope.sessionId,
+        system: [{ type: 'text', text: 'host system' }],
+        messages: [OpenCodeMessage.user('hello')]
+      }
+      await sessionContextHandler(ev2, config)
+      assert.equal(
+        readFileSync(parentPath, 'utf8'),
+        beforeSecond,
+        'V2 in-memory mark must be B frame fingerprint so next cycle is unchanged'
+      )
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+      resetModuleState()
+    }
+  })
+
+  it('non-V2 reload-divergence: delivers cycle A frame, persists A golden, next call delivers B', async () => {
+    const root = canonicalTempDir('ns-core-ws-nonv2-diverge-')
+    try {
+      const scope = wsScope(root)
+      const stateA = wsState(scope, {
+        roots: [wsNode('rule-a', 'golden_rule', { summary: 'RULE A: cycle' })]
+      })
+      const stateB = wsState(scope, {
+        roots: [
+          wsNode('rule-b', 'golden_rule', { summary: 'RULE B: reloaded' })
+        ]
+      })
+      const parentPath = wsParent(root, stateA)
+      const config = {
+        projectRoot: root,
+        namespace: 'NeuroStrata',
+        intentDetection: { enabled: false, injectReminder: false }
+      }
+      const parentA = JSON.parse(readFileSync(parentPath, 'utf8'))
+      const frameA = renderWorkingSetFrame(stateA, parentA)
+      wsParent(root, stateB)
+      await runWorkingSetContextCycle(scope)
+      const stateBFinal = await loadWorkingSet(scope)
+      wsParent(root, stateA)
+
+      const ev = { sessionID: scope.sessionId }
+      const pending = sessionContextHandler(ev, config)
+      await Promise.resolve()
+      const mid = JSON.parse(readFileSync(parentPath, 'utf8'))
+      mid.working_set = {
+        ...stateBFinal,
+        last_injected_fingerprint: '0'.repeat(64)
+      }
+      writeFileSync(parentPath, JSON.stringify(mid, null, 2))
+      await pending
+
+      assert.ok(
+        String(ev.additionalContext || '').includes('RULE A'),
+        'non-V2 must deliver the cycle A frame'
+      )
+      const after = await loadWorkingSet(scope)
+      assert.equal(
+        after.golden_injected_fingerprint,
+        frameA.goldenFingerprint,
+        'non-V2 must persist delivered cycle A golden fingerprint, not reloaded B render'
+      )
+      assert.notEqual(
+        after.golden_injected_fingerprint,
+        renderWorkingSetFrame(stateBFinal, parentA).goldenFingerprint,
+        'persisted mark must not be the reloaded B render'
+      )
+      // Next call must deliver B (the divergent on-disk state).
+      const ev2 = { sessionID: scope.sessionId }
+      await sessionContextHandler(ev2, config)
+      assert.ok(
+        String(ev2.additionalContext || '').includes('RULE B'),
+        'next call must deliver the divergent B frame'
+      )
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+      resetModuleState()
+    }
+  })
+
+  it('V2 no-op tier-0 insertion does not persist the golden mark', async () => {
+    const root = canonicalTempDir('ns-core-ws-v2-noop-golden-')
+    try {
+      const scope = wsScope(root)
+      const parentPath = wsParent(root, wsState(scope))
+      const config = {
+        projectRoot: root,
+        namespace: 'NeuroStrata',
+        intentDetection: { enabled: false, injectReminder: false }
+      }
+      const first = {
+        sessionID: scope.sessionId,
+        system: [{ type: 'text', text: 'host system' }],
+        messages: [OpenCodeMessage.user('hello')]
+      }
+      await sessionContextHandler(first, config)
+      const afterFirst = await loadWorkingSet(scope)
+      assert.notEqual(afterFirst.golden_injected_fingerprint, '0'.repeat(64))
+
+      // Force a re-evaluation (cycle.changed=true) while keeping the event
+      // content identical, so the V2 upserts are no-ops.
+      resetModuleState()
+      const parent = JSON.parse(readFileSync(parentPath, 'utf8'))
+      parent.working_set.golden_injected_fingerprint = '0'.repeat(64)
+      parent.working_set.last_injected_fingerprint = '0'.repeat(64)
+      writeFileSync(parentPath, JSON.stringify(parent, null, 2))
+
+      const noop = {
+        sessionID: scope.sessionId,
+        system: [...first.system],
+        messages: [...first.messages]
+      }
+      await sessionContextHandler(noop, config)
+      const afterNoop = await loadWorkingSet(scope)
+      assert.equal(
+        afterNoop.golden_injected_fingerprint,
+        '0'.repeat(64),
+        'no-op V2 tier-0 insertion must not persist the golden mark'
+      )
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+      resetModuleState()
+    }
+  })
+
+  it('reports lock/state failure (not validation) when persistInjectionMarks cannot run', async () => {
+    const root = canonicalTempDir('ns-core-ws-mark-lock-fail-')
+    try {
+      mkdirSync(join(root, '.git'), { recursive: true })
+      const scope = wsScope(root)
+      wsParent(root, wsState(scope))
+      // Make the state dir unsafe (symlink outside project root) so
+      // mutateSessionFileLocked refuses before running the mutator.
+      rmSync(join(root, '.NeuroStrata'), { recursive: true, force: true })
+      symlinkSync('/tmp', join(root, '.NeuroStrata'))
+      const warnings = []
+      const origError = console.error
+      console.error = (...args) => warnings.push(args.join(' '))
+      try {
+        await persistInjectionMarks(scope, 'f'.repeat(64), null, wsState(scope))
+      } finally {
+        console.error = origError
+      }
+      assert.ok(
+        warnings.some((w) =>
+          w.includes(
+            'could not be persisted because the session state could not be locked/read'
+          )
+        ),
+        `expected lock/read wording, got: ${warnings.join('\n')}`
+      )
+      assert.ok(
+        !warnings.some((w) => w.includes('rejected by working-set validation')),
+        `must not mislabel as validation rejection: ${warnings.join('\n')}`
+      )
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+      resetModuleState()
+    }
+  })
+
+  it('persistInjectionMarks leaves a working set from another identity untouched', async () => {
+    const root = canonicalTempDir('ns-core-ws-mark-foreign-')
+    try {
+      const scope = wsScope(root)
+      const path = wsParent(
+        root,
+        wsState(scope, {
+          namespace: 'Other',
+          roots: [wsNode('rule:abc', 'golden_rule')]
+        })
+      )
+      const before = readFileSync(path, 'utf8')
+      const warnings = []
+      const origError = console.error
+      console.error = (...args) => warnings.push(args.join(' '))
+      try {
+        await persistInjectionMarks(scope, 'a'.repeat(64), null, wsState(scope))
+      } finally {
+        console.error = origError
+      }
+      assert.equal(readFileSync(path, 'utf8'), before)
+      assert.ok(
+        warnings.some((line) =>
+          line.includes('another project, namespace or session')
+        ),
+        `expected an identity warning, got ${JSON.stringify(warnings)}`
+      )
+      assert.ok(
+        !warnings.some((line) =>
+          line.includes('rejected by working-set validation')
+        ),
+        `must not mislabel a foreign state as validation rejection: ${warnings.join('\n')}`
+      )
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+      resetModuleState()
+    }
+  })
+
+  it('persistInjectionMarks leaves a valid newer epoch untouched', async () => {
+    const root = canonicalTempDir('ns-core-ws-mark-newer-')
+    try {
+      const scope = wsScope(root)
+      const path = wsParent(
+        root,
+        wsState(scope, {
+          epoch: 1,
+          turn_seq: 7,
+          roots: [wsNode('rule:abc', 'golden_rule')],
+          last_injected_fingerprint: 'b'.repeat(64)
+        })
+      )
+      const before = readFileSync(path, 'utf8')
+      const warnings = []
+      const origError = console.error
+      console.error = (...args) => warnings.push(args.join(' '))
+      try {
+        await persistInjectionMarks(
+          scope,
+          'a'.repeat(64),
+          'c'.repeat(64),
+          wsState(scope)
+        )
+      } finally {
+        console.error = origError
+      }
+      assert.equal(readFileSync(path, 'utf8'), before)
+      assert.ok(
+        warnings.some((line) => line.includes('newer epoch')),
+        `expected a newer-epoch warning, got ${JSON.stringify(warnings)}`
+      )
+      assert.ok(
+        !warnings.some((line) =>
+          line.includes('rejected by working-set validation')
+        ),
+        `a newer state must not be reported as a rejection: ${warnings.join('\n')}`
+      )
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+      resetModuleState()
+    }
+  })
+
+  it('persistInjectionMarks leaves a malformed newer-epoch working set untouched', async () => {
+    const root = canonicalTempDir('ns-core-ws-mark-malformed-')
+    try {
+      const scope = wsScope(root)
+      const path = wsParent(
+        root,
+        wsState(scope, { epoch: 1, roots: 'not-an-array' })
+      )
+      const before = readFileSync(path, 'utf8')
+      const warnings = []
+      const origError = console.error
+      console.error = (...args) => warnings.push(args.join(' '))
+      try {
+        await persistInjectionMarks(scope, 'a'.repeat(64), null, wsState(scope))
+      } finally {
+        console.error = origError
+      }
+      assert.equal(readFileSync(path, 'utf8'), before)
+      assert.ok(
+        warnings.some((line) => line.includes('newer epoch')),
+        `expected a newer-epoch warning, got ${JSON.stringify(warnings)}`
+      )
+      assert.ok(
+        !warnings.some((line) =>
+          line.includes('another project, namespace or session')
+        ),
+        `malformed same-identity state must not be called foreign: ${warnings.join('\n')}`
+      )
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+      resetModuleState()
+    }
+  })
+
+  it('persistInjectionMarks restarts a malformed same-epoch working set as blank', async () => {
+    const root = canonicalTempDir('ns-core-ws-mark-same-malformed-')
+    try {
+      const scope = wsScope(root)
+      const path = wsParent(root, wsState(scope, { roots: 'not-an-array' }))
+      const warnings = []
+      const origError = console.error
+      console.error = (...args) => warnings.push(args.join(' '))
+      try {
+        await persistInjectionMarks(scope, 'a'.repeat(64), null, wsState(scope))
+      } finally {
+        console.error = origError
+      }
+      const saved = JSON.parse(readFileSync(path, 'utf8')).working_set
+      assert.equal(saved.epoch, 0)
+      assert.deepEqual(saved.roots, [])
+      assert.equal(saved.golden_injected_fingerprint, 'a'.repeat(64))
+      assert.ok(
+        !warnings.some(
+          (line) =>
+            line.includes('newer epoch') ||
+            line.includes('another project, namespace or session')
+        ),
+        `same-epoch malformed state is ours to restart: ${warnings.join('\n')}`
+      )
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+      resetModuleState()
+    }
+  })
+
   it('folds old OpenCode v2 messages into messages of the same shape', async () => {
     const root = canonicalTempDir('ns-core-ws-opencode-fold-')
     try {
@@ -10265,6 +12197,8 @@ describe('working-set GC hook, recall, and fail-soft integration', () => {
         agent: 'build',
         messageID: 'msg-read',
         id: 'call-read',
+        // A recall waiting for this call makes the plugin write the content.
+        neurostrataContext: 'recalled for a',
         input: { path: join(root, 'src/a.ts'), limit: 20 },
         status: 'completed',
         result: {
@@ -10274,8 +12208,9 @@ describe('working-set GC hook, recall, and fail-soft integration', () => {
         }
       }
       await after(read)
-      assert.ok(Array.isArray(read.result.content))
-      assert.ok(read.result.content.at(-1).text.includes('[NeuroStrata GC'))
+      assert.deepEqual(read.result.content, [
+        { type: 'text', text: `recalled for a\n\n${raw}` }
+      ])
       assert.equal(typeof read.result.output, 'object')
 
       // A result with text only in output still gets a part list, not a string.
@@ -10283,6 +12218,7 @@ describe('working-set GC hook, recall, and fail-soft integration', () => {
         tool: 'read',
         sessionID: scope.sessionId,
         id: 'call-output-only',
+        neurostrataContext: 'recalled for b',
         input: { path: join(root, 'src/b.ts') },
         status: 'completed',
         result: { output: `B${raw}` }
@@ -10342,7 +12278,7 @@ describe('working-set GC hook, recall, and fail-soft integration', () => {
     }
   })
 
-  it('dehydrates execute.after text once per read and preserves non-text parts', async () => {
+  it('leaves execute.after text whole, records each read, and preserves non-text parts', async () => {
     const root = canonicalTempDir('ns-core-ws-after-hook-')
     try {
       const scope = wsScope(root)
@@ -10357,12 +12293,8 @@ describe('working-set GC hook, recall, and fail-soft integration', () => {
         result: { content: raw, output: raw }
       }
       await after(large)
-      assert.ok(
-        large.result.content.includes('[NeuroStrata GC Summary — head]')
-      )
-      assert.ok(large.result.content.includes('[NeuroStrata GC Stub ->'))
-      assert.equal(large.result.output, large.result.content)
-      assert.ok(!large.result.content.includes(raw))
+      assert.equal(large.result.content, raw)
+      assert.equal(large.result.output, raw)
       const largeState = await loadWorkingSet(scope)
       assert.equal(largeState.tool_output_digests.length, 1)
       assert.equal(largeState.turn_seq, 1)
@@ -10379,7 +12311,7 @@ describe('working-set GC hook, recall, and fail-soft integration', () => {
         }
       }
       await after(repeated)
-      assert.ok(repeated.result.content.includes('[NeuroStrata GC Stub ->'))
+      assert.equal(repeated.result.content, 'small repeated read')
       const repeatedState = await loadWorkingSet(scope)
       assert.equal(repeatedState.tool_output_digests.length, 2)
       const changedRead = repeatedState.tool_output_digests.find(
@@ -10407,7 +12339,7 @@ describe('working-set GC hook, recall, and fail-soft integration', () => {
     }
   })
 
-  it('deduplicates native result events without advancing or replacing twice', async () => {
+  it('deduplicates native result events without advancing or recording twice', async () => {
     const root = canonicalTempDir('ns-core-ws-after-dedupe-')
     try {
       const scope = wsScope(root)
@@ -10422,7 +12354,7 @@ describe('working-set GC hook, recall, and fail-soft integration', () => {
         result: { content: raw, output: raw }
       }
       await after(first)
-      assert.ok(first.result.content.includes('[NeuroStrata GC Stub ->'))
+      assert.equal(first.result.content, raw)
       const before = await loadWorkingSet(scope)
       const repeated = {
         name: 'read',
@@ -11052,6 +12984,31 @@ describe('PR #435 regression tests', () => {
     }
   })
 
+  it('records fallback-shaped ids that do not match the producer template', async () => {
+    const root = canonicalTempDir('ns-core-ws-fallback-shape-')
+    try {
+      const scope = wsScope(root)
+      wsParent(root, wsState(scope, { turn_seq: 0 }))
+      const malformed = [
+        ':PostToolUse:fallback:0123456789abcdef',
+        'opencode::fallback:0123456789abcdef',
+        'opencode:PostToolUse:fallback:',
+        'opencode:PostToolUse:fallback:not-hex',
+        'opencode:PostToolUse:fallback:0123456789abcdeZ'
+      ]
+      for (const [i, id] of malformed.entries()) {
+        await runWorkingSetTurnBoundary(scope, id, `turn-m${i}`)
+        const state = await loadWorkingSet(scope)
+        assert.ok(
+          state.recent_event_ids.includes(id),
+          `${id} is not the producer's synthetic shape and must be recorded`
+        )
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
   it('execute.after / dehydrateWorkingSetRecall extracts only mem-123 not Context from File Context heading', async () => {
     const block = `[NeuroStrata File Context — src/a.ts]\n[NeuroStrata rule mem-123] Always claim a task before editing.\n[NeuroStrata Golden Rule mem-456] Another rule.`
     const ids = wsRecallMemoryIds(block)
@@ -11661,7 +13618,10 @@ describe('Task 5: tier 0 / tier 2 split rendering', () => {
     const roots = Array.from({ length: 120 }, (_, i) =>
       wsNode(`rule:${i}`, 'golden_rule', { summary: 'x'.repeat(200) })
     )
-    const tier0 = core.renderWorkingSetTier0Prefix(wsState(scope, { roots }), null)
+    const tier0 = core.renderWorkingSetTier0Prefix(
+      wsState(scope, { roots }),
+      null
+    )
     assert.match(tier0.text, /\[NeuroStrata Golden Rule Manifest\]/)
     assert.ok(
       tier0.usedBytes <= core.WORKING_SET_TIER0_MAX_BYTES,
@@ -11750,7 +13710,7 @@ describe('golden rules once per epoch: workingSetInjection', () => {
     const path = wsParent(root, wsState(scope, { roots }))
     return { root, scope, path }
   }
-  const toolCycle = (scope, eventId) =>
+  const toolCycle = (scope, eventId, subagent = false) =>
     runWorkingSetToolCycle({
       scope,
       eventId,
@@ -11759,7 +13719,8 @@ describe('golden rules once per epoch: workingSetInjection', () => {
       rawText: 'ok\n',
       outputIsText: true,
       isError: false,
-      advanceTurn: false
+      advanceTurn: false,
+      subagent
     })
 
   it('golden: sends the rules once, then frames without them', async () => {
@@ -11898,6 +13859,121 @@ describe('golden rules once per epoch: workingSetInjection', () => {
       assert.equal(saved.golden_injected_fingerprint, 'b'.repeat(64))
       const next = await mod.workingSetInjection(scope, { changed: false })
       assert.match(next, /never skip the gate/)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('subagent tool cycles never mark the frame injected (#670 P2-2)', async () => {
+    const { root, scope, path } = setup('ns-gr-submark-')
+    try {
+      const before = JSON.parse(readFileSync(path, 'utf8')).working_set
+      const sub = await toolCycle(scope, 'sub-1', true)
+      assert.equal(sub.changed, true)
+      const after = JSON.parse(readFileSync(path, 'utf8')).working_set
+      assert.equal(
+        after.last_injected_fingerprint,
+        before.last_injected_fingerprint
+      )
+      const main = await toolCycle(scope, 'main-1')
+      const final = JSON.parse(readFileSync(path, 'utf8')).working_set
+      assert.equal(final.last_injected_fingerprint, main.fingerprint)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('golden: a cycle with non-HEX64 fingerprints is re-rendered, never marked (#670 P3-1)', async () => {
+    const { root, scope, path } = setup('ns-gr-badfp-')
+    try {
+      const mod = await import('./dist/index.js')
+      const before = JSON.parse(readFileSync(path, 'utf8')).working_set
+      const text = await mod.workingSetInjection(scope, {
+        changed: true,
+        frame: 'FORGED FRAME',
+        fingerprint: 'not-a-hash',
+        goldenFingerprint: 'also-not-a-hash'
+      })
+      assert.ok(!text.includes('FORGED FRAME'))
+      assert.match(text, /always claim first/)
+      const after = JSON.parse(readFileSync(path, 'utf8')).working_set
+      assert.match(after.golden_injected_fingerprint, /^[0-9a-f]{64}$/)
+      assert.notEqual(
+        after.golden_injected_fingerprint,
+        before.golden_injected_fingerprint
+      )
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('golden: a rejected mark write warns instead of failing silently (#670 P2-1)', async () => {
+    const { root, scope } = setup('ns-gr-loud-')
+    try {
+      const errors = []
+      const original = console.error
+      console.error = (...args) => {
+        errors.push(args.map((a) => String(a)).join(' '))
+      }
+      try {
+        // A non-HEX64 mark is the remaining reachable validation rejection:
+        // resolved states restart blank instead of rejecting.
+        await persistInjectionMarks(scope, 'not-a-hash', null, wsState(scope))
+      } finally {
+        console.error = original
+      }
+      assert.ok(
+        errors.some((line) =>
+          line.includes('rejected by working-set validation')
+        ),
+        errors.join('\n')
+      )
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('golden: a failed mark write still delivers the rules end-to-end and warns', async () => {
+    const { root, scope, path } = setup('ns-gr-loud-e2e-')
+    try {
+      const mod = await import('./dist/index.js')
+      const held = __sessionFileLockTest.acquire(path, 2000)
+      assert.ok(held, 'the test must hold the session-file lock')
+      const errors = []
+      const original = console.error
+      console.error = (...args) => {
+        errors.push(args.map((a) => String(a)).join(' '))
+      }
+      let text
+      try {
+        text = await mod.workingSetInjection(
+          scope,
+          { changed: true },
+          { sessionStart: true }
+        )
+      } finally {
+        __sessionFileLockTest.release(held)
+        console.error = original
+      }
+      assert.match(text, /always claim first/)
+      assert.ok(
+        errors.some((line) =>
+          line.includes(
+            'could not be persisted because the session state could not be locked/read'
+          )
+        ),
+        errors.join('\n')
+      )
+      const blocked = JSON.parse(readFileSync(path, 'utf8')).working_set
+      assert.equal(blocked.golden_injected_fingerprint, '0'.repeat(64))
+      const again = await mod.workingSetInjection(
+        scope,
+        { changed: true },
+        { sessionStart: true }
+      )
+      assert.match(again, /always claim first/)
+      const saved = JSON.parse(readFileSync(path, 'utf8')).working_set
+      assert.notEqual(saved.golden_injected_fingerprint, '0'.repeat(64))
     } finally {
       rmSync(root, { recursive: true, force: true })
     }
@@ -12369,10 +14445,16 @@ describe("two sessions in one project folder: each frame shows its session's own
       )
       assert.ok(!frameA.includes('task-b'), `got: ${frameA}`)
       assert.ok(frameA.includes('always claim first'), `got: ${frameA}`)
+      // The shared working set belongs to B. A's frame may name A's task from
+      // the per-session map, but A must not overwrite B's working-set bytes.
+      const shared = JSON.parse(
+        readFileSync(join(root, '.NeuroStrata', 'active_session.json'), 'utf8')
+      ).working_set
+      assert.equal(shared.session_id, 'session-b')
       const rootsA = (await loadWorkingSet(a)).roots
       assert.ok(
-        rootsA.some((n) => n.id === 'task:task-a'),
-        "A's own task is rooted"
+        !rootsA.some((n) => n.id === 'task:task-a'),
+        "A does not clobber B's working set"
       )
       assert.ok(
         !rootsA.some((n) => n.id === 'task:task-b'),
