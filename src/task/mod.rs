@@ -8576,7 +8576,12 @@ pub async fn task_claim_with_delivery(
     }
     let from = task.status();
     let calling_session = Some(session.as_str()).filter(|s| claim::is_session(Some(s)));
-    let assignee = caller_assignee(&task, calling_session, arg_str(&args, "assignee"), true);
+    let assignee = caller_assignee(
+        &task,
+        calling_session,
+        named_assignee(&args).as_deref(),
+        true,
+    );
     let ctx = Ctx {
         reason: CLAIM_NOTE.to_string(),
         extraction_edge_exists: false,
@@ -8979,6 +8984,17 @@ pub async fn task_claim_with_delivery(
 
 // ── tool: neurostrata_task_update ──────────────────────────────────────────
 
+/// The `assignee` a call passes, trimmed. `unknown` and the caller's own
+/// session id are not names and count as not passed, so no path stores them;
+/// a blank one is kept, as it clears the assignee.
+fn named_assignee(args: &Value) -> Option<String> {
+    let session = caller_session_id(arg_str(args, "session_id"));
+    arg_str(args, "assignee")
+        .map(str::trim)
+        .filter(|a| a.is_empty() || claim::is_name(a, session.as_deref()))
+        .map(str::to_string)
+}
+
 /// The agent name a task tool's caller goes by, which a claim it makes
 /// (`claiming`) stores as the assignee: the one the call passes, else the
 /// stored one when it is the caller's, or was set on an open task ahead of
@@ -8989,7 +9005,7 @@ fn caller_assignee(
     named: Option<&str>,
     claiming: bool,
 ) -> Option<String> {
-    if let Some(named) = named.filter(|a| claim::is_name(a, session)) {
+    if let Some(named) = named.filter(|a| !a.is_empty()) {
         return Some(named.to_string());
     }
     let row = task.payload.metadata.get("task");
@@ -9082,7 +9098,7 @@ pub async fn handle_task_update(
             return "ERROR: 'priority' must be an integer from 0 to 4 (0 is highest).".to_string();
         }
     };
-    let assignee = arg_str(&args, "assignee").map(|s| s.to_string());
+    let assignee = named_assignee(&args);
     let add_labels = match string_list(&args, "add_labels") {
         Ok(v) => v,
         Err(e) => return e,
@@ -23423,6 +23439,24 @@ exit 0
                 assert_eq!(entry["by"], token("ses_t"), "{entry}");
                 assert!(stored_task(&store, &id).await["assignee"].is_null());
             }
+        }
+
+        // Nor does an assignment store one: the next claimer does not inherit
+        // the assigning session's id, and a holder keeps its name.
+        for placeholder in ["unknown", " ses_u "] {
+            let id = create_task(&store, "MyProj", "assigned a placeholder", 2).await;
+            let assign = json!({ "session_id": "ses_u", "assignee": placeholder, "note": "x" });
+            ok("assign", update_with(&store, &id, assign.clone()).await);
+            assert!(stored_task(&store, &id).await["assignee"].is_null());
+            let claim = json!({ "session_id": "ses_v", "status": "in_progress", "note": "go" });
+            ok("claim", update_with(&store, &id, claim).await);
+            let entry = newest_entries(&store, &id, 1).await.remove(0);
+            assert_eq!(entry["by"], token("ses_v"), "{entry}");
+
+            let id = create_task(&store, "MyProj", "named holder", 2).await;
+            claim_as(&store, &id, "ses_u").await;
+            ok("assign", update_with(&store, &id, assign).await);
+            assert_eq!(stored_task(&store, &id).await["assignee"], "agent-ses_u");
         }
 
         // Receipts are the caller's too: trimmed, and empty without one.
