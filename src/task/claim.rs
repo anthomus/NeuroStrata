@@ -463,7 +463,10 @@ pub fn is_name(assignee: &str, session: Option<&str>) -> bool {
 /// placeholder for a claimer without one: `unknown`, or its session id, which
 /// a handover then left behind for the next holder.
 pub fn stored_name(task: Option<&Value>) -> Option<String> {
-    let name = legacy_view_of(task).assignee.filter(|a| is_name(a, None))?;
+    let name = legacy_view_of(task)
+        .assignee
+        .map(str::trim)
+        .filter(|a| is_name(a, None))?;
     let is_session_id = task.and_then(read_claim).is_some_and(|c| {
         c.holder.session_id == name || c.history.iter().any(|h| h.holder.session_id == name)
     });

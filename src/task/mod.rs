@@ -8996,17 +8996,17 @@ fn named_assignee(args: &Value) -> Option<String> {
 }
 
 /// The agent name a task tool's caller goes by, which a claim it makes
-/// (`claiming`) stores as the assignee: the one the call passes, else the
-/// stored one when it is the caller's, or was set on an open task ahead of
-/// the claim.
+/// (`claiming`) stores as the assignee: the one the call passes (none when
+/// blank), else the stored one when it is the caller's, or was set on an open
+/// task ahead of the claim.
 fn caller_assignee(
     task: &Task,
     session: Option<&str>,
     named: Option<&str>,
     claiming: bool,
 ) -> Option<String> {
-    if let Some(named) = named.filter(|a| !a.is_empty()) {
-        return Some(named.to_string());
+    if let Some(named) = named {
+        return (!named.is_empty()).then(|| named.to_string());
     }
     let row = task.payload.metadata.get("task");
     let holder = claim::assignee_holder(row);
@@ -9117,7 +9117,7 @@ pub async fn handle_task_update(
         && add_labels.is_empty()
         && !has_blocked_by
     {
-        return "ERROR: nothing to update: pass at least one of title, status, note, priority, assignee, add_labels, blocked_by.".to_string();
+        return "ERROR: nothing to update: pass at least one of title, status, note, priority, assignee, add_labels, blocked_by. `unknown` and your own session id are not assignee names.".to_string();
     }
 
     // Every field this call can write is judged before the row is loaded or
@@ -23377,7 +23377,7 @@ exit 0
         // An older version stored a placeholder for a claimer without a name:
         // `unknown`, its session id, or that of the holder before a handover.
         // None is a name.
-        for placeholder in ["unknown", "ses_q", "ses_p"] {
+        for placeholder in ["unknown", "ses_q", "ses_p", " ses_p "] {
             edit_task(&store, &handed, |t| t["assignee"] = json!(placeholder)).await;
             let note = json!({ "session_id": "ses_q", "note": placeholder });
             ok(
@@ -23457,6 +23457,29 @@ exit 0
             claim_as(&store, &id, "ses_u").await;
             ok("assign", update_with(&store, &id, assign).await);
             assert_eq!(stored_task(&store, &id).await["assignee"], "agent-ses_u");
+        }
+
+        let id = create_task(&store, "MyProj", "only a placeholder", 2).await;
+        let only = json!({ "session_id": "ses_u", "assignee": "ses_u" });
+        let refused = update_with(&store, &id, only).await;
+        assert!(refused.contains("are not assignee names"), "{refused}");
+
+        // A blank assignee on a claim means no name, also on a task assigned
+        // ahead of it.
+        for tool in ["claim", "update"] {
+            let id = create_task(&store, "MyProj", "cleared", 2).await;
+            edit_task(&store, &id, |t| t["assignee"] = json!("alice")).await;
+            let args = json!({ "namespace": "MyProj", "id": id, "session_id": "ses_w",
+                               "status": "in_progress", "assignee": " ", "note": "go" });
+            let reply = if tool == "claim" {
+                handle_task_claim(args, store.clone()).await
+            } else {
+                update_with(&store, &id, args).await
+            };
+            ok(tool, reply);
+            let entry = newest_entries(&store, &id, 1).await.remove(0);
+            assert_eq!(entry["by"], token("ses_w"), "{entry}");
+            assert!(stored_task(&store, &id).await["assignee"].is_null());
         }
 
         // Receipts are the caller's too: trimmed, and empty without one.
