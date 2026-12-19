@@ -31,12 +31,10 @@ Snapshot and task views derive taxonomy visibility from the existing ReBAC polic
 
 `neurostrata_taxonomy(operation: "advise", top_k: 5)` returns the top 5 recommendations. `thesis` and `concept` rows default to `eligibility: "private"` and are filtered by `rebac::can_read_memory` across all operations. Auto-briefing in `neurostrata_get_snapshot` (`<= 800` chars) and `subagent_prompt_injection` (`<= 1200` chars) includes only unrestricted (`is_public_access_policy`) rows. Both first probe `"concept"` and `"thesis"` rows by type for active, non-conflicting, unrestricted entries: a namespace with no visible taxonomy rows returns immediately without listing the rest of the namespace or its edges, a thesis-only namespace renders directly from the probed thesis rows without a full namespace scan, a concept-present namespace short-circuits after the first typed `"concept"` probe, and any probe error conservatively falls back to the full read. The snapshot's R5 readiness view (`snapshot_taxonomy_section_and_readiness`) is built from the same probed view as the taxonomy section, so readiness never reads the namespace whole on its own and its totals cannot diverge from the section.
 
-Source of truth: `src/rdf/taxonomy.rs`.
+Source of truth: `src/rdf/taxonomy.rs`. The taxonomy handler resolves the effective principal through `ActionSecurityContext` (`authenticated_principal` and `requested_principal`); it sets `session_id: None` because taxonomy operations never change task claims, while session-scoped `TransitionTask` holder checks apply to `neurostrata_action` and scenario `apply_action` calls.
 
 Note: review-record comment tags were replaced with rationale prose in `src/rdf/taxonomy.rs`; no behavior change.
 
 Note: `render_snapshot_taxonomy_section` is a test-only rendering helper; the production snapshot path is `snapshot_taxonomy_section_and_readiness` (`src/rdf/taxonomy.rs`); no behavior change.
 
 Follow-up: legacy taxonomy migration planner shares one thesis/concept mapping step (`note_legacy_mapping`, #695 N5) in `src/rdf/taxonomy.rs`; inactive legacy rows are deferred so planning is independent of inventory order (task `neurostrata-m9pc`).
-
-Taxonomy writes build their action security context with no caller session (`session_id: None`). They never change a task's status, so the task holder check that actions run does not apply to them.
