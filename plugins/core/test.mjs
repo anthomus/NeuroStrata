@@ -14174,7 +14174,11 @@ describe('Task 5: tier 0 / tier 2 split rendering', () => {
     // The rendered bound applies after escaping: these values keep their
     // stable identity instead of tripling into the handoff's share.
     assert.ok(header.includes(wsHash('%'.repeat(128))), header)
-    assert.ok(header.includes(wsHash('%'.repeat(32))), header)
+    // The status has 32 bytes, less than a whole SHA-256.
+    const status = `[${wsHash('%'.repeat(32)).slice(0, 32)}]`
+    assert.ok(header.includes(status), header)
+    const full = renderWorkingSetFrame(state, parent).text.split('\n')[0]
+    assert.ok(full.includes(status), full)
     assert.ok(!header.includes('%25%25%25%25'), header)
     const line = delta.text
       .split('\n')

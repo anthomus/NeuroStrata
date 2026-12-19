@@ -998,8 +998,8 @@ Every emitted line, including the final line, ends in exactly one LF. Lines are
 joined without an additional trailing LF. Header values are single-line,
 control-free, and bounded after escaping: namespace 128 bytes, task ID 128
 bytes, status 32 bytes. A value whose rendered (escaped) form would exceed its
-bound uses its stable SHA-256 identity, so an escape-heavy header cannot
-consume the handoff's share of the 1,024-byte reserve.
+bound uses its stable SHA-256 identity, cut to that bound, so an escape-heavy
+header cannot consume the handoff's share of the 1,024-byte reserve.
 All dynamic frame text percent-encodes `%`, `[`, and `]` before rendering, so
 rules, summaries, and IDs cannot forge NeuroStrata block markers; expansion
 still returns the original text.
