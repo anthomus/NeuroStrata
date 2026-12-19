@@ -3006,6 +3006,8 @@ function wsScope(value) {
         return null;
     if (!wsText(value.namespace, 128) || !wsText(value.sessionId, 256))
         return null;
+    if (!value.sessionId.trim())
+        return null;
     if (!wsU32(value.epoch))
         return null;
     return {
@@ -3462,14 +3464,32 @@ function wsInspectWorkingSet(raw, active) {
         : { state: adopted, refusal: null };
 }
 /**
- * Writer policy: only a state that is this session's at this epoch may be
- * mutated. Anything else is named in a warning and left byte-identical, so an
- * older caller can never downgrade a newer working set or claim a foreign one.
+ * Writer policy: a writer may change this session's state at this epoch. A
+ * state of another session in the same project and namespace is replaced with
+ * a blank one of this session: the file has one slot and nothing clears it when
+ * a session ends, so keeping that state would leave every later session without
+ * its own. A child session (an OpenCode subagent) never replaces one, because
+ * its parent is still running. Anything else is named in a warning and left byte-identical, so an
+ * older caller can never downgrade a newer working set or claim another
+ * project's.
  */
 function wsWritableWorkingSet(sessionPath, active, raw) {
+    const owner = wsRecord(raw);
+    if (owner !== null &&
+        owner.session_id !== active.sessionId &&
+        wsSameWorkingSetIdentity({ ...owner, session_id: active.sessionId }, active)) {
+        if (!wsText(owner.session_id, 256) || !owner.session_id.trim()) {
+            warnSessionFile(`working-set-unreadable:${sessionPath}`, `${sessionPath} holds a working set with no verifiable owner or epoch; leaving it untouched`);
+            return null;
+        }
+        // An OpenCode subagent is a child session: its parent is still running.
+        if (rootSessionOf(active.sessionId) !== active.sessionId)
+            return null;
+        return wsBlankState(active);
+    }
     const held = wsInspectWorkingSet(raw, active);
     if (held.refusal === 'foreign') {
-        warnSessionFile(`working-set:${sessionPath}`, `${sessionPath} holds a working set for another project, namespace or session; leaving it untouched`);
+        warnSessionFile(`working-set:${sessionPath}`, `${sessionPath} holds a working set for another project or namespace; leaving it untouched`);
         return null;
     }
     if (held.refusal === 'unreadable') {
@@ -3665,8 +3685,7 @@ export async function persistWorkingSet(scopeInput, stateInput) {
             parent.working_set = state;
             return parent;
         }
-        // A foreign, unverifiable or newer-epoch working set is not this
-        // caller's to replace: the writer warns and keeps its bytes.
+        // wsWritableWorkingSet says which working sets this caller may replace.
         const held = wsWritableWorkingSet(sessionPath, scope, parent.working_set);
         if (held === null)
             return undefined;
@@ -4355,10 +4374,9 @@ export async function recordReadOutput(scopeInput, rawText, toolName, filePath, 
         const held = Object.hasOwn(parent, 'working_set')
             ? wsWritableWorkingSet(sessionPath, scope, parent.working_set)
             : wsBlankState(scope);
-        if (held === null) {
-            warnSessionFile(`working-set-sweep:${sessionPath}`, `${sessionPath}: the read record was not persisted because the working set refused update`);
+        // wsWritableWorkingSet already warned, where there is a reason to.
+        if (held === null)
             return undefined;
-        }
         wsRecordToolOutput(held, scope, output);
         const next = wsValidateState(sweepWorkingSet(held), scope);
         if (next === null) {
@@ -7636,8 +7654,9 @@ export async function sessionContextHandler(event, config) {
                 omitImmortalRules: true
             });
             const tier0Changed = upsertWorkingSetSystemPrefix(event.system, tier0.text);
-            // The plugin's own frame is not history, so it does not count there.
-            if (cycle.changed)
+            // The plugin's own frame is not history, so it does not count there. A
+            // subagent saves no frame, so it cannot tell a change: it folds nothing.
+            if (cycle.changed && rootSessionOf(scope.sessionId) === scope.sessionId)
                 event.messages = projectWorkingSetMessages(event.messages.filter((message) => !wsIsOwnMessage(message)), state).messages;
             upsertWorkingSetMessageTailDelta(event.messages, delta.text);
             // Persist the golden mark only when this call demonstrably delivered the
