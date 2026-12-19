@@ -730,9 +730,10 @@ test('preToolUse keeps the arguments of a JSON-string toolArgs (#830)', () => {
       for (const sent of [args, JSON.stringify(args)]) {
         const reply = pre(tool, sent)
         assert.equal(reply.permissionDecision, 'allow', tool)
-        // What the tool runs with; a stamped tool also gets the session id.
-        const ran = reply.modifiedArgs ?? args
-        assert.deepEqual({ ...ran, session_id }, { ...args, session_id }, tool)
+        // A stamped tool gets the session id added, and nothing else changes.
+        if (reply.modifiedArgs !== undefined) {
+          assert.deepEqual(reply.modifiedArgs, { ...args, session_id }, tool)
+        }
       }
     }
     assert.deepEqual(
