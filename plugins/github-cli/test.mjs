@@ -772,9 +772,13 @@ test('preToolUse keeps the arguments of a JSON-string toolArgs (#830)', () => {
     // The PreToolUse spelling, and an event that names itself nowhere.
     const note = calls.neurostrata_task_update
     const tool = 'neurostrata_task_update'
+    const named = { tool_name: tool, hook_event_name: 'PreToolUse' }
     for (const [event, name] of [
-      [{ tool_name: tool, hook_event_name: 'PreToolUse' }, 'tool_input'],
-      [{ toolName: tool }, 'toolArgs']
+      [named, 'tool_input'],
+      [{ toolName: tool }, 'toolArgs'],
+      [{ toolName: tool }, 'tool_args'],
+      [{ toolName: tool }, 'input'],
+      [{ toolName: tool }, 'args']
     ]) {
       const hook = (input) =>
         runGithubReply({ session_id, ...event, [name]: input }, '', root).reply

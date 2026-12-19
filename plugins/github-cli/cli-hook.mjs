@@ -116,10 +116,17 @@ function noOpReply(name) {
   return {}
 }
 
-// Copilot sends toolArgs as an object or as its JSON text, and core reads
-// arguments only from an object. Other text is passed on as it came.
+// The call's arguments, under any name a host or core uses for them. Copilot
+// sends an object or its JSON text, and core reads arguments only from an
+// object. Other text is passed on as it came.
 function toolArguments(event) {
-  const args = event.toolArgs ?? event.tool_args ?? event.tool_input ?? {}
+  const args =
+    event.toolArgs ??
+    event.tool_args ??
+    event.tool_input ??
+    event.input ??
+    event.args ??
+    {}
   if (typeof args !== 'string') return args
   try {
     const parsed = JSON.parse(args)
@@ -288,10 +295,7 @@ async function main() {
   } else if (name === 'PreToolUse') {
     // Core edits the arguments it is given; the event keeps its own copy.
     const own = structuredClone(event)
-    const sent = event.toolArgs ?? event.tool_args ?? event.tool_input ?? null
-    out = await handler(
-      sent === null ? own : { ...own, tool_input: toolArguments(own) }
-    )
+    out = await handler({ ...own, tool_input: toolArguments(own) })
     const hook = out?.hookSpecificOutput
     if (hook && !changedArguments(hook, event)) delete hook.updatedInput
   } else if (name === 'sessionStart') {
