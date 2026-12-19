@@ -453,6 +453,19 @@ pub fn assignee_holder(task: Option<&Value>) -> Option<String> {
     (!cleared).then_some(claim.holder.session_id)
 }
 
+/// The stored assignee when it is an agent's name. Older versions stored a
+/// placeholder for a claimer without one: `unknown`, or its session id, which
+/// a handover then left behind for the next holder.
+pub fn stored_name(task: Option<&Value>) -> Option<String> {
+    let name = legacy_view_of(task)
+        .assignee
+        .filter(|a| !is_blank(Some(a)) && *a != "unknown")?;
+    let is_session_id = task.and_then(read_claim).is_some_and(|c| {
+        c.holder.session_id == name || c.history.iter().any(|h| h.holder.session_id == name)
+    });
+    (!is_session_id).then(|| name.to_string())
+}
+
 /// Sets `assignee` alone: an assignment that does not change who holds the
 /// claim (a compatibility copy, not part of `claim`).
 pub fn set_assignee(task: &mut Map<String, Value>, assignee: &str) {

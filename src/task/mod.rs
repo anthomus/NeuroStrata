@@ -8923,26 +8923,22 @@ pub async fn task_claim_with_delivery(
 
 /// The agent name a task tool's caller goes by, which a claim it makes
 /// (`claiming`) stores as the assignee: the one the call passes, else the
-/// stored one when it is the caller's, or was set ahead for whoever claims.
+/// stored one when it is the caller's, or was set on an open task ahead of
+/// the claim.
 fn caller_assignee(
     task: &Task,
     session: Option<&str>,
     named: Option<&str>,
     claiming: bool,
 ) -> Option<String> {
-    let holder = claim::assignee_holder(task.payload.metadata.get("task"));
+    if let Some(named) = named.filter(|a| !claim::is_blank(Some(a))) {
+        return Some(named.to_string());
+    }
+    let row = task.payload.metadata.get("task");
+    let holder = claim::assignee_holder(row);
     let own = session.is_some() && holder.as_deref() == session;
-    let stored = task
-        .claim_fields()
-        .assignee
-        .filter(|_| own || (claiming && holder.is_none()))
-        // Older versions stored the session id of a claimer without a name.
-        .filter(|a| Some(*a) != session);
-    [named, stored]
-        .into_iter()
-        .flatten()
-        .find(|a| !claim::is_blank(Some(a)))
-        .map(str::to_string)
+    let set_ahead = claiming && holder.is_none() && task.status() == Status::Open;
+    claim::stored_name(row).filter(|_| own || set_ahead)
 }
 
 /// Who a history entry is `by`: the caller's name, else its public session
@@ -22697,16 +22693,44 @@ exit 0
         let entry = newest_entries(&store, &handed, 1).await.remove(0);
         assert_eq!(entry["by"], token("ses_q"), "{entry}");
 
-        // A row from an older version holds the raw session id as assignee:
-        // it is not a name. task_claim without an assignee stores none.
-        edit_task(&store, &handed, |t| t["assignee"] = json!("ses_q")).await;
-        let note = json!({ "session_id": "ses_q", "note": "older row" });
-        ok(
-            "note on older row",
-            update_with(&store, &handed, note).await,
-        );
-        let entry = newest_entries(&store, &handed, 1).await.remove(0);
-        assert_eq!(entry["by"], token("ses_q"), "{entry}");
+        // An older version stored a placeholder for a claimer without a name:
+        // `unknown`, its session id, or that of the holder before a handover.
+        // None is a name.
+        for placeholder in ["unknown", "ses_q", "ses_p"] {
+            edit_task(&store, &handed, |t| t["assignee"] = json!(placeholder)).await;
+            let note = json!({ "session_id": "ses_q", "note": placeholder });
+            ok(
+                "note on older row",
+                update_with(&store, &handed, note).await,
+            );
+            let entry = newest_entries(&store, &handed, 1).await.remove(0);
+            assert_eq!(entry["by"], token("ses_q"), "{entry}");
+        }
+
+        // A task worked under a name without a session: a session that takes
+        // it over, or resumes it from blocked, does not get that name.
+        for status in ["in_progress", "blocked"] {
+            let loose = create_task(&store, "MyProj", "sessionless", 2).await;
+            edit_task(&store, &loose, |t| {
+                t["status"] = json!(status);
+                t["assignee"] = json!("alice");
+                t["updated_at"] = stamp_secs_ago(2 * 3600);
+            })
+            .await;
+            let claim = json!({ "namespace": "MyProj", "id": loose, "session_id": "ses_s",
+                                "status": "in_progress", "note": "mine" });
+            let reply = if status == "blocked" {
+                update_with(&store, &loose, claim).await
+            } else {
+                handle_task_claim(claim, store.clone()).await
+            };
+            ok(status, reply);
+            let entry = newest_entries(&store, &loose, 1).await.remove(0);
+            assert_eq!(entry["by"], token("ses_s"), "{entry}");
+            assert!(stored_task(&store, &loose).await["assignee"].is_null());
+        }
+
+        // task_claim without an assignee stores none.
         let unnamed = create_task(&store, "MyProj", "unnamed", 2).await;
         handle_task_claim(
             json!({ "namespace": "MyProj", "id": unnamed, "session_id": "ses_r" }),
@@ -22716,6 +22740,7 @@ exit 0
         let entry = newest_entries(&store, &unnamed, 1).await.remove(0);
         assert_eq!(entry["to"], "in_progress", "{entry}");
         assert_eq!(entry["by"], token("ses_r"), "{entry}");
+        assert!(stored_task(&store, &unnamed).await["assignee"].is_null());
 
         // Receipts are the caller's too: trimmed, and empty without one.
         let note = json!({ "session_id": " ses_b ", "note": "padded", "event_id": "ev-b" });
@@ -22734,7 +22759,7 @@ exit 0
             let stale = create_task(&store, "MyProj", "no session", 2).await;
             claim_as(&store, &stale, "ses_m").await;
             age_claim(&store, &stale).await;
-            let finished = complete_with(&store, &stale, extra).await;
+            let finished = complete_with(&store, &stale, extra.clone()).await;
             assert!(finished.is_ok(), "{finished:?}");
             let entry = newest_entries(&store, &stale, 1).await.remove(0);
             assert_eq!(entry["to"], "done", "{entry}");
@@ -22745,6 +22770,12 @@ exit 0
             );
             assert!(!receipt_present(
                 "ses_m",
+                &stale,
+                &format!("complete-{stale}")
+            ));
+            let session = extra["session_id"].as_str().unwrap_or_default();
+            assert!(receipt_present(
+                session,
                 &stale,
                 &format!("complete-{stale}")
             ));
@@ -22763,6 +22794,11 @@ exit 0
             (&json!("ses_j"), &token("ses_j")),
             "{entry}"
         );
+        assert!(receipt_present(
+            "ses_j",
+            &taken,
+            &format!("complete-{taken}")
+        ));
 
         // "unknown" names no session: it neither matches a legacy holder
         // stored as "unknown" nor inherits that holder's assignee.
