@@ -317,11 +317,17 @@ const EMBEDDED_NEUROSTRATA_TASK_AGENT_MD: &str =
 const SUBAGENT_RULE_MARKER: &str = "subagent_prompt_injection";
 const SUBAGENT_GRAPH_FIRST_RULE_SNIPPET: &str = "\n- **NEUROSTRATA GRAPH-FIRST & SUBAGENT CONTEXT RULE:** Honor the `### NeuroStrata Task & Graph Context` (`subagent_prompt_injection`) block in your prompt — every `[rule]` entry is a binding architectural constraint. Before editing any file, check whether its path and governing memory IDs (`mem-...`) are already listed under `### NeuroStrata Task & Graph Context` in your prompt. For any file you touch that is NOT listed in that block, call `neurostrata_memories_for_file` first (or `neurostrata_related` / `neurostrata_search_memory` with `mode`: `hybrid` (default) + `include_references`: true / `neurostrata_sparql_query`). Never leave `TODO`, `FIXME`, `stub`, or `phase-2` deferrals.\n";
 
-/// Claude Code tools the installed PreToolUse hook runs for. NotebookEdit
-/// writes files too, so it goes through the guard like Write and Edit.
-const CLAUDE_PRE_TOOL_USE_MATCHER: &str = "Read|Write|Edit|MultiEdit|NotebookEdit|Bash|Task";
-/// The matcher older installers wrote, before NotebookEdit was guarded.
-const LEGACY_CLAUDE_PRE_TOOL_USE_MATCHER: &str = "Read|Write|Edit|MultiEdit|Bash|Task";
+/// Claude Code tools the installed PreToolUse and PostToolUse hooks run for.
+/// NotebookEdit writes files too, so it goes through the guard like Write and
+/// Edit. Claude Code launches subagents with `Agent`, older versions with
+/// `Task`.
+const CLAUDE_PRE_TOOL_USE_MATCHER: &str = "Read|Write|Edit|MultiEdit|NotebookEdit|Bash|Task|Agent";
+/// The matchers older installers wrote: before NotebookEdit was guarded, and
+/// before `Agent` was in it.
+const LEGACY_CLAUDE_PRE_TOOL_USE_MATCHERS: [&str; 2] = [
+    "Read|Write|Edit|MultiEdit|Bash|Task",
+    "Read|Write|Edit|MultiEdit|NotebookEdit|Bash|Task",
+];
 
 const KNOWN_HARNESSES: &[&str] = &[
     "opencode",
@@ -618,10 +624,6 @@ fn repair_installer_hook_command(
     Some(repaired)
 }
 
-/// The Claude tools whose PreToolUse runs the runner for file recall and the
-/// guard.
-const CLAUDE_FILE_TOOLS_MATCHER: &str = "Read|Write|Edit|MultiEdit|Bash|Task";
-
 /// The NeuroStrata MCP tools whose PreToolUse runs the runner so it can pass
 /// the session's project folder as `worktree` (task_claim, get_snapshot) and
 /// stamp the harness's session id: every tool in `SESSION_STAMPED_TOOLS` in
@@ -642,18 +644,21 @@ const LEGACY_SESSION_SCOPE_MATCHERS: [&str; 4] = [
     "mcp__.*__neurostrata_(task_claim|task_create|task_update|task_complete|get_snapshot|memories_for_file|related|search_memory|sparql_query|retrieve_context|get_memory|get_neighborhood)",
 ];
 
-/// Rewrite the installer's own PreToolUse entries that still carry one of
-/// [`LEGACY_SESSION_SCOPE_MATCHERS`] to [`SESSION_SCOPE_MATCHER`], so an
-/// upgrade widens that entry instead of adding a second one that would run
-/// the runner twice. `owned` says whether a hook command runs the
-/// installer's runner; a user's own hook is left as it is. In an entry that
-/// also holds a user's hook, the user's hook keeps the old matcher and the
-/// runner moves to a widened entry (unless one already runs it).
-fn widen_legacy_session_scope(
+/// Rewrite the installer's own `event` entries that still carry one of the
+/// `legacy` matchers to `current`, so an upgrade widens that entry instead of
+/// adding a second one that would run the runner twice. `owned` says whether
+/// a hook command runs the installer's runner; a user's own hook is left as
+/// it is. In an entry that also holds a user's hook, the user's hook keeps
+/// the old matcher and the runner moves to a widened entry (unless one
+/// already runs it).
+fn widen_legacy_matcher(
     hooks: &mut serde_json::Map<String, Value>,
+    event: &str,
+    legacy: &[&str],
+    current: &str,
     owned: impl Fn(&str) -> bool,
 ) {
-    let Some(entries) = hooks.get_mut("PreToolUse").and_then(Value::as_array_mut) else {
+    let Some(entries) = hooks.get_mut(event).and_then(Value::as_array_mut) else {
         return;
     };
     let runs_owned = |hook: &Value| {
@@ -666,7 +671,7 @@ fn widen_legacy_session_scope(
         let older = entry
             .get("matcher")
             .and_then(Value::as_str)
-            .is_some_and(|m| LEGACY_SESSION_SCOPE_MATCHERS.contains(&m));
+            .is_some_and(|m| legacy.contains(&m));
         if !older {
             continue;
         }
@@ -677,7 +682,7 @@ fn widen_legacy_session_scope(
             continue;
         }
         if list.iter().all(runs_owned) {
-            entry["matcher"] = json!(SESSION_SCOPE_MATCHER);
+            entry["matcher"] = json!(current);
             continue;
         }
         let (ours, theirs): (Vec<Value>, Vec<Value>) = list.drain(..).partition(runs_owned);
@@ -688,14 +693,14 @@ fn widen_legacy_session_scope(
         return;
     }
     let already = entries.iter().any(|entry| {
-        entry.get("matcher").and_then(Value::as_str) == Some(SESSION_SCOPE_MATCHER)
+        entry.get("matcher").and_then(Value::as_str) == Some(current)
             && entry
                 .get("hooks")
                 .and_then(Value::as_array)
                 .is_some_and(|list| list.iter().any(runs_owned))
     });
     if !already {
-        entries.push(json!({ "matcher": SESSION_SCOPE_MATCHER, "hooks": moved }));
+        entries.push(json!({ "matcher": current, "hooks": moved }));
     }
 }
 
@@ -1196,11 +1201,17 @@ fn wire_codex_hooks(
         ));
         return None;
     }
-    widen_legacy_session_scope(h_obj, |command| {
-        hook_command_runners(command)
-            .iter()
-            .any(|old_path| is_installer_runner(old_path, project_root, abs_runner))
-    });
+    widen_legacy_matcher(
+        h_obj,
+        "PreToolUse",
+        &LEGACY_SESSION_SCOPE_MATCHERS,
+        SESSION_SCOPE_MATCHER,
+        |command| {
+            hook_command_runners(command)
+                .iter()
+                .any(|old_path| is_installer_runner(old_path, project_root, abs_runner))
+        },
+    );
     for (event, matcher) in CODEX_HOOK_EVENTS {
         let entries = h_obj.entry(event).or_insert_with(|| json!([]));
         let Some(arr) = entries.as_array_mut() else {
@@ -3137,14 +3148,31 @@ fn wire_harness_config(
                             let runs = |command: &str| {
                                 installer_hook_parts(command, abs_runner, project_root).is_some()
                             };
-                            widen_legacy_session_scope(h_obj, runs);
+                            widen_legacy_matcher(
+                                h_obj,
+                                "PreToolUse",
+                                &LEGACY_SESSION_SCOPE_MATCHERS,
+                                SESSION_SCOPE_MATCHER,
+                                runs,
+                            );
+                            // Only an entry with the current command: an older
+                            // command the repair had to leave stays untouched.
+                            for event in ["PreToolUse", "PostToolUse"] {
+                                widen_legacy_matcher(
+                                    h_obj,
+                                    event,
+                                    &LEGACY_CLAUDE_PRE_TOOL_USE_MATCHERS,
+                                    CLAUDE_PRE_TOOL_USE_MATCHER,
+                                    |command| command == cmd,
+                                );
+                            }
                             if may_add {
                                 // Each event gets the runner unless an entry
                                 // already runs it, beside the user's own hooks.
                                 ensure_claude_hook(
                                     h_obj,
                                     "PreToolUse",
-                                    Some(CLAUDE_FILE_TOOLS_MATCHER),
+                                    Some(CLAUDE_PRE_TOOL_USE_MATCHER),
                                     |m| m != Some(SESSION_SCOPE_MATCHER),
                                     &cmd,
                                     &runs,
@@ -3184,30 +3212,6 @@ fn wire_harness_config(
                                 // context is compacted.
                                 for event in ["SessionEnd", "PreCompact"] {
                                     ensure_claude_hook(h_obj, event, None, |_| true, &cmd, &runs);
-                                }
-                            }
-                            // An older installer wrote a matcher without
-                            // NotebookEdit, so notebook edits skipped the
-                            // guard. Widen only our own entry, and only when
-                            // it still has that exact matcher.
-                            if let Some(entries) =
-                                h_obj.get_mut("PreToolUse").and_then(|v| v.as_array_mut())
-                            {
-                                for entry in entries {
-                                    let ours = entry["hooks"]
-                                        .as_array()
-                                        .map(|hooks| {
-                                            hooks.iter().any(|h| {
-                                                h["command"].as_str() == Some(cmd.as_str())
-                                            })
-                                        })
-                                        .unwrap_or(false);
-                                    if ours
-                                        && entry["matcher"].as_str()
-                                            == Some(LEGACY_CLAUDE_PRE_TOOL_USE_MATCHER)
-                                    {
-                                        entry["matcher"] = json!(CLAUDE_PRE_TOOL_USE_MATCHER);
-                                    }
                                 }
                             }
                         }
@@ -4578,11 +4582,11 @@ mod tests {
             "hooks": {
                 "PreToolUse": [
                     {
-                        "matcher": LEGACY_CLAUDE_PRE_TOOL_USE_MATCHER,
+                        "matcher": LEGACY_CLAUDE_PRE_TOOL_USE_MATCHERS[0],
                         "hooks": [{ "type": "command", "command": ours }]
                     },
                     {
-                        "matcher": LEGACY_CLAUDE_PRE_TOOL_USE_MATCHER,
+                        "matcher": LEGACY_CLAUDE_PRE_TOOL_USE_MATCHERS[0],
                         "hooks": [{ "type": "command", "command": "echo user-hook" }]
                     }
                 ],
@@ -4603,13 +4607,102 @@ mod tests {
             vec![
                 (CLAUDE_PRE_TOOL_USE_MATCHER.to_string(), ours.clone()),
                 (
-                    LEGACY_CLAUDE_PRE_TOOL_USE_MATCHER.to_string(),
+                    LEGACY_CLAUDE_PRE_TOOL_USE_MATCHERS[0].to_string(),
                     "echo user-hook".to_string()
                 ),
                 (SESSION_SCOPE_MATCHER.to_string(), ours.clone()),
             ],
             "only the installer's own entry is widened; session-scope stays"
         );
+    }
+
+    /// Claude Code launches subagents with the `Agent` tool (`Task` in older
+    /// versions). A fresh install runs the hook for it, and an entry with a
+    /// matcher an older installer wrote is widened in place. A user's hook,
+    /// and our own entry with a matcher the user edited, stay as they are.
+    #[test]
+    fn claude_hook_matcher_covers_agent_and_widens_older_installs() {
+        let current = "Read|Write|Edit|MultiEdit|NotebookEdit|Bash|Task|Agent";
+        let edited = "Read|Bash|Task";
+        for event in ["PreToolUse", "PostToolUse"] {
+            for start in [
+                "Read|Write|Edit|MultiEdit|Bash|Task",
+                "Read|Write|Edit|MultiEdit|NotebookEdit|Bash|Task",
+                edited,
+            ] {
+                let tmp = tempfile::tempdir().expect("tempdir");
+                std::fs::create_dir_all(tmp.path().join(".claude")).expect("create .claude");
+                let cfg = tmp.path().join(".claude/settings.local.json");
+                let install = || {
+                    let _ = auto_install_detected_plugins(
+                        tmp.path(),
+                        ConfigNamespace::Set("TestProj"),
+                        Some("claude"),
+                    );
+                    let doc: Value =
+                        serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
+                    doc
+                };
+                // The entries other than the session-scope one, in order.
+                let tool_entries = |doc: &Value| -> Vec<Value> {
+                    doc["hooks"][event]
+                        .as_array()
+                        .expect("event array")
+                        .iter()
+                        .filter(|e| e["matcher"] != json!(SESSION_SCOPE_MATCHER))
+                        .cloned()
+                        .collect()
+                };
+                let mut doc = install();
+                let fresh = tool_entries(&doc);
+                assert_eq!(fresh.len(), 1, "{event}: {doc}");
+                assert_eq!(
+                    fresh[0]["matcher"],
+                    json!(current),
+                    "{event}: fresh install"
+                );
+
+                let ours = fresh[0]["hooks"][0].clone();
+                let user = json!({ "type": "command", "command": "echo user-hook" });
+                doc["hooks"][event] = json!([
+                    { "matcher": start, "hooks": [ours.clone()] },
+                    { "matcher": start, "hooks": [user.clone()] }
+                ]);
+                std::fs::write(&cfg, serde_json::to_string_pretty(&doc).unwrap()).unwrap();
+                install();
+                let after = install();
+                let expected = if start == edited { edited } else { current };
+                assert_eq!(
+                    tool_entries(&after),
+                    vec![
+                        json!({ "matcher": expected, "hooks": [ours.clone()] }),
+                        json!({ "matcher": start, "hooks": [user.clone()] }),
+                    ],
+                    "{event}, from {start}"
+                );
+
+                // One entry holding both: the user's hook keeps its matcher.
+                doc["hooks"][event] = json!([
+                    { "matcher": start, "hooks": [user.clone(), ours.clone()] }
+                ]);
+                std::fs::write(&cfg, serde_json::to_string_pretty(&doc).unwrap()).unwrap();
+                install();
+                let after = install();
+                let expected = if start == edited {
+                    vec![json!({ "matcher": start, "hooks": [user, ours] })]
+                } else {
+                    vec![
+                        json!({ "matcher": start, "hooks": [user] }),
+                        json!({ "matcher": current, "hooks": [ours] }),
+                    ]
+                };
+                assert_eq!(
+                    tool_entries(&after),
+                    expected,
+                    "{event}, shared, from {start}"
+                );
+            }
+        }
     }
 
     #[test]

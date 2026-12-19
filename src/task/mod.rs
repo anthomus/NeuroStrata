@@ -5719,6 +5719,7 @@ const TASK_GOLDEN_RULE_MAX_BYTES: usize = 6500;
 
 /// Auto-retrieve relevant governing rules, memories, code symbols, and 1-hop
 /// graph edges for a task, and format a ready-to-paste subagent prompt block.
+#[cfg(test)]
 pub async fn build_task_graph_context(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
@@ -5729,11 +5730,21 @@ pub async fn build_task_graph_context(
     build_task_graph_context_with_delivery(store, namespace, task_id, vector, payload, None).await
 }
 
-/// As [`build_task_graph_context`], but rules the session already holds do not
-/// consume the reply budget. Otherwise a rule deferred by the cap is deferred
-/// again on every later call: the earlier rules still use the whole budget
-/// before `leave_out_delivered` can take them out (#746 review finding 1).
-pub async fn build_task_graph_context_with_delivery(
+/// A task's prompt block, and what its build found for the context JSON.
+struct TaskPromptBlock {
+    prompt: String,
+    golden_json: Vec<Value>,
+    held_golden_ids: Vec<String>,
+    held_golden_json: Vec<Value>,
+    hits_json: Vec<Value>,
+    conceptual_bridges: Value,
+    project_thesis: Value,
+    domain_concepts: Value,
+}
+
+/// The block alone, for a caller that sends no context JSON: the one-hop
+/// lookups behind `related_edges` and `next_hop_calls` never reach it.
+async fn task_prompt_block(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
     task_id: &str,
@@ -5743,7 +5754,7 @@ pub async fn build_task_graph_context_with_delivery(
         &crate::context::delivered::DeliveredLedger,
         &crate::context::delivered::SessionScope,
     )>,
-) -> (Value, String) {
+) -> TaskPromptBlock {
     let golden_rules = collect_golden_rules(store, namespace, None).await;
     let mut golden_json = Vec::new();
     // Every rule, also the held and deferred ones below: the byte budget is
@@ -5903,6 +5914,126 @@ pub async fn build_task_graph_context_with_delivery(
             break;
         }
     }
+    // Synthesise up to MAX_CONCEPTUAL_BRIDGES cross-domain 2-hop bridges from the
+    // retrieved seed memories to normative targets in a disjoint domain.
+    let conceptual_bridges = synthesize_conceptual_bridges(store, namespace, &hits_json).await;
+
+    // Context-budgeted (<= 1200 chars) unrestricted Project Thesis & matched SKOS concepts (`neurostrata-f0bn`).
+    let (project_thesis, domain_concepts, mut taxonomy_prompt) =
+        if let Some(lb) = VectorStore::as_any(&**store).downcast_ref::<LadybugStore>() {
+            crate::rdf::taxonomy::build_task_taxonomy_context(lb, namespace, &payload.content).await
+        } else {
+            (Value::Null, Value::Array(Vec::new()), String::new())
+        };
+
+    let mut bridges_prompt = conceptual_bridges
+        .as_array()
+        .map(|arr| {
+            if arr.is_empty() {
+                String::new()
+            } else {
+                let lines: Vec<String> = arr
+                    .iter()
+                    .filter_map(|b| {
+                        b.get("why_connected")
+                            .and_then(|v| v.as_str())
+                            .map(|s| format!("  - {s}"))
+                    })
+                    .collect();
+                format!("\n{TASK_BLOCK_BRIDGES_HEADER}\n{}", lines.join("\n"))
+            }
+        })
+        .unwrap_or_default();
+
+    // One renderer for both measuring and output. Cut the Goal line, then shed
+    // in R2.4 order until the block meets its target or only Golden Rules and
+    // the at most five other memory rows are left. The line that says what was
+    // left out is added last and not measured, so it never costs more content.
+    let goal: String = payload.content.chars().take(240).collect();
+    let (mut rows_out, mut bridges_out, mut background_out) = (0usize, false, false);
+    let subagent_prompt = loop {
+        let mut entries = golden_lines.clone();
+        entries.extend(kept_hits.iter().map(|(_, line)| line.clone()));
+        let render = |entries: &[String]| {
+            render_subagent_prompt(
+                namespace,
+                task_id,
+                &goal,
+                entries,
+                &bridges_prompt,
+                &taxonomy_prompt,
+            )
+        };
+        let candidate = render(&entries);
+        let chars = candidate.chars().count();
+        if chars > SUBAGENT_PROMPT_TARGET_CHARS {
+            if let Some(last) = kept_hits.iter().rposition(|(structural, _)| *structural) {
+                kept_hits.remove(last);
+                rows_out += 1;
+                continue;
+            }
+            if !bridges_prompt.is_empty() {
+                bridges_prompt = String::new();
+                bridges_out = true;
+                continue;
+            }
+            if !taxonomy_prompt.is_empty() {
+                taxonomy_prompt = String::new();
+                background_out = true;
+                continue;
+            }
+            tracing::warn!(
+                task_id,
+                chars,
+                golden_rules = golden_lines.len(),
+                "subagent prompt block is over its {SUBAGENT_PROMPT_TARGET_CHARS}-character target"
+            );
+        }
+        match left_out_line(rows_out, bridges_out, background_out) {
+            Some(line) => {
+                entries.push(line);
+                break render(&entries);
+            }
+            None => break candidate,
+        }
+    };
+    TaskPromptBlock {
+        prompt: subagent_prompt,
+        golden_json,
+        held_golden_ids,
+        held_golden_json,
+        hits_json,
+        conceptual_bridges,
+        project_thesis,
+        domain_concepts,
+    }
+}
+
+/// As [`build_task_graph_context`], but rules the session already holds do not
+/// consume the reply budget. Otherwise a rule deferred by the cap is deferred
+/// again on every later call: the earlier rules still use the whole budget
+/// before `leave_out_delivered` can take them out (#746 review finding 1).
+pub async fn build_task_graph_context_with_delivery(
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+    task_id: &str,
+    vector: &[f32],
+    payload: &MemoryPayload,
+    delivered_scope: Option<(
+        &crate::context::delivered::DeliveredLedger,
+        &crate::context::delivered::SessionScope,
+    )>,
+) -> (Value, String) {
+    let TaskPromptBlock {
+        prompt: subagent_prompt,
+        golden_json,
+        held_golden_ids,
+        held_golden_json,
+        hits_json,
+        conceptual_bridges,
+        project_thesis,
+        domain_concepts,
+    } = task_prompt_block(store, namespace, task_id, vector, payload, delivered_scope).await;
     // Partition the retrieved items into reserved normative memories and structural anchors.
     let normative_memories: Vec<Value> = hits_json
         .iter()
@@ -5920,18 +6051,6 @@ pub async fn build_task_graph_context_with_delivery(
         .take(MAX_STRUCTURAL_ANCHORS)
         .cloned()
         .collect();
-
-    // Synthesise up to MAX_CONCEPTUAL_BRIDGES cross-domain 2-hop bridges from the
-    // retrieved seed memories to normative targets in a disjoint domain.
-    let conceptual_bridges = synthesize_conceptual_bridges(store, namespace, &hits_json).await;
-
-    // Context-budgeted (<= 1200 chars) unrestricted Project Thesis & matched SKOS concepts (`neurostrata-f0bn`).
-    let (project_thesis, domain_concepts, mut taxonomy_prompt) =
-        if let Some(lb) = VectorStore::as_any(&**store).downcast_ref::<LadybugStore>() {
-            crate::rdf::taxonomy::build_task_taxonomy_context(lb, namespace, &payload.content).await
-        } else {
-            (Value::Null, Value::Array(Vec::new()), String::new())
-        };
 
     // R2.2/R2.3: collect at most MAX_RELATED_EDGES one-hop edges from at most
     // MAX_RELATED_SEEDS seed items, plus metadata-declared AST calls/imports.
@@ -6072,77 +6191,6 @@ pub async fn build_task_graph_context_with_delivery(
         auto_retrieved_context["held_golden_rules_snapshot"] = json!(held_golden_json);
     }
 
-    let mut bridges_prompt = conceptual_bridges
-        .as_array()
-        .map(|arr| {
-            if arr.is_empty() {
-                String::new()
-            } else {
-                let lines: Vec<String> = arr
-                    .iter()
-                    .filter_map(|b| {
-                        b.get("why_connected")
-                            .and_then(|v| v.as_str())
-                            .map(|s| format!("  - {s}"))
-                    })
-                    .collect();
-                format!("\n{TASK_BLOCK_BRIDGES_HEADER}\n{}", lines.join("\n"))
-            }
-        })
-        .unwrap_or_default();
-
-    // One renderer for both measuring and output. Cut the Goal line, then shed
-    // in R2.4 order until the block meets its target or only Golden Rules and
-    // the at most five other memory rows are left. The line that says what was
-    // left out is added last and not measured, so it never costs more content.
-    let goal: String = payload.content.chars().take(240).collect();
-    let (mut rows_out, mut bridges_out, mut background_out) = (0usize, false, false);
-    let subagent_prompt = loop {
-        let mut entries = golden_lines.clone();
-        entries.extend(kept_hits.iter().map(|(_, line)| line.clone()));
-        let render = |entries: &[String]| {
-            render_subagent_prompt(
-                namespace,
-                task_id,
-                &goal,
-                entries,
-                &bridges_prompt,
-                &taxonomy_prompt,
-            )
-        };
-        let candidate = render(&entries);
-        let chars = candidate.chars().count();
-        if chars > SUBAGENT_PROMPT_TARGET_CHARS {
-            if let Some(last) = kept_hits.iter().rposition(|(structural, _)| *structural) {
-                kept_hits.remove(last);
-                rows_out += 1;
-                continue;
-            }
-            if !bridges_prompt.is_empty() {
-                bridges_prompt = String::new();
-                bridges_out = true;
-                continue;
-            }
-            if !taxonomy_prompt.is_empty() {
-                taxonomy_prompt = String::new();
-                background_out = true;
-                continue;
-            }
-            tracing::warn!(
-                task_id,
-                chars,
-                golden_rules = golden_lines.len(),
-                "subagent prompt block is over its {SUBAGENT_PROMPT_TARGET_CHARS}-character target"
-            );
-        }
-        match left_out_line(rows_out, bridges_out, background_out) {
-            Some(line) => {
-                entries.push(line);
-                break render(&entries);
-            }
-            None => break candidate,
-        }
-    };
     (auto_retrieved_context, subagent_prompt)
 }
 
@@ -9460,9 +9508,8 @@ pub async fn handle_task_update(
     }
 
     let refreshed_prompt = if rename_note.is_some() && task.status() == Status::InProgress {
-        let (_hits, prompt) =
-            build_task_graph_context(&store, &namespace, &id, &vector, &task.payload).await;
-        Some(prompt)
+        let block = task_prompt_block(&store, &namespace, &id, &vector, &task.payload, None).await;
+        Some(block.prompt)
     } else {
         None
     };
@@ -9819,6 +9866,14 @@ pub async fn handle_task_list(args: Value, store: Arc<dyn VectorStore>) -> Strin
         },
     };
     let assignee_filter = arg_str(&args, "assignee").map(|s| s.to_string());
+    // A bad id is refused: read as "no id", it would build every task's block.
+    let id_filter = match args.get("id") {
+        None | Some(Value::Null) => None,
+        Some(_) => match required_str(&args, "id") {
+            Ok(id) => Some(id.to_string()),
+            Err(_) => return "ERROR: 'id' must be a task id.".to_string(),
+        },
+    };
     let include_done = args
         .get("include_done")
         .and_then(|v| v.as_bool())
@@ -9887,6 +9942,9 @@ pub async fn handle_task_list(args: Value, store: Arc<dyn VectorStore>) -> Strin
             claim::legacy_view_of(m.payload.metadata.get("task")).assignee == Some(who.as_str())
         });
     }
+    if let Some(id) = &id_filter {
+        tasks.retain(|m| &m.id == id);
+    }
     if !include_retired {
         tasks.retain(|m| !gate::is_retired(&m.payload.metadata, now));
     }
@@ -9928,7 +9986,7 @@ pub async fn handle_task_list(args: Value, store: Arc<dyn VectorStore>) -> Strin
     // the active task's id + subagent_prompt_injection in one task_list call.
     // For InProgress tasks: if cached subagent_prompt_injection starts with the
     // standard header "### NeuroStrata Task & Graph Context", ALWAYS recompute
-    // via build_task_graph_context (so archived rules / new rules are reflected).
+    // via task_prompt_block (so archived rules / new rules are reflected).
     // If cached does NOT start with that header (synthetic test fixture), keep it.
     for (i, m) in tasks.iter().enumerate() {
         if include_prompt_injection && gate::task_status(m) == Status::InProgress {
@@ -9955,10 +10013,10 @@ pub async fn handle_task_list(args: Value, store: Arc<dyn VectorStore>) -> Strin
                 .await
                 .map(|(_task, vec)| vec)
                 .unwrap_or_default();
-            let (_hits, prompt) =
-                build_task_graph_context(&store, &namespace, &m.id, &vector, &m.payload).await;
+            let block =
+                task_prompt_block(&store, &namespace, &m.id, &vector, &m.payload, None).await;
             if let Some(obj) = summaries[i].as_object_mut() {
-                obj.insert("subagent_prompt_injection".to_string(), json!(prompt));
+                obj.insert("subagent_prompt_injection".to_string(), json!(block.prompt));
             }
         }
     }
@@ -35314,12 +35372,9 @@ exit 0
         );
     }
 
-    /// Wave 3 / Task 3.1: `build_task_graph_context` partitions retrieved items into
-    /// reserved `normative_memories` and `structural_anchors`, synthesises 2-hop
-    /// cross-domain `conceptual_bridges`, and emits a `Cross-Domain Bridges`
-    /// section in the subagent prompt when bridges are present.
-    #[tokio::test]
-    async fn task_graph_context_partitions_normative_structural_and_conceptual_bridges() {
+    /// Namespace `probe` with a rule, two code rows, and the edges that make
+    /// the rule a cross-domain bridge two hops from the first.
+    async fn store_with_a_bridge() -> Arc<dyn VectorStore> {
         let store = store_with_namespace("probe").await;
 
         // M1: normative rule governing src/server.rs (backend domain).
@@ -35403,6 +35458,81 @@ exit 0
                 .await
                 .expect("seed bridge edge");
         }
+        store
+    }
+
+    /// A subagent launch asks for its own task's block: the listing then holds
+    /// that row alone, so no other task's block is built.
+    #[tokio::test]
+    async fn task_list_with_an_id_returns_that_task_alone() {
+        let store = store_with_a_bridge().await;
+        let task = json!({ "status": "in_progress", "priority": 1 });
+        for id in ["probe-t1", "probe-t10"] {
+            let title = format!("work on {id}, which mentions probe-t1");
+            upsert_task_row(&store, "probe", id, &title, task.clone(), json!({})).await;
+        }
+        let list = |id: Value| {
+            let args = json!({ "namespace": "probe", "status": "in_progress", "id": id });
+            handle_task_list(args, store.clone())
+        };
+
+        let reply: Value = serde_json::from_str(&list(json!("probe-t1")).await).unwrap();
+        assert_eq!(reply["count"], 1, "{reply}");
+        assert_eq!(reply["tasks"][0]["id"], "probe-t1");
+        let block = reply["tasks"][0]["subagent_prompt_injection"].as_str();
+        assert!(block.unwrap().contains("Task ID: `probe-t1`"), "{reply}");
+
+        let reply: Value = serde_json::from_str(&list(json!("probe-t9")).await).unwrap();
+        assert_eq!(reply["count"], 0, "{reply}");
+        // A wrong type must not turn into a listing of every task.
+        let reply = list(json!(7)).await;
+        assert!(reply.starts_with("ERROR"), "{reply}");
+    }
+
+    /// A listing wants the prompt alone, so it skips the one-hop lookups that
+    /// feed only the context JSON. The block stays the same, bridges included.
+    #[tokio::test]
+    async fn task_list_builds_the_same_block_without_the_context_lookups() {
+        let store = store_with_a_bridge().await;
+        let title = "review the harness adapter and its governing rule";
+        let task = json!({ "status": "in_progress", "priority": 1 });
+        upsert_task_row(&store, "probe", "probe-t1", title, task, json!({})).await;
+        let (vector, payload) = store.get("probe", "probe-t1").await.unwrap().unwrap();
+        let hops = VectorStore::as_any(&*store)
+            .downcast_ref::<LadybugStore>()
+            .unwrap()
+            .related_hops
+            .clone();
+
+        let (context, prompt) =
+            build_task_graph_context(&store, "probe", "probe-t1", &vector, &payload).await;
+        assert!(!context["items"].as_array().unwrap().is_empty());
+        assert!(!context["related_edges"].as_array().unwrap().is_empty());
+        assert!(prompt.contains("### Cross-Domain Bridges"), "{prompt}");
+        assert!(std::mem::take(&mut *hops.lock().unwrap()).contains(&1));
+
+        let args = json!({ "namespace": "probe", "include_prompt_injection": true });
+        let reply: Value =
+            serde_json::from_str(&handle_task_list(args, store.clone()).await).unwrap();
+        assert_eq!(
+            reply["tasks"][0]["subagent_prompt_injection"],
+            json!(prompt)
+        );
+        let hops = hops.lock().unwrap();
+        assert!(!hops.is_empty(), "the bridges are still looked up");
+        assert!(
+            hops.iter().all(|h| *h == 2),
+            "one-hop lookups ran: {hops:?}"
+        );
+    }
+
+    /// Wave 3 / Task 3.1: `build_task_graph_context` partitions retrieved items into
+    /// reserved `normative_memories` and `structural_anchors`, synthesises 2-hop
+    /// cross-domain `conceptual_bridges`, and emits a `Cross-Domain Bridges`
+    /// section in the subagent prompt when bridges are present.
+    #[tokio::test]
+    async fn task_graph_context_partitions_normative_structural_and_conceptual_bridges() {
+        let store = store_with_a_bridge().await;
 
         let payload = MemoryPayload {
             content: "review the harness adapter and its governing rule".to_string(),
