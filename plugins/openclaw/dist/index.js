@@ -6823,8 +6823,14 @@ function buildSubagentContextHeaderInternal(namespace, taskId, extraContext, opt
         lookupRule =
             '- Mandatory Graph-First Lookup Rule: Before editing any file, check whether its path and governing memory IDs (`mem-...`) are already listed in the auto-injected context block in your prompt. For any file you touch that is NOT listed in that block, call `neurostrata_memories_for_file` first (or `neurostrata_search_memory` / `neurostrata_related`).\n';
     }
+    const contextMissing = taskId &&
+        options?.taskLookupFailed &&
+        !isReadOnlySubagentAgent(options.agentId)
+        ? '- (Task context could not be loaded: call neurostrata_get_snapshot and neurostrata_search_memory)\n'
+        : '';
     return (`${SUBAGENT_CONTEXT_MARKER} (AUTO-INJECTED BY NEUROSTRATA PLUGIN)\n` +
         `- Namespace: \`${markdownCodeSpanValue(namespace)}\` | Active Task ID: \`${markdownCodeSpanValue(taskLabel)}\`\n` +
+        contextMissing +
         lookupRule +
         extra +
         `\n`);
@@ -7078,26 +7084,31 @@ async function taskListUntil(args, deadline) {
 }
 /**
  * The task a subagent launch belongs to, and its prompt block. With a session
- * id it is a task that session holds, never another session's: of several, the
- * one its session file names, else `knownTaskId`. Without one, `knownTaskId`.
- * The rows are listed without blocks first, then the one block is asked for:
- * the daemon runs a search per block. Both calls share one time limit, and a
- * failure never stops the launch.
+ * id it is a task that caller holds, never another session's or another
+ * subagent's: a subagent's own claim first, then the session's own; of several,
+ * the one the session file names, else `knownTaskId`. Without one,
+ * `knownTaskId` while it is in progress. The rows are listed without blocks
+ * first, then the one block is asked for: the daemon runs a search per block.
+ * Both calls share one time limit, and a failure never stops the launch.
  */
-async function lookUpLaunchTask(namespace, knownTaskId, sessionId) {
+async function lookUpLaunchTask(namespace, knownTaskId, sessionId, agentId) {
     const deadline = Date.now() + config.subagentLookupTimeoutMs;
     const listing = { namespace, status: 'in_progress' };
-    const session = sessionId ? callerSession(sessionId).sessionId : null;
+    const caller = sessionId ? callerSession(sessionId, agentId) : null;
+    const session = caller?.sessionId ?? null;
     const projectRoot = effectiveProjectRoot(config);
     const current = session
         ? (readActiveTaskId(projectRoot, session) ?? knownTaskId)
         : null;
-    /** 0 for a task this session does not hold in progress. */
+    /** 0 for a task this caller does not hold in progress. */
     const ownRank = (rec) => {
+        const holder = asString(rec.agent_id);
         const held = taskRank(rec, null, session, projectRoot) >= OWN_TASK_RANK;
-        return held && asString(rec.status) === 'in_progress'
-            ? taskRank(rec, current, session, projectRoot)
-            : 0;
+        if (!held || asString(rec.status) !== 'in_progress')
+            return 0;
+        if (holder && holder !== caller?.agentId)
+            return 0;
+        return taskRank(rec, current, session, projectRoot) + (holder ? 10 : 0);
     };
     let taskId = session ? null : knownTaskId;
     let failed = false;
@@ -7116,19 +7127,23 @@ async function lookUpLaunchTask(namespace, knownTaskId, sessionId) {
             const rows = await taskListUntil({ ...listing, id: taskId, include_prompt_injection: true }, deadline);
             // A daemon from before the `id` filter lists every task.
             const own = rows.find((rec) => asString(rec.id) === taskId);
-            const block = asString(own?.subagent_prompt_injection);
             // The holder can change between the two requests.
-            if (session && !(own && ownRank(own)))
+            if (!own || (session && !ownRank(own)))
                 taskId = null;
-            else if (block)
-                cachedTaskInjection.set(taskId, block);
+            else {
+                const block = asString(own.subagent_prompt_injection);
+                if (block)
+                    cachedTaskInjection.set(taskId, block);
+                else
+                    failed = true;
+            }
         }
     }
     catch {
         failed = true;
     }
     const block = taskId ? (cachedTaskInjection.get(taskId) ?? null) : null;
-    return { taskId, block, failed };
+    return { taskId, block, failed, deadline };
 }
 /**
  * Prefetch governing memories for repo file paths mentioned in a subagent prompt and
@@ -7136,12 +7151,12 @@ async function lookUpLaunchTask(namespace, knownTaskId, sessionId) {
  * target prompt. Idempotent. `sessionId` is the launching session, whose own tasks
  * come before `taskId` (see [lookUpLaunchTask]).
  */
-export async function enrichAndInjectSubagentPrompt(target, namespace, taskId, sessionId) {
+export async function enrichAndInjectSubagentPrompt(target, namespace, taskId, sessionId, agentId) {
     if (typeof target.prompt !== 'string' ||
         target.prompt.includes(SUBAGENT_CONTEXT_MARKER)) {
         return false;
     }
-    const launch = await lookUpLaunchTask(namespace, taskId ?? null, sessionId);
+    const launch = await lookUpLaunchTask(namespace, taskId ?? null, sessionId, agentId);
     const headerOptions = {
         agentId: resolveSubagentAgentId(target),
         codeMode: detectCodeMode(pluginCtx, config),
@@ -7153,6 +7168,9 @@ export async function enrichAndInjectSubagentPrompt(target, namespace, taskId, s
     const files = extractRepoFilePaths(target.prompt).slice(0, 5);
     const seenInPrompt = new Set();
     for (const fp of files) {
+        // A daemon that did not answer in time is not asked again per file.
+        if (Date.now() >= launch.deadline)
+            break;
         try {
             const snippets = await recallMemoriesForSubagentFile(namespace, fp, seenInPrompt);
             extraLines.push(...snippets);
@@ -8752,7 +8770,7 @@ export async function handleHookEvent(event) {
         }
         // Subagent tools: enrich & inject subagent prompt, return allow + updatedInput.
         if (isSubagentTool(toolNameRaw)) {
-            await enrichAndInjectSubagentPrompt(toolInput, config.namespace, activeTaskGuessed ? null : activeTaskId, eventSessionId);
+            await enrichAndInjectSubagentPrompt(toolInput, config.namespace, activeTaskGuessed ? null : activeTaskId, eventSessionId, touchSession.agentId);
             // Codex rejects `continue` on PreToolUse replies; the allow decision
             // alone is the contract. `continue` stays on Stop replies below.
             return {

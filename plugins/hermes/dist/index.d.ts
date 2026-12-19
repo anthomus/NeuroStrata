@@ -959,7 +959,7 @@ export declare function detectCodeMode(ctx?: any, cfg?: PluginConfig): boolean;
 export interface SubagentHeaderOptions {
     agentId?: string | null;
     codeMode?: boolean;
-    /** The daemon did not answer, so whether a task is claimed is not known. */
+    /** The daemon did not answer: the task, or its context, is not known. */
     taskLookupFailed?: boolean;
 }
 /**
@@ -995,7 +995,7 @@ export declare function resolveActiveTaskFromDaemon(namespace: string, preferred
  * target prompt. Idempotent. `sessionId` is the launching session, whose own tasks
  * come before `taskId` (see [lookUpLaunchTask]).
  */
-export declare function enrichAndInjectSubagentPrompt(target: Record<string, unknown>, namespace: string, taskId?: string | null, sessionId?: string): Promise<boolean>;
+export declare function enrichAndInjectSubagentPrompt(target: Record<string, unknown>, namespace: string, taskId?: string | null, sessionId?: string, agentId?: string): Promise<boolean>;
 export declare let activeSessionId: string | null;
 export declare let activeTaskId: string | null;
 export declare let mutationsSinceNote: number;

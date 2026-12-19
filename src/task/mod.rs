@@ -1445,6 +1445,15 @@ pub fn task_summary(id: &str, payload: &MemoryPayload, with_history: bool) -> Va
         "created_at": field("created_at"),
         "updated_at": field("updated_at"),
     });
+    // Only for a claim a subagent took: its session holds the task, but a
+    // launch must not hand it to another subagent.
+    if let Some(agent) = task
+        .and_then(claim::read_claim)
+        .filter(|c| c.ended.is_none())
+        .and_then(|c| c.holder.agent_id)
+    {
+        summary["agent_id"] = json!(agent);
+    }
     let history = field("history");
     if with_history {
         // A task with no notes yet has no history field: an empty list, as
@@ -35487,6 +35496,49 @@ exit 0
         // A wrong type must not turn into a listing of every task.
         let reply = list(json!(7)).await;
         assert!(reply.starts_with("ERROR"), "{reply}");
+    }
+
+    /// A row names the subagent that holds the task, and only then.
+    #[tokio::test]
+    async fn task_list_names_the_subagent_that_holds_a_task() {
+        let store = store_with_namespace("MyProj").await;
+        let root = git_checkout();
+        let mut ids = Vec::new();
+        for agent in [None, Some("sub-1")] {
+            let id = create_task(&store, "MyProj", "split the work", 2).await;
+            let mut args = json!({
+                "id": id, "namespace": "MyProj", "assignee": "agent-a",
+                "session_id": if agent.is_some() { "s2" } else { "s1" },
+                "project_root": root.path().to_string_lossy(),
+            });
+            if let Some(agent) = agent {
+                args["agent_id"] = json!(agent);
+            }
+            let reply: Value =
+                serde_json::from_str(&handle_task_claim(args, store.clone()).await).unwrap();
+            assert_eq!(reply["claimed"], true, "{reply}");
+            ids.push(id);
+        }
+        let rows = async || {
+            let args = json!({ "namespace": "MyProj", "include_prompt_injection": false });
+            let reply: Value =
+                serde_json::from_str(&handle_task_list(args, store.clone()).await).unwrap();
+            let rows = reply["tasks"].as_array().unwrap().clone();
+            ids.iter()
+                .map(|id| rows.iter().find(|r| r["id"] == json!(id)).unwrap().clone())
+                .collect::<Vec<_>>()
+        };
+        let before = rows().await;
+        assert!(before[0].get("agent_id").is_none(), "{}", before[0]);
+        assert_eq!(before[1]["agent_id"], "sub-1", "{}", before[1]);
+
+        let args = json!({
+            "id": ids[1], "namespace": "MyProj", "session_id": "s2",
+            "status": "open", "note": "done here",
+        });
+        handle_task_update(args, store.clone()).await;
+        let after = rows().await;
+        assert!(after[1].get("agent_id").is_none(), "{}", after[1]);
     }
 
     /// A listing wants the prompt alone, so it skips the one-hop lookups that

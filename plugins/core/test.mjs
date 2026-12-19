@@ -1726,6 +1726,8 @@ describe('extractRepoFilePaths', () => {
 
 describe("a subagent launch gets only the launching session's own task", () => {
   const HEADER = '### NeuroStrata Task & Graph Context'
+  const CONTEXT_MISSING =
+    '- (Task context could not be loaded: call neurostrata_get_snapshot and neurostrata_search_memory)'
   const token = (sessionId) =>
     `sid:${createHash('sha256').update(`neurostrata:session:v1:${sessionId}`).digest('hex').slice(0, 16)}`
   const row = (id, sessionId, worktree = 'C:/elsewhere') => ({
@@ -1990,6 +1992,44 @@ describe("a subagent launch gets only the launching session's own task", () => {
     )
     assert.ok(prompt.includes('Active Task ID: `task-mine`'), prompt)
     assert.ok(!prompt.includes('### Block of'), prompt)
+    assert.ok(prompt.includes(CONTEXT_MISSING), prompt)
+  })
+
+  it('a reply without the block says the context is missing', async () => {
+    const { prompt } = await launch(() =>
+      JSON.stringify({ tasks: [row('task-mine', 'mine')] })
+    )
+    assert.ok(prompt.includes('Active Task ID: `task-mine`'), prompt)
+    assert.ok(prompt.includes(CONTEXT_MISSING), prompt)
+  })
+
+  it("a subagent's claim is not given to another subagent", async () => {
+    const taken = { ...row('task-a', 'mine', process.cwd()), agent_id: 'sub-1' }
+    const mine = row('task-b', 'mine')
+    const claimed = {
+      before: () =>
+        handleHookEvent({
+          hook_event_name: 'PreToolUse',
+          tool_name: 'neurostrata_task_claim',
+          tool_input: { id: 'task-a', namespace: 'ns' },
+          session_id: 'mine'
+        })
+    }
+    const both = await launch(listing([taken, mine]), claimed)
+    assert.ok(both.prompt.includes('### Block of task-b'), both.prompt)
+    assert.ok(!both.prompt.includes(CONTEXT_MISSING), both.prompt)
+
+    const alone = await launch(listing([taken]), claimed)
+    assert.ok(alone.prompt.includes('unclaimed (claim a task first)'))
+
+    const nested = await launch(listing([mine, taken]), {
+      event: { session_id: 'mine', agent_id: 'sub-1' }
+    })
+    assert.ok(nested.prompt.includes('### Block of task-a'), nested.prompt)
+    const other = await launch(listing([taken, mine]), {
+      event: { session_id: 'mine', agent_id: 'sub-2' }
+    })
+    assert.ok(other.prompt.includes('### Block of task-b'), other.prompt)
   })
 
   it('a task whose holder changes between the two requests is dropped', async () => {
@@ -2009,7 +2049,7 @@ describe("a subagent launch gets only the launching session's own task", () => {
       req.on('data', (c) => (body += c))
       req.on('end', () => {
         if (req.url === '/session/event') return // never answers
-        if (body.includes('neurostrata_task_list')) taskRequests++
+        if (body.includes('neurostrata_')) taskRequests++
         res.writeHead(503)
         res.end()
       })
@@ -2051,7 +2091,7 @@ describe("a subagent launch gets only the launching session's own task", () => {
         session_id: 'mine',
         cwd: base,
         tool_name: 'Agent',
-        tool_input: { prompt: 'do the work' }
+        tool_input: { prompt: 'change src/a.ts, src/b.ts and src/c.ts' }
       })
       const took = Date.now() - started
       const { permissionDecision, updatedInput } = out.hookSpecificOutput
