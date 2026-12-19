@@ -314,6 +314,78 @@ fn recheck_rows<const N: usize>(
     Ok(kept)
 }
 
+/// Whether JSON text spells a character as `\uXXXX`, so that it can hold a name
+/// that is not found in it as written. An escaped backslash before a `u`, as in
+/// a Windows path, is not one.
+fn has_unicode_escape(json: &str) -> bool {
+    let mut bytes = json.bytes();
+    while let Some(byte) = bytes.next() {
+        if byte == b'\\' && bytes.next() == Some(b'u') {
+            return true;
+        }
+    }
+    false
+}
+
+/// The rows of the exact-name pre-pass that can carry one of `targets` as their
+/// location, content or a metadata string, ignoring case; the caller decides.
+///
+/// Whole rows are read for these only. The scan passes over every searchable
+/// row of the namespace, so it leaves out each content too long to equal a
+/// target, and it looks for the target in the metadata's text before anything
+/// is parsed.
+fn exact_name_candidates(
+    conn: &Connection,
+    condition: &str,
+    targets: &[String],
+) -> Result<Vec<(String, MemoryPayload)>> {
+    let names: Vec<String> = targets.iter().map(|t| t.to_lowercase()).collect();
+    // As the metadata's text spells them: quoted, specials escaped. A capital
+    // sigma's lowercase depends on the letter before it, and in the text that
+    // can be the `n` of an escaped line break: both forms count as one.
+    let in_json: Vec<String> = names
+        .iter()
+        .map(|name| Value::String(name.replace('ς', "σ")).to_string())
+        .collect();
+    let has_sigma = in_json.iter().any(|name| name.contains('σ'));
+    // Lowercasing never shortens a text, so a longer content cannot match.
+    let longest = names.iter().map(|n| n.chars().count()).max().unwrap_or(0);
+    let query = format!(
+        "MATCH (m:Memory) WHERE {condition} RETURN m.id, m.location, m.metadata, CASE WHEN size(m.content) <= {longest} THEN m.content ELSE NULL END"
+    );
+    let mut ids = Vec::new();
+    for row in conn.query(&query)? {
+        let row = match row.row_result() {
+            Ok(row) => row,
+            Err(e) => {
+                // Disposition: as for a failed query here (warn, no further rows).
+                tracing::warn!("query failed: {e}");
+                break;
+            }
+        };
+        let is_name = |value: &lbug::Value| names.contains(&format!("{value}").to_lowercase());
+        let in_metadata = || {
+            let text = format!("{}", row[2]);
+            if has_unicode_escape(&text) {
+                return true;
+            }
+            let mut text = text.to_lowercase();
+            if has_sigma {
+                text = text.replace('ς', "σ");
+            }
+            in_json.iter().any(|name| text.contains(name))
+        };
+        if is_name(&row[1]) || is_name(&row[3]) || in_metadata() {
+            ids.push(format!("{}", row[0]));
+        }
+    }
+    let mut rows = rows_by_id(conn, None, ids.iter().map(String::as_str))?;
+    Ok(ids
+        .into_iter()
+        .filter_map(|id| rows.remove(&id).map(|payload| (id, payload)))
+        .collect())
+}
+
 /// Arguments for [`search_inner`], grouped so the shared routine stays within
 /// the argument-count lint without changing any caller's knobs.
 struct SearchInnerRequest<'a> {
@@ -587,23 +659,16 @@ async fn search_inner(
                     }
                     // `NOT NULL IN [...]` is NULL, so a row without a type
                     // needs its own clause to stay findable by name.
-                    let exact_q = format!(
-                        "MATCH (m:Memory) WHERE m.namespace = '{}' AND (m.memory_type IS NULL OR NOT m.memory_type IN [{}]) RETURN m.id, m.content, m.user_id, m.memory_type, m.agent_name, m.location, m.location_lines, m.metadata",
-                        safe_ns, excluded_types_str
+                    let candidates = exact_name_candidates(
+                        conn,
+                        &format!(
+                            "m.namespace = '{safe_ns}' AND (m.memory_type IS NULL OR NOT m.memory_type IN [{excluded_types_str}])"
+                        ),
+                        &targets,
                     );
-                    match conn.query(&exact_q) {
+                    match candidates {
                         Ok(rows) => {
-                            for row in rows {
-                                let row = match row.row_result() {
-                                    Ok(row) => row,
-                                    Err(e) => {
-                                        // Disposition: mirror this query's failure handling (warn, no further rows).
-                                        tracing::warn!("query failed: {e}");
-                                        break;
-                                    }
-                                };
-                                let id: String = format!("{}", row[0]);
-                                let payload = payload_of_row(&row);
+                            for (id, payload) in rows {
                                 if row_filter.excludes(&payload, now) { continue; }
                                 let metadata_val = &payload.metadata;
                                 if !domain_keys.is_empty() && !crate::domain::domain_keys(metadata_val).iter().any(|k| domain_keys.contains(k)) { continue; }
@@ -24596,84 +24661,162 @@ fn governs_a_file_inside(folder_id: &str, metadata: &Value) -> bool {
         })
 }
 
+/// A linked row as far as the `linked_files` census judges it.
+struct LinkedRow {
+    namespace: String,
+    location: String,
+    memory_type: String,
+    metadata: Value,
+}
+
+/// The rows behind the edges of one lookup, each read and parsed once. An edge
+/// query returns ids only: joined with whole rows it repeats a memory's text
+/// and metadata for every row the memory links to, megabytes per query. Read
+/// in the same store turn as the edges, so both show the same moment.
+struct EdgeRows<'r, 'db> {
+    conn: &'r Connection<'db>,
+    hits: HashMap<String, MemoryPayload>,
+    linked: HashMap<String, LinkedRow>,
+}
+
+impl<'r, 'db> EdgeRows<'r, 'db> {
+    fn new(conn: &'r Connection<'db>) -> Self {
+        Self {
+            conn,
+            hits: HashMap::new(),
+            linked: HashMap::new(),
+        }
+    }
+
+    fn load_hits<'a>(&mut self, ids: impl Iterator<Item = &'a str>) -> Result<()> {
+        let missing: Vec<&str> = ids.filter(|id| !self.hits.contains_key(*id)).collect();
+        let found = rows_by_id(self.conn, None, missing)?;
+        self.hits.extend(found);
+        Ok(())
+    }
+
+    /// Returns how many queries it ran: none when every row is loaded already.
+    fn load_linked<'a>(&mut self, ids: impl Iterator<Item = &'a str>) -> Result<usize> {
+        let mut seen = HashSet::new();
+        let missing = ids
+            .filter(|id| !self.linked.contains_key(*id) && seen.insert(*id))
+            .map(|id| format!("'{}'", escape_ladybug_string(id)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        if missing.is_empty() {
+            return Ok(0);
+        }
+        for row in self.conn.query(&format!(
+            "UNWIND [{missing}] AS wanted MATCH (m:Memory) WHERE m.id = wanted RETURN m.id, m.namespace, m.location, m.memory_type, m.metadata"
+        ))? {
+            let row = row.row_result()?;
+            self.linked.insert(
+                format!("{}", row[0]),
+                LinkedRow {
+                    namespace: format!("{}", row[1]),
+                    location: format!("{}", row[2]),
+                    memory_type: format!("{}", row[3]),
+                    metadata: parse_metadata_or_warn(&format!("{}", row[4]), "metadata"),
+                },
+            );
+        }
+        Ok(1)
+    }
+
+    fn hit(&self, id: &str) -> Result<&MemoryPayload> {
+        self.hits.get(id).ok_or_else(|| edge_without_row(id))
+    }
+
+    fn linked(&self, id: &str) -> Result<&LinkedRow> {
+        self.linked.get(id).ok_or_else(|| edge_without_row(id))
+    }
+}
+
+/// Reported, not skipped: a lookup that leaves out a memory must not look
+/// complete.
+fn edge_without_row(id: &str) -> anyhow::Error {
+    anyhow::anyhow!("an edge names the memory '{id}', but no row has that id")
+}
+
 /// Runs one edge query and turns its rows into hits. `kind_of` maps a returned
-/// target id, the hit's metadata and the edge's extractor (the optional 11th
+/// target id, the hit's metadata and the edge's extractor (the optional fourth
 /// column, empty when the query returns none) to the match kind it
 /// represents, or to `None` when that edge does not make the memory a match;
 /// `edge_name` names the relation in the explanation (`governs` vs
 /// `relates to`).
 fn edge_hits_from_rows(
-    conn: &Connection,
     query: &str,
     memory_types: &[String],
     kind_of: impl Fn(&str, &Value, &str) -> Option<GraphMatchKind>,
     edge_name: &str,
     census: &mut LinkedFilesCensus,
     active_by_ns: &mut std::collections::HashMap<String, ActiveGenerations>,
+    rows: &mut EdgeRows<'_, '_>,
 ) -> Result<Vec<MemoryHit>> {
+    let conn = rows.conn;
     let now = chrono::Utc::now().timestamp();
-    let rows = conn.query(query)?;
-    let mut hits = Vec::new();
-    for row in rows {
+    let mut edges = Vec::new();
+    for row in conn.query(query)? {
         let row = row.row_result()?;
-        let target_id = format!("{}", row[0]);
-        let id = format!("{}", row[1]);
-        let content = format!("{}", row[2]);
-        let memory_type = format!("{}", row[3]);
-        let metadata_str = format!("{}", row[4]);
-        let metadata: Value = match serde_json::from_str(&metadata_str) {
-            Ok(v) => v,
-            Err(e) => {
-                if !metadata_str.trim().is_empty() {
-                    tracing::warn!("corrupt metadata JSON in store row: {e}");
-                }
-                Value::Null
-            }
+        let extractor = match row.get(3) {
+            Some(lbug::Value::String(s)) => s.clone(),
+            _ => String::new(),
         };
+        edges.push((
+            format!("{}", row[0]),
+            format!("{}", row[1]),
+            format!("{}", row[2]),
+            extractor,
+        ));
+    }
+    rows.load_hits(edges.iter().map(|(_, id, _, _)| id.as_str()))?;
+    rows.load_linked(edges.iter().map(|(_, _, fan, _)| fan.as_str()))?;
 
+    let mut hits = Vec::new();
+    // One hit per edge: the join repeats it for every row it is linked to.
+    let mut seen = HashSet::new();
+    for (target_id, id, fan_id, extractor) in &edges {
         // The hit's own fan-out rides along with the hit: the query joins the
         // hit with every `GOVERNS`/`RELATES_TO` target it reaches, so the
-        // `linked_files` count costs no census query at all. The columns
-        // after the hit's own are the fan-out target's id, namespace,
-        // location, type and metadata.
-        let fan_id = format!("{}", row[5]);
-        let fan_ns = format!("{}", row[6]);
-        let fan_location = format!("{}", row[7]);
-        let fan_type = format!("{}", row[8]);
-        let fan_metadata = parse_metadata_or_warn(&format!("{}", row[9]), "metadata");
+        // `linked_files` count costs no census query at all. It is read in
+        // full, whether or not the hit itself survives the filters below.
+        let fan = rows.linked(fan_id)?;
         if let Some(key) = census_target_key(
             CensusTarget {
-                target: &fan_id,
-                target_ns: &fan_ns,
-                location: &fan_location,
-                target_type: &fan_type,
-                metadata: &fan_metadata,
+                target: fan_id,
+                target_ns: &fan.namespace,
+                location: &fan.location,
+                target_type: &fan.memory_type,
+                metadata: &fan.metadata,
                 active_by_ns,
             },
             conn,
             now,
         ) {
-            census.note(&id, key, fan_type == "directory");
+            census.note(id, key, fan.memory_type == "directory");
         }
-        // The join read this hit's fan-out in full, whether or not the hit
-        // itself survives the filters below.
+        if !seen.insert((target_id, id, extractor)) {
+            continue;
+        }
+        let MemoryPayload {
+            content,
+            memory_type,
+            metadata,
+            ..
+        } = rows.hit(id)?;
 
-        if !memory_types.is_empty() && !memory_types.iter().any(|t| t == &memory_type) {
+        if !memory_types.is_empty() && !memory_types.iter().any(|t| t == memory_type) {
             continue;
         }
         // The domain registry row is bookkeeping, not guidance for any file.
-        if is_archived(&metadata)
-            || is_retired_at(&metadata, now)
-            || is_mesh_conflicting(&metadata)
-            || is_registry_row(&metadata)
+        if is_archived(metadata)
+            || is_retired_at(metadata, now)
+            || is_mesh_conflicting(metadata)
+            || is_registry_row(metadata)
         {
             continue;
         }
-        let extractor = match row.get(10) {
-            Some(lbug::Value::String(s)) => s.as_str(),
-            _ => "",
-        };
-        let Some(match_kind) = kind_of(&target_id, &metadata, extractor) else {
+        let Some(match_kind) = kind_of(target_id, metadata, extractor) else {
             continue;
         };
         let access_count = metadata
@@ -24681,13 +24824,13 @@ fn edge_hits_from_rows(
             .and_then(|v| v.as_i64())
             .unwrap_or(0);
         hits.push(MemoryHit {
-            id,
-            memory_type,
-            content,
+            id: id.clone(),
+            memory_type: memory_type.clone(),
+            content: content.clone(),
             match_kind,
             access_count,
             explanation: format!("{} {}", edge_name, target_id),
-            metadata,
+            metadata: metadata.clone(),
             conceptual_bridges: Vec::new(),
             linked_files: 0,
         });
@@ -24706,13 +24849,13 @@ fn edge_hits_from_rows(
 /// The join is an inner join, and that is safe: a hit found here always has
 /// at least one `GOVERNS`/`RELATES_TO` edge -- the very edge that found it.
 fn graph_hits_from_edges(
-    conn: &Connection,
     namespace: &str,
     candidates: &[(String, GraphMatchKind)],
     file_ids: &[String],
     memory_types: &[String],
     census: &mut LinkedFilesCensus,
     active_by_ns: &mut std::collections::HashMap<String, ActiveGenerations>,
+    rows: &mut EdgeRows<'_, '_>,
 ) -> Result<Vec<MemoryHit>> {
     let safe_ns = escape_ladybug_string(namespace);
     let mut hits = Vec::new();
@@ -24729,11 +24872,10 @@ fn graph_hits_from_edges(
             .collect();
 
         let governs_query = format!(
-            "MATCH (m:Memory)-[:GOVERNS]->(t:Memory) WHERE t.id IN [{}] AND m.namespace = '{}' MATCH (m:Memory)-[:GOVERNS|RELATES_TO]-(fan:Memory) RETURN t.id, m.id, m.content, m.memory_type, m.metadata, fan.id, fan.namespace, fan.location, fan.memory_type, fan.metadata",
+            "MATCH (m:Memory)-[:GOVERNS]->(t:Memory) WHERE t.id IN [{}] AND m.namespace = '{}' MATCH (m:Memory)-[:GOVERNS|RELATES_TO]-(fan:Memory) RETURN t.id, m.id, fan.id",
             id_list, safe_ns
         );
         hits.extend(edge_hits_from_rows(
-            conn,
             &governs_query,
             memory_types,
             |target, _, _| {
@@ -24747,12 +24889,13 @@ fn graph_hits_from_edges(
             "governs",
             census,
             active_by_ns,
+            rows,
         )?);
 
         // RELATES_TO is undirected, so both orientations are queried explicitly
         // (the stored edge is still a directed row).
         let relates_out_query = format!(
-            "MATCH (m:Memory)-[r:RELATES_TO]->(t:Memory) WHERE t.id IN [{}] AND m.namespace = '{}' MATCH (m:Memory)-[:GOVERNS|RELATES_TO]-(fan:Memory) RETURN t.id, m.id, m.content, m.memory_type, m.metadata, fan.id, fan.namespace, fan.location, fan.memory_type, fan.metadata, r.extractor",
+            "MATCH (m:Memory)-[r:RELATES_TO]->(t:Memory) WHERE t.id IN [{}] AND m.namespace = '{}' MATCH (m:Memory)-[:GOVERNS|RELATES_TO]-(fan:Memory) RETURN t.id, m.id, fan.id, r.extractor",
             id_list, safe_ns
         );
         // Only this orientation carries automatic mention links (the mention
@@ -24760,7 +24903,6 @@ fn graph_hits_from_edges(
         // folder does not count when the memory governs a file inside it; a
         // declared link to the same folder is its own row and still counts.
         hits.extend(edge_hits_from_rows(
-            conn,
             &relates_out_query,
             memory_types,
             |target, metadata, extractor| {
@@ -24777,19 +24919,20 @@ fn graph_hits_from_edges(
             "relates to",
             census,
             active_by_ns,
+            rows,
         )?);
         let relates_in_query = format!(
-            "MATCH (m:Memory)<-[:RELATES_TO]-(t:Memory) WHERE t.id IN [{}] AND m.namespace = '{}' MATCH (m:Memory)-[:GOVERNS|RELATES_TO]-(fan:Memory) RETURN t.id, m.id, m.content, m.memory_type, m.metadata, fan.id, fan.namespace, fan.location, fan.memory_type, fan.metadata",
+            "MATCH (m:Memory)<-[:RELATES_TO]-(t:Memory) WHERE t.id IN [{}] AND m.namespace = '{}' MATCH (m:Memory)-[:GOVERNS|RELATES_TO]-(fan:Memory) RETURN t.id, m.id, fan.id",
             id_list, safe_ns
         );
         hits.extend(edge_hits_from_rows(
-            conn,
             &relates_in_query,
             memory_types,
             |_, _, _| Some(GraphMatchKind::Related),
             "relates to",
             census,
             active_by_ns,
+            rows,
         )?);
     }
 
@@ -24800,17 +24943,17 @@ fn graph_hits_from_edges(
             .collect::<Vec<_>>()
             .join(", ");
         let query = format!(
-            "MATCH (m:Memory)-[:GOVERNS]->(sym:Memory)<-[:CONTAINS]-(f:Memory) WHERE f.id IN [{}] AND m.namespace = '{}' MATCH (m:Memory)-[:GOVERNS|RELATES_TO]-(fan:Memory) RETURN sym.id, m.id, m.content, m.memory_type, m.metadata, fan.id, fan.namespace, fan.location, fan.memory_type, fan.metadata",
+            "MATCH (m:Memory)-[:GOVERNS]->(sym:Memory)<-[:CONTAINS]-(f:Memory) WHERE f.id IN [{}] AND m.namespace = '{}' MATCH (m:Memory)-[:GOVERNS|RELATES_TO]-(fan:Memory) RETURN sym.id, m.id, fan.id",
             file_list, safe_ns
         );
         hits.extend(edge_hits_from_rows(
-            conn,
             &query,
             memory_types,
             |_, _, _| Some(GraphMatchKind::SymbolTwoHop),
             "governs",
             census,
             active_by_ns,
+            rows,
         )?);
     }
 
@@ -25373,7 +25516,8 @@ fn set_linked_files_batched(
     Ok(())
 }
 
-/// Reads the fan-out of the metadata-fallback hits in ONE query.
+/// Reads the fan-out of the metadata-fallback hits in one query for the links
+/// and one for the linked rows the edge queries did not load yet.
 ///
 /// The fallback hits are the rows whose `metadata.governs` names the path but
 /// whose edge never materialised. Their fan-out used to be read in batches of
@@ -25389,44 +25533,44 @@ fn set_linked_files_batched(
 ///
 /// Returns how many queries it ran.
 fn read_fallback_fan_out(
-    conn: &Connection,
     safe_ns: &str,
     memory_types: &[String],
     fallback_ids: &std::collections::HashSet<String>,
     census: &mut LinkedFilesCensus,
     active_by_ns: &mut std::collections::HashMap<String, ActiveGenerations>,
+    rows: &mut EdgeRows<'_, '_>,
 ) -> Result<usize> {
     if fallback_ids.is_empty() {
         return Ok(0);
     }
+    let conn = rows.conn;
     let where_clause = match memory_type_condition(memory_types) {
         Some(tc) => format!("m.namespace = '{}' AND {}", safe_ns, tc),
         None => format!("m.namespace = '{}'", safe_ns),
     };
     let query = format!(
-        "MATCH (m:Memory)-[:GOVERNS|RELATES_TO]-(fan:Memory) WHERE {} RETURN DISTINCT m.id, fan.id, fan.namespace, fan.location, fan.memory_type, fan.metadata",
+        "MATCH (m:Memory)-[:GOVERNS|RELATES_TO]-(fan:Memory) WHERE {} RETURN DISTINCT m.id, fan.id",
         where_clause
     );
     let now = chrono::Utc::now().timestamp();
-    let rows = conn.query(&query)?;
-    for row in rows {
+    let mut links = Vec::new();
+    for row in conn.query(&query)? {
         let row = row.row_result()?;
         let id = format!("{}", row[0]);
-        if !fallback_ids.contains(&id) {
-            continue;
+        if fallback_ids.contains(&id) {
+            links.push((id, format!("{}", row[1])));
         }
-        let target = format!("{}", row[1]);
-        let target_ns = format!("{}", row[2]);
-        let location = format!("{}", row[3]);
-        let target_type = format!("{}", row[4]);
-        let metadata = parse_metadata_or_warn(&format!("{}", row[5]), "metadata");
+    }
+    let row_queries = rows.load_linked(links.iter().map(|(_, target)| target.as_str()))?;
+    for (id, target) in &links {
+        let row = rows.linked(target)?;
         let Some(key) = census_target_key(
             CensusTarget {
-                target: &target,
-                target_ns: &target_ns,
-                location: &location,
-                target_type: &target_type,
-                metadata: &metadata,
+                target,
+                target_ns: &row.namespace,
+                location: &row.location,
+                target_type: &row.memory_type,
+                metadata: &row.metadata,
                 active_by_ns,
             },
             conn,
@@ -25434,11 +25578,11 @@ fn read_fallback_fan_out(
         ) else {
             continue;
         };
-        census.note(&id, key, target_type == "directory");
+        census.note(id, key, row.memory_type == "directory");
     }
     // A fallback hit with no edge has no row above, and it counts zero: the
     // hit itself came from the declaration scan, so it is a hit either way.
-    Ok(1)
+    Ok(1 + row_queries)
 }
 
 /// Keep the best hit per memory id: a lower match-kind priority wins, so a
@@ -25890,17 +26034,18 @@ impl LadybugStore {
                 #[cfg(test)]
                 let shared = paths.len() > 1;
                 let mut declarations = None;
+                let mut edge_rows = EdgeRows::new(conn);
                 let mut form_hits = Vec::with_capacity(paths.len());
                 for (path, targets) in paths.iter().zip(targets) {
                     let mut form = FileFormHits::default();
                     form.hits = match graph_hits_from_edges(
-                        conn,
                         &ns,
                         &targets.matches,
                         &targets.files,
                         &types,
                         &mut form.census,
                         &mut form.census_active,
+                        &mut edge_rows,
                     ) {
                         Ok(hits) => hits,
                         Err(error) => {
@@ -25934,12 +26079,12 @@ impl LadybugStore {
                     // Edge hits carry their own fan-out. Read the metadata
                     // hits' fan-out before starting the next form's edges.
                     let result = read_fallback_fan_out(
-                        conn,
                         &safe_ns,
                         &types,
                         &form.fallback_ids,
                         &mut form.census,
                         &mut form.census_active,
+                        &mut edge_rows,
                     )
                     .map(|reads| {
                         census_reads.fetch_add(reads as u64, std::sync::atomic::Ordering::Relaxed);
@@ -36120,8 +36265,8 @@ eurostrata\src\daemon.rs",
             "the fallback census costs the same however many fallback hits there are"
         );
         assert!(
-            small.census_reads() <= 1,
-            "the fallback census costs one read, not one per batch of hits: {}",
+            small.census_reads() <= 2,
+            "the fallback census reads the links and their rows, not one batch of hits at a time: {}",
             small.census_reads()
         );
     }
@@ -53080,6 +53225,82 @@ eurostrata\src\daemon.rs",
                     .unwrap();
             }
             (dir, store)
+        }
+
+        /// What the pre-pass compared before it read less: every string.
+        #[tokio::test]
+        async fn exact_name_candidates_hold_every_row_that_carries_the_name() {
+            let (_dir, store) = searchable_store().await;
+            let rows = [
+                ("in-location", "src/Main.rs", "text", json!({})),
+                ("in-content", "", "SRC/main.rs", json!({})),
+                ("in-metadata", "", "text", json!({"symbol": "Src/Main.rs"})),
+                (
+                    "longer",
+                    "src/main.rs.bak",
+                    "see src/main.rs",
+                    json!({"symbol": "x src/main.rs"}),
+                ),
+                ("quoted", "", "text", json!({"title": "say \"Hi\" \\ bye"})),
+                ("tabbed", "", "text", json!({"title": "a\tb"})),
+                ("kelvin-content", "", "\u{212A}elvin", json!({})),
+                ("kelvin-unit", "", "text", json!({"unit": "\u{212A}elvin"})),
+                ("escaped", "", "text", json!({})),
+                ("sigma", "", "text", json!({"title": "a\n\u{3a3}"})),
+                ("windows-path", "", "text", json!({"root": "C:\\users"})),
+                ("dotted", "", "\u{130}x", json!({})),
+            ];
+            for (id, location, content, metadata) in rows.clone() {
+                let mut row = search_row("fact", content, metadata);
+                row.location = location.to_string();
+                store
+                    .upsert("probe", id, vec![1.0, 0.0, 0.0, 0.0], row)
+                    .await
+                    .unwrap();
+            }
+            // Text another writer stored: our own spells every letter as it is.
+            store
+                .write_with_deadline("seeding", |conn| {
+                    conn.query("MATCH (m:Memory {id: 'escaped'}) SET m.metadata = '{\"unit\":\"\\\\u0075sers\"}'")?;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            for (name, want) in [
+                (
+                    "src/main.rs",
+                    vec!["in-content", "in-location", "in-metadata"],
+                ),
+                ("say \"hi\" \\ bye", vec!["quoted"]),
+                ("A\tB", vec!["tabbed"]),
+                ("kelvin", vec!["kelvin-content", "kelvin-unit"]),
+                ("a\n\u{3a3}", vec!["sigma"]),
+                ("users", vec![]),
+                ("\u{130}X", vec!["dotted"]),
+                ("absent", vec![]),
+            ] {
+                let names = [name.to_string()];
+                let mut found: Vec<String> = store
+                    .with_conn(move |conn| {
+                        exact_name_candidates(
+                            conn,
+                            "m.namespace = 'probe' AND m.memory_type = 'fact'",
+                            &names,
+                        )
+                    })
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .map(|(id, _)| id)
+                    .filter(|id| rows.iter().any(|(row, ..)| row == id))
+                    .collect();
+                found.sort();
+                // Its text cannot be searched as it is, so the caller always
+                // gets to judge it.
+                let escaped = found.iter().position(|id| id == "escaped");
+                found.remove(escaped.expect("the escaped row is always a candidate"));
+                assert_eq!(found, want, "{name}");
+            }
         }
 
         /// Runs a search with a write queued directly behind its first turn.
