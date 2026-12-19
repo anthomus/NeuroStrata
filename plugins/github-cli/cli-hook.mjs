@@ -286,12 +286,14 @@ async function main() {
     const reply = await handler(normalizedPreToolUse(structuredClone(event)))
     out = mapPreToolUseReply(reply, event)
   } else if (name === 'PreToolUse') {
-    const text = typeof event.tool_input === 'string'
+    // Core edits the arguments it is given; the event keeps its own copy.
+    const own = structuredClone(event)
+    const sent = event.toolArgs ?? event.tool_args ?? event.tool_input ?? null
     out = await handler(
-      text ? { ...event, tool_input: toolArguments(event) } : event
+      sent === null ? own : { ...own, tool_input: toolArguments(own) }
     )
     const hook = out?.hookSpecificOutput
-    if (text && hook && !changedArguments(hook, event)) delete hook.updatedInput
+    if (hook && !changedArguments(hook, event)) delete hook.updatedInput
   } else if (name === 'sessionStart') {
     out = await sessionStartReply(projectDir, event)
   } else if (name === 'postToolUse') {

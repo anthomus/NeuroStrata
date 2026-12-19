@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import http from 'node:http'
-import { spawnSync } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -769,22 +769,87 @@ test('preToolUse keeps the arguments of a JSON-string toolArgs (#830)', () => {
     assert.ok(prompt.includes(brief.prompt))
     assert.deepEqual(rest, { agent_type: 'explore' })
 
-    // The snake_case spelling of the event.
-    const snake = (tool_name, tool_input) =>
-      runGithubReply(
-        { session_id, hook_event_name: 'PreToolUse', tool_name, tool_input },
-        'PreToolUse',
-        root
-      ).reply.hookSpecificOutput
+    // The PreToolUse spelling, and an event that names itself nowhere.
     const note = calls.neurostrata_task_update
-    assert.deepEqual(
-      snake('neurostrata_task_update', JSON.stringify(note)).updatedInput,
-      { ...note, session_id }
-    )
-    const unread = snake('neurostrata_task_update', 'not json')
-    assert.equal(unread.permissionDecision, 'allow')
-    assert.equal(unread.updatedInput, undefined)
+    const tool = 'neurostrata_task_update'
+    for (const [event, name] of [
+      [{ tool_name: tool, hook_event_name: 'PreToolUse' }, 'tool_input'],
+      [{ toolName: tool }, 'toolArgs']
+    ]) {
+      const hook = (input) =>
+        runGithubReply({ session_id, ...event, [name]: input }, '', root).reply
+          .hookSpecificOutput
+      for (const sent of [note, JSON.stringify(note)]) {
+        assert.deepEqual(hook(sent).updatedInput, { ...note, session_id }, name)
+      }
+      for (const same of ['not json', { ...note, session_id }]) {
+        assert.equal(hook(same).permissionDecision, 'allow', name)
+        assert.equal(hook(same).updatedInput, undefined, name)
+      }
+    }
   } finally {
+    resetModuleState()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('the guard checks an edit sent as a JSON string like an object one (#830)', async () => {
+  const root = canonicalTempDir('ns-github-string-edit-')
+  const checked = []
+  const server = http.createServer((req, res) => {
+    let body = ''
+    req.on('data', (chunk) => (body += chunk))
+    req.on('end', () => {
+      const { id, params } = JSON.parse(body)
+      if (params?.name === 'neurostrata_guard_validate') {
+        checked.push(params.arguments)
+      }
+      const verdict = { bucket: 'DeterministicReject', reasons: ['stub'] }
+      const text = JSON.stringify({ verdict })
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(
+        JSON.stringify({
+          jsonrpc: '2.0',
+          id,
+          result: { content: [{ type: 'text', text }] }
+        })
+      )
+    })
+  })
+  try {
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+    writeGithubWorkingSetParent(root)
+    const { port } = server.address()
+    writeFileSync(
+      join(root, '.NeuroStrata', 'neurostrata-plugin.json'),
+      JSON.stringify({ endpoint: `http://127.0.0.1:${port}/mcp` })
+    )
+    const edit = { path: 'src/a.ts', content: 'x' }
+    for (const toolArgs of [edit, JSON.stringify(edit)]) {
+      const env = { ...process.env, NEUROSTRATA_HOOK_EVENT: 'preToolUse' }
+      delete env.NEUROSTRATA_NAMESPACE
+      delete env.CLAUDE_PROJECT_DIR
+      // Not spawnSync: the stub answers from this process.
+      const child = spawn(process.execPath, [GITHUB_RUNNER], { cwd: root, env })
+      let stdout = ''
+      child.stdout.on('data', (chunk) => (stdout += chunk))
+      child.stdin.end(
+        JSON.stringify({
+          sessionId: 'ses-github-gc',
+          toolName: 'write',
+          toolArgs
+        })
+      )
+      await new Promise((resolve) => child.on('close', resolve))
+      const reply = JSON.parse(stdout)
+      assert.equal(reply.permissionDecision, 'deny')
+      assert.match(reply.permissionDecisionReason, /stub/)
+    }
+    assert.equal(checked.length, 2)
+    assert.deepEqual(JSON.parse(checked[0].payload), edit)
+    assert.deepEqual(checked[1], checked[0])
+  } finally {
+    server.close()
     resetModuleState()
     rmSync(root, { recursive: true, force: true })
   }
