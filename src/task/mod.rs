@@ -40547,7 +40547,8 @@ exit 0
             );
             assert_eq!(
                 stored_metadata(&store, &id).await["contained_by"],
-                json!([a])
+                json!([a]),
+                "TASK_PARENT_NOT_STORED"
             );
             let with = |parent| pairs(&[others[0], others[1], (parent, &id)]);
             assert_eq!(contains_pairs(&store).await, with(&a));

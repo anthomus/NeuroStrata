@@ -88,6 +88,88 @@
         "expected_failure": "ONTOLOGY_CATALOG_FIXTURE_MISSING"
       },
       "docs": ["CONTRIBUTING.md", "docs/capabilities/README.md"]
+    },
+    {
+      "id": "task-parent-update",
+      "claim": "neurostrata_task_update with parent_id stores, changes and removes a task's parent, and the parent edges in the graph follow it.",
+      "entrypoints": [
+        {
+          "kind": "rust_fn",
+          "file": "src/task/mod.rs",
+          "symbol": "handle_task_update"
+        }
+      ],
+      "write_path": [
+        {
+          "kind": "rust_fn",
+          "file": "src/task/mod.rs",
+          "symbol": "set_parent"
+        },
+        {
+          "kind": "rust_fn",
+          "file": "src/task/mod.rs",
+          "symbol": "drop_old_parent_edges"
+        }
+      ],
+      "read_path": [
+        {
+          "kind": "rust_fn",
+          "file": "src/task/mod.rs",
+          "symbol": "task_parents"
+        }
+      ],
+      "witness": {
+        "runner": "rust-bin",
+        "target": "neurostrata-mcp",
+        "test": "task::tests::task_update_parent::update_sets_changes_and_removes_a_parent"
+      },
+      "persistence": null,
+      "mutation": {
+        "patch": "tests/capability-mutations/task-parent-update.patch",
+        "expected_failure": "TASK_PARENT_NOT_STORED"
+      },
+      "docs": ["docs/features-api/mcp-and-http-api.md"]
+    },
+    {
+      "id": "replaced-task-claim-refusal",
+      "claim": "A claim of a task that was already replaced, or a move of it to in_progress, is refused and names the replacement.",
+      "entrypoints": [
+        {
+          "kind": "rust_fn",
+          "file": "src/task/mod.rs",
+          "symbol": "handle_task_claim"
+        },
+        {
+          "kind": "rust_fn",
+          "file": "src/task/mod.rs",
+          "symbol": "handle_task_update"
+        }
+      ],
+      "write_path": [
+        {
+          "kind": "rust_fn",
+          "file": "src/task/mod.rs",
+          "symbol": "claim_into"
+        }
+      ],
+      "read_path": [
+        {
+          "kind": "rust_fn",
+          "file": "src/task/mod.rs",
+          "symbol": "replaced_by"
+        }
+      ],
+      "witness": {
+        "runner": "rust-bin",
+        "target": "neurostrata-mcp",
+        "test": "server::tests::a_claim_during_a_task_supersede_is_sent_to_the_replacement"
+      },
+      "persistence": null,
+      "mutation": {
+        "patch": "tests/capability-mutations/replaced-task-claim-refusal.patch",
+        "expected_failure": "REPLACED_TASK_CLAIMED"
+      },
+      "docs": ["docs/features-api/mcp-and-http-api.md"]
     }
   ]
 }
