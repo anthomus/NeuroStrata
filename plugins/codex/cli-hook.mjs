@@ -290,7 +290,8 @@ async function main() {
       ...envConfig,
       ...readHarnessConfig(HARNESS, projectDir, RUNNER_DIR)
     },
-    projectDir
+    projectDir,
+    capabilityCheck: noDecisionEvent !== 'SessionEnd'
   })
   const handler =
     plugin.handleHookEvent ?? plugin.handleClaudeHookEvent ?? plugin
