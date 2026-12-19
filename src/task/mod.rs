@@ -35526,7 +35526,7 @@ exit 0
             "id": ids[1], "namespace": "MyProj", "session_id": "s2",
             "status": "open", "note": "done here",
         });
-        handle_task_update(args, store.clone()).await;
+        handle_task_update(args, emb(), store.clone()).await;
         let after = rows().await;
         assert!(after[1].get("agent_id").is_none(), "{}", after[1]);
     }
