@@ -1940,6 +1940,9 @@ pub struct LadybugStore {
     /// Test-only: every bounded read that asked for the store turn.
     #[cfg(test)]
     read_attempts: Arc<std::sync::atomic::AtomicUsize>,
+    /// Test-only: `max_hops` of every `related` call.
+    #[cfg(test)]
+    pub(crate) related_hops: Arc<std::sync::Mutex<Vec<usize>>>,
     #[cfg(test)]
     test_cleanup_dir: Option<TestCleanupDir>,
 }
@@ -7393,6 +7396,8 @@ impl LadybugStore {
             form_scans: Arc::default(),
             #[cfg(test)]
             read_attempts: Arc::default(),
+            #[cfg(test)]
+            related_hops: Arc::default(),
             #[cfg(test)]
             test_cleanup_dir: None,
         })
@@ -26032,6 +26037,8 @@ impl GraphRead for LadybugStore {
         cursor: Option<&crate::graph_read::related::Cursor>,
         cross_namespace: &crate::graph_read::traversal::CrossNamespacePolicy,
     ) -> Result<crate::graph_read::related::RelatedResult> {
+        #[cfg(test)]
+        self.related_hops.lock().unwrap().push(max_hops);
         if namespace == QUARANTINE_NAMESPACE {
             return Ok(crate::graph_read::related::RelatedResult {
                 nodes: Vec::new(),
