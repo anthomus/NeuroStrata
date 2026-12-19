@@ -1667,15 +1667,15 @@ mod tests {
                 .await
         }
 
-        async fn retire_declared_edges(
+        async fn retire_incoming_edges(
             &self,
             namespace: &str,
             id: &str,
             rel_type: &str,
-            drop: &[String],
+            keep: &[String],
         ) -> anyhow::Result<usize> {
             self.inner
-                .retire_declared_edges(namespace, id, rel_type, drop)
+                .retire_incoming_edges(namespace, id, rel_type, keep)
                 .await
         }
 

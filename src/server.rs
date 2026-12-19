@@ -23619,15 +23619,22 @@ mod tests {
                 .reconcile_declared_edges(ns, id, rel_type, keep)
                 .await
         }
-        async fn retire_declared_edges(
+        async fn list_marked_registry_rows(
+            &self,
+            ns: &str,
+            limit: usize,
+        ) -> anyhow::Result<Vec<crate::traits::SearchResult>> {
+            self.inner.list_marked_registry_rows(ns, limit).await
+        }
+        async fn retire_incoming_edges(
             &self,
             ns: &str,
             id: &str,
             rel_type: &str,
-            drop: &[String],
+            keep: &[String],
         ) -> anyhow::Result<usize> {
             self.inner
-                .retire_declared_edges(ns, id, rel_type, drop)
+                .retire_incoming_edges(ns, id, rel_type, keep)
                 .await
         }
         async fn active_generation_snapshot(
@@ -23874,7 +23881,7 @@ mod tests {
         assert_eq!(after.metadata, before.metadata);
 
         let reply = claim_as(store.clone(), new_id.clone(), "ses_b").await;
-        let reply: Value = serde_json::from_str(&reply).expect("the claim succeeds");
+        let reply: Value = serde_json::from_str(&reply).unwrap_or_else(|_| panic!("{reply}"));
         assert_eq!(reply["claimed"], true);
         assert_eq!(holder_of(&store, &new_id).await.as_deref(), Some("ses_b"));
     }
@@ -23963,7 +23970,7 @@ mod tests {
         ));
         bounded(started.notified()).await;
         let reply = bounded(claim_as(store.clone(), id.clone(), "ses_b")).await;
-        let reply: Value = serde_json::from_str(&reply).expect("the claim succeeds");
+        let reply: Value = serde_json::from_str(&reply).unwrap_or_else(|_| panic!("{reply}"));
         assert_eq!(reply["claimed"], true);
         release.notify_one();
         let new_id = new_id_from(&bounded(supersede).await.unwrap());

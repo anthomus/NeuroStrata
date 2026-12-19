@@ -9289,37 +9289,28 @@ fn set_parent(payload: &mut MemoryPayload, parent: Option<&str>) {
     }
 }
 
-/// Deletes the CONTAINS edge from each of `parents` to the task, whose saved
-/// row no longer names them; saving the row has only added the new parent's.
-/// Only this task's own edge goes, so a subtask that joins the same parent
-/// meanwhile, in this namespace or another, keeps its edge. A failure leaves
-/// the row right, so it is not an error: the stale edge stays, and each
-/// failure comes back as a reply warning.
-async fn drop_parent_edges(
+/// Deletes the CONTAINS edges into the task from every parent but the one its
+/// saved row names; saving the row has only added that one. A failure leaves
+/// the row right, so it is a reply warning, not an error.
+async fn drop_old_parent_edges(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
     id: &str,
-    parents: &[String],
-) -> Vec<String> {
-    let task = [id.to_string()];
-    let mut failed = Vec::new();
-    for parent in parents {
-        let dropped = store
-            .retire_declared_edges(namespace, parent, "CONTAINS", &task)
-            .await;
-        if let Err(error) = dropped {
-            tracing::warn!(
-                task = id,
-                parent = %parent,
-                error = %error,
-                "could not delete the edge from a task's old parent; the row no longer names that parent"
-            );
-            failed.push(format!(
-                "the graph edge from the old parent {parent} could not be deleted ({error}); the task no longer names that parent"
-            ));
-        }
-    }
-    failed
+    parent: Option<&str>,
+) -> Option<String> {
+    let keep: Vec<String> = parent.into_iter().map(String::from).collect();
+    let error = store
+        .retire_incoming_edges(namespace, id, "CONTAINS", &keep)
+        .await
+        .err()?;
+    tracing::warn!(
+        task = id,
+        error = %error,
+        "could not delete the edges from a task's old parents; the row no longer names them"
+    );
+    Some(format!(
+        "a graph edge from an old parent could not be deleted ({error}); the task no longer names that parent, and giving the same parent_id again retries the delete"
+    ))
 }
 
 pub async fn handle_task_update(
@@ -9886,12 +9877,13 @@ pub async fn handle_task_update(
         Err(e) => return e,
     };
     let mut warnings = Vec::new();
-    if let Some((mut old, parent, _)) = parent_change {
-        // The old edge goes even when the new one was not written: the row
-        // no longer names the old parent, and nothing would remove it later.
-        // Every save writes the row's declared edges again, so the next
-        // update of this task writes the missing one.
-        let unwritten = parent.as_deref().and_then(|parent| {
+    if wanted_parent.is_some() {
+        // Done whenever the call names a parent, also when the row already had
+        // it: an earlier move can have saved the row and then failed here, or
+        // its save can have landed after the store's deadline reported it
+        // failed. Giving the same parent again repairs both edges.
+        let parent = task_parents(&task.payload).first().copied();
+        let unwritten = parent.and_then(|parent| {
             saved
                 .deferred_edges
                 .iter()
@@ -9902,15 +9894,14 @@ pub async fn handle_task_update(
                 task = %id,
                 parent = %edge.declared_target,
                 resolution = ?edge.resolution,
-                "could not write the edge from a task's new parent; the next update of the task writes it again"
+                "could not write the edge from a task's parent; the next update of the task writes it again"
             );
             warnings.push(format!(
-                "the graph edge from the new parent {} could not be written; the next update of this task writes it again",
+                "the graph edge from the parent {} could not be written; the next update of this task writes it again",
                 edge.declared_target
             ));
         }
-        old.retain(|p| Some(p) != parent.as_ref());
-        warnings.extend(drop_parent_edges(&store, &namespace, &id, &old).await);
+        warnings.extend(drop_old_parent_edges(&store, &namespace, &id, parent).await);
     }
     drop(parent_moves_guard);
     // The session file is only refreshed for a real claim: a holder-less
@@ -38775,11 +38766,14 @@ exit 0
         list_armed: std::sync::atomic::AtomicBool,
         fail_list: bool,
         fail_get_id: Option<String>,
-        /// `retire_declared_edges` fails.
+        /// `retire_incoming_edges` fails.
         fail_retire: bool,
         /// An upsert does not write the CONTAINS edge from this parent, and
         /// reports it deferred, as the store does when the edge query fails.
         fail_contains_from: Option<String>,
+        /// An upsert commits and then fails, as a write that outlives the
+        /// store's deadline does.
+        fail_after_upsert: bool,
         fail_namespaces: bool,
         /// Clears this session's context while the namespaces are read.
         clear_on_namespaces: Option<(
@@ -38799,6 +38793,7 @@ exit 0
                 fail_get_id: None,
                 fail_retire: false,
                 fail_contains_from: None,
+                fail_after_upsert: false,
                 fail_namespaces: false,
                 clear_on_namespaces: None,
             }
@@ -38821,18 +38816,18 @@ exit 0
                 .reconcile_declared_edges(namespace, id, rel_type, keep)
                 .await
         }
-        async fn retire_declared_edges(
+        async fn retire_incoming_edges(
             &self,
             namespace: &str,
             id: &str,
             rel_type: &str,
-            drop: &[String],
+            keep: &[String],
         ) -> anyhow::Result<usize> {
             if self.fail_retire {
                 anyhow::bail!("injected retire failure");
             }
             self.inner
-                .retire_declared_edges(namespace, id, rel_type, drop)
+                .retire_incoming_edges(namespace, id, rel_type, keep)
                 .await
         }
         async fn active_generation_snapshot(
@@ -38856,10 +38851,21 @@ exit 0
                     .is_some_and(|parents| parents.iter().any(|p| p == parent.as_str()))
             });
             let mut report = self.inner.upsert(namespace, id, vector, payload).await?;
+            if self.fail_after_upsert {
+                anyhow::bail!("injected deadline after the commit");
+            }
             if let Some(parent) = unwritten {
-                let task = [id.to_string()];
+                // Only this parent's edge: an old one must stay for the caller.
+                let others: Vec<String> = self
+                    .inner
+                    .list_edges(namespace)
+                    .await?
+                    .into_iter()
+                    .filter(|(from, rel, to, _)| rel == "CONTAINS" && to == id && from != parent)
+                    .map(|(from, ..)| from)
+                    .collect();
                 self.inner
-                    .retire_declared_edges(namespace, parent, "CONTAINS", &task)
+                    .retire_incoming_edges(namespace, id, "CONTAINS", &others)
                     .await?;
                 report
                     .deferred_edges
@@ -40734,7 +40740,8 @@ exit 0
             let reply = accepted(&set_parent_as(&store, &id, &b, None).await);
             let warning = reply["warnings"][0].as_str().unwrap_or_default();
             assert!(
-                warning.contains(&a) && warning.contains("could not be deleted"),
+                warning.contains("could not be deleted")
+                    && warning.contains("same parent_id again"),
                 "{reply}"
             );
             let metadata = stored_metadata(&inner, &id).await;
@@ -40747,6 +40754,35 @@ exit 0
             accepted(&set_parent_as(&inner, &next, &b, None).await);
             let now = pairs(&[(&a, &id), (&b, &id), (&b, &next)]);
             assert_eq!(contains_pairs(&inner).await, now);
+
+            // The same parent again: while the delete fails the reply still
+            // says so, and once it works the old edge is gone.
+            let again = accepted(&set_parent_as(&store, &id, &b, None).await);
+            assert_eq!(again["warnings"], reply["warnings"], "{again}");
+            let healed = accepted(&set_parent_as(&inner, &id, &b, None).await);
+            assert!(healed.get("warnings").is_none(), "{healed}");
+            let now = pairs(&[(&b, &id), (&b, &next)]);
+            assert_eq!(contains_pairs(&inner).await, now);
+        }
+
+        /// A save that outlives the store's deadline is reported as failed and
+        /// still lands. The retry finds the new parent in the row, and must
+        /// still delete the old parent's edge.
+        #[tokio::test]
+        async fn a_retry_after_a_late_save_deletes_the_old_edge() {
+            let inner = store_with_namespace("MyProj").await;
+            let a = task(&inner, "first parent", json!({})).await;
+            let b = task(&inner, "second parent", json!({})).await;
+            let id = task(&inner, "moved", json!({ "parent_id": a })).await;
+            let mut fault = FaultStore::new(inner.clone());
+            fault.fail_after_upsert = true;
+            let store: Arc<dyn VectorStore> = Arc::new(fault);
+            let failed = set_parent_as(&store, &id, &b, None).await;
+            assert!(failed.contains("injected deadline"), "{failed}");
+            assert_eq!(contains_pairs(&inner).await, pairs(&[(&a, &id), (&b, &id)]));
+
+            accepted(&set_parent_as(&inner, &id, &b, None).await);
+            assert_eq!(contains_pairs(&inner).await, pairs(&[(&b, &id)]));
         }
 
         /// The old edge goes even when the new parent's edge is not written;
@@ -40775,6 +40811,10 @@ exit 0
             let metadata = stored_metadata(&inner, &id).await;
             assert_eq!(metadata["contained_by"], json!([b]));
             assert!(contains_pairs(&inner).await.is_empty());
+
+            // The same parent again, still failing, still warns.
+            let again = accepted(&set_parent_as(&store, &id, &b, None).await);
+            assert_eq!(again["warnings"], reply["warnings"], "{again}");
 
             // A note saves the row, and the save writes the missing edge.
             accepted(&update_with(&inner, &id, json!({ "note": "still here" })).await);
