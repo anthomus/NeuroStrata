@@ -6206,13 +6206,15 @@ const ALREADY_DELIVERED_NOTE: &str = "Memories in already_delivered were sent ea
 /// content or metadata change makes it miss and resend. Snippet, short and
 /// full-form keys are recorded too, for the file-touch consumer.
 #[cfg(test)]
-pub(crate) static TASK_DELIVERY_AFTER_PLAN_HOOK: std::sync::Mutex<
-    Option<Box<dyn FnOnce() + Send>>,
-> = std::sync::Mutex::new(None);
+thread_local! {
+    // Per thread: a concurrent test's reply must not take this test's hook.
+    pub(crate) static TASK_DELIVERY_AFTER_PLAN_HOOK: std::cell::Cell<Option<Box<dyn FnOnce() + Send>>> =
+        const { std::cell::Cell::new(None) };
+}
 
 #[cfg(test)]
 pub(crate) fn set_task_delivery_after_plan_hook(f: impl FnOnce() + Send + 'static) {
-    *TASK_DELIVERY_AFTER_PLAN_HOOK.lock().unwrap() = Some(Box::new(f));
+    TASK_DELIVERY_AFTER_PLAN_HOOK.set(Some(Box::new(f)));
 }
 
 #[cfg(test)]
@@ -6226,13 +6228,15 @@ pub(crate) fn set_task_delivery_before_record_hook(f: impl FnOnce() + Send + 'st
 }
 
 #[cfg(test)]
-pub(crate) static TASK_CLAIM_AFTER_DECISIONS_HOOK: std::sync::Mutex<
-    Option<Box<dyn FnOnce() + Send>>,
-> = std::sync::Mutex::new(None);
+thread_local! {
+    // Per thread: a concurrent test's reply must not take this test's hook.
+    pub(crate) static TASK_CLAIM_AFTER_DECISIONS_HOOK: std::cell::Cell<Option<Box<dyn FnOnce() + Send>>> =
+        const { std::cell::Cell::new(None) };
+}
 
 #[cfg(test)]
 pub(crate) fn set_task_claim_after_decisions_hook(f: impl FnOnce() + Send + 'static) {
-    *TASK_CLAIM_AFTER_DECISIONS_HOOK.lock().unwrap() = Some(Box::new(f));
+    TASK_CLAIM_AFTER_DECISIONS_HOOK.set(Some(Box::new(f)));
 }
 
 fn leave_out_delivered(
@@ -7431,7 +7435,7 @@ pub async fn task_create_with_delivery(
                 .as_ref()
                 .map(|rc| leave_out_delivered(&mut hits_json, full_rows, delivered, &rc.scope));
             #[cfg(test)]
-            if let Some(hook) = TASK_DELIVERY_AFTER_PLAN_HOOK.lock().unwrap().take() {
+            if let Some(hook) = TASK_DELIVERY_AFTER_PLAN_HOOK.take() {
                 hook();
             }
             let stale_epoch = reply_scope
@@ -8814,7 +8818,7 @@ pub async fn task_claim_with_delivery(
         reply["root_hint"] = json!(hint);
     }
     #[cfg(test)]
-    if let Some(hook) = TASK_CLAIM_AFTER_DECISIONS_HOOK.lock().unwrap().take() {
+    if let Some(hook) = TASK_CLAIM_AFTER_DECISIONS_HOOK.take() {
         hook();
     }
     // Recheck after awaits: a clear/compact during them must restore full context.
@@ -8828,7 +8832,7 @@ pub async fn task_claim_with_delivery(
         .as_ref()
         .map(|rc| leave_out_delivered(&mut hits_json, full_rows, delivered, &rc.scope));
     #[cfg(test)]
-    if let Some(hook) = TASK_DELIVERY_AFTER_PLAN_HOOK.lock().unwrap().take() {
+    if let Some(hook) = TASK_DELIVERY_AFTER_PLAN_HOOK.take() {
         hook();
     }
     stale_epoch = stale_epoch
@@ -8985,14 +8989,14 @@ fn caller_assignee(
     named: Option<&str>,
     claiming: bool,
 ) -> Option<String> {
-    if let Some(named) = named.filter(|a| !claim::is_blank(Some(a))) {
+    if let Some(named) = named.filter(|a| claim::is_name(a, session)) {
         return Some(named.to_string());
     }
     let row = task.payload.metadata.get("task");
     let holder = claim::assignee_holder(row);
     let own = session.is_some() && holder.as_deref() == session;
     let set_ahead = claiming && holder.is_none() && task.status() == Status::Open;
-    claim::stored_name(row).filter(|_| own || set_ahead)
+    claim::stored_name(row).filter(|a| (own || set_ahead) && claim::is_name(a, session))
 }
 
 /// Who a history entry is `by`: the caller's name, else its public session
@@ -23410,6 +23414,24 @@ exit 0
         assert_eq!(entry["to"], "in_progress", "{entry}");
         assert_eq!(entry["by"], token("ses_r"), "{entry}");
         assert!(stored_task(&store, &unnamed).await["assignee"].is_null());
+
+        // A placeholder is no name either when the call passes it, or when it
+        // was set on the open task ahead of the claim.
+        for placeholder in ["unknown", "ses_t"] {
+            for ahead in [false, true] {
+                let id = create_task(&store, "MyProj", "placeholder", 2).await;
+                let mut args = json!({ "namespace": "MyProj", "id": id, "session_id": "ses_t" });
+                if ahead {
+                    edit_task(&store, &id, |t| t["assignee"] = json!(placeholder)).await;
+                } else {
+                    args["assignee"] = json!(placeholder);
+                }
+                ok(placeholder, handle_task_claim(args, store.clone()).await);
+                let entry = newest_entries(&store, &id, 1).await.remove(0);
+                assert_eq!(entry["by"], token("ses_t"), "{entry}");
+                assert!(stored_task(&store, &id).await["assignee"].is_null());
+            }
+        }
 
         // Receipts are the caller's too: trimmed, and empty without one.
         let note = json!({ "session_id": " ses_b ", "note": "padded", "event_id": "ev-b" });

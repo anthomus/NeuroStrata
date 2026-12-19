@@ -8452,11 +8452,7 @@ async fn get_snapshot_reading_with_delivery(
         5,
     );
     #[cfg(test)]
-    if let Some(hook) = crate::task::TASK_DELIVERY_AFTER_PLAN_HOOK
-        .lock()
-        .unwrap()
-        .take()
-    {
+    if let Some(hook) = crate::task::TASK_DELIVERY_AFTER_PLAN_HOOK.take() {
         hook();
     }
     stale_epoch = stale_epoch

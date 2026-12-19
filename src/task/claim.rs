@@ -453,13 +453,17 @@ pub fn assignee_holder(task: Option<&Value>) -> Option<String> {
     (!cleared).then_some(claim.holder.session_id)
 }
 
+/// Whether `assignee`, passed or stored, is the agent's name for a caller in
+/// `session`: not blank, `unknown` or that session's own id.
+pub fn is_name(assignee: &str, session: Option<&str>) -> bool {
+    !is_blank(Some(assignee)) && assignee != "unknown" && Some(assignee) != session
+}
+
 /// The stored assignee when it is an agent's name. Older versions stored a
 /// placeholder for a claimer without one: `unknown`, or its session id, which
 /// a handover then left behind for the next holder.
 pub fn stored_name(task: Option<&Value>) -> Option<String> {
-    let name = legacy_view_of(task)
-        .assignee
-        .filter(|a| !is_blank(Some(a)) && *a != "unknown")?;
+    let name = legacy_view_of(task).assignee.filter(|a| is_name(a, None))?;
     let is_session_id = task.and_then(read_claim).is_some_and(|c| {
         c.holder.session_id == name || c.history.iter().any(|h| h.holder.session_id == name)
     });
