@@ -7570,6 +7570,17 @@ async fn get_snapshot_reading(
     .await
 }
 
+/// Runs once inside the next snapshot's reply turn. Not per thread: a test
+/// may spawn its snapshot.
+#[cfg(test)]
+static SNAPSHOT_AFTER_PLAN_HOOK: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(test)]
+fn set_snapshot_after_plan_hook(f: impl FnOnce() + Send + 'static) {
+    *SNAPSHOT_AFTER_PLAN_HOOK.lock().unwrap() = Some(Box::new(f));
+}
+
 async fn get_snapshot_reading_with_delivery(
     arguments: Value,
     store: Arc<dyn VectorStore>,
@@ -8465,7 +8476,7 @@ async fn get_snapshot_reading_with_delivery(
         5,
     );
     #[cfg(test)]
-    if let Some(hook) = crate::task::TASK_DELIVERY_AFTER_PLAN_HOOK.take() {
+    if let Some(hook) = SNAPSHOT_AFTER_PLAN_HOOK.lock().unwrap().take() {
         hook();
     }
     stale_epoch = stale_epoch
@@ -25905,7 +25916,7 @@ mod tests {
         // first snapshot stays inside the turn while the second is observed.
         let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-        crate::task::set_task_delivery_after_plan_hook(move || {
+        set_snapshot_after_plan_hook(move || {
             let _ = entered_tx.send(());
             let _ = release_rx.recv();
         });
@@ -26014,7 +26025,7 @@ mod tests {
         let scope = crate::context::delivered::SessionScope::new("probe", "sess-a", None);
         let hook_ledger = delivered.clone();
         let hook_scope = scope.clone();
-        crate::task::set_task_delivery_after_plan_hook(move || {
+        set_snapshot_after_plan_hook(move || {
             hook_ledger.end_session(&hook_scope);
             hook_ledger
                 .begin_session_epoch(&hook_scope, crate::context::delivered::EpochStart::Resume);
