@@ -2021,6 +2021,52 @@ describe("a subagent launch gets only the launching session's own task", () => {
     )
   })
 
+  it('a file lookup that hangs ends at the launch limit too', async () => {
+    const server = http.createServer((req, res) => {
+      let body = ''
+      req.on('data', (c) => (body += c))
+      req.on('end', () => {
+        if (body.includes('neurostrata_memories_for_file')) return // hangs
+        const text = JSON.stringify({ tasks: [] })
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: JSON.parse(body).id,
+            result: { content: [{ type: 'text', text }] }
+          })
+        )
+      })
+    })
+    await new Promise((done) => server.listen(0, '127.0.0.1', done))
+    try {
+      await initialize({
+        config: {
+          namespace: 'ns',
+          endpoint: `http://127.0.0.1:${server.address().port}/mcp`,
+          bearerToken: 'tok',
+          requestTimeoutMs: 3000,
+          subagentLookupTimeoutMs: 400
+        }
+      })
+      const started = Date.now()
+      const out = await handleHookEvent({
+        hook_event_name: 'PreToolUse',
+        session_id: 'mine',
+        tool_name: 'Agent',
+        tool_input: { prompt: 'change src/a.ts and src/b.ts' }
+      })
+      assert.ok(Date.now() - started < 1500, `${Date.now() - started} ms`)
+      assert.equal(out.hookSpecificOutput.permissionDecision, 'allow')
+      const { prompt } = out.hookSpecificOutput.updatedInput
+      assert.ok(prompt.includes('unclaimed (claim a task first)'), prompt)
+    } finally {
+      server.closeAllConnections?.()
+      server.close()
+      resetModuleState()
+    }
+  })
+
   it("an OpenCode child session gets its own claim, not its sibling's", async () => {
     const taken = { ...row('task-a', 'mine', process.cwd()), agent_id: 'sub-1' }
     const from = (sessionID) =>
@@ -16025,6 +16071,18 @@ describe("task claims carry the harness's own session id", () => {
         const input = out.hookSpecificOutput.updatedInput
         assert.equal(input.session_id, 'claude-ses-1', tool)
         assert.equal(input.agent_id, 'agent-x', tool)
+        const camel = await handleHookEvent({
+          hook_event_name: 'PreToolUse',
+          tool_name: tool,
+          tool_input: claimArgs(),
+          session_id: 'claude-ses-1',
+          agentId: 'agent-x'
+        })
+        assert.equal(
+          camel.hookSpecificOutput.updatedInput.agent_id,
+          'agent-x',
+          tool
+        )
         // The session's own call carries no agent id, so one the agent made
         // up is dropped: it is the parent's call.
         const own = await subagent(tool, {

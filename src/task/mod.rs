@@ -8141,7 +8141,13 @@ pub(crate) async fn claim_into(
     // with a session writes and relates through the claim object.
     let read = row.and_then(claim::read_claim);
     let claim_state = claim::liveness(read.as_ref(), updated, now);
-    let current = if real { read.clone() } else { None };
+    let mut current = if real { read.clone() } else { None };
+    // The session itself claims what its subagent took: it is the session's
+    // own from here on, so its launches get the task.
+    let mut taken_back = false;
+    if let Some(c) = current.as_mut().filter(|_| holder.agent_id.is_none()) {
+        taken_back = c.holder.session_id == session && c.holder.agent_id.take().is_some();
+    }
     let fields = task.claim_fields();
     let row_holder = fields.session_id.unwrap_or("").to_string();
     let holder_assignee = fields.assignee.unwrap_or("unknown").to_string();
@@ -8226,12 +8232,6 @@ pub(crate) async fn claim_into(
             // A legacy claim has no seen_at to renew: it keeps main's rule
             // until a write makes it a claim object.
             let due = !held.legacy && claim::seen_at_due(&held, now);
-            // The session itself claims what its subagent took: it is the
-            // session's own from here on, so its launches get the task.
-            let taken_back = holder.agent_id.is_none() && held.holder.agent_id.is_some();
-            if taken_back {
-                held.holder.agent_id = None;
-            }
             if !(revive || due || backfilled || taken_back) {
                 return Ok(ClaimOutcome::Held {
                     wrote: false,
@@ -35541,6 +35541,34 @@ exit 0
         let after = rows().await;
         assert!(after[1].get("agent_id").is_none(), "{}", after[1]);
         assert_eq!(after[1]["session_token"], before[1]["session_token"]);
+
+        // Also when the subagent's claim is on a task that was unblocked.
+        let of = |more: Value| {
+            let mut args = json!({
+                "id": ids[0], "namespace": "MyProj", "assignee": "agent-a",
+                "session_id": "s1", "project_root": root.path().to_string_lossy(),
+            });
+            for (key, value) in more.as_object().unwrap() {
+                args[key] = value.clone();
+            }
+            args
+        };
+        for more in [
+            json!({ "status": "open", "note": "hand over" }),
+            json!({ "agent_id": "sub-1" }),
+            json!({ "status": "blocked", "note": "waits" }),
+            json!({ "status": "open", "note": "unblocked" }),
+            json!({}),
+        ] {
+            if more.get("status").is_some() {
+                handle_task_update(of(more), emb(), store.clone()).await;
+            } else {
+                handle_task_claim(of(more), store.clone()).await;
+            }
+        }
+        let last = rows().await;
+        assert_eq!(last[0]["status"], "in_progress", "{}", last[0]);
+        assert!(last[0].get("agent_id").is_none(), "{}", last[0]);
     }
 
     /// A listing wants the prompt alone, so it skips the one-hop lookups that
