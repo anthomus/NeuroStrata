@@ -144,21 +144,27 @@ function normalizedPreToolUse(event) {
   }
 }
 
-// modifiedArgs replaces the call's arguments, so it is sent only when the
+// A reply's arguments replace the call's, so they are sent only when the
 // plugin changed arguments it could read.
-function mapPreToolUseReply(reply, event) {
-  const hook = reply?.hookSpecificOutput ?? {}
+function changedArguments(hook, event) {
   const sent = toolArguments(event)
-  const changed =
+  return (
     hook.updatedInput !== undefined &&
     isArguments(sent) &&
     !isDeepStrictEqual(hook.updatedInput, sent)
+  )
+}
+
+function mapPreToolUseReply(reply, event) {
+  const hook = reply?.hookSpecificOutput ?? {}
   return {
     permissionDecision: hook.permissionDecision,
     ...(hook.permissionDecisionReason
       ? { permissionDecisionReason: hook.permissionDecisionReason }
       : {}),
-    ...(changed ? { modifiedArgs: hook.updatedInput } : {})
+    ...(changedArguments(hook, event)
+      ? { modifiedArgs: hook.updatedInput }
+      : {})
   }
 }
 
@@ -280,7 +286,12 @@ async function main() {
     const reply = await handler(normalizedPreToolUse(structuredClone(event)))
     out = mapPreToolUseReply(reply, event)
   } else if (name === 'PreToolUse') {
-    out = await handler(event)
+    const text = typeof event.tool_input === 'string'
+    out = await handler(
+      text ? { ...event, tool_input: toolArguments(event) } : event
+    )
+    const hook = out?.hookSpecificOutput
+    if (text && hook && !changedArguments(hook, event)) delete hook.updatedInput
   } else if (name === 'sessionStart') {
     out = await sessionStartReply(projectDir, event)
   } else if (name === 'postToolUse') {

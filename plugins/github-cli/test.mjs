@@ -756,6 +756,34 @@ test('preToolUse keeps the arguments of a JSON-string toolArgs (#830)', () => {
     ]) {
       assert.deepEqual(pre(tool, args), { permissionDecision: 'allow' }, args)
     }
+
+    const edit = { path: 'src/a.ts', content: 'x' }
+    const denied = pre('write', JSON.stringify(edit))
+    assert.equal(denied.permissionDecision, 'deny')
+    assert.equal(denied.modifiedArgs, undefined)
+    assert.deepEqual(denied, pre('write', edit))
+
+    const brief = { prompt: 'Read the docs', agent_type: 'explore' }
+    const { prompt, ...rest } = pre('task', JSON.stringify(brief)).modifiedArgs
+    assert.match(prompt, /NeuroStrata Task & Graph Context/)
+    assert.ok(prompt.includes(brief.prompt))
+    assert.deepEqual(rest, { agent_type: 'explore' })
+
+    // The snake_case spelling of the event.
+    const snake = (tool_name, tool_input) =>
+      runGithubReply(
+        { session_id, hook_event_name: 'PreToolUse', tool_name, tool_input },
+        'PreToolUse',
+        root
+      ).reply.hookSpecificOutput
+    const note = calls.neurostrata_task_update
+    assert.deepEqual(
+      snake('neurostrata_task_update', JSON.stringify(note)).updatedInput,
+      { ...note, session_id }
+    )
+    const unread = snake('neurostrata_task_update', 'not json')
+    assert.equal(unread.permissionDecision, 'allow')
+    assert.equal(unread.updatedInput, undefined)
   } finally {
     resetModuleState()
     rmSync(root, { recursive: true, force: true })
@@ -763,37 +791,34 @@ test('preToolUse keeps the arguments of a JSON-string toolArgs (#830)', () => {
 })
 
 test('postToolUse records the read of a JSON-string toolArgs like an object one (#830)', () => {
-  const readState = (toolArgs) => {
-    const root = canonicalTempDir('ns-github-string-read-')
-    try {
-      writeGithubWorkingSetParent(root)
-      runGithubReply(
-        {
-          sessionId: 'ses-github-gc',
-          toolCallId: 'tool-github-1',
-          toolName: 'read',
-          toolArgs,
-          toolResult: { resultType: 'success', textResultForLlm: 'text' }
-        },
-        'postToolUse',
-        root
-      )
-      const { tool_output_digests } = JSON.parse(
-        readFileSync(join(root, '.NeuroStrata', 'active_session.json'), 'utf8')
-      ).working_set
-      return tool_output_digests
-    } finally {
-      resetModuleState()
-      rmSync(root, { recursive: true, force: true })
-    }
+  const root = canonicalTempDir('ns-github-string-read-')
+  const recorded = (toolArgs) => {
+    rmSync(join(root, '.NeuroStrata'), { recursive: true, force: true })
+    writeGithubWorkingSetParent(root)
+    runGithubReply(
+      {
+        sessionId: 'ses-github-gc',
+        toolCallId: 'tool-github-1',
+        toolName: 'read',
+        toolArgs,
+        toolResult: { resultType: 'success', textResultForLlm: 'text' }
+      },
+      'postToolUse',
+      root
+    )
+    return JSON.parse(
+      readFileSync(join(root, '.NeuroStrata', 'active_session.json'), 'utf8')
+    ).working_set.tool_output_digests
   }
-  const args = { path: 'src/a.ts' }
-  const digests = readState(args)
-  assert.equal(digests.length, 1)
-  assert.deepEqual(
-    readState(JSON.stringify(args)).map((d) => Object.keys(d)),
-    digests.map((d) => Object.keys(d))
-  )
+  try {
+    const args = { path: 'src/a.ts' }
+    const digests = recorded(args)
+    assert.equal(digests.length, 1)
+    assert.deepEqual(recorded(JSON.stringify(args)), digests)
+  } finally {
+    resetModuleState()
+    rmSync(root, { recursive: true, force: true })
+  }
 })
 
 // ── PR #400: event-specific hook failure replies ────────────────────────
