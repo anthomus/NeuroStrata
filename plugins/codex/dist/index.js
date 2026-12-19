@@ -6912,7 +6912,7 @@ function buildSubagentContextHeaderInternal(namespace, taskId, extraContext, opt
     const taskLabel = taskId ??
         (options?.taskLookupFailed
             ? `could not be looked up${readOnly ? '' : ' (call neurostrata_task_list to find it)'}`
-            : 'unclaimed (claim a task first)');
+            : `unclaimed${readOnly ? '' : ' (claim a task first)'}`);
     const extra = extraContext && extraContext.trim() ? `\n${extraContext.trim()}\n` : '';
     let lookupRule;
     if (isReadOnlySubagentAgent(options?.agentId)) {

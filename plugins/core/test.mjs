@@ -2019,6 +2019,15 @@ describe("a subagent launch gets only the launching session's own task", () => {
       out.prompt.includes('- (Task context could not be loaded)\n'),
       out.prompt
     )
+    const event = () => ({
+      session_id: 'mine',
+      tool_input: { prompt: 'do the work', subagent_type: 'Explore' }
+    })
+    const config = { subagentLookupTimeoutMs: 300 }
+    const hung = await launch(() => undefined, { event: event(), config })
+    assert.ok(hung.prompt.includes('`could not be looked up`'), hung.prompt)
+    const none = await launch(listing([]), { event: event() })
+    assert.ok(none.prompt.includes('`unclaimed`'), none.prompt)
   })
 
   it('a file lookup that hangs ends at the launch limit too', async () => {
