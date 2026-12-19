@@ -34,6 +34,7 @@ use tokio::io::{self, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use uuid::Uuid;
 
 use crate::events::{RecursionToken, ThalamicBus, ThalamicPulse};
+use crate::graph_read::memories_for_file::{not_shown_entry, split_whole_within};
 use crate::guard::{BehavioralRule, GuardValidator, ValidateResponse};
 use crate::task::intake::{
     undisposed_high_confidence_obligations, CreateReceiptRequest, Disposition,
@@ -180,31 +181,23 @@ pub(crate) fn resolve_request_principal(client_requested_principal: Option<&str>
     )
 }
 
-#[cfg(test)]
-#[allow(clippy::too_many_arguments)]
-pub async fn process_mcp_request_with_watch(
-    request: JsonRpcRequest,
-    emb: Arc<dyn Embedder>,
-    store: Arc<dyn VectorStore>,
-    ingests: Arc<crate::ingest_jobs::IngestJobs>,
-    deduplication_checker: Option<Arc<crate::judgment::DeduplicationChecker>>,
-    bus: Arc<crate::events::ThalamicBus>,
-    watch: Option<Arc<crate::ingest_watch::IngestWatchService>>,
-    delivered: crate::context::delivered::DeliveredLedger,
-) -> Value {
-    _with_watch(
-        request,
-        emb,
-        store,
-        ingests,
-        deduplication_checker,
-        bus,
-        watch,
-        delivered,
-    )
-    .await
+/// One MCP request and the services it runs against, so the entry points pass
+/// a single value instead of a long positional list.
+pub struct McpCall {
+    pub(crate) request: JsonRpcRequest,
+    pub(crate) emb: Arc<dyn Embedder>,
+    pub(crate) store: Arc<dyn VectorStore>,
+    pub(crate) ingests: Arc<crate::ingest_jobs::IngestJobs>,
+    pub(crate) deduplication_checker: Option<Arc<crate::judgment::DeduplicationChecker>>,
+    pub(crate) bus: Arc<crate::events::ThalamicBus>,
+    pub(crate) watch: Option<Arc<crate::ingest_watch::IngestWatchService>>,
+    pub(crate) delivered: crate::context::delivered::DeliveredLedger,
 }
 
+// The public entry-point signature is consumed by the daemon and external
+// callers; grouping its handles would break that API, so it stays positional.
+// It stays origin/main-compatible for daemon/CLI callers; the `McpCall`
+// grouping is internal to the dispatch.
 #[allow(clippy::too_many_arguments)]
 pub async fn process_mcp_request_with_watch_and_principal(
     request: JsonRpcRequest,
@@ -217,25 +210,28 @@ pub async fn process_mcp_request_with_watch_and_principal(
     delivered: crate::context::delivered::DeliveredLedger,
     authenticated_principal: String,
 ) -> Value {
+    let call = McpCall {
+        request,
+        emb,
+        store,
+        ingests,
+        deduplication_checker,
+        bus,
+        watch,
+        delivered,
+    };
     REQUEST_AUTHENTICATED_PRINCIPAL
-        .scope(authenticated_principal, async move {
-            _with_watch(
-                request,
-                emb,
-                store,
-                ingests,
-                deduplication_checker,
-                bus,
-                watch,
-                delivered,
-            )
-            .await
-        })
+        .scope(
+            authenticated_principal,
+            async move { _with_watch(call).await },
+        )
         .await
 }
 
-// Compatibility wrapper retained for existing callers and tests; the daemon
-// uses `process_mcp_request_with_watch` to pass its watch service.
+// Compatibility wrapper retained for existing callers and tests; callers that
+// carry a watch service go through `process_mcp_request_with_watch_and_principal`,
+// which the daemon calls to pass its watch service and the authenticated
+// principal.
 #[allow(dead_code)]
 pub async fn process_mcp_request(
     request: JsonRpcRequest,
@@ -245,17 +241,17 @@ pub async fn process_mcp_request(
     deduplication_checker: Option<Arc<crate::judgment::DeduplicationChecker>>,
     bus: Arc<crate::events::ThalamicBus>,
 ) -> Value {
-    _with_watch(
+    _with_watch(McpCall {
         request,
         emb,
         store,
         ingests,
         deduplication_checker,
         bus,
-        None,
+        watch: None,
         // No daemon behind this wrapper, so nothing outlives the call.
-        crate::context::delivered::DeliveredLedger::default(),
-    )
+        delivered: crate::context::delivered::DeliveredLedger::default(),
+    })
     .await
 }
 
@@ -318,46 +314,22 @@ mod store_caller_tests {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn _with_watch(
-    request: JsonRpcRequest,
-    emb: Arc<dyn Embedder>,
-    store: Arc<dyn VectorStore>,
-    ingests: Arc<crate::ingest_jobs::IngestJobs>,
-    deduplication_checker: Option<Arc<crate::judgment::DeduplicationChecker>>,
-    bus: Arc<crate::events::ThalamicBus>,
-    watch: Option<Arc<crate::ingest_watch::IngestWatchService>>,
-    delivered: crate::context::delivered::DeliveredLedger,
-) -> Value {
-    let (label, namespace) = mcp_store_caller(&request);
-    crate::store::ladybug::with_store_caller(
-        label,
-        namespace,
-        _with_watch_inner(
-            request,
-            emb,
-            store,
-            ingests,
-            deduplication_checker,
-            bus,
-            watch,
-            delivered,
-        ),
-    )
-    .await
+async fn _with_watch(call: McpCall) -> Value {
+    let (label, namespace) = mcp_store_caller(&call.request);
+    crate::store::ladybug::with_store_caller(label, namespace, _with_watch_inner(call)).await
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn _with_watch_inner(
-    request: JsonRpcRequest,
-    emb: Arc<dyn Embedder>,
-    store: Arc<dyn VectorStore>,
-    ingests: Arc<crate::ingest_jobs::IngestJobs>,
-    deduplication_checker: Option<Arc<crate::judgment::DeduplicationChecker>>,
-    bus: Arc<crate::events::ThalamicBus>,
-    watch: Option<Arc<crate::ingest_watch::IngestWatchService>>,
-    delivered: crate::context::delivered::DeliveredLedger,
-) -> Value {
+async fn _with_watch_inner(call: McpCall) -> Value {
+    let McpCall {
+        request,
+        emb,
+        store,
+        ingests,
+        deduplication_checker,
+        bus,
+        watch,
+        delivered,
+    } = call;
     let id = request.id.clone();
     // Echo the negotiated JSON-RPC version so a malformed envelope is visible
     // at the seam rather than silently accepted.
@@ -745,14 +717,14 @@ async fn _with_watch_inner(
                     },
                     {
                         "name": "neurostrata_task_claim",
-                        "description": "Claim a task for this session (open -> in_progress). Refused while another live session holds it; a stale claim (no call from its holder for 60 minutes; for a claim made before claims were recorded, no task update for 60 minutes) is released and taken over. takeover: true with a reason and holder_session_id (the holding session, as the refusal names it) takes a live claim at once: use it only when the owner says the holding session is gone. A subagent of the holding session counts as the holder. With session_id, auto_retrieved_context leaves out the memories this session's context already holds and names them in already_delivered; neurostrata_get_memory returns one whole. This needs a client that reports session starts and compactions; others, and a subagent (agent_id), get everything. Nothing is left out of subagent_prompt_injection as already delivered. Lost-reply give-back uses the same request_id/pending/settled/forget_request semantics as neurostrata_context_plan file-touch; omitting them preserves existing once-per-context behavior. Golden Rules are delivered whole in rank order up to a 6,500-byte rendered-text budget per reply; rules that do not fit are omitted and may appear on a later call (a single oversized first rule is shown whole). A successful claim's reply (a refusal is an error and carries neither) lists the memories tied to the task in task_decisions and recent ruling notes from related tasks in related_rulings, as task_get does.",
+                        "description": "Claim a task for this session (open -> in_progress). Refused while another live session holds it; a stale claim (no call from its holder for 60 minutes; for a claim made before claims were recorded, no task update for 60 minutes) is released and taken over. takeover: true with a reason and holder_session_id (the holding session, as the refusal names it) takes a live claim at once: use it only when the owner says the holding session is gone. A subagent of the holding session counts as the holder. With session_id, auto_retrieved_context leaves out the memories this session's context already holds and names them in already_delivered; neurostrata_get_memory returns one whole. This needs a client that reports session starts and compactions; others, and a subagent (agent_id), get everything. Nothing is left out of subagent_prompt_injection as already delivered. Lost-reply give-back uses the same request_id/pending/settled/forget_request semantics as neurostrata_context_plan file-touch; omitting them preserves existing once-per-context behavior. Golden Rules are delivered whole in rank order up to a 6,500-byte rendered-text budget per reply; rules that do not fit are omitted and may appear on a later call (a single oversized first rule is shown whole). A successful claim's reply (a refusal is an error and carries neither) lists the memories tied to the task in task_decisions and recent ruling notes from related tasks in related_rulings, as task_get does; with session_id, a related ruling this session's context already holds is left out and named in related_rulings_already_delivered, and a ruling tied to the task after the first claim is new to the context and still sent.",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
                                 "id": { "type": "string", "description": "The task id, e.g. 'myproj-x7q2'." },
                                 "namespace": { "type": "string", "description": "The exact project name." },
                                 "assignee": { "type": "string", "description": "Who is doing the work (the agent or operator name)." },
-                                "session_id": { "type": "string", "description": "Unique id of this session; the exclusivity check compares it against the holder's." },
+                                "session_id": { "type": "string", "description": "Unique id of this session; the exclusivity check compares it against the holder's. With it, memories and related rulings this session's context already holds are left out of the reply." },
                                 "agent_id": { "type": "string", "description": "Optional id of the subagent making the call, beside its session's session_id. Recorded as the holder's agent only when the subagent claims a task no one holds." },
                                 "takeover": { "type": "boolean", "description": "Take another session's live claim at once. Only on the owner's word, when the holding session is gone; needs reason. Defaults to false." },
                                 "reason": { "type": "string", "description": "Why the claim is taken over; recorded in the claim's history. Required with takeover." },
@@ -761,7 +733,7 @@ async fn _with_watch_inner(
                                 "branch": { "type": "string", "description": "Optional caller git branch for strict push-gate scoping." },
                                 "project_root": { "type": "string", "description": "Optional caller project root path used to capture worktree and branch scope." },
                                 "event_id": { "type": "string", "description": "Optional idempotency event ID for the claim receipt." },
-                                "stateless": { "type": "boolean", "description": "Leave nothing out of auto_retrieved_context and record nothing as delivered." },
+                                "stateless": { "type": "boolean", "description": "Leave nothing out (auto_retrieved_context or related_rulings) and record nothing as delivered." },
                                 "request_id": { "type": "string", "description": "Optional caller-chosen request id for this reply. Pair with pending:true to hold delivery keys until settled; resend/give back after a lost reply with forget_request. Omit for default once-per-context delivery." },
                                 "pending": { "type": "boolean", "description": "When true, record delivery keys as pending for request_id so a lost reply can be given back with forget_request or finalized with settled. Requires non-blank request_id." },
                                 "settled": { "type": "array", "items": { "type": "string" }, "description": "Request ids whose pending delivery keys are now confirmed delivered; applied before planning." },
@@ -3355,9 +3327,7 @@ async fn file_touch_plan(
     delivered: &crate::context::delivered::DeliveredLedger,
 ) -> String {
     use crate::context::delivered::{delivery_key, EpochStart, SessionScope};
-    use crate::graph_read::memories_for_file::{
-        not_shown_entry, split_whole_within, DEFAULT_LIMIT, DEFAULT_MEMORY_TYPES,
-    };
+    use crate::graph_read::memories_for_file::{DEFAULT_LIMIT, DEFAULT_MEMORY_TYPES};
     let refuse = |error: String| serde_json::json!({"ok": false, "error": error}).to_string();
     let namespace = arguments
         .get("namespace")
@@ -3458,6 +3428,9 @@ async fn file_touch_plan(
     // Per file, its memories the session does not hold yet, in rank order.
     let mut per_file: Vec<Vec<Value>> = Vec::with_capacity(paths.len());
     let mut already_delivered: Vec<String> = Vec::new();
+    // Keys the decision above suppressed: kept out of the reply only while the
+    // ledger still holds them (see the render/record step below).
+    let mut suppressed_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
     for path in paths {
         let mut entry = serde_json::json!({"path": path, "memories": [], "not_shown": []});
         let mut rows = Vec::new();
@@ -3516,7 +3489,7 @@ async fn file_touch_plan(
                         if !already_delivered.contains(&hit.id) {
                             already_delivered.push(hit.id.clone());
                         }
-                        continue;
+                        suppressed_keys.insert(key.clone());
                     }
                     row["delivery_key"] = serde_json::json!(key);
                     rows.push(row);
@@ -3528,33 +3501,75 @@ async fn file_touch_plan(
         files.push(entry);
         per_file.push(rows);
     }
-    // Every file's first memory, then every file's second; a memory that
-    // governs two touched files is dealt once, for the first.
-    let mut owner: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-    let mut dealt: Vec<Value> = Vec::new();
-    let depth = per_file.iter().map(Vec::len).max().unwrap_or(0);
-    for turn in 0..depth {
-        for (n, rows) in per_file.iter().enumerate() {
-            if let Some(row) = rows.get(turn) {
-                let id = row["id"].as_str().unwrap_or_default().to_string();
-                if let std::collections::hash_map::Entry::Vacant(entry) = owner.entry(id) {
-                    entry.insert(n);
-                    dealt.push(row.clone());
-                }
-            }
-        }
-    }
     let max_chars = arguments
         .get("max_bytes")
         .and_then(Value::as_u64)
         .map_or(FILE_TOUCH_MAX_CHARS, |n| n as usize);
+    let (mut reply, sent) = file_touch_render(
+        &files,
+        &per_file,
+        &not_looked_up,
+        &suppressed_keys,
+        max_chars,
+        true,
+    );
+    if let (Some(scope), Some(epoch)) = (&scope, epoch) {
+        // A caller that gives up waiting names this request in
+        // forget_request, so a reply that never arrived is not recorded.
+        // A call the guard may still deny (pending) holds its keys back
+        // from suppressing other calls until it is settled; it always has
+        // a request id (checked above).
+        if delivered.record(scope, Some(epoch), request, pending, &sent) {
+            reply["already_delivered"] = serde_json::json!(already_delivered);
+        } else {
+            // The context was cleared or compacted after the lookup: nothing
+            // in it is held, so render every row again and record nothing.
+            reply = file_touch_render(
+                &files,
+                &per_file,
+                &not_looked_up,
+                &suppressed_keys,
+                max_chars,
+                false,
+            )
+            .0;
+        }
+    }
+    reply.to_string()
+}
+
+/// Renders the `file_touch` reply for `per_file` and returns the delivery keys
+/// sent whole. Rows the session already holds (`suppressed_keys`) are left out
+/// only while `suppress` holds: a refused record renders again without them,
+/// because the new context holds none of them.
+fn file_touch_render(
+    files: &[Value],
+    per_file: &[Vec<Value>],
+    not_looked_up: &[&str],
+    suppressed_keys: &std::collections::HashSet<String>,
+    max_chars: usize,
+    suppress: bool,
+) -> (Value, Vec<String>) {
+    let rows_per_file: Vec<Vec<Value>> = per_file
+        .iter()
+        .map(|rows| {
+            rows.iter()
+                .filter(|row| {
+                    !suppress
+                        || !suppressed_keys
+                            .contains(row["delivery_key"].as_str().unwrap_or_default())
+                })
+                .cloned()
+                .collect()
+        })
+        .collect();
     // The budget covers what the plugin shows: a heading per file, the
     // whole lines, the pointer lines and, when something is left out, one
     // bounded overflow line.
     let units = |s: &str| s.encode_utf16().count();
     let headings: usize = files
         .iter()
-        .zip(&per_file)
+        .zip(&rows_per_file)
         .filter(|(_, rows)| !rows.is_empty())
         .map(|(entry, _)| {
             let label = entry
@@ -3562,10 +3577,7 @@ async fn file_touch_plan(
                 .or_else(|| entry.get("path"))
                 .and_then(Value::as_str)
                 .unwrap_or_default();
-            "[NeuroStrata Governing Memories for ]
-"
-            .len()
-                + units(label)
+            "[NeuroStrata Governing Memories for ]\n".len() + units(label)
         })
         .sum();
     // The overflow line gets what is left of the budget, up to its cap.
@@ -3577,6 +3589,22 @@ async fn file_touch_plan(
     let budget = max_chars
         .saturating_sub(headings)
         .saturating_sub(overflow_chars);
+    // Every file's first memory, then every file's second; a memory that
+    // governs two touched files is dealt once, for the first.
+    let mut owner: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut dealt: Vec<Value> = Vec::new();
+    let depth = rows_per_file.iter().map(Vec::len).max().unwrap_or(0);
+    for turn in 0..depth {
+        for (n, rows) in rows_per_file.iter().enumerate() {
+            if let Some(row) = rows.get(turn) {
+                let id = row["id"].as_str().unwrap_or_default().to_string();
+                if let std::collections::hash_map::Entry::Vacant(entry) = owner.entry(id) {
+                    entry.insert(n);
+                    dealt.push(row.clone());
+                }
+            }
+        }
+    }
     // A memory goes whole only with room left for the pointer of every
     // memory after it, so the lines stay within the budget; every memory
     // left out keeps its pointer, past the budget only when the pointers
@@ -3584,6 +3612,7 @@ async fn file_touch_plan(
     let (whole, pointers) = split_whole_within(dealt, budget);
     let file_of = |row: &Value| owner[row["id"].as_str().unwrap_or_default()];
     let mut sent: Vec<String> = Vec::new();
+    let mut files = files.to_vec();
     for row in whole {
         sent.extend(row["delivery_key"].as_str().map(String::from));
         let entry = &mut files[file_of(&row)];
@@ -3616,16 +3645,7 @@ async fn file_touch_plan(
             reply["overflow"] = serde_json::json!(cut);
         }
     }
-    if let (Some(scope), Some(epoch)) = (&scope, epoch) {
-        // A caller that gives up waiting names this request in
-        // forget_request, so a reply that never arrived is not recorded.
-        // A call the guard may still deny (pending) holds its keys back
-        // from suppressing other calls until it is settled; it always has
-        // a request id (checked above).
-        delivered.record(scope, Some(epoch), request, pending, &sent);
-        reply["already_delivered"] = serde_json::json!(already_delivered);
-    }
-    reply.to_string()
+    (reply, sent)
 }
 
 /// A memory row as recall tools send it: the hit with the deprecation and
@@ -7294,9 +7314,28 @@ fn select_domain_strap<'a>(
     mode: &str,
     requested_slugs: &[String],
 ) -> Vec<&'a SearchResult> {
+    select_domain_strap_from(rows.iter(), top5_ids, mode, requested_slugs)
+}
+
+/// The strap over any row iterator: the snapshot feeds it the body rows plus
+/// the community summaries the body read removed, so the strap sees the same
+/// candidates it did before send-once moved that removal earlier.
+fn select_domain_strap_from<'a, I>(
+    rows: I,
+    top5_ids: &[String],
+    mode: &str,
+    requested_slugs: &[String],
+) -> Vec<&'a SearchResult>
+where
+    I: IntoIterator<Item = &'a SearchResult>,
+{
+    // Excluded ids are only ever asked "is this one of them?", and the list
+    // grows with every delivered id, so a set keeps that a lookup instead of a
+    // scan while the reply turn is held.
+    let excluded: std::collections::HashSet<&str> = top5_ids.iter().map(String::as_str).collect();
     let mut candidates: Vec<&SearchResult> = rows
-        .iter()
-        .filter(|r| !top5_ids.contains(&r.id))
+        .into_iter()
+        .filter(|r| !excluded.contains(r.id.as_str()))
         .filter(|r| {
             !matches!(
                 r.payload.memory_type.as_str(),
@@ -7345,6 +7384,59 @@ fn select_domain_strap<'a>(
         selected_domains.push(slug);
     }
     selected
+}
+
+/// Lazy delivery source over snapshot rows: content is decorated only for
+/// the rows the planner examines, and nothing is cloned into a parallel list.
+struct SnapshotDeliveryItems<'a> {
+    rows: &'a [SearchResult],
+}
+
+impl crate::context::delivered::DeliveryItems for SnapshotDeliveryItems<'_> {
+    fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    fn item(&self, index: usize) -> crate::context::delivered::DeliveryItem {
+        let row = &self.rows[index];
+        crate::context::delivered::DeliveryItem {
+            id: row.id.clone(),
+            content: crate::rdf::provenance::decorate_content(
+                &row.payload.content,
+                &row.payload.metadata,
+            ),
+        }
+    }
+}
+
+/// The `Already delivered` line is a recovery hint, not a second copy of the
+/// epoch: cap it so a long context cannot recreate the repeat-token problem.
+const ALREADY_DELIVERED_MAX_IDS: usize = 50;
+const ALREADY_DELIVERED_MAX_BYTES: usize = 2000;
+
+fn already_delivered_line(ids: &[String]) -> String {
+    let mut shown: Vec<&str> = Vec::new();
+    let mut bytes = 0usize;
+    for id in ids {
+        let added = id.len() + 2;
+        if shown.len() == ALREADY_DELIVERED_MAX_IDS || bytes + added > ALREADY_DELIVERED_MAX_BYTES {
+            break;
+        }
+        bytes += added;
+        shown.push(id.as_str());
+    }
+    let mut line = format!(
+        "### Already delivered ({}): {}",
+        ids.len(),
+        shown.join(", ")
+    );
+    if shown.len() < ids.len() {
+        line.push_str(&format!(
+            " … (+{} more; neurostrata_get_memory <id> reads one whole)",
+            ids.len() - shown.len()
+        ));
+    }
+    line
 }
 
 /// Whether rows read with `SNAPSHOT_BULK_TYPES` left out (apart from rows
@@ -7440,6 +7532,7 @@ async fn snapshot_migration_notice(
     }
 }
 
+// Retained for its unit tests; the live path reads through the delivery seam.
 #[cfg(test)]
 async fn handle_get_snapshot(
     arguments: Value,
@@ -7461,6 +7554,7 @@ async fn get_snapshot_with_delivery(
     get_snapshot_reading_with_delivery(arguments, store, SnapshotRead::Narrow, delivered).await
 }
 
+// Retained for its unit tests; the live path reads through the delivery seam.
 #[cfg(test)]
 async fn get_snapshot_reading(
     arguments: Value,
@@ -7810,19 +7904,6 @@ async fn get_snapshot_reading_with_delivery(
     sort_snapshot_by_access_count(&mut all_memories);
     // Remove community summaries from all_memories so they don't compete for top-5.
     all_memories.retain(|r| r.payload.memory_type != "community_summary");
-
-    let delivery_items: Vec<crate::context::delivered::DeliveryItem> = all_memories
-        .iter()
-        .map(|r| crate::context::delivered::DeliveryItem {
-            id: r.id.clone(),
-            // As the body shows it: a new deprecation or boundary banner
-            // makes it a different text, so the row is sent again.
-            content: crate::rdf::provenance::decorate_content(
-                &r.payload.content,
-                &r.payload.metadata,
-            ),
-        })
-        .collect();
 
     let registered_domains_line = if registered_domains.is_empty() {
         "Registered domains (0): none".to_string()
@@ -8374,10 +8455,13 @@ async fn get_snapshot_reading_with_delivery(
         .as_ref()
         .is_some_and(|rc| delivered.epoch(&rc.scope) != rc.epoch);
     let _turn = delivered.reply_turn();
-    let delivery_plan = crate::context::delivered::plan_once(
+    let delivery_source = SnapshotDeliveryItems {
+        rows: &all_memories,
+    };
+    let delivery_plan = crate::context::delivered::plan_once_indexed(
         &delivered,
         reply_lease.as_ref().map(|c| &c.scope),
-        &delivery_items,
+        &delivery_source,
         5,
     );
     #[cfg(test)]
@@ -8392,21 +8476,62 @@ async fn get_snapshot_reading_with_delivery(
         || reply_lease
             .as_ref()
             .is_some_and(|rc| delivered.epoch(&rc.scope) != rc.epoch);
-    let delivery_plan = if stale_epoch {
-        crate::context::delivered::plan_once(&delivered, None, &delivery_items, 5)
+    let mut delivery_plan = if stale_epoch {
+        crate::context::delivered::plan_once_indexed(&delivered, None, &delivery_source, 5)
     } else {
         delivery_plan
     };
+    // Record here, before the reply is assembled: a clear or compaction that
+    // landed after the last check refuses the record, and the reply must then
+    // show everything rather than name rows the new context never got.
+    if !stale_epoch {
+        if let Some(lease) = &reply_lease {
+            let recorded = delivered.record(
+                &lease.scope,
+                Some(lease.epoch),
+                lease.request.as_deref(),
+                lease.pending,
+                &delivery_plan.keys,
+            );
+            if !recorded {
+                delivery_plan = crate::context::delivered::plan_once_indexed(
+                    &delivered,
+                    None,
+                    &delivery_source,
+                    5,
+                );
+            }
+        }
+    }
 
     // Exclude both shown and already-delivered omitted rows from the strap so
     // a once-per-context row never reappears in the strap (spec §3.2 step 3).
     let mut strap_exclude_ids: Vec<String> = delivery_plan
         .show
         .iter()
-        .map(|item| item.id.clone())
+        .map(|&i| all_memories[i].id.clone())
         .collect();
-    strap_exclude_ids.extend(delivery_plan.omitted.iter().map(|item| item.id.clone()));
-    let selected = select_domain_strap(&all_memories, &strap_exclude_ids, mode, &requested_slugs);
+    strap_exclude_ids.extend(
+        delivery_plan
+            .omitted
+            .iter()
+            .map(|&i| all_memories[i].id.clone()),
+    );
+    // Community summaries were removed from `all_memories` above for the
+    // body; the strap saw them before send-once moved that removal earlier,
+    // so put them back for this one selection -- but only the ones the body's
+    // own filtering would keep. A summary that is archived (unless asked
+    // for), mesh-conflicting or retired must not reappear in the strap after
+    // the body hid it.
+    let mut strap_communities = communities_rows.clone();
+    let _ = snapshot_visible_rows(&mut strap_communities, include_archived);
+    strap_communities.retain(|r| snapshot_row_live(r, now));
+    let selected = select_domain_strap_from(
+        all_memories.iter().chain(strap_communities.iter()),
+        &strap_exclude_ids,
+        mode,
+        &requested_slugs,
+    );
     let strap_entries: Vec<Value> = selected
         .iter()
         .map(|r| {
@@ -8461,18 +8586,22 @@ async fn get_snapshot_reading_with_delivery(
         }
     };
 
-    let show_ids: std::collections::HashSet<String> = delivery_plan
+    // Positional, not by id: two store rows sharing an id must not both
+    // render just because the planner showed one of them.
+    let shown_memories: Vec<_> = delivery_plan
         .show
         .iter()
-        .map(|item| item.id.clone())
-        .collect();
-    let shown_memories: Vec<_> = all_memories
-        .iter()
-        .filter(|r| show_ids.contains(&r.id))
-        .cloned()
+        .map(|&i| all_memories[i].clone())
         .collect();
     let body = if shown_memories.is_empty() {
-        format!("No active memories found for namespace: {}", namespace)
+        if delivery_plan.omitted.is_empty() {
+            format!("No active memories found for namespace: {}", namespace)
+        } else {
+            format!(
+                "All active memories are already delivered in this context ({}); neurostrata_get_memory with an id returns one whole.",
+                delivery_plan.omitted.len()
+            )
+        }
     } else {
         // Capability C: snapshot rows carry the same structured presentation
         // and prepended banner as search/file/related rows.
@@ -8529,13 +8658,9 @@ async fn get_snapshot_reading_with_delivery(
         let ids: Vec<String> = delivery_plan
             .omitted
             .iter()
-            .map(|item| item.id.clone())
+            .map(|&i| all_memories[i].id.clone())
             .collect();
-        parts.push(format!(
-            "### Already delivered ({}): {}",
-            ids.len(),
-            ids.join(", ")
-        ));
+        parts.push(already_delivered_line(&ids));
     }
     parts.push(body.to_string());
     let snapshot = parts.join("\n");
@@ -8551,17 +8676,6 @@ async fn get_snapshot_reading_with_delivery(
         Some(hint) => format!("{snapshot}\n{hint}"),
         None => snapshot,
     };
-    if !stale_epoch {
-        if let Some(lease) = &reply_lease {
-            delivered.record(
-                &lease.scope,
-                Some(lease.epoch),
-                lease.request.as_deref(),
-                lease.pending,
-                &delivery_plan.keys,
-            );
-        }
-    }
     Ok(out)
 }
 
@@ -14004,6 +14118,11 @@ async fn handle_search_memory(
                     );
                 }
             };
+            tracing::debug!(
+                next_offset = outcome.next_offset,
+                incomplete = outcome.incomplete,
+                "lexical page scanned"
+            );
             let mut rows = outcome.results;
             rows.truncate(LEXICAL_SNAPSHOT_ROWS);
             if let Some(q_ts) = crate::graph_read::temporal::extract_query_timestamp(&query) {
@@ -14247,18 +14366,18 @@ async fn handle_search_memory(
         } else {
             crate::traits::SearchMode::Default
         };
-        ls.search_hybrid_with_domain(
+        ls.search_hybrid_with_domain(crate::store::ladybug::HybridDomainSearchRequest {
             namespace,
-            vec,
-            FETCH_LIMIT,
+            vector: vec,
+            limit: FETCH_LIMIT,
             include_tasks,
             include_archived,
-            search_filters.include_code_ast,
-            &slugs,
-            Some(query),
+            include_code_ast: search_filters.include_code_ast,
+            domains: &slugs,
+            query_text: Some(query),
             exact,
-            store_mode,
-        )
+            search_mode: store_mode,
+        })
         .await
     } else {
         store
@@ -15772,6 +15891,7 @@ mod tests {
         assert!(poisoned.is_err(), "the lock must actually be poisoned");
         crate::rebac::tests::current_authenticated_principal_trims_and_ignores_empty();
         crate::rebac::tests::default_principal_without_config_or_env_is_not_admin();
+        crate::rebac::tests::strict_mode_overrides_the_env_principal();
         resolve_request_principal_uses_env_principal();
         strict_mode_overrides_config_default_principal();
         // And the request-path resolver itself still answers.
@@ -16074,16 +16194,16 @@ mod tests {
                     "arguments": args,
                 })),
             };
-            process_mcp_request_with_watch(
+            _with_watch(McpCall {
                 request,
-                Arc::new(StubEmbedder),
+                emb: Arc::new(StubEmbedder),
                 store,
                 ingests,
-                None,
+                deduplication_checker: None,
                 bus,
                 watch,
-                crate::context::delivered::DeliveredLedger::default(),
-            )
+                delivered: crate::context::delivered::DeliveredLedger::default(),
+            })
             .await
         }
 
@@ -16104,16 +16224,16 @@ mod tests {
                 method: "tools/list".to_string(),
                 params: Some(serde_json::json!({})),
             };
-            let response = process_mcp_request_with_watch(
+            let response = _with_watch(McpCall {
                 request,
-                Arc::new(StubEmbedder),
+                emb: Arc::new(StubEmbedder),
                 store,
                 ingests,
-                None,
+                deduplication_checker: None,
                 bus,
-                None,
-                crate::context::delivered::DeliveredLedger::default(),
-            )
+                watch: None,
+                delivered: crate::context::delivered::DeliveredLedger::default(),
+            })
             .await;
             let tools = response["result"]["tools"]
                 .as_array()
@@ -17698,6 +17818,11 @@ mod tests {
                 cb_backoff_initial_seconds: 1,
                 cb_backoff_max_seconds: 60,
                 laya_bundle_path: "artifacts/laya-bundle".to_string(),
+                laya_model_sha256: None,
+                laya_calibration_sha256: None,
+                laya_temperature: None,
+                laya_model_version: None,
+                laya_calibration_tier: None,
             };
             let _ = &mut cfg;
             let checker = Arc::new(crate::judgment::DeduplicationChecker::new_with_provider(
@@ -17751,6 +17876,11 @@ mod tests {
                 cb_failure_threshold: 3,
                 cb_backoff_initial_seconds: 1,
                 laya_bundle_path: "artifacts/laya-bundle".to_string(),
+                laya_model_sha256: None,
+                laya_calibration_sha256: None,
+                laya_temperature: None,
+                laya_model_version: None,
+                laya_calibration_tier: None,
                 cb_backoff_max_seconds: 60,
             };
             let checker = Arc::new(crate::judgment::DeduplicationChecker::new_with_provider(
@@ -17816,6 +17946,11 @@ mod tests {
                 max_candidates: 5,
                 cb_failure_threshold: 3,
                 laya_bundle_path: "artifacts/laya-bundle".to_string(),
+                laya_model_sha256: None,
+                laya_calibration_sha256: None,
+                laya_temperature: None,
+                laya_model_version: None,
+                laya_calibration_tier: None,
                 cb_backoff_initial_seconds: 1,
                 cb_backoff_max_seconds: 60,
             };
@@ -25776,14 +25911,36 @@ mod tests {
         assert!(!line.contains("\"id\": \"6\""), "id 6 not omitted: {line}");
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    // Three workers: the first snapshot parks inside the reply turn, the second
+    // parks on that turn, and the test itself must still be able to run.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
     async fn snapshot_concurrent_same_scope_does_not_duplicate_delivery() {
         let (store, ids) = store_with_six_ranked_rows("probe", false).await;
         let delivered = reported_ledger();
         let args = serde_json::json!({"namespace": "probe", "session_id": "sess-a"});
-        crate::task::set_task_delivery_after_plan_hook(|| {
-            std::thread::sleep(std::time::Duration::from_millis(150));
+
+        // Deterministic handshake instead of sleeps. The hook runs only after
+        // the first snapshot has planned under the reply turn, so `entered`
+        // proves the turn is held; the hook then parks until `release`, so the
+        // first snapshot stays inside the turn while the second is observed.
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        crate::task::set_task_delivery_after_plan_hook(move || {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv();
         });
+        // Release the parked snapshot even when an assertion panics, or the
+        // blocked worker would keep the test runtime from shutting down.
+        struct ReleaseOnDrop(Option<std::sync::mpsc::Sender<()>>);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                if let Some(tx) = self.0.take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+        let mut release = ReleaseOnDrop(Some(release_tx));
+
         let store_a = store.clone();
         let delivered_a = delivered.clone();
         let args_a = args.clone();
@@ -25791,19 +25948,40 @@ mod tests {
             tokio::spawn(
                 async move { get_snapshot_with_delivery(args_a, store_a, delivered_a).await },
             );
-        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        tokio::time::timeout(std::time::Duration::from_secs(10), entered_rx)
+            .await
+            .expect("first snapshot must reach the held reply turn")
+            .expect("held-turn signal");
+
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
         let store_b = store.clone();
         let delivered_b = delivered.clone();
         let args_b = args.clone();
-        let mut second =
-            tokio::spawn(
-                async move { get_snapshot_with_delivery(args_b, store_b, delivered_b).await },
+        let mut second = tokio::spawn(async move {
+            let _ = started_tx.send(());
+            get_snapshot_with_delivery(args_b, store_b, delivered_b).await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(10), started_rx)
+            .await
+            .expect("second snapshot must be polled")
+            .expect("second-started signal");
+
+        // Bounded cooperative yields while the first holds the turn: the
+        // second may progress up to (never past) the turn. If the turn did
+        // not serialize replies it would finish here. No sleeps.
+        for _ in 0..256 {
+            tokio::task::yield_now().await;
+            assert!(
+                !second.is_finished(),
+                "second snapshot must wait while reply_turn is held across planning"
             );
-        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
-        assert!(
-            !second.is_finished(),
-            "second snapshot must wait while reply_turn is held across planning"
-        );
+        }
+        release
+            .0
+            .take()
+            .expect("release handle")
+            .send(())
+            .expect("release reply turn");
         let first = tokio::time::timeout(std::time::Duration::from_secs(10), &mut first)
             .await
             .expect("first snapshot should finish")
@@ -25973,13 +26151,15 @@ mod tests {
             !body.contains(&format!("\"id\": \"1\"")),
             "golden row not in top body: {second}"
         );
-        assert!(
-            second.contains("### Golden Rules"),
-            "golden rules section present: {second}"
+        assert_eq!(
+            second.matches("### Golden Rules").count(),
+            1,
+            "one golden rules section: {second}"
         );
-        assert!(
-            second.contains("row-1"),
-            "golden rule content still present: {second}"
+        assert_eq!(
+            second.matches("row-1").count(),
+            1,
+            "the golden rule is delivered exactly once, in its own section: {second}"
         );
     }
 
@@ -26044,6 +26224,187 @@ mod tests {
             0,
             "delivered row 1 must be absent from body and strap: {second}"
         );
+    }
+
+    #[tokio::test]
+    async fn snapshot_excludes_a_delivered_row_past_the_fill_point_from_the_strap() {
+        let (store, _ids) = store_with_six_ranked_rows("probe", false).await;
+        let delivered = reported_ledger();
+        let scope = crate::context::delivered::SessionScope::new("probe", "sess-a", None);
+        let (_, row6) = store.get("probe", "6").await.unwrap().unwrap();
+        let key = crate::context::delivered::delivery_key(
+            "6",
+            &crate::rdf::provenance::decorate_content(&row6.content, &row6.metadata),
+        );
+        delivered.mark_delivered(&scope, &[key]);
+        let args = serde_json::json!({ "namespace": "probe", "session_id": "sess-a" });
+        let text = get_snapshot_with_delivery(args, store, delivered)
+            .await
+            .expect("snapshot");
+        let (_, strap) = text.split_once("Domain strap").expect("strap");
+        assert!(
+            !strap.contains("\"id\": \"6\""),
+            "a delivered row past the fill point stays out of the strap: {text}"
+        );
+        assert!(
+            text.contains("### Already delivered (1): 6"),
+            "it is still named: {text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn snapshot_all_delivered_body_says_so_instead_of_no_memories() {
+        let (store, _ids) = store_with_six_ranked_rows("probe", false).await;
+        let delivered = reported_ledger();
+        let args = serde_json::json!({ "namespace": "probe", "session_id": "sess-a" });
+        for _ in 0..2 {
+            get_snapshot_with_delivery(args.clone(), store.clone(), delivered.clone())
+                .await
+                .expect("snapshot");
+        }
+        let third = get_snapshot_with_delivery(args, store, delivered)
+            .await
+            .expect("third snapshot");
+        assert!(
+            !third.contains("No active memories found"),
+            "delivered is not empty: {third}"
+        );
+        assert!(
+            third.contains("All active memories are already delivered in this context (6)"),
+            "{third}"
+        );
+        assert!(third.contains("### Already delivered (6):"), "{third}");
+    }
+
+    #[tokio::test]
+    async fn snapshot_strap_still_considers_community_summaries() {
+        let (store, _ids) = store_with_six_ranked_rows("probe", false).await;
+        let mut p = payload("community-row");
+        p.memory_type = "community_summary".to_string();
+        p.metadata = serde_json::json!({ "access_count": 100, "domain": "demo", "valid_from": 9_999_999_999i64 });
+        let vector = StubEmbedder.embed(&p.content).await.unwrap();
+        store
+            .upsert("probe", "community-1", vector, p)
+            .await
+            .expect("seed community row");
+
+        let delivered = reported_ledger();
+        let args = serde_json::json!({ "namespace": "probe", "session_id": "sess-a" });
+        let text = get_snapshot_with_delivery(args, store, delivered)
+            .await
+            .expect("snapshot");
+        let (_, strap) = text.split_once("Domain strap").expect("strap");
+        assert!(
+            strap.contains("\"id\": \"community-1\""),
+            "a community summary stays a strap candidate: {text}"
+        );
+    }
+
+    /// A community summary reaches the strap only when it would survive the
+    /// body's own filtering: an archived or superseded one must not reappear
+    /// there after the body hid it.
+    #[tokio::test]
+    async fn snapshot_strap_leaves_out_archived_and_superseded_community_summaries() {
+        let (store, _ids) = store_with_six_ranked_rows("probe", false).await;
+        // All three outrank the body in the strap; only the live one may show.
+        for (id, meta) in [
+            (
+                "community-archived",
+                serde_json::json!({ "access_count": 300, "domain": "demo", "valid_from": 9_999_999_997i64, "archived": true }),
+            ),
+            (
+                "community-superseded",
+                serde_json::json!({ "access_count": 200, "domain": "demo", "valid_from": 9_999_999_998i64, "superseded_by": "community-live" }),
+            ),
+            (
+                "community-live",
+                serde_json::json!({ "access_count": 100, "domain": "demo", "valid_from": 9_999_999_999i64 }),
+            ),
+        ] {
+            let mut p = payload(id);
+            p.memory_type = "community_summary".to_string();
+            p.metadata = meta;
+            let vector = StubEmbedder.embed(&p.content).await.unwrap();
+            store
+                .upsert("probe", id, vector, p)
+                .await
+                .expect("seed community row");
+        }
+
+        let delivered = reported_ledger();
+        let args = serde_json::json!({ "namespace": "probe", "session_id": "sess-a" });
+        let text = get_snapshot_with_delivery(args, store, delivered)
+            .await
+            .expect("snapshot");
+        let (_, strap) = text.split_once("Domain strap").expect("strap");
+        assert!(
+            strap.contains("\"id\": \"community-live\""),
+            "a live summary stays a strap candidate: {text}"
+        );
+        assert!(
+            !strap.contains("community-archived"),
+            "an archived summary cannot reach the strap: {text}"
+        );
+        assert!(
+            !strap.contains("community-superseded"),
+            "a superseded summary cannot reach the strap: {text}"
+        );
+    }
+
+    #[test]
+    fn already_delivered_line_is_bounded_and_says_how_many_more() {
+        let ids: Vec<String> = (0..200).map(|i| format!("memory-{i:04}")).collect();
+        let line = already_delivered_line(&ids);
+        assert!(
+            line.starts_with("### Already delivered (200): memory-0000"),
+            "{line}"
+        );
+        assert!(
+            line.len() <= ALREADY_DELIVERED_MAX_BYTES + 128,
+            "line is {} bytes",
+            line.len()
+        );
+        assert!(
+            line.contains(&format!(
+                "… (+{} more; neurostrata_get_memory <id> reads one whole)",
+                200 - ALREADY_DELIVERED_MAX_IDS
+            )),
+            "{line}"
+        );
+        assert_eq!(
+            already_delivered_line(&ids[..3]),
+            "### Already delivered (3): memory-0000, memory-0001, memory-0002"
+        );
+
+        // Long ids: the 2,000-byte cap binds before the id cap, so the named
+        // list is shorter than 50 and the closing count says what was left out.
+        let long_ids: Vec<String> = (0..200)
+            .map(|i| format!("memory-{i:04}-{}", "x".repeat(40)))
+            .collect();
+        let added = long_ids[0].len() + 2;
+        let expected_shown = ALREADY_DELIVERED_MAX_BYTES / added;
+        assert!(expected_shown < ALREADY_DELIVERED_MAX_IDS);
+        let line = already_delivered_line(&long_ids);
+        assert!(
+            line.starts_with(&format!("### Already delivered (200): {}", long_ids[0])),
+            "{line}"
+        );
+        let named = line.split(" … (").next().expect("named part");
+        assert_eq!(
+            named.matches(", ").count() + 1,
+            expected_shown,
+            "the byte cap names {expected_shown} ids: {line}"
+        );
+        assert!(
+            line.contains(&format!(
+                "… (+{} more; neurostrata_get_memory <id> reads one whole)",
+                200 - expected_shown
+            )),
+            "{line}"
+        );
+        // The named part fits the cap, and one more id would not.
+        assert!(expected_shown * added <= ALREADY_DELIVERED_MAX_BYTES);
+        assert!((expected_shown + 1) * added > ALREADY_DELIVERED_MAX_BYTES);
     }
 
     #[tokio::test]

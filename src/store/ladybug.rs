@@ -118,16 +118,16 @@ fn dot_product(query: &[f32], emb: &[f32]) -> Option<f32> {
         return None;
     }
     let mut acc = [0.0f32; 4];
-    let mut q_chunks = query.chunks_exact(4);
-    let mut e_chunks = emb.chunks_exact(4);
-    for (q, e) in q_chunks.by_ref().zip(e_chunks.by_ref()) {
+    let (q_chunks, q_rest) = query.as_chunks::<4>();
+    let (e_chunks, e_rest) = emb.as_chunks::<4>();
+    for (q, e) in q_chunks.iter().zip(e_chunks.iter()) {
         acc[0] += q[0] * e[0];
         acc[1] += q[1] * e[1];
         acc[2] += q[2] * e[2];
         acc[3] += q[3] * e[3];
     }
     let mut sum = acc[0] + acc[1] + acc[2] + acc[3];
-    for (q, e) in q_chunks.remainder().iter().zip(e_chunks.remainder()) {
+    for (q, e) in q_rest.iter().zip(e_rest) {
         sum += *q * *e;
     }
     sum.is_finite().then_some(sum)
@@ -136,6 +136,7 @@ fn dot_product(query: &[f32], emb: &[f32]) -> Option<f32> {
 /// Exact dot-product scores for unit-length query/row vectors, sorted by
 /// descending score then id. Rows whose width does not match the query are
 /// skipped (they cannot be scored honestly).
+#[cfg(test)]
 pub fn exact_dot_scores(query: &[f32], rows: &[(String, Vec<f32>)]) -> Vec<(String, f32)> {
     let mut scored: Vec<(String, f32)> = Vec::with_capacity(rows.len());
     for (id, emb) in rows {
@@ -177,21 +178,39 @@ fn finalize_prefilter(
     Some(scored.into_iter().collect())
 }
 
-/// Internal search routine shared by `search`, `search_with_domain`, and `search_hybrid_with_domain`.
-/// Takes an owned `HashSet<String>` of domain keys (already normalized).
-async fn search_inner(
-    store: &LadybugStore,
-    namespace: &str,
+/// Arguments for [`search_inner`], grouped so the shared routine stays within
+/// the argument-count lint without changing any caller's knobs.
+struct SearchInnerRequest<'a> {
+    namespace: &'a str,
     vector: Vec<f32>,
     limit: usize,
     include_tasks: bool,
     include_archived: bool,
     include_code_ast: bool,
+    /// Owned, already-normalized domain keys.
     domain_keys: HashSet<String>,
     query_text: Option<String>,
     exact: bool,
     search_mode: crate::traits::SearchMode,
+}
+
+/// Internal search routine shared by `search`, `search_with_domain`, and `search_hybrid_with_domain`.
+async fn search_inner(
+    store: &LadybugStore,
+    request: SearchInnerRequest<'_>,
 ) -> Result<DomainSearchOutcome> {
+    let SearchInnerRequest {
+        namespace,
+        vector,
+        limit,
+        include_tasks,
+        include_archived,
+        include_code_ast,
+        domain_keys,
+        query_text,
+        exact,
+        search_mode,
+    } = request;
     // The reserved `__neurostrata_migration_quarantine_408_b76e9591`
     // namespace is recovery-only: no ordinary vector search path may scan or
     // return rows whose owner could not be recovered.
@@ -319,16 +338,16 @@ async fn search_inner(
                 let domain_vec: Vec<String> = domain_keys.iter().cloned().collect();
                 let lex_fetch = (limit.max(5) * 4).max(20);
                 if let Ok(tantivy_out) = store
-                    .search_tantivy_lexical_with_options(
-                        &namespace,
-                        q,
-                        lex_fetch,
+                    .search_tantivy_lexical_with_options(TantivyLexicalRequest {
+                        namespace: &namespace,
+                        query: q,
+                        limit: lex_fetch,
                         include_tasks,
                         include_archived,
-                        &domain_vec,
-                        "admin",
+                        domains: &domain_vec,
+                        principal: "admin",
                         include_code_ast,
-                    )
+                    })
                     .await
                 {
                     hybrid_lexical_primaries = tantivy_out.results;
@@ -747,7 +766,7 @@ async fn search_inner(
                         && boosted_distance <= MAX_NORMATIVE_DISTANCE;
                 if let Some(bare) = bare_id_of(&id) {
                     let gen = split_scoped_id(&id)
-                        .map(|(_, g, _)| g as u64)
+                        .map(|(_, g, _)| g)
                         .unwrap_or(0);
                     match best_by_bare.get(&bare) {
                         Some(&(existing_gen, idx)) if gen > existing_gen => {
@@ -948,7 +967,7 @@ async fn search_inner(
             // would break the one-hop path the parent spec §4.2.3 depends on.
             if !primary_ids.is_empty() {
                 let id_list = primary_ids.iter()
-                    .map(|id| format!("'{}'", escape_ladybug_string(&id)))
+                    .map(|id| format!("'{}'", escape_ladybug_string(id)))
                     .collect::<Vec<_>>()
                     .join(", ");
 
@@ -1058,7 +1077,7 @@ async fn search_inner(
                             let kind = crate::traits::EvidenceKind::OneHop;
                             let norm = norm_path(&edges, &kind);
 
-                            let entry = by_id.entry(result_id).or_insert_with(CandidateEntry::default);
+                            let entry = by_id.entry(result_id).or_default();
                             if entry.payload.is_none() {
                                 entry.payload = Some(MemoryPayload {
                                     content, user_id, memory_type,
@@ -1157,7 +1176,7 @@ async fn search_inner(
                             let kind = crate::traits::EvidenceKind::Governs2hop;
                             let norm = norm_path(&edges, &kind);
 
-                            let entry = by_id.entry(result_id).or_insert_with(CandidateEntry::default);
+                            let entry = by_id.entry(result_id).or_default();
                             if entry.payload.is_none() {
                                 let content: String = format!("{}", row[1]);
                                 let user_id: String = format!("{}", row[2]);
@@ -1259,7 +1278,7 @@ async fn search_inner(
                             let kind = crate::traits::EvidenceKind::Governs2hop;
                             let norm = norm_path(&edges, &kind);
 
-                            let entry = by_id.entry(result_id).or_insert_with(CandidateEntry::default);
+                            let entry = by_id.entry(result_id).or_default();
                             if entry.payload.is_none() {
                                 let content: String = format!("{}", row[1]);
                                 let user_id: String = format!("{}", row[2]);
@@ -1354,7 +1373,7 @@ async fn search_inner(
                         ];
                         let kind = crate::traits::EvidenceKind::EpisodeSibling;
 
-                        let entry = by_id.entry(result_id).or_insert_with(CandidateEntry::default);
+                        let entry = by_id.entry(result_id).or_default();
                         if entry.payload.is_none() {
                             entry.payload = Some(MemoryPayload {
                                 content, user_id, memory_type,
@@ -1549,8 +1568,8 @@ async fn search_inner(
             // then expansions (OneHop/Governs2hop, EXPANSION_BASE_SCORE).
             // Within expansions, the admission order (co-occurrence DESC, family order) is preserved.
             results.sort_by(|a, b| {
-                let a_is_primary = a.evidence.as_ref().map_or(false, |evs| evs.iter().any(|e| e.kind == crate::traits::EvidenceKind::DirectMatch));
-                let b_is_primary = b.evidence.as_ref().map_or(false, |evs| evs.iter().any(|e| e.kind == crate::traits::EvidenceKind::DirectMatch));
+                let a_is_primary = a.evidence.as_ref().is_some_and(|evs| evs.iter().any(|e| e.kind == crate::traits::EvidenceKind::DirectMatch));
+                let b_is_primary = b.evidence.as_ref().is_some_and(|evs| evs.iter().any(|e| e.kind == crate::traits::EvidenceKind::DirectMatch));
                 match (a_is_primary, b_is_primary) {
                     (true, false) => std::cmp::Ordering::Less,
                     (false, true) => std::cmp::Ordering::Greater,
@@ -1768,6 +1787,42 @@ impl OpenProvenance {
     }
 }
 
+/// Active-generation symbol ids for mention detection, keyed by namespace.
+type MentionSymbolIdCache = std::sync::Arc<
+    tokio::sync::RwLock<
+        std::collections::HashMap<
+            String,
+            (std::collections::HashSet<u64>, std::sync::Arc<Vec<String>>),
+        >,
+    >,
+>;
+
+/// Arguments for the disk-backed Tantivy lexical search entry point.
+pub struct TantivyLexicalRequest<'a> {
+    pub namespace: &'a str,
+    pub query: &'a str,
+    pub limit: usize,
+    pub include_tasks: bool,
+    pub include_archived: bool,
+    pub domains: &'a [String],
+    pub principal: &'a str,
+    pub include_code_ast: bool,
+}
+
+/// Arguments for [`LadybugStore::search_hybrid_with_domain`].
+pub struct HybridDomainSearchRequest<'a> {
+    pub namespace: &'a str,
+    pub vector: Vec<f32>,
+    pub limit: usize,
+    pub include_tasks: bool,
+    pub include_archived: bool,
+    pub include_code_ast: bool,
+    pub domains: &'a [String],
+    pub query_text: Option<&'a str>,
+    pub exact: bool,
+    pub search_mode: crate::traits::SearchMode,
+}
+
 pub struct LadybugStore {
     local_path: PathBuf,
     /// Resolved byte-admission limit for the store (#414): a growing write
@@ -1815,14 +1870,7 @@ pub struct LadybugStore {
     /// Cached active-generation symbol ids for mention detection, per
     /// namespace. A generation counter is per namespace, so two namespaces can
     /// share a generation set; the namespace is part of the key.
-    mention_symbol_ids: Arc<
-        tokio::sync::RwLock<
-            std::collections::HashMap<
-                String,
-                (std::collections::HashSet<u64>, std::sync::Arc<Vec<String>>),
-            >,
-        >,
-    >,
+    mention_symbol_ids: MentionSymbolIdCache,
     /// Lazily built in-house lexical index, partitioned by namespace.
     lexical: Arc<std::sync::RwLock<crate::fts::LexicalIndex>>,
     /// Namespaces whose lexical partition is loaded. A namespace absent here is
@@ -2027,8 +2075,9 @@ impl Drop for TestCleanupDir {
 #[derive(Clone)]
 enum CachedStoreState {
     /// A sidecar exists on disk (written by us or a previous process):
-    /// its content is authoritative.
-    Recorded(crate::model_choice::StoreState),
+    /// its content is authoritative. Boxed so the enum stays small: the
+    /// other variants carry no payload and this one is copied around a lot.
+    Recorded(Box<crate::model_choice::StoreState>),
     /// No sidecar, and this process must not create a pristine one: the
     /// store predates the sidecar (or its sidecar is unreadable), so it
     /// is treated as data-bearing with an unknown descriptor.
@@ -3200,7 +3249,7 @@ fn estimate_upsert_write_bytes(
         // source path and hash) in `metadata.edge_sources` on the declarer.
         let (_, entry) = edge_provenance_entry(
             id,
-            &spec.rel_type,
+            spec.rel_type,
             spec.declaration_index,
             &spec.target_id,
             &spec.target_id,
@@ -3276,7 +3325,7 @@ fn estimate_action_write_bytes(
             .fold(total, |total, spec| {
                 let (_, entry) = edge_provenance_entry(
                     &write.id,
-                    &spec.rel_type,
+                    spec.rel_type,
                     spec.declaration_index,
                     &spec.target_id,
                     &spec.target_id,
@@ -3854,6 +3903,7 @@ mod checkpoint_latch_tests {
     /// the latch wired into the status it reports `checkpoints_stopped` and a
     /// skip count that `checkpoint_failures` does not move for.
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn a_skipped_checkpoint_counts_as_a_skip_not_a_failure() {
         use crate::traits::VectorStore;
         let _guard = counter_lock();
@@ -3903,6 +3953,7 @@ mod checkpoint_latch_tests {
     /// #211: a checkpoint that fits while the latch is set puts the engine's
     /// checkpointing back and clears the latch.
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn a_successful_checkpoint_after_the_latch_reenables_the_engine() {
         use crate::traits::VectorStore;
         let _guard = counter_lock();
@@ -3964,6 +4015,7 @@ mod checkpoint_latch_tests {
     /// keeps the latch, disarms the probe, and the next checkpoint is skipped
     /// without touching the database.
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn a_repeated_out_of_pool_failure_keeps_the_latch() {
         use crate::traits::VectorStore;
         let _guard = counter_lock();
@@ -4032,6 +4084,7 @@ mod checkpoint_latch_tests {
     /// #211: after the re-enable, a clean close checkpoints on the way out, so
     /// the next open has nothing to replay and does not call it unclean.
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn a_clean_close_after_the_re_enable_leaves_no_write_ahead_log() {
         use crate::traits::VectorStore;
         let _guard = counter_lock();
@@ -4950,7 +5003,7 @@ fn open_after_quarantine(
                     pending_foreign = true;
                     continue;
                 }
-                return Err(e.into());
+                return Err(e);
             }
         }
     }
@@ -5436,7 +5489,8 @@ pub struct ArmRequest<'a> {
 pub struct RecoveryArm {
     /// The arm's identity.
     pub id: RecoveryArmId,
-    /// The arm's operator-facing name. The census pins the order.
+    /// The arm's operator-facing name. Only the census test reads it.
+    #[cfg(test)]
     pub name: &'static str,
     /// The opener the funnel calls for this arm.
     pub opener: fn(&ArmRequest) -> Result<Database>,
@@ -5449,26 +5503,31 @@ pub struct RecoveryArm {
 pub const RECOVERY_ARMS: [RecoveryArm; 5] = [
     RecoveryArm {
         id: RecoveryArmId::VerifiedOpen,
+        #[cfg(test)]
         name: "verified-open",
         opener: open_verified,
     },
     RecoveryArm {
         id: RecoveryArmId::ChecksumMismatchReplay,
+        #[cfg(test)]
         name: "checksum-mismatch-replay",
         opener: open_with_wal_header_checksums,
     },
     RecoveryArm {
         id: RecoveryArmId::LenientReplay,
+        #[cfg(test)]
         name: "lenient-replay",
         opener: open_lenient_replay,
     },
     RecoveryArm {
         id: RecoveryArmId::VerifiedReopen,
+        #[cfg(test)]
         name: "verified-reopen",
         opener: open_verified_reopen,
     },
     RecoveryArm {
         id: RecoveryArmId::QuarantineReopen,
+        #[cfg(test)]
         name: "quarantine-reopen",
         opener: open_quarantine_reopen,
     },
@@ -6319,7 +6378,7 @@ fn memory_row_count(conn: &Connection) -> Result<Option<i64>> {
         .next()
         .map(|row| row.row_result())
         .transpose()?
-        .and_then(|row| match row.get(0) {
+        .and_then(|row| match row.first() {
             Some(lbug::Value::Int64(count)) => Some(*count),
             _ => None,
         }))
@@ -6393,7 +6452,7 @@ impl VectorIdentityGate {
             if cache.is_none() {
                 let state = match crate::model_choice::read_store_state(&self.local_path) {
                     crate::model_choice::StoreStateRead::Recorded(recorded) => {
-                        CachedStoreState::Recorded(recorded)
+                        CachedStoreState::Recorded(Box::new(recorded))
                     }
                     crate::model_choice::StoreStateRead::Unparseable(reason) => {
                         CachedStoreState::Unparseable(reason)
@@ -6641,7 +6700,7 @@ impl StoreIdentityAdoption {
         }
         let state = match crate::model_choice::read_store_state(&self.local_path) {
             crate::model_choice::StoreStateRead::Recorded(recorded) => {
-                CachedStoreState::Recorded(recorded)
+                CachedStoreState::Recorded(Box::new(recorded))
             }
             crate::model_choice::StoreStateRead::Unparseable(reason) => {
                 CachedStoreState::Unparseable(reason)
@@ -6841,7 +6900,7 @@ impl FirstWriteFlip {
         }
         let state = match read_store_state_for_path(&self.local_path) {
             crate::model_choice::StoreStateRead::Recorded(recorded) => {
-                CachedStoreState::Recorded(recorded)
+                CachedStoreState::Recorded(Box::new(recorded))
             }
             crate::model_choice::StoreStateRead::Unparseable(reason) => {
                 CachedStoreState::Unparseable(reason)
@@ -6910,7 +6969,7 @@ impl FirstWriteFlip {
                             "store-state sidecar flip failed after a successful write; the store has data but no sidecar records it: {e}"
                         );
                     }
-                    self.set_cached_store_state(CachedStoreState::Recorded(state));
+                    self.set_cached_store_state(CachedStoreState::Recorded(Box::new(state)));
                 }
             }
             _ => {}
@@ -6954,7 +7013,7 @@ impl LockedUnknownStamp {
         }
         let state = match read_store_state_for_path(&self.local_path) {
             crate::model_choice::StoreStateRead::Recorded(recorded) => {
-                CachedStoreState::Recorded(recorded)
+                CachedStoreState::Recorded(Box::new(recorded))
             }
             crate::model_choice::StoreStateRead::Unparseable(reason) => {
                 CachedStoreState::Unparseable(reason)
@@ -7053,7 +7112,7 @@ impl LockedUnknownStamp {
             &db_alias_key(&self.local_path),
             &state,
         ) {
-            Ok(()) => self.set_cached_store_state(CachedStoreState::Recorded(state)),
+            Ok(()) => self.set_cached_store_state(CachedStoreState::Recorded(Box::new(state))),
             Err(e) => {
                 tracing::warn!("store-state sidecar write failed: {e}")
             }
@@ -7149,7 +7208,7 @@ impl LockedUnknownMigration {
         ) {
             Ok(()) => {
                 let mut cache = self.store_state.lock().unwrap_or_else(|e| e.into_inner());
-                *cache = Some(CachedStoreState::Recorded(state));
+                *cache = Some(CachedStoreState::Recorded(Box::new(state)));
                 Ok(true)
             }
             Err(e) => {
@@ -7322,8 +7381,7 @@ impl LadybugStore {
         ) {
             Ok(db) => db,
             Err(e) => {
-                let (db, provenance) =
-                    recover_from_wal_failure(&local_path, e.into(), &pre, &preserved)?;
+                let (db, provenance) = recover_from_wal_failure(&local_path, e, &pre, &preserved)?;
                 open_provenance = provenance;
                 db
             }
@@ -7417,6 +7475,7 @@ impl LadybugStore {
     /// from. Production processes use `crate::embed::config_dir()`; tests
     /// point the store at a fixture config dir to control which model
     /// `embedders.json` selects.
+    #[cfg(test)]
     pub fn with_embed_config_dir(mut self, dir: impl Into<PathBuf>) -> Self {
         self.embed_config_dir = dir.into();
         self
@@ -7868,6 +7927,7 @@ impl LadybugStore {
 
     /// The most recent row-identity audit this process ran on its first
     /// `init`, or `None` before that audit (or if it could not run).
+    #[cfg(test)]
     pub fn last_row_identity_audit(&self) -> Option<RowIdentityAudit> {
         self.last_row_identity_audit
             .lock()
@@ -7981,7 +8041,7 @@ impl LadybugStore {
                 "a row identity audit start count",
                 start_remaining,
                 true,
-                self.with_conn(|conn| memory_row_count(conn)),
+                self.with_conn(memory_row_count),
             )
             .await
             .ok()
@@ -8062,7 +8122,7 @@ impl LadybugStore {
                 "a row identity audit end count",
                 end_remaining,
                 true,
-                self.with_conn(|conn| memory_row_count(conn)),
+                self.with_conn(memory_row_count),
             )
             .await
             .ok()
@@ -8129,7 +8189,7 @@ impl LadybugStore {
         }
         let state = match read_store_state_for_path(&self.local_path) {
             crate::model_choice::StoreStateRead::Recorded(recorded) => {
-                CachedStoreState::Recorded(recorded)
+                CachedStoreState::Recorded(Box::new(recorded))
             }
             crate::model_choice::StoreStateRead::Unparseable(reason) => {
                 CachedStoreState::Unparseable(reason)
@@ -8260,9 +8320,9 @@ impl LadybugStore {
                             &db_alias_key(&self.local_path),
                             &state,
                         ) {
-                            Ok(()) => {
-                                self.set_cached_store_state(CachedStoreState::Recorded(state))
-                            }
+                            Ok(()) => self.set_cached_store_state(CachedStoreState::Recorded(
+                                Box::new(state),
+                            )),
                             Err(e) => {
                                 tracing::warn!("store-state sidecar update failed: {e}")
                             }
@@ -8278,9 +8338,9 @@ impl LadybugStore {
                             &db_alias_key(&self.local_path),
                             &state,
                         ) {
-                            Ok(()) => {
-                                self.set_cached_store_state(CachedStoreState::Recorded(state))
-                            }
+                            Ok(()) => self.set_cached_store_state(CachedStoreState::Recorded(
+                                Box::new(state),
+                            )),
                             Err(e) => {
                                 tracing::warn!("store-state sidecar write failed: {e}")
                             }
@@ -8578,14 +8638,6 @@ impl LadybugStore {
             return configured;
         }
         self.store_embedding_descriptor()
-    }
-
-    /// Flip the sidecar to data-bearing after the first successful
-    /// upsert. The flip logic lives on [`FirstWriteFlip`] so the
-    /// committing write task performs it (see `upsert`); this entry
-    /// point delegates to a handle built from `&self`.
-    fn flip_store_state_to_data(&self) {
-        self.first_write_flip(false).flip_store_state_to_data(false);
     }
 
     /// The legacy placeholder identity: the last
@@ -9594,9 +9646,9 @@ impl HygieneView for LiveView<'_, '_> {
             escape_ladybug_string(t)
         );
         match self.conn.query(&q) {
-            Ok(mut res) => {
+            Ok(res) => {
                 let mut live = 0usize;
-                while let Some(row) = res.next() {
+                for row in res {
                     let row = match row.row_result() {
                         Ok(row) => row,
                         Err(e) => {
@@ -9734,7 +9786,7 @@ fn plan_hygiene_row(
             || task_obj
                 .get("status")
                 .and_then(|v| v.as_str())
-                .map_or(true, |s| {
+                .is_none_or(|s| {
                     !(s == "open" || s == "in_progress" || s == "blocked" || s == "done")
                 })
         {
@@ -9744,7 +9796,7 @@ fn plan_hygiene_row(
         if task_obj.get("priority").is_none()
             || !task_obj
                 .get("priority")
-                .map_or(false, |v| v.as_u64().map_or(false, |_| true))
+                .is_some_and(|v| v.as_u64().is_some_and(|_| true))
         {
             task_obj.insert(
                 "priority".to_string(),
@@ -9758,7 +9810,7 @@ fn plan_hygiene_row(
         }
         if task_changed
             || meta.get("task").is_none()
-            || !meta.get("task").map_or(false, |v| v.is_object())
+            || !meta.get("task").is_some_and(|v| v.is_object())
         {
             if let Some(obj) = meta.as_object_mut() {
                 obj.insert("task".to_string(), Value::Object(task_obj));
@@ -9953,11 +10005,11 @@ fn hygiene_repair_chunk(
     // repaired.
     let mut rows: Vec<HygieneRow> = Vec::new();
     for id in ids {
-        let mut res = conn.query(&format!(
+        let res = conn.query(&format!(
             "MATCH (m:Memory) WHERE m.id = '{}' AND m.namespace = '{safe_ns}' RETURN m.id, m.memory_type, m.location, m.content, m.metadata",
             escape_ladybug_string(id)
         ))?;
-        while let Some(row) = res.next() {
+        for row in res {
             let row = row.row_result()?;
             let meta_str = format!("{}", row[4]);
             if hygiene_meta_archived(&meta_str) {
@@ -10295,6 +10347,7 @@ fn active_generation_snapshot_of(
 }
 
 /// Each source's recorded previous generation (the rollback target).
+#[cfg(test)]
 fn previous_generations_of(
     conn: &Connection,
     namespace: &str,
@@ -10318,6 +10371,7 @@ fn previous_generations_of(
 /// Published source pointers: `(source_key, active_generation,
 /// previous_generation)`. `previous_generation` is 0 for a store upgraded from
 /// before the column existed, or for a source that has published once.
+#[cfg(test)]
 fn ingest_pointers_of(conn: &Connection, namespace: &str) -> Result<Vec<(String, u64, u64)>> {
     let query = format!(
         "MATCH (g:IngestGeneration) WHERE g.namespace = '{}' AND g.active_generation > 0 RETURN g.source_key, g.active_generation, g.previous_generation",
@@ -10343,6 +10397,7 @@ fn ingest_pointers_of(conn: &Connection, namespace: &str) -> Result<Vec<(String,
 /// older one). Publish/abort delete only their own generation's row. A staged
 /// generation is not superseded, so retention must never prune it: the ingest
 /// would publish a pointer onto deleted rows.
+#[cfg(test)]
 fn staging_generations_of(
     conn: &Connection,
     namespace: &str,
@@ -10356,6 +10411,7 @@ fn staging_generations_of(
 /// forever.
 pub(crate) const STAGING_TTL_SECS: i64 = 24 * 60 * 60;
 
+#[cfg(test)]
 fn staging_generations_at(
     conn: &Connection,
     namespace: &str,
@@ -10383,6 +10439,7 @@ fn staging_generations_at(
     Ok(gens)
 }
 
+#[cfg(test)]
 fn clear_abandoned_staging(conn: &Connection, namespace: &str, now: i64) -> Result<()> {
     let cutoff = now.saturating_sub(STAGING_TTL_SECS);
     let query = format!(
@@ -10638,15 +10695,6 @@ const MAX_NORMATIVE_DISTANCE: f32 = 1.0 - NORMATIVE_RELEVANCE_FLOOR;
 /// limit rounded up so structural evidence always keeps at least half the slots.
 fn normative_slot_limit(limit: usize) -> usize {
     usize::min(3, limit.div_ceil(2))
-}
-
-/// Graph-expansion slot quota when `limit >= 4`: `(limit / 4).clamp(1, 4)`.
-pub fn expansion_slot_limit(limit: usize) -> usize {
-    if limit < 4 {
-        0
-    } else {
-        (limit / 4).clamp(1, 4)
-    }
 }
 
 /// Two-pool slot reservation (`neurostrata-5xjo` §4.3), backed by the formally
@@ -11141,7 +11189,7 @@ impl<'a> KnownIds<'a> {
                             // `None` means the indexed row predates generation
                             // scoping: there is no generation to compare, so the
                             // historical remap stands.
-                            if found_gen.map_or(true, |found_gen| declared_gen < found_gen) {
+                            if found_gen.is_none_or(|found_gen| declared_gen < found_gen) {
                                 return Some((*found).to_string());
                             }
                             return None;
@@ -11285,6 +11333,10 @@ async fn existing_row_is_vault(store: &LadybugStore, namespace: &str, id: &str) 
 /// `upsert` reads them from the payload being written; a rebind reads the same
 /// fields back from the stored row, so both paths compute the same evidence id
 /// for the same declaration.
+/// A graph edge with its source, validity window, generation, extractor and
+/// optional provenance, as read from a relationship table.
+type ProvenancedEdge = (String, String, String, Option<crate::rdf::EdgeProvenance>);
+
 struct EdgeProvenanceSource {
     file: Option<String>,
     content_hash: Option<String>,
@@ -11876,6 +11928,7 @@ impl LadybugStore {
     /// keep of 2 leaves the rollback target intact. Deleting a *previous*
     /// generation through this method is possible only by naming it
     /// explicitly; callers that need rollback must not do that.
+    #[cfg(test)]
     pub async fn delete_generation(&self, namespace: &str, generation: u64) -> Result<usize> {
         // Explicit operator purge: the caller may intentionally remove a
         // previous generation, so the rollback-target protection is off here.
@@ -11886,6 +11939,7 @@ impl LadybugStore {
     /// Prune's delete: re-checks the rollback target inside the write turn.
     /// A concurrent publish can make the caller's pointer snapshot stale
     /// between selection and deletion.
+    #[cfg(test)]
     async fn delete_generation_protected(&self, namespace: &str, generation: u64) -> Result<usize> {
         self.delete_generation_inner(namespace, generation, true)
             .await
@@ -11941,6 +11995,7 @@ impl LadybugStore {
         .await
     }
 
+    #[cfg(test)]
     async fn delete_generation_inner(
         &self,
         namespace: &str,
@@ -12019,6 +12074,7 @@ impl LadybugStore {
     /// namespace-wide across sources, so the newest-`keep` window alone cannot
     /// protect a quiet source's rollback target; the pointer rows record each
     /// source's previous generation and it is retained explicitly.
+    #[cfg(test)]
     pub async fn prune_generations(&self, namespace: &str, keep: usize) -> Result<usize> {
         reject_quarantine_namespace(namespace, "pruning generations")?;
         let keep = keep.max(2);
@@ -12060,11 +12116,11 @@ impl LadybugStore {
                         "MATCH (m:Memory) WHERE m.namespace = '{safe_ns}' AND m.id STARTS WITH '{safe_base}' RETURN m.id"
                     )
                 };
-                let mut rows = conn.query(&query)?;
+                let rows = conn.query(&query)?;
                 let mut generations = std::collections::BTreeSet::new();
                 let mut by_source: HashMap<String, std::collections::BTreeSet<u64>> =
                     HashMap::new();
-                while let Some(row) = rows.next() {
+                for row in rows {
                     let row = row.row_result()?;
                     let id = format!("{}", row[0]);
                     let Some((_, generation, _)) = split_scoped_id(&id) else {
@@ -12122,7 +12178,7 @@ impl LadybugStore {
                 }
             })
             .await?;
-        let incoming = estimate_maintenance_wal_bytes(&[&namespace], stale_markers.max(1) as usize);
+        let incoming = estimate_maintenance_wal_bytes(&[namespace], stale_markers.max(1) as usize);
         self.write_with_deadline_recovery(
             "clearing abandoned staging markers",
             incoming,
@@ -12270,10 +12326,10 @@ impl LadybugStore {
                 "MATCH (m:Memory) WHERE m.namespace = '{}' RETURN m.id, m.metadata",
                 escape_ladybug_string(&namespace)
             );
-            let mut res = conn.query(&query)?;
+            let res = conn.query(&query)?;
             let mut rows: Vec<(String, String)> = Vec::new();
             let now = chrono::Utc::now().timestamp();
-            while let Some(row) = res.next() {
+            for row in res {
                 let row = row.row_result()?;
                 let id = if let lbug::Value::String(s) = &row[0] {
                     s.clone()
@@ -12530,7 +12586,7 @@ impl LadybugStore {
                 // returns None) are never deduped.
                 if let Some(bare) = bare_id_of(&id) {
                     let gen = split_scoped_id(&id)
-                        .map(|(_, g, _)| g as u64)
+                        .map(|(_, g, _)| g)
                         .unwrap_or(0);
                     match best_by_bare.get(&bare) {
                         Some(&(existing_gen, idx)) if gen > existing_gen => {
@@ -12641,9 +12697,9 @@ impl LadybugStore {
                         escape_ladybug_string(&after),
                         page_size
                     );
-                    let mut res = conn.query(&query)?;
+                    let res = conn.query(&query)?;
                     let mut out = Vec::new();
-                    while let Some(row) = res.next() {
+                    for row in res {
                         let row = row.row_result()?;
                         let meta_str = format!("{}", row[4]);
                         let meta: Value = serde_json::from_str(&meta_str).unwrap_or(serde_json::json!({}));
@@ -12722,7 +12778,7 @@ impl LadybugStore {
                         "MATCH (a:Memory)-[r:{rel}]->(b:Memory) WHERE a.namespace = '{safe}' OR b.namespace = '{safe}' RETURN a.id, b.id"
                     );
                     if let Ok(mut res) = conn.query(&q) {
-                        while let Some(row) = res.next() {
+                        for row in res.by_ref() {
                             // A failed row is a failed scan: returning a partial
                             // edge set would let the repair treat missing edges
                             // as absent and re-create them.
@@ -13075,16 +13131,18 @@ impl LadybugStore {
     ) -> Result<Vec<SearchResult>> {
         let outcome = search_inner(
             self,
-            namespace,
-            vector,
-            limit,
-            false,
-            false,
-            include_code_ast,
-            HashSet::new(),
-            None,
-            true,
-            crate::traits::SearchMode::Default,
+            SearchInnerRequest {
+                namespace,
+                vector,
+                limit,
+                include_tasks: false,
+                include_archived: false,
+                include_code_ast,
+                domain_keys: HashSet::new(),
+                query_text: None,
+                exact: true,
+                search_mode: crate::traits::SearchMode::Default,
+            },
         )
         .await?;
         Ok(outcome.results)
@@ -13094,17 +13152,20 @@ impl LadybugStore {
     /// configurable `SearchMode` (`Default` vs `Hybrid` RRF).
     pub async fn search_hybrid_with_domain(
         &self,
-        namespace: &str,
-        vector: Vec<f32>,
-        limit: usize,
-        include_tasks: bool,
-        include_archived: bool,
-        include_code_ast: bool,
-        domains: &[String],
-        query_text: Option<&str>,
-        exact: bool,
-        search_mode: crate::traits::SearchMode,
+        request: HybridDomainSearchRequest<'_>,
     ) -> Result<DomainSearchOutcome> {
+        let HybridDomainSearchRequest {
+            namespace,
+            vector,
+            limit,
+            include_tasks,
+            include_archived,
+            include_code_ast,
+            domains,
+            query_text,
+            exact,
+            search_mode,
+        } = request;
         self.refresh_ontology(namespace).await;
         let ontology = self.get_ontology(namespace);
 
@@ -13123,16 +13184,18 @@ impl LadybugStore {
         let query_owned = query_text.map(|s| s.to_string());
         let outcome = search_inner(
             self,
-            namespace,
-            vector,
-            limit,
-            include_tasks,
-            include_archived,
-            include_code_ast,
-            domain_keys,
-            query_owned,
-            exact,
-            search_mode,
+            SearchInnerRequest {
+                namespace,
+                vector,
+                limit,
+                include_tasks,
+                include_archived,
+                include_code_ast,
+                domain_keys,
+                query_text: query_owned,
+                exact,
+                search_mode,
+            },
         )
         .await?;
         if outcome.incomplete {
@@ -13242,6 +13305,7 @@ impl LadybugStore {
     }
 
     /// The store's current on-disk footprint (database plus both WAL sides).
+    #[cfg(test)]
     pub fn current_store_bytes(&self) -> u64 {
         current_store_bytes_at(&self.local_path)
     }
@@ -13510,6 +13574,11 @@ impl LadybugStore {
     }
 
     /// Search using the disk-backed Tantivy lexical index, hydrating payloads from LadybugDB.
+    ///
+    /// Test-only positional convenience over [`TantivyLexicalRequest`]; the
+    /// production entry point is [`Self::search_tantivy_lexical_with_options`].
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
     pub async fn search_tantivy_lexical(
         &self,
         namespace: &str,
@@ -13520,7 +13589,7 @@ impl LadybugStore {
         domains: &[String],
         principal: &str,
     ) -> Result<crate::traits::LexicalSearchOutcome> {
-        self.search_tantivy_lexical_with_options(
+        self.search_tantivy_lexical_with_options(TantivyLexicalRequest {
             namespace,
             query,
             limit,
@@ -13528,23 +13597,26 @@ impl LadybugStore {
             include_archived,
             domains,
             principal,
-            true,
-        )
+            include_code_ast: true,
+        })
         .await
     }
 
     /// Search using the disk-backed Tantivy lexical index with explicit `include_code_ast` gating.
     pub async fn search_tantivy_lexical_with_options(
         &self,
-        namespace: &str,
-        query: &str,
-        limit: usize,
-        include_tasks: bool,
-        include_archived: bool,
-        domains: &[String],
-        principal: &str,
-        include_code_ast: bool,
+        request: TantivyLexicalRequest<'_>,
     ) -> Result<crate::traits::LexicalSearchOutcome> {
+        let TantivyLexicalRequest {
+            namespace,
+            query,
+            limit,
+            include_tasks,
+            include_archived,
+            domains,
+            principal,
+            include_code_ast,
+        } = request;
         self.search_tantivy_lexical_paged(
             namespace,
             query,
@@ -13641,8 +13713,7 @@ impl LadybugStore {
         let mut candidates: Vec<crate::traits::SearchResult> = Vec::new();
         let mut unfiltered: Vec<crate::traits::SearchResult> = Vec::new();
         let mut examined: usize;
-        let mut last_exhausted = false;
-        loop {
+        let last_exhausted = loop {
             let fetch = offset
                 .saturating_add(window)
                 .min(MAX_LEXICAL_SCAN_ROWS.saturating_mul(2));
@@ -13702,12 +13773,11 @@ impl LadybugStore {
                 }
             }
             let exhausted_now = fetched < fetch;
-            last_exhausted = exhausted_now;
             if candidates.len() >= target || exhausted_now || window >= MAX_LEXICAL_SCAN_ROWS {
-                break;
+                break exhausted_now;
             }
             window = window.saturating_mul(2).min(MAX_LEXICAL_SCAN_ROWS);
-        }
+        };
         // Documented fallback: a requested domain that selects nothing on this
         // page returns the unfiltered page instead, and says the filter was
         // applied nowhere.
@@ -13732,15 +13802,17 @@ impl LadybugStore {
         let before_revalidation = results.len();
         let results = revalidate_lexical_results(
             self,
-            namespace,
-            results,
-            &current,
-            principal,
-            include_tasks,
-            include_archived,
-            include_code_ast,
-            domains,
-            domain_filter_applied,
+            RevalidateRequest {
+                namespace,
+                results,
+                active: &current,
+                principal,
+                include_tasks,
+                include_archived,
+                include_code_ast,
+                domains,
+                check_domain: domain_filter_applied,
+            },
         )
         .await?;
         incomplete |= results.len() < before_revalidation;
@@ -14461,7 +14533,7 @@ fn namespace_from_metadata(raw: &str) -> Option<String> {
         .get("namespace")
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|namespace| is_recoverable_namespace(*namespace))
+        .filter(|namespace| is_recoverable_namespace(namespace))
         .map(str::to_string)
 }
 
@@ -14501,7 +14573,7 @@ fn row_is_protected(metadata: Option<&str>) -> bool {
         || metadata
             .get("eligibility")
             .and_then(Value::as_str)
-            .map_or(false, |value| value.eq_ignore_ascii_case("private"))
+            .is_some_and(|value| value.eq_ignore_ascii_case("private"))
 }
 
 /// Whether a row came from another instance through the mesh. Such a row is
@@ -14512,7 +14584,7 @@ pub(crate) fn has_foreign_mesh_origin(metadata: &Value) -> bool {
         .and_then(Value::as_object)
         .and_then(|mesh| mesh.get("origin"))
         .and_then(Value::as_str)
-        .map_or(false, |origin| {
+        .is_some_and(|origin| {
             origin.eq_ignore_ascii_case("foreign") || origin.eq_ignore_ascii_case("mesh-import")
         })
 }
@@ -14855,15 +14927,6 @@ fn set_memory_namespace(conn: &Connection, id: &str, namespace: &str) -> Result<
         "MATCH (m:Memory {{id: '{}'}}) SET m.namespace = '{}'",
         escape_ladybug_string(id),
         escape_ladybug_string(namespace)
-    ))?;
-    Ok(())
-}
-
-fn set_memory_metadata(conn: &Connection, id: &str, metadata: &str) -> Result<()> {
-    conn.query(&format!(
-        "MATCH (m:Memory {{id: '{}'}}) SET m.metadata = '{}'",
-        escape_ladybug_string(id),
-        escape_ladybug_string(metadata)
     ))?;
     Ok(())
 }
@@ -15533,7 +15596,7 @@ fn namespace_recovery_evidence(conn: &Connection) -> Result<Option<NamespaceReco
     else {
         return Ok(None);
     };
-    if migration_value_string(row.get(0)).as_deref() != Some("in_progress") {
+    if migration_value_string(row.first()).as_deref() != Some("in_progress") {
         return Ok(None);
     }
     let payload = migration_value_string(row.get(1)).ok_or_else(|| {
@@ -15569,7 +15632,7 @@ fn read_namespace_recovery_chunk_ids(conn: &Connection) -> Result<BTreeSet<Strin
     let mut chunks: Vec<(usize, String)> = Vec::new();
     for row in conn.query(&query)? {
         let row = row.row_result()?;
-        let id = migration_value_string(row.get(0))
+        let id = migration_value_string(row.first())
             .ok_or_else(|| unreadable_namespace_recovery_chunks("a chunk row has no id"))?;
         let index = namespace_recovery_chunk_index(&id).ok_or_else(|| {
             unreadable_namespace_recovery_chunks(&format!("row '{id}' is not a chunk row"))
@@ -15661,7 +15724,7 @@ fn validate_namespace_recovery_state_table(conn: &Connection) -> Result<()> {
     let owned = match sentinel.next() {
         Some(row) => {
             let row = row.row_result()?;
-            let state = migration_value_string(row.get(0));
+            let state = migration_value_string(row.first());
             let owner = migration_value_string(row.get(1));
             owner.as_deref() == Some(NAMESPACE_RECOVERY_OWNER_TOKEN)
                 && namespace_recovery_state_is_legal(state.as_deref())
@@ -15679,7 +15742,7 @@ fn validate_namespace_recovery_state_table(conn: &Connection) -> Result<()> {
     );
     for row in conn.query(&rows_query)? {
         let row = row.row_result()?;
-        let id = migration_value_string(row.get(0));
+        let id = migration_value_string(row.first());
         let state = migration_value_string(row.get(1));
         let owner = migration_value_string(row.get(2));
         let chunk_row = id
@@ -15937,7 +16000,7 @@ fn validate_alias_migration_state_table(conn: &Connection) -> Result<()> {
     let owned = match ledger.next() {
         Some(row) => {
             let row = row.row_result()?;
-            let id = migration_value_string(row.get(0));
+            let id = migration_value_string(row.first());
             let state = migration_value_string(row.get(1));
             let owner = migration_value_string(row.get(2));
             id.as_deref() == Some(ALIAS_MIGRATION_SENTINEL_ID)
@@ -16052,7 +16115,7 @@ fn read_legacy_alias_pairs(conn: &Connection) -> Result<Vec<(String, String)>> {
     for row in conn.query("MATCH (a:LegacyIdAlias) RETURN a.canonical_id, a.id")? {
         let row = row.row_result()?;
         if let (Some(lbug::Value::String(canonical_id)), Some(lbug::Value::String(id))) =
-            (row.get(0), row.get(1))
+            (row.first(), row.get(1))
         {
             pairs.push((canonical_id.clone(), id.clone()));
         }
@@ -16104,7 +16167,8 @@ fn migrate_legacy_id_aliases(conn: &Connection) -> Result<usize> {
         ""
     };
 
-    let mut rows: Vec<(String, Option<String>, Option<String>, Option<String>)> = Vec::new();
+    type MigrationRow = (String, Option<String>, Option<String>, Option<String>);
+    let mut rows: Vec<MigrationRow> = Vec::new();
     let row_query = format!(
         "MATCH (m:Memory) RETURN m.id, m.namespace, COALESCE(m.metadata, ''){location_projection}"
     );
@@ -16939,12 +17003,12 @@ fn clear_rebuild_artifacts(conn: &Connection) -> Result<()> {
             Some(lbug::Value::String(artifact)),
             Some(lbug::Value::String(original)),
             Some(lbug::Value::String(phase)),
-        ) = (row.get(0), row.get(1), row.get(2))
+        ) = (row.first(), row.get(1), row.get(2))
         else {
             anyhow::bail!(
                 "malformed rebuild ledger row in {REBUILD_STATE_TABLE}: expected string \
                  artifact/original/phase, got ({:?}, {:?}, {:?}); no artifact was dropped or renamed",
-                row.get(0),
+                row.first(),
                 row.get(1),
                 row.get(2)
             );
@@ -17159,6 +17223,18 @@ impl RebuildEndpoint {
     }
 }
 
+/// Edges to copy for one relationship table: both endpoints and the
+/// property values carried on each edge.
+type RebuildEdges = Vec<(
+    RebuildEndpoint,
+    RebuildEndpoint,
+    Vec<(String, Option<String>)>,
+)>;
+
+/// Declared endpoint connections of a relationship table:
+/// `((source table, destination table), (source primary key, destination primary key))`.
+type RelTableConnections = Vec<((String, String), (String, String))>;
+
 /// One relationship table the rebuild recreates: its declared endpoint
 /// connections with `Memory` rewritten to the scratch node table, its
 /// property declarations, and the edges to copy.
@@ -17166,11 +17242,7 @@ struct RebuildRelTable {
     table: String,
     connections: Vec<(String, String)>,
     declarations: String,
-    edges: Vec<(
-        RebuildEndpoint,
-        RebuildEndpoint,
-        Vec<(String, Option<String>)>,
-    )>,
+    edges: RebuildEdges,
 }
 
 /// The declared endpoint connections of a relationship table, straight from
@@ -17179,10 +17251,7 @@ struct RebuildRelTable {
 /// several connections, and they are the only authority on which node tables
 /// its rows bind — guessing `Memory` endpoints for a table that declares
 /// others is how relationship rows get lost.
-fn rel_table_connections(
-    conn: &Connection,
-    table: &str,
-) -> Result<Vec<((String, String), (String, String))>> {
+fn rel_table_connections(conn: &Connection, table: &str) -> Result<RelTableConnections> {
     let mut connections = Vec::new();
     for row in conn.query(&format!("CALL show_connection('{table}') RETURN *"))? {
         let row = row.row_result()?;
@@ -17191,7 +17260,7 @@ fn rel_table_connections(
             Some(lbug::Value::String(destination)),
             Some(lbug::Value::String(source_key)),
             Some(lbug::Value::String(destination_key)),
-        ) = (row.get(0), row.get(1), row.get(2), row.get(3))
+        ) = (row.first(), row.get(1), row.get(2), row.get(3))
         else {
             anyhow::bail!(
                 "relationship table {table} reported a connection the rebuild \
@@ -17279,7 +17348,7 @@ fn rebuild_memory_table_with_id_key(conn: &Connection) -> Result<()> {
 
     let mut source_map: HashMap<String, String> = HashMap::new();
     let mut used: HashSet<String> = HashSet::new();
-    for (_, (legacy_id, literals)) in stored.iter_mut().enumerate() {
+    for (legacy_id, literals) in stored.iter_mut() {
         // Key the row by its source-owned values only. Synthesized id and
         // newly added namespace/metadata have no source counterpart and must
         // not take part in the key used by the edge scan.
@@ -17422,14 +17491,14 @@ fn rebuild_memory_table_with_id_key(conn: &Connection) -> Result<()> {
                             .get(&migration_row_key(&values))
                             .cloned()
                             .unwrap_or_else(|| {
-                                migration_value_string(row.get(0)).unwrap_or_default()
+                                migration_value_string(row.first()).unwrap_or_default()
                             }),
                     )
                 } else {
                     RebuildEndpoint::Keyed {
                         table: source.clone(),
                         key: source_key.clone(),
-                        literal: match migration_literal(row.get(0)) {
+                        literal: match migration_literal(row.first()) {
                             Some(literal) => literal,
                             None => anyhow::bail!(
                                 "endpoint {source} of relationship table {table} has no \
@@ -17945,7 +18014,7 @@ fn reconcile_publication_journaled(
                         journal.aliases.push((
                             canonical_id.clone(),
                             true,
-                            journal_property(row.get(0)),
+                            journal_property(row.first()),
                             journal_property(row.get(1)),
                         ));
                     }
@@ -18019,7 +18088,7 @@ fn recover_interrupted_publications(conn: &Connection) -> Result<()> {
             Some(lbug::Value::String(source_key)),
             Some(lbug::Value::Int64(generation)),
             Some(lbug::Value::String(phase)),
-        ) = (row.get(0), row.get(1), row.get(2), row.get(3))
+        ) = (row.first(), row.get(1), row.get(2), row.get(3))
         {
             pending.push((
                 namespace.clone(),
@@ -18213,7 +18282,7 @@ fn inspect_memory_embedding_and_count(conn: &Connection) -> Result<MemoryCatalog
         .next()
         .map(|row| row.row_result())
         .transpose()?
-        .and_then(|row| row.get(0).cloned());
+        .and_then(|row| row.first().cloned());
     Ok(MemoryCatalogFacts { embedding, count })
 }
 
@@ -18975,15 +19044,17 @@ pub(crate) async fn revalidate_lexical_snapshot_page(
     let expanded = expanded_lexical_domains(store, namespace, domains).await;
     revalidate_lexical_results(
         store,
-        namespace,
-        results,
-        &active,
-        principal,
-        include_tasks,
-        include_archived,
-        include_code_ast,
-        &expanded,
-        check_domain,
+        RevalidateRequest {
+            namespace,
+            results,
+            active: &active,
+            principal,
+            include_tasks,
+            include_archived,
+            include_code_ast,
+            domains: &expanded,
+            check_domain,
+        },
     )
     .await
 }
@@ -18993,18 +19064,33 @@ pub(crate) async fn revalidate_lexical_snapshot_page(
 /// archives a row or revokes its ACL between hydration and the response must
 /// not leave a revoked row in the page. Refreshed payloads are copied back so
 /// the response never carries pre-revocation metadata.
-async fn revalidate_lexical_results(
-    store: &LadybugStore,
-    namespace: &str,
+struct RevalidateRequest<'a> {
+    namespace: &'a str,
     results: Vec<crate::traits::SearchResult>,
-    active: &ActiveGenerations,
-    principal: &str,
+    active: &'a ActiveGenerations,
+    principal: &'a str,
     include_tasks: bool,
     include_archived: bool,
     include_code_ast: bool,
-    domains: &[String],
+    domains: &'a [String],
     check_domain: bool,
+}
+
+async fn revalidate_lexical_results(
+    store: &LadybugStore,
+    request: RevalidateRequest<'_>,
 ) -> Result<Vec<crate::traits::SearchResult>> {
+    let RevalidateRequest {
+        namespace,
+        results,
+        active,
+        principal,
+        include_tasks,
+        include_archived,
+        include_code_ast,
+        domains,
+        check_domain,
+    } = request;
     // Fresh at the seam: a row that expires while hydration is in flight must
     // not be admitted against a timestamp captured before that work.
     let now = chrono::Utc::now().timestamp();
@@ -19253,15 +19339,17 @@ pub(crate) async fn search_lexical_paged(
     let before_revalidation = results.len();
     let results = revalidate_lexical_results(
         store,
-        namespace,
-        results,
-        &current,
-        principal,
-        include_tasks,
-        include_archived,
-        true,
-        &options.domains,
-        domain_filter_applied,
+        RevalidateRequest {
+            namespace,
+            results,
+            active: &current,
+            principal,
+            include_tasks,
+            include_archived,
+            include_code_ast: true,
+            domains: &options.domains,
+            check_domain: domain_filter_applied,
+        },
     )
     .await?;
     incomplete |= results.len() < before_revalidation;
@@ -19281,6 +19369,7 @@ impl LadybugStore {
     /// Explicit recovery read for rows the store quarantined. Ordinary read
     /// paths must not expose `__neurostrata_migration_quarantine_408_b76e9591`;
     /// an operator-directed repair path can still reach a specific row by id.
+    #[cfg(test)]
     pub async fn get_quarantined(&self, id: &str) -> Result<Option<(Vec<f32>, MemoryPayload)>> {
         self.get_row(QUARANTINE_NAMESPACE, id, true).await
     }
@@ -20412,9 +20501,9 @@ impl VectorStore for LadybugStore {
                 .metadata
                 .get(*key)
                 .and_then(|v| v.as_array())
-                .map_or(false, |arr| {
+                .is_some_and(|arr| {
                     arr.iter().any(|item| {
-                        item.as_str().map_or(false, |s| {
+                        item.as_str().is_some_and(|s| {
                             !s.contains(crate::parser::ingest::NAMESPACE_SEPARATOR)
                                 || is_unpinned_own_target(&namespace, s)
                         })
@@ -20964,7 +21053,7 @@ impl VectorStore for LadybugStore {
                     Some(row) => row
                         .first()
                         .map(vector_from_value)
-                        .map_or(false, |vector| vector.iter().any(|value| *value != 0.0)),
+                        .is_some_and(|vector| vector.iter().any(|value| *value != 0.0)),
                     None => false,
                 }
             } else {
@@ -21238,7 +21327,7 @@ impl VectorStore for LadybugStore {
                         }
                     }
                 };
-                if !crate::rdf::shacl::endpoint_role_allowed(&edge.rel_type, &payload.memory_type, &target_type) {
+                if !crate::rdf::shacl::endpoint_role_allowed(edge.rel_type, &payload.memory_type, &target_type) {
                     emit_write_shape_warning(&namespace, &id, &WriteShapeWarning {
                         field: format!("metadata.{}", edge.rel_type.to_lowercase()),
                         why: format!("endpoint role mismatch: {} (source={} target={})", edge.rel_type, payload.memory_type, target_type),
@@ -21517,16 +21606,18 @@ impl VectorStore for LadybugStore {
     ) -> Result<Vec<SearchResult>> {
         let outcome = search_inner(
             self,
-            namespace,
-            vector,
-            limit,
-            include_tasks,
-            include_archived,
-            true,
-            HashSet::new(),
-            None,
-            true,
-            crate::traits::SearchMode::Default,
+            SearchInnerRequest {
+                namespace,
+                vector,
+                limit,
+                include_tasks,
+                include_archived,
+                include_code_ast: true,
+                domain_keys: HashSet::new(),
+                query_text: None,
+                exact: true,
+                search_mode: crate::traits::SearchMode::Default,
+            },
         )
         .await?;
         Ok(outcome.results)
@@ -21543,18 +21634,18 @@ impl VectorStore for LadybugStore {
         query_text: Option<&str>,
         exact: bool,
     ) -> Result<DomainSearchOutcome> {
-        self.search_hybrid_with_domain(
+        self.search_hybrid_with_domain(HybridDomainSearchRequest {
             namespace,
             vector,
             limit,
             include_tasks,
             include_archived,
-            true,
+            include_code_ast: true,
             domains,
             query_text,
             exact,
-            crate::traits::SearchMode::Default,
-        )
+            search_mode: crate::traits::SearchMode::Default,
+        })
         .await
     }
 
@@ -21934,13 +22025,13 @@ impl VectorStore for LadybugStore {
             None
         };
         let index_namespace = namespace.clone();
-        let index_id = id.clone();
+        let _index_id = id;
         let safe_ns_for_estimate = escape_ladybug_string(&namespace);
-        let safe_id_for_estimate = escape_ladybug_string(&id);
+        let safe_id_for_estimate = escape_ladybug_string(id);
         let predicate =
             format!("m.namespace = '{safe_ns_for_estimate}' AND m.id = '{safe_id_for_estimate}'");
         let (rows, edges) = self.count_delete_targets(&predicate).await?;
-        let incoming = estimate_bulk_delete_bytes(&[&namespace, &id], rows, edges);
+        let incoming = estimate_bulk_delete_bytes(&[&namespace, id], rows, edges);
         let outcome =
             self.write_with_deadline_recovery("deleting a memory", incoming, move |conn| {
 
@@ -22259,10 +22350,7 @@ impl VectorStore for LadybugStore {
         self.dirty.is_set()
     }
 
-    async fn list_edges(
-        &self,
-        namespace: &str,
-    ) -> Result<Vec<(String, String, String, Option<crate::rdf::EdgeProvenance>)>> {
+    async fn list_edges(&self, namespace: &str) -> Result<Vec<ProvenancedEdge>> {
         LadybugStore::list_edges(self, namespace).await
     }
 
@@ -22553,7 +22641,7 @@ impl VectorStore for LadybugStore {
         let known = KnownIds::active(
             memories
                 .iter()
-                .filter(|m| row_source_key(&m.payload.metadata).map_or(true, |sk| sk == source_key))
+                .filter(|m| row_source_key(&m.payload.metadata).is_none_or(|sk| sk == source_key))
                 .map(|m| m.id.as_str()),
             active_gen,
         );
@@ -22575,7 +22663,7 @@ impl VectorStore for LadybugStore {
         let mention_scope_ids: std::collections::HashSet<String> = memories
             .iter()
             .filter(|m| m.payload.user_id != "auto-ingestor")
-            .filter(|m| row_source_key(&m.payload.metadata).map_or(true, |sk| sk == source_key))
+            .filter(|m| row_source_key(&m.payload.metadata).is_none_or(|sk| sk == source_key))
             .map(|m| m.id.clone())
             .collect();
 
@@ -22714,7 +22802,7 @@ impl VectorStore for LadybugStore {
             // Mention linking (OxiRS §1.8): rediscover mentions against new index.
             if mention_relink_enabled
                 && memory.payload.user_id != "auto-ingestor"
-                && row_source_key(&memory.payload.metadata).map_or(true, |sk| sk == source_key)
+                && row_source_key(&memory.payload.metadata).is_none_or(|sk| sk == source_key)
             {
                 let mut mentions = crate::mention::detect_mentions(
                     &memory.payload.content,
@@ -22831,7 +22919,7 @@ impl VectorStore for LadybugStore {
                 .as_ref()
                 .map(|row| format!("{}", row[0]).parse::<i64>().unwrap_or(0).max(0) as u64)
                 .unwrap_or(0);
-            let owner_matches = owner.as_ref().map_or(true, |row| {
+            let owner_matches = owner.as_ref().is_none_or(|row| {
                 format!("{}", row[1]) == namespace_owned && format!("{}", row[2]) == source_key_owned
             });
             if current != active_gen || !owner_matches {
@@ -22900,7 +22988,7 @@ impl VectorStore for LadybugStore {
                     conn,
                     &namespace_owned,
                     declarer,
-                    *rel_type,
+                    rel_type,
                     keep,
                 )?;
             }
@@ -23182,7 +23270,7 @@ impl VectorStore for LadybugStore {
                         cell.map(|value| format!("{value}").parse::<i64>().unwrap_or(0).max(0) as u64)
                             .unwrap_or(0)
                     };
-                    previous = parse(row.get(0));
+                    previous = parse(row.first());
                     prior_previous = parse(row.get(1));
                     let stored_ns = row.get(2).map(|v| format!("{v}")).unwrap_or_default();
                     let stored_sk = row.get(3).map(|v| format!("{v}")).unwrap_or_default();
@@ -23435,25 +23523,6 @@ impl VectorStore for LadybugStore {
             publication_phase_barrier("postcommit", target);
         }
         Ok(displaced)
-    }
-
-    async fn publication_version(&self, namespace: &str, source_key: &str) -> Result<u64> {
-        let pointer_id = escape_ladybug_string(&crate::parser::ingest::generation_key(
-            namespace, source_key,
-        ));
-        self.with_conn(move |conn| {
-            let query = format!(
-                "MATCH (g:IngestGeneration) WHERE g.id = '{pointer_id}' RETURN g.publication_version"
-            );
-            Ok(conn
-                .query(&query)?
-                .next()
-                .map(|row| row.row_result())
-                .transpose()?
-                .map(|row| publication_version_of(&row[0]))
-                .unwrap_or(0))
-        })
-        .await
     }
 
     async fn relink_committed_for(
@@ -23745,9 +23814,9 @@ impl VectorStore for LadybugStore {
                 escape_ladybug_string(&namespace),
                 escape_ladybug_string(&prefix)
             );
-            let mut rows = conn.query(&query)?;
+            let rows = conn.query(&query)?;
             let mut ids = Vec::new();
-            while let Some(row) = rows.next() {
+            for row in rows {
                 let row = row.row_result()?;
                 ids.push(format!("{}", row[0]));
             }
@@ -23780,9 +23849,9 @@ impl VectorStore for LadybugStore {
                 escape_ladybug_string(&namespace),
                 escape_ladybug_string(&prefix)
             );
-            let mut result = conn.query(&query)?;
+            let result = conn.query(&query)?;
             let mut out = Vec::new();
-            while let Some(row) = result.next() {
+            for row in result {
                 let row = row.row_result()?;
                 let id: String = format!("{}", row[0]);
                 let memory_type: String = format!("{}", row[1]);
@@ -24000,10 +24069,10 @@ impl VectorStore for LadybugStore {
     async fn list_namespaces(&self) -> Result<Vec<String>> {
         self.with_conn(move |conn| {
             let query = "MATCH (m:Memory) RETURN DISTINCT m.namespace AS ns;";
-            let mut result = conn.query(query)?;
+            let result = conn.query(query)?;
 
             let mut namespaces = Vec::new();
-            while let Some(row) = result.next() {
+            for row in result {
                 let row = row.row_result()?;
                 if let lbug::Value::String(ns) = row[0].clone() {
                     // Reserved migration namespace: never advertised to
@@ -24041,9 +24110,9 @@ impl VectorStore for LadybugStore {
             let mut exported_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
             let active_gens = all_active_generations(conn);
             let query_nodes = "MATCH (n:Memory) RETURN n.id, n.namespace, n.memory_type, n.content, n.location, n.metadata;";
-            let mut result_nodes = conn.query(query_nodes)?;
+            let result_nodes = conn.query(query_nodes)?;
 
-            while let Some(row) = result_nodes.next() {
+            for row in result_nodes {
                 let row = row.row_result()?;
                 let id = if let lbug::Value::String(s) = &row[0] { s.clone() } else { continue };
                 let namespace = if let lbug::Value::String(s) = &row[1] { s.clone() } else { "global".to_string() };
@@ -24151,8 +24220,8 @@ impl VectorStore for LadybugStore {
 
             // RELATES_TO
             let query_relates = "MATCH (a:Memory)-[r:RELATES_TO]->(b:Memory) RETURN a.id, b.id;";
-            let mut res_relates = conn.query(query_relates)?;
-            while let Some(row) = res_relates.next() {
+            let res_relates = conn.query(query_relates)?;
+            for row in res_relates {
                 let row = row.row_result()?;
                 let source = if let lbug::Value::String(s) = &row[0] { s.clone() } else { continue };
                 let target = if let lbug::Value::String(s) = &row[1] { s.clone() } else { continue };
@@ -24171,8 +24240,8 @@ impl VectorStore for LadybugStore {
 
             // CONTAINS
             let query_contains = "MATCH (a:Memory)-[r:CONTAINS]->(b:Memory) RETURN a.id, b.id;";
-            let mut res_contains = conn.query(query_contains)?;
-            while let Some(row) = res_contains.next() {
+            let res_contains = conn.query(query_contains)?;
+            for row in res_contains {
                 let row = row.row_result()?;
                 let source = if let lbug::Value::String(s) = &row[0] { s.clone() } else { continue };
                 let target = if let lbug::Value::String(s) = &row[1] { s.clone() } else { continue };
@@ -24191,8 +24260,8 @@ impl VectorStore for LadybugStore {
 
             // GOVERNS
             let query_governs = "MATCH (a:Memory)-[r:GOVERNS]->(b:Memory) RETURN a.id, b.id;";
-            let mut res_governs = conn.query(query_governs)?;
-            while let Some(row) = res_governs.next() {
+            let res_governs = conn.query(query_governs)?;
+            for row in res_governs {
                 let row = row.row_result()?;
                 let source = if let lbug::Value::String(s) = &row[0] { s.clone() } else { continue };
                 let target = if let lbug::Value::String(s) = &row[1] { s.clone() } else { continue };
@@ -24381,9 +24450,9 @@ fn retire_replaced_stubs(
         "MATCH (m:Memory) WHERE m.namespace = '{}' AND m.agent_name = 'neurostrata-stub' RETURN m.id",
         escape_ladybug_string(namespace)
     );
-    let mut rows = conn.query(&query)?;
+    let rows = conn.query(&query)?;
     let mut stubs = Vec::new();
-    while let Some(row) = rows.next() {
+    for row in rows {
         let row = row.row_result()?;
         let id = format!("{}", row[0]);
         let path = crate::parser::ingest::logical_path_of(&id);
@@ -24476,9 +24545,9 @@ fn edge_hits_from_rows(
     active_by_ns: &mut std::collections::HashMap<String, ActiveGenerations>,
 ) -> Result<Vec<MemoryHit>> {
     let now = chrono::Utc::now().timestamp();
-    let mut rows = conn.query(query)?;
+    let rows = conn.query(query)?;
     let mut hits = Vec::new();
-    while let Some(row) = rows.next() {
+    for row in rows {
         let row = row.row_result()?;
         let target_id = format!("{}", row[0]);
         let id = format!("{}", row[1]);
@@ -24506,12 +24575,14 @@ fn edge_hits_from_rows(
         let fan_type = format!("{}", row[8]);
         let fan_metadata = parse_metadata_or_warn(&format!("{}", row[9]), "metadata");
         if let Some(key) = census_target_key(
-            &fan_id,
-            &fan_ns,
-            &fan_location,
-            &fan_type,
-            &fan_metadata,
-            active_by_ns,
+            CensusTarget {
+                target: &fan_id,
+                target_ns: &fan_ns,
+                location: &fan_location,
+                target_type: &fan_type,
+                metadata: &fan_metadata,
+                active_by_ns,
+            },
             conn,
             now,
         ) {
@@ -24728,12 +24799,12 @@ fn discover_candidates(
     };
     #[cfg(test)]
     scans.check_exact(paths.iter().map(String::as_str))?;
-    let mut rows = conn.query(&query)?;
+    let rows = conn.query(&query)?;
     #[cfg(test)]
     scans
         .exact
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    while let Some(row) = rows.next() {
+    for row in rows {
         let row = row.row_result()?;
         let id = format!("{}", row[0]);
         if !is_active_id(&id, active_gens) {
@@ -24768,12 +24839,12 @@ fn discover_candidates(
             "MATCH (m:Memory) WHERE m.namespace = '{}' AND m.memory_type = 'directory' RETURN m.id, m.location",
             safe_ns
         );
-        let mut rows = conn.query(&dir_query)?;
+        let rows = conn.query(&dir_query)?;
         #[cfg(test)]
         scans
             .directory
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        while let Some(row) = rows.next() {
+        for row in rows {
             let row = row.row_result()?;
             let id = format!("{}", row[0]);
             if !is_active_id(&id, active_gens) {
@@ -24870,13 +24941,13 @@ fn read_metadata_fallback_rows(
     {
         anyhow::bail!("injected shared metadata query failure");
     }
-    let mut rows = conn.query(&query)?;
+    let rows = conn.query(&query)?;
     #[cfg(test)]
     scans
         .metadata
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut declarations = Vec::new();
-    while let Some(row) = rows.next() {
+    for row in rows {
         let row = row.row_result()?;
         let id = format!("{}", row[0]);
         // A superseded tree declares nothing to the reader, the same way the
@@ -25040,16 +25111,28 @@ const LINKED_FILES_ID_BATCH: usize = 128;
 /// This is the ONE place a census target is judged. The folded census and the
 /// batched oracle both call it with the same arguments, so the two cannot
 /// drift apart and the fold stays exact.
+struct CensusTarget<'a> {
+    target: &'a str,
+    target_ns: &'a str,
+    location: &'a str,
+    target_type: &'a str,
+    metadata: &'a Value,
+    active_by_ns: &'a mut std::collections::HashMap<String, ActiveGenerations>,
+}
+
 fn census_target_key(
-    target: &str,
-    target_ns: &str,
-    location: &str,
-    target_type: &str,
-    metadata: &Value,
-    active_by_ns: &mut std::collections::HashMap<String, ActiveGenerations>,
+    census_target: CensusTarget<'_>,
     conn: &Connection,
     now: i64,
 ) -> Option<(String, String, String)> {
+    let CensusTarget {
+        target,
+        target_ns,
+        location,
+        target_type,
+        metadata,
+        active_by_ns,
+    } = census_target;
     if is_archived(metadata)
         || is_retired_at(metadata, now)
         || is_mesh_conflicting(metadata)
@@ -25154,8 +25237,8 @@ fn read_fan_out(
             id_list
         );
         queries += 1;
-        let mut rows = conn.query(&query)?;
-        while let Some(row) = rows.next() {
+        let rows = conn.query(&query)?;
+        for row in rows {
             let row = row.row_result()?;
             let id = format!("{}", row[0]);
             let target = format!("{}", row[1]);
@@ -25164,12 +25247,14 @@ fn read_fan_out(
             let target_type = format!("{}", row[4]);
             let metadata = parse_metadata_or_warn(&format!("{}", row[5]), "metadata");
             let Some(key) = census_target_key(
-                &target,
-                &target_ns,
-                &location,
-                &target_type,
-                &metadata,
-                active_by_ns,
+                CensusTarget {
+                    target: &target,
+                    target_ns: &target_ns,
+                    location: &location,
+                    target_type: &target_type,
+                    metadata: &metadata,
+                    active_by_ns,
+                },
                 conn,
                 now,
             ) else {
@@ -25256,8 +25341,8 @@ fn read_fallback_fan_out(
         where_clause
     );
     let now = chrono::Utc::now().timestamp();
-    let mut rows = conn.query(&query)?;
-    while let Some(row) = rows.next() {
+    let rows = conn.query(&query)?;
+    for row in rows {
         let row = row.row_result()?;
         let id = format!("{}", row[0]);
         if !fallback_ids.contains(&id) {
@@ -25269,12 +25354,14 @@ fn read_fallback_fan_out(
         let target_type = format!("{}", row[4]);
         let metadata = parse_metadata_or_warn(&format!("{}", row[5]), "metadata");
         let Some(key) = census_target_key(
-            &target,
-            &target_ns,
-            &location,
-            &target_type,
-            &metadata,
-            active_by_ns,
+            CensusTarget {
+                target: &target,
+                target_ns: &target_ns,
+                location: &location,
+                target_type: &target_type,
+                metadata: &metadata,
+                active_by_ns,
+            },
             conn,
             now,
         ) else {
@@ -25406,7 +25493,7 @@ static BRIDGE_ENRICHMENT_COUNTER_FOR_TESTS: std::sync::atomic::AtomicUsize =
 #[cfg(test)]
 std::thread_local! {
     static BRIDGE_ENRICHMENT_TEST_ACTIVE: std::cell::Cell<bool> =
-        std::cell::Cell::new(false);
+        const { std::cell::Cell::new(false) };
 }
 
 #[cfg(test)]
@@ -26066,7 +26153,7 @@ impl GraphRead for LadybugStore {
                     let adapter = crate::rdf::reasoning::ReasoningAdapter::new();
                     let mut expanded: Vec<String> = Vec::new();
                     for rel in relations {
-                        for r in adapter.expand_relations_for_search(&index, &rel) {
+                        for r in adapter.expand_relations_for_search(&index, rel) {
                             expanded_set.insert(r.clone());
                             expanded.push(r);
                         }
@@ -26376,10 +26463,10 @@ fn fetch_related_subgraph(
             safe_ns,
             escape_ladybug_string(&normalized)
         );
-        let mut rows = conn.query(&loc_q)?;
+        let rows = conn.query(&loc_q)?;
         // Prefer the file node over a symbol over any other row.
         let mut candidate: Option<(String, String, String, Value)> = None;
-        while let Some(row) = rows.next() {
+        for row in rows {
             let row = row.row_result()?;
             let id = format!("{}", row[0]);
             let memory_type = format!("{}", row[1]);
@@ -26458,8 +26545,8 @@ fn fetch_related_subgraph(
             id_list, ns_filter, RELATED_FETCH_LIMIT
         );
         {
-            let mut rows = conn.query(&out_q)?;
-            while let Some(row) = rows.next() {
+            let rows = conn.query(&out_q)?;
+            for row in rows {
                 let row = row.row_result()?;
                 let frontier_id = format!("{}", row[0]);
                 let relation = format!("{}", row[1]);
@@ -26525,8 +26612,8 @@ fn fetch_related_subgraph(
             id_list, ns_filter, RELATED_FETCH_LIMIT
         );
         {
-            let mut rows = conn.query(&in_q)?;
-            while let Some(row) = rows.next() {
+            let rows = conn.query(&in_q)?;
+            for row in rows {
                 let row = row.row_result()?;
                 let frontier_id = format!("{}", row[0]);
                 let relation = format!("{}", row[1]);
@@ -26700,7 +26787,7 @@ impl LadybugStore {
                 let now = chrono::Utc::now().timestamp();
                 let active_gens: std::collections::HashSet<u64> = match &source_str {
                     Some(s) => {
-                        let g = active_generation_of_source(conn, &ns, &s);
+                        let g = active_generation_of_source(conn, &ns, s);
                         if g > 0 {
                             [g].into_iter().collect()
                         } else {
@@ -26739,9 +26826,9 @@ impl LadybugStore {
                             ),
                             _ => unreachable!(),
                         };
-                        let mut res = conn.query(&query)?;
+                        let res = conn.query(&query)?;
                         let mut rows_seen = 0usize;
-                        while let Some(row) = res.next() {
+                        for row in res {
                             let row = row.row_result()?;
                             rows_seen += 1;
                             let id = Self::cell_string(&row[0]);
@@ -26794,8 +26881,8 @@ impl LadybugStore {
                     let query = format!(
                         "MATCH (m:Memory) WHERE m.id IN [{id_list}] AND m.namespace = '{safe_ns}' RETURN m.id, m.metadata LIMIT {row_limit}"
                     );
-                    let mut res = conn.query(&query)?;
-                    while let Some(row) = res.next() {
+                    let res = conn.query(&query)?;
+                    for row in res {
                         let row = row.row_result()?;
                         let id = Self::cell_string(&row[0]);
                         let metadata = Self::cell_metadata(&row[1]);
@@ -26805,7 +26892,7 @@ impl LadybugStore {
                         {
                             if !by.is_empty()
                                 && !crate::registry::is_registry_row(&metadata)
-                                && is_active_id(&by, &active_gens)
+                                && is_active_id(by, &active_gens)
                                 && !seen.contains(by)
                             {
                                 let safe_by = escape_ladybug_string(by);
@@ -26941,9 +27028,9 @@ impl LadybugStore {
             let symbol_query = format!(
                 "MATCH (s:Memory) WHERE s.namespace = '{safe_ns}' AND (s.location = '{safe_path}' OR s.location STARTS WITH '{safe_path}#') RETURN s.id, s.content, s.memory_type, s.location, s.metadata LIMIT {row_limit}"
             );
-            let mut res = conn.query(&symbol_query)?;
+            let res = conn.query(&symbol_query)?;
             let mut rows_seen = 0usize;
-            while let Some(row) = res.next() {
+            for row in res {
                 let row = row.row_result()?;
                 rows_seen += 1;
                 let id = Self::cell_string(&row[0]);
@@ -27011,8 +27098,8 @@ impl LadybugStore {
             let file_query = format!(
                 "MATCH (m:Memory) WHERE m.namespace = '{safe_ns}' AND m.location = '{safe_path}' RETURN m.id, m.metadata LIMIT {row_limit}"
             );
-            let mut res = conn.query(&file_query)?;
-            while let Some(row) = res.next() {
+            let res = conn.query(&file_query)?;
+            for row in res {
                 let row = row.row_result()?;
                 let id = Self::cell_string(&row[0]);
                 let meta = Self::cell_metadata(&row[1]);
@@ -27069,9 +27156,9 @@ impl LadybugStore {
                 let callee_query = format!(
                     "MATCH (s:Memory)-[:DEPENDS_ON]->(t:Memory) WHERE s.id IN [{sym_list}] AND t.namespace = '{safe_ns}' RETURN t.id, t.content, t.memory_type, t.metadata LIMIT {row_limit}"
                 );
-                let mut res = conn.query(&callee_query)?;
+                let res = conn.query(&callee_query)?;
                 let mut rows_seen = 0usize;
-                while let Some(row) = res.next() {
+                for row in res {
                     let row = row.row_result()?;
                     rows_seen += 1;
                     let id = Self::cell_string(&row[0]);
@@ -27123,9 +27210,9 @@ impl LadybugStore {
                 let caller_query = format!(
                     "MATCH (c:Memory)-[:DEPENDS_ON]->(s:Memory) WHERE s.id IN [{sym_list}] AND c.namespace = '{safe_ns}' RETURN c.id, c.content, c.memory_type, c.metadata LIMIT {row_limit}"
                 );
-                let mut res = conn.query(&caller_query)?;
+                let res = conn.query(&caller_query)?;
                 let mut rows_seen = 0usize;
-                while let Some(row) = res.next() {
+                for row in res {
                     let row = row.row_result()?;
                     rows_seen += 1;
                     let id = Self::cell_string(&row[0]);
@@ -27186,9 +27273,9 @@ impl LadybugStore {
             let edge_importer_query = format!(
                 "MATCH (m:Memory)-[:DEPENDS_ON]->(f:Memory) WHERE f.id IN [{file_list}] AND m.namespace = '{safe_ns}' RETURN m.id, m.location, m.memory_type, m.metadata LIMIT {row_limit}"
             );
-            let mut res = conn.query(&edge_importer_query)?;
+            let res = conn.query(&edge_importer_query)?;
             let mut rows_seen = 0usize;
-            while let Some(row) = res.next() {
+            for row in res {
                 let row = row.row_result()?;
                 rows_seen += 1;
                 let id = Self::cell_string(&row[0]);
@@ -27244,9 +27331,9 @@ impl LadybugStore {
             let fallback_importer_query = format!(
                 "MATCH (m:Memory) WHERE m.namespace = '{safe_ns}' AND m.metadata CONTAINS '{safe_path}' RETURN m.id, m.location, m.memory_type, m.metadata LIMIT {row_limit}"
             );
-            let mut res = conn.query(&fallback_importer_query)?;
+            let res = conn.query(&fallback_importer_query)?;
             let mut rows_seen = 0usize;
-            while let Some(row) = res.next() {
+            for row in res {
                 let row = row.row_result()?;
                 rows_seen += 1;
                 let id = Self::cell_string(&row[0]);
@@ -27919,7 +28006,8 @@ pub static READ_TURNS_BUSY: std::sync::atomic::AtomicU64 = std::sync::atomic::At
 /// tests): each `#[tokio::test]` runs on its own runtime and thread, so a
 /// holder never blocks a task it waits on.
 #[cfg(test)]
-pub(crate) static READ_TURNS_BUSY_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+pub(crate) static READ_TURNS_BUSY_TEST_LOCK: tokio::sync::Mutex<()> =
+    tokio::sync::Mutex::const_new(());
 
 /// Serializes the process-wide write-timeout override used by tests. Without
 /// this lock one test's `NEUROSTRATA_WRITE_TIMEOUT_SECS` changes another
@@ -28178,7 +28266,7 @@ fn pick_declared_target(
         active_gen,
         &declared.replace('\\', "/"),
     );
-    if found.iter().any(|id| *id == qualified) {
+    if found.contains(&qualified) {
         return crate::traits::TargetResolution::Resolved(qualified);
     }
     if found.iter().any(|id| id == declared) {
@@ -28227,12 +28315,12 @@ fn resolve_target_on_write(
         candidates,
         non_quarantine_predicate("b")
     );
-    let mut rows = match conn.query(&query) {
+    let rows = match conn.query(&query) {
         Ok(rows) => rows,
         Err(e) => return crate::traits::TargetResolution::Failed(e.to_string()),
     };
     let mut found = Vec::new();
-    while let Some(row) = rows.next() {
+    for row in rows {
         let row = match row.row_result() {
             Ok(row) => row,
             // Disposition: mirror this query's failure handling (resolution fails).
@@ -28699,6 +28787,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn export_database_prunes_to_the_configured_retention_count() {
         // Issue #89: the operator-configured retention must reach the
         // prune step even when it is below the five the old code clamped
@@ -30955,6 +31044,7 @@ eurostrata\src\daemon.rs",
         let lock_path = root.path().join("cap.store-cap.lock");
         let holder = std::fs::OpenOptions::new()
             .create(true)
+            .truncate(false)
             .read(true)
             .write(true)
             .open(&lock_path)
@@ -30986,6 +31076,7 @@ eurostrata\src\daemon.rs",
         let lock_path = root.path().join("cap.store-cap.lock");
         let holder = std::fs::OpenOptions::new()
             .create(true)
+            .truncate(false)
             .read(true)
             .write(true)
             .open(&lock_path)
@@ -31200,7 +31291,7 @@ eurostrata\src\daemon.rs",
     /// edge, not just the declarer row.
     #[test]
     fn an_edge_batch_estimate_counts_every_target_and_the_metadata_rewrite() {
-        let targets = vec!["probe::a.rs".to_string(), "probe::b.rs".to_string()];
+        let targets = ["probe::a.rs".to_string(), "probe::b.rs".to_string()];
         let two = estimate_edge_targets_bytes(
             "GOVERNS",
             "probe::rule",
@@ -31262,6 +31353,7 @@ eurostrata\src\daemon.rs",
         let lock_path = cap_lock_path_for(&path);
         let second = std::fs::OpenOptions::new()
             .create(true)
+            .truncate(false)
             .read(true)
             .write(true)
             .open(&lock_path)
@@ -33322,7 +33414,7 @@ eurostrata\src\daemon.rs",
             crate::traits::TargetResolution::Resolved(ref id) if id == "src/a.rs"
         ));
         assert!(matches!(
-            pick_declared_target("probe", 5, "C:/old/src/a.rs", &[scoped.clone()]),
+            pick_declared_target("probe", 5, "C:/old/src/a.rs", std::slice::from_ref(&scoped)),
             crate::traits::TargetResolution::Resolved(ref id) if *id == scoped
         ));
         assert!(
@@ -33734,11 +33826,11 @@ eurostrata\src\daemon.rs",
 
         let extractors: Vec<String> = store
             .with_conn(|conn| {
-                let mut rows = conn.query(
+                let rows = conn.query(
                     "MATCH (a:Memory {id: 'ns-a::flag'})-[r:RELATES_TO]->(b:Memory) RETURN r.extractor",
                 )?;
                 let mut out = Vec::new();
-                while let Some(row) = rows.next() {
+                for row in rows {
                     let row = row.row_result()?;
                     out.push(format!("{}", row[0]));
                 }
@@ -34625,9 +34717,9 @@ eurostrata\src\daemon.rs",
         let (legacy_rows, qualified_rows) = store
             .with_conn(|conn| {
                 let count = |query: &str| -> Result<usize> {
-                    let mut res = conn.query(query)?;
+                    let res = conn.query(query)?;
                     let mut count = 0usize;
-                    while let Some(row) = res.next() {
+                    for row in res {
                         row.row_result()?;
                         count += 1;
                     }
@@ -34747,9 +34839,9 @@ eurostrata\src\daemon.rs",
         let (legacy_rows, qualified_rows) = store
             .with_conn(|conn| {
                 let count = |query: &str| -> Result<usize> {
-                    let mut res = conn.query(query)?;
+                    let res = conn.query(query)?;
                     let mut count = 0usize;
-                    while let Some(row) = res.next() {
+                    for row in res {
                         row.row_result()?;
                         count += 1;
                     }
@@ -35191,11 +35283,11 @@ eurostrata\src\daemon.rs",
             .expect("upsert");
         let rows = store
             .with_conn(|conn| {
-                let mut r = conn
+                let r = conn
                     .query("MATCH (a:Memory)-[e:GOVERNS]->(b:Memory) RETURN e.source, e.extractor")
                     .unwrap();
                 let mut out = Vec::new();
-                while let Some(row) = r.next() {
+                for row in r {
                     let row = row.row_result()?;
                     out.push((format!("{}", row[0]), format!("{}", row[1])));
                 }
@@ -35604,9 +35696,9 @@ eurostrata\src\daemon.rs",
         let two_clause = store
             .with_conn(|conn| {
                 let query = "MATCH (m:Memory)-[:GOVERNS]->(t:Memory) WHERE t.id IN ['probe::src/a.rs'] AND m.namespace = 'probe' MATCH (m:Memory)-[:GOVERNS|RELATES_TO]-(fan:Memory) RETURN t.id, m.id, fan.id";
-                let mut rows = conn.query(query)?;
+                let rows = conn.query(query)?;
                 let mut out = Vec::new();
-                while let Some(row) = rows.next() {
+                for row in rows {
                     let row = row.row_result()?;
                     out.push(format!("{}|{}|{}", row[0], row[1], row[2]));
                 }
@@ -40494,7 +40586,7 @@ eurostrata\src\daemon.rs",
         assert_eq!(primary_count, 1, "should have exactly 1 primary (limit=1)");
 
         // Total results can exceed limit due to expansions
-        assert!(results.len() >= 1, "should have at least the primary");
+        assert!(!results.is_empty(), "should have at least the primary");
         assert!(
             results.len() <= 3,
             "should not exceed limit * families (1 * 2 families + 1 primary) = 3"
@@ -42087,9 +42179,7 @@ eurostrata\src\daemon.rs",
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
     async fn refresh_ontology_keeps_the_cached_index_when_the_store_is_busy() {
-        let _busy_count = READ_TURNS_BUSY_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _busy_count = READ_TURNS_BUSY_TEST_LOCK.lock().await;
         let dir = std::env::temp_dir().join(format!("ns-ontology-busy-{}", uuid::Uuid::new_v4()));
         let store = LadybugStore::for_testing(&dir, 4).expect("open temp database");
         store.init("probe").await.expect("create the schema");
@@ -42688,11 +42778,11 @@ eurostrata\src\daemon.rs",
 
         let edge_targets = store
             .with_conn(|conn| {
-                let mut res = conn.query(
+                let res = conn.query(
                     "MATCH (a:Memory {id: 'declarer'})-[r:RELATES_TO]->(b:Memory) RETURN b.id",
                 )?;
                 let mut out = Vec::new();
-                while let Some(row) = res.next() {
+                for row in res {
                     let row = row.row_result()?;
                     out.push(format!("{}", row[0]));
                 }
@@ -43633,6 +43723,7 @@ eurostrata\src\daemon.rs",
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn store_state_sidecar_records_pristine_then_flips_on_first_upsert() {
         let _model_env = crate::model_choice::model_env_test_lock();
         let previous = without_model_env();
@@ -43678,6 +43769,7 @@ eurostrata\src\daemon.rs",
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn store_state_failed_upsert_does_not_flip() {
         let _model_env = crate::model_choice::model_env_test_lock();
         let previous = without_model_env();
@@ -43706,6 +43798,7 @@ eurostrata\src\daemon.rs",
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn upsert_times_out_to_caller_but_committing_task_records_first_data() {
         // The finding's scenario: a first write that outlives the
         // caller's deadline inside its committing task. The deadline
@@ -43801,6 +43894,7 @@ eurostrata\src\daemon.rs",
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn store_state_has_data_is_monotonic_across_delete_and_reinit() {
         let _model_env = crate::model_choice::model_env_test_lock();
         let previous = without_model_env();
@@ -43842,6 +43936,7 @@ eurostrata\src\daemon.rs",
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn store_state_upsert_refused_when_configured_model_changed_while_pristine() {
         // The guard-only path: the config changes and `upsert` is called
         // directly, with no intervening `init`. This does NOT cover the
@@ -43886,6 +43981,7 @@ eurostrata\src\daemon.rs",
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn store_state_same_instance_reinit_after_pick_does_not_adopt_and_upsert_refuses() {
         // Regression, at the exact step the live write path
         // performs: the pre-pick daemon's add re-inits the
@@ -43969,6 +44065,7 @@ eurostrata\src\daemon.rs",
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn store_state_post_pick_instance_adopts_serving_descriptor_and_first_write_passes() {
         let _model_env = crate::model_choice::model_env_test_lock();
         let previous = without_model_env();
@@ -44086,6 +44183,7 @@ eurostrata\src\daemon.rs",
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn unrecognized_configured_name_records_fresh_store_and_accepts_first_write() {
         let _model_env = crate::model_choice::model_env_test_lock();
         let previous = without_model_env();
@@ -44119,6 +44217,7 @@ eurostrata\src\daemon.rs",
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn pristine_record_under_unrecognized_name_is_adopted_by_fallback_server() {
         let _model_env = crate::model_choice::model_env_test_lock();
         let previous = without_model_env();
@@ -44158,6 +44257,7 @@ eurostrata\src\daemon.rs",
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn remote_switch_on_pristine_store_adopts_and_first_write_passes() {
         let _model_env = crate::model_choice::model_env_test_lock();
         let previous = without_model_env();
@@ -44221,6 +44321,7 @@ eurostrata\src\daemon.rs",
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn store_state_sidecar_records_configured_model_not_placeholder() {
         // NEUROSTRATA_MODEL is unset (pinned out by without_model_env).
         // The serving descriptor bound here is the one a daemon builds
@@ -44245,6 +44346,7 @@ eurostrata\src\daemon.rs",
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn store_state_non_serving_open_never_adopts() {
         let _model_env = crate::model_choice::model_env_test_lock();
         let previous = without_model_env();
@@ -44297,6 +44399,7 @@ eurostrata\src\daemon.rs",
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn store_state_serving_config_mismatch_at_open_does_not_adopt() {
         let _model_env = crate::model_choice::model_env_test_lock();
         let previous = without_model_env();
@@ -44345,6 +44448,7 @@ eurostrata\src\daemon.rs",
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn store_state_guard_refuses_serving_config_record_mismatches() {
         // Guard-level triples (serving, configured, recorded), each
         // state built on disk by a serving instance, then faced by a
@@ -44434,6 +44538,7 @@ eurostrata\src\daemon.rs",
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn setup_shortlist_same_width_switch_is_refused() {
         // The setup pair at its real
         // width. FP32 and Q are both 768, so only an identity check —
@@ -44513,6 +44618,7 @@ eurostrata\src\daemon.rs",
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn data_bearing_reopen_under_recorded_model_succeeds() {
         // The refusal must not fire on the legitimate path.
         let _model_env = crate::model_choice::model_env_test_lock();
@@ -44546,6 +44652,7 @@ eurostrata\src\daemon.rs",
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn data_bearing_different_width_switch_refuses_with_identity_error() {
         // The identity refusal precedes the width backstop — a
         // different-width switch reports the identity error, not an
@@ -44574,6 +44681,7 @@ eurostrata\src\daemon.rs",
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn data_bearing_remote_recorded_store_reopens_under_same_remote_serving() {
         // R recorded from a remote serving descriptor. A
         // config-keyed refusal would compare the local configured
@@ -44627,6 +44735,7 @@ eurostrata\src\daemon.rs",
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn data_bearing_unbound_backup_and_report_opens_are_never_refused() {
         // The S == None allow-list under a changed config —
         // backup (construct, no init, export) and direct_report (init,
@@ -44670,6 +44779,7 @@ eurostrata\src\daemon.rs",
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn data_bearing_initless_vector_paths_refuse_and_unbound_recycle_passes() {
         // The vector paths that never init — fallback Add
         // (upsert directly) and Chat Ask (search_with_domain) — refuse
@@ -44735,6 +44845,7 @@ eurostrata\src\daemon.rs",
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn unparseable_sidecar_refuses_init_and_is_not_reclassified() {
         let _model_env = crate::model_choice::model_env_test_lock();
         let previous = without_model_env();
@@ -44782,6 +44893,7 @@ eurostrata\src\daemon.rs",
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn wrong_version_sidecar_refuses_init_and_is_not_stamped_over() {
         let _model_env = crate::model_choice::model_env_test_lock();
         let previous = without_model_env();
@@ -44828,6 +44940,7 @@ eurostrata\src\daemon.rs",
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn unparseable_sidecar_refuses_upsert_without_init() {
         let _model_env = crate::model_choice::model_env_test_lock();
         let previous = without_model_env();
@@ -44895,6 +45008,7 @@ eurostrata\src\daemon.rs",
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn registry_records_serving_descriptor_when_bound() {
         // A bound init records S in the registry — S verifies,
         // the legacy placeholder does not.
@@ -44924,6 +45038,7 @@ eurostrata\src\daemon.rs",
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn registry_seeds_from_recorded_descriptor_when_unbound() {
         // An unbound init of a recorded store seeds the
         // registry from R — R verifies, the (changed) configured
@@ -44960,6 +45075,7 @@ eurostrata\src\daemon.rs",
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn feature_created_store_never_records_local_fastembed_placeholder() {
         // With NEUROSTRATA_MODEL unset, the placeholder the old
         // init recorded ("local-fastembed") must not verify after a
@@ -44984,6 +45100,7 @@ eurostrata\src\daemon.rs",
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn locked_unknown_opens_exactly_as_today() {
         // A pre-sidecar store (db predates this process, no
         // sidecar ever written) opens, writes, and searches under a
@@ -45034,6 +45151,7 @@ eurostrata\src\daemon.rs",
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn locked_unknown_width_change_fails_at_the_engine_not_the_identity_check() {
         // The width backstop is unchanged for pre-sidecar
         // stores — a different width fails at vector use with the
@@ -45112,6 +45230,7 @@ eurostrata\src\daemon.rs",
     ];
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn open_provenance_variants_gate_reconciliation_and_upgrade() {
         // #84: only the normal verified open authenticates the
         // engine's view; every recovery variant is unverified, and
@@ -45260,6 +45379,7 @@ eurostrata\src\daemon.rs",
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn schema_ready_fast_path_retries_locked_unknown_upgrade_and_migrates_data_bearing() {
         // #91, #81: the schema-ready fast path used to return
         // before the LockedUnknown upgrade could run, so a store
@@ -45514,6 +45634,7 @@ eurostrata\src\daemon.rs",
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn locked_unknown_stamp_step_reattests_and_skips_store_with_landed_row() {
         // Panel condition 3 (findings SA-F1 + N1): the #74 upgrade
         // attested emptiness inside init's schema closure but stamped
@@ -45600,6 +45721,7 @@ eurostrata\src\daemon.rs",
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn locked_unknown_stamp_step_attests_and_stamps_in_one_turn() {
         // Split-turn follow-up finding: condition 3's re-attestation
         // (above) closed the attestation→stamp window at init level,
@@ -45728,6 +45850,7 @@ eurostrata\src\daemon.rs",
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn locked_unknown_concurrent_upsert_never_lands_under_a_pristine_stamp() {
         // The window at the production seam: the stamp step and an
         // upsert from the SAME instance race for the instance's
@@ -45992,6 +46115,7 @@ eurostrata\src\daemon.rs",
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn recovery_open_never_upgrades_empty_locked_unknown_store() {
         // Panel condition 1 (finding P1-F1): a pre-sidecar store
         // whose rows exist only in an uncheckpointed WAL can present
@@ -46076,6 +46200,7 @@ eurostrata\src\daemon.rs",
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn recovery_open_of_genuinely_empty_store_stays_locked_unknown() {
         // Companion case: a genuinely empty pre-sidecar store (its
         // WAL writes insert and delete the same rows, so the table
@@ -46250,6 +46375,7 @@ eurostrata\src\daemon.rs",
     /// touching that cache. The first data write must not carry the cached
     /// (stale) health back over the newer file.
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn first_data_write_preserves_health_recorded_after_the_cache_loaded() {
         let _model_env = crate::model_choice::model_env_test_lock();
         let previous = without_model_env();
@@ -47947,7 +48073,7 @@ eurostrata\src\daemon.rs",
         // The link points at a file that has nothing to do with this store.
         let outside = root.join("outside-secret");
         std::fs::write(&outside, b"not-a-wal").unwrap();
-        std::os::unix::fs::symlink(&outside, &append_suffix(&db, ".wal")).unwrap();
+        std::os::unix::fs::symlink(&outside, append_suffix(&db, ".wal")).unwrap();
         let out = root.join("snap");
 
         let err = LadybugStore::export_database_files(&db, &out)
@@ -47983,7 +48109,7 @@ eurostrata\src\daemon.rs",
         std::fs::create_dir_all(&root).unwrap();
         let db = root.join("broken.lbug");
         std::fs::write(&db, b"db-image").unwrap();
-        std::os::unix::fs::symlink(&root.join("nowhere"), &append_suffix(&db, ".wal")).unwrap();
+        std::os::unix::fs::symlink(root.join("nowhere"), append_suffix(&db, ".wal")).unwrap();
         let out = root.join("snap");
 
         let err = LadybugStore::export_database_files(&db, &out)
@@ -48283,6 +48409,7 @@ eurostrata\src\daemon.rs",
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn recovery_open_never_reconciles_or_adopts_recorded_pristine_store() {
         // Overseer panel condition 1 (findings AC-F1/SA-F2): the
         // recovery gate landed for the LockedUnknown provenance
@@ -48392,6 +48519,7 @@ eurostrata\src\daemon.rs",
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn pristine_store_reconciles_width_on_different_width_adoption() {
         // A pristine store created under the default-width model
         // adopts a different-width pick end-to-end: init reconciles
@@ -48460,6 +48588,7 @@ eurostrata\src\daemon.rs",
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn pristine_labelled_store_with_rows_refuses_width_reconciliation() {
         // The stale-label state (the F1 residual class): the sidecar
         // says pristine but the table holds a row. Reconciliation
@@ -48553,6 +48682,7 @@ eurostrata\src\daemon.rs",
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn set_serving_descriptor_binds_post_construction() {
         // The fallback binding setter — a store constructed
         // unbound refuses after being bound to a different model, and
@@ -48614,6 +48744,7 @@ eurostrata\src\daemon.rs",
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn fresh_unrecorded_first_write_refuses_stale_serving_until_restart() {
         // Regression test for issue #73 (Codex finding T5 on PR #66).
         // During the first daemon start, the pending model-choice
@@ -48709,6 +48840,7 @@ eurostrata\src\daemon.rs",
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn fresh_unrecorded_flip_records_serving_only_when_it_matches_configured() {
         // PREMISE REVISED (issue #73): this test was
         // `fresh_unrecorded_flip_prefers_the_serving_descriptor` and
@@ -48788,6 +48920,7 @@ eurostrata\src\daemon.rs",
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn direct_report_first_open_then_normal_start_records_and_enforces_identity() {
         // Regression test for issue #74 (Codex finding T4 on PR #66).
         // A fresh install whose first DB touch is the metadata-only
@@ -48875,6 +49008,7 @@ eurostrata\src\daemon.rs",
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn refused_first_write_then_restart_under_chosen_model_records_identity() {
         // The combined path from issue #74's additional requirement
         // (the restart leg of issue #73's scenario): a first write is
@@ -48971,6 +49105,7 @@ eurostrata\src\daemon.rs",
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn backup_restore_round_trip_preserves_store_state_sidecar() {
         // A snapshot that does not carry the sidecar
         // restores a store with no recorded identity — silently
@@ -49049,6 +49184,7 @@ eurostrata\src\daemon.rs",
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn export_into_a_reused_snapshot_dir_drops_the_stale_sidecar() {
         // Issue #76: export_database tolerates an existing destination
         // directory and overwrites the store, WAL, and manifest in
@@ -51205,11 +51341,11 @@ eurostrata\src\daemon.rs",
         async fn previous_values(store: &LadybugStore) -> Vec<u64> {
             store
                 .with_conn(|conn| {
-                    let mut rows = conn.query(
+                    let rows = conn.query(
                         "MATCH (g:IngestGeneration) WHERE g.namespace = 'gen' RETURN g.previous_generation",
                     )?;
                     let mut values = Vec::new();
-                    while let Some(row) = rows.next() {
+                    for row in rows {
                         let row = row.row_result()?;
                         values.push(format!("{}", row[0]).parse::<u64>().unwrap_or(0));
                     }
@@ -51370,18 +51506,18 @@ eurostrata\src\daemon.rs",
             .unwrap();
 
         let hybrid_with_ast = store
-            .search_hybrid_with_domain(
-                "hyb",
-                vec![1.0, 0.0, 0.0, 0.0],
-                5,
-                false,
-                false,
-                true,
-                &[],
-                Some("parseCypherQuery"),
-                false,
-                crate::traits::SearchMode::Hybrid,
-            )
+            .search_hybrid_with_domain(HybridDomainSearchRequest {
+                namespace: "hyb",
+                vector: vec![1.0, 0.0, 0.0, 0.0],
+                limit: 5,
+                include_tasks: false,
+                include_archived: false,
+                include_code_ast: true,
+                domains: &[],
+                query_text: Some("parseCypherQuery"),
+                exact: false,
+                search_mode: crate::traits::SearchMode::Hybrid,
+            })
             .await
             .unwrap()
             .results;
@@ -51393,18 +51529,18 @@ eurostrata\src\daemon.rs",
         );
 
         let hybrid_without_ast = store
-            .search_hybrid_with_domain(
-                "hyb",
-                vec![1.0, 0.0, 0.0, 0.0],
-                5,
-                false,
-                false,
-                false,
-                &[],
-                Some("parseCypherQuery"),
-                false,
-                crate::traits::SearchMode::Hybrid,
-            )
+            .search_hybrid_with_domain(HybridDomainSearchRequest {
+                namespace: "hyb",
+                vector: vec![1.0, 0.0, 0.0, 0.0],
+                limit: 5,
+                include_tasks: false,
+                include_archived: false,
+                include_code_ast: false,
+                domains: &[],
+                query_text: Some("parseCypherQuery"),
+                exact: false,
+                search_mode: crate::traits::SearchMode::Hybrid,
+            })
             .await
             .unwrap()
             .results;
@@ -51470,18 +51606,18 @@ eurostrata\src\daemon.rs",
             .unwrap();
 
         let outcome = store
-            .search_hybrid_with_domain(
-                "hyb",
-                vec![1.0, 0.0, 0.0, 0.0],
-                25,
-                false,
-                false,
-                true,
-                &[],
-                Some("hybrid_rrf_fusion_engine"),
-                false,
-                crate::traits::SearchMode::Hybrid,
-            )
+            .search_hybrid_with_domain(HybridDomainSearchRequest {
+                namespace: "hyb",
+                vector: vec![1.0, 0.0, 0.0, 0.0],
+                limit: 25,
+                include_tasks: false,
+                include_archived: false,
+                include_code_ast: true,
+                domains: &[],
+                query_text: Some("hybrid_rrf_fusion_engine"),
+                exact: false,
+                search_mode: crate::traits::SearchMode::Hybrid,
+            })
             .await
             .unwrap();
 
@@ -52514,15 +52650,17 @@ eurostrata\src\daemon.rs",
             .unwrap();
         let kept = revalidate_lexical_results(
             &store,
-            "probe",
-            vec![result],
-            &active,
-            "owner",
-            false,
-            false,
-            true,
-            &[],
-            false,
+            RevalidateRequest {
+                namespace: "probe",
+                results: vec![result],
+                active: &active,
+                principal: "owner",
+                include_tasks: false,
+                include_archived: false,
+                include_code_ast: true,
+                domains: &[],
+                check_domain: false,
+            },
         )
         .await
         .unwrap();
@@ -52561,15 +52699,17 @@ eurostrata\src\daemon.rs",
             .unwrap();
         let kept = revalidate_lexical_results(
             &store,
-            "probe",
-            vec![result],
-            &active,
-            "owner",
-            false,
-            false,
-            true,
-            &["alpha".to_string()],
-            true,
+            RevalidateRequest {
+                namespace: "probe",
+                results: vec![result],
+                active: &active,
+                principal: "owner",
+                include_tasks: false,
+                include_archived: false,
+                include_code_ast: true,
+                domains: &["alpha".to_string()],
+                check_domain: true,
+            },
         )
         .await
         .unwrap();
@@ -52601,15 +52741,17 @@ eurostrata\src\daemon.rs",
             .unwrap();
         let kept = revalidate_lexical_results(
             &store,
-            "probe",
-            vec![result],
-            &active,
-            "owner",
-            false,
-            false,
-            true,
-            &[],
-            false,
+            RevalidateRequest {
+                namespace: "probe",
+                results: vec![result],
+                active: &active,
+                principal: "owner",
+                include_tasks: false,
+                include_archived: false,
+                include_code_ast: true,
+                domains: &[],
+                check_domain: false,
+            },
         )
         .await
         .unwrap();
@@ -52810,9 +52952,7 @@ eurostrata\src\daemon.rs",
         #[tokio::test]
         #[allow(clippy::await_holding_lock)]
         async fn store_busy_is_recoverable_in_under_five_seconds() {
-            let _busy_count = READ_TURNS_BUSY_TEST_LOCK
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let _busy_count = READ_TURNS_BUSY_TEST_LOCK.lock().await;
             let (_dir, store) = fresh_store().await;
             let held = Arc::clone(&store.write_lock).lock_owned().await;
 
@@ -52840,9 +52980,7 @@ eurostrata\src\daemon.rs",
         #[tokio::test]
         #[allow(clippy::await_holding_lock)]
         async fn a_read_behind_a_held_turn_reports_busy_not_empty() {
-            let _busy_count = READ_TURNS_BUSY_TEST_LOCK
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let _busy_count = READ_TURNS_BUSY_TEST_LOCK.lock().await;
             let (_dir, store) = fresh_store().await;
             let held = Arc::clone(&store.write_lock).lock_owned().await;
             let busy_before = READ_TURNS_BUSY.load(Ordering::Relaxed);
@@ -52875,9 +53013,7 @@ eurostrata\src\daemon.rs",
         #[tokio::test]
         #[allow(clippy::await_holding_lock)]
         async fn active_generations_behind_a_held_turn_report_busy() {
-            let _busy_count = READ_TURNS_BUSY_TEST_LOCK
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let _busy_count = READ_TURNS_BUSY_TEST_LOCK.lock().await;
             let (_dir, store) = fresh_store().await;
             let held = Arc::clone(&store.write_lock).lock_owned().await;
 
@@ -52893,9 +53029,7 @@ eurostrata\src\daemon.rs",
         #[tokio::test]
         #[allow(clippy::await_holding_lock)]
         async fn mention_symbol_ids_behind_a_held_turn_report_busy() {
-            let _busy_count = READ_TURNS_BUSY_TEST_LOCK
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let _busy_count = READ_TURNS_BUSY_TEST_LOCK.lock().await;
             let (_dir, store) = fresh_store().await;
             let held = Arc::clone(&store.write_lock).lock_owned().await;
 
@@ -52911,9 +53045,7 @@ eurostrata\src\daemon.rs",
         #[tokio::test]
         #[allow(clippy::await_holding_lock)]
         async fn shape_warnings_behind_a_held_turn_report_busy() {
-            let _busy_count = READ_TURNS_BUSY_TEST_LOCK
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let _busy_count = READ_TURNS_BUSY_TEST_LOCK.lock().await;
             let (_dir, store) = fresh_store().await;
             let held = Arc::clone(&store.write_lock).lock_owned().await;
 
@@ -52996,9 +53128,7 @@ eurostrata\src\daemon.rs",
         #[tokio::test]
         #[allow(clippy::await_holding_lock)]
         async fn mention_symbol_ids_keep_their_cache_when_a_refresh_is_busy() {
-            let _busy_count = READ_TURNS_BUSY_TEST_LOCK
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let _busy_count = READ_TURNS_BUSY_TEST_LOCK.lock().await;
             let store = retired_test_store().await;
             let id = crate::parser::ingest::generation_scoped_id("probe", 1, "src/lib.rs");
             store
@@ -53060,9 +53190,7 @@ eurostrata\src\daemon.rs",
         #[tokio::test]
         #[allow(clippy::await_holding_lock)]
         async fn get_behind_a_held_turn_reports_busy_not_a_missing_row() {
-            let _busy_count = READ_TURNS_BUSY_TEST_LOCK
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let _busy_count = READ_TURNS_BUSY_TEST_LOCK.lock().await;
             let (_dir, store) = fresh_store().await;
             let held = Arc::clone(&store.write_lock).lock_owned().await;
 
@@ -53101,9 +53229,7 @@ eurostrata\src\daemon.rs",
         #[tokio::test]
         #[allow(clippy::await_holding_lock)]
         async fn reads_recover_once_the_turn_is_released() {
-            let _busy_count = READ_TURNS_BUSY_TEST_LOCK
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let _busy_count = READ_TURNS_BUSY_TEST_LOCK.lock().await;
             let (_dir, store) = fresh_store().await;
             let held = Arc::clone(&store.write_lock).lock_owned().await;
 
@@ -53249,9 +53375,7 @@ eurostrata\src\daemon.rs",
         /// few hundred milliseconds succeeds on a retry once the turn frees.
         #[tokio::test(flavor = "multi_thread")]
         async fn a_busy_read_is_retried_until_the_turn_frees() {
-            let _busy_count = READ_TURNS_BUSY_TEST_LOCK
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let _busy_count = READ_TURNS_BUSY_TEST_LOCK.lock().await;
             let (_dir, store) = fresh_store().await;
             let held = store.hold_turn_for_tests().await;
             let release = tokio::spawn(async move {
@@ -53277,9 +53401,7 @@ eurostrata\src\daemon.rs",
         /// real time; `the_tries_and_the_window_are_both_limits` counts them.
         #[tokio::test(flavor = "multi_thread")]
         async fn a_read_still_busy_after_the_retries_returns_busy() {
-            let _busy_count = READ_TURNS_BUSY_TEST_LOCK
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let _busy_count = READ_TURNS_BUSY_TEST_LOCK.lock().await;
             let (_dir, store) = fresh_store().await;
             let held = store.hold_turn_for_tests().await;
             store.read_attempts.store(0, Ordering::Relaxed);
@@ -53356,9 +53478,7 @@ eurostrata\src\daemon.rs",
         /// worse while the store was already busy.
         #[tokio::test]
         async fn a_busy_shared_form_read_does_not_fan_out_per_form() {
-            let _busy_count = READ_TURNS_BUSY_TEST_LOCK
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let _busy_count = READ_TURNS_BUSY_TEST_LOCK.lock().await;
             let store = retired_test_store().await;
             super::seed_form_scan_fixture(&store).await;
             let forms = [
@@ -54008,9 +54128,7 @@ mod turn_holder_tests {
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
     async fn a_reader_behind_a_held_turn_hears_who_holds_it() {
-        let _busy_count = READ_TURNS_BUSY_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _busy_count = READ_TURNS_BUSY_TEST_LOCK.lock().await;
         let store = holder_test_store().await;
         let held = with_store_caller(
             "mcp:neurostrata_context_plan".to_string(),
@@ -56522,25 +56640,9 @@ mod wal_preservation {
 }
 
 impl LadybugStore {
-    /// Returns the ontobug catalog registered for this store's database.
-    ///
-    /// Acquires `write_lock` while initializing the schema tables (`SchemaEntry`, `OntologyClass`,
-    /// `OntologyProperty`, `ShaclShape`, `ShaclProperty`, `Namespace`, `RdfNode`, `Statement`),
-    /// and returns `ontobug::Catalog::from_database(self.db.clone(), &self.local_path)`.
-    pub async fn ontobug_catalog(&self) -> anyhow::Result<ontobug::Catalog> {
-        let _guard = self
-            .acquire_write_turn_within(
-                "reading the ontobug catalog",
-                write_turn_budget(),
-                std::panic::Location::caller(),
-            )
-            .await?;
-        ontobug::Catalog::from_database(self.db.clone(), &self.local_path)
-            .map_err(|e| anyhow::anyhow!(e))
-    }
-
     /// Executes `f` against an `ontobug::Catalog` while holding `self.write_lock`
     /// across both schema initialization and the caller's catalog operation.
+    #[cfg(test)]
     pub async fn with_ontobug_catalog<F, R>(&self, f: F) -> anyhow::Result<R>
     where
         F: FnOnce(&mut ontobug::Catalog) -> ontobug::Result<R>,
@@ -56564,19 +56666,16 @@ impl LadybugStore {
         f(&mut catalog).map_err(|e| anyhow::anyhow!(e))
     }
 
-    pub async fn list_edges(
-        &self,
-        namespace: &str,
-    ) -> Result<Vec<(String, String, String, Option<crate::rdf::EdgeProvenance>)>> {
+    pub async fn list_edges(&self, namespace: &str) -> Result<Vec<ProvenancedEdge>> {
         // `#8`: quarantined edges are recovery evidence, never ordinary graph
         // data.
         if namespace == QUARANTINE_NAMESPACE {
             return Ok(Vec::new());
         }
         let namespace_owned = namespace.to_string();
-        self.with_conn(move |conn: &Connection| -> Result<Vec<(String, String, String, Option<crate::rdf::EdgeProvenance>)>> {
+        self.with_conn(move |conn: &Connection| -> Result<Vec<ProvenancedEdge>> {
             let safe_ns = escape_ladybug_string(&namespace_owned);
-            let mut out: Vec<(String, String, String, Option<crate::rdf::EdgeProvenance>)> =
+            let mut out: Vec<ProvenancedEdge> =
                 Vec::new();
             let tables = ["RELATES_TO", "CONTAINS", "GOVERNS", "EXTRACTED_FROM", "DEPENDS_ON"];
             for table in tables {
@@ -56584,12 +56683,12 @@ impl LadybugStore {
                     "MATCH (a:Memory)-[r:{}]->(b:Memory) WHERE a.namespace = '{}' AND b.namespace = '{}' RETURN a.id, b.id, r.source, r.valid_from, r.valid_to, r.generation, r.extractor",
                     table, safe_ns, safe_ns
                 );
-                let mut rows = conn.query(&query).map_err(|e| {
+                let rows = conn.query(&query).map_err(|e| {
                     anyhow::anyhow!(
                         "list_edges query failed for table {table} in namespace '{namespace_owned}': {e}"
                     )
                 })?;
-                while let Some(row) = rows.next() {
+                for row in rows {
                     // A failed row is a failed scan: a truncated edge list
                     // would project an incomplete graph.
                     let row = row.row_result()?;
@@ -56648,6 +56747,11 @@ impl LadybugStore {
 
 impl LadybugStore {
     pub async fn refresh_ontology(&self, namespace: &str) {
+        type LoadedOntologyRows = (
+            Option<serde_json::Value>,
+            Vec<(String, MemoryPayload)>,
+            Vec<(String, MemoryPayload)>,
+        );
         // `#8`: the recovery namespace never contributes ontology rows.
         if namespace == QUARANTINE_NAMESPACE {
             return;
@@ -56655,11 +56759,7 @@ impl LadybugStore {
         let namespace_owned = namespace.to_string();
         let loaded = self
             .with_conn(
-                move |conn: &Connection| -> Result<(
-                    Option<serde_json::Value>,
-                    Vec<(String, MemoryPayload)>,
-                    Vec<(String, MemoryPayload)>,
-                )> {
+                move |conn: &Connection| -> Result<LoadedOntologyRows> {
                     let safe_ns = escape_ladybug_string(&namespace_owned);
                     let rid = crate::registry::registry_row_id(&namespace_owned);
                     let safe_id = escape_ladybug_string(&rid);
@@ -56775,7 +56875,7 @@ impl LadybugStore {
         };
         let mut idx = metadata
             .as_ref()
-            .map(|m| crate::rdf::OntologyIndex::from_registry_metadata(m))
+            .map(crate::rdf::OntologyIndex::from_registry_metadata)
             .unwrap_or_default();
         // The shipped vocabulary relations (sub-classes, equivalences,
         // sub-properties, symmetric/transitive properties...) are always in
@@ -56989,10 +57089,7 @@ impl LadybugStore {
                 slugs.dedup();
                 if !slugs.is_empty() {
                     let rid = crate::registry::registry_row_id(namespace);
-                    let reg_payload_opt = match self.get(namespace, &rid).await {
-                        Ok(p) => p,
-                        Err(_) => None,
-                    };
+                    let reg_payload_opt = self.get(namespace, &rid).await.unwrap_or_default();
                     let mut iris: Vec<String> = Vec::new();
                     if let Some((_, reg_payload)) = &reg_payload_opt {
                         let entries =
@@ -57702,10 +57799,10 @@ impl LadybugStore {
                                         let q_twins = format!(
                                             "MATCH (m:Memory {{namespace: '{safe_ns}', memory_type: 'digital_twin'}}) RETURN m.id, m.metadata"
                                         );
-                                        let mut res_twins = conn
+                                        let res_twins = conn
                                             .query(&q_twins)
                                             .map_err(|e| ActionError::Storage(e.to_string()))?;
-                                        while let Some(trow) = res_twins.next() {
+                                        for trow in res_twins {
                                             let trow = trow.row_result().map_err(|e| ActionError::Storage(e.to_string()))?;
                                             let other_id = format!("{}", trow[0]);
                                             if &other_id == row_id {
@@ -57825,7 +57922,7 @@ impl LadybugStore {
                                     .next()
                                     .map(|row| row.row_result())
                                     .transpose().map_err(|e| ActionError::Storage(e.to_string()))?
-                                    .and_then(|row| {
+                                    .map(|row| {
                                         let content = format!("{}", row[0]);
                                         let user_id = format!("{}", row[1]);
                                         let memory_type = format!("{}", row[2]);
@@ -57843,7 +57940,7 @@ impl LadybugStore {
                                         } else {
                                             Some(agent_name_str)
                                         };
-                                        Some(MemoryPayload {
+                                        MemoryPayload {
                                             content,
                                             user_id,
                                             memory_type,
@@ -57851,7 +57948,7 @@ impl LadybugStore {
                                             location,
                                             location_lines,
                                             metadata,
-                                        })
+                                        }
                                     });
                                 let actual_fp =
                                     crate::rdf::scenario::fingerprint_live_row(live_payload.as_ref(), now_ts);
@@ -57898,10 +57995,10 @@ impl LadybugStore {
                                 let q = format!(
                                     "MATCH (m:Memory {{namespace: '{safe_ns}', memory_type: 'action_type'}}) RETURN m.metadata"
                                 );
-                                let mut res = conn
+                                let res = conn
                                     .query(&q)
                                     .map_err(|e| ActionError::Storage(e.to_string()))?;
-                                while let Some(row) = res.next() {
+                                for row in res {
                                     let row = row.row_result().map_err(|e| ActionError::Storage(e.to_string()))?;
                                     let meta_str = format!("{}", row[0]);
                                     let meta: Value = serde_json::from_str(&meta_str)
@@ -57995,7 +58092,7 @@ impl LadybugStore {
                         let q_tax = format!(
                             "MATCH (m:Memory {{namespace: '{safe_ns}'}}) WHERE m.memory_type = 'thesis' OR m.memory_type = 'concept' RETURN m.id, m.content, m.user_id, m.memory_type, m.agent_name, m.location, m.location_lines, m.metadata"
                         );
-                        let mut res_tax = conn
+                        let res_tax = conn
                             .query(&q_tax)
                             .map_err(|e| ActionError::Storage(e.to_string()))?;
                         let mut active_thesis_ids: Vec<String> = Vec::new();
@@ -58005,7 +58102,7 @@ impl LadybugStore {
                             String,
                             crate::rdf::taxonomy::ConceptSpec,
                         > = std::collections::BTreeMap::new();
-                        while let Some(trow) = res_tax.next() {
+                        for trow in res_tax {
                             let trow = trow.row_result().map_err(|e| ActionError::Storage(e.to_string()))?;
                             let tid = format!("{}", trow[0]);
                             let content = format!("{}", trow[1]);
@@ -58581,7 +58678,7 @@ mod store_migration {
                 let mut chunks: Vec<(usize, String)> = Vec::new();
                 for row in conn.query(&query)? {
                     let row = row.row_result()?;
-                    let id = migration_value_string(row.get(0)).unwrap_or_default();
+                    let id = migration_value_string(row.first()).unwrap_or_default();
                     let payload = migration_value_string(row.get(1)).unwrap_or_default();
                     chunks.push((
                         namespace_recovery_chunk_index(&id).expect("a ledger chunk row id"),
@@ -58601,14 +58698,14 @@ mod store_migration {
         let table = table.to_string();
         store
             .with_conn(move |conn| {
-                let mut rows = conn.query(&format!("CALL show_connection('{table}') RETURN *"))?;
+                let rows = conn.query(&format!("CALL show_connection('{table}') RETURN *"))?;
                 let mut out = Vec::new();
-                while let Some(row) = rows.next() {
+                for row in rows {
                     let row = row.row_result()?;
                     if let (
                         Some(lbug::Value::String(source)),
                         Some(lbug::Value::String(destination)),
-                    ) = (row.get(0), row.get(1))
+                    ) = (row.first(), row.get(1))
                     {
                         out.push((source.clone(), destination.clone()));
                     }
@@ -58877,17 +58974,17 @@ mod store_migration {
 
         let edges: Vec<(String, String, String)> = store
             .with_conn(|conn| {
-                let mut rows = conn.query(
+                let rows = conn.query(
                     "MATCH (a:Task)-[r:TaskDependsOn]->(b:Task) RETURN a.task_id, b.task_id, r.reason",
                 )?;
                 let mut out = Vec::new();
-                while let Some(row) = rows.next() {
+                for row in rows {
                     let row = row.row_result()?;
                     if let (
                         Some(lbug::Value::String(from)),
                         Some(lbug::Value::String(to)),
                         Some(lbug::Value::String(reason)),
-                    ) = (row.get(0), row.get(1), row.get(2))
+                    ) = (row.first(), row.get(1), row.get(2))
                     {
                         out.push((from.clone(), to.clone(), reason.clone()));
                     }
@@ -58941,17 +59038,17 @@ mod store_migration {
 
         let memory_first: Vec<(String, String, String)> = store
             .with_conn(|conn| {
-                let mut rows = conn.query(
+                let rows = conn.query(
                     "MATCH (a:Memory)-[r:TaskMention]->(b:Task) RETURN a.id, b.task_id, r.source",
                 )?;
                 let mut out = Vec::new();
-                while let Some(row) = rows.next() {
+                for row in rows {
                     let row = row.row_result()?;
                     if let (
                         Some(lbug::Value::String(id)),
                         Some(lbug::Value::String(task)),
                         Some(lbug::Value::String(source)),
-                    ) = (row.get(0), row.get(1), row.get(2))
+                    ) = (row.first(), row.get(1), row.get(2))
                     {
                         out.push((id.clone(), task.clone(), source.clone()));
                     }
@@ -58972,17 +59069,17 @@ mod store_migration {
 
         let task_first: Vec<(String, String, String)> = store
             .with_conn(|conn| {
-                let mut rows = conn.query(
+                let rows = conn.query(
                     "MATCH (a:Task)-[r:TaskMention]->(b:Memory) RETURN a.task_id, b.id, r.source",
                 )?;
                 let mut out = Vec::new();
-                while let Some(row) = rows.next() {
+                for row in rows {
                     let row = row.row_result()?;
                     if let (
                         Some(lbug::Value::String(task)),
                         Some(lbug::Value::String(id)),
                         Some(lbug::Value::String(source)),
-                    ) = (row.get(0), row.get(1), row.get(2))
+                    ) = (row.first(), row.get(1), row.get(2))
                     {
                         out.push((task.clone(), id.clone(), source.clone()));
                     }
@@ -59403,6 +59500,7 @@ mod store_migration {
     /// already read the old mapping must not send the write to the archived
     /// bare row. The writer turn re-reads the alias and targets the new row.
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn a_publication_repointing_the_alias_mid_upsert_writes_to_the_new_target() {
         let _epoch = LEGACY_ALIAS_EPOCH_TEST_LOCK
             .lock()
@@ -59484,6 +59582,7 @@ mod store_migration {
     /// at write time even though neither the raw nor canonical spelling exists
     /// here.
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn a_foreign_owned_alias_target_is_refused_at_write_time() {
         let _epoch = LEGACY_ALIAS_EPOCH_TEST_LOCK
             .lock()
@@ -60058,13 +60157,13 @@ mod store_migration {
         assert_eq!(edge_count(&store).await, 1);
         let endpoints: Vec<(String, String)> = store
             .with_conn(|conn| {
-                let mut rows =
+                let rows =
                     conn.query("MATCH (a:Memory)-[r:RELATES_TO]->(b:Memory) RETURN a.id, b.id")?;
                 let mut out = Vec::new();
-                while let Some(row) = rows.next() {
+                for row in rows {
                     let row = row.row_result()?;
                     if let (Some(lbug::Value::String(a)), Some(lbug::Value::String(b))) =
-                        (row.get(0), row.get(1))
+                        (row.first(), row.get(1))
                     {
                         out.push((a.clone(), b.clone()));
                     }
@@ -60290,6 +60389,7 @@ mod store_migration {
     /// The canonical-spelling delete must still refuse a protected alias
     /// target: a case-variant request is not license to overwrite sovereignty.
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn a_case_variant_qualified_delete_refuses_a_protected_alias_target() {
         let _epoch = LEGACY_ALIAS_EPOCH_TEST_LOCK
             .lock()
@@ -60359,6 +60459,7 @@ mod store_migration {
     /// legacy row. The writer turn retires the alias and writes the canonical
     /// identity instead.
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn a_deleted_legacy_row_is_not_resurrected_through_a_stale_alias() {
         let _epoch = LEGACY_ALIAS_EPOCH_TEST_LOCK
             .lock()
@@ -60430,7 +60531,7 @@ mod store_migration {
         store.init("alpha").await.expect("legacy store opens");
         let requested = "alpha::src/main.rs".to_string();
         let rows = store
-            .get_many(&["alpha"], &[requested.clone()])
+            .get_many(&["alpha"], std::slice::from_ref(&requested))
             .await
             .expect("get_many");
         assert_eq!(rows.len(), 1);
@@ -60681,14 +60782,14 @@ mod store_migration {
         let table = table.to_string();
         store
             .with_conn(move |conn| {
-                let mut rows = conn.query(&format!(
+                let rows = conn.query(&format!(
                     "MATCH (a:Memory)-[r:{table}]->(b:Memory) RETURN a.id, b.id"
                 ))?;
                 let mut out = Vec::new();
-                while let Some(row) = rows.next() {
+                for row in rows {
                     let row = row.row_result()?;
                     if let (Some(lbug::Value::String(a)), Some(lbug::Value::String(b))) =
-                        (row.get(0), row.get(1))
+                        (row.first(), row.get(1))
                     {
                         out.push((a.clone(), b.clone()));
                     }
@@ -62458,7 +62559,7 @@ mod store_migration {
     async fn active_generation_snapshot_fails_closed_on_missing_source_key() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("generations.lbug");
-        let mut store = LadybugStore::for_testing(&db, DIMS).unwrap();
+        let store = LadybugStore::for_testing(&db, DIMS).unwrap();
         store.init("alpha").await.unwrap();
         let source = "source-a";
         let first = store.begin_generation("alpha", source).await.unwrap();
@@ -62655,7 +62756,7 @@ mod store_migration {
             .with_conn(|conn| {
                 conn.query(&format!(
                     "CREATE (:Memory {{id: 'src/n.rs', namespace: 'alpha', content: 'legacy', user_id: 'u', memory_type: 'file', agent_name: 'x', location: 'src/n.rs', location_lines: '', embedding: [{}]}})",
-                    vec!["0.0"; DIMS].join(",")
+                    ["0.0"; DIMS].join(",")
                 ))?;
                 Ok(())
             })
@@ -63419,6 +63520,7 @@ mod store_migration {
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn a_cached_alias_is_revalidated_after_another_handle_publishes() {
         let _epoch = LEGACY_ALIAS_EPOCH_TEST_LOCK
             .lock()
@@ -63465,6 +63567,7 @@ mod store_migration {
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn an_alias_load_racing_a_publication_is_not_installed() {
         let _epoch = LEGACY_ALIAS_EPOCH_TEST_LOCK
             .lock()
@@ -63498,6 +63601,7 @@ mod store_migration {
     /// PR #741 P2: recovery + alias refresh must run in ONE writer turn so a
     /// concurrent upsert cannot observe recovered namespaces with stale aliases.
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn load_legacy_aliases_runs_migration_under_migration_write_budget() {
         let _epoch = LEGACY_ALIAS_EPOCH_TEST_LOCK
             .lock()
@@ -63689,7 +63793,7 @@ mod store_migration {
         let db = dir.path().join("legacy.lbug");
         let tenant_row = "CREATE (:Memory {id: 'tenant-row', namespace: '_quarantine', content: 'tenant content', user_id: 'tenant-user', memory_type: 'fact', agent_name: 'unknown', location: 'notes.md', location_lines: '', metadata: '{}', embedding: [0.0,0.0,0.0,0.0], name: 'n-tenant'})".to_string();
         let orphan = insert_row("orphan-row", None, "{}");
-        let statements = vec![tenant_row, orphan];
+        let statements = [tenant_row, orphan];
         let refs: Vec<&str> = statements.iter().map(String::as_str).collect();
         seed(&db, &memory_ddl("id"), &refs);
 
@@ -63774,7 +63878,7 @@ mod store_migration {
         let orphan = insert_row_with_location("orphan", None, "{}", "src/orphan.rs");
         let tenant = insert_row("alpha-file", Some("alpha"), "{}");
         let edge = edge_statement("RELATES_TO", "orphan", "alpha-file", "alpha");
-        let statements = vec![rel_table_ddl().to_string(), orphan, tenant, edge];
+        let statements = [rel_table_ddl().to_string(), orphan, tenant, edge];
         let refs: Vec<&str> = statements.iter().map(String::as_str).collect();
         seed(&db, &memory_ddl("id"), &refs);
 
@@ -63895,7 +63999,7 @@ mod store_migration {
         // Positive control: the same declaration path must still bind a live
         // tenant target, so the assertions below cannot pass vacuously.
         let live_target = insert_row("alpha::live-target", Some("alpha"), "{}");
-        let statements = vec![
+        let statements = [
             rel_table_ddl().to_string(),
             quarantined,
             tenant,
@@ -63956,7 +64060,7 @@ mod store_migration {
     async fn an_unqualified_declaration_never_binds_an_edge_to_a_quarantined_row() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("legacy.lbug");
-        let statements = vec![
+        let statements = [
             rel_table_ddl().to_string(),
             insert_row("orphan", None, "{}"),
             // Positive control: an ordinary bare target in the same namespace
@@ -64015,7 +64119,7 @@ mod store_migration {
         // Seed only the quarantined row and the relationship table. The live
         // positive-control target is created *after* both declarers, so neither
         // upsert can materialize an edge.
-        let statements = vec![
+        let statements = [
             rel_table_ddl().to_string(),
             insert_row("orphan", None, "{}"),
         ];
@@ -64164,7 +64268,7 @@ mod store_migration {
         // guard. Without it the `indexed == 1` assertion below would pass
         // vacuously on the structural-type skip alone.
         let orphan_fact = "CREATE (:Memory {id: 'orphan-fact', content: 'orphan fact secret needle', user_id: 'auto-ingestor', memory_type: 'fact', agent_name: 'unknown', location: 'src/orphan-fact.rs', location_lines: '', metadata: '{}', embedding: [0.0,0.0,0.0,0.0], name: 'n-orphan-fact'})".to_string();
-        let statements = vec![
+        let statements = [
             rel_table_ddl().to_string(),
             orphan_a,
             orphan_b,
@@ -65174,6 +65278,7 @@ mod store_migration {
     /// state from its unauthenticated view, and a qualified write that would
     /// depend on a migration it did not run fails closed.
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn an_unverified_pre_init_open_does_not_mutate_aliases_or_null_rows() {
         let _epoch = LEGACY_ALIAS_EPOCH_TEST_LOCK
             .lock()
@@ -65219,6 +65324,7 @@ mod store_migration {
     /// to publish that partial map and must fail a qualified write closed instead
     /// of duplicating the row the missing alias would hide.
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn an_unverified_open_refuses_incomplete_alias_ledger() {
         let _epoch = LEGACY_ALIAS_EPOCH_TEST_LOCK
             .lock()
@@ -65837,13 +65943,11 @@ mod store_migration {
     async fn a_malformed_in_progress_payload_fails_closed_through_the_recovery_leg() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("legacy.lbug");
-        let statements = vec![
-            "CREATE NODE TABLE LegacyNamespaceRecoveryState (id STRING, state STRING, owner STRING, payload STRING, PRIMARY KEY (id))".to_string(),
+        let statements = ["CREATE NODE TABLE LegacyNamespaceRecoveryState (id STRING, state STRING, owner STRING, payload STRING, PRIMARY KEY (id))".to_string(),
             format!(
                 "CREATE (:LegacyNamespaceRecoveryState {{id: '{NAMESPACE_RECOVERY_SENTINEL_ID}', state: 'in_progress', owner: '{NAMESPACE_RECOVERY_OWNER_TOKEN}', payload: 'not-json'}})"
             ),
-            insert_row("src/a.rs", None, r#"{"namespace":"alpha"}"#),
-        ];
+            insert_row("src/a.rs", None, r#"{"namespace":"alpha"}"#)];
         let statement_refs: Vec<&str> = statements.iter().map(String::as_str).collect();
         seed(&db, &memory_ddl("id"), &statement_refs);
 
@@ -65885,11 +65989,9 @@ mod store_migration {
         // Subcase A: the sentinel's owner token is not this migration's.
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("forged-owner.lbug");
-        let statements = vec![
-            forged_schema.clone(),
+        let statements = [forged_schema.clone(),
             "CREATE (:LegacyNamespaceRecoveryState {id: '__legacy_namespace_recovery__', state: 'in_progress', owner: 'someone-else', payload: '{}'})".to_string(),
-            insert_row("src/a.rs", None, r#"{"namespace":"alpha"}"#),
-        ];
+            insert_row("src/a.rs", None, r#"{"namespace":"alpha"}"#)];
         let statement_refs: Vec<&str> = statements.iter().map(String::as_str).collect();
         seed(&db, &memory_ddl("id"), &statement_refs);
         let store = open(&db);
@@ -65918,16 +66020,14 @@ mod store_migration {
 
         // Subcase B: a correct sentinel plus a row this migration never writes.
         let db = dir.path().join("extra-row.lbug");
-        let statements = vec![
-            forged_schema,
+        let statements = [forged_schema,
             format!(
                 "CREATE (:LegacyNamespaceRecoveryState {{id: '{NAMESPACE_RECOVERY_SENTINEL_ID}', state: 'in_progress', owner: '{NAMESPACE_RECOVERY_OWNER_TOKEN}', payload: '{{\"has_namespace_column\":true,\"pristine_legacy_store\":true,\"saw_scoped_row\":false}}'}})"
             ),
             format!(
                 "CREATE (:LegacyNamespaceRecoveryState {{id: 'user-extra', state: 'in_progress', owner: '{NAMESPACE_RECOVERY_OWNER_TOKEN}', payload: '[\"src/a.rs\"]'}})"
             ),
-            insert_row("src/a.rs", None, r#"{"namespace":"alpha"}"#),
-        ];
+            insert_row("src/a.rs", None, r#"{"namespace":"alpha"}"#)];
         let statement_refs: Vec<&str> = statements.iter().map(String::as_str).collect();
         seed(&db, &memory_ddl("id"), &statement_refs);
         let store = open(&db);
@@ -66199,7 +66299,7 @@ mod store_migration {
         // never apply.
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("legacy.lbug");
-        let statements = vec![
+        let statements = [
             rel_table_ddl().to_string(),
             insert_row("victim-row", Some("victim"), "{}"),
             insert_row("attacker-row", Some("attacker"), "{}"),
@@ -66328,7 +66428,7 @@ mod store_migration {
     async fn an_incident_edge_to_another_tenant_blocks_metadata_recovery() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("legacy.lbug");
-        let statements = vec![
+        let statements = [
             rel_table_ddl().to_string(),
             insert_row("beta-tenant", Some("beta"), "{}"),
             insert_row_with_location("alpha::5::src/c.rs", Some("alpha"), "{}", "src/c.rs"),
@@ -66360,6 +66460,7 @@ mod store_migration {
     /// `#11`: a legacy bare path that begins with `"alpha::"` is aliased onto
     /// its doubled qualified id and updated/read through both spellings.
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn a_bare_prefixed_identity_is_updated_through_the_qualified_id() {
         let _epoch = LEGACY_ALIAS_EPOCH_TEST_LOCK
             .lock()
@@ -66538,6 +66639,7 @@ mod store_migration {
     /// re-ingest lands on it instead of adding a duplicate, and the write turn
     /// records the durable bridge for the reads that follow.
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn a_symbol_under_a_prefixed_bare_path_is_updated_in_place() {
         let _epoch = LEGACY_ALIAS_EPOCH_TEST_LOCK
             .lock()
@@ -67431,6 +67533,8 @@ mod store_migration {
         );
     }
 }
+
+#[cfg(test)]
 mod store_identity {
     use super::*;
     use crate::traits::EmbeddingDescriptor;
@@ -67950,6 +68054,7 @@ mod store_identity {
     /// check -- and the in-turn alias resolution would then update the legacy
     /// row under a marker that belongs to another embedding space.
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn a_metadata_only_upsert_through_an_alias_is_gated_by_a_conflicting_marker() {
         let _epoch = LEGACY_ALIAS_EPOCH_TEST_LOCK
             .lock()
