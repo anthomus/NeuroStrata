@@ -16,14 +16,21 @@ command -v git >/dev/null 2>&1 || { echo "task-coverage-gate: no git — skippin
 ROOT="$(git rev-parse --show-toplevel 2>/dev/null)" || exit 0
 cd "$ROOT" || exit 0
 
-# Determine diff range: upstream if tracking branch exists, else origin/main..HEAD or HEAD~1..HEAD
-if git rev-parse --verify --quiet '@{u}' >/dev/null 2>&1; then
-    RANGE="@{u}..HEAD"
-elif git rev-parse --verify --quiet origin/main >/dev/null 2>&1; then
-    RANGE="origin/main..HEAD"
-else
-    RANGE="HEAD~1..HEAD"
-fi
+# Diff range: the branch's own changes, from its merge base (three dots) with
+# origin/main, else with the tracking branch. origin/main comes first, because
+# the branch's own remote copy lacks what main brought in when it was merged.
+# A base that shares no commit with HEAD is compared directly, so nothing is
+# skipped. Same order as committed_diff_range in src/workflow/connector.rs.
+RANGE=""
+for base in origin/main '@{u}'; do
+    if git merge-base "$base" HEAD >/dev/null 2>&1; then
+        RANGE="$base...HEAD"
+        break
+    elif [ -z "$RANGE" ] && git rev-parse --verify --quiet "$base" >/dev/null 2>&1; then
+        RANGE="$base..HEAD"
+    fi
+done
+RANGE="${RANGE:-HEAD~1..HEAD}"
 
 # Include renames so modified renames expose additions; R100 diffs have no added lines.
 CHANGED=$(git diff -M --name-only --diff-filter=AMR "$RANGE" | grep -E '\.md$' || true)

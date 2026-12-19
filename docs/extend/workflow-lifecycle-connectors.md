@@ -47,7 +47,7 @@ A `WorkflowConnector` is a pluggable implementation that knows how to:
 
 The shipped implementations are:
 
-- **`GitWorkflowConnector`** — the default, preserving the pre-existing hardwired behavior
+- **`GitWorkflowConnector`** — the default, preserving the pre-existing hardwired behavior. Its changed paths are the uncommitted changes plus the branch's own commits: from the merge base with `origin/main`, else with the tracking branch. What main changed is left out, also after main is merged in. `scripts/task-coverage-gate.sh` checks the same commits.
 - **`ManifestWorkflowConnector`** — a non-git connector that reads `.NeuroStrata/workflow-connector.json`
 
 ## Configuring Non-Git Workspaces (`.NeuroStrata/workflow-connector.json`)

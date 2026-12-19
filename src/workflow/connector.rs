@@ -51,22 +51,27 @@ fn sha256_hex(bytes: &[u8]) -> String {
 /// The ONE shared committed-diff baseline for changed-set consumers
 /// (Git connector `changed_paths`, doc gate `watched_added_lines`).
 ///
-/// Baseline, named deliberately: `@{u}..HEAD` when an upstream resolves,
-/// else `origin/main..HEAD` when `origin/main` resolves, else `None`.
+/// The branch's own changes: from its merge base (three dots) with
+/// `origin/main`, else with the tracking branch, else `None`. `origin/main`
+/// comes first, because the branch's own remote copy lacks what main brought
+/// in when it was merged. A base that shares no commit with HEAD is compared
+/// directly (two dots). `scripts/task-coverage-gate.sh` uses the same order.
 /// There is deliberately NO silent `HEAD~1..HEAD` degradation: a one-commit
 /// range would make enforcement depend on checkout shape and under-report
 /// multi-commit work. `None` means "no committed range is knowable here";
 /// callers fall back to the uncommitted (porcelain) set only.
 pub(crate) fn committed_diff_range(root: &Path) -> Option<String> {
-    for candidate in ["@{u}", "origin/main"] {
-        let ok = run_git(root, &["rev-parse", "--verify", "--quiet", candidate])
-            .map(|o| o.status.success())
-            .unwrap_or(false);
-        if ok {
-            return Some(format!("{candidate}..HEAD"));
+    let ok = |args: &[&str]| run_git(root, args).is_some_and(|o| o.status.success());
+    let mut direct = None;
+    for base in ["origin/main", "@{u}"] {
+        if ok(&["merge-base", base, "HEAD"]) {
+            return Some(format!("{base}...HEAD"));
+        }
+        if direct.is_none() && ok(&["rev-parse", "--verify", "--quiet", base]) {
+            direct = Some(format!("{base}..HEAD"));
         }
     }
-    None
+    direct
 }
 
 fn normalize_path(p: &str) -> String {
@@ -647,6 +652,62 @@ mod tests {
         assert!(
             changed.iter().any(|p| p == "watched.txt"),
             "committed change must be in changed_paths, got {changed:?}"
+        );
+    }
+
+    /// What main changed is not the branch's, whether main moved on, was
+    /// merged in, or the branch tracks its own remote copy.
+    #[test]
+    fn git_connector_changed_paths_leave_out_mains_own_changes() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let run = |args: &[&str]| {
+            let out = run_git(root, args).expect("git available in test env");
+            assert!(
+                out.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        let commit = |file: &str| {
+            std::fs::write(root.join(file), file).unwrap();
+            run(&["add", "."]);
+            run(&["commit", "-q", "-m", file]);
+        };
+        let changed = || GitWorkflowConnector.changed_paths(root);
+        run(&["init", "-q", "-b", "trunk"]);
+        run(&["config", "user.email", "worker@example.com"]);
+        run(&["config", "user.name", "worker"]);
+        commit("baseline.txt");
+        run(&["checkout", "-q", "-b", "work"]);
+        commit("ours.txt");
+        run(&["checkout", "-q", "trunk"]);
+        commit("theirs.txt");
+        run(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        run(&["checkout", "-q", "work"]);
+        assert_eq!(changed(), ["ours.txt"], "main moved on");
+
+        run(&["update-ref", "refs/remotes/origin/work", "HEAD"]);
+        run(&["config", "remote.origin.url", "."]);
+        run(&[
+            "config",
+            "remote.origin.fetch",
+            "+refs/heads/*:refs/remotes/origin/*",
+        ]);
+        run(&["branch", "-q", "--set-upstream-to=origin/work"]);
+        run(&["merge", "-q", "--no-edit", "trunk"]);
+        assert_eq!(changed(), ["ours.txt"], "merged, with a tracking branch");
+        run(&["branch", "--unset-upstream"]);
+        assert_eq!(changed(), ["ours.txt"], "merged, without one");
+
+        run(&["checkout", "-q", "--orphan", "fresh"]);
+        commit("fresh.txt");
+        run(&["rm", "-q", "theirs.txt"]);
+        run(&["commit", "-q", "-m", "no commit shared with main"]);
+        assert_eq!(
+            changed(),
+            ["fresh.txt", "ours.txt", "theirs.txt"],
+            "compared with main directly"
         );
     }
 

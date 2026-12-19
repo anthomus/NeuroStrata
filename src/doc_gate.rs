@@ -200,8 +200,8 @@ fn watched_added_lines(root: &Path, rel_path: &str) -> String {
         let mut added = Vec::new();
         let mut inspected = false;
         // Shared committed baseline (connector::committed_diff_range):
-        // @{u}..HEAD, else origin/main..HEAD, else no committed range —
-        // deliberately no silent HEAD~1..HEAD degradation.
+        // the branch's own changes, else no committed range — deliberately no
+        // silent HEAD~1..HEAD degradation.
         let range = crate::workflow::connector::committed_diff_range(root);
         let mut diff_paths = vec![rel_path.to_string()];
         if let Some(source) = range
