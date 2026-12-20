@@ -45,6 +45,9 @@ pub const HANDOFF_DISCLOSE_MAX_AGE_SECS: i64 = claim::REVIVE_MAX_AGE_SECS;
 /// effects (P2-5): a queued report flushed late keeps its event time, a
 /// stale or future-dated one is stamped at receipt instead.
 const OCCURRED_AT_MAX_AGE_SECS: i64 = 86_400;
+
+/// How long a start waits for another folder's session file to clean it.
+const CLEANUP_LOCK_WAIT: std::time::Duration = std::time::Duration::from_millis(50);
 /// A reason is a short opaque label; a longer one is cut, not refused.
 const REASON_MAX_CHARS: usize = 64;
 /// The `skipped` reason of a report whose folder the namespace does not own;
@@ -645,14 +648,13 @@ async fn replace_session(
     // whose session file is the start folder's. A folder with no session
     // file gets none. Only refresh folders the namespace owns (#680).
     // After this folder's own write, and best effort: an entry left behind
-    // authorizes nothing (a report still needs a claim its session holds),
-    // and a later refresh there can drop it.
+    // gives `old` no claim back (a report still needs one it holds), and a
+    // later refresh there can drop it.
     let homes = super::session_home_dirs();
     for folder in &elsewhere {
         let other = Path::new(folder);
         let file = other.join(".NeuroStrata").join("active_session.json");
-        // Waiting for a busy file could take longer than the client does.
-        if !file.is_file() || super::session_lock_path(&file).exists() {
+        if !file.is_file() {
             continue;
         }
         let denied = super::session_root_denied(other, namespace, registry_root.as_deref(), &homes);
@@ -667,6 +669,15 @@ async fn replace_session(
                 namespace = %namespace,
                 "handover sweep skipped session file in folder not authorized for namespace"
             );
+            continue;
+        }
+        // A busy file is skipped: the refresh would wait for it longer than the
+        // client waits for this reply. The try also clears an abandoned lock.
+        let free = tokio::task::spawn_blocking(move || {
+            super::SessionFileLock::acquire_blocking_within(&file, CLEANUP_LOCK_WAIT).is_ok()
+        });
+        if !free.await.unwrap_or(false) {
+            tracing::debug!(folder = %folder, "handover sweep skipped a busy session file");
             continue;
         }
         super::refresh_active_session_file(store, other, namespace, &golden, None, None).await;
@@ -3094,9 +3105,10 @@ mod tests {
         assert!(!session_evidenced_in_root(f.repo.path(), NS, "ses-c"));
     }
 
-    /// Cleaning another folder's file is best effort: while that file is
-    /// locked, the start still answers at once, and a later refresh there
-    /// drops the old entry.
+    /// A start does not wait for another folder's busy file. That file's lock
+    /// is freed a second after the start wrote its own file, well within the
+    /// refresh's own wait, so a start that waited would drop the old entry.
+    /// A later refresh there does.
     #[tokio::test]
     async fn a_busy_file_in_another_folder_does_not_hold_up_the_start() {
         let f = fixture().await;
@@ -3105,18 +3117,24 @@ mod tests {
         send(&f, "admin", event("end", "ses-a", &f.root()), NOW + 1).await;
         let path = other.path().join(".NeuroStrata/active_session.json");
         let lock = super::super::SessionFileLock::acquire_blocking(&path).expect("lock");
+        let own = f.repo.path().to_path_buf();
+        let holder = std::thread::spawn(move || {
+            for _ in 0..1200 {
+                if session_evidenced_in_root(&own, NS, "ses-c") {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            drop(lock);
+        });
         let mut start = event("start", "ses-c", &f.root());
         start["replaces"] = json!("ses-a");
-        let sent = std::time::Instant::now();
         let reply = send(&f, "admin", start, NOW + 2).await;
-        assert!(
-            sent.elapsed() < super::super::SESSION_LOCK_TIMEOUT,
-            "the start does not wait for the lock"
-        );
         assert_eq!(http_status(&reply), 200, "{reply}");
-        assert!(session_entry(other.path(), "ses-a").is_some());
         assert!(session_evidenced_in_root(f.repo.path(), NS, "ses-c"));
-        drop(lock);
+        holder.join().unwrap();
+        assert!(session_entry(other.path(), "ses-a").is_some());
 
         super::super::refresh_active_session_file(&f.store, other.path(), NS, &[], None, None)
             .await;
