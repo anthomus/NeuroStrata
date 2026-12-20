@@ -18970,6 +18970,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_search_that_fails_for_another_reason_does_not_say_busy() {
+        for mode in ["hybrid", "vector"] {
+            let (store, _) = store_with_one_rule("probe").await;
+            let text = handle_search_memory(
+                serde_json::json!({ "namespace": "probe", "query": "podman", "mode": mode }),
+                Arc::new(WrongWidthEmbedder),
+                store,
+            )
+            .await;
+            assert!(
+                text.starts_with("Failed to search database.\n"),
+                "{mode}: {text}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn lexical_mode_skips_the_embedder_and_reports_the_lexical_derivation() {
         let (store, id) = store_with_one_rule("probe").await;
         let text = handle_search_memory(
