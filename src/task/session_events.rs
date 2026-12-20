@@ -598,10 +598,6 @@ async fn replace_session(
             return;
         }
     };
-    // Another folder's session file may still map `old` to a claim that
-    // moved: a refresh there drops that stale entry. It adds none for `new`,
-    // whose session file is the start folder's. A folder with no session
-    // file gets none. Only refresh folders the namespace owns (#680).
     let registry_root = match super::registry_project_root(store, namespace).await {
         Ok(r) => r,
         Err(e) => {
@@ -611,8 +607,69 @@ async fn replace_session(
             return;
         }
     };
+    if !moved.is_empty() {
+        // The session file names every moved task under `new`; the one the
+        // resolver gives the session's own calls is written last, so it is the
+        // entry's primary task.
+        let root_str = root.to_string_lossy();
+        let caller = super::resolve::Caller {
+            session_id: new,
+            folder: Some(&root_str),
+            agent_id: None,
+        };
+        let primary =
+            super::resolve::active_task_for(&moved, &caller, |_| true).map(|r| r.id.clone());
+        let (first, last): (Vec<_>, Vec<_>) =
+            moved.iter().partition(|r| Some(&r.id) != primary.as_ref());
+        for row in first.into_iter().chain(last) {
+            super::refresh_active_session_file(
+                store,
+                root,
+                namespace,
+                &golden,
+                Some((&row.id, &row.payload)),
+                None,
+            )
+            .await;
+        }
+        // Without this entry the end of `new` is refused later, so a write that
+        // did not land (a busy file lock) fails the start, and its replay writes it.
+        let named = primary.or_else(|| moved.last().map(|row| row.id.clone()));
+        if !named.is_some_and(|id| session_file_names(root, new, &id)) {
+            did.failed
+                .push(format!("the session file does not name {new} yet"));
+        }
+    }
+    if !elsewhere.is_empty() {
+        // After this folder's own write and without holding up the reply: a
+        // busy file elsewhere can wait longer than the client does.
+        let _cleanup = tokio::spawn(clean_other_folders(
+            store.clone(),
+            namespace.to_string(),
+            registry_root,
+            golden,
+            elsewhere,
+        ));
+        #[cfg(test)]
+        tests::CLEANUPS.with(|c| c.borrow_mut().push(_cleanup));
+    }
+}
+
+/// Another folder's session file may still map `old` to a claim that
+/// moved: a refresh there drops that stale entry. It adds none for `new`,
+/// whose session file is the start folder's. A folder with no session
+/// file gets none. Only refresh folders the namespace owns (#680).
+/// Best effort: an entry left behind authorizes nothing (a report still needs
+/// a claim its session holds), and the next refresh there drops it.
+async fn clean_other_folders(
+    store: Arc<dyn VectorStore>,
+    namespace: String,
+    registry_root: Option<std::path::PathBuf>,
+    golden: Vec<SearchResult>,
+    folders: Vec<String>,
+) {
     let homes = super::session_home_dirs();
-    for folder in &elsewhere {
+    for folder in &folders {
         let other = Path::new(folder);
         if !other
             .join(".NeuroStrata")
@@ -621,12 +678,13 @@ async fn replace_session(
         {
             continue;
         }
-        let denied = super::session_root_denied(other, namespace, registry_root.as_deref(), &homes);
+        let denied =
+            super::session_root_denied(other, &namespace, registry_root.as_deref(), &homes);
         // The sweep folder is recorded by a claim, not named by the caller:
         // it needs positive proof (marker or registry checkout), so an
         // unregistered, markerless folder is not refreshed (F0086).
         if denied.is_some()
-            || !super::session_root_authorized(other, namespace, registry_root.as_deref(), false)
+            || !super::session_root_authorized(other, &namespace, registry_root.as_deref(), false)
         {
             tracing::warn!(
                 folder = %folder,
@@ -635,42 +693,7 @@ async fn replace_session(
             );
             continue;
         }
-        // Best effort: an entry left behind authorizes nothing (a report still
-        // needs a claim its session holds), and the next refresh there drops it.
-        super::refresh_active_session_file(store, other, namespace, &golden, None, None).await;
-    }
-    if moved.is_empty() {
-        return;
-    }
-    // The session file names every moved task under `new`; the one the
-    // resolver gives the session's own calls is written last, so it is the
-    // entry's primary task.
-    let root_str = root.to_string_lossy();
-    let caller = super::resolve::Caller {
-        session_id: new,
-        folder: Some(&root_str),
-        agent_id: None,
-    };
-    let primary = super::resolve::active_task_for(&moved, &caller, |_| true).map(|r| r.id.clone());
-    let (first, last): (Vec<_>, Vec<_>) =
-        moved.iter().partition(|r| Some(&r.id) != primary.as_ref());
-    for row in first.into_iter().chain(last) {
-        super::refresh_active_session_file(
-            store,
-            root,
-            namespace,
-            &golden,
-            Some((&row.id, &row.payload)),
-            None,
-        )
-        .await;
-    }
-    // Without this entry the end of `new` is refused later, so a write that
-    // did not land (a busy file lock) fails the start, and its replay writes it.
-    let named = primary.or_else(|| moved.last().map(|row| row.id.clone()));
-    if !named.is_some_and(|id| session_file_names(root, new, &id)) {
-        did.failed
-            .push(format!("the session file does not name {new} yet"));
+        super::refresh_active_session_file(&store, other, &namespace, &golden, None, None).await;
     }
 }
 
@@ -1703,6 +1726,19 @@ mod tests {
         .await
     }
 
+    thread_local! {
+        /// The clean-ups this test's starts left running.
+        pub(super) static CLEANUPS: std::cell::RefCell<Vec<tokio::task::JoinHandle<()>>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// Waits until other folders are cleaned, which runs after the reply.
+    async fn cleanups_done() {
+        for task in CLEANUPS.take() {
+            task.await.expect("the clean-up finishes");
+        }
+    }
+
     /// A store that fails its writes or its listing on demand. With
     /// `fail_write_id` set, only that one task's write fails — the partial
     /// landing a 503 mid-report produces (P2-12).
@@ -2249,6 +2285,7 @@ mod tests {
                 "{id}: {reply}"
             );
         }
+        cleanups_done().await;
         // Both landed in the other folder: its file drops ses-a's entry for
         // them, and the root file names neither.
         assert!(
@@ -2318,6 +2355,7 @@ mod tests {
                 "claim {i} moves whatever folder it recorded: {reply}"
             );
         }
+        cleanups_done().await;
         assert!(
             session_entry(dirs[0].path(), "ses-a").is_none(),
             "an authorized folder's session file is refreshed"
@@ -2423,6 +2461,7 @@ mod tests {
         assert_eq!(moved.holder.session_id, "ses-c");
         // ... but the folder with no marker and no registry root is not
         // refreshed, so its file still names the predecessor.
+        cleanups_done().await;
         assert!(
             session_entry(recorded.path(), "ses-a").is_some(),
             "no marker and no registry root: the session file must not be refreshed"
@@ -2454,6 +2493,7 @@ mod tests {
         let reply = send(&f, "admin", ev, NOW + 5).await;
         assert_eq!(reply["ok"], json!(true), "{reply}");
         assert_eq!(claim_of(&f.store, "t-sub").await.holder.session_id, "ses-c");
+        cleanups_done().await;
         // The other worktree's file no longer maps the old session to the
         // moved claim, and gains no entry for the new session.
         assert!(session_file_ids(other.path(), "ses-a").is_empty());
@@ -2660,6 +2700,7 @@ mod tests {
                 "{id} must move"
             );
         }
+        cleanups_done().await;
         // It wrote neither folder's file blindly: the foreign-namespace one is
         // byte-unchanged, the legit same-namespace one is refreshed.
         assert_eq!(
@@ -3091,13 +3132,13 @@ mod tests {
         let mut start = event("start", "ses-c", &f.root());
         start["replaces"] = json!("ses-a");
         send(&f, "admin", start, NOW + 4).await;
+        cleanups_done().await;
         assert!(session_entry(other.path(), "ses-a").is_none());
         assert!(!session_evidenced_in_root(f.repo.path(), NS, "ses-c"));
     }
 
-    /// Cleaning another folder's file is best effort: while that file is
-    /// locked, the start still answers ok, and the next refresh there drops
-    /// the old entry.
+    /// Another folder's file is cleaned after the reply: while that file is
+    /// locked, the start still answers at once and names its own session.
     #[tokio::test]
     async fn a_busy_file_in_another_folder_does_not_hold_up_the_start() {
         let f = fixture().await;
@@ -3110,12 +3151,11 @@ mod tests {
         start["replaces"] = json!("ses-a");
         let reply = send(&f, "admin", start, NOW + 2).await;
         assert_eq!(http_status(&reply), 200, "{reply}");
-        assert!(session_entry(other.path(), "ses-a").is_some());
         assert!(session_evidenced_in_root(f.repo.path(), NS, "ses-c"));
+        // Had the start waited for the lock, its clean-up would be over now.
+        assert!(session_entry(other.path(), "ses-a").is_some());
         drop(lock);
-
-        super::super::refresh_active_session_file(&f.store, other.path(), NS, &[], None, None)
-            .await;
+        cleanups_done().await;
         assert!(session_entry(other.path(), "ses-a").is_none());
     }
 
