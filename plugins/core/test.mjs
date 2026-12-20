@@ -183,6 +183,10 @@ import {
   sessionContextHandler,
   persistInjectionMarks,
   recordSessionParent,
+  setSessionParentLookup,
+  learnSessionParent,
+  isTopLevelSession,
+  sessionPromptHandler,
   sessionOwnParent,
   readActiveTaskId,
   sessionCompactionHandler,
@@ -10611,6 +10615,97 @@ describe('working-set GC decision and strict state', () => {
     } finally {
       rmSync(root, { recursive: true, force: true })
     }
+  })
+
+  it("OpenCode: a session replaces another session's record only once OpenCode says it has no parent", async () => {
+    // OpenCode gives a subagent its own session id. Its first write can come
+    // before the plugin sees its session.created, and a resumed session gets
+    // no session.created at all, so the plugin asks OpenCode for the parent.
+    const root = canonicalTempDir('ns-core-ws-ask-parent-')
+    const asked = []
+    setSessionParentLookup(async (id) => {
+      asked.push(id)
+      if (id === 'broken') throw new Error('lookup failed')
+      return id === 'child-session' ? 'session-ws' : undefined
+    })
+    try {
+      const scope = wsScope(root)
+      const path = wsParent(root, wsState(scope))
+      const file = () => JSON.parse(readFileSync(path, 'utf8'))
+      const parentRecord = readFileSync(path, 'utf8')
+
+      // A subagent writes before anyone knows its parent: refused, as on main.
+      const child = wsScope(root, { sessionId: 'child-session' })
+      assert.equal(isTopLevelSession(child.sessionId), false)
+      await persistWorkingSet(child, wsState(child, { turn_seq: 4 }))
+      assert.equal(readFileSync(path, 'utf8'), parentRecord)
+      // Asked once, it is known as the parent's subagent, in the file too.
+      await learnSessionParent(child.sessionId, root)
+      await learnSessionParent(child.sessionId, root)
+      assert.deepEqual(asked, ['child-session'])
+      assert.equal(isTopLevelSession(child.sessionId), false)
+      assert.equal(file().session_parents['child-session'], 'session-ws')
+      await persistWorkingSet(child, wsState(child, { turn_seq: 5 }))
+      assert.equal(file().working_set.session_id, 'session-ws')
+
+      // A resumed session sends no session.created: once OpenCode says it has
+      // no parent, it replaces an ended session's record.
+      wsParent(root, wsState(scope, { session_id: 'ended' }))
+      const resumed = wsScope(root, { sessionId: 'resumed' })
+      await persistWorkingSet(resumed, wsState(resumed, { turn_seq: 2 }))
+      assert.equal(file().working_set.session_id, 'ended')
+      await learnSessionParent(resumed.sessionId, root)
+      assert.equal(isTopLevelSession(resumed.sessionId), true)
+      await persistWorkingSet(resumed, wsState(resumed, { turn_seq: 3 }))
+      assert.equal(file().working_set.session_id, 'resumed')
+      assert.equal(file().working_set.turn_seq, 3)
+
+      // A lookup that fails leaves the record alone and is asked again later.
+      const before = readFileSync(path, 'utf8')
+      const broken = wsScope(root, { sessionId: 'broken' })
+      await learnSessionParent(broken.sessionId, root)
+      await persistWorkingSet(broken, wsState(broken))
+      await persistInjectionMarks(broken, 'd'.repeat(64), null, wsState(broken))
+      await recordReadOutput(broken, 'read text', 'read', 'src/a.ts', [])
+      assert.equal(readFileSync(path, 'utf8'), before)
+      await learnSessionParent(broken.sessionId, root)
+      assert.equal(asked.filter((id) => id === 'broken').length, 2)
+    } finally {
+      setSessionParentLookup(null)
+      resetClientForTesting()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it("OpenCode: a subagent's first prompt leaves its parent's record, before its session.created", async () => {
+    const root = canonicalTempDir('ns-core-ws-ask-parent-prompt-')
+    setSessionParentLookup(async (id) =>
+      id === 'child-session' ? 'session-ws' : undefined
+    )
+    try {
+      const scope = wsScope(root)
+      const path = wsParent(root, wsState(scope))
+      const config = { projectRoot: root, namespace: 'NeuroStrata' }
+      await sessionPromptHandler(
+        { sessionID: 'child-session', prompt: 'run echo sub' },
+        config
+      )
+      const saved = JSON.parse(readFileSync(path, 'utf8'))
+      assert.equal(saved.working_set.session_id, 'session-ws')
+      assert.equal(saved.session_parents['child-session'], 'session-ws')
+    } finally {
+      setSessionParentLookup(null)
+      resetClientForTesting()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('hook harnesses need no lookup: their session id is always the top-level session', async () => {
+    setSessionParentLookup(null)
+    assert.equal(isTopLevelSession('any-session'), true)
+    recordSessionParent('known-child', 'any-session')
+    assert.equal(isTopLevelSession('known-child'), false)
+    resetClientForTesting()
   })
 
   it('a later OpenCode session keeps its history on a call where nothing changed', async () => {

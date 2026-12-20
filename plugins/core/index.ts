@@ -2233,6 +2233,115 @@ export function rootSessionOf(id: string): string {
 }
 
 /**
+ * Whether a session may take over another session's working set.
+ *
+ * Design (a stopgap until the daemon tracks what each session received, #743;
+ * the thin-adapter work moves this decision into the daemon). The folder's
+ * `working_set` slot in `.NeuroStrata/active_session.json` holds one session.
+ * A top-level session may replace another session's entry (#835); a subagent
+ * never may, because its parent is still running and owns the entry.
+ *
+ * Every harness answers "is this session top-level?" through
+ * [isTopLevelSession]; only the source of the answer differs:
+ *
+ * - Claude Code, Codex and the other hook harnesses: a subagent reuses its
+ *   parent's session id and is named by `agent_id`, so the session id a hook
+ *   sees is always the top-level session. No lookup is set.
+ * - OpenCode: a subagent is a child session with its own id. Its first write
+ *   can come before the plugin sees its `session.created`, and a resumed
+ *   session sends none, so the plugin asks OpenCode
+ *   (`ctx.session.get({ sessionID })`) once per session through
+ *   [learnSessionParent] before its hooks write.
+ *
+ * While the answer is unknown (no lookup yet, or a failed one), the session is
+ * treated as a subagent: it leaves another session's entry alone, as before
+ * #835, and is asked about again on its next hook.
+ */
+let sessionParentLookup:
+  | ((sessionId: string) => Promise<string | null | undefined>)
+  | null = null
+/** Sessions the host said have no parent (see [isTopLevelSession]). */
+const topLevelSessions = new Set<string>()
+/** How long one parent lookup may hold a hook. */
+const SESSION_PARENT_LOOKUP_MS = 1_000
+
+/**
+ * Sets the host's lookup of a session's parent id (undefined or null: no
+ * parent), or removes it with null. Only a harness that gives subagents their
+ * own session id sets one; see [isTopLevelSession].
+ */
+export function setSessionParentLookup(
+  lookup: ((sessionId: string) => Promise<string | null | undefined>) | null
+): void {
+  sessionParentLookup = lookup
+  topLevelSessions.clear()
+}
+
+/**
+ * True when `sessionId` is known to be a top-level session. Without a lookup
+ * (hook harnesses) every session id is top-level unless recorded as a
+ * subagent; with one (OpenCode) only a session the host said has no parent.
+ */
+export function isTopLevelSession(sessionId: string): boolean {
+  if (rootSessionOf(sessionId) !== sessionId) return false
+  if (sessionParentLookup === null) return true
+  return topLevelSessions.has(sessionId)
+}
+
+/**
+ * True when [learnSessionParent] has something to ask: a lookup is set and
+ * `sessionId` is neither a known subagent nor a known top-level session.
+ * Callers check it first, so a hook that has nothing to ask does not wait.
+ */
+export function sessionParentUnknown(
+  sessionId: string | null | undefined
+): sessionId is string {
+  return (
+    sessionParentLookup !== null &&
+    !!sessionId &&
+    rootSessionOf(sessionId) === sessionId &&
+    !topLevelSessions.has(sessionId)
+  )
+}
+
+/**
+ * Asks the host once for `sessionId`'s parent so [isTopLevelSession] can
+ * answer, and keeps a parent in `folder`'s session file like a
+ * `session.created` would. Never throws: a failed or slow lookup leaves the
+ * session unknown, and the next hook asks again.
+ */
+export async function learnSessionParent(
+  sessionId: string | null | undefined,
+  folder: string
+): Promise<void> {
+  const lookup = sessionParentLookup
+  if (lookup === null || !sessionParentUnknown(sessionId)) return
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    const parent = await Promise.race([
+      lookup(sessionId),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(
+          () => reject(new Error('session lookup timed out')),
+          SESSION_PARENT_LOOKUP_MS
+        )
+      })
+    ])
+    if (sessionParentLookup !== lookup) return
+    if (typeof parent === 'string' && parent !== '' && parent !== sessionId) {
+      recordSessionParent(sessionId, parent)
+      keepSessionParent(folder, sessionId, parent)
+    } else {
+      topLevelSessions.add(sessionId)
+    }
+  } catch {
+    // Unknown: the session leaves other sessions' entries alone for now.
+  } finally {
+    if (timer !== undefined) clearTimeout(timer)
+  }
+}
+
+/**
  * The caller of a call in the shape the daemon reads: the top-level session
  * and, for a subagent, its id. `agentId` is the harness's subagent id when it
  * gives one (Claude Code, Codex); an OpenCode child session is its own agent
@@ -4472,8 +4581,8 @@ function wsWritableWorkingSet(
       )
       return null
     }
-    // An OpenCode subagent is a child session: its parent is still running.
-    if (rootSessionOf(active.sessionId) !== active.sessionId) return null
+    // Only a top-level session takes over; see [isTopLevelSession].
+    if (!isTopLevelSession(active.sessionId)) return null
     return wsBlankState(active)
   }
   const held = wsInspectWorkingSet(raw, active)
@@ -9418,6 +9527,7 @@ export function resetState(): void {
   beforeHandledTouches.clear()
   openCodeSessionStream = false
   sessionParents.clear()
+  topLevelSessions.clear()
   resetAllSessionEpochs()
 }
 
@@ -9770,6 +9880,8 @@ export async function sessionContextHandler(
   injectStartHandoffs(event, sessionId)
   const scope = workingSetHookScope(config, sessionId)
   if (!scope || !event || typeof event !== 'object') return
+  if (sessionParentUnknown(scope.sessionId))
+    await learnSessionParent(scope.sessionId, scope.projectRoot)
   const loaded = wsReadParent(scope)
   if (loaded.status !== 'valid' || !loaded.parent) return
   const active = sessionOwnParent(loaded.parent, scope.sessionId)
@@ -9810,7 +9922,8 @@ export async function sessionContextHandler(
       )
       // The plugin's own frame is not history, so it does not count there. A
       // subagent saves no frame, so it cannot tell a change: it folds nothing.
-      if (cycle.changed && rootSessionOf(scope.sessionId) === scope.sessionId)
+      // Nor does a session not yet known as top-level ([isTopLevelSession]).
+      if (cycle.changed && isTopLevelSession(scope.sessionId))
         event.messages = projectWorkingSetMessages(
           event.messages.filter((message: unknown) => !wsIsOwnMessage(message)),
           state
@@ -9882,6 +9995,8 @@ export async function sessionPromptHandler(
   const sessionId = asString(event?.sessionID ?? event?.session_id)
   const scope = workingSetHookScope(config, sessionId)
   if (!scope || !event || typeof event !== 'object') return idle
+  if (sessionParentUnknown(scope.sessionId))
+    await learnSessionParent(scope.sessionId, scope.projectRoot)
   try {
     const promptText = wsMessageText(
       event.prompt ?? event.text ?? event.message ?? event.userPrompt ?? event
@@ -10398,6 +10513,8 @@ const executeAfterHandler = async (
   )
   const epoch = currentSessionEpoch(sessionId)
   const scope = workingSetHookScope(config, sessionId)
+  if (scope && sessionParentUnknown(scope.sessionId))
+    await learnSessionParent(scope.sessionId, scope.projectRoot)
   const resultContent = event?.result?.content
   // J-22: empty content[] and all-empty text parts are not successful text
   // output — a blank tool result must not be reported as text to the model.
@@ -10630,6 +10747,8 @@ const executeBeforeHandler = async (input: any): Promise<any> => {
   addSessionWorktree(toolName, args, effectiveProjectRoot(config))
   const hostSessionId =
     asString(input?.sessionID) ?? asString(input?.session_id)
+  if (sessionParentUnknown(hostSessionId))
+    await learnSessionParent(hostSessionId, effectiveProjectRoot(config))
   for (const target of new Set([args, altArgs]))
     stampHarnessSessionId(toolName, target, hostSessionId)
 
@@ -10863,6 +10982,17 @@ let initializeResolveGuard = false
 
 export async function initialize(ctx: any): Promise<void> {
   pluginCtx = ctx
+  // OpenCode gives a subagent its own session id; its session API names the
+  // parent. Hook harnesses have no such API (see [isTopLevelSession]).
+  const sessionApi = ctx?.session
+  setSessionParentLookup(
+    typeof sessionApi?.get === 'function'
+      ? async (sessionId: string) =>
+          asString(
+            asRecord(await sessionApi.get({ sessionID: sessionId })).parentID
+          ) ?? null
+      : null
+  )
   const projectRoot = resolveProjectRoot(ctx)
   const diskConfig = loadPluginConfigFromDisk(projectRoot)
   const inputConfig = asRecord(ctx?.config ?? ctx?.pluginConfig ?? {})
