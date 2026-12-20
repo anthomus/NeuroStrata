@@ -16405,7 +16405,7 @@ mod tests {
         );
         assert!(
             harness.contains("guardSubagentPromptInjection"),
-            "the refreshed bundle carries the fail-closed guard"
+            "the refreshed bundle carries the launch guard"
         );
         let core = std::fs::read_to_string(core_dist.join("index.js")).unwrap();
         assert_ne!(core, "stale core bundle", "the core bundle refreshed");
@@ -38673,7 +38673,7 @@ exit 0
         assert_ne!(refreshed, "stale plugin bundle", "the bundle was refreshed");
         assert!(
             refreshed.contains("guardSubagentPromptInjection"),
-            "the refreshed bundle carries the fail-closed guard"
+            "the refreshed bundle carries the launch guard"
         );
 
         for flag in [json!(false), Value::Null] {

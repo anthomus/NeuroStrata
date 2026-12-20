@@ -7838,7 +7838,12 @@ export function markdownCodeSpanValue(value) {
     return String(value ?? '').replace(/[`\r\n\u2028\u2029]+/g, ' ');
 }
 function buildSubagentContextHeaderInternal(namespace, taskId, extraContext, options) {
-    const taskLabel = taskId ?? 'unclaimed (claim a task first)';
+    // A read-only subagent has no NeuroStrata tools to call.
+    const readOnly = isReadOnlySubagentAgent(options?.agentId);
+    const taskLabel = taskId ??
+        (options?.taskLookupFailed
+            ? `could not be looked up${readOnly ? '' : ' (call neurostrata_task_list to find it)'}`
+            : `unclaimed${readOnly ? '' : ' (claim a task first)'}`);
     const extra = extraContext && extraContext.trim() ? `\n${extraContext.trim()}\n` : '';
     let lookupRule;
     if (isReadOnlySubagentAgent(options?.agentId)) {
@@ -7853,8 +7858,12 @@ function buildSubagentContextHeaderInternal(namespace, taskId, extraContext, opt
         lookupRule =
             '- Mandatory Graph-First Lookup Rule: Before editing any file, check whether its path and governing memory IDs (`mem-...`) are already listed in the auto-injected context block in your prompt. For any file you touch that is NOT listed in that block, call `neurostrata_memories_for_file` first (or `neurostrata_search_memory` / `neurostrata_related`).\n';
     }
+    const contextMissing = taskId && options?.taskLookupFailed
+        ? `- (Task context could not be loaded${readOnly ? '' : ': call neurostrata_get_snapshot and neurostrata_search_memory'})\n`
+        : '';
     return (`${SUBAGENT_CONTEXT_MARKER} (AUTO-INJECTED BY NEUROSTRATA PLUGIN)\n` +
         `- Namespace: \`${markdownCodeSpanValue(namespace)}\` | Active Task ID: \`${markdownCodeSpanValue(taskLabel)}\`\n` +
+        contextMissing +
         lookupRule +
         extra +
         `\n`);
@@ -8125,7 +8134,7 @@ withPromptInjection) {
 /**
  * The daemon's Golden Rules block plus the governing memories of repo file
  * paths named in the prompt. Shared by the fail-soft enrichment and the
- * fail-closed launch guard so both carry the same context.
+ * launch paths so both carry the same context.
  */
 async function collectSubagentExtraContext(prompt, namespace, injection, deadline = Infinity) {
     const extraLines = [];
@@ -8199,13 +8208,13 @@ async function taskListUntil(args, deadline) {
     }
 }
 /**
- * The prompt block of the task a subagent launch belongs to, or a reason to
- * deny the launch. With a session id it is a task that caller holds, never
+ * The task a subagent launch belongs to, and its prompt block. With a session id it is a task that caller holds, never
  * another session's or another subagent's: a subagent's own claim first, then
  * the session's own; of several, the one the session file names, else
  * `knownTaskId`. Without one, `knownTaskId` while it is in progress. The rows
  * are listed without blocks first, then the one block is asked for: the daemon
- * runs a search per block. `deadline` (epoch ms) bounds both calls.
+ * runs a search per block. `deadline` (epoch ms) bounds both calls. `failed`:
+ * the task, or its block, could not be loaded.
  */
 export async function resolveSubagentPromptInjection(namespace, knownTaskId, sessionId, agentId, deadline = Date.now() + config.subagentLookupTimeoutMs) {
     const listing = { namespace, status: 'in_progress' };
@@ -8247,29 +8256,20 @@ export async function resolveSubagentPromptInjection(namespace, knownTaskId, ses
             else {
                 const injection = asString(own.subagent_prompt_injection);
                 if (injection?.trim())
-                    return { ok: true, taskId, injection };
+                    return { taskId, injection, failed: false };
             }
         }
     }
-    catch (err) {
-        const task = taskId ? ` for task \`${taskId}\`` : '';
-        return {
-            ok: false,
-            reason: `${err.message}${task}; refusing to launch a subagent without the Golden Rules`
-        };
+    catch {
+        return { taskId, injection: null, failed: true };
     }
-    return {
-        ok: false,
-        reason: taskId
-            ? `no subagent prompt injection (Golden Rules) is available for task \`${taskId}\`; refresh the task context before launching a subagent`
-            : 'no subagent prompt injection (Golden Rules) is available: this session holds no task in progress; claim one before launching a subagent'
-    };
+    return { taskId, injection: null, failed: taskId !== null };
 }
 /**
  * Every prompt-carrying object a subagent call may hand us: the call itself
  * plus its nested `input`/`args` payloads, once each by identity. Shared by
- * the PreToolUse reply and the execute.before hook so both paths inject and
- * deny identically.
+ * the PreToolUse reply and the execute.before hook so both paths inject
+ * identically.
  */
 function collectSubagentPromptTargets(value) {
     const targets = [];
@@ -8293,46 +8293,31 @@ function collectSubagentPromptTargets(value) {
     return targets;
 }
 /**
- * Inject the Golden Rules into every prompt target or refuse the launch. Used
- * by every subagent launch path (core hooks and the harness shims), so a
- * daemon error, a malformed listing or a missing block can never degrade into
- * "allow with the generic header".
+ * Give every prompt target the launch's task, its Golden Rules block and the
+ * memories of the files it names. Used by every subagent launch path (core
+ * hooks and the harness shims). It never stops a launch: the header says when
+ * the task or its context could not be loaded.
  */
 export async function guardSubagentPromptInjection(targets, namespace, taskId, sessionId, agentId) {
-    const promptTargets = targets.filter((target) => typeof target.prompt === 'string');
-    if (promptTargets.length === 0) {
-        return {
-            ok: false,
-            reason: 'the subagent call carries no prompt; the Golden Rules cannot be injected'
-        };
-    }
-    const unmarked = promptTargets.filter((target) => !target.prompt.includes(SUBAGENT_CONTEXT_MARKER));
-    // Validate the Golden Rules on every launch, even when every prompt is
-    // already marked: a spoofed or carried-over marker must not skip the daemon.
     const deadline = Date.now() + config.subagentLookupTimeoutMs;
-    const resolved = await resolveSubagentPromptInjection(namespace, taskId, sessionId, agentId, deadline);
-    if (!resolved.ok)
-        return resolved;
-    // A marker alone proves nothing: the current block itself must be in the
-    // prompt. A marker-only prompt (stale, carried over, or spoofed) denies
-    // the launch instead of passing on the strength of the heading.
-    for (const target of promptTargets) {
+    const launch = await resolveSubagentPromptInjection(namespace, taskId, sessionId, agentId, deadline);
+    for (const target of targets) {
         const prompt = target.prompt;
+        if (typeof prompt !== 'string')
+            continue;
+        // A marker alone proves nothing (stale, carried over, or spoofed): a
+        // marked prompt is left alone only when it has the current block.
         if (prompt.includes(SUBAGENT_CONTEXT_MARKER) &&
-            !prompt.includes(resolved.injection)) {
-            return {
-                ok: false,
-                reason: 'the prompt already carries the NeuroStrata subagent marker but not the current Golden Rules block; refresh the prompt before launching a subagent'
-            };
-        }
+            (!launch.injection || prompt.includes(launch.injection)))
+            continue;
+        const context = await collectSubagentExtraContext(prompt, namespace, launch.injection, deadline);
+        target.prompt =
+            buildSubagentContextHeader(namespace, launch.taskId, context, {
+                agentId: resolveSubagentAgentId(target),
+                codeMode: detectCodeMode(pluginCtx, config),
+                taskLookupFailed: launch.failed
+            }) + prompt;
     }
-    for (const target of unmarked) {
-        injectSubagentPrompt(target, namespace, resolved.taskId, await collectSubagentExtraContext(target.prompt, namespace, resolved.injection, deadline), {
-            agentId: resolveSubagentAgentId(target),
-            codeMode: detectCodeMode(pluginCtx, config)
-        });
-    }
-    return { ok: true };
 }
 // ──────────────────────────────────────────────────────────────────────
 // Session / task tracking state
@@ -9619,8 +9604,7 @@ const executeBeforeHandler = async (input) => {
         cachedTaskInjection.clear();
     }
     // Enhancement 1: resolve active task from daemon before the mutating guard.
-    // A subagent launch resolves strictly in its own branch below: it needs the
-    // Golden Rules block, not just the task id.
+    // A subagent launch looks up its own task in its branch below.
     if (!activeTaskId && isMutatingTool(toolName)) {
         try {
             await resolveActiveTaskFromDaemon(config.namespace, null, false);
@@ -9629,16 +9613,13 @@ const executeBeforeHandler = async (input) => {
             // fail-soft
         }
     }
-    // Enhancement 2 & 3: subagent tool prompt enrichment, fail closed.
+    // Enhancement 2 & 3: subagent tool prompt enrichment.
     if (isSubagentTool(toolName)) {
         // A child session the event stream missed must not pass for a root.
         const root = effectiveProjectRoot(config);
         if (hostSessionId && sessionParentLookupNeeded(hostSessionId, root))
             await resolveSessionParent(hostSessionId, root);
-        const injection = await guardSubagentPromptInjection(collectSubagentPromptTargets(input), config.namespace, activeTaskGuessed ? null : activeTaskId, hostSessionId);
-        if (!injection.ok) {
-            throw new Error(`Subagent launch blocked: ${injection.reason}`);
-        }
+        await guardSubagentPromptInjection(collectSubagentPromptTargets(input), config.namespace, activeTaskGuessed ? null : activeTaskId, hostSessionId);
     }
     // Bug 5: file-touch recall, for every file the call touches.
     let recalls = [];
@@ -9975,20 +9956,9 @@ export async function handleHookEvent(event) {
                 cachedTaskInjection.clear();
             }
         }
-        // Subagent tools: inject the Golden Rules or deny the launch. A daemon
-        // error, a malformed listing or a missing block never becomes an allow
-        // with the generic header.
+        // Subagent tools: inject the task context; a launch is never stopped.
         if (isSubagentTool(toolNameRaw)) {
-            const injection = await guardSubagentPromptInjection(collectSubagentPromptTargets(toolInput), config.namespace, activeTaskGuessed ? null : activeTaskId, eventSessionId, touchSession.agentId);
-            if (!injection.ok) {
-                return {
-                    hookSpecificOutput: {
-                        hookEventName: 'PreToolUse',
-                        permissionDecision: 'deny',
-                        permissionDecisionReason: `Subagent launch blocked: ${injection.reason}`
-                    }
-                };
-            }
+            await guardSubagentPromptInjection(collectSubagentPromptTargets(toolInput), config.namespace, activeTaskGuessed ? null : activeTaskId, eventSessionId, touchSession.agentId);
             // Codex rejects `continue` on PreToolUse replies; the allow decision
             // alone is the contract. `continue` stays on Stop replies below.
             return {
@@ -10768,7 +10738,7 @@ function createHermesShim() {
     async function injectSubagent(input) {
         const name = toolName(input);
         if (!isSubagentTool(name))
-            return { ok: true };
+            return;
         const targets = [];
         for (const key of ['input', 'args']) {
             const target = asRecord(input?.[key]);
@@ -10777,7 +10747,7 @@ function createHermesShim() {
         }
         if (targets.length === 0)
             targets.push(asRecord(input));
-        return guardSubagentPromptInjection(targets, config.namespace, activeTaskId, asString(input?.session_id) ??
+        await guardSubagentPromptInjection(targets, config.namespace, activeTaskId, asString(input?.session_id) ??
             asString(input?.sessionID) ??
             activeSessionId);
     }
@@ -10806,10 +10776,7 @@ function createHermesShim() {
         await ctx?.hooks?.beforeToolCall?.(async (input) => {
             if (executeRegistered) {
                 await markTool(input);
-                const injection = await injectSubagent(input);
-                if (!injection.ok) {
-                    throw new Error(`Subagent launch blocked: ${injection.reason}`);
-                }
+                await injectSubagent(input);
                 return;
             }
             await beforeTool(input);
@@ -10907,10 +10874,7 @@ function createHermesShim() {
         // working-set scope (#517).
         const hostSession = asString(input?.session_id) ?? asString(input?.sessionID);
         await markTool(input);
-        const injection = await injectSubagent(input);
-        if (!injection.ok) {
-            throw new Error(`Subagent launch blocked: ${injection.reason}`);
-        }
+        await injectSubagent(input);
         if (HERMES_FILE_TOOLS.includes(name)) {
             const filePath = asString(args.filePath) ??
                 asString(args.path) ??
@@ -11028,20 +10992,11 @@ function createHermesShim() {
             tool_use_id: event.tool_use_id
         });
         if (isSubagentTool(name)) {
-            const injection = await injectSubagent({
+            await injectSubagent({
                 tool: name,
                 input: toolInput,
                 session_id: event.session_id
             });
-            if (!injection.ok) {
-                return {
-                    hookSpecificOutput: {
-                        hookEventName: 'PreToolUse',
-                        permissionDecision: 'deny',
-                        permissionDecisionReason: `Subagent launch blocked: ${injection.reason}`
-                    }
-                };
-            }
         }
         if (HERMES_MUTATING_TOOLS.includes(name)) {
             const guard = await runMutatingToolGuard({

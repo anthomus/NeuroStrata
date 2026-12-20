@@ -117,12 +117,12 @@ describe('OpenClaw Plugin', () => {
     assert.ok(t.prompt.includes('### NeuroStrata Task & Graph Context'))
   })
 })
-describe('subagent launch fails closed', () => {
-  for (const [taskListMode, decision] of [
-    ['error', 'deny'],
-    ['ok', 'allow']
+describe('a subagent launch is never stopped', () => {
+  for (const [taskListMode, says] of [
+    ['error', 'could not be looked up'],
+    ['ok', '### OpenClaw daemon injection']
   ]) {
-    it(`handleHookEvent task_list ${taskListMode} -> ${decision}`, async () => {
+    it(`handleHookEvent task_list ${taskListMode} -> ${says}`, async () => {
       const { server, url } = await startSubagentDaemon({ taskListMode })
       const mod = await import('./dist/index.js')
       mod.resetState()
@@ -146,19 +146,8 @@ describe('subagent launch fails closed', () => {
           tool_name: 'Task',
           tool_input: target
         })
-        assert.strictEqual(out.hookSpecificOutput.permissionDecision, decision)
-        if (decision === 'deny') {
-          assert.match(
-            out.hookSpecificOutput.permissionDecisionReason,
-            /Subagent launch blocked/
-          )
-          assert.strictEqual(
-            target.prompt.includes('### NeuroStrata Task & Graph Context'),
-            false
-          )
-        } else {
-          assert.ok(target.prompt.includes('### OpenClaw daemon injection'))
-        }
+        assert.strictEqual(out.hookSpecificOutput.permissionDecision, 'allow')
+        assert.ok(target.prompt.includes(says), target.prompt)
       } finally {
         mod.resetState()
         server.close()
@@ -211,17 +200,10 @@ describe('subagent launch recognizes harness-prefixed tool names', () => {
     'openclaw_Task',
     'mcp__harness__Task'
   ]) {
-    it(`${toolName} is denied when task_list errors`, async () => {
+    it(`${toolName} is a launch, also when task_list errors`, async () => {
       const { out, target } = await runSubagentHook({ toolName })
-      assert.strictEqual(out.hookSpecificOutput.permissionDecision, 'deny')
-      assert.match(
-        out.hookSpecificOutput.permissionDecisionReason,
-        /Subagent launch blocked/
-      )
-      assert.strictEqual(
-        target.prompt.includes('### NeuroStrata Task & Graph Context'),
-        false
-      )
+      assert.strictEqual(out.hookSpecificOutput.permissionDecision, 'allow')
+      assert.ok(target.prompt.includes('could not be looked up'), target.prompt)
     })
   }
 
@@ -237,8 +219,8 @@ describe('subagent launch recognizes harness-prefixed tool names', () => {
   }
 
   it('a plain my_task tool is not a subagent launch', async () => {
-    const { out } = await runSubagentHook({ toolName: 'my_task' })
-    assert.notStrictEqual(out.hookSpecificOutput?.permissionDecision, 'deny')
+    const { target } = await runSubagentHook({ toolName: 'my_task' })
+    assert.strictEqual(target.prompt, 'do the work')
   })
 })
 

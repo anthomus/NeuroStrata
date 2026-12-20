@@ -1111,6 +1111,8 @@ export declare function detectCodeMode(ctx?: any, cfg?: PluginConfig): boolean;
 export interface SubagentHeaderOptions {
     agentId?: string | null;
     codeMode?: boolean;
+    /** The daemon did not answer: the task, or its context, is not known. */
+    taskLookupFailed?: boolean;
 }
 /**
  * Render a value inside a markdown backtick code span without allowing a
@@ -1133,8 +1135,7 @@ export declare const cachedSubagentPromptByTask: Map<string, string | null>;
 /**
  * How the requested prompt block fared. `not_requested` is the lean listing
  * (`include_prompt_injection: false`); every other value answers a caller that
- * asked for the block. Subagent launch treats anything but `available` as a
- * denial: the Golden Rules are not optional context.
+ * asked for the block.
  */
 export type PromptInjectionState = 'not_requested' | 'available' | 'missing' | 'malformed' | 'unavailable';
 /**
@@ -1155,34 +1156,27 @@ export declare function resolveActiveTaskFromDaemon(namespace: string, preferred
  * target prompt. Idempotent.
  */
 export declare function enrichAndInjectSubagentPrompt(target: Record<string, unknown>, namespace: string, taskId?: string | null): Promise<boolean>;
-export type SubagentPromptInjectionResult = {
-    ok: true;
-    taskId: string;
-    injection: string;
-} | {
-    ok: false;
-    reason: string;
-};
 /**
- * The prompt block of the task a subagent launch belongs to, or a reason to
- * deny the launch. With a session id it is a task that caller holds, never
+ * The task a subagent launch belongs to, and its prompt block. With a session id it is a task that caller holds, never
  * another session's or another subagent's: a subagent's own claim first, then
  * the session's own; of several, the one the session file names, else
  * `knownTaskId`. Without one, `knownTaskId` while it is in progress. The rows
  * are listed without blocks first, then the one block is asked for: the daemon
- * runs a search per block. `deadline` (epoch ms) bounds both calls.
+ * runs a search per block. `deadline` (epoch ms) bounds both calls. `failed`:
+ * the task, or its block, could not be loaded.
  */
-export declare function resolveSubagentPromptInjection(namespace: string, knownTaskId?: string | null, sessionId?: string | null, agentId?: string, deadline?: number): Promise<SubagentPromptInjectionResult>;
-/**
- * Inject the Golden Rules into every prompt target or refuse the launch. Used
- * by every subagent launch path (core hooks and the harness shims), so a
- * daemon error, a malformed listing or a missing block can never degrade into
- * "allow with the generic header".
- */
-export declare function guardSubagentPromptInjection(targets: Record<string, unknown>[], namespace: string, taskId?: string | null, sessionId?: string | null, agentId?: string): Promise<{
-    ok: boolean;
-    reason?: string;
+export declare function resolveSubagentPromptInjection(namespace: string, knownTaskId?: string | null, sessionId?: string | null, agentId?: string, deadline?: number): Promise<{
+    taskId: string | null;
+    injection: string | null;
+    failed: boolean;
 }>;
+/**
+ * Give every prompt target the launch's task, its Golden Rules block and the
+ * memories of the files it names. Used by every subagent launch path (core
+ * hooks and the harness shims). It never stops a launch: the header says when
+ * the task or its context could not be loaded.
+ */
+export declare function guardSubagentPromptInjection(targets: Record<string, unknown>[], namespace: string, taskId?: string | null, sessionId?: string | null, agentId?: string): Promise<void>;
 export declare let activeSessionId: string | null;
 export declare let activeTaskId: string | null;
 export declare let mutationsSinceNote: number;
