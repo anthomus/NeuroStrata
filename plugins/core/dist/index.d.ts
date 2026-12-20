@@ -321,9 +321,14 @@ export declare function sessionEventAuthBinding(endpoint: string, token: string 
 /**
  * Keeps a report for a retry in `active_session.json` (#467's lock). Its
  * excerpt is not written: `transcriptPath` is, and the excerpt is read from
- * it again when the report goes out. Past `max` older ones go.
+ * it again when the report goes out. A report with the same `id` is replaced.
+ * Past `max` older ones go. `ending` is recorded in the same write.
  */
-export declare function queuePendingSessionEvent(projectRoot: string, body: SessionEventBody, now?: number, transcriptPath?: string, auth?: string, max?: number, id?: string): boolean;
+export declare function queuePendingSessionEvent(projectRoot: string, body: SessionEventBody, now?: number, transcriptPath?: string, auth?: string, options?: {
+    max?: number;
+    id?: string;
+    ending?: EndingRecord;
+}): boolean;
 export declare class NeuroStrataMCPClient {
     private readonly endpoint;
     private readonly token;
@@ -370,9 +375,10 @@ export declare class NeuroStrataMCPClient {
      * to go out; the queue's limit applies once a request fails. Returns the id
      * `sendSessionEvent` takes, or undefined when the file was not written. Until
      * that call this client's other reports leave the end where it is, so it does
-     * not overtake one that still waits for its turn.
+     * not overtake one that still waits for its turn. `ending` is what a Claude
+     * `/clear` start pairs with: in one write, so neither is there alone.
      */
-    queueEnd(body: SessionEventBody, projectRoot: string, transcriptPath?: string): string | undefined;
+    queueEnd(body: SessionEventBody, projectRoot: string, transcriptPath?: string, ending?: EndingRecord): string | undefined;
     /**
      * Sends a lifecycle report after any earlier ones still pending for
      * `projectRoot`, keeping order. A report the daemon did not answer is
@@ -1140,6 +1146,16 @@ export declare const ENDING_SESSION_MAX_AGE_MS = 30000;
  * `max` characters. Undefined when there is none or the file is unreadable.
  */
 export declare function lastAssistantExcerpt(transcriptPath: string | undefined, max?: number): string | undefined;
+interface EndingSession {
+    session_id: string;
+    folder: string;
+    at: number;
+}
+/** An ending session under the process id its successor is found by. */
+interface EndingRecord {
+    key: string;
+    entry: EndingSession;
+}
 /**
  * The session a starting one replaces, from harness facts only:
  * - Claude Code: a `clear` start in the same Claude process (`CLAUDE_PID`)
@@ -1161,9 +1177,7 @@ export declare function findReplacedSession(event: Record<string, unknown>, env:
  * SessionEnd (`end`) and PreCompact (`compact`): asks the daemon to write the
  * handoff note on the session's tasks, and on `end` to end its claims. A
  * Claude `/clear` end also records itself under its Claude process, so the
- * start that follows can take its claims over. The end is queued before that:
- * a start that found the record first would be queued ahead of the end it
- * waits for. Never throws.
+ * start that follows can take its claims over. Never throws.
  */
 export declare function writeSessionHandoff(event: Record<string, unknown>, env?: Record<string, string | undefined>): Promise<SessionEventResult | undefined>;
 /**

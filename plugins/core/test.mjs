@@ -18,6 +18,8 @@ import {
   readdirSync,
   realpathSync
 } from 'node:fs'
+import fs from 'node:fs'
+import { syncBuiltinESMExports } from 'node:module'
 import { tmpdir, homedir } from 'node:os'
 import { join, isAbsolute, relative, resolve, dirname, sep } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -16521,7 +16523,7 @@ describe('pending lifecycle reports stay until the daemon takes them', () => {
         Date.now(),
         undefined,
         undefined,
-        Infinity
+        { max: Infinity }
       )
       d.state.status = 200
       await client().sendSessionEvent(report('end', 'ses-last'), root)
@@ -16536,7 +16538,7 @@ describe('pending lifecycle reports stay until the daemon takes them', () => {
     }
   })
 
-  it('a clear end is on disk before the record the next start pairs with', async () => {
+  it('a clear end and the record the next start pairs with are one write', async () => {
     const d = await daemon(200)
     const root = folder()
     try {
@@ -16548,19 +16550,34 @@ describe('pending lifecycle reports stay until the daemon takes them', () => {
         },
         projectDir: root
       })
-      // The process id is read for that record, right before it is written.
-      let onDisk
-      const env = {
-        get CLAUDE_PID() {
-          onDisk ??= pendingOf(root).map((e) => e.body.kind)
-          return '4242'
+      const path = join(root, '.NeuroStrata', 'active_session.json')
+      const seen = []
+      const realRename = fs.renameSync
+      fs.renameSync = (from, to) => {
+        realRename(from, to)
+        if (String(to).endsWith('active_session.json')) {
+          const file = JSON.parse(readFileSync(path, 'utf8'))
+          seen.push([
+            (file.pending_events ?? []).map((e) => e.body.kind),
+            file.ending_sessions?.['4242']?.session_id
+          ])
         }
       }
-      await writeSessionHandoff(
-        { hook_event_name: 'SessionEnd', session_id: 'ses-a', reason: 'clear' },
-        env
-      )
-      assert.deepEqual(onDisk, ['end'])
+      syncBuiltinESMExports()
+      try {
+        await writeSessionHandoff(
+          {
+            hook_event_name: 'SessionEnd',
+            session_id: 'ses-a',
+            reason: 'clear'
+          },
+          { CLAUDE_PID: '4242' }
+        )
+      } finally {
+        fs.renameSync = realRename
+        syncBuiltinESMExports()
+      }
+      assert.deepEqual(seen[0], [['end'], 'ses-a'])
       assert.deepEqual(
         d.reports.map((r) => r.kind),
         ['end']
@@ -16568,6 +16585,45 @@ describe('pending lifecycle reports stay until the daemon takes them', () => {
       assert.deepEqual(pendingOf(root), [])
     } finally {
       lifecycleReset()
+      d.close()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('a failed report never drops an end that still waits for its turn', async () => {
+    const d = await daemon(503)
+    const root = folder()
+    try {
+      const now = Date.now()
+      // Five handovers fill the queue; neither half of one is dropped alone.
+      for (let i = 0; i < 5; i++) {
+        const at = now - 20000 + i * 1000
+        queuePendingSessionEvent(root, report('end', `old-${i}`), at)
+        queuePendingSessionEvent(
+          root,
+          { ...report('start', `new-${i}`), replaces: `old-${i}` },
+          at + 1
+        )
+      }
+      const client = new LifecycleClient({
+        endpoint: d.endpoint,
+        token: null,
+        timeoutMs: 5000
+      })
+      const at = (ms) => new Date(ms).toISOString()
+      const end = { ...report('end', 'ses-a'), occurred_at: at(now) }
+      const id = client.queueEnd(end, root)
+      await client.sendSessionEvent(
+        { ...report('start', 'ses-a'), occurred_at: at(now - 1) },
+        root
+      )
+      assert.equal(pendingOf(root).at(-1).id, id, 'still there')
+      await client.sendSessionEvent(end, root, undefined, id)
+      const left = pendingOf(root)
+      assert.ok(left.length <= 10, `${left.length} left`)
+      assert.equal(left.at(-1).id, id)
+      assert.equal(left.filter((e) => e.id === id).length, 1)
+    } finally {
       d.close()
       rmSync(root, { recursive: true, force: true })
     }

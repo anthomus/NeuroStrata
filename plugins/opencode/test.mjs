@@ -1343,21 +1343,26 @@ test('opencode subscribes in initialize and maps end and compaction', async () =
   }
 })
 
-test('opencode saves an end while an earlier report is still being sent', async () => {
+async function endSavedWhileSending(failed) {
   let answer
   const reports = []
+  let failNext = failed
   const held = new Promise((done) => (answer = done))
   const server = http.createServer((req, res) => {
     let text = ''
     req.on('data', (c) => (text += c))
     req.on('end', async () => {
       const event = req.url === '/session/event'
+      const body = JSON.parse(text)
       if (event) {
-        reports.push(JSON.parse(text))
+        reports.push(body)
         await held
       }
-      res.writeHead(event ? 200 : 503, { 'Content-Type': 'application/json' })
-      res.end(JSON.stringify({ ok: true, did: [], skipped: null }))
+      const fails = event && body.kind === 'compact' && failNext
+      if (fails) failNext = false
+      const code = event && !fails ? 200 : 503
+      res.writeHead(code, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ ok: code === 200, did: [], skipped: null }))
     })
   })
   await new Promise((done) => server.listen(0, '127.0.0.1', done))
@@ -1398,10 +1403,14 @@ test('opencode saves an end while an earlier report is still being sent', async 
     )
     assert.deepEqual(pending(), [['end', 'ses_a']])
     answer()
-    await settle(reports, 3)
+    // A compaction that failed goes out again, still ahead of the end.
+    const order = failed
+      ? ['start', 'compact', 'compact', 'end']
+      : ['start', 'compact', 'end']
+    await settle(reports, order.length)
     assert.deepEqual(
       reports.map((r) => r.kind),
-      ['start', 'compact', 'end'],
+      order,
       'the saved end does not overtake the compaction'
     )
     for (let i = 0; i < 100 && pending().length > 0; i++)
@@ -1414,6 +1423,11 @@ test('opencode saves an end while an earlier report is still being sent', async 
     resetModuleState()
     rmSync(root, { recursive: true, force: true })
   }
+}
+
+test('opencode saves an end while an earlier report is still being sent', async () => {
+  await endSavedWhileSending(false)
+  await endSavedWhileSending(true)
 })
 
 test('opencode /new reports a start that replaces nothing', async () => {

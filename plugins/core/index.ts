@@ -2592,7 +2592,8 @@ function sessionStatePath(projectRoot: string): string {
 /**
  * Keeps a report for a retry in `active_session.json` (#467's lock). Its
  * excerpt is not written: `transcriptPath` is, and the excerpt is read from
- * it again when the report goes out. Past `max` older ones go.
+ * it again when the report goes out. A report with the same `id` is replaced.
+ * Past `max` older ones go. `ending` is recorded in the same write.
  */
 export function queuePendingSessionEvent(
   projectRoot: string,
@@ -2600,9 +2601,9 @@ export function queuePendingSessionEvent(
   now: number = Date.now(),
   transcriptPath?: string,
   auth?: string,
-  max: number = SESSION_EVENT_PENDING_MAX,
-  id: string = randomUUID()
+  options: { max?: number; id?: string; ending?: EndingRecord } = {}
 ): boolean {
+  const { max = SESSION_EVENT_PENDING_MAX, id = randomUUID(), ending } = options
   const { excerpt: _notKept, ...stored } = body
   // The event time is stamped at queueing (P2-5): a report flushed much
   // later still carries when it happened, so the daemon's handover grace
@@ -2615,16 +2616,21 @@ export function queuePendingSessionEvent(
     projectRoot,
     sessionStatePath(projectRoot),
     (current) => {
-      const state = current ?? {}
+      const state = ending
+        ? withLifecycleEntry(
+            current,
+            'ending_sessions',
+            ending.key,
+            ending.entry
+          )
+        : (current ?? {})
+      const queued = Array.isArray(state.pending_events)
+        ? state.pending_events
+        : []
       return {
         ...state,
         pending_events: livePendingEvents(
-          [
-            ...(Array.isArray(state.pending_events)
-              ? state.pending_events
-              : []),
-            entry
-          ],
+          [...queued.filter((e) => asRecord(e).id !== id), entry],
           now,
           max
         )
@@ -2668,24 +2674,6 @@ function dropPendingSessionEvent(
       if (rest.length > 0) return { ...current, pending_events: rest }
       const { pending_events: _done, ...state } = current
       return state
-    }
-  )
-}
-
-/** Applies SESSION_EVENT_PENDING_MAX once an end queued over it (see
- *  `queueEnd`) could not be sent. */
-function capPendingSessionEvents(projectRoot: string, now: number): void {
-  mutateSessionFileLocked(
-    projectRoot,
-    sessionStatePath(projectRoot),
-    (current) => {
-      const raw = current?.pending_events
-      if (!Array.isArray(raw) || raw.length <= SESSION_EVENT_PENDING_MAX)
-        return undefined
-      return {
-        ...current,
-        pending_events: livePendingEvents(raw, now, SESSION_EVENT_PENDING_MAX)
-      }
     }
   )
 }
@@ -2844,17 +2832,17 @@ export class NeuroStrataMCPClient {
     body: SessionEventBody,
     projectRoot: string,
     transcriptPath?: string,
-    max?: number,
-    id?: string
+    options?: { max?: number; id?: string; ending?: EndingRecord }
   ): boolean {
+    // Kept in the order things happened, not in which their requests failed.
+    const happened = Date.parse(body.occurred_at ?? '')
     return queuePendingSessionEvent(
       projectRoot,
       body,
-      Date.now(),
+      Number.isNaN(happened) ? Date.now() : happened,
       transcriptPath,
       sessionEventAuthBinding(this.endpoint, this.token),
-      max,
-      id
+      options
     )
   }
 
@@ -2865,15 +2853,18 @@ export class NeuroStrataMCPClient {
    * to go out; the queue's limit applies once a request fails. Returns the id
    * `sendSessionEvent` takes, or undefined when the file was not written. Until
    * that call this client's other reports leave the end where it is, so it does
-   * not overtake one that still waits for its turn.
+   * not overtake one that still waits for its turn. `ending` is what a Claude
+   * `/clear` start pairs with: in one write, so neither is there alone.
    */
   queueEnd(
     body: SessionEventBody,
     projectRoot: string,
-    transcriptPath?: string
+    transcriptPath?: string,
+    ending?: EndingRecord
   ): string | undefined {
     const id = randomUUID()
-    if (!this.queue(body, projectRoot, transcriptPath, Infinity, id))
+    const options = { max: Infinity, id, ending }
+    if (!this.queue(body, projectRoot, transcriptPath, options))
       return undefined
     this.awaitingTurn.add(id)
     return id
@@ -2907,9 +2898,8 @@ export class NeuroStrataMCPClient {
       queued ??= this.queueEnd(body, projectRoot, transcriptPath)
     if (queued) this.awaitingTurn.delete(queued)
     const keep = () => {
-      if (queued) capPendingSessionEvents(projectRoot, Date.now())
-      else if (!this.queue(body, projectRoot, transcriptPath)) return
-      this.pendingRoot = projectRoot
+      if (this.queue(body, projectRoot, transcriptPath, { id: queued }))
+        this.pendingRoot = projectRoot
     }
     if (!(await this.flushSessionEvents(projectRoot, queued))) {
       keep()
@@ -11194,6 +11184,12 @@ interface EndingSession {
   at: number
 }
 
+/** An ending session under the process id its successor is found by. */
+interface EndingRecord {
+  key: string
+  entry: EndingSession
+}
+
 /** A process id usable as a pairing key (P3-7): a plain decimal PID, not
  *  an arbitrary env string a planter can forge to collide with any key. */
 function pidKey(v: unknown): string | undefined {
@@ -11281,22 +11277,28 @@ function writeLifecycleEntry(
   key: string,
   entry: EndingSession | null
 ): void {
-  mutateSessionFileLocked(root, sessionStatePath(root), (current) => {
-    const state = current ?? {}
-    const entries = { ...asRecord(state[map]) }
-    if (entry === null) delete entries[key]
-    else entries[key] = entry
-    return { ...state, [map]: entries }
-  })
+  mutateSessionFileLocked(root, sessionStatePath(root), (current) =>
+    withLifecycleEntry(current, map, key, entry)
+  )
+}
+
+function withLifecycleEntry(
+  current: SessionFileState,
+  map: string,
+  key: string,
+  entry: EndingSession | null
+): Record<string, unknown> {
+  const entries = { ...asRecord(current?.[map]) }
+  if (entry === null) delete entries[key]
+  else entries[key] = entry
+  return { ...current, [map]: entries }
 }
 
 /**
  * SessionEnd (`end`) and PreCompact (`compact`): asks the daemon to write the
  * handoff note on the session's tasks, and on `end` to end its claims. A
  * Claude `/clear` end also records itself under its Claude process, so the
- * start that follows can take its claims over. The end is queued before that:
- * a start that found the record first would be queued ahead of the end it
- * waits for. Never throws.
+ * start that follows can take its claims over. Never throws.
  */
 export async function writeSessionHandoff(
   event: Record<string, unknown>,
@@ -11311,15 +11313,22 @@ export async function writeSessionHandoff(
     if (!body) return undefined
     body.occurred_at = new Date().toISOString()
     const transcript = asString(event.transcript_path ?? event.transcriptPath)
-    const queued =
-      kind === 'end' ? mcpClient.queueEnd(body, root, transcript) : undefined
     const claudePid = pidKey(env.CLAUDE_PID)
-    if (kind === 'end' && body.reason === 'clear' && claudePid)
-      writeLifecycleEntry(root, 'ending_sessions', claudePid, {
-        session_id: body.session_id,
-        folder: root,
-        at: Date.now()
-      })
+    const ending =
+      body.reason === 'clear' && claudePid
+        ? {
+            key: claudePid,
+            entry: {
+              session_id: body.session_id,
+              folder: root,
+              at: Date.now()
+            }
+          }
+        : undefined
+    const queued =
+      kind === 'end'
+        ? mcpClient.queueEnd(body, root, transcript, ending)
+        : undefined
     const excerpt = lastAssistantExcerpt(transcript)
     if (excerpt) body.excerpt = excerpt
     return await mcpClient.sendSessionEvent(body, root, transcript, queued)
@@ -11477,13 +11486,16 @@ export async function watchOpenCodeSessions(
   // session.created must be mapped before its first task call, also while
   // the daemon is slow to take an earlier report.
   let sending: Promise<unknown> = Promise.resolve()
+  let happened = 0
   try {
     for await (const event of events) {
       const body = openCodeSessionReport(event, folder, notOurs)
       const client = mcpClient
       if (!body || !client) continue
+      // Two events may arrive in one millisecond; the queue keeps their order.
+      happened = Math.max(Date.now(), happened + 1)
+      body.occurred_at = new Date(happened).toISOString()
       // Its turn to be sent may come after OpenCode has quit.
-      body.occurred_at = new Date().toISOString()
       const queued =
         body.kind === 'end' ? client.queueEnd(body, folder) : undefined
       sending = sending
