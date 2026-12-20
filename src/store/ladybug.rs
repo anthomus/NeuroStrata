@@ -12484,101 +12484,65 @@ impl LadybugStore {
 
         let namespace = namespace.to_string();
         self.with_conn(move |conn| {
-            // Collect active memory ids + metadata.
+            // Active memory ids, and the links the active memories declare.
             let query = format!(
                 "MATCH (m:Memory) WHERE m.namespace = '{}' RETURN m.id, m.metadata",
                 escape_ladybug_string(&namespace)
             );
-            let res = conn.query(&query)?;
-            let mut rows: Vec<(String, String)> = Vec::new();
             let now = chrono::Utc::now().timestamp();
-            for row in res {
+            let mut known_ids = std::collections::BTreeSet::new();
+            let mut declared: Vec<(String, EdgeSpec)> = Vec::new();
+            for row in conn.query(&query)? {
                 let row = row.row_result()?;
-                let id = if let lbug::Value::String(s) = &row[0] {
-                    s.clone()
-                } else {
+                let (lbug::Value::String(id), lbug::Value::String(meta)) = (&row[0], &row[1])
+                else {
                     continue;
                 };
-                let meta = if let lbug::Value::String(s) = &row[1] {
-                    s.clone()
-                } else {
-                    continue;
-                };
-                let parsed_meta: serde_json::Value =
-                    serde_json::from_str(&meta).unwrap_or(serde_json::json!({}));
-                if is_archived(&parsed_meta) || is_retired_at(&parsed_meta, now) {
-                    continue;
-                }
-                rows.push((id, meta));
-            }
-
-            let mut known_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
-            for (id, _) in &rows {
-                known_ids.insert(id.clone());
-            }
-
-            let mut out: Vec<serde_json::Value> = Vec::new();
-            for (declaring_id, meta_str) in &rows {
                 let meta: serde_json::Value =
-                    serde_json::from_str(meta_str).unwrap_or(serde_json::json!({}));
-                // Skip registry rows.
-                if meta.get("domain_registry").is_some() {
+                    serde_json::from_str(meta).unwrap_or(serde_json::json!({}));
+                if is_archived(&meta) || is_retired_at(&meta, now) {
                     continue;
                 }
-                let specs = edge_specs(&meta);
-                for spec in specs {
-                    let mut resolution = if spec
-                        .target_id
-                        .contains(crate::parser::ingest::NAMESPACE_SEPARATOR)
-                    {
-                        match exact_target_exists(conn, &spec.target_id) {
-                            Ok(true) => {
-                                crate::traits::TargetResolution::Resolved(spec.target_id.clone())
-                            }
-                            Ok(false) => {
-                                if let Some(stripped) = spec.target_id.strip_prefix(&format!(
-                                    "{}{}",
-                                    namespace,
-                                    crate::parser::ingest::NAMESPACE_SEPARATOR
-                                )) {
-                                    resolve_target_on_write(conn, &namespace, stripped)
-                                } else {
-                                    crate::traits::TargetResolution::Missing
-                                }
-                            }
-                            Err(e) => crate::traits::TargetResolution::Failed(e.to_string()),
-                        }
-                    } else {
-                        resolve_target_on_write(conn, &namespace, &spec.target_id)
-                    };
-                    // Unambiguous prefix resolution for short (>=7 char) IDs.
-                    if matches!(resolution, crate::traits::TargetResolution::Missing)
-                        && spec.target_id.len() >= 7
-                    {
-                        let matches: Vec<String> = known_ids
-                            .iter()
-                            .filter(|id| id.starts_with(&spec.target_id))
-                            .cloned()
-                            .collect();
-                        if matches.len() == 1 {
-                            resolution =
-                                crate::traits::TargetResolution::Resolved(matches[0].clone());
-                        }
-                    }
-                    let reason = match resolution {
-                        crate::traits::TargetResolution::Missing => "missing",
-                        crate::traits::TargetResolution::Ambiguous(_) => "ambiguous",
-                        crate::traits::TargetResolution::Failed(_) => "unresolvable",
-                        crate::traits::TargetResolution::Resolved(_) => continue,
-                    };
-                    out.push(serde_json::json!({
-                        "rel_type": spec.rel_type,
-                        "declaring_id": declaring_id,
-                        "declaration_index": spec.declaration_index,
-                        "declared_target": spec.target_id,
-                        "reason": reason,
-                    }));
+                known_ids.insert(id.clone());
+                // Skip registry rows.
+                if meta.get("domain_registry").is_none() {
+                    declared.extend(edge_specs(&meta).into_iter().map(|spec| (id.clone(), spec)));
                 }
+            }
+
+            let resolutions = resolve_declared_targets(
+                conn,
+                &namespace,
+                declared.iter().map(|(_, spec)| spec.target_id.as_str()),
+            );
+            let mut out: Vec<serde_json::Value> = Vec::new();
+            for (declaring_id, spec) in &declared {
+                let target = spec.target_id.as_str();
+                let reason = match &resolutions[target] {
+                    crate::traits::TargetResolution::Resolved(_) => continue,
+                    // Unambiguous prefix resolution for short (>=7 char) IDs.
+                    crate::traits::TargetResolution::Missing
+                        if target.len() >= 7
+                            && known_ids
+                                .range(target.to_string()..)
+                                .take(2)
+                                .filter(|id| id.starts_with(target))
+                                .count()
+                                == 1 =>
+                    {
+                        continue
+                    }
+                    crate::traits::TargetResolution::Missing => "missing",
+                    crate::traits::TargetResolution::Ambiguous(_) => "ambiguous",
+                    crate::traits::TargetResolution::Failed(_) => "unresolvable",
+                };
+                out.push(serde_json::json!({
+                    "rel_type": spec.rel_type,
+                    "declaring_id": declaring_id,
+                    "declaration_index": spec.declaration_index,
+                    "declared_target": target,
+                    "reason": reason,
+                }));
             }
             // Sort by (rel_type, declaring_id, declaration_index, declared_target, reason).
             out.sort_by(|a, b| {
@@ -29406,6 +29370,106 @@ fn resolve_target_on_write(
     pick_declared_target(namespace, active_gen, declared, &found)
 }
 
+/// The most ids one `existing_nodes` query names.
+const TARGET_LOOKUP_BATCH: usize = 500;
+
+/// Which of `ids` exist outside quarantine, with the namespace of each. One key
+/// lookup per id: `b.id IN [...]` would scan the whole table.
+fn existing_nodes(
+    conn: &Connection,
+    ids: &std::collections::BTreeSet<String>,
+) -> Result<HashMap<String, String>> {
+    let quoted: Vec<String> = ids
+        .iter()
+        .map(|id| format!("'{}'", escape_ladybug_string(id)))
+        .collect();
+    let mut nodes = HashMap::new();
+    for batch in quoted.chunks(TARGET_LOOKUP_BATCH) {
+        let query = format!(
+            "UNWIND [{}] AS wanted MATCH (b:Memory) WHERE b.id = wanted AND {} RETURN b.id, b.namespace",
+            batch.join(", "),
+            non_quarantine_predicate("b")
+        );
+        for row in conn.query(&query)? {
+            let row = row.row_result()?;
+            nodes.insert(format!("{}", row[0]), format!("{}", row[1]));
+        }
+    }
+    Ok(nodes)
+}
+
+/// What each declared target of a namespace resolves to, for a check that reads
+/// every declaration at once. A qualified target counts as written, else as its
+/// path in this namespace; any other follows `resolve_target_on_write`. That one
+/// scans the table for each target; this looks all candidates up by key.
+fn resolve_declared_targets<'a>(
+    conn: &Connection,
+    namespace: &str,
+    targets: impl Iterator<Item = &'a str>,
+) -> HashMap<&'a str, crate::traits::TargetResolution> {
+    use crate::traits::TargetResolution;
+    let separator = crate::parser::ingest::NAMESPACE_SEPARATOR;
+    let own_prefix = format!("{namespace}{separator}");
+    let active_gen = active_generation_of(conn, namespace);
+    // The path to resolve for each target; a qualified one of another namespace
+    // has none.
+    let paths: HashMap<&str, Option<&str>> = targets
+        .map(|target| {
+            let path = if target.contains(separator) {
+                target.strip_prefix(&own_prefix)
+            } else {
+                Some(target)
+            };
+            (target, path)
+        })
+        .collect();
+    let mut wanted = std::collections::BTreeSet::new();
+    for (target, path) in &paths {
+        wanted.insert(target.to_string());
+        if let Some(path) = path {
+            wanted.insert(path.to_string());
+            wanted.extend(declared_target_candidates(namespace, active_gen, path));
+        }
+    }
+    let nodes = match existing_nodes(conn, &wanted) {
+        Ok(nodes) => nodes,
+        Err(e) => {
+            let failed = e.to_string();
+            return paths
+                .into_keys()
+                .map(|target| (target, TargetResolution::Failed(failed.clone())))
+                .collect();
+        }
+    };
+    paths
+        .into_iter()
+        .map(|(target, path)| {
+            let resolution = match path {
+                _ if target.contains(separator) && nodes.contains_key(target) => {
+                    TargetResolution::Resolved(target.to_string())
+                }
+                None => TargetResolution::Missing,
+                Some(path) => {
+                    // The exact id counts in any namespace, an inferred one only
+                    // in this one.
+                    let mut found: Vec<String> =
+                        declared_target_candidates(namespace, active_gen, path)
+                            .into_iter()
+                            .filter(|id| nodes.get(id).is_some_and(|owner| owner == namespace))
+                            .collect();
+                    if nodes.contains_key(path) {
+                        found.push(path.to_string());
+                    }
+                    found.sort();
+                    found.dedup();
+                    pick_declared_target(namespace, active_gen, path, &found)
+                }
+            };
+            (target, resolution)
+        })
+        .collect()
+}
+
 /// The typed "could not get the store turn in time" condition.
 ///
 /// A caller can tell this apart from a real query failure with
@@ -44765,6 +44829,121 @@ eurostrata\src\daemon.rs",
             "src/a.rs:3-4:0123456789ab",
         )
         .await;
+    }
+
+    /// The batched lookup answers as one lookup per target does, for every kind
+    /// of target and past one batch.
+    #[tokio::test]
+    async fn declared_targets_resolve_together_as_they_do_one_by_one() {
+        let store = retired_test_store().await;
+        let nodes = [
+            ("probe::3::src/a.rs", "probe"),
+            ("probe::2::src/old.rs", "probe"),
+            ("probe::3::lib/dup.rs", "probe"),
+            ("dup.rs", "probe"),
+            ("main.rs", "probe"),
+            ("elsewhere.rs", "other"),
+            ("other::3::src/b.rs", "other"),
+            ("it's \\ odd", "probe"),
+            ("hidden.rs", QUARANTINE_NAMESPACE),
+            ("probe::plain.rs", "probe"),
+        ];
+        let seeds: Vec<String> = nodes
+            .iter()
+            .map(|(id, namespace)| {
+                format!(
+                    "CREATE (:Memory {{id: '{}', namespace: '{namespace}', memory_type: 'file', metadata: '{{}}'}})",
+                    escape_ladybug_string(id)
+                )
+            })
+            .chain(["CREATE (:IngestGeneration {id: 'probe:src', namespace: 'probe', source_key: 'src', active_generation: 3})".to_string()])
+            .collect();
+        let mut targets: Vec<String> = nodes.iter().map(|(id, _)| id.to_string()).collect();
+        targets.extend(
+            [
+                "src/a.rs",
+                "src\\a.rs",
+                "C:/work/src/a.rs",
+                "src/old.rs",
+                "x/lib/dup.rs",
+                "deep/src/main.rs",
+                "x/elsewhere.rs",
+                "src/b.rs",
+                "src/hidden.rs",
+                "probe::src/a.rs",
+                "probe::src/none.rs",
+                "probe::2::src/a.rs",
+                "other::src/b.rs",
+                "none.rs",
+                "",
+            ]
+            .map(str::to_string),
+        );
+        targets.extend((0..TARGET_LOOKUP_BATCH).map(|i| format!("gone/{i}.rs")));
+        store
+            .with_conn(move |conn| {
+                for seed in &seeds {
+                    conn.query(seed)?;
+                }
+                let together =
+                    resolve_declared_targets(conn, "probe", targets.iter().map(String::as_str));
+                let kind = |resolution: &crate::traits::TargetResolution| match resolution {
+                    crate::traits::TargetResolution::Ambiguous(ids) => {
+                        let mut ids = ids.clone();
+                        ids.sort();
+                        format!("ambiguous {ids:?}")
+                    }
+                    other => format!("{other:?}"),
+                };
+                let mut kinds = std::collections::BTreeSet::new();
+                for target in &targets {
+                    let alone = if target.contains(crate::parser::ingest::NAMESPACE_SEPARATOR) {
+                        if exact_target_exists(conn, target)? {
+                            crate::traits::TargetResolution::Resolved(target.clone())
+                        } else if let Some(path) = target.strip_prefix("probe::") {
+                            resolve_target_on_write(conn, "probe", path)
+                        } else {
+                            crate::traits::TargetResolution::Missing
+                        }
+                    } else {
+                        resolve_target_on_write(conn, "probe", target)
+                    };
+                    let alone = kind(&alone);
+                    assert_eq!(kind(&together[target.as_str()]), alone, "{target}");
+                    kinds.insert(alone.split(['(', ' ']).next().unwrap().to_string());
+                }
+                assert_eq!(kinds.len(), 3, "resolved, missing and ambiguous: {kinds:?}");
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+
+    /// A short id counts as a link when exactly one memory starts with it.
+    #[tokio::test]
+    async fn a_short_id_is_no_broken_link_when_one_memory_starts_with_it() {
+        let store = retired_test_store().await;
+        for id in ["abcdefgh-1", "twinned-1", "twinned-2"] {
+            let row = retired_test_payload("fact", "agent", json!({}));
+            store.upsert("probe", id, vec![0.1; 4], row).await.unwrap();
+        }
+        let row = retired_test_payload(
+            "rule",
+            "agent",
+            json!({"related_to": ["abcdefgh", "twinned", "abcdef"]}),
+        );
+        store
+            .upsert("probe", "declarer", vec![0.1; 4], row)
+            .await
+            .unwrap();
+        let broken: Vec<String> = store
+            .dangling_edges("probe")
+            .await
+            .unwrap()
+            .iter()
+            .map(|d| d["declared_target"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(broken, ["twinned", "abcdef"]);
     }
 
     #[tokio::test]
