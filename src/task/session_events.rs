@@ -175,7 +175,8 @@ pub fn begin_recall_epoch(
 
 /// The HTTP status for a reply of [`handle_session_event`]: 403 for a folder
 /// the namespace does not own; 503 when the store failed a read or a write,
-/// so the plugin keeps the report and sends it again (a replay of what did
+/// or a start could not name its session in the folder's session file, so the
+/// plugin keeps the report and sends it again (a replay of what did
 /// land is a no-op); else 200 (a skipped report is still accepted, so the
 /// plugin does not retry what can never succeed).
 pub fn http_status(reply: &Value) -> u16 {
@@ -409,7 +410,9 @@ pub(crate) async fn handle_session_event_at(
         Err(e) => {
             let msg = crate::registry::registry_error_message(&namespace, &e);
             tracing::warn!(namespace = %namespace, error = %msg, "session event refused: registry root ambiguous/unreadable");
-            return reply(vec![], Some("registry root ambiguous/unreadable"));
+            let mut did = Outcome::default();
+            did.failed.push(msg);
+            return did.into_reply();
         }
     };
     let homes = super::session_home_dirs();
@@ -633,22 +636,25 @@ async fn replace_session(
     }
     // Without this entry the end of `new` is refused later, so a write that
     // did not land (a busy file lock) fails the start, and its replay writes it.
-    if !session_file_names_one_of(root, new, &moved) {
+    let named = primary.or_else(|| moved.last().map(|row| row.id.clone()));
+    if !named.is_some_and(|id| session_file_names(root, new, &id)) {
         did.failed
             .push(format!("the session file does not name {new} yet"));
     }
 }
 
-/// Whether the session file in `root` names one of `tasks` under `session`.
-fn session_file_names_one_of(root: &Path, session: &str, tasks: &[SearchResult]) -> bool {
+/// Whether the session file in `root` names `task` under `session`.
+fn session_file_names(root: &Path, session: &str, task: &str) -> bool {
     let path = root.join(".NeuroStrata").join("active_session.json");
-    let Some(mut file) = super::read_session_object(&path) else {
-        return false;
-    };
-    super::take_session_claims(&mut file)
-        .get(session)
-        .map(super::session_entry_task_ids)
-        .is_some_and(|ids| tasks.iter().any(|task| ids.contains(&task.id)))
+    super::read_session_object(&path).is_some_and(|mut file| {
+        super::take_session_claims(&mut file)
+            .get(session)
+            .is_some_and(|entry| {
+                super::session_entry_task_ids(entry)
+                    .iter()
+                    .any(|id| id == task)
+            })
+    })
 }
 
 struct Handoff<'a> {
@@ -1654,6 +1660,8 @@ mod tests {
         fail_writes: AtomicBool,
         fail_list: AtomicBool,
         fail_write_id: std::sync::Mutex<Option<String>>,
+        /// Reads of the registry row that still succeed; `None` fails none.
+        registry_reads_left: std::sync::Mutex<Option<usize>>,
     }
 
     impl crate::traits::AsAny for FlakyStore {
@@ -1797,6 +1805,14 @@ mod tests {
             namespace: &str,
             id: &str,
         ) -> anyhow::Result<Option<(Vec<f32>, crate::traits::MemoryPayload)>> {
+            if id == crate::registry::registry_row_id(namespace) {
+                if let Some(left) = self.registry_reads_left.lock().unwrap().as_mut() {
+                    if *left == 0 {
+                        anyhow::bail!("registry read failed");
+                    }
+                    *left -= 1;
+                }
+            }
             self.inner.get(namespace, id).await
         }
 
@@ -1900,6 +1916,7 @@ mod tests {
             fail_writes: AtomicBool::new(true),
             fail_list: AtomicBool::new(false),
             fail_write_id: std::sync::Mutex::new(None),
+            registry_reads_left: Default::default(),
         });
         let store: Arc<dyn VectorStore> = flaky.clone();
         let end = SessionEvent::from_json(&event("end", "ses-a", &f.root()));
@@ -2653,6 +2670,36 @@ mod tests {
         let reply = send(&f, start, NOW + 4).await;
         assert_eq!(http_status(&reply), 200, "{reply}");
         assert!(session_evidenced_in_root(f.repo.path(), NS, "ses-c"));
+    }
+
+    /// Whichever read of the registry fails, a start answers ok only when the
+    /// session file names the new session; otherwise it is sent again.
+    #[tokio::test]
+    async fn a_start_that_could_not_read_the_registry_is_sent_again() {
+        let mut refused = 0;
+        for reads in 0..6 {
+            let f = fixture().await;
+            seed(&f.store, "t-1", ("ses-a", None), &f.root(), NOW).await;
+            send(&f, event("end", "ses-a", &f.root()), NOW + 1).await;
+            let flaky = Arc::new(FlakyStore {
+                inner: f.store.clone(),
+                fail_writes: AtomicBool::new(false),
+                fail_list: AtomicBool::new(false),
+                fail_write_id: Default::default(),
+                registry_reads_left: std::sync::Mutex::new(Some(reads)),
+            });
+            let mut start = event("start", "ses-c", &f.root());
+            start["replaces"] = json!("ses-a");
+            let ev = SessionEvent::from_json(&start);
+            let reply = handle_session_event_at(ev, flaky, "admin", NOW + 2).await;
+            let named = session_evidenced_in_root(f.repo.path(), NS, "ses-c");
+            assert_eq!(http_status(&reply) == 200, named, "{reads}: {reply}");
+            refused += usize::from(!named);
+
+            send(&f, start, NOW + 4).await;
+            assert!(session_evidenced_in_root(f.repo.path(), NS, "ses-c"));
+        }
+        assert!(refused >= 2, "only {refused} reads were made to fail");
     }
 
     /// A late replay changes nothing once the claim it moved belongs to a
@@ -4061,6 +4108,7 @@ mod tests {
             fail_writes: AtomicBool::new(false),
             fail_list: AtomicBool::new(false),
             fail_write_id: std::sync::Mutex::new(Some("t-2".to_string())),
+            registry_reads_left: Default::default(),
         });
         let store: Arc<dyn VectorStore> = flaky.clone();
         let end = SessionEvent::from_json(&event("end", "ses-a", &f.root()));
