@@ -44357,13 +44357,25 @@ eurostrata\src\daemon.rs",
                 "{name}"
             );
         }
-        // The other spellings still go through the list of namespaces.
+        // The exact name takes one read. The other spellings still go through the
+        // list of namespaces.
+        store
+            .read_attempts
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+        let reads = Arc::clone(&store.read_attempts);
         let store: Arc<dyn VectorStore> = Arc::new(store);
         for (asked, stored) in [("Probe", "Probe"), ("probe", "Probe"), ("PLAIN", "plain")] {
             assert_eq!(
                 crate::server::resolve_namespace(&store, asked).await,
                 stored
             );
+            let expected = if asked == stored && stored == "Probe" {
+                1
+            } else {
+                2
+            };
+            let taken = reads.swap(0, std::sync::atomic::Ordering::Relaxed);
+            assert_eq!(taken, expected, "{asked}");
         }
     }
 
