@@ -2262,9 +2262,13 @@ export function rootSessionOf(id: string): string {
 /** A lookup's answer: the parent id (null: top-level) and, when the host
  * says, the session's folder. A plain string or null is accepted too. */
 export type SessionParentAnswer =
-  string | null | undefined | { parent: string | null; directory?: string }
+  | string
+  | null
+  | undefined
+  | { parent: string | null; directory?: string }
 let sessionParentLookup:
-  ((sessionId: string) => Promise<SessionParentAnswer>) | null = null
+  | ((sessionId: string) => Promise<SessionParentAnswer>)
+  | null = null
 /** Sessions the host said have no parent (see [isTopLevelSession]). */
 const topLevelSessions = new Set<string>()
 /** Lookups in flight, one per session, shared by overlapping hooks. */
@@ -3299,7 +3303,10 @@ export function parseGuardValidate(text: string): GuardValidateResult {
 // ──────────────────────────────────────────────────────────────────────
 
 export type AdapterState =
-  'uninitialized' | 'ready' | 'degraded' | 'unavailable'
+  | 'uninitialized'
+  | 'ready'
+  | 'degraded'
+  | 'unavailable'
 
 export interface AdapterStatus {
   state: AdapterState
@@ -3688,9 +3695,15 @@ export type WorkingSetNodeKind =
   | 'conceptual_bridge'
   | 'recall_text'
 export type WorkingSetTier =
-  'Immortal' | 'PinnedRoot' | 'YoungGen' | 'EvictedStub'
+  | 'Immortal'
+  | 'PinnedRoot'
+  | 'YoungGen'
+  | 'EvictedStub'
 export type WorkingSetGcAction =
-  'retain_full' | 'promote_to_young_gen' | 'demote_to_stub' | 'retain_stub'
+  | 'retain_full'
+  | 'promote_to_young_gen'
+  | 'demote_to_stub'
+  | 'retain_stub'
 export type WorkingSetCacheTier =
   | 'Tier0SystemPrefix'
   | 'Tier1QuantizedHistory'
@@ -3702,7 +3715,9 @@ export type WorkingSetCacheTierTag =
   | 'tier2_tail_delta'
   | 'evicted_heap_stub'
 export type WorkingSetStrideAction =
-  'retain_raw_message' | 'fold_into_quantized_stub' | 'invalid_message_index'
+  | 'retain_raw_message'
+  | 'fold_into_quantized_stub'
+  | 'invalid_message_index'
 export type WorkingSetEdgeKind =
   | 'GOVERNS'
   | 'DEPENDS_ON'
@@ -6469,7 +6484,8 @@ function wsMessageText(value: unknown): string {
 function wsUserMessage(messages: unknown[], text: string): object {
   for (const message of messages) {
     const ctor = (message as { constructor?: unknown } | null)?.constructor as
-      { user?: unknown } | undefined
+      | { user?: unknown }
+      | undefined
     if (ctor && ctor !== Object && typeof ctor.user === 'function')
       return (ctor.user as (text: string) => object)(text)
   }
@@ -9088,7 +9104,11 @@ function sessionMatches(
  * denial: the Golden Rules are not optional context.
  */
 export type PromptInjectionState =
-  'not_requested' | 'available' | 'missing' | 'malformed' | 'unavailable'
+  | 'not_requested'
+  | 'available'
+  | 'missing'
+  | 'malformed'
+  | 'unavailable'
 
 /**
  * Resolve the active task from the daemon (fail-soft for task identity).
