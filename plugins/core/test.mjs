@@ -2286,6 +2286,8 @@ describe("a subagent launch gets only the launching session's own task", () => {
   const NO_OWN_TASK = /Active Task ID: `unclaimed \(claim a task first\)`/
   const LOST =
     /Active Task ID: `could not be looked up \(call neurostrata_task_list to find it\)`/
+  const RULES_MISSING =
+    '- (Golden Rules not included: call neurostrata_get_snapshot)\n'
   const CONTEXT_MISSING =
     '- (Task context could not be loaded: call neurostrata_get_snapshot and neurostrata_search_memory)'
   const token = (sessionId) =>
@@ -2383,6 +2385,7 @@ describe("a subagent launch gets only the launching session's own task", () => {
         { event, viaOpenCode }
       )
       assert.match(prompt, NO_OWN_TASK)
+      assert.ok(prompt.includes(RULES_MISSING), prompt)
       assert.equal(asked.length, 1, 'no block is requested')
     })
 
@@ -2397,6 +2400,7 @@ describe("a subagent launch gets only the launching session's own task", () => {
       )
       assert.ok(prompt.includes('Active Task ID: `task-mine`'), prompt)
       assert.ok(prompt.includes('### Block of task-mine'), prompt)
+      assert.ok(!prompt.includes('Golden Rules not included'), prompt)
       assert.ok(!prompt.includes('task-other'), prompt)
       for (const args of asked) delete args.namespace
       assert.deepEqual(asked, [
@@ -2542,6 +2546,7 @@ describe("a subagent launch gets only the launching session's own task", () => {
       config: { subagentLookupTimeoutMs: 300 }
     })
     assert.ok(Date.now() - started < 1500, 'the lookup has its own limit')
+    assert.ok(prompt.includes(RULES_MISSING), prompt)
     assert.match(prompt, LOST)
   })
 
@@ -2593,8 +2598,16 @@ describe("a subagent launch gets only the launching session's own task", () => {
     const config = { subagentLookupTimeoutMs: 300 }
     const hung = await launch(() => undefined, { event: event(), config })
     assert.ok(hung.prompt.includes('`could not be looked up`'), hung.prompt)
+    assert.ok(
+      hung.prompt.includes('- (Golden Rules not included)\n'),
+      hung.prompt
+    )
     const none = await launch(listing([]), { event: event() })
     assert.ok(none.prompt.includes('`unclaimed`'), none.prompt)
+    assert.ok(
+      none.prompt.includes('- (Golden Rules not included)\n'),
+      none.prompt
+    )
   })
 
   it('a file lookup that hangs ends at the launch limit too', async () => {
