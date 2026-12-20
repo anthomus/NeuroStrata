@@ -67,6 +67,8 @@ export interface PluginConfig {
   tokenFile: string | null
   strictMode: boolean
   requestTimeoutMs: number
+  /** Total time a subagent launch may wait for its task lookup. */
+  subagentLookupTimeoutMs: number
   intentDetection: { enabled: boolean; injectReminder: boolean }
   /** Resolved project root directory (set in initialize from ctx.location / cwd). */
   projectRoot?: string
@@ -82,6 +84,8 @@ const DEFAULT_CONFIG: PluginConfig = {
   tokenFile: null,
   strictMode: true,
   requestTimeoutMs: 5000,
+  // One task's prompt block can take 10 s on a busy daemon.
+  subagentLookupTimeoutMs: 15000,
   intentDetection: { enabled: true, injectReminder: true }
 }
 
@@ -165,6 +169,9 @@ export function resolveConfig(
     strictMode: asBoolean(input.strictMode) ?? DEFAULT_CONFIG.strictMode,
     requestTimeoutMs:
       asNumber(input.requestTimeoutMs) ?? DEFAULT_CONFIG.requestTimeoutMs,
+    subagentLookupTimeoutMs:
+      asNumber(input.subagentLookupTimeoutMs) ??
+      DEFAULT_CONFIG.subagentLookupTimeoutMs,
     intentDetection: {
       enabled:
         asBoolean(intent.enabled) ?? DEFAULT_CONFIG.intentDetection.enabled,
@@ -2975,11 +2982,23 @@ export class NeuroStrataMCPClient {
     return advisory
   }
 
-  async callTool(name: string, args: unknown): Promise<string> {
+  /** `deadline` (epoch ms) replaces the client's own request limit; reports
+   *  waiting to go out first count against it. */
+  async callTool(
+    name: string,
+    args: unknown,
+    deadline?: number
+  ): Promise<string> {
     if (this.pendingRoot !== null)
-      await this.flushSessionEvents(this.pendingRoot)
+      await this.flushSessionEvents(
+        this.pendingRoot,
+        deadline && Math.min(deadline, Date.now() + SESSION_EVENT_TIMEOUT_MS)
+      )
+    const left = deadline && deadline - Date.now()
+    if (left !== undefined && left <= 0)
+      throw new Error(`${name} was not sent: its time limit has passed`)
     const id = ++this.requestId
-    const response = await this.post(buildToolCallRequest(id, name, args))
+    const response = await this.post(buildToolCallRequest(id, name, args), left)
     // Compute the tool text once: it is the same payload the error path
     // throws on, and the daemon's advisory marker lives on the error
     // channel, so only that channel is scanned (never normal tool output).
@@ -3018,11 +3037,19 @@ export class NeuroStrataMCPClient {
    * gives `{ok: false, status: 0}` within SESSION_EVENT_TIMEOUT_MS, and an
    * older daemon without the route gives `{ok: false, status: 404}`.
    */
-  async postSessionEvent(body: SessionEventBody): Promise<SessionEventResult> {
+  async postSessionEvent(
+    body: SessionEventBody,
+    deadline = Infinity
+  ): Promise<SessionEventResult> {
+    const left = deadline - Date.now()
+    if (left <= 0) return { ok: false, status: 0 }
     // Any report counts: which ones start a new epoch is the daemon's rule.
     this.reportsInFlight++
     try {
-      return await this.postSessionEventOnce(body)
+      return await this.postSessionEventOnce(
+        body,
+        Math.min(left, SESSION_EVENT_TIMEOUT_MS)
+      )
     } finally {
       this.reportsInFlight--
     }
@@ -3062,10 +3089,11 @@ export class NeuroStrataMCPClient {
   }
 
   private async postSessionEventOnce(
-    body: SessionEventBody
+    body: SessionEventBody,
+    timeoutMs: number
   ): Promise<SessionEventResult> {
     const controller = new AbortController()
-    const timer = setTimeout(() => controller.abort(), SESSION_EVENT_TIMEOUT_MS)
+    const timer = setTimeout(() => controller.abort(), timeoutMs)
     try {
       const response = await fetch(sessionEventEndpoint(this.endpoint), {
         method: 'POST',
@@ -3144,9 +3172,13 @@ export class NeuroStrataMCPClient {
    * from the file once the daemon answers it. Returns false when the daemon
    * is away; that report and the later ones stay. Two runners may send the
    * same report: the daemon applies a replay as a no-op (an end finds the
-   * claim already ended, a start finds it already moved).
+   * claim already ended, a start finds it already moved). `deadline` (epoch
+   * ms) bounds them all together; without it each has its own timeout.
    */
-  async flushSessionEvents(projectRoot: string): Promise<boolean> {
+  async flushSessionEvents(
+    projectRoot: string,
+    deadline?: number
+  ): Promise<boolean> {
     const now = Date.now()
     const pending = readPendingSessionEvents(projectRoot, now)
     this.pendingRoot = null
@@ -3158,7 +3190,7 @@ export class NeuroStrataMCPClient {
     for (const e of pending) {
       const legacyNoToken = !this.token && !e.auth
       if (!legacyNoToken && e.auth !== binding) continue
-      const result = await this.postSessionEvent(pendingBody(e))
+      const result = await this.postSessionEvent(pendingBody(e), deadline)
       if (!result.ok && sessionEventRetriable(result.status)) {
         this.pendingRoot = projectRoot
         return false
@@ -5292,6 +5324,7 @@ export const MUTATING_TOOLS = new Set([...MUTATING_FILE_TOOLS, ...SHELL_TOOLS])
 
 export const SUBAGENT_TOOLS = new Set([
   'subagent',
+  'Agent',
   'Task',
   'task',
   'dispatch_agent',
@@ -8466,16 +8499,21 @@ function memoriesForFileText(
   namespace: string,
   path: string,
   maxChars = PREFETCH_MAX_CHARS,
-  projectRoot?: string
+  projectRoot?: string,
+  deadline?: number
 ): Promise<string> {
   if (!mcpClient) return Promise.reject(new Error('no MCP client'))
-  return mcpClient.callTool('neurostrata_memories_for_file', {
-    namespace,
-    path,
-    limit: 5,
-    max_chars: maxChars,
-    ...(projectRoot ? { project_root: projectRoot } : {})
-  })
+  return mcpClient.callTool(
+    'neurostrata_memories_for_file',
+    {
+      namespace,
+      path,
+      limit: 5,
+      max_chars: maxChars,
+      ...(projectRoot ? { project_root: projectRoot } : {})
+    },
+    deadline
+  )
 }
 
 /** Whether OpenCode's event stream reports this plugin's session
@@ -9545,14 +9583,22 @@ export async function restorePrefetchDelivery(
 async function recallMemoriesForSubagentFile(
   namespace: string,
   filePath: string,
-  seenInPrompt: Set<string>
+  seenInPrompt: Set<string>,
+  deadline: number
 ): Promise<string[]> {
   const normalized = filePath.trim()
   if (normalized === '') return []
   if (!mcpClient) return []
   let entries: RawFileRecallEntry[]
   try {
-    const text = await memoriesForFileText(namespace, normalized)
+    const text = await memoriesForFileText(
+      namespace,
+      normalized,
+      PREFETCH_MAX_CHARS,
+      undefined,
+      // Never longer than an ordinary request.
+      Math.min(deadline, Date.now() + config.requestTimeoutMs)
+    )
     try {
       recordLocalSessionQuery(
         namespace,
@@ -9812,6 +9858,44 @@ function sessionMatches(
   return false
 }
 
+/** The rows of a neurostrata_task_list reply; null when it is not a listing. */
+function taskListRows(text: string): unknown[] | null {
+  try {
+    const body = asRecord(JSON.parse(text))
+    if (Array.isArray(body.tasks)) return body.tasks
+    return Array.isArray(body.items) ? body.items : null
+  } catch {
+    return null
+  }
+}
+
+/** The lowest [taskRank] of a task the session itself holds. */
+const OWN_TASK_RANK = 3
+
+/**
+ * Strict specificity: an explicit preference wins, then the current
+ * session+worktree, then session, then worktree, then any in_progress.
+ * A task owned by another session must never hijack this session.
+ */
+function taskRank(
+  rec: Record<string, unknown>,
+  preferredTaskId: string | null | undefined,
+  sessionId: string | null,
+  projectRoot: string
+): number {
+  if (preferredTaskId && asString(rec.id) === preferredTaskId) return 5
+  const claim = asRecord(rec.claim)
+  const sameWorktree =
+    (asString(rec.worktree) ?? asString(claim.worktree)) === projectRoot
+  const sameSession = sessionMatches(
+    asString(rec.session_id) ?? asString(claim.session_id) ?? null,
+    asString(rec.session_token) ?? asString(claim.session_token) ?? null,
+    sessionId
+  )
+  if (sameSession) return sameWorktree ? 4 : OWN_TASK_RANK
+  return sameWorktree ? 2 : 1
+}
+
 /**
  * How the requested prompt block fared. `not_requested` is the lean listing
  * (`include_prompt_injection: false`); every other value answers a caller that
@@ -9870,22 +9954,7 @@ export async function resolveActiveTaskFromDaemon(
       // The daemon builds the block only when asked.
       include_prompt_injection: requiresBlock
     })
-    let body: Record<string, unknown>
-    try {
-      body = asRecord(JSON.parse(text))
-    } catch {
-      return {
-        taskId: activeTaskId,
-        sessionId: activeSessionId,
-        promptInjection: null,
-        promptInjectionState: requiresBlock ? 'malformed' : 'not_requested'
-      }
-    }
-    const tasks = Array.isArray(body.tasks)
-      ? body.tasks
-      : Array.isArray(body.items)
-        ? body.items
-        : null
+    const tasks = taskListRows(text)
     if (tasks === null) {
       return {
         taskId: activeTaskId,
@@ -9907,32 +9976,7 @@ export async function resolveActiveTaskFromDaemon(
       }
       if (asString(rec.status) !== 'in_progress') continue
       if (!firstInProgress) firstInProgress = rec
-      const claim = asRecord(rec.claim)
-      const recSession =
-        asString(rec.session_id) ?? asString(claim.session_id) ?? null
-      const recSessionToken =
-        asString(rec.session_token) ?? asString(claim.session_token) ?? null
-      const recWorktree =
-        asString(rec.worktree) ?? asString(claim.worktree) ?? null
-      const sameSession = sessionMatches(
-        recSession,
-        recSessionToken,
-        activeSessionId
-      )
-      // Strict specificity: an explicit preference wins, then the current
-      // session+worktree, then session, then worktree, then any in_progress.
-      // A task owned by another session must never hijack this session.
-      let rank = 1
-      if (preferredTaskId && recId === preferredTaskId) rank = 5
-      else if (
-        activeSessionId &&
-        sameSession &&
-        recWorktree &&
-        recWorktree === projectRoot
-      )
-        rank = 4
-      else if (activeSessionId && sameSession) rank = 3
-      else if (recWorktree && recWorktree === projectRoot) rank = 2
+      const rank = taskRank(rec, preferredTaskId, activeSessionId, projectRoot)
       if (rank > targetRank) {
         target = rec
         targetRank = rank
@@ -9958,6 +10002,7 @@ export async function resolveActiveTaskFromDaemon(
       if (taskId) {
         if (!preferredTaskId || taskId === preferredTaskId) {
           activeTaskId = taskId
+          activeTaskGuessed = targetRank < OWN_TASK_RANK
           // Never store an opaque token as the active session id; keep the real
           // session id for MCP calls. Adopt a raw id only when present
           // (non-redacted); preferredTaskId may intentionally switch sessions.
@@ -10021,18 +10066,22 @@ export async function resolveActiveTaskFromDaemon(
 async function collectSubagentExtraContext(
   prompt: string,
   namespace: string,
-  injection: string | null
+  injection: string | null,
+  deadline = Infinity
 ): Promise<string> {
   const extraLines: string[] = []
   if (injection) extraLines.push(injection)
   const files = extractRepoFilePaths(prompt).slice(0, 5)
   const seenInPrompt = new Set<string>()
   for (const fp of files) {
+    // A daemon that did not answer in time is not asked again per file.
+    if (Date.now() >= deadline) break
     try {
       const snippets = await recallMemoriesForSubagentFile(
         namespace,
         fp,
-        seenInPrompt
+        seenInPrompt,
+        deadline
       )
       extraLines.push(...snippets)
     } catch {
@@ -10090,47 +10139,102 @@ export async function enrichAndInjectSubagentPrompt(
   )
 }
 
-/**
- * Strict counterpart of the fail-soft resolution: a caller about to launch a
- * subagent gets either the daemon-built Golden Rules block or a reason to
- * deny. It never falls back to the generic header.
- */
+const DAEMON_BUSY_RETRY_MS = 300
+
+/** A task listing, asked again while the daemon says its database is busy. */
+async function taskListUntil(
+  args: Record<string, unknown>,
+  deadline: number
+): Promise<Record<string, unknown>[]> {
+  for (;;) {
+    const text = await mcpClient
+      ?.callTool('neurostrata_task_list', args, deadline)
+      .catch((err) => `ERROR: ${String(err)}`)
+    const rows = taskListRows(text ?? '')
+    if (rows) return rows.map(asRecord)
+    if (
+      !text?.includes('database is busy') ||
+      Date.now() + DAEMON_BUSY_RETRY_MS >= deadline
+    )
+      throw new Error(
+        !text || text.startsWith('ERROR')
+          ? 'neurostrata_task_list was unavailable'
+          : 'neurostrata_task_list returned a malformed response'
+      )
+    await new Promise((done) => setTimeout(done, DAEMON_BUSY_RETRY_MS))
+  }
+}
+
 export type SubagentPromptInjectionResult =
-  | { ok: true; taskId: string | null; injection: string }
+  | { ok: true; taskId: string; injection: string }
   | { ok: false; reason: string }
 
+/**
+ * The prompt block of the task a subagent launch belongs to, or a reason to
+ * deny the launch. With a session id it is a task that session holds, never
+ * another session's: of several, the one the session file names, else
+ * `knownTaskId`. Without one, `knownTaskId` while it is in progress. The rows
+ * are listed without blocks first, then the one block is asked for: the daemon
+ * runs a search per block. `deadline` (epoch ms) bounds both calls.
+ */
 export async function resolveSubagentPromptInjection(
   namespace: string,
-  preferredTaskId?: string | null
+  knownTaskId?: string | null,
+  sessionId?: string | null,
+  deadline = Date.now() + config.subagentLookupTimeoutMs
 ): Promise<SubagentPromptInjectionResult> {
-  const resolved = await resolveActiveTaskFromDaemon(
-    namespace,
-    preferredTaskId ?? null,
-    true
-  )
-  if (resolved.promptInjection && resolved.promptInjection.trim()) {
-    return {
-      ok: true,
-      taskId: resolved.taskId,
-      injection: resolved.promptInjection
+  const listing = { namespace, status: 'in_progress' }
+  const session = sessionId ? callerSession(sessionId).sessionId : null
+  const projectRoot = effectiveProjectRoot(config)
+  const current = session
+    ? (readActiveTaskId(projectRoot, session) ?? knownTaskId)
+    : null
+  /** 0 for a task this session does not hold in progress. */
+  const ownRank = (rec: Record<string, unknown>) =>
+    asString(rec.status) === 'in_progress' &&
+    taskRank(rec, null, session, projectRoot) >= OWN_TASK_RANK
+      ? taskRank(rec, current, session, projectRoot)
+      : 0
+  let taskId = session ? null : (knownTaskId ?? null)
+  try {
+    if (session) {
+      let best = 0
+      for (const rec of await taskListUntil(
+        { ...listing, include_prompt_injection: false },
+        deadline
+      )) {
+        const rank = ownRank(rec)
+        if (rank <= best) continue
+        best = rank
+        taskId = asString(rec.id) ?? null
+      }
     }
-  }
-  const task = resolved.taskId ? ` for task \`${resolved.taskId}\`` : ''
-  if (resolved.promptInjectionState === 'malformed') {
+    if (taskId) {
+      const rows = await taskListUntil(
+        { ...listing, query: taskId, include_prompt_injection: true },
+        deadline
+      )
+      // The filter also finds tasks that only mention the id.
+      const own = rows.find((rec) => asString(rec.id) === taskId)
+      // The holder can change between the two requests.
+      if (!own || (session && !ownRank(own))) taskId = null
+      else {
+        const injection = asString(own.subagent_prompt_injection)
+        if (injection?.trim()) return { ok: true, taskId, injection }
+      }
+    }
+  } catch (err) {
+    const task = taskId ? ` for task \`${taskId}\`` : ''
     return {
       ok: false,
-      reason: `neurostrata_task_list returned a malformed response${task}; refusing to launch a subagent without the Golden Rules`
-    }
-  }
-  if (resolved.promptInjectionState === 'unavailable') {
-    return {
-      ok: false,
-      reason: `neurostrata_task_list was unavailable${task}; refusing to launch a subagent without the Golden Rules`
+      reason: `${(err as Error).message}${task}; refusing to launch a subagent without the Golden Rules`
     }
   }
   return {
     ok: false,
-    reason: `no subagent prompt injection (Golden Rules) is available${task}; refresh the task context before launching a subagent`
+    reason: taskId
+      ? `no subagent prompt injection (Golden Rules) is available for task \`${taskId}\`; refresh the task context before launching a subagent`
+      : 'no subagent prompt injection (Golden Rules) is available: this session holds no task in progress; claim one before launching a subagent'
   }
 }
 
@@ -10175,7 +10279,8 @@ function collectSubagentPromptTargets(
 export async function guardSubagentPromptInjection(
   targets: Record<string, unknown>[],
   namespace: string,
-  taskId?: string | null
+  taskId?: string | null,
+  sessionId?: string | null
 ): Promise<{ ok: boolean; reason?: string }> {
   const promptTargets = targets.filter(
     (target) => typeof target.prompt === 'string'
@@ -10192,7 +10297,13 @@ export async function guardSubagentPromptInjection(
   )
   // Validate the Golden Rules on every launch, even when every prompt is
   // already marked: a spoofed or carried-over marker must not skip the daemon.
-  const resolved = await resolveSubagentPromptInjection(namespace, taskId)
+  const deadline = Date.now() + config.subagentLookupTimeoutMs
+  const resolved = await resolveSubagentPromptInjection(
+    namespace,
+    taskId,
+    sessionId,
+    deadline
+  )
   if (!resolved.ok) return resolved
   // A marker alone proves nothing: the current block itself must be in the
   // prompt. A marker-only prompt (stale, carried over, or spoofed) denies
@@ -10218,7 +10329,8 @@ export async function guardSubagentPromptInjection(
       await collectSubagentExtraContext(
         target.prompt as string,
         namespace,
-        resolved.injection
+        resolved.injection,
+        deadline
       ),
       {
         agentId: resolveSubagentAgentId(target),
@@ -10312,11 +10424,14 @@ function trackNativeTaskToolCall(
       if (activeTaskId) cachedTaskInjection.delete(activeTaskId)
     }
     activeTaskId = taskId
+    activeTaskGuessed = false
   }
 }
 
 export let activeSessionId: string | null = null
 export let activeTaskId: string | null = null
+/** activeTaskId came from a listing and is not known to be this session's. */
+let activeTaskGuessed = false
 export let mutationsSinceNote = 0
 
 /**
@@ -11679,6 +11794,7 @@ const executeBeforeHandler = async (input: any): Promise<any> => {
     if (inspection.id) {
       cachedTaskInjection.delete(inspection.id)
       activeTaskId = inspection.id
+      activeTaskGuessed = false
     }
     if (inspection.sessionId) activeSessionId = inspection.sessionId
     if (inspection.taskClaimed && !inspection.id) {
@@ -11740,10 +11856,15 @@ const executeBeforeHandler = async (input: any): Promise<any> => {
 
   // Enhancement 2 & 3: subagent tool prompt enrichment, fail closed.
   if (isSubagentTool(toolName)) {
+    // A child session the event stream missed must not pass for a root.
+    const root = effectiveProjectRoot(config)
+    if (hostSessionId && sessionParentLookupNeeded(hostSessionId, root))
+      await resolveSessionParent(hostSessionId, root)
     const injection = await guardSubagentPromptInjection(
       collectSubagentPromptTargets(input),
       config.namespace,
-      activeTaskId
+      activeTaskGuessed ? null : activeTaskId,
+      hostSessionId
     )
     if (!injection.ok) {
       throw new Error(`Subagent launch blocked: ${injection.reason}`)
@@ -12125,7 +12246,7 @@ export async function handleHookEvent(
       toolNameRaw,
       toolInput,
       eventSessionId,
-      asString(event.agent_id)
+      touchSession.agentId
     )
     // Track native task mutation tools (claim/update/complete) for state bookkeeping.
     trackNativeTaskToolCall(
@@ -12144,6 +12265,7 @@ export async function handleHookEvent(
       if (inspection.id) {
         cachedTaskInjection.delete(inspection.id)
         activeTaskId = inspection.id
+        activeTaskGuessed = false
       }
       if (inspection.sessionId) activeSessionId = inspection.sessionId
       if (inspection.taskClaimed && !inspection.id) {
@@ -12181,7 +12303,8 @@ export async function handleHookEvent(
       const injection = await guardSubagentPromptInjection(
         collectSubagentPromptTargets(toolInput),
         config.namespace,
-        activeTaskId
+        activeTaskGuessed ? null : activeTaskId,
+        eventSessionId
       )
       if (!injection.ok) {
         return {

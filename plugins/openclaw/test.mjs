@@ -142,6 +142,7 @@ describe('subagent launch fails closed', () => {
         const target = { prompt: 'do the work' }
         const out = await mod.default.handleHookEvent({
           hook_event_name: 'PreToolUse',
+          session_id: 'ses-oc1',
           tool_name: 'Task',
           tool_input: target
         })
@@ -189,6 +190,7 @@ async function runSubagentHook({
     const target = { prompt: 'do the work' }
     const out = await mod.default.handleHookEvent({
       hook_event_name: 'PreToolUse',
+      session_id: 'ses-oc1',
       tool_name: toolName,
       tool_input: target
     })

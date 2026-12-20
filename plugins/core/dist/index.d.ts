@@ -25,6 +25,8 @@ export interface PluginConfig {
     tokenFile: string | null;
     strictMode: boolean;
     requestTimeoutMs: number;
+    /** Total time a subagent launch may wait for its task lookup. */
+    subagentLookupTimeoutMs: number;
     intentDetection: {
         enabled: boolean;
         injectReminder: boolean;
@@ -390,13 +392,15 @@ export declare class NeuroStrataMCPClient {
     });
     /** Drain the advisory captured by the last errored callTool, if any. */
     flushPendingAdvisory(): string | null;
-    callTool(name: string, args: unknown): Promise<string>;
+    /** `deadline` (epoch ms) replaces the client's own request limit; reports
+     *  waiting to go out first count against it. */
+    callTool(name: string, args: unknown, deadline?: number): Promise<string>;
     /**
      * POSTs one lifecycle report. Never throws: a daemon that is down or hung
      * gives `{ok: false, status: 0}` within SESSION_EVENT_TIMEOUT_MS, and an
      * older daemon without the route gives `{ok: false, status: 404}`.
      */
-    postSessionEvent(body: SessionEventBody): Promise<SessionEventResult>;
+    postSessionEvent(body: SessionEventBody, deadline?: number): Promise<SessionEventResult>;
     /**
      * Whether the daemon may not know yet that the context was emptied: a
      * report is still queued after a retry, or one is in flight. A file
@@ -425,9 +429,10 @@ export declare class NeuroStrataMCPClient {
      * from the file once the daemon answers it. Returns false when the daemon
      * is away; that report and the later ones stay. Two runners may send the
      * same report: the daemon applies a replay as a no-op (an end finds the
-     * claim already ended, a start finds it already moved).
+     * claim already ended, a start finds it already moved). `deadline` (epoch
+     * ms) bounds them all together; without it each has its own timeout.
      */
-    flushSessionEvents(projectRoot: string): Promise<boolean>;
+    flushSessionEvents(projectRoot: string, deadline?: number): Promise<boolean>;
     /** Bind the folder whose pending reports go out before the next call. */
     watchPendingSessionEvents(projectRoot: string): void;
     listToolNames(timeoutMs?: number): Promise<string[]>;
@@ -1150,27 +1155,30 @@ export declare function resolveActiveTaskFromDaemon(namespace: string, preferred
  * target prompt. Idempotent.
  */
 export declare function enrichAndInjectSubagentPrompt(target: Record<string, unknown>, namespace: string, taskId?: string | null): Promise<boolean>;
-/**
- * Strict counterpart of the fail-soft resolution: a caller about to launch a
- * subagent gets either the daemon-built Golden Rules block or a reason to
- * deny. It never falls back to the generic header.
- */
 export type SubagentPromptInjectionResult = {
     ok: true;
-    taskId: string | null;
+    taskId: string;
     injection: string;
 } | {
     ok: false;
     reason: string;
 };
-export declare function resolveSubagentPromptInjection(namespace: string, preferredTaskId?: string | null): Promise<SubagentPromptInjectionResult>;
+/**
+ * The prompt block of the task a subagent launch belongs to, or a reason to
+ * deny the launch. With a session id it is a task that session holds, never
+ * another session's: of several, the one the session file names, else
+ * `knownTaskId`. Without one, `knownTaskId` while it is in progress. The rows
+ * are listed without blocks first, then the one block is asked for: the daemon
+ * runs a search per block. `deadline` (epoch ms) bounds both calls.
+ */
+export declare function resolveSubagentPromptInjection(namespace: string, knownTaskId?: string | null, sessionId?: string | null, deadline?: number): Promise<SubagentPromptInjectionResult>;
 /**
  * Inject the Golden Rules into every prompt target or refuse the launch. Used
  * by every subagent launch path (core hooks and the harness shims), so a
  * daemon error, a malformed listing or a missing block can never degrade into
  * "allow with the generic header".
  */
-export declare function guardSubagentPromptInjection(targets: Record<string, unknown>[], namespace: string, taskId?: string | null): Promise<{
+export declare function guardSubagentPromptInjection(targets: Record<string, unknown>[], namespace: string, taskId?: string | null, sessionId?: string | null): Promise<{
     ok: boolean;
     reason?: string;
 }>;

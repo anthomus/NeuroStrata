@@ -463,7 +463,8 @@ function createOpenClawShim() {
       const injection = await guardSubagentPromptInjection(
         targets,
         config.namespace,
-        activeTaskId
+        activeTaskId,
+        asString(event.session_id) ?? activeSessionId
       )
       if (!injection.ok) {
         return {

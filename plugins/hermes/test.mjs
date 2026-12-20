@@ -616,6 +616,7 @@ test('subagent hook denies on task_list error and allows with the daemon block',
       const target = { prompt: 'do the work' }
       const out = await mod.default.handleHookEvent({
         hook_event_name: 'PreToolUse',
+        session_id: 'ses-h1',
         tool_name: 'Task',
         tool_input: target
       })
@@ -700,7 +701,11 @@ test('spawn_agent allows with the daemon block', async () => {
       logger: { info() {}, warn() {}, error() {} }
     })
     const target = { prompt: 'do the work' }
-    await hooks.beforeToolCall({ tool: 'spawn_agent', input: target })
+    await hooks.beforeToolCall({
+      tool: 'spawn_agent',
+      session_id: 'ses-h1',
+      input: target
+    })
     assert.ok(target.prompt.includes('### Hermes daemon injection'))
   } finally {
     mod.resetState()
