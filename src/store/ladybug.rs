@@ -430,11 +430,23 @@ fn exact_name_candidates(
         }
     }
     let mut rows = rows_by_id(conn, None, ids.iter().map(String::as_str))?;
-    Ok(ids
-        .into_iter()
-        .filter_map(|id| rows.remove(&id).map(|payload| (id, payload)))
-        .collect())
+    #[cfg(test)]
+    if targets.iter().any(|t| t == EXACT_NAME_READ_FAILS) {
+        rows.clear();
+    }
+    ids.into_iter()
+        .map(|id| match rows.remove(&id) {
+            Some(payload) => Ok((id, payload)),
+            None => Err(anyhow::anyhow!(
+                "the row '{id}' matched, but no row has that id"
+            )),
+        })
+        .collect()
 }
+
+/// Tests only: a search for this name loses the rows its exact-name scan found.
+#[cfg(test)]
+const EXACT_NAME_READ_FAILS: &str = "exact name whose read fails";
 
 #[cfg(test)]
 tokio::task_local! {
@@ -55668,20 +55680,49 @@ eurostrata\src\daemon.rs",
             assert_eq!((linked, hits), ((count, 2), (count, 2)));
         }
 
-        /// A failure is reported, never an empty or a shorter list.
+        /// Part of the exact names must not pass for all: the search goes on
+        /// with none of them.
         #[tokio::test]
-        async fn a_failed_exact_name_read_is_an_error() {
-            let (_dir, store) = searchable_store().await;
-            let found = store
+        async fn a_search_goes_on_when_its_exact_name_step_fails() {
+            let (_dir, store) = store_with_a_linked_row().await;
+            let row = search_row("rule", EXACT_NAME_READ_FAILS, json!({}));
+            store
+                .upsert("probe", "named", vec![0.0, 0.0, 1.0, 0.0], row)
+                .await
+                .unwrap();
+            let failed = store
                 .with_conn(|conn| {
-                    Ok(
-                        exact_name_candidates(conn, "m.no_such_column = 1", &["x".to_string()])
-                            .is_err(),
-                    )
+                    let names = |condition: &str, name: &str| {
+                        exact_name_candidates(conn, condition, &[name.to_string()])
+                    };
+                    let in_probe = "m.namespace = 'probe'";
+                    assert_eq!(names(in_probe, "seed")?.len(), 1);
+                    Ok((
+                        names("m.no_such_column = 1", "seed").is_err(),
+                        names(in_probe, EXACT_NAME_READ_FAILS).is_err(),
+                    ))
                 })
                 .await
                 .unwrap();
-            assert!(found);
+            assert_eq!(failed, (true, true));
+            for (name, exact_hits) in [("seed", vec!["seed"]), (EXACT_NAME_READ_FAILS, vec![])] {
+                let mut request = probe_search(5);
+                request.query_text = Some(name.to_string());
+                let found = search_inner(&store, request).await.unwrap();
+                assert!(found_ids(&found.results).contains(&"seed"), "{name}");
+                let by_name: Vec<&str> = found
+                    .results
+                    .iter()
+                    .filter(|r| {
+                        r.evidence
+                            .iter()
+                            .flatten()
+                            .any(|e| e.derivation.iter().any(|d| d == "exact-name"))
+                    })
+                    .map(|r| r.id.as_str())
+                    .collect();
+                assert_eq!(by_name, exact_hits, "{name}");
+            }
         }
 
         /// What the pre-pass compared before it read less: every string.
