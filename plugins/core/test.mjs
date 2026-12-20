@@ -10644,7 +10644,8 @@ describe('working-set GC decision and strict state', () => {
       // Asked once, it is known as the parent's subagent, in the file too.
       await learnSessionParent(child.sessionId, root)
       await learnSessionParent(child.sessionId, root)
-      assert.deepEqual(asked, ['child-session'])
+      // The parent is asked about too, in case it is a subagent itself.
+      assert.deepEqual(asked, ['child-session', 'session-ws'])
       assert.equal(isTopLevelSession(child.sessionId), false)
       assert.equal(file().session_parents['child-session'], 'session-ws')
       await persistWorkingSet(child, wsState(child, { turn_seq: 5 }))
@@ -10662,7 +10663,7 @@ describe('working-set GC decision and strict state', () => {
       assert.equal(file().working_set.session_id, 'resumed')
       assert.equal(file().working_set.turn_seq, 3)
 
-      // A lookup that fails leaves the record alone and is asked again later.
+      // A lookup that fails leaves the record alone; it is not repeated at once.
       const before = readFileSync(path, 'utf8')
       const broken = wsScope(root, { sessionId: 'broken' })
       await learnSessionParent(broken.sessionId, root)
@@ -10671,7 +10672,7 @@ describe('working-set GC decision and strict state', () => {
       await recordReadOutput(broken, 'read text', 'read', 'src/a.ts', [])
       assert.equal(readFileSync(path, 'utf8'), before)
       await learnSessionParent(broken.sessionId, root)
-      assert.equal(asked.filter((id) => id === 'broken').length, 2)
+      assert.equal(asked.filter((id) => id === 'broken').length, 1)
     } finally {
       setSessionParentLookup(null)
       resetClientForTesting()
@@ -10724,7 +10725,10 @@ describe('working-set GC decision and strict state', () => {
       {},
       { error: 'x' },
       { data: { id: 'ses-a' } },
-      { id: 'other' }
+      { id: 'other' },
+      { id: 'ses-a', parentID: 42 },
+      { id: 'ses-a', parentID: '  ' },
+      { id: 'ses-a', parentID: 'ses-a' }
     ]) {
       await assert.rejects(lookupWith(reply)('ses-a'), JSON.stringify(reply))
     }
@@ -10816,6 +10820,86 @@ describe('working-set GC decision and strict state', () => {
       setSessionParentLookup(null)
       resetClientForTesting()
       rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('OpenCode lookup: initialize wires session.get into the prompt and tool hooks, nested parents included', async () => {
+    const root = canonicalTempDir('ns-core-ws-ask-parent-init-')
+    const hooks = {}
+    const tools = {}
+    const asked = []
+    const sessions = {
+      child: { id: 'child', parentID: 'middle' },
+      middle: { id: 'middle', parentID: 'session-ws' },
+      'session-ws': { id: 'session-ws' },
+      resumed: { id: 'resumed' }
+    }
+    try {
+      const scope = wsScope(root)
+      const path = wsParent(root, wsState(scope))
+      await initialize({
+        directory: root,
+        session: {
+          hook: (name, cb) => {
+            hooks[name] = cb
+          },
+          get: async (arg) => {
+            asked.push(arg.sessionID)
+            return sessions[arg.sessionID]
+          }
+        },
+        tool: {
+          hook: async (name, cb) => {
+            tools[name] = cb
+          }
+        },
+        hooks: {},
+        config: {
+          namespace: 'NeuroStrata',
+          endpoint: 'http://127.0.0.1:1/mcp',
+          requestTimeoutMs: 100,
+          strictMode: false,
+          intentDetection: { enabled: false, injectReminder: false }
+        }
+      })
+      await hooks.prompt({ sessionID: 'child', prompt: 'run echo sub' })
+      assert.deepEqual(asked, ['child', 'middle', 'session-ws'])
+      assert.equal(
+        JSON.parse(readFileSync(path, 'utf8')).working_set.session_id,
+        'session-ws'
+      )
+      assert.equal(isTopLevelSession('child'), false)
+      assert.equal(isTopLevelSession('session-ws'), true)
+      await tools['execute.before']({
+        tool: 'read',
+        sessionID: 'resumed',
+        args: { filePath: join(root, 'a.txt') }
+      }).catch(() => undefined)
+      assert.equal(isTopLevelSession('resumed'), true)
+    } finally {
+      setSessionParentLookup(null)
+      resetClientForTesting()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('OpenCode lookup: a failed lookup is not repeated for a while', async () => {
+    let asked = 0
+    setSessionParentLookup(async () => {
+      asked++
+      throw new Error('hung')
+    })
+    const originalWarn = console.warn
+    console.warn = () => {}
+    try {
+      await learnSessionParent('slow', '/nonexistent')
+      await learnSessionParent('slow', '/nonexistent')
+      assert.equal(asked, 1)
+      assert.equal(isTopLevelSession('slow'), false)
+    } finally {
+      console.warn = originalWarn
+      setSessionParentLookup(null)
+      resetClientForTesting()
     }
   })
 

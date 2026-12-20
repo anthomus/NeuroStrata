@@ -1960,9 +1960,10 @@ export function rootSessionOf(id) {
  * Every harness answers "is this session top-level?" through
  * [isTopLevelSession]; only the source of the answer differs:
  *
- * - Claude Code, Codex and the other hook harnesses: a subagent reuses its
- *   parent's session id and is named by `agent_id`, so the session id a hook
- *   sees is always the top-level session. No lookup is set.
+ * - Claude Code and Codex: a subagent reuses its parent's session id and is
+ *   named by `agent_id`, so the session id a hook sees is the top-level
+ *   session. No lookup is set. GitHub CLI, Hermes and OpenClaw set none
+ *   either; how their subagents appear has not been checked in real runs.
  * - OpenCode: a subagent is a child session with its own id. Its first write
  *   can come before the plugin sees its `session.created`, and a resumed
  *   session sends none, so the plugin asks OpenCode
@@ -1982,6 +1983,10 @@ const sessionLookupsInFlight = new Map();
 const endedSessions = new Set();
 /** Sessions whose failed lookup was already warned about. */
 const warnedSessionLookups = new Set();
+/** After a failed lookup, when the session may be asked about again. */
+const sessionLookupRetryAt = new Map();
+/** How long a failed lookup is not repeated, so a hung host costs one wait. */
+const SESSION_PARENT_RETRY_MS = 30_000;
 /** How long one parent lookup may hold a hook. */
 const SESSION_PARENT_LOOKUP_MS = 1_000;
 /**
@@ -1995,6 +2000,7 @@ export function setSessionParentLookup(lookup) {
     sessionLookupsInFlight.clear();
     endedSessions.clear();
     warnedSessionLookups.clear();
+    sessionLookupRetryAt.clear();
 }
 /**
  * The lookup an in-process host gets from its session API: `get` returns the
@@ -2009,7 +2015,12 @@ export function sessionParentLookupFor(sessionApi) {
             const reply = asRecord(await sessionApi.get({ sessionID: sessionId }));
             if (asString(reply.id) !== sessionId)
                 throw new Error('the host returned no record for this session');
-            return asString(reply.parentID) ?? null;
+            if (reply.parentID === undefined || reply.parentID === null)
+                return null;
+            const parent = asString(reply.parentID);
+            if (!parent || !parent.trim() || parent === sessionId)
+                throw new Error('the host returned an unusable parent id');
+            return parent;
         };
     }
     if (typeof sessionApi?.hook === 'function') {
@@ -2061,6 +2072,8 @@ export async function learnSessionParent(sessionId, folder) {
     const lookup = sessionParentLookup;
     if (lookup === null || !sessionParentUnknown(sessionId))
         return;
+    if ((sessionLookupRetryAt.get(sessionId) ?? 0) > Date.now())
+        return;
     const pending = sessionLookupsInFlight.get(sessionId);
     if (pending)
         return pending;
@@ -2082,6 +2095,10 @@ async function askSessionParent(lookup, sessionId, folder) {
         if (typeof parent === 'string' && parent !== '' && parent !== sessionId) {
             recordSessionParent(sessionId, parent);
             keepSessionParent(folder, sessionId, parent);
+            // A nested subagent's parent may be unknown too (after a restart): ask
+            // about it as well, so rootSessionOf reaches the top-level session.
+            if (sessionParentUnknown(parent))
+                await learnSessionParent(parent, folder);
         }
         else {
             topLevelSessions.add(sessionId);
@@ -2091,6 +2108,7 @@ async function askSessionParent(lookup, sessionId, folder) {
         // Unknown: the session leaves other sessions' entries alone for now, and
         // the next hook asks again. Said once per session, so a host that cannot
         // answer is visible.
+        sessionLookupRetryAt.set(sessionId, Date.now() + SESSION_PARENT_RETRY_MS);
         if (!warnedSessionLookups.has(sessionId)) {
             warnedSessionLookups.add(sessionId);
             console.warn(`[neurostrata] could not look up session ${sessionId} (${String(err?.message ?? err)}); it leaves other sessions' working sets alone until it can`);
@@ -7729,6 +7747,7 @@ export function resetState() {
     sessionLookupsInFlight.clear();
     endedSessions.clear();
     warnedSessionLookups.clear();
+    sessionLookupRetryAt.clear();
     resetAllSessionEpochs();
 }
 export function resetClientForTesting() {
@@ -8012,11 +8031,12 @@ export function resetAllSessionEpochs() {
 export async function sessionContextHandler(event, config) {
     const sessionId = asString(event?.sessionID ?? event?.session_id);
     injectStartHandoffs(event, sessionId);
+    // Asked before the scope is built, so its epoch is read after the wait.
+    if (sessionParentUnknown(sessionId))
+        await learnSessionParent(sessionId, effectiveProjectRoot(config));
     const scope = workingSetHookScope(config, sessionId);
     if (!scope || !event || typeof event !== 'object')
         return;
-    if (sessionParentUnknown(scope.sessionId))
-        await learnSessionParent(scope.sessionId, scope.projectRoot);
     const loaded = wsReadParent(scope);
     if (loaded.status !== 'valid' || !loaded.parent)
         return;
@@ -8110,11 +8130,11 @@ export async function sessionContextHandler(event, config) {
 export async function sessionPromptHandler(event, config) {
     const idle = { changed: false, activatedIds: [] };
     const sessionId = asString(event?.sessionID ?? event?.session_id);
+    if (sessionParentUnknown(sessionId))
+        await learnSessionParent(sessionId, effectiveProjectRoot(config));
     const scope = workingSetHookScope(config, sessionId);
     if (!scope || !event || typeof event !== 'object')
         return idle;
-    if (sessionParentUnknown(scope.sessionId))
-        await learnSessionParent(scope.sessionId, scope.projectRoot);
     try {
         const promptText = wsMessageText(event.prompt ?? event.text ?? event.message ?? event.userPrompt ?? event);
         const cycle = await runWorkingSetPromptCycle({
@@ -8151,11 +8171,11 @@ export async function sessionCompactionHandler(event, config) {
         }, folder)
             .catch(() => undefined);
     }
+    if (sessionParentUnknown(sessionId))
+        await learnSessionParent(sessionId, effectiveProjectRoot(config));
     const scope = workingSetHookScope(config, sessionId);
     if (!scope || wsReadParent(scope).status !== 'valid')
         return;
-    if (sessionParentUnknown(scope.sessionId))
-        await learnSessionParent(scope.sessionId, scope.projectRoot);
     try {
         await runWorkingSetContextCycleInternal(scope, false);
         if (event && typeof event === 'object') {
@@ -8588,10 +8608,10 @@ const executeAfterHandler = async (output, secondArg) => {
                                 ? event.content
                                 : '';
     const sessionId = asString(event?.sessionID ?? event?.session_id ?? meta?.sessionID ?? meta?.session_id);
+    if (sessionParentUnknown(sessionId))
+        await learnSessionParent(sessionId, effectiveProjectRoot(config));
     const epoch = currentSessionEpoch(sessionId);
     const scope = workingSetHookScope(config, sessionId);
-    if (scope && sessionParentUnknown(scope.sessionId))
-        await learnSessionParent(scope.sessionId, scope.projectRoot);
     const resultContent = event?.result?.content;
     // J-22: empty content[] and all-empty text parts are not successful text
     // output — a blank tool result must not be reported as text to the model.
