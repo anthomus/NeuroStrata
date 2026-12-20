@@ -321,14 +321,13 @@ export declare function sessionEventAuthBinding(endpoint: string, token: string 
 /**
  * Keeps a report for a retry in `active_session.json` (#467's lock). Its
  * excerpt is not written: `transcriptPath` is, and the excerpt is read from
- * it again when the report goes out. A report with the same `id` is replaced.
- * Past `max` older ones go. `ending` is recorded in the same write.
+ * it again when the report goes out. Reports are kept in the order things
+ * happened, not in which their requests failed. Past `max` older ones go.
+ * `ending` is recorded in the same write. With `kept`, the id of a report
+ * queued before, the limit is applied and nothing is added: one that is gone
+ * has been delivered by another runner.
  */
-export declare function queuePendingSessionEvent(projectRoot: string, body: SessionEventBody, now?: number, transcriptPath?: string, auth?: string, options?: {
-    max?: number;
-    id?: string;
-    ending?: EndingRecord;
-}): boolean;
+export declare function queuePendingSessionEvent(projectRoot: string, body: SessionEventBody, now?: number, transcriptPath?: string, auth?: string, options?: QueueOptions): boolean;
 export declare class NeuroStrataMCPClient {
     private readonly endpoint;
     private readonly token;
@@ -386,12 +385,16 @@ export declare class NeuroStrataMCPClient {
      * earlier report finds the daemon still away, this one is queued without
      * a second request, so a hook waits for one timeout at most.
      *
-     * An `end` is queued before any request (`queueEnd`); `queued` is its id
-     * when the caller did that already. The other kinds are queued only after a
+     * An `end` is queued before any request (`queueEnd`); `end.queued` is its
+     * id when the caller did that already, and `end.ending` its pairing record
+     * in case that has to be tried again. The other kinds are queued only after a
      * failure: their session goes on, and the daemon epoch a `compact` starts
      * must not start twice.
      */
-    sendSessionEvent(rawBody: SessionEventBody, projectRoot: string, transcriptPath?: string, queued?: string): Promise<SessionEventResult>;
+    sendSessionEvent(rawBody: SessionEventBody, projectRoot: string, transcriptPath?: string, end?: {
+        queued?: string;
+        ending?: EndingRecord;
+    }): Promise<SessionEventResult>;
     /**
      * Sends the reports pending for `projectRoot`, oldest first, removing each
      * from the file once the daemon answers it. Returns false when the daemon
@@ -1155,6 +1158,12 @@ interface EndingSession {
 interface EndingRecord {
     key: string;
     entry: EndingSession;
+}
+interface QueueOptions {
+    max?: number;
+    id?: string;
+    ending?: EndingRecord;
+    kept?: string;
 }
 /**
  * The session a starting one replaces, from harness facts only:

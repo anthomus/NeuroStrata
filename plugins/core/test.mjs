@@ -16618,12 +16618,85 @@ describe('pending lifecycle reports stay until the daemon takes them', () => {
         root
       )
       assert.equal(pendingOf(root).at(-1).id, id, 'still there')
-      await client.sendSessionEvent(end, root, undefined, id)
+      await client.sendSessionEvent(end, root, undefined, { queued: id })
       const left = pendingOf(root)
       assert.ok(left.length <= 10, `${left.length} left`)
       assert.equal(left.at(-1).id, id)
       assert.equal(left.filter((e) => e.id === id).length, 1)
     } finally {
+      d.close()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('a report that fails late keeps a newer end, and revives no delivered one', async () => {
+    const d = await daemon(503)
+    const root = folder()
+    const ids = () => pendingOf(root).map((e) => e.body.session_id)
+    try {
+      const client = new LifecycleClient({
+        endpoint: d.endpoint,
+        token: null,
+        timeoutMs: 5000
+      })
+      const ago = (ms) => new Date(Date.now() - ms).toISOString()
+      const end = { ...report('end', 'ses-b'), occurred_at: ago(0) }
+      const queued = client.queueEnd(end, root)
+      await client.sendSessionEvent(
+        { ...report('compact', 'ses-a'), occurred_at: ago(90000) },
+        root
+      )
+      assert.deepEqual(ids(), ['ses-a', 'ses-b'])
+
+      // Another runner delivers both while this end's request is failing.
+      const path = join(root, '.NeuroStrata', 'active_session.json')
+      const file = JSON.parse(readFileSync(path, 'utf8'))
+      const sending = client.sendSessionEvent(end, root, undefined, { queued })
+      writeFileSync(path, JSON.stringify({ ...file, pending_events: [] }))
+      await sending
+      assert.deepEqual(ids(), [])
+    } finally {
+      d.close()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('a /clear end saved at the second try still brings its pairing', async () => {
+    const d = await daemon(200)
+    const root = folder()
+    const path = join(root, '.NeuroStrata', 'active_session.json')
+    const realRename = fs.renameSync
+    const pairings = []
+    try {
+      await lifecycleInitialize({
+        config: {
+          endpoint: d.endpoint,
+          namespace: 'LifecycleNs',
+          bearerToken: 't'
+        },
+        projectDir: root
+      })
+      let failed = 0
+      fs.renameSync = (from, to) => {
+        if (String(to).endsWith('active_session.json') && failed === 0) {
+          failed++
+          throw Object.assign(new Error('no space'), { code: 'ENOSPC' })
+        }
+        realRename(from, to)
+        if (String(to).endsWith('active_session.json'))
+          pairings.push(JSON.parse(readFileSync(path, 'utf8')).ending_sessions)
+      }
+      syncBuiltinESMExports()
+      await writeSessionHandoff(
+        { hook_event_name: 'SessionEnd', session_id: 'ses-a', reason: 'clear' },
+        { CLAUDE_PID: '4242' }
+      )
+      assert.equal(failed, 1)
+      assert.equal(pairings[0]?.['4242']?.session_id, 'ses-a')
+    } finally {
+      fs.renameSync = realRename
+      syncBuiltinESMExports()
+      lifecycleReset()
       d.close()
       rmSync(root, { recursive: true, force: true })
     }
