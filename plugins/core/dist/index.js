@@ -2075,6 +2075,11 @@ async function askSessionParent(lookup, sessionId, folder) {
             ? answer.directory
             : undefined;
         if (typeof parent === 'string' && parent !== '' && parent !== sessionId) {
+            // sessionId has no known parent, so a chain from `parent` that reaches
+            // it would close a loop, and the nested lookup below would wait on
+            // itself: treat that answer as a failed lookup.
+            if (rootSessionOf(parent) === sessionId)
+                throw new Error(`parent ${parent} leads back to ${sessionId}`);
             recordSessionParent(sessionId, parent);
             // Kept in this folder's file only for a session of this folder, as a
             // located session.created would be.

@@ -10963,6 +10963,61 @@ describe('working-set GC decision and strict state', () => {
     }
   })
 
+  it('OpenCode lookup: a lookup that never answers gives up after a second, and is asked again after the back-off', async () => {
+    let asked = 0
+    let answer = 'hang'
+    setSessionParentLookup((id) => {
+      asked++
+      return answer === 'hang' ? new Promise(() => {}) : Promise.resolve(null)
+    })
+    const originalWarn = console.warn
+    const originalNow = Date.now
+    console.warn = () => {}
+    try {
+      const started = originalNow()
+      await learnSessionParent('resumed', '/nonexistent')
+      const took = originalNow() - started
+      assert.ok(took >= 900 && took < 3000, `took ${took} ms`)
+      assert.equal(isTopLevelSession('resumed'), false)
+      answer = 'top'
+      await learnSessionParent('resumed', '/nonexistent')
+      assert.equal(asked, 1)
+      Date.now = () => originalNow() + 31_000
+      await learnSessionParent('resumed', '/nonexistent')
+      assert.equal(asked, 2)
+      assert.equal(isTopLevelSession('resumed'), true)
+    } finally {
+      Date.now = originalNow
+      console.warn = originalWarn
+      setSessionParentLookup(null)
+      resetClientForTesting()
+    }
+  })
+
+  it('OpenCode lookup: parent answers that loop back fail the lookup instead of hanging', async () => {
+    setSessionParentLookup(async (id) =>
+      id === 'loop-a' ? 'loop-b' : id === 'loop-b' ? 'loop-a' : undefined
+    )
+    const originalWarn = console.warn
+    console.warn = () => {}
+    try {
+      const done = learnSessionParent('loop-a', '/nonexistent').then(
+        () => 'done'
+      )
+      const outcome = await Promise.race([
+        done,
+        new Promise((r) => setTimeout(() => r('hung'), 2000))
+      ])
+      assert.equal(outcome, 'done')
+      assert.equal(isTopLevelSession('loop-a'), false)
+      assert.equal(isTopLevelSession('loop-b'), false)
+    } finally {
+      console.warn = originalWarn
+      setSessionParentLookup(null)
+      resetClientForTesting()
+    }
+  })
+
   it('hook harnesses need no lookup: their session id is always the top-level session', async () => {
     setSessionParentLookup(null)
     assert.equal(isTopLevelSession('any-session'), true)
