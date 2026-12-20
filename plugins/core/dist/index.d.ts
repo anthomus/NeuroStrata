@@ -1088,20 +1088,21 @@ export type SubagentPromptInjectionResult = {
 };
 /**
  * The prompt block of the task a subagent launch belongs to, or a reason to
- * deny the launch. With a session id it is a task that session holds, never
- * another session's: of several, the one the session file names, else
+ * deny the launch. With a session id it is a task that caller holds, never
+ * another session's or another subagent's: a subagent's own claim first, then
+ * the session's own; of several, the one the session file names, else
  * `knownTaskId`. Without one, `knownTaskId` while it is in progress. The rows
  * are listed without blocks first, then the one block is asked for: the daemon
  * runs a search per block. `deadline` (epoch ms) bounds both calls.
  */
-export declare function resolveSubagentPromptInjection(namespace: string, knownTaskId?: string | null, sessionId?: string | null, deadline?: number): Promise<SubagentPromptInjectionResult>;
+export declare function resolveSubagentPromptInjection(namespace: string, knownTaskId?: string | null, sessionId?: string | null, agentId?: string, deadline?: number): Promise<SubagentPromptInjectionResult>;
 /**
  * Inject the Golden Rules into every prompt target or refuse the launch. Used
  * by every subagent launch path (core hooks and the harness shims), so a
  * daemon error, a malformed listing or a missing block can never degrade into
  * "allow with the generic header".
  */
-export declare function guardSubagentPromptInjection(targets: Record<string, unknown>[], namespace: string, taskId?: string | null, sessionId?: string | null): Promise<{
+export declare function guardSubagentPromptInjection(targets: Record<string, unknown>[], namespace: string, taskId?: string | null, sessionId?: string | null, agentId?: string): Promise<{
     ok: boolean;
     reason?: string;
 }>;

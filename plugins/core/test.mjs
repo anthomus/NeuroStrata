@@ -2651,6 +2651,58 @@ describe("a subagent launch gets only the launching session's own task", () => {
     }
   })
 
+  it("an OpenCode child session gets its own claim, not its sibling's", async () => {
+    const taken = { ...row('task-a', 'mine', process.cwd()), agent_id: 'sub-1' }
+    const from = (sessionID) =>
+      launch(listing([taken, row('task-b', 'mine')]), {
+        event: { sessionID },
+        viaOpenCode: true,
+        before: () => {
+          for (const child of ['sub-1', 'sub-2'])
+            recordSessionParent(child, 'mine')
+        }
+      })
+    for (const [session, task] of [
+      ['sub-1', 'task-a'],
+      ['sub-2', 'task-b'],
+      ['mine', 'task-b']
+    ]) {
+      const { prompt } = await from(session)
+      assert.ok(
+        prompt.includes(`### Block of ${task}`),
+        `${session}: ${prompt}`
+      )
+    }
+  })
+
+  it("a subagent's claim is not given to another subagent", async () => {
+    const taken = { ...row('task-a', 'mine', process.cwd()), agent_id: 'sub-1' }
+    const mine = row('task-b', 'mine')
+    const claimed = {
+      before: () =>
+        handleHookEvent({
+          hook_event_name: 'PreToolUse',
+          tool_name: 'neurostrata_task_claim',
+          tool_input: { id: 'task-a', namespace: 'ns' },
+          session_id: 'mine'
+        })
+    }
+    const both = await launch(listing([taken, mine]), claimed)
+    assert.ok(both.prompt.includes('### Block of task-b'), both.prompt)
+
+    const alone = await launch(listing([taken]), claimed)
+    assert.match(alone.blocked, NO_OWN_TASK)
+
+    const nested = await launch(listing([mine, taken]), {
+      event: { session_id: 'mine', agent_id: 'sub-1' }
+    })
+    assert.ok(nested.prompt.includes('### Block of task-a'), nested.prompt)
+    const other = await launch(listing([taken, mine]), {
+      event: { session_id: 'mine', agent_id: 'sub-2' }
+    })
+    assert.ok(other.prompt.includes('### Block of task-b'), other.prompt)
+  })
+
   it('a task whose holder changes between the two requests is dropped', async () => {
     const { blocked, asked } = await launch((args) =>
       listing([row('task-mine', args.query ? 'other' : 'mine')])(args)

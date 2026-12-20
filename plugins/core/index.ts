@@ -9562,8 +9562,9 @@ export type SubagentPromptInjectionResult =
 
 /**
  * The prompt block of the task a subagent launch belongs to, or a reason to
- * deny the launch. With a session id it is a task that session holds, never
- * another session's: of several, the one the session file names, else
+ * deny the launch. With a session id it is a task that caller holds, never
+ * another session's or another subagent's: a subagent's own claim first, then
+ * the session's own; of several, the one the session file names, else
  * `knownTaskId`. Without one, `knownTaskId` while it is in progress. The rows
  * are listed without blocks first, then the one block is asked for: the daemon
  * runs a search per block. `deadline` (epoch ms) bounds both calls.
@@ -9572,20 +9573,24 @@ export async function resolveSubagentPromptInjection(
   namespace: string,
   knownTaskId?: string | null,
   sessionId?: string | null,
+  agentId?: string,
   deadline = Date.now() + config.subagentLookupTimeoutMs
 ): Promise<SubagentPromptInjectionResult> {
   const listing = { namespace, status: 'in_progress' }
-  const session = sessionId ? callerSession(sessionId).sessionId : null
+  const caller = sessionId ? callerSession(sessionId, agentId) : null
+  const session = caller?.sessionId ?? null
   const projectRoot = effectiveProjectRoot(config)
   const current = session
     ? (readActiveTaskId(projectRoot, session) ?? knownTaskId)
     : null
-  /** 0 for a task this session does not hold in progress. */
-  const ownRank = (rec: Record<string, unknown>) =>
-    asString(rec.status) === 'in_progress' &&
-    taskRank(rec, null, session, projectRoot) >= OWN_TASK_RANK
-      ? taskRank(rec, current, session, projectRoot)
-      : 0
+  /** 0 for a task this caller does not hold in progress. */
+  const ownRank = (rec: Record<string, unknown>) => {
+    const holder = asString(rec.agent_id)
+    const held = taskRank(rec, null, session, projectRoot) >= OWN_TASK_RANK
+    if (!held || asString(rec.status) !== 'in_progress') return 0
+    if (holder && holder !== caller?.agentId) return 0
+    return taskRank(rec, current, session, projectRoot) + (holder ? 10 : 0)
+  }
   let taskId = session ? null : (knownTaskId ?? null)
   try {
     if (session) {
@@ -9671,7 +9676,8 @@ export async function guardSubagentPromptInjection(
   targets: Record<string, unknown>[],
   namespace: string,
   taskId?: string | null,
-  sessionId?: string | null
+  sessionId?: string | null,
+  agentId?: string
 ): Promise<{ ok: boolean; reason?: string }> {
   const promptTargets = targets.filter(
     (target) => typeof target.prompt === 'string'
@@ -9693,6 +9699,7 @@ export async function guardSubagentPromptInjection(
     namespace,
     taskId,
     sessionId,
+    agentId,
     deadline
   )
   if (!resolved.ok) return resolved
@@ -11675,7 +11682,8 @@ export async function handleHookEvent(
         collectSubagentPromptTargets(toolInput),
         config.namespace,
         activeTaskGuessed ? null : activeTaskId,
-        eventSessionId
+        eventSessionId,
+        touchSession.agentId
       )
       if (!injection.ok) {
         return {

@@ -7722,24 +7722,31 @@ async function taskListUntil(args, deadline) {
 }
 /**
  * The prompt block of the task a subagent launch belongs to, or a reason to
- * deny the launch. With a session id it is a task that session holds, never
- * another session's: of several, the one the session file names, else
+ * deny the launch. With a session id it is a task that caller holds, never
+ * another session's or another subagent's: a subagent's own claim first, then
+ * the session's own; of several, the one the session file names, else
  * `knownTaskId`. Without one, `knownTaskId` while it is in progress. The rows
  * are listed without blocks first, then the one block is asked for: the daemon
  * runs a search per block. `deadline` (epoch ms) bounds both calls.
  */
-export async function resolveSubagentPromptInjection(namespace, knownTaskId, sessionId, deadline = Date.now() + config.subagentLookupTimeoutMs) {
+export async function resolveSubagentPromptInjection(namespace, knownTaskId, sessionId, agentId, deadline = Date.now() + config.subagentLookupTimeoutMs) {
     const listing = { namespace, status: 'in_progress' };
-    const session = sessionId ? callerSession(sessionId).sessionId : null;
+    const caller = sessionId ? callerSession(sessionId, agentId) : null;
+    const session = caller?.sessionId ?? null;
     const projectRoot = effectiveProjectRoot(config);
     const current = session
         ? (readActiveTaskId(projectRoot, session) ?? knownTaskId)
         : null;
-    /** 0 for a task this session does not hold in progress. */
-    const ownRank = (rec) => asString(rec.status) === 'in_progress' &&
-        taskRank(rec, null, session, projectRoot) >= OWN_TASK_RANK
-        ? taskRank(rec, current, session, projectRoot)
-        : 0;
+    /** 0 for a task this caller does not hold in progress. */
+    const ownRank = (rec) => {
+        const holder = asString(rec.agent_id);
+        const held = taskRank(rec, null, session, projectRoot) >= OWN_TASK_RANK;
+        if (!held || asString(rec.status) !== 'in_progress')
+            return 0;
+        if (holder && holder !== caller?.agentId)
+            return 0;
+        return taskRank(rec, current, session, projectRoot) + (holder ? 10 : 0);
+    };
     let taskId = session ? null : (knownTaskId ?? null);
     try {
         if (session) {
@@ -7813,7 +7820,7 @@ function collectSubagentPromptTargets(value) {
  * daemon error, a malformed listing or a missing block can never degrade into
  * "allow with the generic header".
  */
-export async function guardSubagentPromptInjection(targets, namespace, taskId, sessionId) {
+export async function guardSubagentPromptInjection(targets, namespace, taskId, sessionId, agentId) {
     const promptTargets = targets.filter((target) => typeof target.prompt === 'string');
     if (promptTargets.length === 0) {
         return {
@@ -7825,7 +7832,7 @@ export async function guardSubagentPromptInjection(targets, namespace, taskId, s
     // Validate the Golden Rules on every launch, even when every prompt is
     // already marked: a spoofed or carried-over marker must not skip the daemon.
     const deadline = Date.now() + config.subagentLookupTimeoutMs;
-    const resolved = await resolveSubagentPromptInjection(namespace, taskId, sessionId, deadline);
+    const resolved = await resolveSubagentPromptInjection(namespace, taskId, sessionId, agentId, deadline);
     if (!resolved.ok)
         return resolved;
     // A marker alone proves nothing: the current block itself must be in the
@@ -9481,7 +9488,7 @@ export async function handleHookEvent(event) {
         // error, a malformed listing or a missing block never becomes an allow
         // with the generic header.
         if (isSubagentTool(toolNameRaw)) {
-            const injection = await guardSubagentPromptInjection(collectSubagentPromptTargets(toolInput), config.namespace, activeTaskGuessed ? null : activeTaskId, eventSessionId);
+            const injection = await guardSubagentPromptInjection(collectSubagentPromptTargets(toolInput), config.namespace, activeTaskGuessed ? null : activeTaskId, eventSessionId, touchSession.agentId);
             if (!injection.ok) {
                 return {
                     hookSpecificOutput: {
