@@ -44385,13 +44385,17 @@ eurostrata\src\daemon.rs",
             .unwrap()
             .hold_turn_for_tests()
             .await;
-        let (resolved, ()) =
+        let both = async {
             tokio::join!(crate::server::resolve_namespace(&store, "probe"), async {
                 while reads.load(std::sync::atomic::Ordering::Relaxed) < 2 {
                     tokio::time::sleep(std::time::Duration::from_millis(5)).await;
                 }
                 drop(held);
-            });
+            })
+        };
+        let (resolved, ()) = tokio::time::timeout(std::time::Duration::from_secs(60), both)
+            .await
+            .expect("the list was never asked");
         assert_eq!(resolved, "Probe");
     }
 

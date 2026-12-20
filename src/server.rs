@@ -14771,8 +14771,9 @@ async fn handle_search_memory(
 ///
 /// An existing namespace wins on a case-insensitive match and keeps the
 /// spelling it was stored with; a genuinely new name is left exactly as the
-/// caller wrote it. Listing namespaces costs about two milliseconds, so this
-/// runs on every call rather than being cached and going stale.
+/// caller wrote it. An exact registered name takes one read by key. Any other
+/// name, or a refused read, goes through the list, which is read every time
+/// rather than cached and going stale.
 /// Validate a caller-supplied namespace with the canonical DR-1 rule before
 /// `resolve_namespace` consults the catalog (issue #412). Every server entry
 /// point calls this first; the resolver's case-insensitive result is still
