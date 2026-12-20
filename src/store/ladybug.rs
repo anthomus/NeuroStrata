@@ -379,8 +379,7 @@ fn has_optional_escape(json: &str) -> bool {
 /// target, and it looks for the target in the metadata's text before it parses
 /// any: the text also holds the keys, which are not matches.
 ///
-/// A failed scan finds nothing, with a warning. A failed read of the matches is
-/// an error: part of them must not pass for all.
+/// All of them or an error: part of them must not pass for all.
 fn exact_name_candidates(
     conn: &Connection,
     condition: &str,
@@ -401,22 +400,8 @@ fn exact_name_candidates(
         "MATCH (m:Memory) WHERE {condition} RETURN m.id, m.location, m.metadata, m.content IS NOT NULL AND size(m.content) > {longest}, CASE WHEN size(m.content) <= {longest} THEN m.content ELSE NULL END"
     );
     let mut ids = Vec::new();
-    let scanned = match conn.query(&query) {
-        Ok(rows) => rows,
-        Err(e) => {
-            tracing::warn!("query failed: {e}");
-            return Ok(Vec::new());
-        }
-    };
-    for row in scanned {
-        let row = match row.row_result() {
-            Ok(row) => row,
-            Err(e) => {
-                // Disposition: as for a failed scan (warn, no further rows).
-                tracing::warn!("query failed: {e}");
-                break;
-            }
-        };
+    for row in conn.query(&query)? {
+        let row = row.row_result()?;
         let is_name = |value: &lbug::Value| names.contains(&format!("{value}").to_lowercase());
         let in_metadata = || {
             let text = format!("{}", row[2]);
@@ -776,7 +761,11 @@ async fn search_inner_with_prefilter(
                             "m.namespace = '{safe_ns}' AND (m.memory_type IS NULL OR NOT m.memory_type IN [{excluded_types_str}])"
                         ),
                         &targets,
-                    )?;
+                    )
+                    .unwrap_or_else(|e| {
+                        tracing::warn!("exact-name search failed, going on without it: {e}");
+                        Vec::new()
+                    });
                     for (id, payload) in candidates {
                         if row_filter.excludes(&payload, now) { continue; }
                         let metadata_val = &payload.metadata;
@@ -26371,9 +26360,9 @@ fn add_metadata_fallback_hits(
 /// grew with the *pre-limit* hit count (fan-out feeds the ranking, so the
 /// census cannot be measured after truncation). The census is folded into the
 /// candidate queries now: every hit comes back with the ids of its own fan-out,
-/// the metadata fallback reads its links in one query, and the linked rows are
-/// read by key, so no query is run per batch of hits. The batching survives only in the oracle,
-/// which is the reference the fold is compared against.
+/// the metadata fallback reads its links in one query, and the rows are read by
+/// key, `KEY_READ_BATCH` distinct ids at a time. This batching survives only in
+/// the oracle, which is the reference the fold is compared against.
 ///
 /// 128 is a transport cap, not a semantic limit: it keeps every generated
 /// query far below the engine's statement-length headroom. Hit counts above
@@ -38269,60 +38258,32 @@ eurostrata\src\daemon.rs",
         }
     }
 
-    /// The fallback's census costs the same however many fallback hits there
-    /// are.
+    /// The fallback's census reads all links in one query and the linked rows
+    /// `KEY_READ_BATCH` at a time.
     ///
-    /// The fallback's fan-out used to be read in batches of 128 hit ids, so a
-    /// corpus of 130 fallback hits cost two reads and a corpus of 260 cost
-    /// three: the total work grew with the hit count. The fallback reads its
-    /// links in one query now and their rows `KEY_READ_BATCH` at a time, so both
-    /// corpora cost the same.
+    /// The fallback's fan-out used to be read in batches of 128 hit ids, so the
+    /// total work grew with the hit count.
     #[tokio::test]
-    async fn the_fallback_census_costs_the_same_however_many_fallback_hits_there_are() {
-        let small = retired_test_store().await;
-        fallback_corpus(&small, 130, true).await;
-        let small_hits = small
-            .memories_for_file(crate::traits::MemoriesForFileRequest {
-                namespace: "probe",
-                source: None,
-                path: "src/a.rs",
-                symbol: None,
-                include_ancestors: true,
-                memory_types: &["fact".to_string()],
-                exclude_ids: &[],
-                limit: 20,
-            })
-            .await
-            .expect("graph read succeeds");
-        assert_eq!(small_hits.len(), 20, "the page is bounded by the limit");
-
-        let big = retired_test_store().await;
-        fallback_corpus(&big, 260, true).await;
-        let big_hits = big
-            .memories_for_file(crate::traits::MemoriesForFileRequest {
-                namespace: "probe",
-                source: None,
-                path: "src/a.rs",
-                symbol: None,
-                include_ancestors: true,
-                memory_types: &["fact".to_string()],
-                exclude_ids: &[],
-                limit: 20,
-            })
-            .await
-            .expect("graph read succeeds");
-        assert_eq!(big_hits.len(), 20, "the page is bounded by the limit");
-
-        assert_eq!(
-            small.census_reads(),
-            big.census_reads(),
-            "the fallback census costs the same however many fallback hits there are"
-        );
-        assert_eq!(
-            small.census_reads(),
-            2,
-            "the fallback census reads the links, then their rows"
-        );
+    async fn the_fallback_census_reads_links_once_and_rows_in_batches() {
+        for (count, reads) in [(130, 2), (KEY_READ_BATCH + 1, 3)] {
+            let store = retired_test_store().await;
+            fallback_corpus(&store, count, true).await;
+            let hits = store
+                .memories_for_file(crate::traits::MemoriesForFileRequest {
+                    namespace: "probe",
+                    source: None,
+                    path: "src/a.rs",
+                    symbol: None,
+                    include_ancestors: true,
+                    memory_types: &["fact".to_string()],
+                    exclude_ids: &[],
+                    limit: 20,
+                })
+                .await
+                .expect("graph read succeeds");
+            assert_eq!(hits.len(), 20, "the page is bounded by the limit");
+            assert_eq!(store.census_reads(), reads, "{count} fallback hits");
+        }
     }
 
     /// A fallback hit with no edge at all is still a hit.
@@ -55705,6 +55666,22 @@ eurostrata\src\daemon.rs",
                 .unwrap();
             assert_eq!(candidates, count);
             assert_eq!((linked, hits), ((count, 2), (count, 2)));
+        }
+
+        /// A failure is reported, never an empty or a shorter list.
+        #[tokio::test]
+        async fn a_failed_exact_name_read_is_an_error() {
+            let (_dir, store) = searchable_store().await;
+            let found = store
+                .with_conn(|conn| {
+                    Ok(
+                        exact_name_candidates(conn, "m.no_such_column = 1", &["x".to_string()])
+                            .is_err(),
+                    )
+                })
+                .await
+                .unwrap();
+            assert!(found);
         }
 
         /// What the pre-pass compared before it read less: every string.
