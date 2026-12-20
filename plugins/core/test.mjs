@@ -16661,6 +16661,92 @@ describe('pending lifecycle reports stay until the daemon takes them', () => {
     }
   })
 
+  it('a late answer to a start leaves the pairing of a newer /clear', async () => {
+    for (const again of [true, false]) {
+      const d = await daemon(200)
+      const root = folder()
+      const pairing = () =>
+        JSON.parse(
+          readFileSync(
+            join(root, '.NeuroStrata', 'active_session.json'),
+            'utf8'
+          )
+        ).ending_sessions?.['4242']?.session_id
+      const realFetch = globalThis.fetch
+      try {
+        await lifecycleInitialize({
+          config: {
+            endpoint: d.endpoint,
+            namespace: 'LifecycleNs',
+            bearerToken: 't'
+          },
+          projectDir: root
+        })
+        const env = { CLAUDE_PID: '4242' }
+        const clear = (id) =>
+          writeSessionHandoff(
+            { hook_event_name: 'SessionEnd', session_id: id, reason: 'clear' },
+            env
+          )
+        await clear('ses-a')
+        assert.equal(pairing(), 'ses-a')
+        // The start's request is held while the next /clear comes in.
+        let release
+        const held = new Promise((done) => (release = done))
+        globalThis.fetch = async (url, init) => {
+          if (JSON.parse(init.body).kind === 'start') await held
+          return realFetch(url, init)
+        }
+        const start = reportSessionStart(
+          { session_id: 'ses-b', source: 'clear' },
+          env
+        )
+        if (again) await clear('ses-b')
+        release()
+        await start
+        assert.equal(d.reports.at(-1).replaces, 'ses-a')
+        assert.equal(pairing(), again ? 'ses-b' : undefined)
+      } finally {
+        globalThis.fetch = realFetch
+        lifecycleReset()
+        d.close()
+        rmSync(root, { recursive: true, force: true })
+      }
+    }
+  })
+
+  it('an end saved during a long flush is still there after it', async () => {
+    const d = await daemon(200)
+    const root = folder()
+    const realFetch = globalThis.fetch
+    const realNow = Date.now
+    try {
+      queuePendingSessionEvent(root, report('compact', 'ses-a'))
+      const client = new LifecycleClient({
+        endpoint: d.endpoint,
+        token: null,
+        timeoutMs: 5000
+      })
+      // The machine sleeps during the request; then another session ends.
+      globalThis.fetch = async (url, init) => {
+        const reply = await realFetch(url, init)
+        Date.now = () => realNow() + 90000
+        queuePendingSessionEvent(root, report('end', 'ses-b'))
+        return reply
+      }
+      await client.flushSessionEvents(root)
+      assert.deepEqual(
+        pendingOf(root).map((e) => e.body.session_id),
+        ['ses-b']
+      )
+    } finally {
+      globalThis.fetch = realFetch
+      Date.now = realNow
+      d.close()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
   it('a /clear end saved at the second try still brings its pairing', async () => {
     const d = await daemon(200)
     const root = folder()

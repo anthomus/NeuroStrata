@@ -2951,7 +2951,9 @@ export class NeuroStrataMCPClient {
         this.pendingRoot = projectRoot
         return false
       }
-      dropPendingSessionEvent(projectRoot, e.id, now)
+      // The clock now, not from before the request: an end saved meanwhile
+      // must not read as one from the future.
+      dropPendingSessionEvent(projectRoot, e.id, Date.now())
       rememberStartHandoffs(e.body, result)
     }
     return true
