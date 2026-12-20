@@ -14484,10 +14484,10 @@ async fn handle_search_memory(
             })
             .await
     };
-    let busy = outcome_res
-        .as_ref()
-        .err()
-        .and_then(crate::store::ladybug::store_busy_message);
+    let busy = outcome_res.as_ref().err().and_then(|e| {
+        tracing::warn!("search_memory search failed for '{namespace}': {e}");
+        crate::store::ladybug::store_busy_message(e)
+    });
     if let Ok(outcome) = outcome_res {
         let mode = outcome.mode;
         let mut results = outcome.results;
@@ -18935,17 +18935,19 @@ mod tests {
     /// every test had to step around.
     #[tokio::test]
     async fn handle_search_memory_runs_with_stub_embedder() {
-        let (store, _live_id) = store_with_one_rule("probe").await;
-        let text = handle_search_memory(
-            serde_json::json!({ "namespace": "probe", "query": "podman" }),
-            Arc::new(StubEmbedder),
-            store,
-        )
-        .await;
-        assert_ne!(
-            text, "Failed to search database.",
-            "the search path no longer hits ARRAY_DISTANCE's integer-array binder error: {text}"
-        );
+        for mode in ["hybrid", "vector"] {
+            let (store, live_id) = store_with_one_rule("probe").await;
+            let text = handle_search_memory(
+                serde_json::json!({ "namespace": "probe", "query": "podman", "mode": mode }),
+                Arc::new(StubEmbedder),
+                store,
+            )
+            .await;
+            assert!(
+                text.contains(&live_id) && text.contains("always use podman"),
+                "{mode}: the search path no longer hits ARRAY_DISTANCE's integer-array binder error: {text}"
+            );
+        }
     }
 
     #[tokio::test]
