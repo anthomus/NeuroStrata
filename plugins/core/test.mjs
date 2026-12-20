@@ -187,6 +187,7 @@ import {
   learnSessionParent,
   isTopLevelSession,
   sessionParentLookupFor,
+  openCodeSessionReport,
   forgetSession,
   sessionPromptHandler,
   sessionOwnParent,
@@ -10713,9 +10714,9 @@ describe('working-set GC decision and strict state', () => {
           return reply
         }
       })
-    assert.equal(await lookupWith({ id: 'ses-a' })('ses-a'), null)
+    assert.equal((await lookupWith({ id: 'ses-a' })('ses-a')).parent, null)
     assert.equal(
-      await lookupWith({ id: 'ses-a', parentID: 'ses-p' })('ses-a'),
+      (await lookupWith({ id: 'ses-a', parentID: 'ses-p' })('ses-a')).parent,
       'ses-p'
     )
     assert.deepEqual(calls[0], { sessionID: 'ses-a' })
@@ -10876,6 +10877,28 @@ describe('working-set GC decision and strict state', () => {
         args: { filePath: join(root, 'a.txt') }
       }).catch(() => undefined)
       assert.equal(isTopLevelSession('resumed'), true)
+      // A subagent found by lookup gets no top-level lifecycle reports.
+      const located = { directory: root }
+      const compaction = openCodeSessionReport(
+        {
+          type: 'session.compaction.ended',
+          data: { sessionID: 'child', location: located }
+        },
+        root,
+        new Set()
+      )
+      assert.equal(compaction?.recall_only, true)
+      assert.equal(
+        openCodeSessionReport(
+          {
+            type: 'session.deleted',
+            data: { sessionID: 'child', location: located }
+          },
+          root,
+          new Set()
+        ),
+        undefined
+      )
     } finally {
       setSessionParentLookup(null)
       resetClientForTesting()
@@ -10896,6 +10919,38 @@ describe('working-set GC decision and strict state', () => {
       await learnSessionParent('slow', '/nonexistent')
       assert.equal(asked, 1)
       assert.equal(isTopLevelSession('slow'), false)
+    } finally {
+      console.warn = originalWarn
+      setSessionParentLookup(null)
+      resetClientForTesting()
+    }
+  })
+
+  it('OpenCode lookup: a nested subagent asks about the top of its chain until it is known', async () => {
+    let middleUp = false
+    setSessionParentLookup(async (id) => {
+      if (id === 'child') return 'middle'
+      if (id === 'middle') {
+        if (!middleUp) throw new Error('timeout')
+        return 'top'
+      }
+      return undefined
+    })
+    const originalWarn = console.warn
+    console.warn = () => {}
+    try {
+      await learnSessionParent('child', '/nonexistent')
+      assert.equal(isTopLevelSession('child'), false)
+      // The middle lookup failed: the child's chain is still unknown.
+      middleUp = true
+      setSessionParentLookup(null)
+      recordSessionParent('child', 'middle')
+      setSessionParentLookup(async (id) =>
+        id === 'middle' ? 'top' : undefined
+      )
+      await learnSessionParent('child', '/nonexistent')
+      assert.equal(isTopLevelSession('top'), true)
+      assert.equal(isTopLevelSession('child'), false)
     } finally {
       console.warn = originalWarn
       setSessionParentLookup(null)

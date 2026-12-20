@@ -1896,7 +1896,8 @@ export function stampHarnessSessionId(toolName, args, hostSessionId, hostAgentId
 /**
  * OpenCode runs a subagent as a child session with its own id. Every plugin
  * sends one shape: `session_id` is the top-level session and `agent_id` the
- * subagent. Filled from the event stream's `session.created` (`parentID`)
+ * subagent. Filled from the event stream's `session.created` (`parentID`),
+ * or from a parent lookup ([learnSessionParent])
  * for this folder's sessions; see [openCodeSessionReport].
  */
 const sessionParents = new Map();
@@ -1948,32 +1949,6 @@ export function rootSessionOf(id) {
         current = parent;
     }
 }
-/**
- * Whether a session may take over another session's working set.
- *
- * Design (a stopgap until the daemon tracks what each session received, #743;
- * the thin-adapter work moves this decision into the daemon). The folder's
- * `working_set` slot in `.NeuroStrata/active_session.json` holds one session.
- * A top-level session may replace another session's entry (#835); a subagent
- * never may, because its parent is still running and owns the entry.
- *
- * Every harness answers "is this session top-level?" through
- * [isTopLevelSession]; only the source of the answer differs:
- *
- * - Claude Code and Codex: a subagent reuses its parent's session id and is
- *   named by `agent_id`, so the session id a hook sees is the top-level
- *   session. No lookup is set. GitHub CLI, Hermes and OpenClaw set none
- *   either; how their subagents appear has not been checked in real runs.
- * - OpenCode: a subagent is a child session with its own id. Its first write
- *   can come before the plugin sees its `session.created`, and a resumed
- *   session sends none, so the plugin asks OpenCode
- *   (`ctx.session.get({ sessionID })`) once per session through
- *   [learnSessionParent] before its hooks write.
- *
- * While the answer is unknown (no lookup yet, or a failed one), the session is
- * treated as a subagent: it leaves another session's entry alone, as before
- * #835, and is asked about again on its next hook.
- */
 let sessionParentLookup = null;
 /** Sessions the host said have no parent (see [isTopLevelSession]). */
 const topLevelSessions = new Set();
@@ -2015,12 +1990,13 @@ export function sessionParentLookupFor(sessionApi) {
             const reply = asRecord(await sessionApi.get({ sessionID: sessionId }));
             if (asString(reply.id) !== sessionId)
                 throw new Error('the host returned no record for this session');
+            const directory = asString(asRecord(reply.location).directory);
             if (reply.parentID === undefined || reply.parentID === null)
-                return null;
+                return { parent: null, directory };
             const parent = asString(reply.parentID);
             if (!parent || !parent.trim() || parent === sessionId)
                 throw new Error('the host returned an unusable parent id');
-            return parent;
+            return { parent, directory };
         };
     }
     if (typeof sessionApi?.hook === 'function') {
@@ -2056,22 +2032,24 @@ export function isTopLevelSession(sessionId) {
  * Callers check it first, so a hook that has nothing to ask does not wait.
  */
 export function sessionParentUnknown(sessionId) {
-    return (sessionParentLookup !== null &&
-        !!sessionId &&
-        rootSessionOf(sessionId) === sessionId &&
-        !topLevelSessions.has(sessionId) &&
-        !endedSessions.has(sessionId));
+    if (sessionParentLookup === null || !sessionId)
+        return false;
+    // For a known subagent the question is about the top of its chain: after a
+    // restart a nested subagent's parent may itself be unknown.
+    const top = rootSessionOf(sessionId);
+    return !topLevelSessions.has(top) && !endedSessions.has(top);
 }
 /**
  * Asks the host once for `sessionId`'s parent so [isTopLevelSession] can
  * answer, and keeps a parent in `folder`'s session file like a
  * `session.created` would. Never throws: a failed or slow lookup leaves the
- * session unknown, and the next hook asks again.
+ * session unknown, and a later hook asks again after 30 s.
  */
 export async function learnSessionParent(sessionId, folder) {
     const lookup = sessionParentLookup;
     if (lookup === null || !sessionParentUnknown(sessionId))
         return;
+    sessionId = rootSessionOf(sessionId);
     if ((sessionLookupRetryAt.get(sessionId) ?? 0) > Date.now())
         return;
     const pending = sessionLookupsInFlight.get(sessionId);
@@ -2084,7 +2062,7 @@ export async function learnSessionParent(sessionId, folder) {
 async function askSessionParent(lookup, sessionId, folder) {
     let timer;
     try {
-        const parent = await Promise.race([
+        const answer = await Promise.race([
             lookup(sessionId),
             new Promise((_, reject) => {
                 timer = setTimeout(() => reject(new Error('session lookup timed out')), SESSION_PARENT_LOOKUP_MS);
@@ -2092,9 +2070,16 @@ async function askSessionParent(lookup, sessionId, folder) {
         ]);
         if (sessionParentLookup !== lookup || endedSessions.has(sessionId))
             return;
+        const parent = answer !== null && typeof answer === 'object' ? answer.parent : answer;
+        const directory = answer !== null && typeof answer === 'object'
+            ? answer.directory
+            : undefined;
         if (typeof parent === 'string' && parent !== '' && parent !== sessionId) {
             recordSessionParent(sessionId, parent);
-            keepSessionParent(folder, sessionId, parent);
+            // Kept in this folder's file only for a session of this folder, as a
+            // located session.created would be.
+            if (directory === undefined || sameFolder(directory, folder))
+                keepSessionParent(folder, sessionId, parent);
             // A nested subagent's parent may be unknown too (after a restart): ask
             // about it as well, so rootSessionOf reaches the top-level session.
             if (sessionParentUnknown(parent))
@@ -2106,7 +2091,7 @@ async function askSessionParent(lookup, sessionId, folder) {
     }
     catch (err) {
         // Unknown: the session leaves other sessions' entries alone for now, and
-        // the next hook asks again. Said once per session, so a host that cannot
+        // a later hook asks again after 30 s. Said once per session, so a host that cannot
         // answer is visible.
         sessionLookupRetryAt.set(sessionId, Date.now() + SESSION_PARENT_RETRY_MS);
         if (!warnedSessionLookups.has(sessionId)) {

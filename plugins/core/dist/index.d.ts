@@ -240,11 +240,43 @@ export declare function loadSessionParents(folder: string): void;
 /** The top-level session of `id`: itself unless it is a known subagent's. */
 export declare function rootSessionOf(id: string): string;
 /**
+ * Whether a session may take over another session's working set.
+ *
+ * Design (a stopgap until the daemon tracks what each session received, #743;
+ * the thin-adapter work moves this decision into the daemon). The folder's
+ * `working_set` slot in `.NeuroStrata/active_session.json` holds one session.
+ * A top-level session may replace another session's entry (#835); a subagent
+ * never may, because its parent is still running and owns the entry.
+ *
+ * Every harness answers "is this session top-level?" through
+ * [isTopLevelSession]; only the source of the answer differs:
+ *
+ * - Claude Code and Codex: a subagent reuses its parent's session id and is
+ *   named by `agent_id`, so the session id a hook sees is the top-level
+ *   session. No lookup is set. GitHub CLI, Hermes and OpenClaw set none
+ *   either; how their subagents appear has not been checked in real runs.
+ * - OpenCode: a subagent is a child session with its own id. Its first write
+ *   can come before the plugin sees its `session.created`, and a resumed
+ *   session sends none, so the plugin asks OpenCode
+ *   (`ctx.session.get({ sessionID })`) once per session through
+ *   [learnSessionParent] before its hooks write.
+ *
+ * While the answer is unknown (no lookup yet, or a failed one), the session is
+ * treated as a subagent: it leaves another session's entry alone, as before
+ * #835, and is asked about again on a later hook, at most every 30 s.
+ */
+/** A lookup's answer: the parent id (null: top-level) and, when the host
+ * says, the session's folder. A plain string or null is accepted too. */
+export type SessionParentAnswer = string | null | undefined | {
+    parent: string | null;
+    directory?: string;
+};
+/**
  * Sets the host's lookup of a session's parent id (undefined or null: no
  * parent), or removes it with null. Only a harness that gives subagents their
  * own session id sets one; see [isTopLevelSession].
  */
-export declare function setSessionParentLookup(lookup: ((sessionId: string) => Promise<string | null | undefined>) | null): void;
+export declare function setSessionParentLookup(lookup: ((sessionId: string) => Promise<SessionParentAnswer>) | null): void;
 /**
  * The lookup an in-process host gets from its session API: `get` returns the
  * session record, whose `parentID` names a subagent's parent. Only a record
@@ -252,7 +284,7 @@ export declare function setSessionParentLookup(lookup: ((sessionId: string) => P
  * stays unknown rather than being taken for top-level. A host with session
  * hooks but no `get` cannot answer, so every lookup fails.
  */
-export declare function sessionParentLookupFor(sessionApi: any): ((sessionId: string) => Promise<string | null>) | null;
+export declare function sessionParentLookupFor(sessionApi: any): ((sessionId: string) => Promise<SessionParentAnswer>) | null;
 /** OpenCode deleted `sessionId`: it can no longer take over a record. */
 export declare function forgetSession(sessionId: string): void;
 /**
@@ -271,7 +303,7 @@ export declare function sessionParentUnknown(sessionId: string | null | undefine
  * Asks the host once for `sessionId`'s parent so [isTopLevelSession] can
  * answer, and keeps a parent in `folder`'s session file like a
  * `session.created` would. Never throws: a failed or slow lookup leaves the
- * session unknown, and the next hook asks again.
+ * session unknown, and a later hook asks again after 30 s.
  */
 export declare function learnSessionParent(sessionId: string | null | undefined, folder: string): Promise<void>;
 /**
