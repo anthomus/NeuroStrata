@@ -378,6 +378,9 @@ fn has_optional_escape(json: &str) -> bool {
 /// row of the namespace, so it leaves out each content too long to equal a
 /// target, and it looks for the target in the metadata's text before it parses
 /// any: the text also holds the keys, which are not matches.
+///
+/// A failed scan finds nothing, with a warning. A failed read of the matches is
+/// an error: part of them must not pass for all.
 fn exact_name_candidates(
     conn: &Connection,
     condition: &str,
@@ -395,14 +398,21 @@ fn exact_name_candidates(
     // Lowercasing never shortens a text, so a longer content cannot match.
     let longest = names.iter().map(|n| n.chars().count()).max().unwrap_or(0);
     let query = format!(
-        "MATCH (m:Memory) WHERE {condition} RETURN m.id, m.location, m.metadata, CASE WHEN size(m.content) <= {longest} THEN m.content ELSE NULL END"
+        "MATCH (m:Memory) WHERE {condition} RETURN m.id, m.location, m.metadata, m.content IS NOT NULL AND size(m.content) > {longest}, CASE WHEN size(m.content) <= {longest} THEN m.content ELSE NULL END"
     );
     let mut ids = Vec::new();
-    for row in conn.query(&query)? {
+    let scanned = match conn.query(&query) {
+        Ok(rows) => rows,
+        Err(e) => {
+            tracing::warn!("query failed: {e}");
+            return Ok(Vec::new());
+        }
+    };
+    for row in scanned {
         let row = match row.row_result() {
             Ok(row) => row,
             Err(e) => {
-                // Disposition: as for a failed query here (warn, no further rows).
+                // Disposition: as for a failed scan (warn, no further rows).
                 tracing::warn!("query failed: {e}");
                 break;
             }
@@ -428,7 +438,9 @@ fn exact_name_candidates(
                         .any(|value| names.contains(&value.to_lowercase()))
                 })
         };
-        if is_name(&row[1]) || is_name(&row[3]) || in_metadata() {
+        // The text left out formats as an empty one, which a blank query asks for.
+        let too_long = row_flag_true(&row[3]);
+        if is_name(&row[1]) || (!too_long && is_name(&row[4])) || in_metadata() {
             ids.push(format!("{}", row[0]));
         }
     }
@@ -764,44 +776,39 @@ async fn search_inner_with_prefilter(
                             "m.namespace = '{safe_ns}' AND (m.memory_type IS NULL OR NOT m.memory_type IN [{excluded_types_str}])"
                         ),
                         &targets,
-                    );
-                    match candidates {
-                        Ok(rows) => {
-                            for (id, payload) in rows {
-                                if row_filter.excludes(&payload, now) { continue; }
-                                let metadata_val = &payload.metadata;
-                                if !domain_keys.is_empty() && !crate::domain::domain_keys(metadata_val).iter().any(|k| domain_keys.contains(k)) { continue; }
-                                let symbol = metadata_val.get("symbol").and_then(|v| v.as_str()).map(|s| s.to_lowercase());
-                                let location_l = payload.location.to_lowercase();
-                                let content_l = payload.content.to_lowercase();
-                                let mut matched = false;
-                                for t in &targets {
-                                    let tl = t.to_lowercase();
-                                    if location_l == tl || content_l == tl { matched = true; break; }
-                                    if let Some(sym) = &symbol { if *sym == tl { matched = true; break; } }
-                                    if let Some(obj) = metadata_val.as_object() {
-                                        for (_k, v) in obj.iter() {
-                                            if let Some(s) = v.as_str() { if s.to_lowercase() == tl { matched = true; break; } }
-                                        }
-                                        if matched { break; }
-                                    }
+                    )?;
+                    for (id, payload) in candidates {
+                        if row_filter.excludes(&payload, now) { continue; }
+                        let metadata_val = &payload.metadata;
+                        if !domain_keys.is_empty() && !crate::domain::domain_keys(metadata_val).iter().any(|k| domain_keys.contains(k)) { continue; }
+                        let symbol = metadata_val.get("symbol").and_then(|v| v.as_str()).map(|s| s.to_lowercase());
+                        let location_l = payload.location.to_lowercase();
+                        let content_l = payload.content.to_lowercase();
+                        let mut matched = false;
+                        for t in &targets {
+                            let tl = t.to_lowercase();
+                            if location_l == tl || content_l == tl { matched = true; break; }
+                            if let Some(sym) = &symbol { if *sym == tl { matched = true; break; } }
+                            if let Some(obj) = metadata_val.as_object() {
+                                for (_k, v) in obj.iter() {
+                                    if let Some(s) = v.as_str() { if s.to_lowercase() == tl { matched = true; break; } }
                                 }
-                                if !matched { continue; }
-                                if exact_matches.iter().any(|r| r.id == id) { continue; }
-                                exact_matches.push(SearchResult {
-                                    id: id.clone(),
-                                    score: 0.0,
-                                    payload,
-                                    evidence: Some(vec![crate::traits::SearchEvidence {
-                                        kind: crate::traits::EvidenceKind::DirectMatch,
-                                        path: vec![],
-                                        explanation: "Exact name match.".to_string(),
-                                        derivation: vec!["exact-name".to_string()],
-                                    }]),
-                                });
+                                if matched { break; }
                             }
                         }
-                        Err(e) => { tracing::warn!("query failed: {e}"); }
+                        if !matched { continue; }
+                        if exact_matches.iter().any(|r| r.id == id) { continue; }
+                        exact_matches.push(SearchResult {
+                            id: id.clone(),
+                            score: 0.0,
+                            payload,
+                            evidence: Some(vec![crate::traits::SearchEvidence {
+                                kind: crate::traits::EvidenceKind::DirectMatch,
+                                path: vec![],
+                                explanation: "Exact name match.".to_string(),
+                                derivation: vec!["exact-name".to_string()],
+                            }]),
+                        });
                     }
                 }
             }
@@ -2329,8 +2336,8 @@ impl LadybugStore {
     ///
     /// The folded census finds the fan-out inside the candidate queries, so
     /// this moves for the linked rows read by key and for the link query of
-    /// the metadata fallback. A test that seeds a large hit set asserts it
-    /// does not grow.
+    /// the metadata fallback. It grows by one for every `KEY_READ_BATCH`
+    /// distinct linked rows, not with the hits.
     #[cfg(test)]
     pub fn census_reads(&self) -> u64 {
         self.census_reads.load(std::sync::atomic::Ordering::Relaxed)
@@ -25737,6 +25744,9 @@ struct EdgeRows<'r, 'db> {
     linked: HashMap<String, LinkedRow>,
     /// How many queries read `linked`, for `LadybugStore::census_reads`.
     linked_reads: usize,
+    /// How many queries read `hits`.
+    #[cfg(test)]
+    hit_reads: usize,
 }
 
 impl<'r, 'db> EdgeRows<'r, 'db> {
@@ -25746,11 +25756,17 @@ impl<'r, 'db> EdgeRows<'r, 'db> {
             hits: HashMap::new(),
             linked: HashMap::new(),
             linked_reads: 0,
+            #[cfg(test)]
+            hit_reads: 0,
         }
     }
 
     fn load_hits<'a>(&mut self, ids: impl Iterator<Item = &'a str>) -> Result<()> {
         let missing: Vec<&str> = ids.filter(|id| !self.hits.contains_key(*id)).collect();
+        #[cfg(test)]
+        {
+            self.hit_reads += key_read_batches(missing.iter().copied()).len();
+        }
         let found = rows_by_id(self.conn, None, missing)?;
         self.hits.extend(found);
         Ok(())
@@ -38104,7 +38120,7 @@ eurostrata\src\daemon.rs",
 
     /// The census is folded into the candidate queries, so the total work no
     /// longer grows with the hit set: a file governed by more memories than
-    /// fit in one batch costs one read of the linked rows, while the batched
+    /// fit in one batch costs one read of its few linked rows, while the batched
     /// oracle would have needed one query per batch.
     #[tokio::test]
     async fn the_folded_census_reads_the_linked_rows_once_for_all_its_hits() {
@@ -38259,8 +38275,8 @@ eurostrata\src\daemon.rs",
     /// The fallback's fan-out used to be read in batches of 128 hit ids, so a
     /// corpus of 130 fallback hits cost two reads and a corpus of 260 cost
     /// three: the total work grew with the hit count. The fallback reads its
-    /// links in one query and the linked rows in another now, so both corpora
-    /// cost the same.
+    /// links in one query now and their rows `KEY_READ_BATCH` at a time, so both
+    /// corpora cost the same.
     #[tokio::test]
     async fn the_fallback_census_costs_the_same_however_many_fallback_hits_there_are() {
         let small = retired_test_store().await;
@@ -55666,7 +55682,7 @@ eurostrata\src\daemon.rs",
                 })
                 .await
                 .unwrap();
-            let (candidates, linked, reads) = store
+            let (candidates, linked, hits) = store
                 .with_conn(|conn| {
                     let candidates = exact_name_candidates(
                         conn,
@@ -55677,12 +55693,18 @@ eurostrata\src\daemon.rs",
                     // Asking again for rows already there reads nothing.
                     for _ in 0..2 {
                         rows.load_linked(candidates.iter().map(|(id, _)| id.as_str()))?;
+                        rows.load_hits(candidates.iter().map(|(id, _)| id.as_str()))?;
                     }
-                    Ok((candidates.len(), rows.linked.len(), rows.linked_reads))
+                    Ok((
+                        candidates.len(),
+                        (rows.linked.len(), rows.linked_reads),
+                        (rows.hits.len(), rows.hit_reads),
+                    ))
                 })
                 .await
                 .unwrap();
-            assert_eq!((candidates, linked, reads), (count, count, 2));
+            assert_eq!(candidates, count);
+            assert_eq!((linked, hits), ((count, 2), (count, 2)));
         }
 
         /// What the pre-pass compared before it read less: every string.
@@ -55727,6 +55749,15 @@ eurostrata\src\daemon.rs",
                 })
                 .await
                 .unwrap();
+            // A blank name matches a blank location, not a content left out as
+            // too long.
+            let mut no_location: Vec<&str> = rows
+                .iter()
+                .filter(|(_, location, ..)| location.is_empty())
+                .map(|(id, ..)| *id)
+                .collect();
+            no_location.sort();
+            assert!(no_location.len() < rows.len());
             for (name, want) in [
                 (
                     "src/main.rs",
@@ -55742,6 +55773,7 @@ eurostrata\src\daemon.rs",
                 // A key is not a match, only its value.
                 ("symbol", vec![]),
                 ("title", vec![]),
+                ("", no_location),
                 ("\u{130}X", vec!["dotted"]),
                 ("absent", vec![]),
             ] {
