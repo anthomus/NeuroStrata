@@ -13021,6 +13021,41 @@ impl LadybugStore {
     /// Advisory shape warnings for every row in the namespace (F18). Never blocks.
     pub async fn shape_warnings(&self, namespace: &str) -> Result<Vec<serde_json::Value>> {
         let rows = self.list(namespace, None, None).await?;
+        self.shape_warnings_for(namespace, &rows).await
+    }
+
+    /// `shape_warnings` for a caller that already listed the namespace.
+    pub(crate) async fn shape_warnings_for(
+        &self,
+        namespace: &str,
+        rows: &[SearchResult],
+    ) -> Result<Vec<serde_json::Value>> {
+        // The links each row declares: the metadata key, the relation, and the
+        // namespace and id of the target.
+        let separator = crate::parser::ingest::NAMESPACE_SEPARATOR;
+        let links = |row: &SearchResult| {
+            let mut links = Vec::new();
+            for (key, rel_type) in [
+                ("related_to", "RELATES_TO"),
+                ("contained_by", "CONTAINS"),
+                ("governs", "GOVERNS"),
+                ("extracted_from", "EXTRACTED_FROM"),
+                ("depends_on", "DEPENDS_ON"),
+            ] {
+                let targets = row.payload.metadata.get(key).and_then(|v| v.as_array());
+                for target in targets.into_iter().flatten().filter_map(|v| v.as_str()) {
+                    let (ns, id) = target.split_once(separator).unwrap_or((namespace, target));
+                    links.push((key, rel_type, (ns.to_string(), id.to_string())));
+                }
+            }
+            links
+        };
+        let targets = rows
+            .iter()
+            .flat_map(&links)
+            .map(|(_, _, target)| target)
+            .collect();
+        let types = self.memory_types(targets).await?;
         let mut out = Vec::new();
         for r in rows {
             // shacl validate
@@ -13032,55 +13067,71 @@ impl LadybugStore {
                 }));
             }
             // edge endpoint roles
-            let source_type = r.payload.memory_type.clone();
-            let meta = r.payload.metadata.clone();
-            for (key, rel_type) in [
-                ("related_to", "RELATES_TO"),
-                ("contained_by", "CONTAINS"),
-                ("governs", "GOVERNS"),
-                ("extracted_from", "EXTRACTED_FROM"),
-                ("depends_on", "DEPENDS_ON"),
-            ] {
-                if let Some(arr) = meta.get(key).and_then(|v| v.as_array()) {
-                    for item in arr {
-                        if let Some(target) = item.as_str() {
-                            // resolve target namespace
-                            let (ns, tid) =
-                                if target.contains(crate::parser::ingest::NAMESPACE_SEPARATOR) {
-                                    let pos = target
-                                        .find(crate::parser::ingest::NAMESPACE_SEPARATOR)
-                                        .unwrap();
-                                    let ns = &target[..pos];
-                                    let id = &target
-                                        [pos + crate::parser::ingest::NAMESPACE_SEPARATOR.len()..];
-                                    (ns.to_string(), id.to_string())
-                                } else {
-                                    (namespace.to_string(), target.to_string())
-                                };
-                            // A target that does not exist contributes no
-                            // warning, but a read that failed -- a busy turn
-                            // above all -- must not be read as "no target".
-                            let Some((_, tpayload)) = self.get(&ns, &tid).await? else {
-                                continue;
-                            };
-                            let target_type = tpayload.memory_type;
-                            if !crate::rdf::shacl::endpoint_role_allowed(
-                                rel_type,
-                                &source_type,
-                                &target_type,
-                            ) {
-                                out.push(serde_json::json!({
-                                    "id": r.id,
-                                    "field": format!("metadata.{}", key),
-                                    "why": format!("endpoint role mismatch: {} (source={} target={})", rel_type, source_type, target_type),
-                                }));
-                            }
-                        }
-                    }
+            let source_type = &r.payload.memory_type;
+            for (key, rel_type, target) in links(r) {
+                // A target that does not exist contributes no warning.
+                let Some(target_type) = types.get(&target) else {
+                    continue;
+                };
+                if !crate::rdf::shacl::endpoint_role_allowed(rel_type, source_type, target_type) {
+                    out.push(serde_json::json!({
+                        "id": r.id,
+                        "field": format!("metadata.{}", key),
+                        "why": format!("endpoint role mismatch: {} (source={} target={})", rel_type, source_type, target_type),
+                    }));
                 }
             }
         }
         Ok(out)
+    }
+
+    /// The memory type of each (namespace, id) that `get` would find, read
+    /// together by key. A failed read is an error, never a missing row.
+    async fn memory_types(
+        &self,
+        wanted: std::collections::BTreeSet<(String, String)>,
+    ) -> Result<HashMap<(String, String), String>> {
+        let mut types = self
+            .memory_types_by_id(wanted.iter().cloned().collect())
+            .await?;
+        // As in `get`: a row an older binary wrote is found through its alias.
+        let mut aliases = Vec::new();
+        for (namespace, id) in wanted {
+            if namespace == QUARANTINE_NAMESPACE
+                || types.contains_key(&(namespace.clone(), id.clone()))
+            {
+                continue;
+            }
+            if let Some(stored) = self.resolve_legacy_alias(&namespace, &id).await? {
+                aliases.push(((namespace.clone(), id), (namespace, stored)));
+            }
+        }
+        if !aliases.is_empty() {
+            let stored = aliases.iter().map(|(_, stored)| stored.clone()).collect();
+            let found = self.memory_types_by_id(stored).await?;
+            for (asked, stored) in aliases {
+                if let Some(memory_type) = found.get(&stored) {
+                    types.insert(asked, memory_type.clone());
+                }
+            }
+        }
+        Ok(types)
+    }
+
+    async fn memory_types_by_id(
+        &self,
+        wanted: HashSet<(String, String)>,
+    ) -> Result<HashMap<(String, String), String>> {
+        self.with_conn(move |conn| {
+            let ids: std::collections::BTreeSet<String> =
+                wanted.iter().map(|(_, id)| id.clone()).collect();
+            Ok(existing_nodes(conn, &ids)?
+                .into_iter()
+                .map(|(id, node)| ((node.namespace, id), node.memory_type))
+                .filter(|(key, _)| wanted.contains(key))
+                .collect())
+        })
+        .await
     }
 
     /// Advisory ontology warnings for a namespace (F21). Never blocks.
@@ -29373,12 +29424,18 @@ fn resolve_target_on_write(
 /// The most ids one `existing_nodes` query names.
 const TARGET_LOOKUP_BATCH: usize = 500;
 
-/// Which of `ids` exist outside quarantine, with the namespace of each. One key
-/// lookup per id: `b.id IN [...]` would scan the whole table.
+/// A row as far as a link to it is judged.
+struct LinkedNode {
+    namespace: String,
+    memory_type: String,
+}
+
+/// Which of `ids` exist outside quarantine. One key lookup per id:
+/// `b.id IN [...]` would scan the whole table.
 fn existing_nodes(
     conn: &Connection,
     ids: &std::collections::BTreeSet<String>,
-) -> Result<HashMap<String, String>> {
+) -> Result<HashMap<String, LinkedNode>> {
     let quoted: Vec<String> = ids
         .iter()
         .map(|id| format!("'{}'", escape_ladybug_string(id)))
@@ -29386,13 +29443,19 @@ fn existing_nodes(
     let mut nodes = HashMap::new();
     for batch in quoted.chunks(TARGET_LOOKUP_BATCH) {
         let query = format!(
-            "UNWIND [{}] AS wanted MATCH (b:Memory) WHERE b.id = wanted AND {} RETURN b.id, b.namespace",
+            "UNWIND [{}] AS wanted MATCH (b:Memory) WHERE b.id = wanted AND {} RETURN b.id, b.namespace, b.memory_type",
             batch.join(", "),
             non_quarantine_predicate("b")
         );
         for row in conn.query(&query)? {
             let row = row.row_result()?;
-            nodes.insert(format!("{}", row[0]), format!("{}", row[1]));
+            nodes.insert(
+                format!("{}", row[0]),
+                LinkedNode {
+                    namespace: format!("{}", row[1]),
+                    memory_type: format!("{}", row[2]),
+                },
+            );
         }
     }
     Ok(nodes)
@@ -29455,7 +29518,11 @@ fn resolve_declared_targets<'a>(
                     let mut found: Vec<String> =
                         declared_target_candidates(namespace, active_gen, path)
                             .into_iter()
-                            .filter(|id| nodes.get(id).is_some_and(|owner| owner == namespace))
+                            .filter(|id| {
+                                nodes
+                                    .get(id)
+                                    .is_some_and(|node| node.namespace == namespace)
+                            })
                             .collect();
                     if nodes.contains_key(path) {
                         found.push(path.to_string());
@@ -44917,6 +44984,58 @@ eurostrata\src\daemon.rs",
             })
             .await
             .unwrap();
+    }
+
+    /// Reading the types together finds what `get` finds one by one, a row
+    /// known by an older id included, and nothing else.
+    #[tokio::test]
+    async fn memory_types_are_read_together_as_get_reads_them() {
+        let store = retired_test_store().await;
+        store
+            .with_conn(|conn| {
+                for (id, namespace, kind) in [
+                    ("plain", "probe", "fact"),
+                    ("src/bare.rs", "probe", "file"),
+                    ("probe::src/new.rs", "probe", "file"),
+                    ("foreign", "other", "task"),
+                    ("held", QUARANTINE_NAMESPACE, "fact"),
+                ] {
+                    conn.query(&format!("CREATE (:Memory {{id: '{id}', namespace: '{namespace}', memory_type: '{kind}', content: '', metadata: '{{}}', embedding: CAST([0.1, 0.1, 0.1, 0.1] AS FLOAT[4])}})"))?;
+                }
+                conn.query("CREATE NODE TABLE IF NOT EXISTS LegacyIdAlias (id STRING, namespace STRING, canonical_id STRING, PRIMARY KEY (canonical_id))")?;
+                conn.query("CREATE (:LegacyIdAlias {id: 'src/bare.rs', canonical_id: 'probe::src/bare.rs', namespace: 'probe'})")?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        store.load_legacy_aliases().await.unwrap();
+        let mut wanted = std::collections::BTreeSet::new();
+        for namespace in ["probe", "other", QUARANTINE_NAMESPACE] {
+            for id in [
+                "plain",
+                "src/bare.rs",
+                "probe::src/bare.rs",
+                "src/new.rs",
+                "probe::src/new.rs",
+                "foreign",
+                "held",
+                "gone",
+            ] {
+                wanted.insert((namespace.to_string(), id.to_string()));
+            }
+        }
+        let types = store.memory_types(wanted.clone()).await.unwrap();
+        for key in &wanted {
+            let alone = store
+                .get(&key.0, &key.1)
+                .await
+                .unwrap()
+                .map(|(_, row)| row.memory_type);
+            assert_eq!(types.get(key).cloned(), alone, "{key:?}");
+        }
+        let aliased = ("probe".to_string(), "probe::src/bare.rs".to_string());
+        assert_eq!(types.get(&aliased).map(String::as_str), Some("file"));
+        assert!(types.len() > 3 && types.len() < wanted.len());
     }
 
     /// A short id counts as a link when exactly one memory starts with it.
