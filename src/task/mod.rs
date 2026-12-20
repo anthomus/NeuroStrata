@@ -1640,6 +1640,15 @@ pub fn task_summary(id: &str, payload: &MemoryPayload, with_history: bool) -> Va
         "created_at": field("created_at"),
         "updated_at": field("updated_at"),
     });
+    // Only for a claim a subagent took: its session holds the task, but a
+    // launch must not hand it to another subagent.
+    if let Some(agent) = task
+        .and_then(claim::read_claim)
+        .filter(|c| c.ended.is_none())
+        .and_then(|c| c.holder.agent_id)
+    {
+        summary["agent_id"] = json!(agent);
+    }
     let history = field("history");
     if with_history {
         // A task with no notes yet has no history field: an empty list, as
@@ -8697,7 +8706,17 @@ pub(crate) async fn claim_into(
     // with a session writes and relates through the claim object.
     let read = row.and_then(claim::read_claim);
     let claim_state = claim::liveness(read.as_ref(), updated, now);
-    let current = if real { read.clone() } else { None };
+    let mut current = if real { read.clone() } else { None };
+    // The session itself claims what its subagent took: it is the session's
+    // own from here on, so its launches get the task. An ended claim keeps
+    // the subagent's name for the history.
+    let mut taken_back = false;
+    if let Some(c) = current
+        .as_mut()
+        .filter(|c| holder.agent_id.is_none() && c.ended.is_none())
+    {
+        taken_back = c.holder.session_id == session && c.holder.agent_id.take().is_some();
+    }
     let fields = task.claim_fields();
     let row_holder = fields.session_id.unwrap_or("").to_string();
     let holder_assignee = fields.assignee.unwrap_or("unknown").to_string();
@@ -8782,7 +8801,7 @@ pub(crate) async fn claim_into(
             // A legacy claim has no seen_at to renew: it keeps main's rule
             // until a write makes it a claim object.
             let due = !held.legacy && claim::seen_at_due(&held, now);
-            if !(revive || due || backfilled) {
+            if !(revive || due || backfilled || taken_back) {
                 return Ok(ClaimOutcome::Held {
                     wrote: false,
                     scope,
@@ -8795,6 +8814,9 @@ pub(crate) async fn claim_into(
                 held.legacy = false;
             }
             claim::revive(&mut held, &at);
+            if holder.agent_id.is_none() {
+                held.holder.agent_id = None;
+            }
             held.branch = branch;
             held.worktree = worktree;
             claim::write_claim(obj, &held, None);
@@ -9988,7 +10010,20 @@ pub async fn handle_task_update(
             // (idempotent, live refusal, stale takeover) before any move. An
             // Open row that still carries another holder's attribution is
             // left to the bare move below, which keeps that attribution.
-            if claiming && caller_session.is_some() && (from_blocked || unclaimed) {
+            // The session's own subagent left a claim on it: the session takes
+            // it over, as a claim does.
+            let subagents = arg_str(&args, "agent_id").is_none()
+                && task
+                    .payload
+                    .metadata
+                    .get("task")
+                    .and_then(claim::read_claim)
+                    .is_some_and(|c| {
+                        c.ended.is_none()
+                            && c.holder.agent_id.is_some()
+                            && Some(&c.holder.session_id) == caller_session.as_ref()
+                    });
+            if claiming && caller_session.is_some() && (from_blocked || unclaimed || subagents) {
                 new_claim = true;
                 let session = caller_session.clone().expect("checked above");
                 // The resolution note is the unblock's reason; the claim then
@@ -41776,6 +41811,110 @@ exit 0
             "the archived rule snippet must not appear in the recomputed prompt: {}",
             prompt_after
         );
+    }
+
+    /// A row names the subagent that holds the task, and only then.
+    #[tokio::test]
+    async fn task_list_names_the_subagent_that_holds_a_task() {
+        let store = store_with_namespace("MyProj").await;
+        let root = git_checkout();
+        let mut ids = Vec::new();
+        for agent in [None, Some("sub-1")] {
+            let id = create_task(&store, "MyProj", "split the work", 2).await;
+            let mut args = json!({
+                "id": id, "namespace": "MyProj", "assignee": "agent-a",
+                "session_id": if agent.is_some() { "s2" } else { "s1" },
+                "project_root": root.path().to_string_lossy(),
+            });
+            if let Some(agent) = agent {
+                args["agent_id"] = json!(agent);
+            }
+            let reply: Value =
+                serde_json::from_str(&handle_task_claim(args, store.clone()).await).unwrap();
+            assert_eq!(reply["claimed"], true, "{reply}");
+            ids.push(id);
+        }
+        let rows = async || {
+            let args = json!({ "namespace": "MyProj", "include_prompt_injection": false });
+            let reply: Value =
+                serde_json::from_str(&handle_task_list(args, store.clone()).await).unwrap();
+            let rows = reply["tasks"].as_array().unwrap().clone();
+            ids.iter()
+                .map(|id| rows.iter().find(|r| r["id"] == json!(id)).unwrap().clone())
+                .collect::<Vec<_>>()
+        };
+        let before = rows().await;
+        assert!(before[0].get("agent_id").is_none(), "{}", before[0]);
+        assert_eq!(before[1]["agent_id"], "sub-1", "{}", before[1]);
+
+        // The session claims it itself: the task is its own again.
+        let args = json!({
+            "id": ids[1], "namespace": "MyProj", "assignee": "agent-a",
+            "session_id": "s2", "project_root": root.path().to_string_lossy(),
+        });
+        handle_task_claim(args, store.clone()).await;
+        let after = rows().await;
+        assert!(after[1].get("agent_id").is_none(), "{}", after[1]);
+        assert_eq!(after[1]["session_token"], before[1]["session_token"]);
+
+        // Also when the subagent's claim is on a task that was unblocked.
+        let of = |more: Value| {
+            let mut args = json!({
+                "id": ids[0], "namespace": "MyProj", "assignee": "agent-a",
+                "session_id": "s1", "project_root": root.path().to_string_lossy(),
+            });
+            for (key, value) in more.as_object().unwrap() {
+                args[key] = value.clone();
+            }
+            args
+        };
+        for take_back in [
+            json!({}),
+            json!({ "status": "in_progress", "note": "mine" }),
+        ] {
+            for more in [
+                json!({ "status": "open", "note": "hand over" }),
+                json!({ "agent_id": "sub-1" }),
+                json!({ "status": "blocked", "note": "waits" }),
+                json!({ "status": "open", "note": "unblocked" }),
+                take_back.clone(),
+            ] {
+                if more == take_back {
+                    let read = read_task(&store, &ids[0]).await;
+                    assert_eq!(read["claim"]["holder"]["agent_id"], "sub-1", "{read}");
+                }
+                if more.get("status").is_some() {
+                    handle_task_update(of(more), emb(), store.clone()).await;
+                } else {
+                    handle_task_claim(of(more), store.clone()).await;
+                }
+            }
+            let last = rows().await;
+            assert_eq!(last[0]["status"], "in_progress", "{}", last[0]);
+            assert!(last[0].get("agent_id").is_none(), "{}", last[0]);
+        }
+
+        // A claim the subagent released stays its own in the history.
+        for more in [
+            json!({ "status": "open", "note": "hand over" }),
+            json!({ "agent_id": "sub-2" }),
+            json!({ "agent_id": "sub-2", "status": "open", "note": "done" }),
+            json!({}),
+        ] {
+            if more.get("status").is_some() {
+                handle_task_update(of(more), emb(), store.clone()).await;
+            } else {
+                handle_task_claim(of(more), store.clone()).await;
+            }
+        }
+        let read = read_task(&store, &ids[0]).await;
+        let past = read["claim"]["history"].as_array().unwrap();
+        assert_eq!(
+            past.last().unwrap()["holder"]["agent_id"],
+            "sub-2",
+            "{read}"
+        );
+        assert!(read["claim"]["holder"]["agent_id"].is_null(), "{read}");
     }
 
     /// Wave 3 / Task 3.1: `build_task_graph_context` partitions retrieved items into
