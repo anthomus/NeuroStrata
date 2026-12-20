@@ -578,6 +578,7 @@ async fn replace_session(
         Err(e) => {
             let msg = crate::registry::registry_error_message(namespace, &e);
             tracing::warn!(namespace = %namespace, error = %msg, "handover sweep refused: registry root ambiguous/unreadable");
+            did.failed.push(msg);
             return;
         }
     };
@@ -630,6 +631,24 @@ async fn replace_session(
         )
         .await;
     }
+    // Without this entry the end of `new` is refused later, so a write that
+    // did not land (a busy file lock) fails the start, and its replay writes it.
+    if !session_file_names_one_of(root, new, &moved) {
+        did.failed
+            .push(format!("the session file does not name {new} yet"));
+    }
+}
+
+/// Whether the session file in `root` names one of `tasks` under `session`.
+fn session_file_names_one_of(root: &Path, session: &str, tasks: &[SearchResult]) -> bool {
+    let path = root.join(".NeuroStrata").join("active_session.json");
+    let Some(mut file) = super::read_session_object(&path) else {
+        return false;
+    };
+    super::take_session_claims(&mut file)
+        .get(session)
+        .map(super::session_entry_task_ids)
+        .is_some_and(|ids| tasks.iter().any(|task| ids.contains(&task.id)))
 }
 
 struct Handoff<'a> {
@@ -2610,6 +2629,59 @@ mod tests {
         let reply = handle_session_event_at(end, f.store.clone(), "anonymous", NOW + 9).await;
         assert_eq!(reply["skipped"], json!(null), "{reply}");
         assert!(claim_of(&f.store, "t-1").await.ended.is_some());
+    }
+
+    /// The session file's lock is held, so the start cannot write the file: it
+    /// answers retryably, and its replay writes the file once the lock is free.
+    #[tokio::test]
+    async fn a_start_that_could_not_write_the_session_file_is_sent_again() {
+        let f = fixture().await;
+        seed(&f.store, "t-1", ("ses-a", None), &f.root(), NOW).await;
+        send(&f, event("end", "ses-a", &f.root()), NOW + 1).await;
+        let mut start = event("start", "ses-c", &f.root());
+        start["replaces"] = json!("ses-a");
+
+        let path = f.repo.path().join(".NeuroStrata/active_session.json");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let lock = super::super::SessionFileLock::acquire_blocking(&path).expect("lock");
+        let reply = send(&f, start.clone(), NOW + 2).await;
+        assert_eq!(http_status(&reply), 503, "{reply}");
+        assert_eq!(claim_of(&f.store, "t-1").await.holder.session_id, "ses-c");
+        assert!(!session_evidenced_in_root(f.repo.path(), NS, "ses-c"));
+        drop(lock);
+
+        let reply = send(&f, start, NOW + 4).await;
+        assert_eq!(http_status(&reply), 200, "{reply}");
+        assert!(session_evidenced_in_root(f.repo.path(), NS, "ses-c"));
+    }
+
+    /// A late replay changes nothing once the claim it moved belongs to a
+    /// third session or has ended.
+    #[tokio::test]
+    async fn a_late_replay_leaves_a_claim_that_moved_on_or_ended() {
+        for moved_on in [true, false] {
+            let f = fixture().await;
+            seed(&f.store, "t-1", ("ses-a", None), &f.root(), NOW).await;
+            send(&f, event("end", "ses-a", &f.root()), NOW + 1).await;
+            let mut first = event("start", "ses-c", &f.root());
+            first["replaces"] = json!("ses-a");
+            send(&f, first.clone(), NOW + 2).await;
+            send(&f, event("end", "ses-c", &f.root()), NOW + 3).await;
+            if moved_on {
+                let mut next = event("start", "ses-d", &f.root());
+                next["replaces"] = json!("ses-c");
+                send(&f, next, NOW + 4).await;
+                assert_eq!(claim_of(&f.store, "t-1").await.holder.session_id, "ses-d");
+            }
+            let task = task_of(&f.store, "t-1").await;
+            let file = session_file(f.repo.path());
+
+            let reply = send(&f, first, NOW + 5).await;
+            assert_eq!(http_status(&reply), 200, "{moved_on}: {reply}");
+            assert_eq!(reply["did"], json!([]), "{moved_on}: {reply}");
+            assert_eq!(task_of(&f.store, "t-1").await, task, "{moved_on}");
+            assert_eq!(session_file(f.repo.path()), file, "{moved_on}");
+        }
     }
 
     /// A subagent's claim moved in an earlier start, and the session's own
