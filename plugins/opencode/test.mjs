@@ -31,7 +31,7 @@ import plugin, {
   injectSubagentPrompt,
   WORKING_SET_FRAME_OPEN,
   WORKING_SET_FRAME_CLOSE,
-  wsProjectId
+  __workingSetTest
 } from './dist/index.js'
 
 function resetModuleState() {
@@ -575,6 +575,8 @@ test('opencode thin wrapper re-exports core surface and builds its own plugin', 
 })
 
 test('opencode default export handleHookEvent and handleClaudeHookEvent are aliased', async () => {
+  // No daemon: a subagent launch has no Golden Rules, so both aliases fail
+  // closed instead of shipping the generic header.
   const target = { prompt: 'refactor this file' }
   const out = await plugin.handleHookEvent({
     hook_event_name: 'PreToolUse',
@@ -582,8 +584,11 @@ test('opencode default export handleHookEvent and handleClaudeHookEvent are alia
     tool_input: target
   })
   assert.equal(out.continue, undefined) // #368 F3: no continue on PreToolUse
-  assert.equal(out.hookSpecificOutput.permissionDecision, 'allow')
-  assert.ok(target.prompt.includes('### NeuroStrata Task & Graph Context'))
+  assert.equal(out.hookSpecificOutput.permissionDecision, 'deny')
+  assert.equal(
+    target.prompt.includes('### NeuroStrata Task & Graph Context'),
+    false
+  )
 
   const target2 = { prompt: 'refactor this file too' }
   const out2 = await plugin.handleClaudeHookEvent({
@@ -592,8 +597,11 @@ test('opencode default export handleHookEvent and handleClaudeHookEvent are alia
     tool_input: target2
   })
   assert.equal(out2.continue, undefined) // #368 F3: no continue on PreToolUse
-  assert.equal(out2.hookSpecificOutput.permissionDecision, 'allow')
-  assert.ok(target2.prompt.includes('### NeuroStrata Task & Graph Context'))
+  assert.equal(out2.hookSpecificOutput.permissionDecision, 'deny')
+  assert.equal(
+    target2.prompt.includes('### NeuroStrata Task & Graph Context'),
+    false
+  )
 })
 
 test('OpenCode V2 execute.after mutates event.result.content and registers session.hook context/compaction', async () => {
@@ -1087,7 +1095,7 @@ test('hook runner rotates the deferred Golden Rules window on PostToolUse', asyn
   try {
     writeMarker(root, 'gc-opencode')
     mkdirSync(join(root, '.NeuroStrata'), { recursive: true })
-    const projectId = wsProjectId(root)
+    const projectId = __workingSetTest.projectId(root)
     const mkRule = (i) => {
       const id = `rule:deferred-${i}-${'x'.repeat(900)}`
       const summary = 's'.repeat(512)
@@ -1241,6 +1249,64 @@ test('OpenCode V2 context projects tier 0 into system and tier 2 into message ta
     assert.equal(typeof compaction.result.summary, 'string')
     assert.match(compaction.result.summary, /always claim first/)
     assert.match(compaction.result.summary, /task-v2-tier/)
+  } finally {
+    resetModuleState()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('OpenCode host lookup maps a child that started before the stream', async () => {
+  const root = canonicalTempDir('ns-opencode-host-parent-')
+  try {
+    writeMarker(root, 'gc-opencode-host-parent')
+    mkdirSync(join(root, '.NeuroStrata'), { recursive: true })
+    const path = join(root, '.NeuroStrata', 'active_session.json')
+    writeFileSync(
+      path,
+      JSON.stringify({
+        namespace: 'HostLookupNs',
+        session_id: 'ses-parent',
+        task_id: 'task-parent',
+        status: 'in_progress',
+        golden_rules: ['always claim first']
+      })
+    )
+    resetClientForTesting()
+    const asked = []
+    const sessionHooks = new Map()
+    await plugin.initialize({
+      location: { directory: root, project: { root, canonical: root } },
+      session: {
+        hook: (name, fn) => sessionHooks.set(name, fn),
+        get: async ({ sessionID }) => {
+          asked.push(sessionID)
+          return sessionID === 'ses-child'
+            ? { id: sessionID, parentID: 'ses-parent' }
+            : { id: sessionID }
+        }
+      },
+      tool: { hook() {} },
+      config: {
+        namespace: 'HostLookupNs',
+        endpoint: 'http://127.0.0.1:1/mcp',
+        requestTimeoutMs: 50,
+        intentDetection: { enabled: false, injectReminder: false }
+      }
+    })
+    const event = {
+      sessionID: 'ses-child',
+      system: [],
+      messages: [{ role: 'user', content: 'hello' }]
+    }
+    await sessionHooks.get('context')(event)
+    const saved = JSON.parse(readFileSync(path, 'utf8'))
+    assert.equal(saved.session_parents['ses-child'], 'ses-parent')
+    assert.equal(saved.working_set, undefined)
+    assert.equal(saved.child_working_sets['ses-child'].session_id, 'ses-child')
+    assert.ok(asked.includes('ses-child'), asked.join(','))
+    assert.ok(asked.includes('ses-parent'), asked.join(','))
+    assert.match(event.system[0].text, /always claim first/)
+    assert.match(event.messages[1].content, /task-parent/)
   } finally {
     resetModuleState()
     rmSync(root, { recursive: true, force: true })
