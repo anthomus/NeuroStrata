@@ -44377,6 +44377,22 @@ eurostrata\src\daemon.rs",
             let taken = reads.swap(0, std::sync::atomic::Ordering::Relaxed);
             assert_eq!(taken, expected, "{asked}");
         }
+
+        // A refused first read proves nothing: the list still finds the name.
+        let _busy_count = READ_TURNS_BUSY_TEST_LOCK.lock().await;
+        let held = VectorStore::as_any(store.as_ref())
+            .downcast_ref::<LadybugStore>()
+            .unwrap()
+            .hold_turn_for_tests()
+            .await;
+        let (resolved, ()) =
+            tokio::join!(crate::server::resolve_namespace(&store, "probe"), async {
+                while reads.load(std::sync::atomic::Ordering::Relaxed) < 2 {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+                drop(held);
+            });
+        assert_eq!(resolved, "Probe");
     }
 
     #[tokio::test]
