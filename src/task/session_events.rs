@@ -3054,12 +3054,9 @@ mod tests {
         assert_eq!(entry["task_ids"], json!(["t-2-own", "t-1-sub"]), "{entry}");
     }
 
-    /// A claim of another folder that the first start moved: the replay drops
-    /// the old session's entry from that folder's file, and the start folder's
-    /// file does not name the task.
-    #[tokio::test]
-    async fn a_replayed_start_refreshes_another_folders_session_file() {
-        let f = fixture().await;
+    /// `t-sub`, claimed by a subagent of `ses-a` in another folder of the
+    /// project, whose session file names it.
+    async fn claim_in_another_folder(f: &Fixture) -> tempfile::TempDir {
         let other = git_repo();
         crate::root_marker::write_new_marker(
             other.path(),
@@ -3077,6 +3074,16 @@ mod tests {
         .unwrap();
         let folder = other.path().to_string_lossy().into_owned();
         seed(&f.store, "t-sub", ("ses-a", Some("agent-1")), &folder, NOW).await;
+        other
+    }
+
+    /// A claim of another folder that the first start moved: the replay drops
+    /// the old session's entry from that folder's file, and the start folder's
+    /// file does not name the task.
+    #[tokio::test]
+    async fn a_replayed_start_refreshes_another_folders_session_file() {
+        let f = fixture().await;
+        let other = claim_in_another_folder(&f).await;
         send(&f, "admin", event("end", "ses-a", &f.root()), NOW + 1).await;
         interrupted_start(&f, NOW + 2).await;
         assert!(session_entry(other.path(), "ses-a").is_some());
@@ -3086,6 +3093,30 @@ mod tests {
         send(&f, "admin", start, NOW + 4).await;
         assert!(session_entry(other.path(), "ses-a").is_none());
         assert!(!session_evidenced_in_root(f.repo.path(), NS, "ses-c"));
+    }
+
+    /// Cleaning another folder's file is best effort: while that file is
+    /// locked, the start still answers ok, and the next refresh there drops
+    /// the old entry.
+    #[tokio::test]
+    async fn a_busy_file_in_another_folder_does_not_hold_up_the_start() {
+        let f = fixture().await;
+        let other = claim_in_another_folder(&f).await;
+        seed(&f.store, "t-own", ("ses-a", None), &f.root(), NOW).await;
+        send(&f, "admin", event("end", "ses-a", &f.root()), NOW + 1).await;
+        let path = other.path().join(".NeuroStrata/active_session.json");
+        let lock = super::super::SessionFileLock::acquire_blocking(&path).expect("lock");
+        let mut start = event("start", "ses-c", &f.root());
+        start["replaces"] = json!("ses-a");
+        let reply = send(&f, "admin", start, NOW + 2).await;
+        assert_eq!(http_status(&reply), 200, "{reply}");
+        assert!(session_entry(other.path(), "ses-a").is_some());
+        assert!(session_evidenced_in_root(f.repo.path(), NS, "ses-c"));
+        drop(lock);
+
+        super::super::refresh_active_session_file(&f.store, other.path(), NS, &[], None, None)
+            .await;
+        assert!(session_entry(other.path(), "ses-a").is_none());
     }
 
     /// A failed read of the Golden Rules does not empty the file's rules: the
