@@ -16491,6 +16491,88 @@ describe('pending lifecycle reports stay until the daemon takes them', () => {
     }
   })
 
+  it('ends saved at the same time push no report out before a request fails', async () => {
+    const d = await daemon('hang')
+    const root = folder()
+    const older = Array.from({ length: 10 }, (_, i) => `ses-${i}`)
+    const client = () =>
+      new LifecycleClient({
+        endpoint: d.endpoint,
+        token: null,
+        timeoutMs: 5000
+      })
+    try {
+      const now = Date.now()
+      older.forEach((id, i) =>
+        queuePendingSessionEvent(root, report('end', id), now - 10000 + i)
+      )
+      // Two ending sessions, each in its own process, both stopped mid-request.
+      const sends = ['ses-x', 'ses-y'].map((id) =>
+        client().sendSessionEvent(report('end', id), root)
+      )
+      const ids = () => pendingOf(root).map((e) => e.body.session_id)
+      assert.deepEqual(ids(), [...older, 'ses-x', 'ses-y'])
+      await Promise.all(sends)
+      assert.deepEqual(ids(), [...older.slice(2), 'ses-x', 'ses-y'])
+      // What a stopped hook left over the limit still goes out.
+      queuePendingSessionEvent(
+        root,
+        report('end', 'ses-z'),
+        Date.now(),
+        undefined,
+        undefined,
+        Infinity
+      )
+      d.state.status = 200
+      await client().sendSessionEvent(report('end', 'ses-last'), root)
+      assert.deepEqual(
+        d.reports.map((r) => r.session_id),
+        [...older.slice(2), 'ses-x', 'ses-y', 'ses-z', 'ses-last']
+      )
+      assert.deepEqual(pendingOf(root), [])
+    } finally {
+      d.close()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('a clear end is on disk before the record the next start pairs with', async () => {
+    const d = await daemon(200)
+    const root = folder()
+    try {
+      await lifecycleInitialize({
+        config: {
+          endpoint: d.endpoint,
+          namespace: 'LifecycleNs',
+          bearerToken: 't'
+        },
+        projectDir: root
+      })
+      // The process id is read for that record, right before it is written.
+      let onDisk
+      const env = {
+        get CLAUDE_PID() {
+          onDisk ??= pendingOf(root).map((e) => e.body.kind)
+          return '4242'
+        }
+      }
+      await writeSessionHandoff(
+        { hook_event_name: 'SessionEnd', session_id: 'ses-a', reason: 'clear' },
+        env
+      )
+      assert.deepEqual(onDisk, ['end'])
+      assert.deepEqual(
+        d.reports.map((r) => r.kind),
+        ['end']
+      )
+      assert.deepEqual(pendingOf(root), [])
+    } finally {
+      lifecycleReset()
+      d.close()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
   it('an end leaves a later start to its own session', async () => {
     const d = await daemon(200)
     const root = folder()

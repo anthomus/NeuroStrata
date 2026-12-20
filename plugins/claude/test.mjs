@@ -1636,15 +1636,16 @@ test('the working-set session start frame lists them too', async () => {
   }
 })
 
-// Claude Code cancels a SessionEnd hook that runs past its limit. Both the
-// package's runner and the installer's are stopped here in their first request.
+// Claude Code cancels a SessionEnd hook that runs past its limit. Each runner
+// that ships is stopped here in its first request: the three packages' own, and
+// the generic one the installer gives the other harnesses.
 test('an end hook stopped mid-request still reports the end on the next start', async () => {
   const embedded = readFileSync(
     new URL('../../src/task/harness_plugins.rs', import.meta.url),
     'utf8'
   ).match(/const CLI_HOOK_RUNNER_MJS: &str = r#"([\s\S]*?)"#;/)
   assert.ok(embedded, 'CLI_HOOK_RUNNER_MJS must be extractable')
-  for (const kind of ['package', 'installer']) {
+  for (const kind of ['claude', 'codex', 'github-cli', 'generic']) {
     const seen = []
     let hang = true
     let asked
@@ -1672,11 +1673,15 @@ test('an end hook stopped mid-request still reports the end on the next start', 
     let end
     try {
       let runner = RUNNER
-      if (kind === 'installer') {
-        const dir = join(repo, '.NeuroStrata', 'plugins', 'claude')
+      if (kind === 'codex' || kind === 'github-cli')
+        runner = fileURLToPath(
+          new URL(`../${kind}/cli-hook.mjs`, import.meta.url)
+        )
+      if (kind === 'generic') {
+        const dir = join(repo, '.NeuroStrata', 'plugins', 'opencode')
         mkdirSync(join(dir, 'dist'), { recursive: true })
         copyFileSync(
-          fileURLToPath(new URL('./dist/index.js', import.meta.url)),
+          fileURLToPath(new URL('../opencode/dist/index.js', import.meta.url)),
           join(dir, 'dist', 'index.js')
         )
         writeFileSync(
@@ -1716,7 +1721,10 @@ test('an end hook stopped mid-request still reports the end on the next start', 
         readFileSync(join(repo, '.NeuroStrata', 'active_session.json'), 'utf8')
       )
       assert.deepEqual(
-        (file.pending_events ?? []).map((e) => [e.body.kind, e.body.session_id]),
+        (file.pending_events ?? []).map((e) => [
+          e.body.kind,
+          e.body.session_id
+        ]),
         [['end', 'ses-a']],
         kind
       )

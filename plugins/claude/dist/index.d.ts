@@ -321,10 +321,9 @@ export declare function sessionEventAuthBinding(endpoint: string, token: string 
 /**
  * Keeps a report for a retry in `active_session.json` (#467's lock). Its
  * excerpt is not written: `transcriptPath` is, and the excerpt is read from
- * it again when the report goes out. Past `max` older ones go. Returns the
- * report's id, or undefined when the file could not be written.
+ * it again when the report goes out. Past `max` older ones go.
  */
-export declare function queuePendingSessionEvent(projectRoot: string, body: SessionEventBody, now?: number, transcriptPath?: string, auth?: string, max?: number): string | undefined;
+export declare function queuePendingSessionEvent(projectRoot: string, body: SessionEventBody, now?: number, transcriptPath?: string, auth?: string, max?: number, id?: string): boolean;
 export declare class NeuroStrataMCPClient {
     private readonly endpoint;
     private readonly token;
@@ -361,6 +360,19 @@ export declare class NeuroStrataMCPClient {
      */
     recallEpochUnsure(): Promise<boolean>;
     private postSessionEventOnce;
+    /** Ends on disk whose own `sendSessionEvent` has not begun. */
+    private readonly awaitingTurn;
+    private queue;
+    /**
+     * Keeps an `end` on disk before any request: the harness may stop an ending
+     * session at any moment, and without its end the next session cannot take
+     * the claims over. It pushes out no older report, since those may be about
+     * to go out; the queue's limit applies once a request fails. Returns the id
+     * `sendSessionEvent` takes, or undefined when the file was not written. Until
+     * that call this client's other reports leave the end where it is, so it does
+     * not overtake one that still waits for its turn.
+     */
+    queueEnd(body: SessionEventBody, projectRoot: string, transcriptPath?: string): string | undefined;
     /**
      * Sends a lifecycle report after any earlier ones still pending for
      * `projectRoot`, keeping order. A report the daemon did not answer is
@@ -368,14 +380,12 @@ export declare class NeuroStrataMCPClient {
      * earlier report finds the daemon still away, this one is queued without
      * a second request, so a hook waits for one timeout at most.
      *
-     * An `end` is queued before any request: the harness may stop the hook of
-     * an ending session at any moment, and without its end the next session
-     * cannot take the claims over. The other kinds are queued only after a
+     * An `end` is queued before any request (`queueEnd`); `queued` is its id
+     * when the caller did that already. The other kinds are queued only after a
      * failure: their session goes on, and the daemon epoch a `compact` starts
-     * must not start twice. The end may go one over the queue's limit until
-     * its request fails: the reports ahead of it may be about to go out.
+     * must not start twice.
      */
-    sendSessionEvent(rawBody: SessionEventBody, projectRoot: string, transcriptPath?: string): Promise<SessionEventResult>;
+    sendSessionEvent(rawBody: SessionEventBody, projectRoot: string, transcriptPath?: string, queued?: string): Promise<SessionEventResult>;
     /**
      * Sends the reports pending for `projectRoot`, oldest first, removing each
      * from the file once the daemon answers it. Returns false when the daemon
@@ -1150,8 +1160,10 @@ export declare function findReplacedSession(event: Record<string, unknown>, env:
 /**
  * SessionEnd (`end`) and PreCompact (`compact`): asks the daemon to write the
  * handoff note on the session's tasks, and on `end` to end its claims. A
- * Claude `/clear` end first records itself under its Claude process, so the
- * start that follows can take its claims over. Never throws.
+ * Claude `/clear` end also records itself under its Claude process, so the
+ * start that follows can take its claims over. The end is queued before that:
+ * a start that found the record first would be queued ahead of the end it
+ * waits for. Never throws.
  */
 export declare function writeSessionHandoff(event: Record<string, unknown>, env?: Record<string, string | undefined>): Promise<SessionEventResult | undefined>;
 /**
