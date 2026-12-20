@@ -1831,3 +1831,78 @@ test('cli-hook truncation cuts on grapheme clusters (F0229)', () => {
   assert.equal(keptMarks, base)
   assert.ok(!/[\u0300-\u036f]/.test(keptMarks), 'lone combining mark kept')
 })
+
+test('an Agent launch gets the task context block through the runner', async () => {
+  const server = http.createServer((req, res) => {
+    let body = ''
+    req.on('data', (c) => (body += c))
+    req.on('end', () => {
+      const { id, method } = JSON.parse(body)
+      const result =
+        method === 'tools/list'
+          ? { tools: [] }
+          : {
+              content: [
+                {
+                  type: 'text',
+                  text: JSON.stringify({
+                    tasks: [
+                      {
+                        id: 'task-other',
+                        status: 'in_progress',
+                        session_token: 'sid:0000000000000000',
+                        worktree: repo,
+                        subagent_prompt_injection: '### Context of task-other'
+                      },
+                      {
+                        id: 'task-1',
+                        status: 'in_progress',
+                        session_id: 'ses-a',
+                        subagent_prompt_injection: '### Context of task-1'
+                      }
+                    ]
+                  })
+                }
+              ]
+            }
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ jsonrpc: '2.0', id, result }))
+    })
+  })
+  await new Promise((done) => server.listen(0, '127.0.0.1', done))
+  const { base, repo } = lifecycleRepo(
+    `http://127.0.0.1:${server.address().port}/mcp`
+  )
+  try {
+    const launch = {
+      description: 'Short task',
+      prompt: 'do the work',
+      subagent_type: 'general-purpose',
+      model: 'sonnet',
+      run_in_background: true
+    }
+    const run = await runHookAsync(
+      {
+        hook_event_name: 'PreToolUse',
+        session_id: 'ses-a',
+        cwd: repo,
+        tool_name: 'Agent',
+        tool_input: launch
+      },
+      repo,
+      runnerEnv({ CLAUDE_PROJECT_DIR: repo })
+    )
+    assert.equal(run.status, 0, run.stderr)
+    const { prompt, ...others } = JSON.parse(run.stdout).hookSpecificOutput
+      .updatedInput
+    const { prompt: brief, ...launchOthers } = launch
+    assert.ok(prompt.includes('### Context of task-1'), prompt)
+    assert.ok(!prompt.includes('task-other'), prompt)
+    assert.ok(prompt.endsWith(brief), prompt)
+    assert.deepEqual(others, launchOthers)
+  } finally {
+    server.closeAllConnections?.()
+    server.close()
+    rmSync(base, { recursive: true, force: true })
+  }
+})
