@@ -300,18 +300,16 @@ function createHermesShim() {
     mutationsByScope.clear()
   }
 
-  async function injectSubagent(
-    input: any
-  ): Promise<{ ok: boolean; reason?: string }> {
+  async function injectSubagent(input: any): Promise<void> {
     const name = toolName(input)
-    if (!isSubagentTool(name)) return { ok: true }
+    if (!isSubagentTool(name)) return
     const targets: Record<string, unknown>[] = []
     for (const key of ['input', 'args']) {
       const target = asRecord(input?.[key])
       if (Object.keys(target).length > 0) targets.push(target)
     }
     if (targets.length === 0) targets.push(asRecord(input))
-    return guardSubagentPromptInjection(
+    await guardSubagentPromptInjection(
       targets,
       config.namespace,
       activeTaskId,
@@ -350,10 +348,7 @@ function createHermesShim() {
     await ctx?.hooks?.beforeToolCall?.(async (input: any) => {
       if (executeRegistered) {
         await markTool(input)
-        const injection = await injectSubagent(input)
-        if (!injection.ok) {
-          throw new Error(`Subagent launch blocked: ${injection.reason}`)
-        }
+        await injectSubagent(input)
         return
       }
       await beforeTool(input)
@@ -475,10 +470,7 @@ function createHermesShim() {
     const hostSession =
       asString(input?.session_id) ?? asString(input?.sessionID)
     await markTool(input)
-    const injection = await injectSubagent(input)
-    if (!injection.ok) {
-      throw new Error(`Subagent launch blocked: ${injection.reason}`)
-    }
+    await injectSubagent(input)
 
     if (HERMES_FILE_TOOLS.includes(name)) {
       const filePath =
@@ -623,20 +615,11 @@ function createHermesShim() {
       tool_use_id: event.tool_use_id
     })
     if (isSubagentTool(name)) {
-      const injection = await injectSubagent({
+      await injectSubagent({
         tool: name,
         input: toolInput,
         session_id: event.session_id
       })
-      if (!injection.ok) {
-        return {
-          hookSpecificOutput: {
-            hookEventName: 'PreToolUse',
-            permissionDecision: 'deny',
-            permissionDecisionReason: `Subagent launch blocked: ${injection.reason}`
-          }
-        }
-      }
     }
     if (HERMES_MUTATING_TOOLS.includes(name)) {
       const guard = await runMutatingToolGuard({

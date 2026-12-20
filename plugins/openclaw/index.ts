@@ -460,21 +460,12 @@ function createOpenClawShim() {
         const nested = asRecord(toolInput[key])
         if (Object.keys(nested).length > 0) targets.push(nested)
       }
-      const injection = await guardSubagentPromptInjection(
+      await guardSubagentPromptInjection(
         targets,
         config.namespace,
         activeTaskId,
         asString(event.session_id) ?? activeSessionId
       )
-      if (!injection.ok) {
-        return {
-          hookSpecificOutput: {
-            hookEventName: 'PreToolUse',
-            permissionDecision: 'deny',
-            permissionDecisionReason: `Subagent launch blocked: ${injection.reason}`
-          }
-        }
-      }
       return {
         hookSpecificOutput: {
           hookEventName: 'PreToolUse',

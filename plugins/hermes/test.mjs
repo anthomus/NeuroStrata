@@ -561,7 +561,7 @@ test('buildSubagentContextHeader includes required fields', () => {
   )
 })
 
-test('subagent launch fails closed when task_list errors (beforeToolCall)', async () => {
+test('subagent launch goes ahead when task_list errors (beforeToolCall)', async () => {
   const { server, url } = await createMockDaemonServer()
   const mod = await import('./dist/index.js')
   try {
@@ -583,21 +583,22 @@ test('subagent launch fails closed when task_list errors (beforeToolCall)', asyn
       logger: { info() {}, warn() {}, error() {} }
     })
     const target = { prompt: 'do the work' }
-    await assert.rejects(
-      () => hooks.beforeToolCall({ tool: 'subagent', input: target }),
-      /Subagent launch blocked/
-    )
-    assert.equal(target.prompt.includes(SUBAGENT_CONTEXT_MARKER), false)
+    await hooks.beforeToolCall({
+      tool: 'subagent',
+      session_id: 'ses-h1',
+      input: target
+    })
+    assert.ok(target.prompt.includes('could not be looked up'), target.prompt)
   } finally {
     mod.resetState()
     server.close()
   }
 })
 
-test('subagent hook denies on task_list error and allows with the daemon block', async () => {
-  for (const [taskListMode, decision] of [
-    ['error', 'deny'],
-    ['ok', 'allow']
+test('subagent hook allows the launch with and without the daemon block', async () => {
+  for (const [taskListMode, says] of [
+    ['error', 'could not be looked up'],
+    ['ok', '### Hermes daemon injection']
   ]) {
     const { server, url } = await createMockDaemonServer(0, { taskListMode })
     const mod = await import('./dist/index.js')
@@ -620,16 +621,8 @@ test('subagent hook denies on task_list error and allows with the daemon block',
         tool_name: 'Task',
         tool_input: target
       })
-      assert.equal(out.hookSpecificOutput.permissionDecision, decision)
-      if (decision === 'deny') {
-        assert.match(
-          out.hookSpecificOutput.permissionDecisionReason,
-          /Subagent launch blocked/
-        )
-        assert.equal(target.prompt.includes(SUBAGENT_CONTEXT_MARKER), false)
-      } else {
-        assert.ok(target.prompt.includes('### Hermes daemon injection'))
-      }
+      assert.equal(out.hookSpecificOutput.permissionDecision, 'allow')
+      assert.ok(target.prompt.includes(says), target.prompt)
     } finally {
       mod.resetState()
       server.close()
@@ -637,7 +630,7 @@ test('subagent hook denies on task_list error and allows with the daemon block',
   }
 })
 
-test('subagent launch fails closed for every core subagent tool name', async () => {
+test('every core subagent tool name is a launch', async () => {
   // The Hermes list must not drift from core's SUBAGENT_TOOLS: spawn_agent
   // and agent are subagent launches too.
   for (const name of ['spawn_agent', 'agent']) {
@@ -661,15 +654,9 @@ test('subagent launch fails closed for every core subagent tool name', async () 
         },
         logger: { info() {}, warn() {}, error() {} }
       })
-      await assert.rejects(
-        () =>
-          hooks.beforeToolCall({
-            tool: name,
-            input: { prompt: 'do the work' }
-          }),
-        /Subagent launch blocked/,
-        `${name} must be treated as a subagent launch`
-      )
+      const target = { prompt: 'do the work' }
+      await hooks.beforeToolCall({ tool: name, input: target })
+      assert.ok(target.prompt.includes(SUBAGENT_CONTEXT_MARKER), name)
     } finally {
       mod.resetState()
       server.close()
