@@ -588,7 +588,16 @@ async fn replace_session(
     if moved.is_empty() && elsewhere.is_empty() {
         return;
     }
-    let golden = super::collect_golden_rules(store, namespace, None).await;
+    // The files' rules are replaced with these, so a failed read must not pass
+    // for an empty list: the start fails, and its replay writes the files.
+    let golden = match super::try_collect_golden_rules(store, namespace).await {
+        Ok(golden) => golden,
+        Err(e) => {
+            did.failed
+                .push(format!("could not read the Golden Rules: {e}"));
+            return;
+        }
+    };
     // Another folder's session file may still map `old` to a claim that
     // moved: a refresh there drops that stale entry. It adds none for `new`,
     // whose session file is the start folder's. A folder with no session
@@ -626,7 +635,10 @@ async fn replace_session(
             );
             continue;
         }
-        super::refresh_active_session_file(store, other, namespace, &golden, None, None).await;
+        if !super::refresh_active_session_file(store, other, namespace, &golden, None, None).await {
+            did.failed
+                .push(format!("the session file in {folder} was not refreshed"));
+        }
     }
     if moved.is_empty() {
         return;
@@ -1699,6 +1711,7 @@ mod tests {
         inner: Arc<dyn VectorStore>,
         fail_writes: AtomicBool,
         fail_list: AtomicBool,
+        fail_pinned: AtomicBool,
         fail_write_id: std::sync::Mutex<Option<String>>,
         /// Reads of the registry row that still succeed; `None` fails none.
         registry_reads_left: std::sync::Mutex<Option<usize>>,
@@ -1832,6 +1845,16 @@ mod tests {
             self.inner.list(namespace, user_id, memory_type).await
         }
 
+        async fn list_pinned(
+            &self,
+            namespace: &str,
+        ) -> anyhow::Result<Vec<crate::traits::SearchResult>> {
+            if self.fail_pinned.load(Ordering::SeqCst) {
+                anyhow::bail!("injected list failure");
+            }
+            self.inner.list_pinned(namespace).await
+        }
+
         async fn generation_summary(
             &self,
             namespace: &str,
@@ -1955,6 +1978,7 @@ mod tests {
             inner: f.store.clone(),
             fail_writes: AtomicBool::new(true),
             fail_list: AtomicBool::new(false),
+            fail_pinned: AtomicBool::new(false),
             fail_write_id: std::sync::Mutex::new(None),
             registry_reads_left: Default::default(),
         });
@@ -2903,6 +2927,7 @@ mod tests {
                 inner: f.store.clone(),
                 fail_writes: AtomicBool::new(false),
                 fail_list: AtomicBool::new(false),
+                fail_pinned: AtomicBool::new(false),
                 fail_write_id: Default::default(),
                 registry_reads_left: std::sync::Mutex::new(Some(reads)),
             });
@@ -2933,6 +2958,7 @@ mod tests {
                 inner: f.store.clone(),
                 fail_writes: AtomicBool::new(false),
                 fail_list: AtomicBool::new(false),
+                fail_pinned: AtomicBool::new(false),
                 fail_write_id: Default::default(),
                 registry_reads_left: std::sync::Mutex::new(Some(0)),
             });
@@ -3035,6 +3061,21 @@ mod tests {
     #[tokio::test]
     async fn a_replayed_start_refreshes_another_folders_session_file() {
         let f = fixture().await;
+        let other = claim_in_another_folder(&f).await;
+        send(&f, "admin", event("end", "ses-a", &f.root()), NOW + 1).await;
+        interrupted_start(&f, NOW + 2).await;
+        assert!(session_entry(other.path(), "ses-a").is_some());
+
+        let mut start = event("start", "ses-c", &f.root());
+        start["replaces"] = json!("ses-a");
+        send(&f, "admin", start, NOW + 4).await;
+        assert!(session_entry(other.path(), "ses-a").is_none());
+        assert!(!session_evidenced_in_root(f.repo.path(), NS, "ses-c"));
+    }
+
+    /// A subagent of `ses-a` holds `t-sub` in another folder of the project,
+    /// whose session file names it.
+    async fn claim_in_another_folder(f: &Fixture) -> tempfile::TempDir {
         let other = git_repo();
         crate::root_marker::write_new_marker(
             other.path(),
@@ -3052,15 +3093,71 @@ mod tests {
         .unwrap();
         let folder = other.path().to_string_lossy().into_owned();
         seed(&f.store, "t-sub", ("ses-a", Some("agent-1")), &folder, NOW).await;
-        send(&f, "admin", event("end", "ses-a", &f.root()), NOW + 1).await;
-        interrupted_start(&f, NOW + 2).await;
-        assert!(session_entry(other.path(), "ses-a").is_some());
+        other
+    }
 
+    /// Whichever read of the registry fails, a start answers ok only when the
+    /// other folder's file has dropped the replaced session.
+    #[tokio::test]
+    async fn a_start_that_could_not_refresh_another_folder_is_sent_again() {
+        let mut refused = 0;
+        for reads in 0..6 {
+            let f = fixture().await;
+            let other = claim_in_another_folder(&f).await;
+            send(&f, "admin", event("end", "ses-a", &f.root()), NOW + 1).await;
+            let flaky = Arc::new(FlakyStore {
+                inner: f.store.clone(),
+                fail_writes: AtomicBool::new(false),
+                fail_list: AtomicBool::new(false),
+                fail_pinned: AtomicBool::new(false),
+                fail_write_id: Default::default(),
+                registry_reads_left: std::sync::Mutex::new(Some(reads)),
+            });
+            let mut start = event("start", "ses-c", &f.root());
+            start["replaces"] = json!("ses-a");
+            let ev = SessionEvent::from_json(&start);
+            let reply = handle_session_event_at(ev, flaky, "admin", NOW + 2).await;
+            let dropped = session_entry(other.path(), "ses-a").is_none();
+            let status = if dropped { 200 } else { 503 };
+            assert_eq!(http_status(&reply), status, "{reads}: {reply}");
+            refused += usize::from(!dropped);
+
+            let reply = send(&f, "admin", start, NOW + 4).await;
+            assert_eq!(http_status(&reply), 200, "{reads}: {reply}");
+            assert!(session_entry(other.path(), "ses-a").is_none());
+        }
+        assert!(refused >= 3, "only {refused} reads were made to fail");
+    }
+
+    /// A failed read of the Golden Rules does not empty the file's rules: the
+    /// file stays as it is, and the start is sent again.
+    #[tokio::test]
+    async fn a_start_that_could_not_read_the_golden_rules_is_sent_again() {
+        let f = fixture().await;
+        seed(&f.store, "t-1", ("ses-a", None), &f.root(), NOW).await;
+        send(&f, "admin", event("end", "ses-a", &f.root()), NOW + 1).await;
+        let path = f.repo.path().join(".NeuroStrata/active_session.json");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let file = json!({ "namespace": NS, "golden_rules": ["keep me"] }).to_string();
+        std::fs::write(&path, &file).unwrap();
+        let flaky = Arc::new(FlakyStore {
+            inner: f.store.clone(),
+            fail_writes: AtomicBool::new(false),
+            fail_list: AtomicBool::new(false),
+            fail_pinned: AtomicBool::new(true),
+            fail_write_id: Default::default(),
+            registry_reads_left: Default::default(),
+        });
         let mut start = event("start", "ses-c", &f.root());
         start["replaces"] = json!("ses-a");
-        send(&f, "admin", start, NOW + 4).await;
-        assert!(session_entry(other.path(), "ses-a").is_none());
-        assert!(!session_evidenced_in_root(f.repo.path(), NS, "ses-c"));
+        let ev = SessionEvent::from_json(&start);
+        let reply = handle_session_event_at(ev, flaky, "admin", NOW + 2).await;
+        assert_eq!(http_status(&reply), 503, "{reply}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), file);
+
+        let reply = send(&f, "admin", start, NOW + 4).await;
+        assert_eq!(http_status(&reply), 200, "{reply}");
+        assert!(session_evidenced_in_root(f.repo.path(), NS, "ses-c"));
     }
 
     /// An in-progress task with a legacy claim (the old fields only) that
@@ -4487,6 +4584,7 @@ mod tests {
             inner: f.store.clone(),
             fail_writes: AtomicBool::new(false),
             fail_list: AtomicBool::new(false),
+            fail_pinned: AtomicBool::new(false),
             fail_write_id: std::sync::Mutex::new(Some("t-2".to_string())),
             registry_reads_left: Default::default(),
         });

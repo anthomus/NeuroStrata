@@ -5099,7 +5099,8 @@ async fn persist_active_session_file_async(
 /// worktree: the task the file already names (a claim that may have landed
 /// after the snapshot listed the tasks), else `candidate` (the task the
 /// snapshot found), else none. If a row cannot be read, the file is left as
-/// it is.
+/// it is. Returns whether the file was handed to the writer, so `false` means
+/// it was left as it is.
 pub(crate) async fn refresh_active_session_file(
     store: &Arc<dyn VectorStore>,
     project_root: &std::path::Path,
@@ -5107,7 +5108,7 @@ pub(crate) async fn refresh_active_session_file(
     golden_rules: &[SearchResult],
     claimed: Option<(&str, &MemoryPayload)>,
     candidate: Option<&str>,
-) {
+) -> bool {
     // Read the registry root before taking the file lock: a slow store must
     // not extend the lock's hold, and the root is needed for the cross-checkout
     // guard below.
@@ -5115,7 +5116,7 @@ pub(crate) async fn refresh_active_session_file(
         Ok(r) => r,
         Err(e) => {
             tracing::warn!(namespace = %namespace, error = %e, "refusing session-file refresh: registry root ambiguous/unreadable");
-            return;
+            return false;
         }
     };
     // The per-session entries are checked before the lock for the same
@@ -5155,7 +5156,7 @@ pub(crate) async fn refresh_active_session_file(
             reason = %reason,
             "refusing to refresh the session file in a root that does not belong to this namespace"
         );
-        return;
+        return false;
     }
     if let Some((claimed_id, claimed_payload)) = claimed {
         // A completion may land between the claim's save and this lock. Re-read
@@ -5190,8 +5191,9 @@ pub(crate) async fn refresh_active_session_file(
                 stale_observed_at,
             )
             .await;
+            return true;
         }
-        return;
+        return false;
     }
     enum SnapshotOwnership {
         /// The task the file already names, with the session id it names.
@@ -5230,7 +5232,7 @@ pub(crate) async fn refresh_active_session_file(
                 break;
             }
             Ok(_) => {}
-            Err(()) => return,
+            Err(()) => return false,
         }
     }
     // Re-read after filtering: a completion that landed in between must clear
@@ -5262,7 +5264,7 @@ pub(crate) async fn refresh_active_session_file(
         (RefreshWrite::Payload(payload), Some(id)) => Some((id, payload)),
         (RefreshWrite::Payload(_), None) => None,
         (RefreshWrite::Clear, _) => None,
-        (RefreshWrite::Leave, _) => return,
+        (RefreshWrite::Leave, _) => return false,
     };
     // The task selected as the file's active top-level is live by construction
     // (revalidated above). Its holder must be attestable even if the pre-lock
@@ -5281,6 +5283,7 @@ pub(crate) async fn refresh_active_session_file(
         stale_observed_at,
     )
     .await;
+    true
 }
 
 /// After a note is saved on `task`: refresh each session file whose top level
