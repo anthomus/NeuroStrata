@@ -12514,7 +12514,7 @@ impl LadybugStore {
                 conn,
                 &namespace,
                 declared.iter().map(|(_, spec)| spec.target_id.as_str()),
-            )?;
+            );
             let mut out: Vec<serde_json::Value> = Vec::new();
             for (declaring_id, spec) in &declared {
                 let target = spec.target_id.as_str();
@@ -29437,27 +29437,34 @@ fn existing_nodes(
     conn: &Connection,
     ids: &std::collections::BTreeSet<String>,
 ) -> Result<HashMap<String, LinkedNode>> {
+    let mut nodes = HashMap::new();
+    let ids: Vec<&String> = ids.iter().collect();
+    for batch in ids.chunks(TARGET_LOOKUP_BATCH) {
+        nodes.extend(existing_nodes_batch(conn, batch)?);
+    }
+    Ok(nodes)
+}
+
+fn existing_nodes_batch(conn: &Connection, ids: &[&String]) -> Result<HashMap<String, LinkedNode>> {
     let quoted: Vec<String> = ids
         .iter()
         .map(|id| format!("'{}'", escape_ladybug_string(id)))
         .collect();
+    let query = format!(
+        "UNWIND [{}] AS wanted MATCH (b:Memory) WHERE b.id = wanted AND {} RETURN b.id, b.namespace, b.memory_type",
+        quoted.join(", "),
+        non_quarantine_predicate("b")
+    );
     let mut nodes = HashMap::new();
-    for batch in quoted.chunks(TARGET_LOOKUP_BATCH) {
-        let query = format!(
-            "UNWIND [{}] AS wanted MATCH (b:Memory) WHERE b.id = wanted AND {} RETURN b.id, b.namespace, b.memory_type",
-            batch.join(", "),
-            non_quarantine_predicate("b")
+    for row in conn.query(&query)? {
+        let row = row.row_result()?;
+        nodes.insert(
+            format!("{}", row[0]),
+            LinkedNode {
+                namespace: format!("{}", row[1]),
+                memory_type: format!("{}", row[2]),
+            },
         );
-        for row in conn.query(&query)? {
-            let row = row.row_result()?;
-            nodes.insert(
-                format!("{}", row[0]),
-                LinkedNode {
-                    namespace: format!("{}", row[1]),
-                    memory_type: format!("{}", row[2]),
-                },
-            );
-        }
     }
     Ok(nodes)
 }
@@ -29466,12 +29473,24 @@ fn existing_nodes(
 /// every declaration at once. A qualified target counts as written, else as its
 /// path in this namespace; any other follows `resolve_target_on_write`. That one
 /// scans the table for each target; this looks all candidates up by key. A
-/// failed read is an error: the targets share it, so it says nothing about any.
+/// target with a candidate in a batch that could not be read fails, as its own
+/// lookup would have; the other targets still resolve.
 fn resolve_declared_targets<'a>(
     conn: &Connection,
     namespace: &str,
     targets: impl Iterator<Item = &'a str>,
-) -> Result<HashMap<&'a str, crate::traits::TargetResolution>> {
+) -> HashMap<&'a str, crate::traits::TargetResolution> {
+    resolve_declared_targets_with(conn, namespace, targets, existing_nodes_batch)
+}
+
+/// `resolve_declared_targets` with the batch read as a seam, so a test can make
+/// one batch fail.
+fn resolve_declared_targets_with<'a>(
+    conn: &Connection,
+    namespace: &str,
+    targets: impl Iterator<Item = &'a str>,
+    read_batch: impl Fn(&Connection, &[&String]) -> Result<HashMap<String, LinkedNode>>,
+) -> HashMap<&'a str, crate::traits::TargetResolution> {
     use crate::traits::TargetResolution;
     let separator = crate::parser::ingest::NAMESPACE_SEPARATOR;
     let own_prefix = format!("{namespace}{separator}");
@@ -29496,10 +29515,26 @@ fn resolve_declared_targets<'a>(
             wanted.extend(declared_target_candidates(namespace, active_gen, path));
         }
     }
-    let nodes = existing_nodes(conn, &wanted)?;
-    Ok(paths
+    let wanted: Vec<&String> = wanted.iter().collect();
+    let mut nodes = HashMap::new();
+    let mut unread: HashMap<&str, String> = HashMap::new();
+    for batch in wanted.chunks(TARGET_LOOKUP_BATCH) {
+        match read_batch(conn, batch) {
+            Ok(found) => nodes.extend(found),
+            Err(e) => unread.extend(batch.iter().map(|id| (id.as_str(), e.to_string()))),
+        }
+    }
+    paths
         .into_iter()
         .map(|(target, path)| {
+            let mut asked = vec![target.to_string()];
+            if let Some(path) = path {
+                asked.push(path.to_string());
+                asked.extend(declared_target_candidates(namespace, active_gen, path));
+            }
+            if let Some(e) = asked.iter().find_map(|id| unread.get(id.as_str())) {
+                return (target, TargetResolution::Failed(e.clone()));
+            }
             let resolution = match path {
                 _ if target.contains(separator) && nodes.contains_key(target) => {
                     TargetResolution::Resolved(target.to_string())
@@ -29527,7 +29562,7 @@ fn resolve_declared_targets<'a>(
             };
             (target, resolution)
         })
-        .collect())
+        .collect()
 }
 
 /// The typed "could not get the store turn in time" condition.
@@ -44946,7 +44981,7 @@ eurostrata\src\daemon.rs",
                     conn.query(seed)?;
                 }
                 let together =
-                    resolve_declared_targets(conn, "probe", targets.iter().map(String::as_str))?;
+                    resolve_declared_targets(conn, "probe", targets.iter().map(String::as_str));
                 let kind = |resolution: &crate::traits::TargetResolution| match resolution {
                     crate::traits::TargetResolution::Ambiguous(ids) => {
                         let mut ids = ids.clone();
@@ -44979,9 +45014,10 @@ eurostrata\src\daemon.rs",
             .unwrap();
     }
 
-    /// A failed lookup must not report good links as broken.
+    /// A failed lookup must not report good links as broken: only the links it
+    /// could not read are `unresolvable`, as when each had its own lookup.
     #[tokio::test]
-    async fn a_failed_target_lookup_fails_the_broken_link_check() {
+    async fn a_failed_target_lookup_marks_only_its_own_links() {
         let store = retired_test_store().await;
         store
             .with_conn(|conn| {
@@ -45002,8 +45038,41 @@ eurostrata\src\daemon.rs",
             })
             .await
             .unwrap();
-        let reply = store.dangling_edges("probe").await;
-        assert!(reply.is_err(), "{reply:?}");
+        let reply = store.dangling_edges("probe").await.unwrap();
+        let reasons: Vec<&str> = reply.iter().filter_map(|e| e["reason"].as_str()).collect();
+        assert_eq!(reasons, ["unresolvable"], "{reply:?}");
+
+        // Past one batch, only the targets of the batch that failed are. A
+        // qualified target of another project is looked up as written.
+        store
+            .with_conn(|conn| {
+                let mut targets: Vec<String> = (0..TARGET_LOOKUP_BATCH)
+                    .map(|i| format!("other::a{i:04}"))
+                    .collect();
+                targets.push("other::zzz-lost".to_string());
+                let resolutions = resolve_declared_targets_with(
+                    conn,
+                    "probe",
+                    targets.iter().map(String::as_str),
+                    // The table is broken by now: answer the other batches here.
+                    |_, batch| {
+                        if batch.iter().any(|id| id.as_str() == "other::zzz-lost") {
+                            anyhow::bail!("this batch failed");
+                        }
+                        Ok(HashMap::new())
+                    },
+                );
+                for target in &targets {
+                    let failed = matches!(
+                        resolutions[target.as_str()],
+                        crate::traits::TargetResolution::Failed(_)
+                    );
+                    assert_eq!(failed, target == "other::zzz-lost", "{target}");
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
     }
 
     /// Reading the types together finds what `get` finds one by one, a row
