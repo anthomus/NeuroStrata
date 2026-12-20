@@ -635,10 +635,9 @@ async fn replace_session(
             );
             continue;
         }
-        if !super::refresh_active_session_file(store, other, namespace, &golden, None, None).await {
-            did.failed
-                .push(format!("the session file in {folder} was not refreshed"));
-        }
+        // Best effort: an entry left behind authorizes nothing (a report still
+        // needs a claim its session holds), and the next refresh there drops it.
+        super::refresh_active_session_file(store, other, namespace, &golden, None, None).await;
     }
     if moved.is_empty() {
         return;
@@ -3061,21 +3060,6 @@ mod tests {
     #[tokio::test]
     async fn a_replayed_start_refreshes_another_folders_session_file() {
         let f = fixture().await;
-        let other = claim_in_another_folder(&f).await;
-        send(&f, "admin", event("end", "ses-a", &f.root()), NOW + 1).await;
-        interrupted_start(&f, NOW + 2).await;
-        assert!(session_entry(other.path(), "ses-a").is_some());
-
-        let mut start = event("start", "ses-c", &f.root());
-        start["replaces"] = json!("ses-a");
-        send(&f, "admin", start, NOW + 4).await;
-        assert!(session_entry(other.path(), "ses-a").is_none());
-        assert!(!session_evidenced_in_root(f.repo.path(), NS, "ses-c"));
-    }
-
-    /// A subagent of `ses-a` holds `t-sub` in another folder of the project,
-    /// whose session file names it.
-    async fn claim_in_another_folder(f: &Fixture) -> tempfile::TempDir {
         let other = git_repo();
         crate::root_marker::write_new_marker(
             other.path(),
@@ -3093,40 +3077,15 @@ mod tests {
         .unwrap();
         let folder = other.path().to_string_lossy().into_owned();
         seed(&f.store, "t-sub", ("ses-a", Some("agent-1")), &folder, NOW).await;
-        other
-    }
+        send(&f, "admin", event("end", "ses-a", &f.root()), NOW + 1).await;
+        interrupted_start(&f, NOW + 2).await;
+        assert!(session_entry(other.path(), "ses-a").is_some());
 
-    /// Whichever read of the registry fails, a start answers ok only when the
-    /// other folder's file has dropped the replaced session.
-    #[tokio::test]
-    async fn a_start_that_could_not_refresh_another_folder_is_sent_again() {
-        let mut refused = 0;
-        for reads in 0..6 {
-            let f = fixture().await;
-            let other = claim_in_another_folder(&f).await;
-            send(&f, "admin", event("end", "ses-a", &f.root()), NOW + 1).await;
-            let flaky = Arc::new(FlakyStore {
-                inner: f.store.clone(),
-                fail_writes: AtomicBool::new(false),
-                fail_list: AtomicBool::new(false),
-                fail_pinned: AtomicBool::new(false),
-                fail_write_id: Default::default(),
-                registry_reads_left: std::sync::Mutex::new(Some(reads)),
-            });
-            let mut start = event("start", "ses-c", &f.root());
-            start["replaces"] = json!("ses-a");
-            let ev = SessionEvent::from_json(&start);
-            let reply = handle_session_event_at(ev, flaky, "admin", NOW + 2).await;
-            let dropped = session_entry(other.path(), "ses-a").is_none();
-            let status = if dropped { 200 } else { 503 };
-            assert_eq!(http_status(&reply), status, "{reads}: {reply}");
-            refused += usize::from(!dropped);
-
-            let reply = send(&f, "admin", start, NOW + 4).await;
-            assert_eq!(http_status(&reply), 200, "{reads}: {reply}");
-            assert!(session_entry(other.path(), "ses-a").is_none());
-        }
-        assert!(refused >= 3, "only {refused} reads were made to fail");
+        let mut start = event("start", "ses-c", &f.root());
+        start["replaces"] = json!("ses-a");
+        send(&f, "admin", start, NOW + 4).await;
+        assert!(session_entry(other.path(), "ses-a").is_none());
+        assert!(!session_evidenced_in_root(f.repo.path(), NS, "ses-c"));
     }
 
     /// A failed read of the Golden Rules does not empty the file's rules: the
