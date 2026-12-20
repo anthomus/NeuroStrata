@@ -14485,8 +14485,12 @@ async fn handle_search_memory(
             .await
     };
     let busy = outcome_res.as_ref().err().and_then(|e| {
-        tracing::warn!("search_memory search failed for '{namespace}': {e}");
-        crate::store::ladybug::store_busy_message(e)
+        let busy = crate::store::ladybug::store_busy_message(e);
+        // The store logs a refusal itself, and limits how often.
+        if busy.is_none() {
+            tracing::warn!("search_memory search failed for '{namespace}': {e}");
+        }
+        busy
     });
     if let Ok(outcome) = outcome_res {
         let mode = outcome.mode;
@@ -18952,6 +18956,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_search_refused_by_a_busy_store_says_so() {
+        let _busy_count = crate::store::ladybug::READ_TURNS_BUSY_TEST_LOCK
+            .lock()
+            .await;
         for mode in ["hybrid", "vector"] {
             let (store, _) = store_with_one_rule("probe").await;
             let held = crate::traits::VectorStore::as_any(store.as_ref())
