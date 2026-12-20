@@ -13019,7 +13019,8 @@ impl LadybugStore {
     }
 
     /// Advisory shape warnings for every row in the namespace (F18). Never blocks.
-    pub async fn shape_warnings(&self, namespace: &str) -> Result<Vec<serde_json::Value>> {
+    #[cfg(test)]
+    async fn shape_warnings(&self, namespace: &str) -> Result<Vec<serde_json::Value>> {
         let rows = self.list(namespace, None, None).await?;
         self.shape_warnings_for(namespace, &rows).await
     }
