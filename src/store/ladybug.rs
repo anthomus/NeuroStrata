@@ -293,7 +293,8 @@ type RowIter<'a> = Box<dyn Iterator<Item = Result<(String, MemoryPayload)>> + 'a
 ///
 /// The engine reads every returned column for the whole scan, also of the rows
 /// the condition leaves out. So the scan returns ids only and the rows are read
-/// by key, unless more than `by_key` match and one scan is cheaper. No write
+/// by key. When more than `by_key` match, that is slower than a second scan,
+/// for whole rows, which is then used instead. No write
 /// can come between the two reads: the turn keeps writers out.
 fn rows_where<'a>(conn: &'a Connection, condition: &str, by_key: usize) -> Result<RowIter<'a>> {
     if by_key > 0 {
@@ -44354,6 +44355,14 @@ eurostrata\src\daemon.rs",
             assert!(
                 !store.is_registered_namespace(name).await.unwrap(),
                 "{name}"
+            );
+        }
+        // The other spellings still go through the list of namespaces.
+        let store: Arc<dyn VectorStore> = Arc::new(store);
+        for (asked, stored) in [("Probe", "Probe"), ("probe", "Probe"), ("PLAIN", "plain")] {
+            assert_eq!(
+                crate::server::resolve_namespace(&store, asked).await,
+                stored
             );
         }
     }

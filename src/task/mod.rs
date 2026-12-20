@@ -7092,6 +7092,9 @@ async fn record_graph_query_inner(
             }
         }
     }
+    // A busy store has not said that the project has no root, so the entry must
+    // not go to the folder the daemon runs in, which can be another project.
+    let mut root_unread = false;
     if project_root.is_none() && !hint_under_home {
         match crate::registry::find_active_registry_row(
             store.as_ref(),
@@ -7111,6 +7114,7 @@ async fn record_graph_query_inner(
             }
             Ok(None) => {}
             Err(e) => {
+                root_unread |= crate::store::ladybug::is_store_busy(&e);
                 tracing::warn!(
                     namespace = %ns,
                     error = %crate::registry::registry_error_message(&ns, &e),
@@ -7120,20 +7124,23 @@ async fn record_graph_query_inner(
         }
     }
     if project_root.is_none() && !hint_under_home {
-        if let Ok(dirs) = store.list(&ns, None, Some("directory")).await {
-            for d in &dirs {
-                if let Some(p) = d
-                    .payload
-                    .metadata
-                    .get("absolute_path")
-                    .and_then(|v| v.as_str())
-                {
-                    if std::path::Path::new(p).join(".git").exists() {
-                        project_root = Some(p.to_string());
-                        break;
+        match store.list(&ns, None, Some("directory")).await {
+            Ok(dirs) => {
+                for d in &dirs {
+                    if let Some(p) = d
+                        .payload
+                        .metadata
+                        .get("absolute_path")
+                        .and_then(|v| v.as_str())
+                    {
+                        if std::path::Path::new(p).join(".git").exists() {
+                            project_root = Some(p.to_string());
+                            break;
+                        }
                     }
                 }
             }
+            Err(e) => root_unread |= crate::store::ladybug::is_store_busy(&e),
         }
     }
     // Panel C14/C15: one dispatch increments ONE counter — the dispatching
@@ -7181,7 +7188,7 @@ async fn record_graph_query_inner(
             }
         }
     }
-    if project_root.is_none() && !hint_under_home {
+    if project_root.is_none() && !hint_under_home && !root_unread {
         // Start from `resolve_project_root()` (which honors `NEUROSTRATA_PROJECT_ROOT`
         // before falling back to `std::env::current_dir()`) and walk up to the
         // nearest folder holding `.git` or `.NeuroStrata`.
@@ -20243,6 +20250,44 @@ exit 0
         let logs = String::from_utf8_lossy(&buf.lock().unwrap()).to_string();
         assert!(logs.contains("AMBIGUOUS_REGISTRY_ROWS"), "{logs}");
         assert!(!logs.contains("z-row,a-row"), "{logs}");
+    }
+
+    /// A lookup's line needs no task list, so a busy store does not lose it.
+    /// When the project's root is not known, no other project gets the line.
+    #[test]
+    fn a_lookup_on_a_busy_store_is_recorded_in_its_own_project_only() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _env = crate::daemon::project_root_env_test_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let (daemon_root, own_root) = (dir.path().join("daemon"), dir.path().join("own"));
+        for root in [&daemon_root, &own_root] {
+            std::fs::create_dir_all(root.join(".git")).unwrap();
+        }
+        let _root = crate::rebac::tests::EnvGuard::set(
+            "NEUROSTRATA_PROJECT_ROOT",
+            &daemon_root.to_string_lossy(),
+        );
+        let ledger = |root: &std::path::Path| root.join(".NeuroStrata/session_queries.json");
+        rt.block_on(async {
+            let store = store_with_namespace("BUSY").await;
+            let held = VectorStore::as_any(store.as_ref())
+                .downcast_ref::<crate::store::LadybugStore>()
+                .unwrap()
+                .hold_turn_for_tests()
+                .await;
+            for caller_root in [None, Some(own_root.to_str().unwrap())] {
+                let tool = "neurostrata_memories_for_file";
+                record_session_query_path(&store, "BUSY", tool, "src/main.rs", caller_root, None)
+                    .await;
+            }
+            drop(held);
+        });
+        assert!(!ledger(&daemon_root).exists());
+        let own = std::fs::read_to_string(ledger(&own_root)).unwrap();
+        assert!(own.contains("src/main.rs"), "{own}");
     }
 
     #[test]
