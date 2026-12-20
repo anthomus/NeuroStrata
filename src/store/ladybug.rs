@@ -255,32 +255,43 @@ fn payload_of_row(row: &[lbug::Value]) -> MemoryPayload {
 
 /// Reads rows by primary key, one index lookup per id: `m.id IN [...]` would
 /// scan the table. Ids without a row (in `namespace`, when given) are absent.
+///
+/// The ids go out `KEY_READ_BATCH` at a time, which bounds the statement's text.
 fn rows_by_id<'a>(
     conn: &Connection,
     namespace: Option<&str>,
     ids: impl IntoIterator<Item = &'a str>,
 ) -> Result<HashMap<String, MemoryPayload>> {
-    let mut seen = HashSet::new();
-    let id_list = ids
-        .into_iter()
-        .filter(|id| seen.insert(*id))
-        .map(|id| format!("'{}'", escape_ladybug_string(id)))
-        .collect::<Vec<_>>()
-        .join(", ");
-    if id_list.is_empty() {
-        return Ok(HashMap::new());
-    }
     let in_namespace = namespace.map_or(String::new(), |namespace| {
         format!(" AND m.namespace = '{}'", escape_ladybug_string(namespace))
     });
     let mut rows = HashMap::new();
-    for row in conn.query(&format!(
-        "UNWIND [{id_list}] AS wanted MATCH (m:Memory) WHERE m.id = wanted{in_namespace} RETURN m.id, m.content, m.user_id, m.memory_type, m.agent_name, m.location, m.location_lines, m.metadata"
-    ))? {
-        let row = row.row_result()?;
-        rows.insert(format!("{}", row[0]), payload_of_row(&row));
+    for id_list in key_read_batches(ids) {
+        for row in conn.query(&format!(
+            "UNWIND [{id_list}] AS wanted MATCH (m:Memory) WHERE m.id = wanted{in_namespace} RETURN m.id, m.content, m.user_id, m.memory_type, m.agent_name, m.location, m.location_lines, m.metadata"
+        ))? {
+            let row = row.row_result()?;
+            rows.insert(format!("{}", row[0]), payload_of_row(&row));
+        }
     }
     Ok(rows)
+}
+
+/// The most ids one read by key names.
+const KEY_READ_BATCH: usize = 500;
+
+/// The distinct ids as lists for `UNWIND [...]`, `KEY_READ_BATCH` in each.
+fn key_read_batches<'a>(ids: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let quoted: Vec<String> = ids
+        .into_iter()
+        .filter(|id| seen.insert(*id))
+        .map(|id| format!("'{}'", escape_ladybug_string(id)))
+        .collect();
+    quoted
+        .chunks(KEY_READ_BATCH)
+        .map(|batch| batch.join(", "))
+        .collect()
 }
 
 /// The stored id a qualified id reads from when no row carries that id itself:
@@ -347,26 +358,26 @@ fn recheck_rows<const N: usize>(
     Ok(kept)
 }
 
-/// Whether JSON text spells a character as `\uXXXX`, so that it can hold a name
-/// that is not found in it as written. An escaped backslash before a `u`, as in
-/// a Windows path, is not one.
-fn has_unicode_escape(json: &str) -> bool {
+/// Whether JSON text spells a character as `\uXXXX`, or a slash as `\/`, so that
+/// it can hold a name that is not found in it as written. An escaped backslash
+/// before a `u`, as in a Windows path, is not one.
+fn has_optional_escape(json: &str) -> bool {
     let mut bytes = json.bytes();
     while let Some(byte) = bytes.next() {
-        if byte == b'\\' && bytes.next() == Some(b'u') {
+        if byte == b'\\' && matches!(bytes.next(), Some(b'u' | b'/')) {
             return true;
         }
     }
     false
 }
 
-/// The rows of the exact-name pre-pass that can carry one of `targets` as their
-/// location, content or a metadata string, ignoring case; the caller decides.
+/// The rows of the exact-name pre-pass that carry one of `targets` as their
+/// location, content or a top-level metadata string, ignoring case.
 ///
 /// Whole rows are read for these only. The scan passes over every searchable
 /// row of the namespace, so it leaves out each content too long to equal a
-/// target, and it looks for the target in the metadata's text before anything
-/// is parsed.
+/// target, and it looks for the target in the metadata's text before it parses
+/// any: the text also holds the keys, which are not matches.
 fn exact_name_candidates(
     conn: &Connection,
     condition: &str,
@@ -399,14 +410,23 @@ fn exact_name_candidates(
         let is_name = |value: &lbug::Value| names.contains(&format!("{value}").to_lowercase());
         let in_metadata = || {
             let text = format!("{}", row[2]);
-            if has_unicode_escape(&text) {
-                return true;
+            if !has_optional_escape(&text) {
+                let mut lower = text.to_lowercase();
+                if has_sigma {
+                    lower = lower.replace('ς', "σ");
+                }
+                if !in_json.iter().any(|name| lower.contains(name)) {
+                    return false;
+                }
             }
-            let mut text = text.to_lowercase();
-            if has_sigma {
-                text = text.replace('ς', "σ");
-            }
-            in_json.iter().any(|name| text.contains(name))
+            parse_metadata_or_warn(&text, "metadata")
+                .as_object()
+                .is_some_and(|fields| {
+                    fields
+                        .values()
+                        .filter_map(Value::as_str)
+                        .any(|value| names.contains(&value.to_lowercase()))
+                })
         };
         if is_name(&row[1]) || is_name(&row[3]) || in_metadata() {
             ids.push(format!("{}", row[0]));
@@ -2226,10 +2246,11 @@ pub struct LadybugStore {
     ///
     /// The census used to cost one query per 128 hit ids, so the total work
     /// grew with the pre-limit hit count. It is folded into the candidate
-    /// queries now -- every hit comes back with its own fan-out -- and the
-    /// metadata fallback reads its fan-out in one query, so this counter is
-    /// the metric that shows it: it does not grow with the number of hits a
-    /// file has.
+    /// queries now -- every hit comes back with the ids of its own fan-out --
+    /// and the metadata fallback reads its links in one query. The linked rows
+    /// are then read by key, `KEY_READ_BATCH` at a time. This counter covers
+    /// the fallback's query and those reads: it grows with the distinct rows
+    /// linked, not with the number of hits a file has.
     census_reads: Arc<std::sync::atomic::AtomicU64>,
     /// The most recent open-time row-identity audit (#409). `None` until the
     /// first successful `init` runs it.
@@ -2306,10 +2327,10 @@ impl FormScanCounts {
 impl LadybugStore {
     /// How many `linked_files` census queries this store has run.
     ///
-    /// The folded census reads the fan-out inside the candidate queries, so
-    /// this only moves for the hits no edge query reached (the metadata
-    /// fallback), and the fallback reads them all in one query. A test that
-    /// seeds a large hit set asserts it does not grow.
+    /// The folded census finds the fan-out inside the candidate queries, so
+    /// this moves for the linked rows read by key and for the link query of
+    /// the metadata fallback. A test that seeds a large hit set asserts it
+    /// does not grow.
     #[cfg(test)]
     pub fn census_reads(&self) -> u64 {
         self.census_reads.load(std::sync::atomic::Ordering::Relaxed)
@@ -25705,14 +25726,17 @@ struct LinkedRow {
     metadata: Value,
 }
 
-/// The rows behind the edges of one lookup, each read and parsed once. An edge
-/// query returns ids only: joined with whole rows it repeats a memory's text
-/// and metadata for every row the memory links to, megabytes per query. Read
-/// in the same store turn as the edges, so both show the same moment.
+/// The rows behind the edges of one lookup. An edge query returns ids only:
+/// joined with whole rows it repeats a memory's text and metadata for every row
+/// the memory links to, megabytes per query. Here a memory is read once as a
+/// hit, and once without its text if another memory links to it. Read in the
+/// same store turn as the edges, so both show the same moment.
 struct EdgeRows<'r, 'db> {
     conn: &'r Connection<'db>,
     hits: HashMap<String, MemoryPayload>,
     linked: HashMap<String, LinkedRow>,
+    /// How many queries read `linked`, for `LadybugStore::census_reads`.
+    linked_reads: usize,
 }
 
 impl<'r, 'db> EdgeRows<'r, 'db> {
@@ -25721,6 +25745,7 @@ impl<'r, 'db> EdgeRows<'r, 'db> {
             conn,
             hits: HashMap::new(),
             linked: HashMap::new(),
+            linked_reads: 0,
         }
     }
 
@@ -25731,32 +25756,26 @@ impl<'r, 'db> EdgeRows<'r, 'db> {
         Ok(())
     }
 
-    /// Returns how many queries it ran: none when every row is loaded already.
-    fn load_linked<'a>(&mut self, ids: impl Iterator<Item = &'a str>) -> Result<usize> {
-        let mut seen = HashSet::new();
-        let missing = ids
-            .filter(|id| !self.linked.contains_key(*id) && seen.insert(*id))
-            .map(|id| format!("'{}'", escape_ladybug_string(id)))
-            .collect::<Vec<_>>()
-            .join(", ");
-        if missing.is_empty() {
-            return Ok(0);
+    fn load_linked<'a>(&mut self, ids: impl Iterator<Item = &'a str>) -> Result<()> {
+        let missing: Vec<&str> = ids.filter(|id| !self.linked.contains_key(*id)).collect();
+        for id_list in key_read_batches(missing) {
+            self.linked_reads += 1;
+            for row in self.conn.query(&format!(
+                "UNWIND [{id_list}] AS wanted MATCH (m:Memory) WHERE m.id = wanted RETURN m.id, m.namespace, m.location, m.memory_type, m.metadata"
+            ))? {
+                let row = row.row_result()?;
+                self.linked.insert(
+                    format!("{}", row[0]),
+                    LinkedRow {
+                        namespace: format!("{}", row[1]),
+                        location: format!("{}", row[2]),
+                        memory_type: format!("{}", row[3]),
+                        metadata: parse_metadata_or_warn(&format!("{}", row[4]), "metadata"),
+                    },
+                );
+            }
         }
-        for row in self.conn.query(&format!(
-            "UNWIND [{missing}] AS wanted MATCH (m:Memory) WHERE m.id = wanted RETURN m.id, m.namespace, m.location, m.memory_type, m.metadata"
-        ))? {
-            let row = row.row_result()?;
-            self.linked.insert(
-                format!("{}", row[0]),
-                LinkedRow {
-                    namespace: format!("{}", row[1]),
-                    location: format!("{}", row[2]),
-                    memory_type: format!("{}", row[3]),
-                    metadata: parse_metadata_or_warn(&format!("{}", row[4]), "metadata"),
-                },
-            );
-        }
-        Ok(1)
+        Ok(())
     }
 
     fn hit(&self, id: &str) -> Result<&MemoryPayload> {
@@ -25813,9 +25832,9 @@ fn edge_hits_from_rows(
     let mut seen = HashSet::new();
     for (target_id, id, fan_id, extractor) in &edges {
         // The hit's own fan-out rides along with the hit: the query joins the
-        // hit with every `GOVERNS`/`RELATES_TO` target it reaches, so the
-        // `linked_files` count costs no census query at all. It is read in
-        // full, whether or not the hit itself survives the filters below.
+        // hit with every `GOVERNS`/`RELATES_TO` target it reaches, and the
+        // targets' rows were read together above. It is counted in full,
+        // whether or not the hit itself survives the filters below.
         let fan = rows.linked(fan_id)?;
         if let Some(key) = census_target_key(
             CensusTarget {
@@ -26335,9 +26354,9 @@ fn add_metadata_fallback_hits(
 /// The census used to run one query per this many hit ids, so the total work
 /// grew with the *pre-limit* hit count (fan-out feeds the ranking, so the
 /// census cannot be measured after truncation). The census is folded into the
-/// candidate queries now: every hit comes back with its own fan-out, and the
-/// metadata fallback reads its fan-out in one query, so the counts cost no
-/// census query per batch of hits. The batching survives only in the oracle,
+/// candidate queries now: every hit comes back with the ids of its own fan-out,
+/// the metadata fallback reads its links in one query, and the linked rows are
+/// read by key, so no query is run per batch of hits. The batching survives only in the oracle,
 /// which is the reference the fold is compared against.
 ///
 /// 128 is a transport cap, not a semantic limit: it keeps every generated
@@ -26552,14 +26571,14 @@ fn set_linked_files_batched(
     Ok(())
 }
 
-/// Reads the fan-out of the metadata-fallback hits in one query for the links
-/// and one for the linked rows the edge queries did not load yet.
+/// Reads the fan-out of the metadata-fallback hits: one query for the links,
+/// then the linked rows the edge queries did not load yet, by key.
 ///
 /// The fallback hits are the rows whose `metadata.governs` names the path but
 /// whose edge never materialised. Their fan-out used to be read in batches of
 /// `LINKED_FILES_ID_BATCH` hit ids, so the total work grew with the number of
 /// fallback hits. One namespace-and-type scoped query reads the fan-out of
-/// every row of that shape at once: the reads are constant, and the counts
+/// every row of that shape at once, and the counts
 /// are the same ones the batched oracle produces, because the same
 /// `census_target_key` judges every target.
 ///
@@ -26567,7 +26586,7 @@ fn set_linked_files_batched(
 /// fallback hit with no edge at all has no row here, and it must still be a
 /// hit with a count of zero.
 ///
-/// Returns how many queries it ran.
+/// Returns how many link queries it ran; `rows` counts the row reads.
 fn read_fallback_fan_out(
     safe_ns: &str,
     memory_types: &[String],
@@ -26597,7 +26616,7 @@ fn read_fallback_fan_out(
             links.push((id, format!("{}", row[1])));
         }
     }
-    let row_queries = rows.load_linked(links.iter().map(|(_, target)| target.as_str()))?;
+    rows.load_linked(links.iter().map(|(_, target)| target.as_str()))?;
     for (id, target) in &links {
         let row = rows.linked(target)?;
         let Some(key) = census_target_key(
@@ -26618,7 +26637,7 @@ fn read_fallback_fan_out(
     }
     // A fallback hit with no edge has no row above, and it counts zero: the
     // hit itself came from the declaration scan, so it is a hit either way.
-    Ok(1 + row_queries)
+    Ok(1)
 }
 
 /// Keep the best hit per memory id: a lower match-kind priority wins, so a
@@ -27140,6 +27159,10 @@ impl LadybugStore {
                     .map_err(explain_form_error);
                     form_hits.push(result);
                 }
+                census_reads.fetch_add(
+                    edge_rows.linked_reads as u64,
+                    std::sync::atomic::Ordering::Relaxed,
+                );
                 Ok(form_hits)
             })
             .await?;
@@ -38081,10 +38104,10 @@ eurostrata\src\daemon.rs",
 
     /// The census is folded into the candidate queries, so the total work no
     /// longer grows with the hit set: a file governed by more memories than
-    /// fit in one batch costs no census query at all, while the batched oracle
-    /// would have needed one query per batch.
+    /// fit in one batch costs one read of the linked rows, while the batched
+    /// oracle would have needed one query per batch.
     #[tokio::test]
-    async fn the_folded_census_costs_no_query_for_the_hits_it_reads() {
+    async fn the_folded_census_reads_the_linked_rows_once_for_all_its_hits() {
         let store = retired_test_store().await;
         let hit_count = LINKED_FILES_ID_BATCH + 3;
         for path in ["src/a.rs", "src/b.rs"] {
@@ -38138,8 +38161,8 @@ eurostrata\src\daemon.rs",
         }
         assert_eq!(
             store.census_reads(),
-            0,
-            "the folded census ran no query of its own, however many hits there were"
+            1,
+            "the folded census read the linked rows once, however many hits there were"
         );
     }
 
@@ -38188,13 +38211,28 @@ eurostrata\src\daemon.rs",
     }
 
     /// A fallback-only corpus: rows whose `metadata.governs` names the path
-    /// but whose edge never materialised.
+    /// but whose edge never materialised. With `linked`, each also relates to a
+    /// rule of its own.
     ///
     /// A `fact` is used on purpose: a `rule` naming a missing target
     /// materialises a stub file node, and the hit would come from the edge
     /// path instead of the fallback.
-    async fn fallback_corpus(store: &LadybugStore, count: usize) {
+    async fn fallback_corpus(store: &LadybugStore, count: usize, linked: bool) {
         for i in 0..count {
+            let mut related = Vec::new();
+            if linked {
+                let target = format!("target-{i:04}");
+                store
+                    .upsert(
+                        "probe",
+                        &target,
+                        vec![0.0; 4],
+                        retired_test_payload("rule", "agent", json!({})),
+                    )
+                    .await
+                    .unwrap();
+                related.push(target);
+            }
             store
                 .upsert(
                     "probe",
@@ -38205,6 +38243,7 @@ eurostrata\src\daemon.rs",
                         "agent",
                         json!({
                             "governs": ["src/a.rs"],
+                            "related_to": related,
                             "valid_from": 1_700_000_000,
                         }),
                     ),
@@ -38220,11 +38259,12 @@ eurostrata\src\daemon.rs",
     /// The fallback's fan-out used to be read in batches of 128 hit ids, so a
     /// corpus of 130 fallback hits cost two reads and a corpus of 260 cost
     /// three: the total work grew with the hit count. The fallback reads its
-    /// fan-out in one query now, so both corpora cost the same.
+    /// links in one query and the linked rows in another now, so both corpora
+    /// cost the same.
     #[tokio::test]
     async fn the_fallback_census_costs_the_same_however_many_fallback_hits_there_are() {
         let small = retired_test_store().await;
-        fallback_corpus(&small, 130).await;
+        fallback_corpus(&small, 130, true).await;
         let small_hits = small
             .memories_for_file(crate::traits::MemoriesForFileRequest {
                 namespace: "probe",
@@ -38241,7 +38281,7 @@ eurostrata\src\daemon.rs",
         assert_eq!(small_hits.len(), 20, "the page is bounded by the limit");
 
         let big = retired_test_store().await;
-        fallback_corpus(&big, 260).await;
+        fallback_corpus(&big, 260, true).await;
         let big_hits = big
             .memories_for_file(crate::traits::MemoriesForFileRequest {
                 namespace: "probe",
@@ -38262,10 +38302,10 @@ eurostrata\src\daemon.rs",
             big.census_reads(),
             "the fallback census costs the same however many fallback hits there are"
         );
-        assert!(
-            small.census_reads() <= 2,
-            "the fallback census reads the links and their rows, not one batch of hits at a time: {}",
-            small.census_reads()
+        assert_eq!(
+            small.census_reads(),
+            2,
+            "the fallback census reads the links, then their rows"
         );
     }
 
@@ -38626,7 +38666,7 @@ eurostrata\src\daemon.rs",
             .upsert("probe", "probe::src/other.rs", vec![0.0; 4], payload)
             .await
             .unwrap();
-        fallback_corpus(&store, 3).await;
+        fallback_corpus(&store, 3, false).await;
         // One fallback hit reaches the file.
         store
             .with_conn(|conn| {
@@ -55612,6 +55652,39 @@ eurostrata\src\daemon.rs",
             (dir, store)
         }
 
+        /// More names than one read by key takes: none is lost between reads.
+        #[tokio::test]
+        async fn rows_are_read_by_key_past_one_batch() {
+            let (_dir, store) = searchable_store().await;
+            let count = KEY_READ_BATCH + 1;
+            store
+                .write_with_deadline("seeding", move |conn| {
+                    conn.query(&format!(
+                        "UNWIND range(1, {count}) AS i CREATE (:Memory {{id: concat('row-', CAST(i AS STRING)), namespace: 'probe', memory_type: 'fact', content: 'same name', metadata: '{{}}'}})"
+                    ))?;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            let (candidates, linked, reads) = store
+                .with_conn(|conn| {
+                    let candidates = exact_name_candidates(
+                        conn,
+                        "m.namespace = 'probe' AND m.memory_type = 'fact'",
+                        &["Same Name".to_string()],
+                    )?;
+                    let mut rows = EdgeRows::new(conn);
+                    // Asking again for rows already there reads nothing.
+                    for _ in 0..2 {
+                        rows.load_linked(candidates.iter().map(|(id, _)| id.as_str()))?;
+                    }
+                    Ok((candidates.len(), rows.linked.len(), rows.linked_reads))
+                })
+                .await
+                .unwrap();
+            assert_eq!((candidates, linked, reads), (count, count, 2));
+        }
+
         /// What the pre-pass compared before it read less: every string.
         #[tokio::test]
         async fn exact_name_candidates_hold_every_row_that_carries_the_name() {
@@ -55631,6 +55704,8 @@ eurostrata\src\daemon.rs",
                 ("kelvin-content", "", "\u{212A}elvin", json!({})),
                 ("kelvin-unit", "", "text", json!({"unit": "\u{212A}elvin"})),
                 ("escaped", "", "text", json!({})),
+                ("escaped-slash", "", "text", json!({})),
+                ("nested", "", "text", json!({"refs": {"a": "src/main.rs"}})),
                 ("sigma", "", "text", json!({"title": "a\n\u{3a3}"})),
                 ("windows-path", "", "text", json!({"root": "C:\\users"})),
                 ("dotted", "", "\u{130}x", json!({})),
@@ -55647,6 +55722,7 @@ eurostrata\src\daemon.rs",
             store
                 .write_with_deadline("seeding", |conn| {
                     conn.query("MATCH (m:Memory {id: 'escaped'}) SET m.metadata = '{\"unit\":\"\\\\u0075sers\"}'")?;
+                    conn.query("MATCH (m:Memory {id: 'escaped-slash'}) SET m.metadata = '{\"symbol\":\"lib\\\\/x.rs\"}'")?;
                     Ok(())
                 })
                 .await
@@ -55660,7 +55736,12 @@ eurostrata\src\daemon.rs",
                 ("A\tB", vec!["tabbed"]),
                 ("kelvin", vec!["kelvin-content", "kelvin-unit"]),
                 ("a\n\u{3a3}", vec!["sigma"]),
-                ("users", vec![]),
+                ("users", vec!["escaped"]),
+                ("lib/x.rs", vec!["escaped-slash"]),
+                ("C:\\Users", vec!["windows-path"]),
+                // A key is not a match, only its value.
+                ("symbol", vec![]),
+                ("title", vec![]),
                 ("\u{130}X", vec!["dotted"]),
                 ("absent", vec![]),
             ] {
@@ -55680,10 +55761,6 @@ eurostrata\src\daemon.rs",
                     .filter(|id| rows.iter().any(|(row, ..)| row == id))
                     .collect();
                 found.sort();
-                // Its text cannot be searched as it is, so the caller always
-                // gets to judge it.
-                let escaped = found.iter().position(|id| id == "escaped");
-                found.remove(escaped.expect("the escaped row is always a candidate"));
                 assert_eq!(found, want, "{name}");
             }
         }
