@@ -246,6 +246,16 @@ export declare function rootSessionOf(id: string): string;
  */
 export declare function setSessionParentLookup(lookup: ((sessionId: string) => Promise<string | null | undefined>) | null): void;
 /**
+ * The lookup an in-process host gets from its session API: `get` returns the
+ * session record, whose `parentID` names a subagent's parent. Only a record
+ * of the asked session counts; anything else is an error, so the session
+ * stays unknown rather than being taken for top-level. A host with session
+ * hooks but no `get` cannot answer, so every lookup fails.
+ */
+export declare function sessionParentLookupFor(sessionApi: any): ((sessionId: string) => Promise<string | null>) | null;
+/** OpenCode deleted `sessionId`: it can no longer take over a record. */
+export declare function forgetSession(sessionId: string): void;
+/**
  * True when `sessionId` is known to be a top-level session. Without a lookup
  * (hook harnesses) every session id is top-level unless recorded as a
  * subagent; with one (OpenCode) only a session the host said has no parent.

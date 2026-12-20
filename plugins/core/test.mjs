@@ -186,6 +186,8 @@ import {
   setSessionParentLookup,
   learnSessionParent,
   isTopLevelSession,
+  sessionParentLookupFor,
+  forgetSession,
   sessionPromptHandler,
   sessionOwnParent,
   readActiveTaskId,
@@ -10694,6 +10696,123 @@ describe('working-set GC decision and strict state', () => {
       assert.equal(saved.working_set.session_id, 'session-ws')
       assert.equal(saved.session_parents['child-session'], 'session-ws')
     } finally {
+      setSessionParentLookup(null)
+      resetClientForTesting()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('OpenCode lookup: only a record of the asked session says it has no parent', async () => {
+    const calls = []
+    const lookupWith = (reply) =>
+      sessionParentLookupFor({
+        hook() {},
+        get: async (arg) => {
+          calls.push(arg)
+          return reply
+        }
+      })
+    assert.equal(await lookupWith({ id: 'ses-a' })('ses-a'), null)
+    assert.equal(
+      await lookupWith({ id: 'ses-a', parentID: 'ses-p' })('ses-a'),
+      'ses-p'
+    )
+    assert.deepEqual(calls[0], { sessionID: 'ses-a' })
+    for (const reply of [
+      undefined,
+      null,
+      {},
+      { error: 'x' },
+      { data: { id: 'ses-a' } },
+      { id: 'other' }
+    ]) {
+      await assert.rejects(lookupWith(reply)('ses-a'), JSON.stringify(reply))
+    }
+    // OpenCode without session.get cannot answer; a hook harness needs none.
+    await assert.rejects(sessionParentLookupFor({ hook() {} })('ses-a'))
+    assert.equal(sessionParentLookupFor(undefined), null)
+  })
+
+  it('OpenCode lookup: overlapping hooks share one lookup, and a deleted session never takes over', async () => {
+    const root = canonicalTempDir('ns-core-ws-ask-parent-race-')
+    let release
+    let asked = 0
+    setSessionParentLookup(() => {
+      asked++
+      return new Promise((resolve) => (release = resolve))
+    })
+    try {
+      const scope = wsScope(root)
+      const path = wsParent(root, wsState(scope, { session_id: 'ended' }))
+      const first = learnSessionParent('resumed', root)
+      const second = learnSessionParent('resumed', root)
+      assert.equal(asked, 1)
+      forgetSession('resumed')
+      release(undefined)
+      await Promise.all([first, second])
+      assert.equal(isTopLevelSession('resumed'), false)
+      const resumed = wsScope(root, { sessionId: 'resumed' })
+      await persistWorkingSet(resumed, wsState(resumed))
+      assert.equal(
+        JSON.parse(readFileSync(path, 'utf8')).working_set.session_id,
+        'ended'
+      )
+    } finally {
+      setSessionParentLookup(null)
+      resetClientForTesting()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('OpenCode lookup: the context and compaction hooks ask before they write, and a failed lookup folds nothing', async () => {
+    const root = canonicalTempDir('ns-core-ws-ask-parent-hooks-')
+    const config = {
+      projectRoot: root,
+      namespace: 'NeuroStrata',
+      intentDetection: { enabled: false, injectReminder: false }
+    }
+    const warnings = []
+    const originalWarn = console.warn
+    console.warn = (...args) => warnings.push(args.join(' '))
+    try {
+      const scope = wsScope(root)
+      const path = wsParent(root, wsState(scope, { session_id: 'ended' }))
+      const owner = () =>
+        JSON.parse(readFileSync(path, 'utf8')).working_set.session_id
+      setSessionParentLookup(async () => {
+        throw new Error('down')
+      })
+      const messages = Array.from({ length: 30 }, (_, i) => ({
+        role: 'user',
+        content: [{ type: 'text', text: 'message ' + i }]
+      }))
+      const ev = { sessionID: 'resumed', system: [], messages: [...messages] }
+      await sessionContextHandler(ev, config)
+      assert.equal(owner(), 'ended')
+      assert.equal(
+        ev.messages.filter((m) => m.content?.[0]?.text?.startsWith('message '))
+          .length,
+        30
+      )
+      assert.equal(
+        warnings.filter((w) => w.includes('could not look up session resumed'))
+          .length,
+        1
+      )
+
+      setSessionParentLookup(async () => undefined)
+      await sessionContextHandler(
+        { sessionID: 'resumed', system: [], messages: [...messages] },
+        config
+      )
+      assert.equal(owner(), 'resumed')
+
+      wsParent(root, wsState(scope, { session_id: 'ended' }))
+      setSessionParentLookup(async () => undefined)
+      await sessionCompactionHandler({ sessionID: 'compacted' }, config)
+      assert.equal(owner(), 'compacted')
+    } finally {
+      console.warn = originalWarn
       setSessionParentLookup(null)
       resetClientForTesting()
       rmSync(root, { recursive: true, force: true })

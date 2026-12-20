@@ -2262,6 +2262,12 @@ let sessionParentLookup:
   | null = null
 /** Sessions the host said have no parent (see [isTopLevelSession]). */
 const topLevelSessions = new Set<string>()
+/** Lookups in flight, one per session, shared by overlapping hooks. */
+const sessionLookupsInFlight = new Map<string, Promise<void>>()
+/** Sessions OpenCode deleted: never top-level again, even mid-lookup. */
+const endedSessions = new Set<string>()
+/** Sessions whose failed lookup was already warned about. */
+const warnedSessionLookups = new Set<string>()
 /** How long one parent lookup may hold a hook. */
 const SESSION_PARENT_LOOKUP_MS = 1_000
 
@@ -2275,6 +2281,41 @@ export function setSessionParentLookup(
 ): void {
   sessionParentLookup = lookup
   topLevelSessions.clear()
+  sessionLookupsInFlight.clear()
+  endedSessions.clear()
+  warnedSessionLookups.clear()
+}
+
+/**
+ * The lookup an in-process host gets from its session API: `get` returns the
+ * session record, whose `parentID` names a subagent's parent. Only a record
+ * of the asked session counts; anything else is an error, so the session
+ * stays unknown rather than being taken for top-level. A host with session
+ * hooks but no `get` cannot answer, so every lookup fails.
+ */
+export function sessionParentLookupFor(
+  sessionApi: any
+): ((sessionId: string) => Promise<string | null>) | null {
+  if (typeof sessionApi?.get === 'function') {
+    return async (sessionId: string) => {
+      const reply = asRecord(await sessionApi.get({ sessionID: sessionId }))
+      if (asString(reply.id) !== sessionId)
+        throw new Error('the host returned no record for this session')
+      return asString(reply.parentID) ?? null
+    }
+  }
+  if (typeof sessionApi?.hook === 'function') {
+    return async () => {
+      throw new Error('this host cannot look up a session')
+    }
+  }
+  return null
+}
+
+/** OpenCode deleted `sessionId`: it can no longer take over a record. */
+export function forgetSession(sessionId: string): void {
+  topLevelSessions.delete(sessionId)
+  if (sessionParentLookup !== null) endedSessions.add(sessionId)
 }
 
 /**
@@ -2284,6 +2325,7 @@ export function setSessionParentLookup(
  */
 export function isTopLevelSession(sessionId: string): boolean {
   if (rootSessionOf(sessionId) !== sessionId) return false
+  if (endedSessions.has(sessionId)) return false
   if (sessionParentLookup === null) return true
   return topLevelSessions.has(sessionId)
 }
@@ -2300,7 +2342,8 @@ export function sessionParentUnknown(
     sessionParentLookup !== null &&
     !!sessionId &&
     rootSessionOf(sessionId) === sessionId &&
-    !topLevelSessions.has(sessionId)
+    !topLevelSessions.has(sessionId) &&
+    !endedSessions.has(sessionId)
   )
 }
 
@@ -2316,6 +2359,20 @@ export async function learnSessionParent(
 ): Promise<void> {
   const lookup = sessionParentLookup
   if (lookup === null || !sessionParentUnknown(sessionId)) return
+  const pending = sessionLookupsInFlight.get(sessionId)
+  if (pending) return pending
+  const asking = askSessionParent(lookup, sessionId, folder).finally(() =>
+    sessionLookupsInFlight.delete(sessionId)
+  )
+  sessionLookupsInFlight.set(sessionId, asking)
+  return asking
+}
+
+async function askSessionParent(
+  lookup: (sessionId: string) => Promise<string | null | undefined>,
+  sessionId: string,
+  folder: string
+): Promise<void> {
   let timer: ReturnType<typeof setTimeout> | undefined
   try {
     const parent = await Promise.race([
@@ -2327,15 +2384,25 @@ export async function learnSessionParent(
         )
       })
     ])
-    if (sessionParentLookup !== lookup) return
+    if (sessionParentLookup !== lookup || endedSessions.has(sessionId)) return
     if (typeof parent === 'string' && parent !== '' && parent !== sessionId) {
       recordSessionParent(sessionId, parent)
       keepSessionParent(folder, sessionId, parent)
     } else {
       topLevelSessions.add(sessionId)
     }
-  } catch {
-    // Unknown: the session leaves other sessions' entries alone for now.
+  } catch (err) {
+    // Unknown: the session leaves other sessions' entries alone for now, and
+    // the next hook asks again. Said once per session, so a host that cannot
+    // answer is visible.
+    if (!warnedSessionLookups.has(sessionId)) {
+      warnedSessionLookups.add(sessionId)
+      console.warn(
+        `[neurostrata] could not look up session ${sessionId} (${String(
+          (err as Error)?.message ?? err
+        )}); it leaves other sessions' working sets alone until it can`
+      )
+    }
   } finally {
     if (timer !== undefined) clearTimeout(timer)
   }
@@ -9527,7 +9594,11 @@ export function resetState(): void {
   beforeHandledTouches.clear()
   openCodeSessionStream = false
   sessionParents.clear()
+  sessionParentLookup = null
   topLevelSessions.clear()
+  sessionLookupsInFlight.clear()
+  endedSessions.clear()
+  warnedSessionLookups.clear()
   resetAllSessionEpochs()
 }
 
@@ -10043,6 +10114,8 @@ export async function sessionCompactionHandler(
   }
   const scope = workingSetHookScope(config, sessionId)
   if (!scope || wsReadParent(scope).status !== 'valid') return
+  if (sessionParentUnknown(scope.sessionId))
+    await learnSessionParent(scope.sessionId, scope.projectRoot)
   try {
     await runWorkingSetContextCycleInternal(scope, false)
     if (event && typeof event === 'object') {
@@ -10985,14 +11058,8 @@ export async function initialize(ctx: any): Promise<void> {
   // OpenCode gives a subagent its own session id; its session API names the
   // parent. Hook harnesses have no such API (see [isTopLevelSession]).
   const sessionApi = ctx?.session
-  setSessionParentLookup(
-    typeof sessionApi?.get === 'function'
-      ? async (sessionId: string) =>
-          asString(
-            asRecord(await sessionApi.get({ sessionID: sessionId })).parentID
-          ) ?? null
-      : null
-  )
+  setSessionParentLookup(sessionParentLookupFor(sessionApi))
+
   const projectRoot = resolveProjectRoot(ctx)
   const diskConfig = loadPluginConfigFromDisk(projectRoot)
   const inputConfig = asRecord(ctx?.config ?? ctx?.pluginConfig ?? {})
@@ -11801,6 +11868,7 @@ export function openCodeSessionReport(
       if (
         elsewhere ||
         notOurs.has(session) ||
+        rootSessionOf(session) !== session ||
         (!where && !openCodeSessionsHere.has(session))
       ) {
         notOurs.add(session)
@@ -11809,10 +11877,14 @@ export function openCodeSessionReport(
       openCodeSessionsHere.add(session)
       return report
     }
-    case 'session.deleted':
+    case 'session.deleted': {
+      // A subagent found by a parent lookup sent no session.created, so it
+      // is in sessionParents but not in notOurs.
+      const child = rootSessionOf(session) !== session
+      if (!elsewhere) forgetSession(session)
       if (!elsewhere && sessionParents.delete(session))
         keepSessionParent(folder, session, null)
-      if (elsewhere || notOurs.delete(session)) {
+      if (elsewhere || notOurs.delete(session) || child) {
         openCodeSessionsHere.delete(session)
         return undefined
       }
@@ -11825,6 +11897,7 @@ export function openCodeSessionReport(
       }
       openCodeSessionsHere.delete(session)
       return { ...base, kind: 'end', reason: 'deleted' }
+    }
     default:
       return undefined
   }
