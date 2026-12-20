@@ -7858,9 +7858,12 @@ function buildSubagentContextHeaderInternal(namespace, taskId, extraContext, opt
         lookupRule =
             '- Mandatory Graph-First Lookup Rule: Before editing any file, check whether its path and governing memory IDs (`mem-...`) are already listed in the auto-injected context block in your prompt. For any file you touch that is NOT listed in that block, call `neurostrata_memories_for_file` first (or `neurostrata_search_memory` / `neurostrata_related`).\n';
     }
-    const contextMissing = taskId && options?.taskLookupFailed
-        ? `- (Task context could not be loaded${readOnly ? '' : ': call neurostrata_get_snapshot and neurostrata_search_memory'})\n`
-        : '';
+    // The Golden Rules come with a task's context, so without a task there are none.
+    const contextMissing = !taskId
+        ? `- (Golden Rules not included${readOnly ? '' : ': call neurostrata_get_snapshot'})\n`
+        : options?.taskLookupFailed
+            ? `- (Task context could not be loaded${readOnly ? '' : ': call neurostrata_get_snapshot and neurostrata_search_memory'})\n`
+            : '';
     return (`${SUBAGENT_CONTEXT_MARKER} (AUTO-INJECTED BY NEUROSTRATA PLUGIN)\n` +
         `- Namespace: \`${markdownCodeSpanValue(namespace)}\` | Active Task ID: \`${markdownCodeSpanValue(taskLabel)}\`\n` +
         contextMissing +
