@@ -2741,9 +2741,10 @@ mod tests {
         send(&f, event("end", "ses-a", &f.root()), NOW + 1).await;
         let mut start = event("start", "ses-c", &f.root());
         start["replaces"] = json!("ses-a");
-        send(&f, start.clone(), NOW + 2).await;
-        let ids = session_file_ids(f.repo.path(), "ses-c");
-        assert!(ids.iter().all(|id| id == "t-sub"), "{ids:?}");
+        let reply = send(&f, start.clone(), NOW + 2).await;
+        assert_eq!(http_status(&reply), 200, "{reply}");
+        let entry = session_entry(f.repo.path(), "ses-c").expect("entry");
+        assert_eq!(entry["task_ids"], json!(["t-sub"]), "{entry}");
         seed(&f.store, "t-own", ("ses-a", None), &f.root(), NOW).await;
         send(&f, event("end", "ses-a", &f.root()), NOW + 3).await;
 
