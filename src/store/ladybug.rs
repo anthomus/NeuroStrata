@@ -12514,7 +12514,7 @@ impl LadybugStore {
                 conn,
                 &namespace,
                 declared.iter().map(|(_, spec)| spec.target_id.as_str()),
-            );
+            )?;
             let mut out: Vec<serde_json::Value> = Vec::new();
             for (declaring_id, spec) in &declared {
                 let target = spec.target_id.as_str();
@@ -29464,12 +29464,13 @@ fn existing_nodes(
 /// What each declared target of a namespace resolves to, for a check that reads
 /// every declaration at once. A qualified target counts as written, else as its
 /// path in this namespace; any other follows `resolve_target_on_write`. That one
-/// scans the table for each target; this looks all candidates up by key.
+/// scans the table for each target; this looks all candidates up by key. A
+/// failed read is an error: the targets share it, so it says nothing about any.
 fn resolve_declared_targets<'a>(
     conn: &Connection,
     namespace: &str,
     targets: impl Iterator<Item = &'a str>,
-) -> HashMap<&'a str, crate::traits::TargetResolution> {
+) -> Result<HashMap<&'a str, crate::traits::TargetResolution>> {
     use crate::traits::TargetResolution;
     let separator = crate::parser::ingest::NAMESPACE_SEPARATOR;
     let own_prefix = format!("{namespace}{separator}");
@@ -29494,17 +29495,8 @@ fn resolve_declared_targets<'a>(
             wanted.extend(declared_target_candidates(namespace, active_gen, path));
         }
     }
-    let nodes = match existing_nodes(conn, &wanted) {
-        Ok(nodes) => nodes,
-        Err(e) => {
-            let failed = e.to_string();
-            return paths
-                .into_keys()
-                .map(|target| (target, TargetResolution::Failed(failed.clone())))
-                .collect();
-        }
-    };
-    paths
+    let nodes = existing_nodes(conn, &wanted)?;
+    Ok(paths
         .into_iter()
         .map(|(target, path)| {
             let resolution = match path {
@@ -29534,7 +29526,7 @@ fn resolve_declared_targets<'a>(
             };
             (target, resolution)
         })
-        .collect()
+        .collect())
 }
 
 /// The typed "could not get the store turn in time" condition.
@@ -44953,7 +44945,7 @@ eurostrata\src\daemon.rs",
                     conn.query(seed)?;
                 }
                 let together =
-                    resolve_declared_targets(conn, "probe", targets.iter().map(String::as_str));
+                    resolve_declared_targets(conn, "probe", targets.iter().map(String::as_str))?;
                 let kind = |resolution: &crate::traits::TargetResolution| match resolution {
                     crate::traits::TargetResolution::Ambiguous(ids) => {
                         let mut ids = ids.clone();
@@ -44984,6 +44976,33 @@ eurostrata\src\daemon.rs",
             })
             .await
             .unwrap();
+    }
+
+    /// A failed lookup must not report good links as broken.
+    #[tokio::test]
+    async fn a_failed_target_lookup_fails_the_broken_link_check() {
+        let store = retired_test_store().await;
+        store
+            .with_conn(|conn| {
+                for (id, metadata) in [("target", "{}"), ("source", r#"{"related_to": ["target"]}"#)] {
+                    conn.query(&format!("CREATE (:Memory {{id: '{id}', namespace: 'probe', memory_type: 'fact', metadata: '{metadata}'}})"))?;
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert!(store.dangling_edges("probe").await.unwrap().is_empty());
+
+        // Only the lookup of the targets reads this column.
+        store
+            .with_conn(|conn| {
+                conn.query("ALTER TABLE Memory DROP memory_type")?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let reply = store.dangling_edges("probe").await;
+        assert!(reply.is_err(), "{reply:?}");
     }
 
     /// Reading the types together finds what `get` finds one by one, a row
@@ -55831,14 +55850,29 @@ eurostrata\src\daemon.rs",
         async fn shape_warnings_behind_a_held_turn_report_busy() {
             let _busy_count = READ_TURNS_BUSY_TEST_LOCK.lock().await;
             let (_dir, store) = fresh_store().await;
+            // A caller that already listed the rows still reads the link targets.
+            let row = serde_json::json!({
+                "content": "a", "user_id": "u", "location": "", "location_lines": "",
+                "memory_type": "fact", "metadata": { "related_to": ["b"] },
+            });
+            let row = SearchResult {
+                id: "a".to_string(),
+                score: 0.0,
+                payload: serde_json::from_value(row).unwrap(),
+                evidence: None,
+            };
             let held = Arc::clone(&store.write_lock).lock_owned().await;
 
-            let err = match store.shape_warnings("probe").await {
-                Ok(warnings) => panic!("a held turn returned shape warnings {warnings:?}"),
-                Err(e) => e,
-            };
-
-            assert!(is_store_busy(&err), "{err:?}");
+            for reply in [
+                store.shape_warnings("probe").await,
+                store.shape_warnings_for("probe", &[row]).await,
+            ] {
+                let err = match reply {
+                    Ok(warnings) => panic!("a held turn returned shape warnings {warnings:?}"),
+                    Err(e) => e,
+                };
+                assert!(is_store_busy(&err), "{err:?}");
+            }
             drop(held);
         }
 
