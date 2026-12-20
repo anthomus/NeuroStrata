@@ -175,8 +175,9 @@ pub fn begin_recall_epoch(
 
 /// The HTTP status for a reply of [`handle_session_event`]: 403 for a folder
 /// the namespace does not own; 503 when the store failed a read or a write,
-/// or a start could not name its session in the folder's session file, so the
-/// plugin keeps the report and sends it again (a replay of what did
+/// the registry root is ambiguous (an operator may repair it), or a start could
+/// not name its session in the folder's session file, so the plugin keeps the
+/// report and sends it again (a replay of what did
 /// land is a no-op); else 200 (a skipped report is still accepted, so the
 /// plugin does not retry what can never succeed).
 pub fn http_status(reply: &Value) -> u16 {
@@ -2693,13 +2694,67 @@ mod tests {
             let ev = SessionEvent::from_json(&start);
             let reply = handle_session_event_at(ev, flaky, "admin", NOW + 2).await;
             let named = session_evidenced_in_root(f.repo.path(), NS, "ses-c");
-            assert_eq!(http_status(&reply) == 200, named, "{reads}: {reply}");
+            let status = if named { 200 } else { 503 };
+            assert_eq!(http_status(&reply), status, "{reads}: {reply}");
             refused += usize::from(!named);
 
             send(&f, start, NOW + 4).await;
             assert!(session_evidenced_in_root(f.repo.path(), NS, "ses-c"));
         }
         assert!(refused >= 2, "only {refused} reads were made to fail");
+    }
+
+    /// The same holds for the other reports: nothing is done, and the plugin
+    /// keeps the report.
+    #[tokio::test]
+    async fn an_end_that_could_not_read_the_registry_is_sent_again() {
+        for kind in ["end", "compact"] {
+            let f = fixture().await;
+            seed(&f.store, "t-1", ("ses-a", None), &f.root(), NOW).await;
+            let before = task_of(&f.store, "t-1").await;
+            let flaky = Arc::new(FlakyStore {
+                inner: f.store.clone(),
+                fail_writes: AtomicBool::new(false),
+                fail_list: AtomicBool::new(false),
+                fail_write_id: Default::default(),
+                registry_reads_left: std::sync::Mutex::new(Some(0)),
+            });
+            let ev = SessionEvent::from_json(&event(kind, "ses-a", &f.root()));
+            let reply = handle_session_event_at(ev, flaky, "admin", NOW + 1).await;
+            assert_eq!(http_status(&reply), 503, "{kind}: {reply}");
+            assert_eq!(reply["ok"], json!(false), "{kind}: {reply}");
+            assert_eq!(task_of(&f.store, "t-1").await, before, "{kind}");
+
+            let reply = send(&f, event(kind, "ses-a", &f.root()), NOW + 2).await;
+            assert_eq!(http_status(&reply), 200, "{kind}: {reply}");
+            assert_ne!(task_of(&f.store, "t-1").await, before, "{kind}");
+        }
+    }
+
+    /// The file already names a subagent's task for the new session. A replay
+    /// that moves the session's own task but cannot write it is sent again.
+    #[tokio::test]
+    async fn a_start_is_sent_again_until_the_file_names_the_main_task() {
+        let f = fixture().await;
+        let sub = ("ses-a", Some("agent-1"));
+        seed(&f.store, "t-sub", sub, &f.root(), NOW).await;
+        send(&f, event("end", "ses-a", &f.root()), NOW + 1).await;
+        let mut start = event("start", "ses-c", &f.root());
+        start["replaces"] = json!("ses-a");
+        send(&f, start.clone(), NOW + 2).await;
+        let ids = session_file_ids(f.repo.path(), "ses-c");
+        assert!(ids.iter().all(|id| id == "t-sub"), "{ids:?}");
+        seed(&f.store, "t-own", ("ses-a", None), &f.root(), NOW).await;
+        send(&f, event("end", "ses-a", &f.root()), NOW + 3).await;
+
+        let path = f.repo.path().join(".NeuroStrata/active_session.json");
+        let lock = super::super::SessionFileLock::acquire_blocking(&path).expect("lock");
+        let reply = send(&f, start.clone(), NOW + 4).await;
+        assert_eq!(http_status(&reply), 503, "{reply}");
+        drop(lock);
+        let reply = send(&f, start, NOW + 5).await;
+        assert_eq!(http_status(&reply), 200, "{reply}");
+        assert!(session_file_ids(f.repo.path(), "ses-c").contains(&"t-own".to_string()));
     }
 
     /// A late replay changes nothing once the claim it moved belongs to a
