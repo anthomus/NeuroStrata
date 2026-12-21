@@ -2696,6 +2696,28 @@ const SESSION_HANDOFFS_OPEN = '[NeuroStrata Handoffs]'
  *  the pending queue is answered after its frame went out. */
 const startHandoffsToShow = new Map<string, string>()
 
+/** OpenCode: start reports sent from the event stream and not answered yet,
+ *  by session id. The daemon rewrites the folder's session file (its Golden
+ *  Rules) while it takes a start, so a session's first context waits for its
+ *  own start, at most SESSION_EVENT_TIMEOUT_MS. */
+const startReportsInFlight = new Map<string, Promise<unknown>>()
+
+/** Waits for the session's start report, once; never longer than the
+ *  report's own timeout, and never throws. */
+async function awaitStartReport(sessionId: string | undefined): Promise<void> {
+  const pending = sessionId ? startReportsInFlight.get(sessionId) : undefined
+  if (!pending || !sessionId) return
+  let timer: ReturnType<typeof setTimeout> | undefined
+  await Promise.race([
+    pending.catch(() => undefined),
+    new Promise((resolve) => {
+      timer = setTimeout(resolve, SESSION_EVENT_TIMEOUT_MS)
+    })
+  ])
+  if (timer) clearTimeout(timer)
+  startReportsInFlight.delete(sessionId)
+}
+
 /** Keeps the handoffs a delivered start named until its session is shown
  *  them. */
 function rememberStartHandoffs(
@@ -10418,6 +10440,7 @@ export function resetState(): void {
 export function resetClientForTesting(): void {
   mcpClient = undefined
   startHandoffsToShow.clear()
+  startReportsInFlight.clear()
   openCodeSessionsHere.clear()
   pluginCtx = null
   resetState()
@@ -10767,6 +10790,9 @@ export async function sessionContextHandler(
   config: ResolvedConfig
 ): Promise<void> {
   const sessionId = asString(event?.sessionID ?? event?.session_id)
+  // Only a report still in flight costs a wait (no extra await otherwise).
+  if (sessionId && startReportsInFlight.has(sessionId))
+    await awaitStartReport(sessionId)
   injectStartHandoffs(event, sessionId)
   if (
     sessionId &&
@@ -12812,6 +12838,15 @@ export async function watchOpenCodeSessions(
         .catch((err) => {
           console.error('neurostrata: session event report failed:', err)
         })
+      if (body.kind === 'start') {
+        const started = sending
+        startReportsInFlight.set(body.session_id, started)
+        // A session that never asks for context leaves no entry behind.
+        void started.finally(() => {
+          if (startReportsInFlight.get(body.session_id) === started)
+            startReportsInFlight.delete(body.session_id)
+        })
+      }
     }
   } catch {
     // The stream is a convenience: without it OpenCode claims age out.

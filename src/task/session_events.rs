@@ -589,6 +589,26 @@ pub(crate) async fn handle_session_event_at(
                 )
                 .await;
             }
+            // The hooks render this start from the folder's session file, which
+            // nothing else rewrites when a rule is pinned or corrected: write the
+            // current Golden Rules into it before replying. A failed read leaves
+            // the file as it is rather than emptying its rules.
+            match super::try_collect_golden_rules(&store, &namespace).await {
+                Ok(golden) => {
+                    super::refresh_active_session_file(
+                        &store, &root, &namespace, &golden, None, None,
+                    )
+                    .await
+                }
+                // The start itself was taken: a report marked failed would be
+                // sent again, so this is only logged.
+                Err(e) => tracing::warn!(
+                    operation = "session_start_rules",
+                    namespace = %namespace,
+                    error = %e,
+                    "could not read the Golden Rules; leaving the session file as it is"
+                ),
+            }
             // The start frame shows where this session's work stopped.
             let rows = match in_progress_tasks(&store, &namespace, now).await {
                 Ok(rows) => rows,
@@ -1984,6 +2004,76 @@ mod tests {
         async fn checkpoint(&self) -> anyhow::Result<()> {
             self.inner.checkpoint().await
         }
+    }
+
+    /// A start rewrites the folder's session file with the current Golden
+    /// Rules: a project's first session gets a pinned rule, and after the rule
+    /// is corrected the next start carries the new text, not the old one.
+    #[tokio::test]
+    async fn a_start_writes_the_current_golden_rules_into_the_session_file() {
+        let f = fixture().await;
+        let pin = |text: &str, metadata: Value| MemoryPayload {
+            content: text.to_string(),
+            user_id: "owner".to_string(),
+            memory_type: "rule".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata,
+        };
+        let old = "Run the parser tests before a push.";
+        let new = "Run the parser and store tests before a push.";
+        let old_id = uuid::Uuid::new_v4().to_string();
+        let vector = StubEmbedder.embed(old).await.unwrap();
+        f.store
+            .upsert(
+                NS,
+                &old_id,
+                vector.clone(),
+                pin(old, json!({ "pinned": true })),
+            )
+            .await
+            .unwrap();
+        let rules = || {
+            let path = active_session_path(f.repo.path());
+            std::fs::read_to_string(&path)
+                .ok()
+                .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+                .map(|v| v["golden_rules"].to_string())
+                .unwrap_or_default()
+        };
+        assert!(rules().is_empty(), "no session file before the first start");
+        send(&f, "admin", event("start", "ses-1", &f.root()), NOW).await;
+        assert!(rules().contains(old), "first start: {}", rules());
+
+        let new_id = uuid::Uuid::new_v4().to_string();
+        f.store
+            .upsert(
+                NS,
+                &new_id,
+                vector.clone(),
+                pin(new, json!({ "pinned": true })),
+            )
+            .await
+            .unwrap();
+        f.store
+            .upsert(
+                NS,
+                &old_id,
+                vector,
+                pin(
+                    old,
+                    json!({ "pinned": true, "superseded_by": new_id, "valid_to": 1 }),
+                ),
+            )
+            .await
+            .unwrap();
+        send(&f, "admin", event("start", "ses-2", &f.root()), NOW + 60).await;
+        let after = rules();
+        assert!(
+            after.contains(new) && !after.contains(old),
+            "after the correction: {after}"
+        );
     }
 
     /// A start's word that it replaces a session is no proof: without the

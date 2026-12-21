@@ -1409,6 +1409,71 @@ test('opencode subscribes in initialize and maps end and compaction', async () =
   }
 })
 
+test('opencode: the first context of a session waits for its start report', async () => {
+  // The daemon rewrites the session file's Golden Rules while it takes a
+  // start, so the first context must not be built before that answer.
+  let answered = false
+  const server = http.createServer((req, res) => {
+    let body = ''
+    req.on('data', (c) => (body += c))
+    req.on('end', () => {
+      const reply = () => {
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(
+          req.url === '/session/event'
+            ? JSON.stringify({ ok: true, did: [], skipped: null })
+            : JSON.stringify({ jsonrpc: '2.0', id: 1, result: { tools: [] } })
+        )
+      }
+      if (req.url !== '/session/event') return reply()
+      setTimeout(() => {
+        answered = true
+        reply()
+      }, 300)
+    })
+  })
+  await new Promise((done) => server.listen(0, '127.0.0.1', done))
+  const root = canonicalTempDir('ns-opencode-start-wait-')
+  mkdirSync(join(root, '.git'))
+  mkdirSync(join(root, '.NeuroStrata'))
+  try {
+    const here = { directory: root }
+    const hooks = {}
+    await plugin.setup({
+      directory: root,
+      config: {
+        endpoint: `http://127.0.0.1:${server.address().port}/mcp`,
+        namespace: 'LifecycleNs',
+        bearerToken: 't'
+      },
+      session: { hook: (name, fn) => (hooks[name] = fn) },
+      event: {
+        subscribe: () =>
+          stream([
+            {
+              type: 'session.created',
+              location: here,
+              data: { sessionID: 'ses_w', location: here }
+            }
+          ])
+      }
+    })
+    await new Promise((r) => setTimeout(r, 20))
+    assert.equal(typeof hooks.context, 'function')
+    assert.equal(answered, false, 'the report is still in flight')
+    await hooks.context({ sessionID: 'ses_w', system: [], messages: [] })
+    assert.equal(answered, true, 'the context waited for the start report')
+    // Once answered, later contexts do not wait again.
+    const t0 = Date.now()
+    await hooks.context({ sessionID: 'ses_w', system: [], messages: [] })
+    assert.ok(Date.now() - t0 < 250)
+  } finally {
+    server.close()
+    resetModuleState()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
 test('opencode /new reports a start that replaces nothing', async () => {
   const daemon = await lifecycleDaemon()
   const root = canonicalTempDir('ns-opencode-new-')
