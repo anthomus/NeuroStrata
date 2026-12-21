@@ -1287,15 +1287,41 @@ fn allocate_task_id(key: &str, existing: &HashSet<String>) -> Option<String> {
     None
 }
 
-async fn existing_ids(
+/// A new task id that no row of the namespace has, and none in `taken`.
+async fn unused_task_id(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
-) -> Result<HashSet<String>, String> {
-    store
-        .list(namespace, None, None)
-        .await
-        .map(|rows| rows.into_iter().map(|r| r.id).collect())
-        .map_err(|e| format!("Failed to list memories for id allocation: {}", e))
+    taken: &HashSet<String>,
+) -> Result<String, String> {
+    let key = ns_key(namespace);
+    let candidates = std::iter::from_fn(|| allocate_task_id(&key, taken)).take(ID_ATTEMPTS);
+    first_unused_id(store, namespace, candidates)
+        .await?
+        .ok_or_else(|| {
+            format!(
+                "ERROR: could not allocate a task id under '{}' after {} attempts.",
+                key, ID_ATTEMPTS
+            )
+        })
+}
+
+/// The first candidate no row of the namespace has. Each is looked up by its
+/// key; listing the namespace to compare ids would read every row's text.
+async fn first_unused_id(
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+    candidates: impl Iterator<Item = String>,
+) -> Result<Option<String>, String> {
+    for id in candidates {
+        let found = store
+            .get(namespace, &id)
+            .await
+            .map_err(|e| format!("Failed to check whether task id '{}' is unused: {}", id, e))?;
+        if found.is_none() {
+            return Ok(Some(id));
+        }
+    }
+    Ok(None)
 }
 
 /// Mutable access to `metadata.task`, creating/coercing the object if a
@@ -2027,19 +2053,12 @@ async fn store_new_task(write: TaskWrite<'_>) -> Result<(String, MemoryPayload),
     {
         return Err(rejection);
     }
-    // Listing is what finds id collisions, and listing needs the schema.
+    // Looking an id up needs the schema.
     store
         .init(namespace)
         .await
         .map_err(|_| "Failed to initialize table.".to_string())?;
-    let existing = existing_ids(store, namespace).await?;
-    let key = ns_key(namespace);
-    let id = allocate_task_id(&key, &existing).ok_or_else(|| {
-        format!(
-            "ERROR: could not allocate a task id under '{}' after {} attempts.",
-            key, ID_ATTEMPTS
-        )
-    })?;
+    let id = unused_task_id(store, namespace, &HashSet::new()).await?;
     let (payload, _redactions) = write_task_row(
         TaskWrite {
             store,
@@ -12225,14 +12244,12 @@ pub async fn handle_task_complete(
     // Build follow-up OPEN rows (no staging).
     let follow_user_id = arg_str(&args, "user_id").unwrap_or("unknown").to_string();
     let follow_agent = arg_str(&args, "agent_name").map(|s| s.to_string());
-    // Ensure schema exists (needed for id allocation/list).
+    // Ensure schema exists (needed to look an id up).
     store
         .init(&namespace)
         .await
         .map_err(|_| "Failed to initialize table.".to_string())?;
-    let existing_ids_set = existing_ids(&store, &namespace).await?;
-    let key = ns_key(&namespace);
-    let mut allocated: std::collections::HashSet<String> = existing_ids_set.clone();
+    let mut allocated: HashSet<String> = HashSet::new();
     for spec in &follow_up_specs {
         let (title, description, task_type, priority, labels) = spec;
         let mut task_meta = Map::new();
@@ -12258,12 +12275,7 @@ pub async fn handle_task_complete(
         ) {
             return Err(rejection);
         }
-        let new_id = allocate_task_id(&key, &allocated).ok_or_else(|| {
-            format!(
-                "ERROR: could not allocate a task id under '{}' after {} attempts.",
-                key, ID_ATTEMPTS
-            )
-        })?;
+        let new_id = unused_task_id(&store, &namespace, &allocated).await?;
         allocated.insert(new_id.clone());
         let (new_payload, _redactions) = build_task_payload(
             title,
@@ -19388,6 +19400,59 @@ exit 0
         used.insert(id.clone());
         let second = allocate_task_id("myproj", &used).expect("allocated");
         assert_ne!(id, second, "collisions are checked, not trusted");
+    }
+
+    /// A row of any type or state uses its id up, and an id that could not be
+    /// checked is not handed out.
+    #[tokio::test]
+    async fn a_task_id_some_row_has_is_not_allocated_again() {
+        use crate::guard::testkit::MockStore;
+
+        let mock = Arc::new(MockStore::new());
+        let store: Arc<dyn VectorStore> = mock.clone();
+        for (ns, id, memory_type, metadata) in [
+            ("MyProj", "myproj-open", "task", json!({})),
+            ("MyProj", "myproj-gone", "task", json!({"valid_to": 1})),
+            ("MyProj", "myproj-fact", "fact", json!({"archived": true})),
+            ("Other", "myproj-free", "task", json!({})),
+        ] {
+            let payload = MemoryPayload {
+                content: id.to_string(),
+                user_id: "owner".to_string(),
+                memory_type: memory_type.to_string(),
+                agent_name: None,
+                location: String::new(),
+                location_lines: String::new(),
+                metadata,
+            };
+            store.upsert(ns, id, vec![0.0], payload).await.unwrap();
+        }
+        let ids = |ids: &[&str]| ids.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let used = ids(&["myproj-open", "myproj-gone", "myproj-fact"]);
+        let mut with_a_free_one = used.clone();
+        with_a_free_one.push("myproj-free".to_string());
+
+        let found = first_unused_id(&store, "MyProj", with_a_free_one.into_iter()).await;
+        assert_eq!(found, Ok(Some("myproj-free".to_string())));
+        let found = first_unused_id(&store, "MyProj", used.into_iter()).await;
+        assert_eq!(found, Ok(None));
+
+        mock.set_get_fails(true);
+        let failed = unused_task_id(&store, "MyProj", &HashSet::new()).await;
+        assert!(failed.unwrap_err().contains("is unused"));
+    }
+
+    #[tokio::test]
+    async fn allocating_a_task_id_lists_nothing() {
+        use crate::guard::testkit::MockStore;
+
+        let mock = Arc::new(MockStore::new());
+        let store: Arc<dyn VectorStore> = mock.clone();
+        let id = unused_task_id(&store, "MyProj", &HashSet::new())
+            .await
+            .unwrap();
+        assert!(id.starts_with("myproj-"), "{id}");
+        assert_eq!((mock.get_calls(), mock.list_calls()), (1, 0));
     }
 
     #[tokio::test]
