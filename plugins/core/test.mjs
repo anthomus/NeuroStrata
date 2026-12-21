@@ -158,6 +158,8 @@ import {
   extractRepoFilePaths,
   enrichAndInjectSubagentPrompt,
   launchTaskAfter,
+  guardSubagentPromptInjection,
+  resolveSubagentPromptInjection,
   resolveActiveTaskFromDaemon,
   createHarnessPlugin,
   initialize,
@@ -273,7 +275,9 @@ function createMockDaemonServer({
   ledger = null,
   oldPlanner = false,
   taskListMode = 'ok',
-  conceptualBridges = null
+  conceptualBridges = null,
+  // The first N memories_for_file calls answer that the database is busy.
+  fileBusy = 0
 } = {}) {
   const counters = {
     memoriesForFile: 0,
@@ -336,6 +340,20 @@ function createMockDaemonServer({
                 : [args.path].filter((p) => typeof p === 'string')
             if (name === 'neurostrata_memories_for_file')
               counters.memoriesForFileLookups++
+            if (
+              name === 'neurostrata_memories_for_file' &&
+              counters.memoriesForFileLookups <= fileBusy
+            ) {
+              respond({
+                content: [
+                  {
+                    type: 'text',
+                    text: 'ERROR: the database is busy: reading the database did not finish within 3s. No statement was dispatched, so retrying is safe.'
+                  }
+                ]
+              })
+              return
+            }
             counters.memoriesForFile += paths.length
             counters.memoriesForFilePaths.push(...paths)
             const bodyFor = (path) => ({
@@ -2347,11 +2365,13 @@ describe("a subagent launch gets only the launching session's own task", () => {
       before,
       viaOpenCode,
       projectDir,
-      session
+      session,
+      daemon = {}
     } = {}
   ) {
     const { server, url, counters } = await createMockDaemonServer({
-      returnTask
+      returnTask,
+      ...daemon
     })
     try {
       let beforeExec = null
@@ -2390,7 +2410,7 @@ describe("a subagent launch gets only the launching session's own task", () => {
       const { prompt } = input
       assert.ok(prompt.startsWith(HEADER), prompt)
       assert.ok(prompt.endsWith('do the work'), prompt)
-      return { prompt, asked: counters.taskListArgs }
+      return { prompt, asked: counters.taskListArgs, counters }
     } finally {
       server.closeAllConnections?.()
       server.close()
@@ -2558,6 +2578,33 @@ describe("a subagent launch gets only the launching session's own task", () => {
     assert.ok(prompt.includes('### Block of task-mine'), prompt)
   })
 
+  it('the exported guard and lookup keep their ok field', async () => {
+    let reply, found, lost
+    await launch(listing([row('task-mine', 'mine')]), {
+      before: async () => {
+        reply = await guardSubagentPromptInjection(
+          [{ prompt: 'x' }],
+          'ns',
+          null,
+          'mine'
+        )
+        found = await resolveSubagentPromptInjection('ns', null, 'mine')
+        lost = await resolveSubagentPromptInjection(
+          'ns',
+          null,
+          'mine',
+          undefined,
+          Date.now() - 1
+        )
+      }
+    })
+    assert.deepEqual(reply, { ok: true })
+    assert.equal(found.ok, true)
+    assert.equal(found.taskId, 'task-mine')
+    assert.equal(lost.ok, false)
+    assert.equal(typeof lost.reason, 'string')
+  })
+
   it('a note on a task never makes it the launch task', () => {
     assert.equal(
       launchTaskAfter('neurostrata_task_update', { id: 'b', note: 'hi' }, 'a'),
@@ -2643,6 +2690,25 @@ describe("a subagent launch gets only the launching session's own task", () => {
     )
     assert.ok(prompt.includes('### Block of task-mine'), prompt)
     assert.equal(calls, 4)
+  })
+
+  it('a busy file lookup is asked again within the limit', async () => {
+    const { prompt, counters } = await launch(
+      listing([row('task-mine', 'mine')]),
+      {
+        event: {
+          session_id: 'mine',
+          tool_input: { prompt: 'read src/lib.rs and do the work' }
+        },
+        daemon: { fileBusy: 1 }
+      }
+    )
+    assert.ok(prompt.includes('### Block of task-mine'), prompt)
+    assert.ok(
+      prompt.includes('Always claim a task before editing files.'),
+      prompt
+    )
+    assert.equal(counters.memoriesForFileLookups, 2)
   })
 
   it('a listing that never answers ends at the limit', async () => {

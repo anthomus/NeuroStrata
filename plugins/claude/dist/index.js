@@ -7745,9 +7745,25 @@ async function recallMemoriesForSubagentFile(namespace, filePath, seenInPrompt, 
         return [];
     let entries;
     try {
-        const text = await memoriesForFileText(namespace, normalized, PREFETCH_MAX_CHARS, undefined, 
-        // Never longer than an ordinary request.
-        Math.min(deadline, Date.now() + config.requestTimeoutMs));
+        let text;
+        for (;;) {
+            // A busy database is asked again within the launch's time limit, as
+            // the task listing is; any other failure gives up at once.
+            const busy = (reply) => reply.includes('database is busy') &&
+                Date.now() + DAEMON_BUSY_RETRY_MS < deadline;
+            try {
+                text = await memoriesForFileText(namespace, normalized, PREFETCH_MAX_CHARS, undefined, 
+                // Never longer than an ordinary request.
+                Math.min(deadline, Date.now() + config.requestTimeoutMs));
+                if (!busy(text))
+                    break;
+            }
+            catch (err) {
+                if (!busy(String(err)))
+                    throw err;
+            }
+            await new Promise((done) => setTimeout(done, DAEMON_BUSY_RETRY_MS));
+        }
         try {
             recordLocalSessionQuery(namespace, 'neurostrata_memories_for_file', normalized);
         }
@@ -8208,6 +8224,17 @@ async function taskListUntil(args, deadline) {
         await new Promise((done) => setTimeout(done, DAEMON_BUSY_RETRY_MS));
     }
 }
+function launchLookup(taskId, injection, failed) {
+    return failed
+        ? {
+            ok: false,
+            reason: 'the task context could not be loaded',
+            taskId,
+            injection,
+            failed
+        }
+        : { ok: true, taskId, injection, failed };
+}
 /**
  * The task a subagent launch belongs to, and its prompt block. With a session
  * id it is a task that caller holds, never another session's or another
@@ -8259,14 +8286,14 @@ export async function resolveSubagentPromptInjection(namespace, knownTaskId, ses
             else {
                 const injection = asString(own.subagent_prompt_injection);
                 if (injection?.trim())
-                    return { taskId, injection, failed: false };
+                    return launchLookup(taskId, injection, false);
             }
         }
     }
     catch {
-        return { taskId, injection: null, failed: true };
+        return launchLookup(taskId, null, true);
     }
-    return { taskId, injection: null, failed: taskId !== null };
+    return launchLookup(taskId, null, taskId !== null);
 }
 /**
  * Every prompt-carrying object a subagent call may hand us: the call itself
@@ -8303,10 +8330,13 @@ function collectSubagentPromptTargets(value) {
  */
 export async function guardSubagentPromptInjection(targets, namespace, taskId, sessionId, agentId, 
 // unknownParent: the host could not say whose subagent this session is.
-options = {}) {
+options = {}
+// Always ok: a launch is never refused. The shape stays for callers that
+// read `ok`.
+) {
     const deadline = options.deadline ?? Date.now() + config.subagentLookupTimeoutMs;
     const launch = options.unknownParent
-        ? { taskId: null, injection: null, failed: true }
+        ? launchLookup(null, null, true)
         : await resolveSubagentPromptInjection(namespace, taskId, sessionId, agentId, deadline);
     for (const target of targets) {
         const prompt = target.prompt;
@@ -8324,6 +8354,7 @@ options = {}) {
                 taskLookupFailed: launch.failed
             }) + prompt;
     }
+    return { ok: true };
 }
 // ──────────────────────────────────────────────────────────────────────
 // Session / task tracking state

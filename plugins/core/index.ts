@@ -9591,14 +9591,28 @@ async function recallMemoriesForSubagentFile(
   if (!mcpClient) return []
   let entries: RawFileRecallEntry[]
   try {
-    const text = await memoriesForFileText(
-      namespace,
-      normalized,
-      PREFETCH_MAX_CHARS,
-      undefined,
-      // Never longer than an ordinary request.
-      Math.min(deadline, Date.now() + config.requestTimeoutMs)
-    )
+    let text: string
+    for (;;) {
+      // A busy database is asked again within the launch's time limit, as
+      // the task listing is; any other failure gives up at once.
+      const busy = (reply: string) =>
+        reply.includes('database is busy') &&
+        Date.now() + DAEMON_BUSY_RETRY_MS < deadline
+      try {
+        text = await memoriesForFileText(
+          namespace,
+          normalized,
+          PREFETCH_MAX_CHARS,
+          undefined,
+          // Never longer than an ordinary request.
+          Math.min(deadline, Date.now() + config.requestTimeoutMs)
+        )
+        if (!busy(text)) break
+      } catch (err) {
+        if (!busy(String(err))) throw err
+      }
+      await new Promise((done) => setTimeout(done, DAEMON_BUSY_RETRY_MS))
+    }
     try {
       recordLocalSessionQuery(
         namespace,
@@ -10177,11 +10191,30 @@ async function taskListUntil(
   }
 }
 
-/** A launch's task and its prompt block; `failed`: either could not be loaded. */
+/** A launch's task and its prompt block; `failed`: either could not be loaded.
+ *  `ok` and `reason` keep the earlier shape for callers that read them. */
 export type SubagentPromptInjectionResult = {
+  ok: boolean
+  reason?: string
   taskId: string | null
   injection: string | null
   failed: boolean
+}
+
+function launchLookup(
+  taskId: string | null,
+  injection: string | null,
+  failed: boolean
+): SubagentPromptInjectionResult {
+  return failed
+    ? {
+        ok: false,
+        reason: 'the task context could not be loaded',
+        taskId,
+        injection,
+        failed
+      }
+    : { ok: true, taskId, injection, failed }
 }
 
 /**
@@ -10242,13 +10275,13 @@ export async function resolveSubagentPromptInjection(
       if (!own || (session && !ownRank(own))) taskId = null
       else {
         const injection = asString(own.subagent_prompt_injection)
-        if (injection?.trim()) return { taskId, injection, failed: false }
+        if (injection?.trim()) return launchLookup(taskId, injection, false)
       }
     }
   } catch {
-    return { taskId, injection: null, failed: true }
+    return launchLookup(taskId, null, true)
   }
-  return { taskId, injection: null, failed: taskId !== null }
+  return launchLookup(taskId, null, taskId !== null)
 }
 
 /**
@@ -10297,11 +10330,13 @@ export async function guardSubagentPromptInjection(
   agentId?: string,
   // unknownParent: the host could not say whose subagent this session is.
   options: { deadline?: number; unknownParent?: boolean } = {}
-): Promise<void> {
+  // Always ok: a launch is never refused. The shape stays for callers that
+  // read `ok`.
+): Promise<{ ok: boolean; reason?: string }> {
   const deadline =
     options.deadline ?? Date.now() + config.subagentLookupTimeoutMs
   const launch: SubagentPromptInjectionResult = options.unknownParent
-    ? { taskId: null, injection: null, failed: true }
+    ? launchLookup(null, null, true)
     : await resolveSubagentPromptInjection(
         namespace,
         taskId,
@@ -10328,6 +10363,7 @@ export async function guardSubagentPromptInjection(
         taskLookupFailed: launch.failed
       }) + prompt
   }
+  return { ok: true }
 }
 
 // ──────────────────────────────────────────────────────────────────────

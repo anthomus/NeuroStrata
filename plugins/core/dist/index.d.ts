@@ -1156,8 +1156,11 @@ export declare function resolveActiveTaskFromDaemon(namespace: string, preferred
  * target prompt. Idempotent.
  */
 export declare function enrichAndInjectSubagentPrompt(target: Record<string, unknown>, namespace: string, taskId?: string | null): Promise<boolean>;
-/** A launch's task and its prompt block; `failed`: either could not be loaded. */
+/** A launch's task and its prompt block; `failed`: either could not be loaded.
+ *  `ok` and `reason` keep the earlier shape for callers that read them. */
 export type SubagentPromptInjectionResult = {
+    ok: boolean;
+    reason?: string;
     taskId: string | null;
     injection: string | null;
     failed: boolean;
@@ -1182,7 +1185,10 @@ export declare function resolveSubagentPromptInjection(namespace: string, knownT
 export declare function guardSubagentPromptInjection(targets: Record<string, unknown>[], namespace: string, taskId?: string | null, sessionId?: string | null, agentId?: string, options?: {
     deadline?: number;
     unknownParent?: boolean;
-}): Promise<void>;
+}): Promise<{
+    ok: boolean;
+    reason?: string;
+}>;
 /**
  * The task a later subagent launch may name as the caller's own, after a task
  * tool call: a claim or a move to in progress sets it; finishing, releasing or
