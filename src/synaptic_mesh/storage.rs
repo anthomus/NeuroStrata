@@ -2082,7 +2082,7 @@ mod tests {
         std::fs::write(root.join(".grandchild-git"), b"").unwrap();
 
         let (tx, rx) = mpsc::channel();
-        let thread_root = root.clone();
+        let thread_root = root.to_path_buf();
         std::thread::spawn(move || {
             let started = Instant::now();
             let result = run(&thread_root, &["log", "--oneline"]);

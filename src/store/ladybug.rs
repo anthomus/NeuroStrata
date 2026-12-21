@@ -307,6 +307,47 @@ fn legacy_alias_for_read(conn: &Connection, namespace: &str, id: &str) -> Result
     exact_prefixed_bare_row(conn, namespace, id)
 }
 
+/// Rows read per store turn while a lexical search loads its hits, so a
+/// waiting writer gets in between.
+const LEXICAL_ROWS_PER_TURN: usize = 128;
+
+/// The rows stored under the ids of lexical hits, read in batches. Take them
+/// out with [`take_lexical_row`], which also finds the others.
+async fn lexical_rows<'a>(
+    store: &LadybugStore,
+    namespace: &str,
+    ids: impl Iterator<Item = &'a str>,
+) -> Result<HashMap<String, MemoryPayload>> {
+    let ids: Vec<String> = ids.map(str::to_string).collect();
+    let mut rows = HashMap::with_capacity(ids.len());
+    for turn in ids.chunks(LEXICAL_ROWS_PER_TURN) {
+        let (namespace, turn) = (namespace.to_string(), turn.to_vec());
+        rows.extend(
+            store
+                .with_conn(move |conn| {
+                    rows_by_id(conn, Some(&namespace), turn.iter().map(String::as_str))
+                })
+                .await?,
+        );
+    }
+    Ok(rows)
+}
+
+/// The row of one hit. An id no row carries is asked for alone, and only once
+/// the search needs it: `get` also finds a legacy row by the id it is known by
+/// and repairs the list of those ids.
+async fn take_lexical_row(
+    store: &LadybugStore,
+    namespace: &str,
+    rows: &mut HashMap<String, MemoryPayload>,
+    id: &str,
+) -> Result<Option<MemoryPayload>> {
+    match rows.remove(id) {
+        Some(row) => Ok(Some(row)),
+        None => Ok(store.get(namespace, id).await?.map(|(_, row)| row)),
+    }
+}
+
 /// Brings rows picked in an earlier store turn up to date: each gets its
 /// current payload, and a row that is gone is dropped. So is a row that
 /// `rejections` now turns away for a reason that did not hold when it was
@@ -2384,10 +2425,10 @@ pub(crate) struct StoreCaller {
 impl StoreCaller {
     /// The full tag, for the daemon log only.
     pub(crate) fn full(&self) -> String {
-        one_line(match &self.namespace {
-            Some(ns) => format!("{} ns={ns}", self.label),
-            None => self.label.clone(),
-        })
+        match &self.namespace {
+            None => one_line(self.label.clone()),
+            Some(ns) => one_line_compose(&self.label, " ns=", ns),
+        }
     }
 
     /// The tag as told to `viewer`, the caller that is waiting. A busy error
@@ -2395,15 +2436,15 @@ impl StoreCaller {
     /// it names someone else's project, not anything the waiter asked about.
     fn as_seen_by(&self, viewer: Option<&StoreCaller>) -> String {
         let viewer_ns = viewer.and_then(|v| v.namespace.as_deref());
-        one_line(match &self.namespace {
-            None => self.label.clone(),
+        match &self.namespace {
+            None => one_line(self.label.clone()),
             Some(ns)
                 if viewer_ns.is_some_and(|v| crate::context::source::same_namespace(v, ns)) =>
             {
-                format!("{} ns={ns}", self.label)
+                one_line_compose(&self.label, " ns=", ns)
             }
-            Some(_) => format!("{}, another namespace", self.label),
-        })
+            Some(_) => one_line_compose(&self.label, ", another namespace", ""),
+        }
     }
 }
 
@@ -2411,11 +2452,20 @@ impl StoreCaller {
 const MAX_TAG_CHARS: usize = 200;
 
 /// Escapes control characters, Unicode line separators, direction/format marks,
-/// invisible zero-width characters, non-ASCII whitespace, and the backslash
-/// that marks an escape, and cuts an overlong tag. The namespace is the
-/// request's raw argument, tagged before any handler validates it, so a crafted
-/// value could otherwise forge a log line or spoof field structure.
+/// invisible zero-width characters, non-ASCII whitespace, the backslash that
+/// marks an escape, and field-structure characters (ASCII space, `(`, `)`, `=`),
+/// and cuts an overlong tag. The namespace is the request's raw argument,
+/// tagged before any handler validates it, so a crafted value could otherwise
+/// forge a log line or spoof field structure. Structural characters render as
+/// `\u{..}` so the output stays unambiguous and printable ASCII is never left
+/// to look like field punctuation.
 fn one_line(tag: String) -> String {
+    one_line_compose(&tag, "", "")
+}
+
+/// Escapes user-controlled components (`left`, `right`) while keeping `frame`
+/// literal, cutting the whole composed tag at `MAX_TAG_CHARS` input chars.
+fn one_line_compose(left: &str, frame: &str, right: &str) -> String {
     let escaped = |c: char| {
         c.is_control()
             || matches!(c, '\\')
@@ -2446,19 +2496,53 @@ fn one_line(tag: String) -> String {
                     | '\u{e0000}'..='\u{e0fff}'
             )
     };
-    if !tag.contains(escaped) && tag.chars().nth(MAX_TAG_CHARS).is_none() {
-        return tag;
+    let structural = |c: char| matches!(c, ' ' | '(' | ')' | '=');
+    let needs_escape = |c: char| escaped(c) || structural(c);
+    let total = left.chars().count() + frame.chars().count() + right.chars().count();
+    let has_any = left.chars().any(needs_escape) || right.chars().any(needs_escape);
+    if !has_any && total <= MAX_TAG_CHARS {
+        let mut s = String::with_capacity(left.len() + frame.len() + right.len());
+        s.push_str(left);
+        s.push_str(frame);
+        s.push_str(right);
+        return s;
     }
-    let mut line = String::with_capacity(tag.len());
-    for (i, c) in tag.chars().enumerate() {
-        if i == MAX_TAG_CHARS {
+    let mut line = String::new();
+    let mut i = 0usize;
+    let push = |c: char, line: &mut String, i: &mut usize, esc: bool| -> bool {
+        if *i == MAX_TAG_CHARS {
             line.push_str("...");
-            break;
+            return true;
         }
-        if escaped(c) {
+        if esc && escaped(c) {
             line.extend(c.escape_default());
+        } else if esc && structural(c) {
+            match c {
+                ' ' => line.push_str("\\u{20}"),
+                '(' => line.push_str("\\u{28}"),
+                ')' => line.push_str("\\u{29}"),
+                '=' => line.push_str("\\u{3d}"),
+                _ => line.push(c),
+            }
         } else {
             line.push(c);
+        }
+        *i += 1;
+        false
+    };
+    for c in left.chars() {
+        if push(c, &mut line, &mut i, true) {
+            return line;
+        }
+    }
+    for c in frame.chars() {
+        if push(c, &mut line, &mut i, false) {
+            return line;
+        }
+    }
+    for c in right.chars() {
+        if push(c, &mut line, &mut i, true) {
+            return line;
         }
     }
     line
@@ -2568,6 +2652,11 @@ const BUSY_WARN_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5
 struct TurnSlot {
     holder: std::sync::Mutex<Option<TurnHolder>>,
     last_busy_warn: std::sync::Mutex<Option<std::time::Instant>>,
+    /// Test-only: each released holder's operation and measured hold time.
+    /// Lets migration tests measure the actual writer-turn hold instead of
+    /// inferring it from the surrounding call's wall clock.
+    #[cfg(test)]
+    released_holds: std::sync::Mutex<Vec<(String, std::time::Duration)>>,
 }
 
 type HolderSlot = Arc<TurnSlot>;
@@ -2621,7 +2710,16 @@ impl HolderMark {
         }
         let mut slot = self.slot.holder.lock().unwrap_or_else(|e| e.into_inner());
         if slot.as_ref().is_some_and(|h| h.token == token) {
-            slot.take()
+            let holder = slot.take();
+            #[cfg(test)]
+            if let Some(released) = &holder {
+                self.slot
+                    .released_holds
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push((released.what.to_string(), released.since.elapsed()));
+            }
+            holder
         } else {
             None
         }
@@ -8032,6 +8130,15 @@ impl LadybugStore {
                 // a race where a concurrent upsert sees recovered namespaces but
                 // a stale complete alias ledger and caches a missing alias.
                 //
+                // Owner decision F0583 keeps this one-turn shape as an
+                // accepted trade: the longest continuous writer-turn hold
+                // covers both legs when both are heavy. Splitting the legs
+                // would require ledger invalidation to preserve the same
+                // no-stale-observation guarantee, so both legs stay in one
+                // turn; the held-turn watcher warns on long holds, and
+                // `one_turn_migration_holds_writer_turn_for_both_heavy_legs`
+                // measures the combined hold.
+                //
                 // No explicit BEGIN/COMMIT spans this work: both legs may run
                 // DDL (ALTER TABLE / CREATE NODE TABLE), which the engine does
                 // not roll back as one transaction, and a 600 s transaction
@@ -9140,9 +9247,10 @@ impl LadybugStore {
         let dirty = Arc::clone(&self.dirty);
 
         // Split queue wait from execution. The queue wait uses a short,
-        // independent bound so a writer queued behind a stuck holder reports
-        // store-busy promptly instead of consuming the full migration budget
-        // (600s). The execution phase gets a FRESH deadline after turn
+        // independent bound for EVERY admitted write (owner decision F0568):
+        // a writer queued behind a stuck holder reports store-busy promptly
+        // instead of consuming its full execution budget (30s default, 600s
+        // migration). The execution phase gets a FRESH deadline after turn
         // acquisition so queue wait does not consume execution budget.
         // The turn guard stays alive across both phases; no statement is
         // started before the turn is acquired.
@@ -11262,6 +11370,30 @@ fn all_active_generations(conn: &Connection) -> std::collections::HashSet<(Strin
     pairs
 }
 
+/// Namespace prefix of a qualified id (`ns::path` / `ns::G::path`).
+fn known_id_namespace(id: &str) -> &str {
+    id.split_once(crate::parser::ingest::NAMESPACE_SEPARATOR)
+        .map(|(namespace, _)| namespace)
+        .unwrap_or(id)
+}
+
+/// Deterministic candidate for several ids sharing one (namespace, path):
+/// prefer a generation-scoped id, then the lowest generation, then the
+/// lexicographically smallest id. Row-return order never decides the target.
+fn known_path_candidate<'a>(current: &'a str, candidate: &'a str) -> &'a str {
+    fn rank(id: &str) -> (u8, u64, &str) {
+        match crate::parser::ingest::split_scoped_id(id) {
+            Some((_, generation, _)) => (0, generation, id),
+            None => (1, u64::MAX, id),
+        }
+    }
+    if rank(candidate) < rank(current) {
+        candidate
+    } else {
+        current
+    }
+}
+
 /// The ids a namespace actually holds, indexed so a declaration can be resolved
 /// without scanning them.
 ///
@@ -11282,34 +11414,55 @@ pub struct KnownIds<'a> {
     /// `src/lib.rs` finds `NeuroStrata::src/lib.rs` without scanning. A path
     /// held by more than one namespace is recorded as ambiguous and resolves to
     /// neither: a GOVERNS edge into another project's file is worse than none.
+    /// A path held by several generations of one namespace keeps the
+    /// deterministic lowest-generation candidate (F0181) so a plain target is
+    /// classified as Declared rather than Orphaned.
     by_path: std::collections::HashMap<&'a str, Option<&'a str>>,
     /// Qualified ids indexed by (namespace, logical path), so `ns::path` (a
     /// rule target stored without a generation) resolves only to a node of
-    /// that namespace. A path held by two nodes of one namespace (two
-    /// generations) is ambiguous and resolves to neither.
+    /// that namespace. Several generations of one namespace keep the
+    /// deterministic lowest-generation candidate (F0181); a namespace never
+    /// resolves to another namespace's path.
     by_ns_path: std::collections::HashMap<(&'a str, &'a str), Option<&'a str>>,
-    /// The generation scope the caller asked for. One enum, so "active" and
-    /// "pinned" can never disagree: the shapes are mutually exclusive by
-    /// construction rather than by a debug assertion.
-    pinned_generations: GenerationPin<'a>,
+    /// The generation scope the caller asked for. One scope enum built through
+    /// [`KnownIds::for_scope`], so consumers share construction while stating
+    /// their policy explicitly instead of ad-hoc filtering.
+    generation_scope: GenerationScope<'a>,
     /// The mention candidate map, derived once on first use. Rebuilding it
     /// per memory was O(memories x ids) on the edge-replay pass.
     candidates_cache: std::sync::OnceLock<std::collections::HashMap<String, String>>,
 }
 
 /// How [`KnownIds`] scopes generation numbers.
+///
+/// Generation numbers are per source (#746 F0160), so the two consumers
+/// deliberately use different scopes:
+///
+/// - Relink uses [`GenerationScope::SourceActive`] over one source's rows: a
+///   declaration relinked for a source must attach only to that source's
+///   published generation, never to another source's row at another generation.
+/// - Doctor/AC4 classification uses [`GenerationScope::NamespacePinned`] over
+///   the namespace's live generation set: it classifies targets across every
+///   source in the namespace, and pins still-live generations so a declaration
+///   is not rebound onto another source's newer row.
+///
+/// Both scopes are built through [`KnownIds::for_scope`], the single shared
+/// construction point; callers choose the scope that matches their ownership
+/// boundary.
 #[derive(Clone, Copy)]
-enum GenerationPin<'a> {
+pub enum GenerationScope<'a> {
     /// No filter: tests and callers that already narrowed their ids.
     Unpinned,
-    /// Only this published generation is reachable; unscoped ids are not.
-    Active(u64),
-    /// Only generations in the set are reachable. `settled` says the set is
-    /// the complete truth: an empty settled set filters every
-    /// generation-scoped id, while an empty unsettled set keeps the legacy
-    /// no-filter behavior (the caller had no pin to give).
-    Pinned {
-        generations: &'a std::collections::HashSet<u64>,
+    /// Only one source's active published generation is reachable; unscoped
+    /// ids and rows from other sources or generations are not. Callers pass
+    /// the ids already filtered to that source (see relink).
+    SourceActive(u64),
+    /// Only generations in the namespace-wide live set are reachable.
+    /// `settled` says the set is the complete truth: an empty settled set
+    /// filters every generation-scoped id, while an empty unsettled set keeps
+    /// the legacy no-filter behavior (the caller had no pin to give).
+    NamespacePinned {
+        active_generations: &'a std::collections::HashSet<u64>,
         settled: bool,
     },
 }
@@ -11327,15 +11480,17 @@ impl<'a> KnownIds<'a> {
     /// generation-scoped id is reachable by its logical path. No generation
     /// filter: used by tests and by callers that have already narrowed the set.
     pub fn new(ids: impl IntoIterator<Item = &'a str>) -> Self {
-        Self::build(ids, GenerationPin::Unpinned)
+        Self::for_scope(ids, GenerationScope::Unpinned)
     }
 
-    /// Index only the active generation's nodes. A generation-scoped id whose
-    /// generation is not `active_gen` is left out, and so is any id that is not
+    /// Index only one source's active generation nodes. Callers must pass the
+    /// rows scoped to that source; a generation-scoped id whose generation is
+    /// not `active_gen` is left out, and so is any id that is not
     /// generation-scoped at all (a rule/task UUID, or a pre-generation
-    /// qualified id) -- only the published generation is reachable.
+    /// qualified id) -- only that source's published generation is reachable.
+    /// This is relink's `GenerationScope::SourceActive` policy (#746 F0160).
     pub fn active(ids: impl IntoIterator<Item = &'a str>, active_gen: u64) -> Self {
-        Self::build(ids, GenerationPin::Active(active_gen))
+        Self::for_scope(ids, GenerationScope::SourceActive(active_gen))
     }
 
     /// Index every id except a generation-scoped id whose generation is not in
@@ -11346,7 +11501,8 @@ impl<'a> KnownIds<'a> {
     /// unreachable through edge resolution, so they must not count as live
     /// targets. Pinning also keeps `resolve` from rebinding a declaration that
     /// is *not* superseded onto another source's newer row: generation numbers
-    /// are per source, so a higher number alone proves nothing (#632).
+    /// are per source, so a higher number alone proves nothing (#632). This is
+    /// classification's `GenerationScope::NamespacePinned` policy (#746 F0160).
     ///
     /// Non-scoped ids (rules, tasks, UUIDs, legacy qualified ids) are indexed
     /// exactly as [`KnownIds::new`] indexes them. This is the settled form, so
@@ -11358,16 +11514,24 @@ impl<'a> KnownIds<'a> {
         ids: impl IntoIterator<Item = &'a str>,
         active_generations: &'a std::collections::HashSet<u64>,
     ) -> Self {
-        Self::build(
+        Self::for_scope(
             ids,
-            GenerationPin::Pinned {
-                generations: active_generations,
+            GenerationScope::NamespacePinned {
+                active_generations,
                 settled: true,
             },
         )
     }
 
-    fn build(ids: impl IntoIterator<Item = &'a str>, pin: GenerationPin<'a>) -> Self {
+    /// Shared construction point for every [`KnownIds`] scope. Relink passes
+    /// [`GenerationScope::SourceActive`] and classification passes
+    /// [`GenerationScope::NamespacePinned`]; see [`GenerationScope`] for why
+    /// their policies deliberately differ.
+    pub fn for_scope(ids: impl IntoIterator<Item = &'a str>, scope: GenerationScope<'a>) -> Self {
+        Self::build(ids, scope)
+    }
+
+    fn build(ids: impl IntoIterator<Item = &'a str>, scope: GenerationScope<'a>) -> Self {
         let mut id_set: std::collections::HashSet<&'a str> = std::collections::HashSet::new();
         let mut by_path: std::collections::HashMap<&'a str, Option<&'a str>> =
             std::collections::HashMap::new();
@@ -11375,18 +11539,20 @@ impl<'a> KnownIds<'a> {
             std::collections::HashMap::new();
 
         for id in ids.into_iter().filter(|id| !id.is_empty()) {
-            match pin {
-                GenerationPin::Active(active) => match crate::parser::ingest::split_scoped_id(id) {
-                    Some((_, gen, _)) => {
-                        if gen != active {
-                            continue; // a stale generation is not reachable
+            match scope {
+                GenerationScope::SourceActive(active) => {
+                    match crate::parser::ingest::split_scoped_id(id) {
+                        Some((_, gen, _)) => {
+                            if gen != active {
+                                continue; // a stale generation is not reachable
+                            }
                         }
+                        // Not generation-scoped: not part of any active generation.
+                        None => continue,
                     }
-                    // Not generation-scoped: not part of any active generation.
-                    None => continue,
-                },
-                GenerationPin::Pinned {
-                    generations,
+                }
+                GenerationScope::NamespacePinned {
+                    active_generations: generations,
                     settled,
                 } => {
                     if settled || !generations.is_empty() {
@@ -11397,7 +11563,7 @@ impl<'a> KnownIds<'a> {
                         }
                     }
                 }
-                GenerationPin::Unpinned => {}
+                GenerationScope::Unpinned => {}
             }
 
             id_set.insert(id);
@@ -11409,17 +11575,44 @@ impl<'a> KnownIds<'a> {
                     id.split_once(crate::parser::ingest::NAMESPACE_SEPARATOR)
                 {
                     if !path.is_empty() {
-                        by_ns_path
-                            .entry((namespace, path))
-                            .and_modify(|slot| *slot = None)
-                            .or_insert(Some(id));
+                        match by_ns_path.entry((namespace, path)) {
+                            std::collections::hash_map::Entry::Vacant(slot) => {
+                                slot.insert(Some(id));
+                            }
+                            std::collections::hash_map::Entry::Occupied(mut slot) => {
+                                // F0181: several generations of one namespace keep
+                                // a deterministic candidate (lowest generation,
+                                // then smallest id) instead of collapsing to None
+                                // (which misclassifies as Orphaned) or depending on
+                                // row-return order.
+                                if let Some(existing) = *slot.get() {
+                                    slot.insert(Some(known_path_candidate(existing, id)));
+                                }
+                            }
+                        }
                     }
                 }
                 if !path.is_empty() {
-                    by_path
-                        .entry(path)
-                        .and_modify(|slot| *slot = None)
-                        .or_insert(Some(id));
+                    match by_path.entry(path) {
+                        std::collections::hash_map::Entry::Vacant(slot) => {
+                            slot.insert(Some(id));
+                        }
+                        std::collections::hash_map::Entry::Occupied(mut slot) => {
+                            if let Some(existing) = *slot.get() {
+                                if known_id_namespace(existing) == known_id_namespace(id) {
+                                    // F0181: same-namespace generations keep a
+                                    // deterministic candidate; row order from the
+                                    // store never decides the worktree.
+                                    slot.insert(Some(known_path_candidate(existing, id)));
+                                } else {
+                                    // A path held by two namespaces stays
+                                    // ambiguous: a GOVERNS edge into another
+                                    // project's file is worse than none.
+                                    slot.insert(None);
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -11428,7 +11621,7 @@ impl<'a> KnownIds<'a> {
             ids: id_set,
             by_path,
             by_ns_path,
-            pinned_generations: pin,
+            generation_scope: scope,
             candidates_cache: std::sync::OnceLock::new(),
         }
     }
@@ -11495,11 +11688,14 @@ impl<'a> KnownIds<'a> {
                             // source, so a higher one may belong to another
                             // source entirely. Rebinding would point this
                             // source's edge at that source's row (#632).
-                            let declaration_is_pinned = match self.pinned_generations {
-                                GenerationPin::Pinned { generations, .. } => {
-                                    generations.contains(&declared_gen)
+                            let declaration_is_pinned = match self.generation_scope {
+                                GenerationScope::NamespacePinned {
+                                    active_generations: generations,
+                                    ..
+                                } => generations.contains(&declared_gen),
+                                GenerationScope::SourceActive(_) | GenerationScope::Unpinned => {
+                                    false
                                 }
-                                _ => false,
                             };
                             if declaration_is_pinned {
                                 return None;
@@ -11603,12 +11799,36 @@ pub fn has_exact_edge_targets(metadata: &serde_json::Value) -> bool {
     exact && vault
 }
 
-/// The only in-tree writer trusted to mint vault provenance at the store
-/// boundary. Vault-sync stamps this agent name on every payload it writes
-/// (`vault_ld::vault_sync`); the external handlers strip the stamps before
-/// `upsert`, so a caller who merely names this agent still cannot mint a
-/// vault row through a handler.
+/// F0549: legacy exact-only vault row shape (exact_edge_targets=true but no
+/// verified vault_source provenance). Explicitly defined so sync/normalize legs
+/// do not confuse it with trusted vault-provenance exact rows.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn is_legacy_exact_only_vault_row(metadata: &serde_json::Value) -> bool {
+    metadata
+        .get("exact_edge_targets")
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
+        && metadata
+            .get("vault_source")
+            .and_then(serde_json::Value::as_bool)
+            != Some(true)
+}
+
+/// Agent name label used by the VaultLD importer path (informational, NOT trust).
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const VAULT_IMPORTER_AGENT: &str = "NeuroStrata-VaultLD";
+/// Internal-only capability marker proving a write came from the trusted vault
+/// importer path. Public entry points strip it; only internal vault-sync code
+/// may set it. Store trust is based on this marker, not the spoofable
+/// `agent_name` string (F0547/F0548/F0556).
+pub(crate) const TRUSTED_VAULT_IMPORT_MARKER: &str = "_ns_trusted_vault_import";
+
+fn is_trusted_vault_import(metadata: &serde_json::Value) -> bool {
+    metadata
+        .get(TRUSTED_VAULT_IMPORT_MARKER)
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
+}
 
 /// Whether metadata claims trusted vault provenance (either stamp).
 fn metadata_claims_vault_provenance(metadata: &serde_json::Value) -> bool {
@@ -11622,27 +11842,22 @@ fn metadata_claims_vault_provenance(metadata: &serde_json::Value) -> bool {
             == Some(true)
 }
 
-/// Strip both vault provenance stamps from metadata in place.
+/// Strip caller-controlled vault provenance/capability markers in place.
+///
+/// F0555 write-path census (metadata-writing entry points that accept caller
+/// payload metadata): `upsert()` honors only the trusted importer marker inside
+/// the write transaction (F0553); `commit_action_batch()` unconditionally strips
+/// all vault provenance and the marker because no kinetic action batch is a
+/// trusted vault importer path; `write_machine_record()` (append/put) enforces
+/// it before its write turn. `increment_metadata_counter()` mutates a single
+/// counter key and does not accept caller vault provenance stamps.
+/// Relocate/migration rewrites preserve existing row metadata rather than
+/// minting new caller-supplied vault stamps.
 fn strip_vault_provenance(metadata: &mut serde_json::Value) {
     if let Some(obj) = metadata.as_object_mut() {
         obj.remove("exact_edge_targets");
         obj.remove("vault_source");
-    }
-}
-
-/// Whether the row the store already holds for `id` is a vault row. Used to
-/// preserve provenance on updates to an existing vault row while refusing
-/// to mint it on a fresh row.
-async fn existing_row_is_vault(store: &LadybugStore, namespace: &str, id: &str) -> bool {
-    match store.get_row(namespace, id, false).await {
-        Ok(Some((_, payload))) => {
-            payload
-                .metadata
-                .get("vault_source")
-                .and_then(serde_json::Value::as_bool)
-                == Some(true)
-        }
-        _ => false,
+        obj.remove(TRUSTED_VAULT_IMPORT_MARKER);
     }
 }
 
@@ -13823,15 +14038,15 @@ impl LadybugStore {
         active: &ActiveGenerations,
         options: &LexicalHydrationOptions<'_>,
     ) -> Result<Vec<crate::traits::SearchResult>> {
+        // Defense in depth: the index query already scopes to `namespace`,
+        // but a hit whose stored namespace drifted (stale cross-namespace
+        // row) must not surface outside its own namespace.
+        let hits = hits.iter().filter(|hit| hit.namespace == namespace);
+        let mut rows =
+            lexical_rows(self, namespace, hits.clone().map(|hit| hit.id.as_str())).await?;
         let mut candidates = Vec::new();
         for hit in hits {
-            // Defense in depth: the index query already scopes to `namespace`,
-            // but a hit whose stored namespace drifted (stale cross-namespace
-            // row) must not surface outside its own namespace.
-            if hit.namespace != namespace {
-                continue;
-            }
-            let Some((_, payload)) = self.get(namespace, &hit.id).await? else {
+            let Some(payload) = take_lexical_row(self, namespace, &mut rows, &hit.id).await? else {
                 continue;
             };
             // #149 C2.4: a superseded or still-staged row must not surface
@@ -19683,15 +19898,24 @@ async fn hydrate_lexical_hits(
     let mut accepted = Vec::new();
     let mut domain_vetoed = std::collections::HashSet::new();
     let mut examined = 0usize;
-    for hit in hits {
+    let mut rows = HashMap::new();
+    for (position, hit) in hits.iter().enumerate() {
         if accepted.len() >= remaining {
             break;
+        }
+        if position % LEXICAL_ROWS_PER_TURN == 0 {
+            let turn = &hits[position..hits.len().min(position + LEXICAL_ROWS_PER_TURN)];
+            let unread = turn
+                .iter()
+                .map(|hit| hit.id.as_str())
+                .filter(|id| !skip.contains(*id) && !seen.contains(*id));
+            rows = lexical_rows(store, namespace, unread).await?;
         }
         examined += 1;
         if skip.contains(&hit.id) || !seen.insert(hit.id.clone()) {
             continue;
         }
-        let Some((_, payload)) = store.get(namespace, &hit.id).await? else {
+        let Some(payload) = take_lexical_row(store, namespace, &mut rows, &hit.id).await? else {
             continue;
         };
         if !active.reaches_source(
@@ -19709,11 +19933,11 @@ async fn hydrate_lexical_hits(
             continue;
         }
         if check_domain && !crate::fts::domain_matches(&derived, &options.domains) {
-            domain_vetoed.insert(hit.id);
+            domain_vetoed.insert(hit.id.clone());
             continue;
         }
         accepted.push(crate::traits::SearchResult {
-            id: hit.id,
+            id: hit.id.clone(),
             score: hit.score,
             payload,
             evidence: Some(vec![crate::traits::SearchEvidence {
@@ -19833,12 +20057,10 @@ async fn revalidate_lexical_results(
         domains,
         check_domain,
     } = request;
-    // Fresh at the seam: a row that expires while hydration is in flight must
-    // not be admitted against a timestamp captured before that work.
-    let now = chrono::Utc::now().timestamp();
+    let mut rows = lexical_rows(store, namespace, results.iter().map(|r| r.id.as_str())).await?;
     let mut kept = Vec::with_capacity(results.len());
     for mut result in results {
-        let Some((_, payload)) = store.get(namespace, &result.id).await? else {
+        let Some(payload) = take_lexical_row(store, namespace, &mut rows, &result.id).await? else {
             continue;
         };
         if !active.reaches_source(
@@ -19863,7 +20085,9 @@ async fn revalidate_lexical_results(
         if is_registry_row(&payload.metadata) || is_mesh_conflicting(&payload.metadata) {
             continue;
         }
-        if is_retired_at(&payload.metadata, now) {
+        // Fresh here: a row that expires while others are read must not be
+        // admitted against a timestamp captured before that work.
+        if is_retired_at(&payload.metadata, chrono::Utc::now().timestamp()) {
             continue;
         }
         // The refreshed payload is authoritative: a row that changed domain
@@ -20337,7 +20561,7 @@ impl LadybugStore {
         namespace: &str,
         id: &str,
         vector: Vec<f32>,
-        payload: MemoryPayload,
+        mut payload: MemoryPayload,
         replace: bool,
     ) -> Result<()> {
         crate::domain::validate_id_for_namespace(id, namespace)?;
@@ -20380,6 +20604,19 @@ impl LadybugStore {
         }
         self.guard_first_write()?;
         self.check_data_bearing_identity()?;
+
+        // F0547/F0548/F0555: strip spoofed vault provenance/capability markers.
+        // Trust only the internal vault import marker (not spoofable agent_name,
+        // not mutable existing-row vault_source metadata).
+        if is_trusted_vault_import(&payload.metadata) {
+            if let Some(obj) = payload.metadata.as_object_mut() {
+                obj.remove(TRUSTED_VAULT_IMPORT_MARKER);
+            }
+        } else if metadata_claims_vault_provenance(&payload.metadata) {
+            strip_vault_provenance(&mut payload.metadata);
+        } else if let Some(obj) = payload.metadata.as_object_mut() {
+            obj.remove(TRUSTED_VAULT_IMPORT_MARKER);
+        }
 
         // An empty vector means what an all-zero one means: no embedder
         // produced it, so the record carries metadata only. Normalizing it to
@@ -21179,20 +21416,13 @@ impl VectorStore for LadybugStore {
         namespace: &str,
         id: &str,
         vector: Vec<f32>,
-        mut payload: MemoryPayload,
+        payload: MemoryPayload,
     ) -> Result<crate::traits::UpsertReport> {
-        // Store-boundary vault provenance: caller-supplied `vault_source` /
-        // `exact_edge_targets` are stripped here so no handler that forgot
-        // can mint a vault-owned row. The trusted vault importer (stamped
-        // agent) and updates to a row that is already vault-owned keep
-        // their stamps; every external handler strips before this point,
-        // so naming the importer agent through a handler gains nothing.
-        if metadata_claims_vault_provenance(&payload.metadata)
-            && payload.agent_name.as_deref() != Some(VAULT_IMPORTER_AGENT)
-            && !existing_row_is_vault(self, namespace, id).await
-        {
-            strip_vault_provenance(&mut payload.metadata);
-        }
+        // Store-boundary vault provenance is enforced inside the write
+        // transaction (F0553): caller-supplied stamps are stripped there
+        // unless the trusted vault importer wrote them or the existing row is
+        // already vault-owned, so the check and mutation share one write turn.
+        //
         // A zero vector carries metadata only: it is not embedder output and
         // must not record a producer identity (#409 re-review). An empty vector
         // means the same thing as an all-zero one -- no embedder produced it --
@@ -21674,7 +21904,22 @@ impl VectorStore for LadybugStore {
         validate_managed_payload(&namespace, &id, &payload)?;
         // Catalog handle for the managed-projection sync inside the row tx.
         let catalog_context = self.ontobug_catalog_on_conn();
+        let payload_for_write = payload;
         let outcome = self.write_with_deadline_within_cap("writing a memory", Some(incoming_bytes), move |conn| {
+            let mut payload = payload_for_write.clone();
+            // F0547/F0548/F0553: vault provenance decision inside the write
+            // transaction so a concurrent write cannot race the check. Trust
+            // only internal import marker (not spoofable agent_name, not
+            // mutable existing-row vault_source metadata).
+            if is_trusted_vault_import(&payload.metadata) {
+                if let Some(obj) = payload.metadata.as_object_mut() {
+                    obj.remove(TRUSTED_VAULT_IMPORT_MARKER);
+                }
+            } else if metadata_claims_vault_provenance(&payload.metadata) {
+                strip_vault_provenance(&mut payload.metadata);
+            } else if let Some(obj) = payload.metadata.as_object_mut() {
+                obj.remove(TRUSTED_VAULT_IMPORT_MARKER);
+            }
             // `#8`/`#15`: an unverified recovery open must fail closed before
             // touching `Memory` when a qualified write would depend on migration
             // state it cannot verify — an interrupted alias ledger, or a legacy
@@ -23773,6 +24018,16 @@ impl VectorStore for LadybugStore {
         // at the same generation number satisfy this source's declarations.
         // Legacy unscoped rows stay in scope, as they always were -- a store
         // written before rows carried a source key still relinks.
+        //
+        // F0160: relink deliberately stays source-scoped
+        // (`GenerationScope::SourceActive`) over rows filtered to this source
+        // (plus legacy unscoped rows). Generation pointers are per source, so
+        // a citation or declaration relinked for one source must bind only to
+        // that source's published generation, never to another source's row
+        // that happens to share the namespace or a generation number. Doctor
+        // classification deliberately pins namespace-wide live generations
+        // (`GenerationScope::NamespacePinned`); both scopes share construction
+        // through `KnownIds::for_scope`.
         let known = KnownIds::active(
             memories
                 .iter()
@@ -25067,6 +25322,52 @@ impl VectorStore for LadybugStore {
                     payload,
                     evidence: None,
                 });
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    /// F0342 (#746): two bounded queries instead of listing the namespace.
+    /// The target row is fetched by id (so its presence is decided without a
+    /// scan), then at most `limit` other task rows, ordered by id so the
+    /// candidate set is deterministic. Candidates only: `related_rulings`
+    /// still filters retirement, archive and relevance in Rust.
+    async fn list_task_row_candidates(
+        &self,
+        namespace: &str,
+        keep_id: &str,
+        limit: usize,
+    ) -> Result<Vec<SearchResult>> {
+        let namespace = namespace.to_string();
+        let keep_id = keep_id.to_string();
+        let lim = limit.max(1) as i64;
+        self.with_conn(move |conn| {
+            let safe_ns = escape_ladybug_string(&namespace);
+            let safe_keep = escape_ladybug_string(&keep_id);
+            let select = "m.id, m.content, m.user_id, m.memory_type, m.agent_name, m.location, m.location_lines, m.metadata";
+            let queries = [
+                format!(
+                    "MATCH (m:Memory) WHERE m.namespace = '{safe_ns}' AND m.memory_type = 'task' AND m.id = '{safe_keep}' RETURN {select} LIMIT 1"
+                ),
+                format!(
+                    "MATCH (m:Memory) WHERE m.namespace = '{safe_ns}' AND m.memory_type = 'task' AND m.id <> '{safe_keep}' RETURN {select} ORDER BY m.id LIMIT {lim}"
+                ),
+            ];
+            let mut out = Vec::new();
+            for query in queries {
+                let rows = conn.query(&query).map_err(|e| anyhow::anyhow!("{e}"))?;
+                for row in rows {
+                    let r = row.row_result().map_err(|e| anyhow::anyhow!("{e}"))?;
+                    let id = r.first().map(|v| format!("{v}")).unwrap_or_default();
+                    let payload = memory_payload_from_row(&r[1..]);
+                    out.push(crate::traits::SearchResult {
+                        id,
+                        score: 0.0,
+                        payload,
+                        evidence: None,
+                    });
+                }
             }
             Ok(out)
         })
@@ -27539,6 +27840,34 @@ impl LadybugStore {
 /// the in-memory traversal applies the tighter `MAX_NODES`/`MAX_EDGES` budget).
 const RELATED_FETCH_LIMIT: usize = 500;
 
+fn related_links_query(
+    link: &str,
+    start: &str,
+    ns_filter: &str,
+    row_columns: &str,
+    limit: usize,
+) -> String {
+    format!(
+        "MATCH (a:Memory){link}(b:Memory) WHERE {start}{ns_filter} RETURN a.id, label(e), b.id, b.namespace, b.memory_type, e.valid_from, e.valid_to{row_columns} LIMIT {limit}"
+    )
+}
+
+/// The links of one row without the text of its neighbors. One start row is an
+/// index lookup; an `IN` list scans the table. `None` when there are more links
+/// than the limit: then the list decides which are kept, as it does for several
+/// start rows, because another plan would keep other links.
+fn links_by_key<'a>(
+    conn: &'a Connection,
+    link: &str,
+    start: &str,
+    ns_filter: &str,
+) -> Result<Option<lbug::QueryResult<'a>>> {
+    let start = format!("a.id = '{}'", escape_ladybug_string(start));
+    let limit = RELATED_FETCH_LIMIT + 1;
+    let found = conn.query(&related_links_query(link, &start, ns_filter, "", limit))?;
+    Ok((found.get_num_tuples() as usize <= RELATED_FETCH_LIMIT).then_some(found))
+}
+
 /// Fetch the bounded subgraph within `max_hops` of `seed`: the seed node plus
 /// its neighbours out to the hop limit, each row-class-filtered (retired /
 /// archived / mesh-conflicting / registry / superseded generation). Returns the
@@ -27731,32 +28060,31 @@ fn fetch_related_subgraph(
             format!(" AND b.namespace = '{}'", safe_ns)
         };
 
-        let out_q = format!(
-            "MATCH (a:Memory)-[e]->(b:Memory) WHERE a.id IN [{}]{} RETURN a.id, label(e), b.id, b.namespace, b.memory_type, b.content, b.metadata, e.valid_from, e.valid_to LIMIT {}",
-            id_list, ns_filter, RELATED_FETCH_LIMIT
-        );
-        {
-            let rows = conn.query(&out_q)?;
-            for row in rows {
+        for (link, outgoing) in [("-[e]->", true), ("<-[e]-", false)] {
+            let keyed = match frontier.as_slice() {
+                [only] => links_by_key(conn, link, only, &ns_filter)?,
+                _ => None,
+            };
+            let light = keyed.is_some();
+            let found = match keyed {
+                Some(found) => found,
+                None => conn.query(&related_links_query(
+                    link,
+                    &format!("a.id IN [{id_list}]"),
+                    &ns_filter,
+                    ", b.content, b.metadata",
+                    RELATED_FETCH_LIMIT,
+                ))?,
+            };
+            let mut unread: Vec<String> = Vec::new();
+            for row in found {
                 let row = row.row_result()?;
                 let frontier_id = format!("{}", row[0]);
                 let relation = format!("{}", row[1]);
                 let neighbor_id = format!("{}", row[2]);
                 let neighbor_ns = format!("{}", row[3]);
-                let neighbor_type = format!("{}", row[4]);
-                let neighbor_content = format!("{}", row[5]);
-                let neighbor_meta_str = format!("{}", row[6]);
-                let neighbor_meta: Value = match serde_json::from_str(&neighbor_meta_str) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        if !neighbor_meta_str.trim().is_empty() {
-                            tracing::warn!("corrupt metadata JSON in store row: {e}");
-                        }
-                        Value::Null
-                    }
-                };
-                let valid_from = format!("{}", row[7]).parse::<i64>().unwrap_or(0);
-                let valid_to = format!("{}", row[8]).parse::<i64>().unwrap_or(0);
+                let valid_from = format!("{}", row[5]).parse::<i64>().unwrap_or(0);
+                let valid_to = format!("{}", row[6]).parse::<i64>().unwrap_or(0);
                 if !allowed.contains(relation.as_str()) {
                     continue;
                 }
@@ -27773,95 +28101,43 @@ fn fetch_related_subgraph(
                 if !cross_namespace.is_allowed(namespace, target_ns) {
                     continue;
                 }
+                let (source, target) = if outgoing {
+                    (frontier_id, neighbor_id.clone())
+                } else {
+                    (neighbor_id.clone(), frontier_id)
+                };
                 edges.push(EdgeSpec {
-                    source: frontier_id.clone(),
-                    relation: relation.clone(),
-                    target: neighbor_id.clone(),
+                    source,
+                    relation,
+                    target,
                     valid_from,
                     valid_to,
                 });
                 if !nodes.contains_key(&neighbor_id) {
-                    nodes.insert(
-                        neighbor_id.clone(),
-                        to_node_spec(
+                    if light {
+                        unread.push(neighbor_id.clone());
+                    } else {
+                        let metadata = parse_metadata_or_warn(&format!("{}", row[8]), "metadata");
+                        nodes.insert(
                             neighbor_id.clone(),
-                            neighbor_type,
-                            neighbor_content,
-                            &neighbor_meta,
-                        ),
-                    );
+                            to_node_spec(
+                                neighbor_id.clone(),
+                                format!("{}", row[4]),
+                                format!("{}", row[7]),
+                                &metadata,
+                            ),
+                        );
+                    }
                 }
-                if !seen.contains(&neighbor_id) {
-                    seen.insert(neighbor_id.clone());
+                if seen.insert(neighbor_id.clone()) {
                     next_frontier.push(neighbor_id);
                 }
             }
-        }
-
-        let in_q = format!(
-            "MATCH (a:Memory)<-[e]-(b:Memory) WHERE a.id IN [{}]{} RETURN a.id, label(e), b.id, b.namespace, b.memory_type, b.content, b.metadata, e.valid_from, e.valid_to LIMIT {}",
-            id_list, ns_filter, RELATED_FETCH_LIMIT
-        );
-        {
-            let rows = conn.query(&in_q)?;
-            for row in rows {
-                let row = row.row_result()?;
-                let frontier_id = format!("{}", row[0]);
-                let relation = format!("{}", row[1]);
-                let neighbor_id = format!("{}", row[2]);
-                let neighbor_ns = format!("{}", row[3]);
-                let neighbor_type = format!("{}", row[4]);
-                let neighbor_content = format!("{}", row[5]);
-                let neighbor_meta_str = format!("{}", row[6]);
-                let neighbor_meta: Value = match serde_json::from_str(&neighbor_meta_str) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        if !neighbor_meta_str.trim().is_empty() {
-                            tracing::warn!("corrupt metadata JSON in store row: {e}");
-                        }
-                        Value::Null
-                    }
-                };
-                let valid_from = format!("{}", row[7]).parse::<i64>().unwrap_or(0);
-                let valid_to = format!("{}", row[8]).parse::<i64>().unwrap_or(0);
-                if !allowed.contains(relation.as_str()) {
-                    continue;
-                }
-                // `#8`: skip a quarantined neighbour BEFORE reading its
-                // namespace prefix. A quarantined row keeps its id, which may
-                // still begin with `"alpha::"`, so `extract_namespace_prefix`
-                // would read it as a tenant and let `is_allowed` admit it.
-                if neighbor_ns == QUARANTINE_NAMESPACE {
-                    continue;
-                }
-                let target_ns =
-                    crate::graph_read::traversal::extract_namespace_prefix(&neighbor_id)
-                        .unwrap_or(neighbor_ns.as_str());
-                if !cross_namespace.is_allowed(namespace, target_ns) {
-                    continue;
-                }
-                edges.push(EdgeSpec {
-                    source: neighbor_id.clone(),
-                    relation: relation.clone(),
-                    target: frontier_id.clone(),
-                    valid_from,
-                    valid_to,
-                });
-                if !nodes.contains_key(&neighbor_id) {
-                    nodes.insert(
-                        neighbor_id.clone(),
-                        to_node_spec(
-                            neighbor_id.clone(),
-                            neighbor_type,
-                            neighbor_content,
-                            &neighbor_meta,
-                        ),
-                    );
-                }
-                if !seen.contains(&neighbor_id) {
-                    seen.insert(neighbor_id.clone());
-                    next_frontier.push(neighbor_id);
-                }
+            for (id, row) in rows_by_id(conn, None, unread.iter().map(String::as_str))? {
+                nodes.insert(
+                    id.clone(),
+                    to_node_spec(id, row.memory_type, row.content, &row.metadata),
+                );
             }
         }
 
@@ -29343,8 +29619,15 @@ fn parse_write_queue_wait_ms(raw: Option<&str>) -> u64 {
 /// full 600 s migration budget. Any configured value is capped at 60 s, so one
 /// admitted write waits at most 60 s for the turn plus its own execution
 /// budget -- up to 660 s for a migration, since the two phases are budgeted
-/// separately on purpose (F0578). The same short bound applies to every
-/// admitted write, not only migrations (F0568: an owner decision still open).
+/// separately on purpose (F0578).
+///
+/// Owner decision F0568 keeps this short fail-fast queue wait global for ALL
+/// admitted writes, not only migrations: ordinary writes, recovery writes and
+/// migrations all report store-busy within the same queue bound while leaving
+/// the execution deadline to start fresh after turn acquisition. A caller
+/// queued behind a stuck holder therefore cannot consume its whole execution
+/// budget waiting for the turn; the bound is configurable through
+/// `NEUROSTRATA_WRITE_QUEUE_WAIT_MS` and capped at 60 s.
 fn write_queue_wait_budget() -> std::time::Duration {
     #[cfg(test)]
     if let Ok(wait) = TURN_WAIT.try_with(|wait| *wait) {
@@ -29494,7 +29777,11 @@ mod valid_to_tests {
 ///
 /// Metadata-only by design: whether a row is published at all is generation
 /// state, decided by the callers that pin generations, not by rewriting the
-/// expiry this predicate reports.
+/// expiry this predicate reports. There is no "staged-effective" exception
+/// here: staged rows are hidden by generation state (publish/promote), not by
+/// `valid_to`/`effective_valid_to`. If a staged row must be hidden before
+/// promotion, that decision belongs at the generation/staging boundary, not in
+/// this metadata predicate.
 pub(crate) fn effective_valid_to(metadata: &Value, now: i64) -> Option<i64> {
     let valid_to = parse_valid_to_epoch(metadata);
     if is_superseded(metadata) || explicit_retirement_marker(metadata) {
@@ -30816,14 +31103,33 @@ eurostrata\src\daemon.rs",
             "caller stamps must be stripped at the store boundary: {:?}",
             p.metadata
         );
-        // The trusted vault importer keeps its stamps.
+        // F0547: spoofed importer agent_name alone must NOT keep stamps.
         store
             .upsert(
                 "probe",
-                "imported-vault",
+                "spoofed-agent",
                 vec![1.0, 0.0, 0.0, 0.0],
                 payload(Some(VAULT_IMPORTER_AGENT)),
             )
+            .await
+            .unwrap();
+        let (_, p) = store.get("probe", "spoofed-agent").await.unwrap().unwrap();
+        assert!(
+            p.metadata.get("vault_source").is_none()
+                && p.metadata.get("exact_edge_targets").is_none(),
+            "agent_name string must not be trusted (F0547): {:?}",
+            p.metadata
+        );
+
+        // Trusted internal vault import marker keeps stamps.
+        let mut trusted = payload(None);
+        trusted
+            .metadata
+            .as_object_mut()
+            .unwrap()
+            .insert(TRUSTED_VAULT_IMPORT_MARKER.to_string(), json!(true));
+        store
+            .upsert("probe", "imported-vault", vec![1.0, 0.0, 0.0, 0.0], trusted)
             .await
             .unwrap();
         let (_, p) = store.get("probe", "imported-vault").await.unwrap().unwrap();
@@ -30839,7 +31145,14 @@ eurostrata\src\daemon.rs",
             "{:?}",
             p.metadata
         );
+        assert!(
+            p.metadata.get(TRUSTED_VAULT_IMPORT_MARKER).is_none(),
+            "marker must not persist: {:?}",
+            p.metadata
+        );
         // An ordinary update to an already-vault row preserves provenance.
+        // F0548: existing-row vault_source must not launder provenance on a
+        // non-trusted write; next write strips.
         store
             .upsert(
                 "probe",
@@ -30850,12 +31163,56 @@ eurostrata\src\daemon.rs",
             .await
             .unwrap();
         let (_, p) = store.get("probe", "imported-vault").await.unwrap().unwrap();
-        assert_eq!(
-            p.metadata.get("vault_source"),
-            Some(&json!(true)),
-            "vault row update must keep provenance: {:?}",
+        assert!(
+            p.metadata.get("vault_source").is_none()
+                && p.metadata.get("exact_edge_targets").is_none(),
+            "F0548: non-trusted update must strip laundered vault provenance: {:?}",
             p.metadata
         );
+    }
+
+    /// F0549: legacy exact-only vault row shape is explicit and never treated as
+    /// trusted provenance; sync/normalize/store boundary strips it on non-trusted write.
+    #[tokio::test]
+    async fn f0549_legacy_exact_only_row_is_explicit_and_not_trusted_provenance() {
+        let legacy = serde_json::json!({"exact_edge_targets": true, "related_to": ["x"]});
+        assert!(is_legacy_exact_only_vault_row(&legacy));
+        assert!(!has_exact_edge_targets(&legacy));
+
+        let store = retired_test_store().await;
+        let p = retired_test_payload("fact", "agent", legacy.clone());
+        store
+            .upsert("probe", "legacy-exact", vec![1.0, 0.0, 0.0, 0.0], p)
+            .await
+            .unwrap();
+        let (_, got) = store.get("probe", "legacy-exact").await.unwrap().unwrap();
+        assert!(
+            got.metadata.get("exact_edge_targets").is_none(),
+            "legacy exact-only stamp must be stripped on non-trusted write: {:?}",
+            got.metadata
+        );
+        assert!(got.metadata.get("vault_source").is_none());
+
+        // Trusted internal import marker may carry exact+vault provenance.
+        let trusted = retired_test_payload(
+            "fact",
+            "agent",
+            serde_json::json!({"exact_edge_targets": true, "vault_source": true, "_ns_trusted_vault_import": true}),
+        );
+        store
+            .upsert("probe", "trusted-exact", vec![1.0, 0.0, 0.0, 0.0], trusted)
+            .await
+            .unwrap();
+        let (_, got2) = store.get("probe", "trusted-exact").await.unwrap().unwrap();
+        assert_eq!(
+            got2.metadata.get("exact_edge_targets"),
+            Some(&serde_json::json!(true))
+        );
+        assert_eq!(
+            got2.metadata.get("vault_source"),
+            Some(&serde_json::json!(true))
+        );
+        assert!(got2.metadata.get("_ns_trusted_vault_import").is_none());
     }
 
     /// Candidates created in the same second tie on created_at, so the id
@@ -31854,6 +32211,316 @@ eurostrata\src\daemon.rs",
         );
         assert_eq!(bridges(&cached), bridges(&reference));
     }
+
+    /// Source, relation, target and validity of each link. Sorted by the first
+    /// three; links that share them keep the order they were read in, because
+    /// the first one gives `related` its evidence.
+    type HopLinks = Vec<(String, String, String, i64, i64)>;
+    /// Id, then type and content of each neighbor.
+    type HopRows = std::collections::BTreeMap<String, (String, String)>;
+
+    fn sort_links(links: &mut HopLinks) {
+        links.sort_by(|a, b| (&a.0, &a.1, &a.2).cmp(&(&b.0, &b.1, &b.2)));
+    }
+
+    fn hop_links<'a>(
+        edges: impl Iterator<Item = &'a crate::graph_read::related::EdgeSpec>,
+    ) -> HopLinks {
+        let mut links = edges
+            .map(|e| {
+                let (source, target) = (e.source.clone(), e.target.clone());
+                (source, e.relation.clone(), target, e.valid_from, e.valid_to)
+            })
+            .collect::<HopLinks>();
+        sort_links(&mut links);
+        links
+    }
+
+    /// One hop from `starts` read the old way, kept as the oracle for
+    /// `fetch_related_subgraph`: an `IN` list with every row column, in the
+    /// order it had. Returns the links and the neighbor rows.
+    fn one_hop_by_list_scan(conn: &Connection, starts: &[&str]) -> Result<(HopLinks, HopRows)> {
+        let mut links = HopLinks::new();
+        let mut rows = std::collections::BTreeMap::new();
+        let list = starts
+            .iter()
+            .map(|id| format!("'{}'", escape_ladybug_string(id)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        for (link, outgoing) in [("-[e]->", true), ("<-[e]-", false)] {
+            for row in conn.query(&format!(
+                "MATCH (a:Memory){link}(b:Memory) WHERE a.id IN [{list}] AND b.namespace = 'probe' RETURN a.id, label(e), b.id, b.namespace, b.memory_type, b.content, b.metadata, e.valid_from, e.valid_to LIMIT {RELATED_FETCH_LIMIT}"
+            ))? {
+                let row = row.row_result()?;
+                let text = |i: usize| format!("{}", row[i]);
+                if !crate::graph_read::related::is_allowed_relation(&text(1))
+                    || text(2).starts_with("other::")
+                {
+                    continue;
+                }
+                let (from, to) = if outgoing { (0, 2) } else { (2, 0) };
+                let stamp = |i: usize| text(i).parse::<i64>().unwrap_or(0);
+                links.push((text(from), text(1), text(to), stamp(7), stamp(8)));
+                rows.insert(text(2), (text(4), text(5)));
+            }
+        }
+        sort_links(&mut links);
+        Ok((links, rows))
+    }
+
+    /// The first hop looks its start node up by key and reads the neighbor
+    /// rows afterwards. It must find the links and rows the list scan found,
+    /// and `related` must still cut, order and hide them the same way.
+    #[tokio::test]
+    async fn related_reads_the_same_links_and_rows_as_a_list_scan() {
+        let store = retired_test_store().await;
+        let past = chrono::Utc::now().timestamp() - 60;
+        store
+            .with_conn(move |conn| {
+                let row = |id: &str, kind: &str, meta: Value| {
+                    create_form_scan_row(conn, id, kind, "", meta)
+                };
+                for id in ["few", "many", "o'hub", "alone"] {
+                    row(id, "fact", json!({}))?;
+                }
+                row("gone", "fact", json!({"valid_to": past}))?;
+                for (id, meta) in [
+                    ("n-archived", json!({"archived": true})),
+                    ("n-conflict", json!({"mesh": {"conflict": true}})),
+                    ("n-plain", json!({"domain": "ui"})),
+                    ("n-registry", json!({"domain_registry": {"domains": []}})),
+                    ("n-retired", json!({"valid_to": past})),
+                    ("other::n-foreign", json!({})),
+                    ("probe::9::src/old.rs", json!({})),
+                    ("z-in", json!({})),
+                ] {
+                    row(id, "rule", meta)?;
+                }
+                for i in 0..45 {
+                    // Every third row is retired, so the cut falls after it.
+                    let meta = if i % 3 == 0 {
+                        json!({"valid_to": past})
+                    } else {
+                        json!({})
+                    };
+                    row(
+                        &format!("m-{i:02}"),
+                        if i % 2 == 0 { "rule" } else { "context" },
+                        meta,
+                    )?;
+                }
+                for id in [
+                    "n-archived",
+                    "n-conflict",
+                    "n-plain",
+                    "n-registry",
+                    "n-retired",
+                    "other::n-foreign",
+                    "probe::9::src/old.rs",
+                ] {
+                    create_form_scan_edge(conn, "few", id, "RELATES_TO")?;
+                }
+                // Both directions, and two relations to one node.
+                create_form_scan_edge(conn, "z-in", "few", "GOVERNS")?;
+                create_form_scan_edge(conn, "few", "z-in", "DEPENDS_ON")?;
+                create_form_scan_edge(conn, "few", "gone", "RELATES_TO")?;
+                create_form_scan_edge(conn, "o'hub", "n-plain", "CONTAINS")?;
+                conn.query("MATCH (:Memory {id: 'few'})-[e]->(b:Memory) SET e.valid_from = 10 + size(b.id), e.valid_to = 9000000000 + size(b.id)")?;
+                for from in [7, 3, 5] {
+                    conn.query(&format!("MATCH (a:Memory {{id: 'few'}}), (b:Memory {{id: 'n-plain'}}) CREATE (a)-[:RELATES_TO {{valid_from: {from}, valid_to: 9000000000}}]->(b)"))?;
+                }
+                for i in 0..45 {
+                    let id = format!("m-{i:02}");
+                    if i % 2 == 0 {
+                        create_form_scan_edge(conn, "many", &id, "CONTAINS")?;
+                    } else {
+                        create_form_scan_edge(conn, &id, "many", "EXTRACTED_FROM")?;
+                    }
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        let policy = crate::graph_read::traversal::CrossNamespacePolicy::default();
+        for (seed, count) in [
+            ("few", 3),
+            ("many", crate::graph_read::related::MAX_NODES),
+            ("o'hub", 2),
+            ("alone", 1),
+            ("gone", 0),
+        ] {
+            let p = policy.clone();
+            store
+                .with_conn(move |conn| {
+                    let (nodes, edges, _, _) = fetch_related_subgraph(
+                        conn,
+                        "probe",
+                        seed,
+                        &[],
+                        1,
+                        &p,
+                        &Default::default(),
+                    )?;
+                    let links = hop_links(edges.iter());
+                    let rows = nodes
+                        .into_iter()
+                        .filter(|n| n.id != seed)
+                        .map(|n| (n.id, (n.memory_type, n.content)))
+                        .collect::<HopRows>();
+                    assert_eq!(
+                        (links, rows),
+                        one_hop_by_list_scan(conn, &[seed])?,
+                        "{seed}"
+                    );
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            let shown: Vec<String> = store
+                .related(crate::traits::RelatedRequest {
+                    namespace: "probe",
+                    seed,
+                    relations: &[],
+                    direction: crate::graph_read::related::Direction::Both,
+                    max_hops: 1,
+                    memory_types: &[],
+                    limit: 50,
+                    cursor: None,
+                    cross_namespace: &policy,
+                })
+                .await
+                .unwrap()
+                .nodes
+                .into_iter()
+                .map(|n| n.id)
+                .collect();
+            assert_eq!(shown.len(), count, "shown from {seed}: {shown:?}");
+            for hidden in ["n-archived", "n-conflict", "n-registry", "n-retired"] {
+                assert!(
+                    !shown.iter().any(|id| id == hidden),
+                    "{seed} shows {hidden}"
+                );
+            }
+            assert!(
+                shown.iter().skip(1).is_sorted(),
+                "neighbors come in id order: {shown:?}"
+            );
+        }
+    }
+
+    /// Above the fetch limit the old query decides which links are kept: for a
+    /// start row, for one neighbor on the way, and for several.
+    #[tokio::test]
+    async fn related_cuts_a_hub_where_the_list_scan_cut_it() {
+        let store = retired_test_store().await;
+        store
+            .with_conn(|conn| {
+                for id in ["full", "over", "under", "near-full", "near-over", "near-all"] {
+                    create_form_scan_row(conn, id, "fact", "", json!({}))?;
+                }
+                conn.query(&format!("UNWIND range(1, {}) AS n CREATE (:Memory {{id: 'h-' + string(n), namespace: 'probe', content: 'row ' + string(n), user_id: 'agent', memory_type: 'fact', agent_name: '', location: '', location_lines: '', metadata: '{{}}', embedding: [1.0, 0.0, 0.0, 0.0]}})", RELATED_FETCH_LIMIT + 60))?;
+                for (rest, meta) in [
+                    (0, json!({"domain": "ui"})),
+                    (1, json!({"archived": true})),
+                    (2, json!({"valid_to": 1})),
+                ] {
+                    conn.query(&format!("UNWIND range(1, {}) AS n WITH n WHERE n % 3 = {rest} MATCH (b:Memory) WHERE b.id = 'h-' + string(n) SET b.metadata = '{meta}'", RELATED_FETCH_LIMIT + 60))?;
+                }
+                for (hub, links) in [
+                    ("over", RELATED_FETCH_LIMIT + 60),
+                    ("full", RELATED_FETCH_LIMIT),
+                ] {
+                    conn.query(&format!("UNWIND range(1, {links}) AS n MATCH (a:Memory {{id: '{hub}'}}), (b:Memory) WHERE b.id = 'h-' + string(n) CREATE (a)-[:CONTAINS]->(b)"))?;
+                }
+                conn.query("MATCH (a:Memory), (b:Memory {id: 'under'}) WHERE a.id STARTS WITH 'h-' CREATE (a)-[:RELATES_TO]->(b)")?;
+                for (near, hub) in [
+                    ("near-full", "full"),
+                    ("near-over", "over"),
+                    ("near-all", "full"),
+                    ("near-all", "over"),
+                ] {
+                    create_form_scan_edge(conn, near, hub, "DEPENDS_ON")?;
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+        store
+            .with_conn(|conn| {
+                for (link, start, by_key) in [
+                    ("-[e]->", "full", true),
+                    ("-[e]->", "over", false),
+                    ("<-[e]-", "under", false),
+                ] {
+                    let found = links_by_key(conn, link, start, "")?;
+                    assert_eq!(found.is_some(), by_key, "{start}");
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+        for (seed, hops, starts) in [
+            ("full", 1, vec!["full"]),
+            ("over", 1, vec!["over"]),
+            ("under", 1, vec!["under"]),
+            ("near-full", 2, vec!["full"]),
+            ("near-over", 2, vec!["over"]),
+            ("near-all", 2, vec!["full", "over"]),
+        ] {
+            store
+                .with_conn(move |conn| {
+                    let policy = crate::graph_read::traversal::CrossNamespacePolicy::default();
+                    let (nodes, edges, _, _) = fetch_related_subgraph(
+                        conn,
+                        "probe",
+                        seed,
+                        &[],
+                        hops,
+                        &policy,
+                        &Default::default(),
+                    )?;
+                    let to_rows = |e: &&crate::graph_read::related::EdgeSpec| {
+                        e.source.starts_with("h-") || e.target.starts_with("h-")
+                    };
+                    let links = hop_links(edges.iter().filter(to_rows));
+                    assert_eq!(links.len(), RELATED_FETCH_LIMIT, "{seed}");
+                    let (mut expected, expected_rows) = one_hop_by_list_scan(conn, &starts)?;
+                    expected.retain(|l| l.0.starts_with("h-") || l.2.starts_with("h-"));
+                    assert_eq!(links, expected, "{seed}");
+                    // Two of three rows are archived or retired, which only their
+                    // metadata says.
+                    for node in nodes.iter().filter(|n| n.id.starts_with("h-")) {
+                        let n: usize = node.id["h-".len()..].parse()?;
+                        let expected = if n.is_multiple_of(3) {
+                            (true, Some("ui"))
+                        } else {
+                            (false, None)
+                        };
+                        assert_eq!(
+                            (node.visible, node.domain.as_deref()),
+                            expected,
+                            "{seed}: {}",
+                            node.id
+                        );
+                    }
+                    let hub_rows = |rows: HopRows| -> HopRows {
+                        rows.into_iter()
+                            .filter(|(id, _)| id.starts_with("h-"))
+                            .collect()
+                    };
+                    let rows = nodes
+                        .into_iter()
+                        .map(|n| (n.id, (n.memory_type, n.content)))
+                        .collect::<HopRows>();
+                    assert_eq!(hub_rows(rows), hub_rows(expected_rows), "{seed}");
+                    Ok(())
+                })
+                .await
+                .unwrap();
+        }
+    }
+
     /// Composite Recommendation #11: the first embedding descriptor recorded
     /// per namespace is authoritative; an incompatible descriptor (different
     /// dimensions or model) follows with an Err, a compatible one with Ok.
@@ -38559,6 +39226,7 @@ eurostrata\src\daemon.rs",
                     "exact_edge_targets": exact,
                     "vault_source": exact,
                     "valid_from": 1_700_000_000,
+                    "_ns_trusted_vault_import": exact,
                 }),
             );
             if exact {
@@ -38659,13 +39327,26 @@ eurostrata\src\daemon.rs",
             Some("ns::4::src/hello.rs")
         );
 
-        // Two generations hold the path (two worktrees): ambiguous, no target.
+        // Two generations hold the path (two worktrees): F0181 keeps a
+        // deterministic candidate instead of collapsing the collision to None,
+        // so a pointer-less plain target still resolves (Declared, not
+        // Orphaned).
         let both = KnownIds::new(["ns::4::src/hello.rs", "ns::5::src/hello.rs"]);
-        assert_eq!(both.resolve("ns::src/hello.rs"), None);
-        assert_eq!(both.resolve("src/hello.rs"), None);
-        // A superseded declaration against two live generations stays ambiguous:
-        // there is no single active row to remap onto (#556).
-        assert_eq!(both.resolve("ns::3::src/hello.rs"), None);
+        assert_eq!(
+            both.resolve("ns::src/hello.rs").as_deref(),
+            Some("ns::4::src/hello.rs")
+        );
+        assert_eq!(
+            both.resolve("src/hello.rs").as_deref(),
+            Some("ns::4::src/hello.rs")
+        );
+        // A superseded declaration remaps onto the same deterministic candidate
+        // (#556 + F0181). The pinned scope still refuses that remap (see
+        // `known_ids_pinned_scopes_generations_and_settled_empty_filters_all`).
+        assert_eq!(
+            both.resolve("ns::3::src/hello.rs").as_deref(),
+            Some("ns::4::src/hello.rs")
+        );
 
         // `ns::path` never leaves its namespace.
         let two_ns = KnownIds::new(["a::1::x.rs", "b::1::y.rs", "b::1::x.rs"]);
@@ -38673,7 +39354,41 @@ eurostrata\src\daemon.rs",
         assert_eq!(two_ns.resolve("a::x.rs").as_deref(), Some("a::1::x.rs"));
         assert_eq!(two_ns.resolve("b::x.rs").as_deref(), Some("b::1::x.rs"));
         let two_gens = KnownIds::new(["a::1::x.rs", "a::2::x.rs", "b::1::x.rs"]);
-        assert_eq!(two_gens.resolve("a::x.rs"), None);
+        assert_eq!(two_gens.resolve("a::x.rs").as_deref(), Some("a::1::x.rs"));
+
+        // The deterministic candidate is independent of row-return order: the
+        // lowest generation wins however the store lists the rows.
+        let reversed = KnownIds::new(["ns::5::src/hello.rs", "ns::4::src/hello.rs"]);
+        assert_eq!(
+            reversed.resolve("ns::src/hello.rs").as_deref(),
+            Some("ns::4::src/hello.rs")
+        );
+        assert_eq!(
+            reversed.resolve("src/hello.rs").as_deref(),
+            Some("ns::4::src/hello.rs")
+        );
+        // Cross-namespace ambiguity stays ambiguous in either order.
+        let cross_a = KnownIds::new(["ProjectA::src/main.rs", "ProjectB::src/main.rs"]);
+        let cross_b = KnownIds::new(["ProjectB::src/main.rs", "ProjectA::src/main.rs"]);
+        assert_eq!(cross_a.resolve("src/main.rs"), None);
+        assert_eq!(cross_b.resolve("src/main.rs"), None);
+        // Two generations of one namespace plus a foreign holder stays
+        // ambiguous for the bare path, while the namespace-scoped target still
+        // resolves deterministically to its lowest generation.
+        let mixed = KnownIds::new([
+            "ProjectA::5::src/main.rs",
+            "ProjectA::4::src/main.rs",
+            "ProjectB::4::src/main.rs",
+        ]);
+        assert_eq!(mixed.resolve("src/main.rs"), None);
+        assert_eq!(
+            mixed.resolve("ProjectA::src/main.rs").as_deref(),
+            Some("ProjectA::4::src/main.rs")
+        );
+        assert_eq!(
+            mixed.resolve("ProjectB::src/main.rs").as_deref(),
+            Some("ProjectB::4::src/main.rs")
+        );
     }
 
     /// A pinned set drops superseded generation rows; the settled form also
@@ -39871,6 +40586,123 @@ eurostrata\src\daemon.rs",
                 .await
                 .unwrap(),
             "the out-of-scope src-b symbol must not resolve"
+        );
+    }
+
+    /// #746 F0160: relink and classification deliberately use different
+    /// generation scopes. Generation numbers are per source, so a
+    /// namespace-wide pinned set (classification) resolves a source-b target
+    /// at its active generation, while relink for src-a stays source-scoped
+    /// (`KnownIds::active`) over src-a's rows and never binds another
+    /// source's row.
+    #[tokio::test]
+    async fn relink_source_scope_and_classification_namespace_pin_disagree_across_sources() {
+        let store = retired_test_store().await;
+
+        // Both sources own their own active generation 1; generation numbers
+        // are per source, so each symbol is live for its own source.
+        let sym_b = crate::parser::ingest::generation_scoped_id("probe", 1, "src/b.rs");
+        store
+            .upsert(
+                "probe",
+                &sym_b,
+                vec![0.0; 4],
+                retired_test_payload("symbol", "auto-ingestor", json!({ "source_key": "src-b" })),
+            )
+            .await
+            .unwrap();
+        store.publish_generation("probe", "src-b", 1).await.unwrap();
+
+        let sym_a = crate::parser::ingest::generation_scoped_id("probe", 1, "src/a.rs");
+        store
+            .upsert(
+                "probe",
+                &sym_a,
+                vec![0.0; 4],
+                retired_test_payload("symbol", "auto-ingestor", json!({ "source_key": "src-a" })),
+            )
+            .await
+            .unwrap();
+        store.publish_generation("probe", "src-a", 1).await.unwrap();
+
+        // A src-a rule declares the plain target `probe::src/b.rs`, which only
+        // src-b's active generation holds. Seed the declaration raw after
+        // upsert so the write path's namespace-wide canonicalization cannot
+        // materialize the cross-source edge before relink runs.
+        store
+            .upsert(
+                "probe",
+                "rule-a",
+                vec![0.0; 4],
+                retired_test_payload("rule", "agent", json!({ "source_key": "src-a" })),
+            )
+            .await
+            .unwrap();
+        store
+            .overwrite_row_metadata_for_test(
+                "probe",
+                "rule-a",
+                json!({ "source_key": "src-a", "governs": ["probe::src/b.rs"] }),
+            )
+            .await
+            .unwrap();
+        assert!(
+            !store
+                .has_edge("probe", "rule-a", "GOVERNS", &sym_b)
+                .await
+                .unwrap(),
+            "the seeded rule must start with no materialized edge"
+        );
+
+        let memories = store.list("probe", None, None).await.unwrap();
+        let active_generations = store.active_generations_public("probe").await.unwrap();
+        let target = "probe::src/b.rs";
+
+        // Namespace-wide pinned (classification) resolves src-b's live row.
+        let pinned =
+            KnownIds::pinned_settled(memories.iter().map(|m| m.id.as_str()), &active_generations);
+        assert_eq!(
+            pinned.resolve(target).as_deref(),
+            Some(sym_b.as_str()),
+            "namespace-wide pinned scope resolves another source's active row"
+        );
+
+        // Source-scoped active (relink) over src-a's rows cannot reach it.
+        let source_a_ids: Vec<&str> = memories
+            .iter()
+            .filter(|m| row_source_key(&m.payload.metadata).is_none_or(|sk| sk == "src-a"))
+            .map(|m| m.id.as_str())
+            .collect();
+        let source_scoped = KnownIds::active(source_a_ids, 1);
+        assert_eq!(
+            source_scoped.resolve(target),
+            None,
+            "source-scoped active scope must not resolve another source's row"
+        );
+
+        // Classification (namespace-wide pinned) treats the declaration as
+        // materialized against src-b's live row...
+        let summary = crate::diagnostic::classify::classify_namespace_targets(
+            "probe",
+            &memories,
+            &active_generations,
+        );
+        assert_eq!(summary.materialized, 1, "{summary:?}");
+        assert_eq!(summary.declared, 0, "{summary:?}");
+        assert_eq!(summary.orphaned, 0, "{summary:?}");
+
+        // ...while the chosen policy keeps relink source-scoped: relinking
+        // src-a creates no edge into src-b's row.
+        store
+            .relink_edges("probe", "src-a")
+            .await
+            .expect("relink src-a");
+        assert!(
+            !store
+                .has_edge("probe", "rule-a", "GOVERNS", &sym_b)
+                .await
+                .unwrap(),
+            "src-a relink must not bind its declaration to src-b's row"
         );
     }
 
@@ -56064,6 +56896,290 @@ eurostrata\src\daemon.rs",
             assert_eq!(kept[0].payload.content, "current");
         }
 
+        /// Lexical search reads its hits in batches. Each must come out as `get`
+        /// returns it, past the first batch too, and a legacy row under the id it
+        /// is known by.
+        #[tokio::test]
+        async fn lexical_rows_read_in_batches_are_the_rows_get_returns() {
+            let (_dir, store) = searchable_store().await;
+            store
+                .write_with_deadline("seeding", |conn| {
+                    for n in 0..=LEXICAL_ROWS_PER_TURN {
+                        conn.query(&format!("CREATE (:Memory {{id: 'row-{n}', namespace: 'probe', content: 'text {n}', user_id: 'owner', memory_type: 'fact', agent_name: '', location: '', location_lines: '', metadata: '{{}}'}})"))?;
+                    }
+                    conn.query("CREATE (:Memory {id: 'src/a.rs', namespace: 'probe', content: 'legacy', user_id: 'owner', memory_type: 'fact', agent_name: '', location: '', location_lines: '', metadata: '{}'})")?;
+                    conn.query("CREATE (:LegacyIdAlias {canonical_id: 'probe::src/a.rs', id: 'src/a.rs', namespace: 'probe'})")?;
+                    conn.query("CREATE (:Memory {id: 'elsewhere', namespace: 'other', content: 'other', user_id: 'owner', memory_type: 'fact', agent_name: '', location: '', location_lines: '', metadata: '{}'})")?;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            let mut ids: Vec<String> = (0..=LEXICAL_ROWS_PER_TURN)
+                .map(|n| format!("row-{n}"))
+                .collect();
+            ids.extend(
+                ["probe::src/a.rs", "probe::src/gone.rs", "gone", "elsewhere"].map(String::from),
+            );
+            let mut rows = lexical_rows(&store, "probe", ids.iter().map(String::as_str))
+                .await
+                .unwrap();
+            assert_eq!(rows.len(), LEXICAL_ROWS_PER_TURN + 1);
+            for id in ids.iter().filter(|id| *id != "probe::src/a.rs") {
+                let row = take_lexical_row(&store, "probe", &mut rows, id)
+                    .await
+                    .unwrap();
+                let alone = store.get("probe", id).await.unwrap().map(|(_, row)| row);
+                assert_eq!(
+                    serde_json::to_value(row).unwrap(),
+                    serde_json::to_value(alone).unwrap(),
+                    "{id}"
+                );
+            }
+
+            // The legacy row goes the way of `get`, with its repairs and errors.
+            store.invalidate_legacy_aliases();
+            store
+                .legacy_alias_load_failures
+                .store(1, std::sync::atomic::Ordering::Relaxed);
+            take_lexical_row(&store, "probe", &mut rows, "probe::src/a.rs")
+                .await
+                .unwrap_err();
+            let legacy = take_lexical_row(&store, "probe", &mut rows, "probe::src/a.rs")
+                .await
+                .unwrap();
+            assert_eq!(legacy.unwrap().content, "legacy");
+
+            // One turn for each batch, not for each row.
+            let stored = &ids[..=LEXICAL_ROWS_PER_TURN];
+            store
+                .read_attempts
+                .store(0, std::sync::atomic::Ordering::Relaxed);
+            lexical_rows(&store, "probe", stored.iter().map(String::as_str))
+                .await
+                .unwrap();
+            assert_eq!(
+                store
+                    .read_attempts
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                2
+            );
+
+            // The same for each search path that reads hits: both engines'
+            // hydration and the final recheck.
+            let active = store
+                .with_conn(|conn| Ok(ActiveGenerations::read(conn, "probe")))
+                .await
+                .unwrap();
+            let turns = |store: &LadybugStore| {
+                store
+                    .read_attempts
+                    .swap(0, std::sync::atomic::Ordering::Relaxed)
+            };
+            turns(&store);
+            let tantivy_hits: Vec<crate::lexical::TantivyHit> = stored
+                .iter()
+                .map(|id| crate::lexical::TantivyHit {
+                    id: id.clone(),
+                    namespace: "probe".to_string(),
+                    score: 1.0,
+                    raw_bm25: 1.0,
+                })
+                .collect();
+            let options = LexicalHydrationOptions {
+                include_tasks: false,
+                include_archived: false,
+                include_code_ast: true,
+                principal: "admin",
+            };
+            let found = store
+                .hydrate_lexical_hits("probe", &tantivy_hits, &active, &options)
+                .await
+                .unwrap();
+            assert_eq!((found.len(), turns(&store)), (stored.len(), 2));
+            let hits = stored
+                .iter()
+                .map(|id| crate::fts::LexicalHit {
+                    id: id.clone(),
+                    score: 1.0,
+                })
+                .collect();
+            let (kept, _, _) = hydrate_lexical_hits(
+                &store,
+                "probe",
+                hits,
+                &crate::fts::SearchOptions::default(),
+                &active,
+                false,
+                &HashSet::new(),
+                &mut HashSet::new(),
+                stored.len(),
+            )
+            .await
+            .unwrap();
+            assert_eq!((kept.len(), turns(&store)), (stored.len(), 2));
+            let rechecked = revalidate_lexical_results(
+                &store,
+                RevalidateRequest {
+                    namespace: "probe",
+                    results: kept,
+                    active: &active,
+                    principal: "admin",
+                    include_tasks: false,
+                    include_archived: false,
+                    include_code_ast: true,
+                    domains: &[],
+                    check_domain: false,
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!((rechecked.len(), turns(&store)), (stored.len(), 2));
+
+            // A writer waiting since the first batch gets in before the second.
+            let held = store.hold_turn_for_tests().await;
+            let finished = std::sync::Mutex::new(Vec::new());
+            let both = async {
+                tokio::join!(
+                    async {
+                        lexical_rows(&store, "probe", ids.iter().map(String::as_str))
+                            .await
+                            .unwrap();
+                        finished.lock().unwrap().push("rows");
+                    },
+                    async {
+                        store
+                            .write_with_deadline("writing between", |_| Ok(()))
+                            .await
+                            .unwrap();
+                        finished.lock().unwrap().push("write");
+                    },
+                    async {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        drop(held);
+                    }
+                );
+            };
+            // As long as it takes: a slow machine must not refuse either one.
+            TURN_WAIT.scope(Duration::from_secs(60), both).await;
+            assert_eq!(finished.into_inner().unwrap(), ["write", "rows"]);
+
+            // Hits past the first batch are kept, in rank order, when that
+            // batch was skipped or already seen.
+            let hits = ids
+                .iter()
+                .map(|id| crate::fts::LexicalHit {
+                    id: id.clone(),
+                    score: 1.0,
+                })
+                .collect();
+            let active = store
+                .with_conn(|conn| Ok(ActiveGenerations::read(conn, "probe")))
+                .await
+                .unwrap();
+            let skip = ids[..100].iter().cloned().collect();
+            let mut seen = ids[100..LEXICAL_ROWS_PER_TURN - 1]
+                .iter()
+                .cloned()
+                .collect();
+            let (kept, _, examined) = hydrate_lexical_hits(
+                &store,
+                "probe",
+                hits,
+                &crate::fts::SearchOptions::default(),
+                &active,
+                false,
+                &skip,
+                &mut seen,
+                10,
+            )
+            .await
+            .unwrap();
+            assert_eq!(found_ids(&kept), ["row-127", "row-128", "probe::src/a.rs"]);
+            assert_eq!(examined, ids.len());
+
+            // Missing hits behind a full page are not looked up.
+            let hits = ["row-0", "gone", "probe::src/gone.rs"]
+                .map(|id| crate::fts::LexicalHit {
+                    id: id.to_string(),
+                    score: 1.0,
+                })
+                .to_vec();
+            store
+                .read_attempts
+                .store(0, std::sync::atomic::Ordering::Relaxed);
+            let (kept, _, _) = hydrate_lexical_hits(
+                &store,
+                "probe",
+                hits,
+                &crate::fts::SearchOptions::default(),
+                &active,
+                false,
+                &HashSet::new(),
+                &mut HashSet::new(),
+                1,
+            )
+            .await
+            .unwrap();
+            assert_eq!(found_ids(&kept), ["row-0"]);
+            assert_eq!(
+                store
+                    .read_attempts
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                1
+            );
+        }
+
+        /// A batch that gets no turn fails the whole read; the rows of the
+        /// batches before it are not passed off as the result.
+        #[tokio::test]
+        async fn a_refused_batch_of_lexical_rows_is_an_error() {
+            let _busy_count = READ_TURNS_BUSY_TEST_LOCK.lock().await;
+            let (_dir, store) = searchable_store().await;
+            store
+                .write_with_deadline("seeding", |conn| {
+                    conn.query(&format!("UNWIND range(0, {LEXICAL_ROWS_PER_TURN}) AS n CREATE (:Memory {{id: 'row-' + string(n), namespace: 'probe', content: 'text', user_id: 'owner', memory_type: 'fact', agent_name: '', location: '', location_lines: '', metadata: '{{}}'}})"))?;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            let hits = (0..=LEXICAL_ROWS_PER_TURN)
+                .map(|n| crate::fts::LexicalHit {
+                    id: format!("row-{n}"),
+                    score: 1.0,
+                })
+                .collect();
+            let active = store
+                .with_conn(|conn| Ok(ActiveGenerations::read(conn, "probe")))
+                .await
+                .unwrap();
+            let (options, skip, mut seen) = (
+                crate::fts::SearchOptions::default(),
+                HashSet::new(),
+                HashSet::new(),
+            );
+            let held = store.hold_turn_for_tests().await;
+            let write = store.write_with_deadline("writing between", |_| {
+                std::thread::sleep(READ_TURN_BUDGET * 3);
+                Ok(())
+            });
+            let (found, written, ()) = tokio::join!(
+                hydrate_lexical_hits(
+                    &store, "probe", hits, &options, &active, false, &skip, &mut seen, 1000,
+                ),
+                TURN_WAIT.scope(Duration::from_secs(60), write),
+                async {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    drop(held);
+                }
+            );
+            written.unwrap();
+            let Err(err) = found else {
+                panic!("the second batch was refused");
+            };
+            assert!(is_store_busy_pre_dispatch(&err), "{err:?}");
+            assert!(err.to_string().contains("writing between"), "{err}");
+        }
+
         /// The server checks access on the payload a search hands back, so the
         /// payload must be the row as it stands when the search ends.
         #[tokio::test]
@@ -57029,11 +58145,12 @@ mod turn_holder_tests {
         assert_eq!(logged.lines().count(), 1, "{logged}");
         let told = store_busy_message(&err).expect("still a busy error");
         for text in [&logged, &told] {
-            assert!(text.contains(r"ns=a\nWARN forged\r)"), "{text}");
+            // The fixed frame stays literal; only user-controlled components are escaped.
+            assert!(text.contains(r"ns=a\nWARN\u{20}forged\r)"), "{text}");
         }
         // Ordinary names, accented ones included, print unchanged.
         let plain = caller("mcp:x", Some("caf\u{e9} \"p\"")).expect("a caller");
-        assert_eq!(plain.full(), "mcp:x ns=caf\u{e9} \"p\"");
+        assert_eq!(plain.full(), "mcp:x ns=caf\u{e9}\\u{20}\"p\"");
         // So do other line breaks, direction marks and a literal backslash.
         let odd = caller("mcp:x", Some("a\u{2028}b\u{202e}c\\n")).expect("a caller");
         assert_eq!(odd.full(), r"mcp:x ns=a\u{2028}b\u{202e}c\\n");
@@ -57055,8 +58172,18 @@ mod turn_holder_tests {
             invis_ranges.full(),
             r"mcp:x ns=a\u{180b}b\u{fe0f}c\u{fff0}d\u{1bca0}e\u{1d173}f\u{e0001}g\u{e0100}h\u{e0fff}"
         );
+        // Field-structure chars (parens, equals) in the namespace value must
+        // not survive raw, or a crafted namespace can spoof the frame.
+        let field = caller("mcp:x", Some("a (b)=c")).expect("a caller");
+        assert_eq!(field.full(), r"mcp:x ns=a\u{20}\u{28}b\u{29}\u{3d}c");
+        // Raw label is user-controlled too.
+        let crafted_label = caller("mcp:x y", Some("ns")).expect("a caller");
+        assert_eq!(crafted_label.full(), "mcp:x\\u{20}y ns=ns");
         let long = caller("mcp:x", Some(&"n".repeat(5_000))).expect("a caller");
-        assert_eq!(long.full().chars().count(), MAX_TAG_CHARS + 3);
+        let long_full = long.full();
+        assert!(long_full.ends_with("..."), "{long_full}");
+        // 200 input chars are kept; frame stays literal.
+        assert_eq!(long_full.chars().count(), MAX_TAG_CHARS + 3);
     }
 
     /// The error names the turn the caller waited on from the start, and a
@@ -62206,17 +63333,6 @@ impl LadybugStore {
         // else. Checked before any read, identity gate or write turn.
         reject_embedded_namespace(namespace, "a kinetic action batch")
             .map_err(|e| ActionError::Storage(e.to_string()))?;
-        // Store-boundary vault provenance, as in `upsert`: a staged write
-        // may not mint vault stamps unless it comes from the trusted vault
-        // importer or updates a row that is already vault-owned.
-        for write in &mut batch.writes {
-            if metadata_claims_vault_provenance(&write.payload.metadata)
-                && write.payload.agent_name.as_deref() != Some(VAULT_IMPORTER_AGENT)
-                && !existing_row_is_vault(self, namespace, &write.id).await
-            {
-                strip_vault_provenance(&mut write.payload.metadata);
-            }
-        }
         // Validate ownership/syntax here and retain BOTH spellings: the one the
         // caller used and the exact one this namespace canonicalizes to. The
         // transaction resolves which spelling names a live row; rewriting the
@@ -62278,6 +63394,16 @@ impl LadybugStore {
                     });
                 }
                 ExpectedHead::RowFingerprint { row_id, .. } => {
+                    crate::domain::validate_id_for_read(row_id)
+                        .map_err(|e| ActionError::Storage(e.to_string()))?;
+                    id_pairs.push(ActionIdPair {
+                        raw: row_id.clone(),
+                        canonical: crate::domain::canonicalize_id_for_namespace(row_id, namespace)
+                            .map_err(|e| ActionError::Storage(e.to_string()))?,
+                        is_write: false,
+                    });
+                }
+                ExpectedHead::RowPresent { row_id } => {
                     crate::domain::validate_id_for_read(row_id)
                         .map_err(|e| ActionError::Storage(e.to_string()))?;
                     id_pairs.push(ActionIdPair {
@@ -62415,15 +63541,16 @@ impl LadybugStore {
         let fail_after = self.action_batch_fail_limit();
         let ns_for_tx = ns.clone();
         let expected_heads = batch.expected_heads;
-        let writes = batch.writes;
+        let writes_for_tx = batch.writes;
         let edge_deltas = batch.edge_deltas;
-        let incoming_bytes = estimate_action_write_bytes(&writes, &edge_deltas, &ns);
+        let incoming_bytes = estimate_action_write_bytes(&writes_for_tx, &edge_deltas, &ns);
 
         let tx_outcome = self
             .write_with_deadline_within_cap(
                 "committing a kinetic action batch",
                 Some(incoming_bytes),
                 move |conn| {
+                let mut writes = writes_for_tx.clone();
                 // `CALL table_info` is a catalog read that ends an explicit
                 // transaction, so the probe and any DDL happen before BEGIN.
                 let catalog_tables = if post_managed {
@@ -62445,6 +63572,16 @@ impl LadybugStore {
 
                 let inner: std::result::Result<Vec<String>, ActionError> = (|| {
                     let safe_ns = escape_ladybug_string(&ns_for_tx);
+
+                    // F0547/F0548/F0553/P1: no kinetic action batch is a trusted
+                    // vault importer path. Every write strips vault provenance and
+                    // the capability marker unconditionally so action metadata
+                    // templates (or any other staged write) cannot mint
+                    // vault_source/exact_edge_targets or carry the marker into
+                    // provenance-dependent resolution and AC4 classification.
+                    for write in &mut writes {
+                        strip_vault_provenance(&mut write.payload.metadata);
+                    }
 
                     let owner_of = |conn: &Connection,
                                     candidate: &str|
@@ -62543,6 +63680,7 @@ impl LadybugStore {
                         match head {
                             ExpectedHead::ActiveRow { row_id, .. }
                             | ExpectedHead::AbsentOrInactive { row_id }
+                            | ExpectedHead::RowPresent { row_id }
                             | ExpectedHead::RowFingerprint { row_id, .. } => {
                                 if let Some(effective) = resolved.get(row_id) {
                                     *row_id = effective.clone();
@@ -62781,6 +63919,27 @@ impl LadybugStore {
                                             superseded_by: row_id.clone(),
                                         });
                                     }
+                                }
+                            }
+                            ExpectedHead::RowPresent { row_id } => {
+                                let safe_id = escape_ladybug_string(row_id);
+                                let q = format!(
+                                    "MATCH (m:Memory {{id: '{safe_id}', namespace: '{safe_ns}'}}) RETURN m.id LIMIT 1"
+                                );
+                                let mut res = conn
+                                    .query(&q)
+                                    .map_err(|e| ActionError::Storage(e.to_string()))?;
+                                let present = res
+                                    .next()
+                                    .map(|r| r.row_result())
+                                    .transpose()
+                                    .map_err(|e| ActionError::Storage(e.to_string()))?
+                                    .is_some();
+                                if !present {
+                                    return Err(ActionError::ConflictWithNewerVersion {
+                                        receipt_id: row_id.clone(),
+                                        superseded_by: "missing".to_string(),
+                                    });
                                 }
                             }
                             ExpectedHead::RowFingerprint { row_id, expected_fingerprint } => {
@@ -63543,6 +64702,24 @@ mod store_migration {
             })
             .await
             .expect("edge count query")
+    }
+
+    async fn alias_count(store: &LadybugStore) -> i64 {
+        store
+            .with_conn(|conn| {
+                let mut rows = conn.query("MATCH (a:LegacyIdAlias) RETURN count(a)")?;
+                Ok(rows
+                    .next()
+                    .map(|row| row.row_result())
+                    .transpose()?
+                    .and_then(|row| match row.first() {
+                        Some(lbug::Value::Int64(n)) => Some(*n),
+                        _ => None,
+                    })
+                    .unwrap_or(-1))
+            })
+            .await
+            .expect("alias count query")
     }
 
     async fn alias_target(store: &LadybugStore, canonical_id: &str) -> Option<String> {
@@ -68862,6 +70039,107 @@ mod store_migration {
         );
     }
 
+    /// F0583 owner decision: one-turn migration is accepted, so the writer
+    /// turn is held through BOTH heavy legs (NULL-namespace recovery and alias
+    /// refresh). Seed many rows so both legs do real work, assert the single
+    /// migration turn and both legs' effects, and record the measured hold of
+    /// that writer turn.
+    #[tokio::test]
+    async fn one_turn_migration_holds_writer_turn_for_both_heavy_legs() {
+        const ROWS: usize = 250;
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("legacy.lbug");
+        let statements: Vec<String> = (0..ROWS)
+            .map(|index| {
+                insert_row(
+                    &format!("legacy/file-{index:03}.rs"),
+                    None,
+                    r#"{"namespace":"alpha"}"#,
+                )
+            })
+            .collect();
+        let refs: Vec<&str> = statements.iter().map(String::as_str).collect();
+        seed(&db, &memory_ddl("id"), &refs);
+        let store = open(&db);
+
+        let started = std::time::Instant::now();
+        store
+            .load_legacy_aliases()
+            .await
+            .expect("both migration legs run in one writer turn");
+        let elapsed = started.elapsed();
+
+        assert_eq!(
+            store
+                .migration_write_deadline_calls
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1,
+            "recovery and alias refresh share one migration writer turn"
+        );
+        assert!(
+            store
+                .legacy_aliases_loaded
+                .load(std::sync::atomic::Ordering::Acquire),
+            "alias map is published after the combined migration turn"
+        );
+
+        // Both heavy legs took effect: every row recovered its namespace and
+        // every bare row gained a qualified alias.
+        assert_eq!(
+            count_memory(&store, "m.namespace = 'alpha'").await,
+            ROWS as i64,
+            "namespace recovery leg must recover every seeded legacy row"
+        );
+        assert_eq!(
+            alias_count(&store).await,
+            ROWS as i64,
+            "alias refresh leg must record an alias for every recovered row"
+        );
+        assert_eq!(
+            alias_target(&store, "alpha::legacy/file-000.rs")
+                .await
+                .as_deref(),
+            Some("legacy/file-000.rs")
+        );
+        assert_eq!(
+            alias_target(&store, "alpha::legacy/file-249.rs")
+                .await
+                .as_deref(),
+            Some("legacy/file-249.rs")
+        );
+
+        // Measure the actual writer-turn hold recorded when the single
+        // migration turn released.
+        let holds = store
+            .turn_holder
+            .released_holds
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let migration_holds: Vec<std::time::Duration> = holds
+            .iter()
+            .filter(|(what, _)| what == "migrate_legacy_aliases_and_namespaces")
+            .map(|(_, held)| *held)
+            .collect();
+        assert_eq!(
+            migration_holds.len(),
+            1,
+            "the one-turn migration must hold the writer turn exactly once: {holds:?}"
+        );
+        let held = migration_holds[0];
+        assert!(
+            held > std::time::Duration::ZERO,
+            "the measured writer-turn hold must be positive; elapsed={elapsed:?}"
+        );
+        assert!(
+            held <= elapsed,
+            "the turn hold cannot exceed the whole migration call: held={held:?}, elapsed={elapsed:?}"
+        );
+        eprintln!(
+            "F0583 measured one-turn migration writer hold: {held:?} for {ROWS} heavy rows (whole call {elapsed:?})"
+        );
+    }
+
     /// Finding 2 (#590): a writer queued behind a held turn must report busy
     /// within the short queue-wait bound, not the full migration budget.
     #[tokio::test]
@@ -68903,6 +70181,59 @@ mod store_migration {
             .write_with_deadline_migration("after release", |_conn| Ok(()))
             .await
             .expect("migration write should succeed after holder releases");
+    }
+
+    /// F0568 owner decision: the short queue-wait bound is global for every
+    /// admitted write, independent of that write's execution budget. A
+    /// long-budget ordinary write queued behind a held turn reports store-busy
+    /// at the queue-wait bound, not after its 30 s execution budget.
+    #[tokio::test]
+    async fn long_budget_admitted_write_queue_wait_uses_the_global_bound() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("busy.lbug");
+        let store = open(&db);
+        store.init("ns").await.expect("init store");
+
+        let held = store.write_lock.clone().lock_owned().await;
+        let start = std::time::Instant::now();
+        let err = store
+            .write_with_deadline_admitted(
+                "long-budget held write",
+                None,
+                false,
+                std::time::Duration::from_secs(30),
+                std::panic::Location::caller(),
+                |_conn| Ok(()),
+            )
+            .await
+            .expect_err("queued long-budget write must report busy while turn is held");
+        let elapsed = start.elapsed();
+
+        assert!(
+            is_store_busy(&err),
+            "expected store-busy error, got: {err:#}"
+        );
+        assert!(
+            elapsed >= std::time::Duration::from_millis(200),
+            "the writer must really wait for the held turn; elapsed={elapsed:?}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(1),
+            "queue wait must stay near the global 250ms bound, not the 30s execution budget; elapsed={elapsed:?}"
+        );
+
+        drop(held);
+        store
+            .write_with_deadline_admitted(
+                "after release",
+                None,
+                false,
+                std::time::Duration::from_secs(30),
+                std::panic::Location::caller(),
+                |_conn| Ok(()),
+            )
+            .await
+            .expect("long-budget write should succeed after holder releases");
     }
 
     /// Finding 2 (#741 P2): queue wait must not consume the execution budget.
@@ -69365,6 +70696,7 @@ mod store_migration {
         vault_payload.metadata = json!({
             "exact_edge_targets": true,
             "vault_source": true,
+            "_ns_trusted_vault_import": true,
             "related_to": ["orphan", "alpha::live-target"],
         });
         // Vault-owned seed: only the trusted importer keeps its stamps

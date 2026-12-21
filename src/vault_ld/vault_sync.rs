@@ -1442,6 +1442,10 @@ pub async fn import_vault_with_limits(
             }
             None => serde_json::json!({}),
         };
+        // The store boundary trusts vault provenance only when the internal
+        // importer capability marker rides along (F0547/F0553); the importer
+        // strips it from the stored row after accepting the write.
+        metadata[crate::store::ladybug::TRUSTED_VAULT_IMPORT_MARKER] = serde_json::json!(true);
         metadata["vault_source"] = serde_json::json!(true);
         // A WikiLink names an exact vault-note id. Store-side path resolution
         // must not relink it to an ingested symbol that happens to share its
@@ -1497,7 +1501,15 @@ pub async fn import_vault_with_limits(
         // store may keep a raw spelling or report the canonical one. Rollback
         // and the head's `supersedes` pointer must name what landed.
         let mut cleanup_id = None;
-        if let Some((history_id, history_vector, history_payload)) = item.history.take() {
+        if let Some((history_id, history_vector, mut history_payload)) = item.history.take() {
+            // The retired head keeps its vault provenance across the history
+            // write only through the same internal importer capability marker.
+            if let Some(obj) = history_payload.metadata.as_object_mut() {
+                obj.insert(
+                    crate::store::ladybug::TRUSTED_VAULT_IMPORT_MARKER.to_string(),
+                    serde_json::json!(true),
+                );
+            }
             match store
                 .upsert(
                     &config.namespace,
@@ -2234,7 +2246,7 @@ mod tests {
                 vec![0.0; 4],
                 seed_payload(
                     "default",
-                    serde_json::json!({"vault_source": true, "canonical_sha256": "old-hash"}),
+                    serde_json::json!({"vault_source": true, "_ns_trusted_vault_import": true, "canonical_sha256": "old-hash"}),
                 ),
             )
             .await
@@ -2366,6 +2378,7 @@ mod tests {
                     location_lines: String::new(),
                     metadata: serde_json::json!({
                         "vault_source": true,
+                        "_ns_trusted_vault_import": true,
                         "related": note.related,
                         "canonical_sha256": note.fingerprint()
                     }),
@@ -5527,6 +5540,7 @@ mod tests {
                         "fingerprint_version": FINGERPRINT_VERSION,
                         "exact_edge_targets": true,
                         "vault_source": true,
+                        "_ns_trusted_vault_import": true,
                     }),
                 },
             )
@@ -5539,6 +5553,7 @@ mod tests {
             "related_to": ["z"],
             "exact_edge_targets": true,
             "vault_source": true,
+            "_ns_trusted_vault_import": true,
         });
         if let Some(mesh) = mesh {
             metadata["mesh"] = mesh;
@@ -6563,6 +6578,7 @@ mod tests {
                     location_lines: String::new(),
                     metadata: serde_json::json!({
                         "vault_source": true,
+                        "_ns_trusted_vault_import": true,
                         "stub": false,
                         "canonical_sha256": legacy_hash,
                         "related": [],
@@ -6816,7 +6832,7 @@ mod tests {
                             agent_name: None,
                             location: String::new(),
                             location_lines: String::new(),
-                            metadata: serde_json::json!({"vault_source": true}),
+                            metadata: serde_json::json!({"vault_source": true, "_ns_trusted_vault_import": true}),
                         },
                     )
                     .await
