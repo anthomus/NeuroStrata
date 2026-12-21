@@ -22308,12 +22308,13 @@ mod tests {
         );
         assert_eq!(b.metadata["task"]["graph_queried"], serde_json::json!(true));
 
-        // A file touch with the same root credits the same task.
         let touch = serde_json::json!({
             "namespace": "probe", "trigger": "file_touch", "files": ["src/lib.rs"],
             "project_root": root_b.to_string_lossy(),
         });
         let ledger = crate::context::delivered::DeliveredLedger::default();
+        // A file touch with the same root reaches the same task; its row,
+        // already counted, is not rewritten.
         file_touch_plan(&touch, &store, &ledger).await;
         let (_, a) = store.get("probe", "task-A").await.unwrap().unwrap();
         let (_, b) = store.get("probe", "task-B").await.unwrap().unwrap();
@@ -22325,7 +22326,7 @@ mod tests {
         );
         assert_eq!(
             b.metadata["task"]["graph_queries_count"],
-            serde_json::json!(2)
+            serde_json::json!(1)
         );
     }
 
@@ -38148,7 +38149,9 @@ mod context_plan_tests {
             assert!(reply.get("already_delivered").is_none(), "{reply}");
         }
         assert_eq!(ledger.epoch(&touch_scope("s1")), 0);
-        for (id, count) in [("task-0", Value::Null), ("task-1", 2.into())] {
+        // The second lookup leaves the row alone: the count is written on a
+        // task's first lookup and again only with a claim renewal.
+        for (id, count) in [("task-0", Value::Null), ("task-1", 1.into())] {
             let (_, task) = store.get("ns", id).await.unwrap().unwrap();
             assert_eq!(
                 task.metadata["task"]["graph_queries_count"], count,
