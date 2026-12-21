@@ -2489,6 +2489,38 @@ describe("a subagent launch gets only the launching session's own task", () => {
       }
     })
 
+    it(`${via}: a task this process saw the session take wins over the session file`, async () => {
+      const root = canonicalTempDir('ns-core-launch-seen-')
+      try {
+        mkdirSync(join(root, '.NeuroStrata'), { recursive: true })
+        writeFileSync(
+          join(root, '.NeuroStrata', 'active_session.json'),
+          JSON.stringify({
+            sessions: { mine: { task_id: 'task-a', status: 'in_progress' } }
+          })
+        )
+        const { prompt } = await launch(listing(rows), {
+          event,
+          viaOpenCode,
+          projectDir: root,
+          before: () =>
+            handleHookEvent({
+              hook_event_name: 'PreToolUse',
+              tool_name: 'neurostrata_task_update',
+              tool_input: {
+                id: 'task-b',
+                namespace: 'ns',
+                status: 'in_progress'
+              },
+              session_id: 'mine'
+            })
+        })
+        assert.ok(prompt.includes('### Block of task-b'), prompt)
+      } finally {
+        rmSync(root, { recursive: true, force: true })
+      }
+    })
+
     it(`${via}: a recorded task another session holds now is not taken`, async () => {
       const { prompt } = await launch(
         listing([row('task-a', 'mine'), row('task-b', 'other')]),

@@ -1163,11 +1163,12 @@ export type SubagentPromptInjectionResult = {
     failed: boolean;
 };
 /**
- * The task a subagent launch belongs to, and its prompt block. With a session id it is a task that caller holds, never
- * another session's or another subagent's: a subagent's own claim first, then
- * the session's own; of several, the one the session file names, else
- * `knownTaskId`. Without one, `knownTaskId` while it is in progress. The rows
- * are listed without blocks first, then the one block is asked for: the daemon
+ * The task a subagent launch belongs to, and its prompt block. With a session
+ * id it is a task that caller holds, never another session's or another
+ * subagent's: a subagent's own claim first, then the session's own; of several,
+ * `knownTaskId` (what this process saw the session take), else the one the
+ * session file names. Without one, `knownTaskId` while it is in progress. The
+ * rows are listed without blocks first, then the one block is asked for: the daemon
  * runs a search per block. `deadline` (epoch ms) bounds both calls. `failed`:
  * the task, or its block, could not be loaded.
  */
