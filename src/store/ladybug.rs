@@ -47645,15 +47645,9 @@ eurostrata\src\daemon.rs",
     /// path, with no NeuroStrata schema created unless the body
     /// creates it.
     fn with_attestation_conn(name: &str, body: impl FnOnce(&Connection)) {
-        // #88: a UUID suffix, not just the pid, so concurrent test
-        // processes/iterations never share a fixture directory.
-        let root = std::env::temp_dir().join(format!(
-            "{name}-{}-{}",
-            std::process::id(),
-            uuid::Uuid::new_v4()
-        ));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).expect("create the fixture root");
+        // #88: a folder of its own, so concurrent test processes/iterations
+        // never share a fixture directory.
+        let root = crate::test_support::temp_test_dir(name);
         let db_path = root.join("attestation.db");
         let cfg = SystemConfig::default()
             .max_db_size(512 * 1024 * 1024)
@@ -59864,18 +59858,8 @@ mod wal_semantic_loss {
 mod wal_preservation {
     use super::*;
 
-    fn fixture(tag: &str) -> std::path::PathBuf {
-        let root = std::env::temp_dir().join(format!(
-            "lbug-wal-preserve-pair-{tag}-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).unwrap();
-        root
+    fn fixture(tag: &str) -> crate::test_support::TempTestDir {
+        crate::test_support::temp_test_dir(&format!("lbug-wal-preserve-pair-{tag}"))
     }
 
     fn artifacts(db: &std::path::Path) -> Vec<std::path::PathBuf> {

@@ -24781,7 +24781,8 @@ mod tests {
     /// and the reply never names it.
     #[tokio::test]
     async fn add_memory_extracted_from_does_not_merge_into_a_row_the_caller_may_not_read() {
-        let dir = std::env::temp_dir().join(format!("ns-add-nearest-{}", uuid::Uuid::new_v4()));
+        let dir_tmp = crate::test_support::temp_test_dir("ns-add-nearest");
+        let dir = dir_tmp.path().join("ns-add-nearest");
         let store: Arc<dyn VectorStore> = Arc::new(
             crate::store::ladybug::LadybugStore::for_testing(&dir, 4).expect("open temp database"),
         );
@@ -24832,7 +24833,8 @@ mod tests {
     /// restricted row as before.
     #[tokio::test]
     async fn add_memory_extracted_from_writes_a_fresh_row_for_a_viewer_of_a_restricted_row() {
-        let dir = std::env::temp_dir().join(format!("ns-add-nearest-{}", uuid::Uuid::new_v4()));
+        let dir_tmp = crate::test_support::temp_test_dir("ns-add-nearest");
+        let dir = dir_tmp.path().join("ns-add-nearest");
         let store: Arc<dyn VectorStore> = Arc::new(
             crate::store::ladybug::LadybugStore::for_testing(&dir, 4).expect("open temp database"),
         );

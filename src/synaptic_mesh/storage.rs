@@ -1247,7 +1247,7 @@ pub(crate) fn run_ok(root: &Path, args: &[&str]) -> Result<Output> {
 pub(crate) mod git_test_support {
     use std::ffi::{OsStr, OsString};
     use std::os::unix::fs::PermissionsExt;
-    use std::path::{Path, PathBuf};
+    use std::path::Path;
     use std::process::Command;
 
     /// Set/unset one environment variable and restore the previous value when
@@ -1308,7 +1308,7 @@ pub(crate) mod git_test_support {
     ///   kill (sleep + `rm` necessarily lands past it), while 50ms still
     ///   discriminates TERM-then-grace from an immediate SIGKILL.
     pub(crate) struct GitShim {
-        dir: PathBuf,
+        dir: crate::test_support::TempTestDir,
     }
 
     impl GitShim {
@@ -1322,14 +1322,8 @@ pub(crate) mod git_test_support {
                 .map(|path| path.trim().to_string())
                 .filter(|path| !path.is_empty())
                 .expect("git must be on PATH to install the test shim");
-            let dir = std::env::temp_dir().join(format!(
-                "neurostrata-mesh-git-shim-{}-{}-{}",
-                std::process::id(),
-                tag,
-                uuid::Uuid::new_v4()
-            ));
-            let _ = std::fs::remove_dir_all(&dir);
-            std::fs::create_dir_all(&dir).unwrap();
+            let dir =
+                crate::test_support::temp_test_dir(&format!("neurostrata-mesh-git-shim-{tag}"));
             let script = format!(
                 "#!/bin/sh\n\
                  target=.\n\
