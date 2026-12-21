@@ -620,6 +620,7 @@ async fn _with_watch_inner(call: McpCall) -> Value {
                                 "namespace": { "type": "string", "description": "The exact project name (e.g., 'NeuroStrata')." },
                                 "path": { "type": "string", "description": "The file path (e.g. src/lib.rs), normalized the same way ingestion normalizes it." },
                                 "project_root": { "type": "string", "description": "Optional absolute path to the project root." },
+                                "session_id": { "type": "string", "description": "Optional. Names the calling session. When that session holds the claim on its active task and the claim is due for renewal, the lookup renews it and updates the task's lookup count." },
                                 "symbol": { "type": "string", "description": "Optional code symbol (e.g. startSync()) to look up governance for." },
                                 "include_ancestors": { "type": "boolean", "description": "Include memories governing ancestor directories. Default true." },
                                 "memory_types": { "type": "array", "items": { "type": "string" }, "description": "Memory types to return. Default [\"rule\",\"fact\",\"procedure\"]." },
@@ -4868,13 +4869,10 @@ fn receipt_session(args: Option<&Value>) -> String {
     .unwrap_or_else(crate::task::current_session_id)
 }
 
-/// Stamp one graph-first lookup on the caller's own in-progress task.
-///
-/// The shared recorder attributes a lookup to the lowest-id in-progress row in
-/// the namespace. With two worktrees active that credits the wrong task, so
-/// resolve the row pinned to `caller_root` (and the caller's session) first and
-/// update only that row. The `queries[]` ledger row still goes through the
-/// shared recorder, which preserves #383's pre-commit ledger contract.
+/// Record one file lookup. The ledger records every lookup (the `queries[]`
+/// row #383's pre-commit check reads); the task row is updated only when the
+/// lookup renews the caller's claim on its own active task, so a lookup
+/// without a session, or one whose claim is not due, writes no task row.
 async fn record_graph_query_for_caller_root(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
@@ -4925,17 +4923,54 @@ async fn record_graph_query_for_caller_root(
     };
     // A lookup credited to the holder's task is working on it, so it may
     // revive (P2-6); the folder binds the renewal (P2-9).
-    let Some(chosen) = crate::task::resolve::active_task_for(&rows, &caller, &is_active).filter(|r| {
-        crate::task::resolve::renewal_due(r, &caller, now, crate::task::claim::ReviveCall::Write)
-    }) else {
+    let Some(chosen) =
+        crate::task::resolve::active_task_for(&rows, &caller, &is_active).filter(|r| {
+            crate::task::resolve::renewal_due(
+                r,
+                &caller,
+                now,
+                crate::task::claim::ReviveCall::Write,
+            )
+        })
+    else {
         return;
     };
-    // The count and recent_queries are shown on the task; the session ledger
-    // above records every lookup. Rewriting the task row on every file a
-    // session reads cost about 0.8 s per lookup, so they are updated only
-    // when the claim renewal (at most every SEEN_AT_REFRESH_SECS) writes the
-    // row anyway.
-    let renewed = crate::task::resolve::renew_seen_at(
+    #[cfg(test)]
+    run_lookup_stamp_test_hook(store, &ns, &chosen.id).await;
+    // The ledger above records every lookup. Rewriting the task row on every
+    // file a session reads cost about 0.8 s per lookup, so the count and
+    // recent_queries ride on the claim renewal's own locked write (at most
+    // once per SEEN_AT_REFRESH_SECS): that write re-reads the row and checks
+    // it is still in progress and still this session's claim.
+    let stamp = |task_obj: &mut serde_json::Map<String, Value>| {
+        let count = task_obj
+            .get("graph_queries_count")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0)
+            + 1;
+        task_obj.insert("graph_queries_count".to_string(), json!(count));
+        task_obj.insert("graph_queried".to_string(), json!(true));
+        let mut recent: Vec<String> = task_obj
+            .get("recent_queries")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_str().map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default();
+        recent.push(format!(
+            "{}:{}",
+            tool_name,
+            hint.chars().take(80).collect::<String>()
+        ));
+        if recent.len() > 10 {
+            let drop_n = recent.len() - 10;
+            recent.drain(0..drop_n);
+        }
+        task_obj.insert("recent_queries".to_string(), json!(recent));
+    };
+    crate::task::resolve::renew_seen_at_and(
         store,
         &ns,
         &chosen.id,
@@ -4943,63 +4978,35 @@ async fn record_graph_query_for_caller_root(
         now,
         root,
         crate::task::claim::ReviveCall::Write,
+        stamp,
     )
     .await;
-    if !renewed {
-        return;
-    }
-    let task_id = chosen.id.clone();
+}
 
-    static STAMP_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
-    let _guard = STAMP_LOCK
-        .get_or_init(|| tokio::sync::Mutex::new(()))
+/// Test seam: runs after a lookup chose the task to stamp and before the
+/// locked renewal, so a test can commit another write in between. Keyed by
+/// namespace so tests running in parallel never see each other's hook.
+#[cfg(test)]
+type LookupStampHook = Arc<
+    dyn Fn(Arc<dyn VectorStore>, String, String) -> futures::future::BoxFuture<'static, ()>
+        + Send
+        + Sync,
+>;
+
+#[cfg(test)]
+static LOOKUP_STAMP_TEST_HOOK: std::sync::Mutex<Option<(String, LookupStampHook)>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(test)]
+async fn run_lookup_stamp_test_hook(store: &Arc<dyn VectorStore>, ns: &str, task_id: &str) {
+    let hook = LOOKUP_STAMP_TEST_HOOK
         .lock()
-        .await;
-
-    // Re-read under the lock and re-check the state; the task may have left
-    // in_progress while the lookup ran.
-    if let Ok(Some((vec, mut payload))) = store.get(&ns, &task_id).await {
-        {
-            let Some(task_obj) = payload
-                .metadata
-                .get_mut("task")
-                .and_then(|v| v.as_object_mut())
-            else {
-                return;
-            };
-            if task_obj.get("status").and_then(|v| v.as_str())
-                != Some(crate::task::machine::Status::InProgress.as_str())
-            {
-                return;
-            }
-            let count = task_obj
-                .get("graph_queries_count")
-                .and_then(|v| v.as_i64())
-                .unwrap_or(0)
-                + 1;
-            task_obj.insert("graph_queries_count".to_string(), json!(count));
-            task_obj.insert("graph_queried".to_string(), json!(true));
-            let mut recent: Vec<String> = task_obj
-                .get("recent_queries")
-                .and_then(|v| v.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|x| x.as_str().map(String::from))
-                        .collect()
-                })
-                .unwrap_or_default();
-            recent.push(format!(
-                "{}:{}",
-                tool_name,
-                hint.chars().take(80).collect::<String>()
-            ));
-            if recent.len() > 10 {
-                let drop_n = recent.len() - 10;
-                recent.drain(0..drop_n);
-            }
-            task_obj.insert("recent_queries".to_string(), json!(recent));
-        }
-        let _ = store.upsert(&ns, &task_id, vec, payload).await;
+        .unwrap()
+        .as_ref()
+        .filter(|(hook_ns, _)| hook_ns == ns)
+        .map(|(_, hook)| hook.clone());
+    if let Some(hook) = hook {
+        hook(store.clone(), ns.to_string(), task_id.to_string()).await;
     }
 }
 
@@ -5145,12 +5152,10 @@ async fn handle_memories_for_file(arguments: Value, store: Arc<dyn VectorStore>)
     .await
     {
         Ok(retrieval) => {
-            // §3d Graph-First: every successful lookup records the exact path
-            // in queries[] and increments the *caller's* active task's
-            // graph_queries_count so the pre-commit recorded-lookup check sees
-            // it. The post-dispatch events[] receipt alone cannot -- it keeps
-            // digests, not paths. Attribute by caller_root/session so another
-            // worktree's in-progress task is never credited with this lookup.
+            // §3d Graph-First: the ledger records every lookup's exact path in
+            // queries[], which the pre-commit check reads (the events[] receipt
+            // keeps digests, not paths). The task row is updated only when the
+            // lookup renews the caller's claim, never another session's task.
             let caller_session = arguments.get("session_id").and_then(Value::as_str);
             record_graph_query_for_caller_root(
                 &ledger_store,
@@ -20714,7 +20719,7 @@ mod tests {
     /// Task metadata whose claim `session` holds with a `seen_at` older than
     /// `SEEN_AT_REFRESH_SECS`: lookups write the task row only when they
     /// renew the claim, so the holder's next lookup must be due.
-    fn task_claimed_by(session: &str) -> Value {
+    pub(super) fn task_claimed_by(session: &str) -> Value {
         let old = chrono::Utc::now().timestamp() - crate::task::claim::SEEN_AT_REFRESH_SECS - 60;
         let at = chrono::DateTime::from_timestamp(old, 0)
             .unwrap()
@@ -20830,8 +20835,9 @@ mod tests {
     }
 
     /// The task row's count moves only when the holder's lookup renews its
-    /// claim: a due lookup stamps, one right after does not, and another
-    /// session's lookup never does. The ledger records every lookup.
+    /// claim: another session's lookup never does, even while the claim is
+    /// due; the holder's due lookup stamps, and one right after does not.
+    /// The ledger records every lookup.
     #[tokio::test]
     async fn graph_query_counts_on_the_task_only_when_it_renews_the_claim() {
         let store: Arc<dyn VectorStore> = Arc::new(crate::guard::testkit::MockStore::new());
@@ -20849,10 +20855,12 @@ mod tests {
         let caller_root = tmp.path().to_str().unwrap().to_string();
 
         let mut expected_ledger = 0;
+        // s2 looks up first, while s1's claim is due, so only the holder
+        // check can keep s2 from stamping.
         for (session, hint, count) in [
-            ("s1", "src/one.rs", 1),
-            ("s1", "src/two.rs", 1),
-            ("s2", "src/three.rs", 1),
+            ("s2", "src/zero.rs", None),
+            ("s1", "src/one.rs", Some(1)),
+            ("s1", "src/two.rs", Some(1)),
         ] {
             record_graph_query_for_caller_root(
                 &store,
@@ -20867,7 +20875,7 @@ mod tests {
             let row = store.get(ns, "task-a").await.unwrap().unwrap().1;
             assert_eq!(
                 row.metadata["task"]["graph_queries_count"].as_i64(),
-                Some(count),
+                count,
                 "after {session} looked up {hint}"
             );
             let ledger: Value = serde_json::from_str(
@@ -20887,6 +20895,122 @@ mod tests {
             serde_json::json!(["neurostrata_memories_for_file:src/one.rs"]),
             "only the renewing lookup's hint is stamped"
         );
+    }
+
+    /// A sessionless lookup reads and writes no task row; the holder's due
+    /// lookup writes the task row once (renewal and count in one write); a
+    /// repeat right after writes nothing.
+    #[tokio::test]
+    async fn graph_query_writes_the_task_row_once_and_only_on_renewal() {
+        let mock = Arc::new(crate::guard::testkit::MockStore::new());
+        let store: Arc<dyn VectorStore> = mock.clone();
+        let ns = "LookupWriteCount";
+        let vector = StubEmbedder.embed("seed").await.unwrap();
+        let mut task = payload("a task");
+        task.memory_type = "task".to_string();
+        task.metadata = task_claimed_by("s1");
+        store
+            .upsert(ns, "task-a", vector, task)
+            .await
+            .expect("seed task");
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join(".NeuroStrata")).unwrap();
+        let caller_root = tmp.path().to_str().unwrap().to_string();
+        let lookup = |session: Option<&'static str>| {
+            let store = store.clone();
+            let caller_root = caller_root.clone();
+            async move {
+                record_graph_query_for_caller_root(
+                    &store,
+                    ns,
+                    "neurostrata_memories_for_file",
+                    "src/lib.rs",
+                    Some(&caller_root),
+                    session,
+                )
+                .await;
+            }
+        };
+        let counts = || (mock.list_calls(), mock.upsert_calls());
+
+        let (lists, upserts) = counts();
+        lookup(None).await;
+        assert_eq!(
+            counts(),
+            (lists, upserts),
+            "a sessionless lookup lists and writes nothing"
+        );
+
+        let (_, upserts) = counts();
+        lookup(Some("s1")).await;
+        assert_eq!(
+            mock.upsert_calls(),
+            upserts + 1,
+            "one write renews and counts"
+        );
+        let row = store.get(ns, "task-a").await.unwrap().unwrap().1;
+        assert_eq!(
+            row.metadata["task"]["graph_queries_count"].as_i64(),
+            Some(1)
+        );
+
+        let (_, upserts) = counts();
+        lookup(Some("s1")).await;
+        assert_eq!(
+            mock.upsert_calls(),
+            upserts,
+            "a repeat right after writes nothing"
+        );
+    }
+
+    /// A completion committed after the lookup chose the task and before its
+    /// locked write is not overwritten: the write re-reads the row under the
+    /// task's claim lock and finds it no longer in progress.
+    #[tokio::test]
+    async fn graph_query_does_not_overwrite_a_completion_that_lands_first() {
+        let store: Arc<dyn VectorStore> = Arc::new(crate::guard::testkit::MockStore::new());
+        let ns = "LookupStampRace";
+        let vector = StubEmbedder.embed("seed").await.unwrap();
+        let mut task = payload("a task");
+        task.memory_type = "task".to_string();
+        task.metadata = task_claimed_by("s1");
+        store
+            .upsert(ns, "task-a", vector, task)
+            .await
+            .expect("seed task");
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join(".NeuroStrata")).unwrap();
+        let caller_root = tmp.path().to_str().unwrap().to_string();
+
+        let hook: LookupStampHook = Arc::new(|store, ns, id| {
+            futures::FutureExt::boxed(async move {
+                let lock = crate::task::claim_lock(&id);
+                let _guard = lock.lock().await;
+                let (vector, mut row) = store.get(&ns, &id).await.unwrap().unwrap();
+                row.metadata["task"]["status"] = serde_json::json!("done");
+                store.upsert(&ns, &id, vector, row).await.unwrap();
+            })
+        });
+        *LOOKUP_STAMP_TEST_HOOK.lock().unwrap() = Some((ns.to_string(), hook));
+        record_graph_query_for_caller_root(
+            &store,
+            ns,
+            "neurostrata_memories_for_file",
+            "src/lib.rs",
+            Some(&caller_root),
+            Some("s1"),
+        )
+        .await;
+        *LOOKUP_STAMP_TEST_HOOK.lock().unwrap() = None;
+
+        let row = store.get(ns, "task-a").await.unwrap().unwrap().1;
+        assert_eq!(
+            row.metadata["task"]["status"],
+            serde_json::json!("done"),
+            "{}",
+            row.metadata
+        );
+        assert_eq!(row.metadata["task"]["graph_queries_count"], Value::Null);
     }
 
     // ── the bus, as the request handlers see it ────────────────────────────────
@@ -22299,9 +22423,9 @@ mod tests {
         }
     }
 
-    /// Two in-progress tasks in one namespace must not cross-attribute a
-    /// graph-first lookup: the caller root selects the task, even when the
-    /// other row has a lower id.
+    /// A lookup that names no session, by memories_for_file or file_touch,
+    /// still writes its ledger row, but updates no task row in the caller's
+    /// folder or elsewhere: only a claim renewal writes the task row.
     #[tokio::test]
     async fn a_lookup_without_a_session_writes_the_ledger_and_no_task_row() {
         let (store, _rule_id) = store_with_one_rule("probe").await;
@@ -38186,15 +38310,15 @@ mod context_plan_tests {
         assert!(touched_ids(&after, 0, "memories").is_empty(), "{after}");
     }
 
-    /// A stateless call with a session credits that session's lookup but
-    /// leaves nothing out and records nothing.
+    /// A stateless call with a session counts on that session's own task
+    /// when it renews the claim, but leaves nothing out and records no
+    /// delivery.
     #[tokio::test]
     async fn file_touch_stateless_records_nothing() {
         let (_tmp, store, ledger) = touch_fixture().await;
-        // Another session's task with a lower id: the one a lookup naming
-        // no session would credit.
+        // Another session's task with a lower id must never be credited.
         for (id, session) in [("task-0", "s2"), ("task-1", "s1")] {
-            let claimed = json!({"task": {"status": "in_progress", "session_id": session}});
+            let claimed = super::tests::task_claimed_by(session);
             seed_typed(&store, id, vec![0.1f32; 4], "task", claimed, "task").await;
         }
         let call = json!({"session_id": "s1", "stateless": true});
@@ -38204,8 +38328,9 @@ mod context_plan_tests {
             assert!(reply.get("already_delivered").is_none(), "{reply}");
         }
         assert_eq!(ledger.epoch(&touch_scope("s1")), 0);
-        // Neither lookup renews a claim, so neither rewrites a task row.
-        for (id, count) in [("task-0", Value::Null), ("task-1", Value::Null)] {
+        // The first lookup renews s1's due claim and counts on s1's task; the
+        // second is not due, and s2's task is never touched.
+        for (id, count) in [("task-0", Value::Null), ("task-1", 1.into())] {
             let (_, task) = store.get("ns", id).await.unwrap().unwrap();
             assert_eq!(
                 task.metadata["task"]["graph_queries_count"], count,

@@ -182,6 +182,33 @@ pub(crate) async fn renew_seen_at(
     folder: Option<&str>,
     call: claim::ReviveCall,
 ) -> bool {
+    renew_seen_at_and(
+        store,
+        namespace,
+        task_id,
+        caller_session,
+        now,
+        folder,
+        call,
+        |_| {},
+    )
+    .await
+}
+
+/// [`renew_seen_at`], and `also` edits the task object in the same locked
+/// write, so a caller's extra fields land only when the renewal does and
+/// cannot overwrite a writer that committed in between.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn renew_seen_at_and(
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+    task_id: &str,
+    caller_session: &str,
+    now: i64,
+    folder: Option<&str>,
+    call: claim::ReviveCall,
+    also: impl FnOnce(&mut serde_json::Map<String, Value>),
+) -> bool {
     if !claim::is_session(Some(caller_session)) {
         return false;
     }
@@ -228,7 +255,9 @@ pub(crate) async fn renew_seen_at(
         }
         _ => return false,
     }
-    claim::write_claim(super::task_obj_mut(&mut task.payload), &c, None);
+    let obj = super::task_obj_mut(&mut task.payload);
+    claim::write_claim(obj, &c, None);
+    also(obj);
     if let Err(e) = super::save_task(store, namespace, task_id, vector, task.payload).await {
         tracing::warn!("renewing the claim on {task_id} failed: {e}");
         return false;
