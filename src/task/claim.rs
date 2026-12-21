@@ -2234,6 +2234,11 @@ mod tests {
         ),
         (
             "src/task/mod.rs",
+            r#"claim_args.insert("assignee")"#,
+            "the arguments of the claim a take-back runs, not a task row",
+        ),
+        (
+            "src/task/mod.rs",
             r#"payload.insert("session_id")"#,
             "secret scan of task_update's arguments",
         ),
@@ -2467,8 +2472,27 @@ mod tests {
         (
             "src/task/mod.rs",
             "\"agent_id\"",
-            6,
-            "three tool schemas declare it and three claim paths read it (claim, update's claim, update's takeover)",
+            9,
+            "three tool schemas declare it; three claim paths read it (claim, update's claim, update's takeover); two update paths check the caller is the session itself before a take-back; the task list names the subagent that holds a task",
+        ),
+        // The session takes back a task its own subagent holds.
+        (
+            "src/task/mod.rs",
+            "c.holder.agent_id",
+            4,
+            "the task list names the holding subagent; claim_into and two update paths find a claim the caller's own subagent holds",
+        ),
+        (
+            "src/task/mod.rs",
+            "holder.agent_id",
+            2,
+            "claim_into takes back only for a caller with no agent, and a session's own claim drops the agent",
+        ),
+        (
+            "src/task/mod.rs",
+            "held.holder.agent_id",
+            1,
+            "a session's own claim on its subagent's live claim clears the agent",
         ),
         (
             "src/task/mod.rs",

@@ -9910,6 +9910,62 @@ pub async fn handle_task_update(
         Err(e) => return e,
     };
 
+    // The session sets its own subagent's in-progress task to in_progress: it
+    // takes the task back, as a claim does; the rest of the update then runs.
+    // Before the claim lock: the claim takes that lock itself.
+    let caller = caller_session_id(arg_str(&args, "session_id"));
+    let subagents_claim = |payload: &MemoryPayload| {
+        payload
+            .metadata
+            .get("task")
+            .and_then(claim::read_claim)
+            .is_some_and(|c| {
+                c.ended.is_none()
+                    && c.holder.agent_id.is_some()
+                    && Some(&c.holder.session_id) == caller.as_ref()
+            })
+    };
+    let held_by_subagent =
+        if target == Some(Status::InProgress) && arg_str(&args, "agent_id").is_none() {
+            match load_task(&store, &namespace, &effective_id).await {
+                Ok((task, _))
+                    if task.status() == Status::InProgress && subagents_claim(&task.payload) =>
+                {
+                    Some(task.claim_fields().assignee.map(String::from))
+                }
+                Ok(_) => None,
+                Err(e) => return e,
+            }
+        } else {
+            None
+        };
+    if let Some(stored_assignee) = held_by_subagent {
+        let mut claim_args = json!({
+            "id": id,
+            "namespace": namespace,
+            "session_id": caller,
+        });
+        // The claim refuses an explicit "unknown": leave it out instead.
+        if let Some(who) = assignee
+            .clone()
+            .or(stored_assignee)
+            .filter(|who| who.as_str() != claim::ABSENT_IDENTITY_SENTINEL)
+        {
+            if let Some(claim_args) = claim_args.as_object_mut() {
+                claim_args.insert("assignee".into(), json!(who));
+            }
+        }
+        for key in ["worktree", "branch", "project_root"] {
+            if let Some(value) = args.get(key) {
+                claim_args[key] = value.clone();
+            }
+        }
+        let reply = handle_task_claim(claim_args, store.clone()).await;
+        if reply.starts_with("ERROR") || reply.starts_with("{\"error\"") {
+            return reply;
+        }
+    }
+
     // Serialize the load -> decide -> save -> session-file sequence with
     // claims and completions of the same task, so an update can neither
     // resurrect a row a completion just finished nor overwrite a claim that
@@ -9933,48 +9989,6 @@ pub async fn handle_task_update(
         );
     }
     let from = task.status();
-    // The session sets its own subagent's in-progress task to in_progress: it
-    // takes the task back, as a claim does; the rest of the update then runs.
-    let caller = caller_session_id(arg_str(&args, "session_id"));
-    let subagents_claim = |payload: &MemoryPayload| {
-        payload
-            .metadata
-            .get("task")
-            .and_then(claim::read_claim)
-            .is_some_and(|c| {
-                c.ended.is_none()
-                    && c.holder.agent_id.is_some()
-                    && Some(&c.holder.session_id) == caller.as_ref()
-            })
-    };
-    if target == Some(Status::InProgress)
-        && from == Status::InProgress
-        && arg_str(&args, "agent_id").is_none()
-        && subagents_claim(&task.payload)
-    {
-        let mut claim_args = json!({
-            "id": id,
-            "namespace": namespace,
-            "session_id": caller,
-            "assignee": assignee
-                .clone()
-                .or_else(|| task.claim_fields().assignee.map(String::from))
-                .unwrap_or_else(|| "unknown".to_string()),
-        });
-        for key in ["worktree", "branch", "project_root"] {
-            if let Some(value) = args.get(key) {
-                claim_args[key] = value.clone();
-            }
-        }
-        let reply = handle_task_claim(claim_args, store.clone()).await;
-        if reply.starts_with("ERROR") {
-            return reply;
-        }
-        (task, vector) = match load_task(&store, &namespace, &effective_id).await {
-            Ok(found) => found,
-            Err(e) => return e,
-        };
-    }
     // A status transition OR any non-status field change requires holder
     // ownership. Evaluate the non-status fields independently of whether a
     // status was supplied: a caller that echoes the current status alongside a
