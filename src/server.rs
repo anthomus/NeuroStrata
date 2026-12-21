@@ -22210,7 +22210,7 @@ mod tests {
     /// graph-first lookup: the caller root selects the task, even when the
     /// other row has a lower id.
     #[tokio::test]
-    async fn memories_for_file_stamps_caller_worktree_task_not_lowest_id() {
+    async fn a_lookup_without_a_session_writes_the_ledger_and_no_task_row() {
         let (store, _rule_id) = store_with_one_rule("probe").await;
         let vector = StubEmbedder.embed("task").await.unwrap();
         let tmp = tempfile::tempdir().unwrap();
