@@ -1079,6 +1079,12 @@ export declare function resolveActiveTaskFromDaemon(namespace: string, preferred
  * target prompt. Idempotent.
  */
 export declare function enrichAndInjectSubagentPrompt(target: Record<string, unknown>, namespace: string, taskId?: string | null): Promise<boolean>;
+/** A launch's task and its prompt block; `failed`: either could not be loaded. */
+export type SubagentPromptInjectionResult = {
+    taskId: string | null;
+    injection: string | null;
+    failed: boolean;
+};
 /**
  * The task a subagent launch belongs to, and its prompt block. With a session id it is a task that caller holds, never
  * another session's or another subagent's: a subagent's own claim first, then
@@ -1088,11 +1094,7 @@ export declare function enrichAndInjectSubagentPrompt(target: Record<string, unk
  * runs a search per block. `deadline` (epoch ms) bounds both calls. `failed`:
  * the task, or its block, could not be loaded.
  */
-export declare function resolveSubagentPromptInjection(namespace: string, knownTaskId?: string | null, sessionId?: string | null, agentId?: string, deadline?: number): Promise<{
-    taskId: string | null;
-    injection: string | null;
-    failed: boolean;
-}>;
+export declare function resolveSubagentPromptInjection(namespace: string, knownTaskId?: string | null, sessionId?: string | null, agentId?: string, deadline?: number): Promise<SubagentPromptInjectionResult>;
 /**
  * Give every prompt target the launch's task, its Golden Rules block and the
  * memories of the files it names. Used by every subagent launch path (core
