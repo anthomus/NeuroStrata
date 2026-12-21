@@ -4902,6 +4902,11 @@ async fn record_graph_query_for_caller_root(
     )
     .await;
 
+    // The task row is written only by a claim renewal, and only a lookup that
+    // names its session renews that session's claim.
+    let Some(session_id) = crate::task::caller_session_id(caller_session) else {
+        return;
+    };
     let ns = resolve_namespace(store, namespace).await;
     let Ok(rows) = store.list(&ns, None, Some("task")).await else {
         return;
@@ -4913,69 +4918,34 @@ async fn record_graph_query_for_caller_root(
             && crate::task::gate::task_status(r) == crate::task::machine::Status::InProgress
     };
     let root = caller_root.map(str::trim).filter(|s| !s.is_empty());
-    // A lookup that names its session is credited to that session's own task
-    // (the one resolver), or to none; without a session: root > lowest id.
-    // The last tier keeps the one-task (no worktree stamped) case working.
-    let session = crate::task::caller_session_id(caller_session);
-    let mut renewed = false;
-    let chosen = match session.as_deref() {
-        Some(session_id) => {
-            let caller = crate::task::resolve::Caller {
-                session_id,
-                folder: root,
-                agent_id: None,
-            };
-            let own = crate::task::resolve::active_task_for(&rows, &caller, &is_active);
-            // A lookup credited to the holder's task is working on it, so it
-            // may revive (P2-6); the folder binds the renewal (P2-9).
-            if let Some(row) = own.filter(|r| {
-                crate::task::resolve::renewal_due(
-                    r,
-                    &caller,
-                    now,
-                    crate::task::claim::ReviveCall::Write,
-                )
-            }) {
-                renewed = crate::task::resolve::renew_seen_at(
-                    store,
-                    &ns,
-                    &row.id,
-                    session_id,
-                    now,
-                    root,
-                    crate::task::claim::ReviveCall::Write,
-                )
-                .await;
-            }
-            own
-        }
-        None => root
-            .and_then(|w| {
-                rows.iter()
-                    .find(|r| is_active(r) && crate::task::gate::task_in_worktree(r, w))
-            })
-            .or_else(|| {
-                rows.iter()
-                    .filter(|r| is_active(r))
-                    .min_by(|a, b| a.id.cmp(&b.id))
-            }),
+    let caller = crate::task::resolve::Caller {
+        session_id: &session_id,
+        folder: root,
+        agent_id: None,
     };
-    let Some(chosen) = chosen else {
+    // A lookup credited to the holder's task is working on it, so it may
+    // revive (P2-6); the folder binds the renewal (P2-9).
+    let Some(chosen) = crate::task::resolve::active_task_for(&rows, &caller, &is_active).filter(|r| {
+        crate::task::resolve::renewal_due(r, &caller, now, crate::task::claim::ReviveCall::Write)
+    }) else {
         return;
     };
-    // The count and recent_queries are a hint for the task's replies, not a
-    // ledger: the session ledger above records every lookup. Rewriting the
-    // task row on every file a session reads cost about 0.8 s per lookup, so
-    // the row is written for the task's first lookup and then only when the
-    // claim renewal (at most every SEEN_AT_REFRESH_SECS) writes it anyway.
-    let counted = chosen
-        .payload
-        .metadata
-        .get("task")
-        .and_then(|t| t.get("graph_queries_count"))
-        .and_then(Value::as_i64)
-        .unwrap_or(0);
-    if counted > 0 && !renewed {
+    // The count and recent_queries are shown on the task; the session ledger
+    // above records every lookup. Rewriting the task row on every file a
+    // session reads cost about 0.8 s per lookup, so they are updated only
+    // when the claim renewal (at most every SEEN_AT_REFRESH_SECS) writes the
+    // row anyway.
+    let renewed = crate::task::resolve::renew_seen_at(
+        store,
+        &ns,
+        &chosen.id,
+        &session_id,
+        now,
+        root,
+        crate::task::claim::ReviveCall::Write,
+    )
+    .await;
+    if !renewed {
         return;
     }
     let task_id = chosen.id.clone();
@@ -22293,7 +22263,8 @@ mod tests {
             "queries[] row missing: {doc}"
         );
 
-        // The matched task is stamped; the unrelated lower-id task is not.
+        // A lookup that names no session renews no claim, so no task row is
+        // rewritten; the ledger row above is the record.
         let (_, a) = store.get("probe", "task-A").await.unwrap().unwrap();
         let (_, b) = store.get("probe", "task-B").await.unwrap().unwrap();
         assert_eq!(
@@ -22302,19 +22273,13 @@ mod tests {
                 .unwrap_or(0),
             0
         );
-        assert_eq!(
-            b.metadata["task"]["graph_queries_count"],
-            serde_json::json!(1)
-        );
-        assert_eq!(b.metadata["task"]["graph_queried"], serde_json::json!(true));
+        assert_eq!(b.metadata["task"]["graph_queries_count"], Value::Null);
 
         let touch = serde_json::json!({
             "namespace": "probe", "trigger": "file_touch", "files": ["src/lib.rs"],
             "project_root": root_b.to_string_lossy(),
         });
         let ledger = crate::context::delivered::DeliveredLedger::default();
-        // A file touch with the same root reaches the same task; its row,
-        // already counted, is not rewritten.
         file_touch_plan(&touch, &store, &ledger).await;
         let (_, a) = store.get("probe", "task-A").await.unwrap().unwrap();
         let (_, b) = store.get("probe", "task-B").await.unwrap().unwrap();
@@ -22324,10 +22289,7 @@ mod tests {
                 .unwrap_or(0),
             0
         );
-        assert_eq!(
-            b.metadata["task"]["graph_queries_count"],
-            serde_json::json!(1)
-        );
+        assert_eq!(b.metadata["task"]["graph_queries_count"], Value::Null);
     }
 
     /// `include_ast_edges: true` bundles `related_memories` and `ast_summary`
@@ -38149,9 +38111,8 @@ mod context_plan_tests {
             assert!(reply.get("already_delivered").is_none(), "{reply}");
         }
         assert_eq!(ledger.epoch(&touch_scope("s1")), 0);
-        // The second lookup leaves the row alone: the count is written on a
-        // task's first lookup and again only with a claim renewal.
-        for (id, count) in [("task-0", Value::Null), ("task-1", 1.into())] {
+        // Neither lookup renews a claim, so neither rewrites a task row.
+        for (id, count) in [("task-0", Value::Null), ("task-1", Value::Null)] {
             let (_, task) = store.get("ns", id).await.unwrap().unwrap();
             assert_eq!(
                 task.metadata["task"]["graph_queries_count"], count,
