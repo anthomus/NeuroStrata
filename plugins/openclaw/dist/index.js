@@ -289,9 +289,19 @@ function ancestorsOf(dir) {
 function pathParts(rel) {
     return rel.split(/[\\/]/).filter((part) => part !== '' && part !== '.');
 }
-/** The nearest folder at or above `dir` holding `.git` (folder or file). */
+/** The nearest folder at or above `dir` holding a real `.git` (folder or file).
+ *  A linked or otherwise non-regular marker is not a checkout: the gitdir it
+ *  names would be read and trusted through an arbitrary path (P3-8). */
 function checkoutTop(dir) {
-    return ancestorsOf(dir).find((d) => existsSync(join(d, '.git'))) ?? null;
+    return (ancestorsOf(dir).find((d) => {
+        try {
+            const st = lstatSync(join(d, '.git'));
+            return !st.isSymbolicLink() && (st.isDirectory() || st.isFile());
+        }
+        catch {
+            return false;
+        }
+    }) ?? null);
 }
 /** `rel` against `base` unless it is already absolute. */
 function joinedGitPath(base, rel) {
@@ -523,23 +533,18 @@ function sameFolder(a, b) {
 }
 /**
  * Walk up from resolve(startDir) looking for `.git` (dir or file); return the
- * directory containing it. With no `.git` above (pass 2), the nearest folder
- * holding a valid project marker (`.NeuroStrata/config.json`), else the
+ * directory containing it. A symlinked or otherwise non-regular `.git` marker
+ * is ignored (same rule as `checkoutTop`) so a planted link cannot anchor the
+ * root to an arbitrary gitdir. With no `.git` above (pass 2), the nearest
+ * folder holding a valid project marker (`.NeuroStrata/config.json`), else the
  * nearest folder holding `.NeuroStrata` other than the home folder, else
  * resolve(startDir).
  */
 export function findProjectRoot(startDir = process.cwd(), home = homedir()) {
-    // Pass 1: walk up looking for `.git` first; a `.git` anchors the project root.
-    let current = resolve(startDir);
-    while (true) {
-        if (existsSync(join(current, '.git'))) {
-            return current;
-        }
-        const next = dirname(current);
-        if (next === current)
-            break;
-        current = next;
-    }
+    // Pass 1: walk up looking for `.git` first; a real `.git` anchors the root.
+    const gitTop = checkoutTop(resolve(startDir));
+    if (gitTop !== null)
+        return gitTop;
     // Pass 2: no `.git` anywhere in the ancestor chain.
     const chain = ancestorsOf(resolve(startDir));
     const marked = chain.find((dir) => markerAt(dir)?.valid === true);
@@ -660,21 +665,25 @@ export function readHarnessConfig(harness, projectDir, runnerDir) {
 /** How many SessionStart folders the Claude runner remembers. */
 const CLAUDE_SESSION_DIRS_KEEP = 20;
 /**
- * True only when `stateDir` is a real `.NeuroStrata` directly under `root`,
- * every step a real directory (no link/junction), and `sessionPath` is absent
- * or a real file. A repo-controlled link can point into another project, so
- * SessionStart must not read or write session state through one (#378 F8).
- */
-/**
  * A preflight `lstat` may miss an entry another writer is deleting right now.
  * Windows reports that delete-pending entry as `EPERM`, the same busy state
- * the lock protocol's opens see, so it is not a refusal: acquisition waits it
- * out and re-checks the path itself. Only a real miss or a lasting denial is
- * decided here.
+ * the lock protocol's opens see. For the lock and break markers the
+ * acquisition that follows waits it out; the session file itself is read once,
+ * so tolerating the busy state here only keeps a momentary delete from
+ * refusing the session -- its bounded read still decides a lasting denial.
+ * Only a real miss or a lasting denial is decided here (D-2).
  */
 function preflightMissIsExpected(err) {
     return errnoCode(err) === 'ENOENT' || lockEntryIsBusy(err);
 }
+/**
+ * True only when `stateDir` is a real `.NeuroStrata` directly under `root`,
+ * every step a real directory (no link/junction), and `sessionPath` is absent,
+ * a real file, or momentarily busy (a delete-pending entry, which only the
+ * lock protocol can wait out). A repo-controlled link can point into another
+ * project, so SessionStart must not read or write session state through one
+ * (#378 F8).
+ */
 function safeProjectStateDir(root, stateDir, sessionPath) {
     try {
         if (lstatSync(root).isSymbolicLink())
@@ -693,6 +702,7 @@ function safeProjectStateDir(root, stateDir, sessionPath) {
         if (realState !== join(realRoot, '.NeuroStrata'))
             return false;
         try {
+            sessionLockTestHooks.beforePreflightStat?.({ path: sessionPath });
             const st = lstatSync(sessionPath);
             if (st.isSymbolicLink() || !st.isFile())
                 return false;
@@ -706,6 +716,9 @@ function safeProjectStateDir(root, stateDir, sessionPath) {
         // read/rename/unlink, so refuse it before any acquisition starts.
         for (const suffix of ['.lock', '.lock.break']) {
             try {
+                sessionLockTestHooks.beforePreflightStat?.({
+                    path: `${sessionPath}${suffix}`
+                });
                 const st = lstatSync(`${sessionPath}${suffix}`);
                 if (st.isSymbolicLink() || !st.isFile())
                     return false;
@@ -811,8 +824,14 @@ function errnoCode(err) {
  * delete-pending entry as `EPERM` too, so the daemon's separate
  * `lock_entry_is_deleting` case has no plugin counterpart.
  */
+function isWindowsBusyError(err, windowsBusy) {
+    const code = errnoCode(err);
+    // Windows reports both a delete-pending entry (`EPERM`) and a reader that
+    // does not share delete access (`EBUSY`); every loop treats them alike.
+    return windowsBusy && (code === 'EPERM' || code === 'EBUSY');
+}
 function lockEntryIsBusy(err) {
-    return process.platform === 'win32' && errnoCode(err) === 'EPERM';
+    return isWindowsBusyError(err, process.platform === 'win32' || sessionLockTestHooks.windowsBusy === true);
 }
 function safeUnlink(path) {
     try {
@@ -989,6 +1008,17 @@ function sleepLockBackoff(deadline, attempt) {
         return;
     sleepSync(Math.min(sessionLockBackoff(attempt), deadline - now));
 }
+/**
+ * One bounded wait on a busy entry. `true` means another attempt is worth
+ * making; `false` means the deadline passed. Every busy loop shares it, so
+ * they all pace and time out a busy entry the same way (D-7).
+ */
+function waitOutBusy(deadline, attempt) {
+    if (sessionLockNow() >= deadline)
+        return false;
+    sleepLockBackoff(deadline, attempt);
+    return true;
+}
 function newSessionLockToken() {
     return `${process.pid}-${Date.now()}-${sessionLockSeq++}-${Math.random()
         .toString(36)
@@ -1072,52 +1102,81 @@ function writeLockPayload(path, token) {
  * Remove an entry only while it still has this token and is still a regular
  * file (not a symlink swapped in after the read). `true` also covers an
  * already-absent entry.
+ *
+ * `callerDeadline` composes with the release's own bounded wait: a caller with
+ * a shorter deadline is honored, never stretched to the full release wait
+ * (D-5).
  */
-function releaseSessionEntry(path, token) {
-    const deadline = sessionLockNow() + SESSION_LOCK_RELEASE_WAIT_MS;
-    for (let attempt = 0;; attempt++) {
+function releaseSessionEntry(path, token, callerDeadline) {
+    const started = sessionLockNow();
+    const deadline = Math.min(callerDeadline ?? Number.POSITIVE_INFINITY, started + SESSION_LOCK_RELEASE_WAIT_MS);
+    let attempt = 0;
+    const giveUpBusy = (key, what) => {
+        warnSessionFile(`${key}:${path}`, `could not ${what} ${path} (still busy after ${Math.round(sessionLockNow() - started)}ms)`);
+        return false;
+    };
+    while (true) {
         const entry = readLockEntry(path);
         if (entry.kind === 'missing')
             return true;
         if (entry.kind === 'busy') {
             // Windows reports an entry its last holder is deleting as EPERM until
             // that handle closes. Giving up here would orphan the lock (or break
-            // marker) for every later acquirer, so retry within a short deadline.
-            if (sessionLockNow() >= deadline) {
-                warnSessionFile(`unlock-busy:${path}`, `could not remove the session file lock ${path} (still busy after ${SESSION_LOCK_RELEASE_WAIT_MS}ms)`);
-                return false;
+            // marker) for every later acquirer, so retry within the deadline.
+            if (!waitOutBusy(deadline, attempt++)) {
+                return giveUpBusy('unlock-busy', 'remove the session file lock');
             }
-            sleepLockBackoff(deadline, attempt);
             continue;
         }
         if (entry.kind !== 'file' || entry.snapshot.token !== token)
             return false;
         let st;
         try {
+            sessionLockTestHooks.beforeReleaseStat?.({ path });
             st = lstatSync(path);
         }
         catch (err) {
             if (errnoCode(err) === 'ENOENT')
                 return true;
-            if (lockEntryIsBusy(err) && sessionLockNow() < deadline) {
-                sleepLockBackoff(deadline, attempt);
+            if (lockEntryIsBusy(err)) {
+                if (!waitOutBusy(deadline, attempt++)) {
+                    // D-6: this expiry warns like the read and unlink branches.
+                    return giveUpBusy('unlock-lstat-busy', 'inspect the session file lock');
+                }
                 continue;
             }
             return false;
         }
         if (st.isSymbolicLink() || !st.isFile())
             return false;
+        // The verify above and the unlink below are not one operation: pin the
+        // entry's identity once more immediately before removing it, so a
+        // swapped-in entry is refused instead of deleted (D-4).
+        sessionLockTestHooks.beforeReleaseRecheck?.({ path });
+        const pinned = readLockEntry(path);
+        if (pinned.kind === 'busy') {
+            if (!waitOutBusy(deadline, attempt++)) {
+                return giveUpBusy('unlock-busy', 'remove the session file lock');
+            }
+            continue;
+        }
+        if (pinned.kind !== 'file' ||
+            !sameLockIdentity(entry.snapshot, pinned.snapshot)) {
+            return false;
+        }
         try {
+            sessionLockTestHooks.beforeReleaseUnlink?.({ path });
             unlinkSync(path);
             return true;
         }
         catch (err) {
             if (errnoCode(err) === 'ENOENT')
                 return true;
-            const busy = lockEntryIsBusy(err) ||
-                (process.platform === 'win32' && errnoCode(err) === 'EBUSY');
-            if (busy && sessionLockNow() < deadline) {
-                sleepLockBackoff(deadline, attempt);
+            if (lockEntryIsBusy(err)) {
+                if (!waitOutBusy(deadline, attempt++)) {
+                    warnSessionFile(`unlock-error:${path}`, `could not remove the session file lock ${path} (${String(err?.message ?? err)})`);
+                    return false;
+                }
                 continue;
             }
             warnSessionFile(`unlock-error:${path}`, `could not remove the session file lock ${path} (${String(err?.message ?? err)})`);
@@ -1135,7 +1194,7 @@ function releaseSessionEntry(path, token) {
  * `breakStaleSessionLock`. Leaving it behind would make every later
  * acquisition wait out a marker no live breaker owns.
  */
-function recoverStaleBreak(breakPath, observed) {
+function recoverStaleBreak(breakPath, observed, deadline) {
     const entry = readLockEntry(breakPath);
     if (entry.kind !== 'file')
         return false;
@@ -1144,7 +1203,7 @@ function recoverStaleBreak(breakPath, observed) {
     if (!sameLockIdentity(observed, entry.snapshot))
         return false;
     if (entry.snapshot.token !== null) {
-        return releaseSessionEntry(breakPath, entry.snapshot.token);
+        return releaseSessionEntry(breakPath, entry.snapshot.token, deadline);
     }
     // No token to verify against: recheck that the marker is still stale and
     // still tokenless as the same identity just observed, so a concurrent
@@ -1203,7 +1262,7 @@ function postAcquireBarrier(lockPath, breakPath, token, own, deadline, wait) {
         }
         if (entry.kind === 'file') {
             if (snapshotIsStale(entry.snapshot, SESSION_LOCK_BREAK_TTL_MS) &&
-                recoverStaleBreak(breakPath, entry.snapshot)) {
+                recoverStaleBreak(breakPath, entry.snapshot, deadline)) {
                 continue;
             }
             wait();
@@ -1240,7 +1299,7 @@ function breakStaleSessionLock(lockPath, breakPath, observed, deadline) {
             return false;
         if (!snapshotIsStale(entry.snapshot, SESSION_LOCK_BREAK_TTL_MS))
             return false;
-        if (!recoverStaleBreak(breakPath, entry.snapshot))
+        if (!recoverStaleBreak(breakPath, entry.snapshot, deadline))
             return false;
         if (sessionLockNow() >= deadline)
             return false;
@@ -1276,7 +1335,7 @@ function breakStaleSessionLock(lockPath, breakPath, observed, deadline) {
         return true;
     }
     finally {
-        releaseSessionEntry(breakPath, token);
+        releaseSessionEntry(breakPath, token, deadline);
     }
 }
 function acquireSessionFileLock(sessionPath, timeoutMs = SESSION_LOCK_TIMEOUT_MS) {
@@ -1306,7 +1365,7 @@ function acquireSessionFileLock(sessionPath, timeoutMs = SESSION_LOCK_TIMEOUT_MS
         }
         if (breakEntry.kind === 'file') {
             if (snapshotIsStale(breakEntry.snapshot, SESSION_LOCK_BREAK_TTL_MS) &&
-                recoverStaleBreak(breakPath, breakEntry.snapshot)) {
+                recoverStaleBreak(breakPath, breakEntry.snapshot, deadline)) {
                 continue;
             }
             sleepLockBackoff(deadline, attempt);
@@ -1321,8 +1380,8 @@ function acquireSessionFileLock(sessionPath, timeoutMs = SESSION_LOCK_TIMEOUT_MS
             if (code === 'EINTR')
                 continue;
             if (lockEntryIsBusy(err)) {
-                sleepLockBackoff(deadline, attempt);
-                attempt++;
+                if (waitOutBusy(deadline, attempt))
+                    attempt++;
                 continue;
             }
             if (code !== 'EEXIST') {
@@ -1337,8 +1396,8 @@ function acquireSessionFileLock(sessionPath, timeoutMs = SESSION_LOCK_TIMEOUT_MS
             if (entry.kind === 'missing')
                 continue;
             if (entry.kind === 'busy') {
-                sleepLockBackoff(deadline, attempt);
-                attempt++;
+                if (waitOutBusy(deadline, attempt))
+                    attempt++;
                 continue;
             }
             if (snapshotIsStale(entry.snapshot, SESSION_LOCK_STALE_AGE_MS) &&
@@ -1352,7 +1411,7 @@ function acquireSessionFileLock(sessionPath, timeoutMs = SESSION_LOCK_TIMEOUT_MS
         const ownEntry = readLockEntry(lockPath);
         if (ownEntry.kind !== 'file' || ownEntry.snapshot.token !== token) {
             // Already gone or replaced; it is not ours, so release only on a match.
-            releaseSessionEntry(lockPath, token);
+            releaseSessionEntry(lockPath, token, deadline);
             continue;
         }
         const own = ownEntry.snapshot;
@@ -1389,8 +1448,16 @@ export const __sessionFileLockTest = {
     acquire(sessionPath, timeoutMs) {
         return acquireSessionFileLock(sessionPath, timeoutMs);
     },
-    release(handle) {
-        releaseSessionFileLock(handle);
+    release(handle, deadline) {
+        releaseSessionEntry(handle.lockPath, handle.token, deadline);
+    },
+    /** Rename over an existing file with the busy retry, for busy-class tests. */
+    renameReplacing(from, to) {
+        renameReplacing(from, to);
+    },
+    /** The busy predicate with the Windows state forced on or off. */
+    busyError(code, windowsBusy) {
+        return isWindowsBusyError(Object.assign(new Error(code), { code }), windowsBusy);
     },
     /** Recover a stale marker using its current snapshot, for gate tests. */
     recoverStaleBreak(breakPath) {
@@ -1672,17 +1739,16 @@ const RENAME_REPLACE_WAIT_MS = 500;
  */
 function renameReplacing(from, to) {
     const deadline = sessionLockNow() + RENAME_REPLACE_WAIT_MS;
-    for (let attempt = 0;; attempt++) {
+    let attempt = 0;
+    while (true) {
         try {
+            sessionLockTestHooks.beforeRenameReplace?.({ from, to });
             renameSync(from, to);
             return;
         }
         catch (err) {
-            const busy = lockEntryIsBusy(err) ||
-                (process.platform === 'win32' && errnoCode(err) === 'EBUSY');
-            if (!busy || sessionLockNow() >= deadline)
+            if (!lockEntryIsBusy(err) || !waitOutBusy(deadline, attempt++))
                 throw err;
-            sleepLockBackoff(deadline, attempt);
         }
     }
 }
@@ -1729,7 +1795,9 @@ const SESSION_SCOPED_TOOLS = [
 ];
 /**
  * The NeuroStrata tools that carry the harness session id: every task-scoped
- * call plus the graph-first lookups that credit the caller's task. The id is
+ * call (actions change task status too; scenarios take it for compatibility)
+ * plus the graph-first
+ * lookups that credit the caller's task. The id is
  * the host's own, never a caller-supplied label (#517, #433 point 2).
  */
 const SESSION_STAMPED_TOOLS = [
@@ -1745,7 +1813,9 @@ const SESSION_STAMPED_TOOLS = [
     'neurostrata_sparql_query',
     'neurostrata_retrieve_context',
     'neurostrata_get_memory',
-    'neurostrata_get_neighborhood'
+    'neurostrata_get_neighborhood',
+    'neurostrata_action',
+    'neurostrata_scenario'
 ];
 /**
  * The bare `neurostrata_<tool>` name of a NeuroStrata MCP tool, however a
@@ -1836,8 +1906,11 @@ export function stampHarnessSessionId(toolName, args, hostSessionId, hostAgentId
 const sessionParents = new Map();
 /** Records that `child` is a subagent session of `parent`. */
 export function recordSessionParent(child, parent) {
-    if (child && parent && child !== parent)
-        sessionParents.set(child, parent);
+    if (!child || !parent || child === parent)
+        return;
+    sessionParents.set(child, parent);
+    resolvedSessionRoots.delete(child);
+    unresolvedSessionLookups.delete(child);
 }
 /**
  * The map is also kept in the folder's `active_session.json`: OpenCode
@@ -1869,6 +1942,146 @@ export function loadSessionParents(folder) {
                 recordSessionParent(child, parent);
         return undefined;
     });
+}
+/**
+ * The host context's session lookup, when the harness offers one. OpenCode V2
+ * exposes `ctx.session.get({ sessionID })`, which answers a child's
+ * `parentID` even when its `session.created` event was missed (a plugin
+ * reload, or a child that started before the stream subscribed).
+ */
+function hostSessionGet() {
+    const get = pluginCtx?.session?.get;
+    if (typeof get !== 'function')
+        return null;
+    return (sessionID) => get.call(pluginCtx.session, { sessionID });
+}
+/**
+ * What a host lookup answered: sessions confirmed as roots, sessions it could
+ * not answer for, and folders whose persisted parent map was already read.
+ * All bounded; `session.created` drops a session's entry so a later lookup
+ * can answer again. A session in neither cache is not a root yet.
+ */
+const resolvedSessionRoots = new Set();
+const unresolvedSessionLookups = new Set();
+const sessionParentFolders = new Set();
+/** Sessions the event stream reported deleted: their late calls are stale. */
+const endedSessions = new Set();
+const SESSION_PARENT_CACHE_MAX = 512;
+const SESSION_PARENT_MAX_DEPTH = 8;
+function boundSessionParentCache(cache) {
+    while (cache.size > SESSION_PARENT_CACHE_MAX) {
+        const oldest = cache.values().next().value;
+        if (oldest === undefined)
+            break;
+        cache.delete(oldest);
+    }
+}
+function ensureSessionParentsLoaded(folder) {
+    if (sessionParentFolders.has(folder))
+        return;
+    sessionParentFolders.add(folder);
+    boundSessionParentCache(sessionParentFolders);
+    loadSessionParents(folder);
+}
+/**
+ * Learn `sessionId`'s ancestors from the host when the event stream has not
+ * recorded them. Fail-soft: a failed lookup marks the session unresolved, and
+ * the working-set writers treat that as not a root, so a stale child can
+ * never replace its parent's record on a guess. Nested children resolve too,
+ * bounded and cycle-safe. A harness without a session lookup keeps the old
+ * behavior: an unknown session is a root.
+ */
+export async function resolveSessionParent(sessionId, folder) {
+    if (!sessionId)
+        return;
+    if (sessionParents.has(sessionId))
+        return;
+    if (resolvedSessionRoots.has(sessionId) ||
+        unresolvedSessionLookups.has(sessionId))
+        return;
+    const root = folder ?? effectiveProjectRoot(config);
+    ensureSessionParentsLoaded(root);
+    if (sessionParents.has(sessionId))
+        return;
+    const get = hostSessionGet();
+    if (get === null)
+        return;
+    let info;
+    try {
+        info = await get(sessionId);
+    }
+    catch {
+        unresolvedSessionLookups.add(sessionId);
+        boundSessionParentCache(unresolvedSessionLookups);
+        return;
+    }
+    const parent = asString(asRecord(info).parentID);
+    if (!parent || parent === sessionId) {
+        resolvedSessionRoots.add(sessionId);
+        boundSessionParentCache(resolvedSessionRoots);
+        return;
+    }
+    recordSessionParent(sessionId, parent);
+    keepSessionParent(root, sessionId, parent);
+    const seen = new Set([sessionId, parent]);
+    let current = parent;
+    for (let depth = 1; depth < SESSION_PARENT_MAX_DEPTH; depth++) {
+        if (sessionParents.has(current) || resolvedSessionRoots.has(current))
+            return;
+        let ancestorInfo;
+        try {
+            ancestorInfo = await get(current);
+        }
+        catch {
+            return;
+        }
+        const ancestor = asString(asRecord(ancestorInfo).parentID);
+        if (!ancestor || ancestor === current) {
+            resolvedSessionRoots.add(current);
+            boundSessionParentCache(resolvedSessionRoots);
+            return;
+        }
+        if (seen.has(ancestor))
+            return;
+        seen.add(ancestor);
+        recordSessionParent(current, ancestor);
+        keepSessionParent(root, current, ancestor);
+        current = ancestor;
+    }
+}
+/**
+ * Synchronous gate in front of [resolveSessionParent]: it loads the folder's
+ * persisted parent map (cheap when already read) and answers whether a host
+ * lookup could still teach anything. Awaiting the resolver when it cannot
+ * would add a pointless tick to hook paths that must keep their timing.
+ */
+function sessionParentLookupNeeded(sessionId, folder) {
+    if (!sessionId)
+        return false;
+    ensureSessionParentsLoaded(folder);
+    if (sessionParents.has(sessionId))
+        return false;
+    if (resolvedSessionRoots.has(sessionId) ||
+        unresolvedSessionLookups.has(sessionId))
+        return false;
+    return hostSessionGet() !== null;
+}
+/**
+ * Whether this session may take the folder's single root working-set slot.
+ * A known child never may. With a host lookup, only a session the host
+ * confirmed as a root may; a failed lookup is not a root. Without one
+ * (CLI hooks, other harnesses) an unknown session is a root, as before.
+ */
+function sessionOwnsRootSlot(sessionId) {
+    if (rootSessionOf(sessionId) !== sessionId)
+        return false;
+    if (hostSessionGet() === null)
+        return true;
+    return resolvedSessionRoots.has(sessionId) && !sessionParents.has(sessionId);
+}
+/** Child sessions keep their own working-set slot, never the root's. */
+function wsUsesOwnWorkingSetSlot(sessionId) {
+    return !sessionOwnsRootSlot(sessionId);
 }
 /** The top-level session of `id`: itself unless it is a known subagent's. */
 export function rootSessionOf(id) {
@@ -2427,12 +2640,13 @@ export class NeuroStrataMCPClient {
         const pending = readPendingSessionEvents(projectRoot, now);
         this.pendingRoot = null;
         // Only reports queued under this client's authority go out with its
-        // token (P2-11); a planted entry stays on disk until it expires and is
-        // never delivered by a mismatched flusher. Entries queued before the
-        // binding existed carry no auth and are accepted as legacy.
+        // token (P2-11): a planted or missing-auth entry is never delivered by a
+        // tokened client. Legacy no-auth entries are accepted only for no-token
+        // clients (cannot bypass a real token binding).
         const binding = sessionEventAuthBinding(this.endpoint, this.token);
         for (const e of pending) {
-            if (e.auth && e.auth !== binding)
+            const legacyNoToken = !this.token && !e.auth;
+            if (!legacyNoToken && e.auth !== binding)
                 continue;
             const result = await this.postSessionEvent(pendingBody(e), deadline);
             if (!result.ok && sessionEventRetriable(result.status)) {
@@ -2800,6 +3014,12 @@ export const WORKING_SET_MAX_TOOL_DIGESTS = 128;
 export const WORKING_SET_MAX_EVENT_IDS = 128;
 export const WORKING_SET_MAX_INJECTION_KEYS = 128;
 export const WORKING_SET_MAX_ACTIVE_SESSION_BYTES = 1048576;
+/** Child sessions (OpenCode subagents) kept in their own slot of the shared
+ *  file; the oldest entry is dropped first. */
+export const WORKING_SET_MAX_CHILD_SESSIONS = 64;
+/** The child slots' share of the session file, so they cannot push it past
+ *  WORKING_SET_MAX_ACTIVE_SESSION_BYTES and wedge every later read. */
+const WORKING_SET_MAX_CHILD_BYTES = 512 * 1024;
 /** @deprecated Whole read results are never shortened; retained for compatibility. */
 export const TOOL_GC_INLINE_THRESHOLD_BYTES = 3072;
 /** @deprecated Whole read results are never shortened; retained for compatibility. */
@@ -3000,13 +3220,23 @@ function wsCanonicalProjectRoot(projectRoot) {
     }
 }
 /**
- * The working set's project id: SHA-256 of the real root written with `/`,
- * trailing slashes removed (a drive root `C:\` hashes as `C:`).
+ * The working set's project id: SHA-256 of the real root written with `/`
+ * and trailing slashes removed -- except a lone `/`, which is already the
+ * whole root (a drive root `C:\` hashes as `C:`).
  */
-export function wsProjectId(projectRoot) {
+function wsProjectId(projectRoot) {
     const canonical = wsCanonicalProjectRoot(projectRoot);
     return canonical === null ? null : wsSha(canonical);
 }
+/** Internal seams for the working-set tests in `test.mjs`. */
+export const __workingSetTest = {
+    projectId(projectRoot) {
+        return wsProjectId(projectRoot);
+    },
+    truncateEscapedToken(text, maxBytes) {
+        return wsTruncateEscapedToken(text, maxBytes);
+    }
+};
 function wsScope(value) {
     const rec = wsRecord(value);
     if (!rec)
@@ -3018,6 +3248,8 @@ function wsScope(value) {
         value.projectId !== projectId)
         return null;
     if (!wsText(value.namespace, 128) || !wsText(value.sessionId, 256))
+        return null;
+    if (!value.sessionId.trim())
         return null;
     if (!wsU32(value.epoch))
         return null;
@@ -3067,6 +3299,30 @@ function wsFallbackScope(value) {
             : '__no_session__',
         epoch: wsU32(value.epoch) ? value.epoch : 0
     };
+}
+const CHILD_WORKING_SETS_KEY = 'child_working_sets';
+/** The child map of a session file, as a plain object (never an array). */
+function wsChildWorkingSets(parent) {
+    return wsRecord(parent[CHILD_WORKING_SETS_KEY]) ?? {};
+}
+function wsChildWorkingSetRaw(parent, sessionId) {
+    const map = wsRecord(parent[CHILD_WORKING_SETS_KEY]);
+    return map !== null && Object.hasOwn(map, sessionId)
+        ? map[sessionId]
+        : undefined;
+}
+/** Store a child's state newest-last, dropping the oldest entries beyond the
+ *  count and byte budgets. */
+function wsSetChildWorkingSet(parent, sessionId, state) {
+    const map = { ...wsChildWorkingSets(parent) };
+    delete map[sessionId];
+    map[sessionId] = state;
+    const keys = Object.keys(map);
+    while (keys.length > WORKING_SET_MAX_CHILD_SESSIONS ||
+        (keys.length > 1 &&
+            Buffer.byteLength(JSON.stringify(map)) > WORKING_SET_MAX_CHILD_BYTES))
+        delete map[keys.shift()];
+    parent[CHILD_WORKING_SETS_KEY] = map;
 }
 function wsNodeTier(node, collection) {
     if (collection === 'roots')
@@ -3475,14 +3731,35 @@ function wsInspectWorkingSet(raw, active) {
         : { state: adopted, refusal: null };
 }
 /**
- * Writer policy: only a state that is this session's at this epoch may be
- * mutated. Anything else is named in a warning and left byte-identical, so an
- * older caller can never downgrade a newer working set or claim a foreign one.
+ * Writer policy: a writer may change this session's state at this epoch. A
+ * state of another session in the same project and namespace is replaced with
+ * a blank one of this session: the root slot has one record and nothing clears
+ * it when a session ends, so keeping that state would leave every later
+ * session without its own. A child session (an OpenCode subagent) never
+ * replaces one, nor does a session the host could not confirm as a root or one
+ * the event stream already saw end: their late calls must not overwrite a
+ * newer record. Anything else is named in a warning and left byte-identical,
+ * so an older caller can never downgrade a newer working set or claim another
+ * project's.
  */
 function wsWritableWorkingSet(sessionPath, active, raw) {
+    const owner = wsRecord(raw);
+    if (owner !== null &&
+        owner.session_id !== active.sessionId &&
+        wsSameWorkingSetIdentity({ ...owner, session_id: active.sessionId }, active)) {
+        if (!wsText(owner.session_id, 256) || !owner.session_id.trim()) {
+            warnSessionFile(`working-set-unreadable:${sessionPath}`, `${sessionPath} holds a working set with no verifiable owner or epoch; leaving it untouched`);
+            return null;
+        }
+        if (endedSessions.has(active.sessionId))
+            return null;
+        if (!sessionOwnsRootSlot(active.sessionId))
+            return null;
+        return wsBlankState(active);
+    }
     const held = wsInspectWorkingSet(raw, active);
     if (held.refusal === 'foreign') {
-        warnSessionFile(`working-set:${sessionPath}`, `${sessionPath} holds a working set for another project, namespace or session; leaving it untouched`);
+        warnSessionFile(`working-set:${sessionPath}`, `${sessionPath} holds a working set for another project or namespace; leaving it untouched`);
         return null;
     }
     if (held.refusal === 'unreadable') {
@@ -3495,6 +3772,52 @@ function wsWritableWorkingSet(sessionPath, active, raw) {
         return null;
     }
     return held.state;
+}
+/**
+ * Writer policy for a child session's own slot. It never touches the root
+ * record, but a slot that names another project/session or a newer epoch is
+ * still refused untouched, exactly like the root's.
+ */
+function wsWritableChildWorkingSet(sessionPath, active, raw) {
+    if (raw === undefined)
+        return wsBlankState(active);
+    const held = wsInspectWorkingSet(raw, active);
+    if (held.refusal === 'foreign') {
+        warnSessionFile(`working-set-child:${sessionPath}`, `${sessionPath} holds a child working set for another project or namespace; leaving it untouched`);
+        return null;
+    }
+    if (held.refusal === 'unreadable') {
+        warnSessionFile(`working-set-child-unreadable:${sessionPath}`, `${sessionPath} holds a child working set with no verifiable owner or epoch; leaving it untouched`);
+        return null;
+    }
+    if (held.refusal === 'newer' ||
+        (held.state !== null && held.state.epoch > active.epoch)) {
+        warnSessionFile(`working-set-child-newer:${sessionPath}`, `${sessionPath} holds a child working set from a newer epoch; leaving it untouched`);
+        return null;
+    }
+    return held.state;
+}
+/** Refuse a write whose scope an earlier compaction already superseded. */
+function wsRefusesStaleScope(sessionPath, scope) {
+    const current = currentSessionEpoch(scope.sessionId);
+    if (scope.epoch >= current)
+        return false;
+    warnSessionFile(`working-set-stale:${sessionPath}`, `${sessionPath}: refusing a working set write from an earlier epoch (${scope.epoch} < ${current}); the session compacted since`);
+    return true;
+}
+/** Whether the file already holds this session's own working set, as opposed
+ *  to no record or one another session left behind. A context cycle folds old
+ *  messages only when it is continuing its own frame, never when it just took
+ *  the shared slot over. */
+function wsHasOwnPersistedState(scope) {
+    const loaded = wsReadParent(scope);
+    if (loaded.status !== 'valid' || !loaded.parent)
+        return false;
+    const raw = wsUsesOwnWorkingSetSlot(scope.sessionId)
+        ? wsChildWorkingSetRaw(loaded.parent, scope.sessionId)
+        : loaded.parent.working_set;
+    const owner = wsRecord(raw);
+    return owner !== null && owner.session_id === scope.sessionId;
 }
 function wsReadBounded(path) {
     let fd = null;
@@ -3634,12 +3957,19 @@ export async function loadWorkingSet(scopeInput) {
     const active = wsScope(scopeInput);
     if (active === null)
         return wsBlankState(wsFallbackScope(scopeInput));
+    if (sessionParentLookupNeeded(active.sessionId, active.projectRoot))
+        await resolveSessionParent(active.sessionId, active.projectRoot);
     const clean = wsBlankState(active);
     const loaded = wsReadParent(active);
-    if (loaded.status !== 'valid' ||
-        !Object.hasOwn(loaded.parent, 'working_set'))
+    if (loaded.status !== 'valid' || !loaded.parent)
         return clean;
-    const raw = loaded.parent.working_set;
+    const raw = wsUsesOwnWorkingSetSlot(active.sessionId)
+        ? wsChildWorkingSetRaw(loaded.parent, active.sessionId)
+        : Object.hasOwn(loaded.parent, 'working_set')
+            ? loaded.parent.working_set
+            : undefined;
+    if (raw === undefined)
+        return clean;
     const inspected = wsInspectWorkingSet(raw, active);
     if (inspected.refusal === 'newer') {
         // A newer-epoch working set that this build cannot adopt is refused:
@@ -3664,6 +3994,8 @@ export async function persistWorkingSet(scopeInput, stateInput) {
     // `~/.NeuroStrata` belongs to SynapticMesh, not to a project.
     if (isHomeWithoutGit(scope.projectRoot))
         return;
+    if (sessionParentLookupNeeded(scope.sessionId, scope.projectRoot))
+        await resolveSessionParent(scope.sessionId, scope.projectRoot);
     const state = wsValidateState(stateInput, scope);
     if (state === null)
         return;
@@ -3672,14 +4004,27 @@ export async function persistWorkingSet(scopeInput, stateInput) {
     // each other's fields. The parent read is bounded and symlink-refusing: a
     // file over the cap stays untouched rather than being buffered or replaced.
     const sessionPath = join(scope.projectRoot, '.NeuroStrata', 'active_session.json');
+    if (wsRefusesStaleScope(sessionPath, scope))
+        return;
+    const childSlot = wsUsesOwnWorkingSetSlot(scope.sessionId);
     mutateSessionFileLocked(scope.projectRoot, sessionPath, (current) => {
         const parent = current ?? {};
+        if (childSlot) {
+            const held = wsWritableChildWorkingSet(sessionPath, scope, wsChildWorkingSetRaw(parent, scope.sessionId));
+            if (held === null)
+                return undefined;
+            wsSetChildWorkingSet(parent, scope.sessionId, {
+                ...state,
+                tool_output_stubs: held.tool_output_stubs,
+                tool_output_digests: held.tool_output_digests
+            });
+            return parent;
+        }
         if (!Object.hasOwn(parent, 'working_set')) {
             parent.working_set = state;
             return parent;
         }
-        // A foreign, unverifiable or newer-epoch working set is not this
-        // caller's to replace: the writer warns and keeps its bytes.
+        // wsWritableWorkingSet says which working sets this caller may replace.
         const held = wsWritableWorkingSet(sessionPath, scope, parent.working_set);
         if (held === null)
             return undefined;
@@ -4364,15 +4709,25 @@ export async function recordReadOutput(scopeInput, rawText, toolName, filePath, 
     if (output === null)
         return;
     const sessionPath = join(scope.projectRoot, '.NeuroStrata', 'active_session.json');
+    if (sessionParentLookupNeeded(scope.sessionId, scope.projectRoot))
+        await resolveSessionParent(scope.sessionId, scope.projectRoot);
+    if (wsRefusesStaleScope(sessionPath, scope))
+        return;
+    const childSlot = wsUsesOwnWorkingSetSlot(scope.sessionId);
     mutateSessionFileLocked(scope.projectRoot, sessionPath, (current) => {
         const parent = current ?? {};
-        const held = Object.hasOwn(parent, 'working_set')
-            ? wsWritableWorkingSet(sessionPath, scope, parent.working_set)
-            : wsBlankState(scope);
-        if (held === null) {
-            warnSessionFile(`working-set-sweep:${sessionPath}`, `${sessionPath}: the read record was not persisted because the working set refused update`);
-            return undefined;
+        let held;
+        if (childSlot) {
+            held = wsWritableChildWorkingSet(sessionPath, scope, wsChildWorkingSetRaw(parent, scope.sessionId));
         }
+        else {
+            held = Object.hasOwn(parent, 'working_set')
+                ? wsWritableWorkingSet(sessionPath, scope, parent.working_set)
+                : wsBlankState(scope);
+        }
+        // wsWritableWorkingSet already warned, where there is a reason to.
+        if (held === null)
+            return undefined;
         wsRecordToolOutput(held, scope, output);
         const next = wsValidateState(sweepWorkingSet(held), scope);
         if (next === null) {
@@ -4382,7 +4737,10 @@ export async function recordReadOutput(scopeInput, rawText, toolName, filePath, 
             warnSessionFile(`working-set-sweep:${sessionPath}`, `${sessionPath}: the read record was not persisted because the swept working set failed validation`);
             return undefined;
         }
-        parent.working_set = next;
+        if (childSlot)
+            wsSetChildWorkingSet(parent, scope.sessionId, next);
+        else
+            parent.working_set = next;
         return parent;
     }, WORKING_SET_MAX_ACTIVE_SESSION_BYTES);
 }
@@ -4482,10 +4840,14 @@ function wsGoldenProjection(node, summary) {
 /** Truncate escaped text without cutting a `%XX` escape or a UTF-8 char. */
 function wsTruncateEscapedToken(text, maxBytes) {
     let out = wsTruncateUtf8(text, maxBytes);
-    const lastPercent = out.lastIndexOf('%');
-    if (lastPercent !== -1 && out.length - lastPercent < 3)
+    // Trimming a partial `%XX` can expose another one ("%%2" -> "%"), so
+    // repeat until the tail is not a partial escape (F0228).
+    while (true) {
+        const lastPercent = out.lastIndexOf('%');
+        if (lastPercent === -1 || out.length - lastPercent >= 3)
+            return out;
         out = out.slice(0, lastPercent);
-    return out;
+    }
 }
 /** The handoff note the session file carries, as the first context line. */
 function wsHandoffLine(activeSession, maxBytes = WORKING_SET_SUMMARY_MAX_BYTES) {
@@ -4632,7 +4994,6 @@ export function renderWorkingSetFrame(state, activeSession, options) {
                 .join('\n'));
             const manifest = `[NeuroStrata Golden Rule Manifest] count=${golden.length} | ids_sha256=${idsHash} | expand:neurostrata_get_snapshot\n`;
             goldenLines.push(manifest);
-            goldenMarkLines.push(manifest);
             // Rules the frame could not hold still arrive: each call renders the
             // window after the last one. rule_window_seq advances once per tool
             // cycle in runWorkingSetToolCycle (tool cycles are not turns, so
@@ -4643,6 +5004,15 @@ export function renderWorkingSetFrame(state, activeSession, options) {
             const start = golden.length > 0
                 ? (state.turn_seq + (state.rule_window_seq ?? 0)) % golden.length
                 : 0;
+            // Mark ALL rules (not only the shown window) so an out-of-window edit
+            // changes the fingerprint and the frame is re-sent (F0459), and include
+            // the window start so rotation still advances one window per tool cycle
+            // (F0461) instead of latching the first window as sent forever.
+            goldenMarkLines.push(manifest);
+            goldenMarkLines.push(`[window] start=${start} count=${golden.length}\n`);
+            for (const node of golden) {
+                goldenMarkLines.push(wsGoldenProjection(node, node.summary));
+            }
             const rotated = [...golden.slice(start), ...golden.slice(0, start)];
             let deferredUsed = 0;
             for (const node of rotated) {
@@ -4654,13 +5024,21 @@ export function renderWorkingSetFrame(state, activeSession, options) {
                     summaryBudget = Math.floor(summaryBudget / 2);
                     line = wsGoldenProjection(node, wsTruncateUtf8(node.summary, summaryBudget));
                 }
-                if (deferredUsed + Buffer.byteLength(line) > availableBytes)
+                if (deferredUsed + Buffer.byteLength(line) > availableBytes) {
+                    // F0461: guarantee progress — always place at least one rule per
+                    // window, even if it must be shrunk to the remaining bytes. Cut on
+                    // an escape boundary so a truncated line never exposes a partial
+                    // `%XX` token (F0227).
+                    if (deferredUsed === 0 && availableBytes > 0) {
+                        line = wsTruncateEscapedToken(line, availableBytes);
+                        if (Buffer.byteLength(line) > 0) {
+                            goldenLines.push(line);
+                            deferredUsed += Buffer.byteLength(line);
+                        }
+                    }
                     continue;
+                }
                 goldenLines.push(line);
-                // The full projection of a shown rule: a tail edit changes the mark
-                // even when the rendered window is byte-identical, and the rotating
-                // window still changes it because the shown set changes.
-                goldenMarkLines.push(wsGoldenProjection(node, node.summary));
                 deferredUsed += Buffer.byteLength(line);
             }
         }
@@ -5384,7 +5762,7 @@ export async function runWorkingSetTurnBoundary(scopeInput, eventId, turnId, pre
     const advanced = await advanceWorkingSetTurn(state, scope.namespace, scope.sessionId, scope.projectRoot, [], wsExpansion);
     advanced.active_turn_id = newTurn ? turnId : advanced.active_turn_id;
     const final = wsFinalize(advanced, scope, parent);
-    const changed = final.fingerprint !== before.frame_fingerprint ||
+    const changedBeforePreserve = final.fingerprint !== before.frame_fingerprint ||
         final.state.turn_seq !== before.turn_seq;
     if (!preserveFingerprints) {
         if (before.last_injected_fingerprint !== wsEmptyFingerprint() &&
@@ -5404,13 +5782,24 @@ export async function runWorkingSetTurnBoundary(scopeInput, eventId, turnId, pre
         frame: final.frame,
         fingerprint: final.fingerprint,
         goldenFingerprint: final.goldenFingerprint,
-        changed
+        // A preserved boundary marks nothing sent: the next call re-delivers the
+        // frame, so a pre-preserve difference must not be reported as delivered
+        // (F0472). Without the flag the ordinary comparison stands.
+        changed: preserveFingerprints ? false : changedBeforePreserve
     };
 }
 async function runWorkingSetContextCycleInternal(scopeInput, markInjected) {
     const scope = wsScope(scopeInput);
     if (!scope)
-        return { frame: '', fingerprint: wsEmptyFingerprint(), changed: false };
+        return {
+            frame: '',
+            fingerprint: wsEmptyFingerprint(),
+            changed: false,
+            hadOwnState: false
+        };
+    // Read before loading: the load may adopt an older epoch of this same
+    // session, but a record another session left is never folded.
+    const hadOwnState = wsHasOwnPersistedState(scope);
     const state = await loadWorkingSet(scope);
     const parent = wsActiveParent(scope);
     const final = wsFinalize(state, scope, parent);
@@ -5423,7 +5812,8 @@ async function runWorkingSetContextCycleInternal(scopeInput, markInjected) {
             frame: final.frame,
             fingerprint: final.fingerprint,
             goldenFingerprint: final.goldenFingerprint,
-            changed: false
+            changed: false,
+            hadOwnState
         };
     if (markInjected)
         final.state.last_injected_fingerprint = final.fingerprint;
@@ -5432,7 +5822,8 @@ async function runWorkingSetContextCycleInternal(scopeInput, markInjected) {
         frame: final.frame,
         fingerprint: final.fingerprint,
         goldenFingerprint: final.goldenFingerprint,
-        changed: true
+        changed: true,
+        hadOwnState
     };
 }
 /** Render current state without advancing turns or marking touches. */
@@ -5779,13 +6170,25 @@ export async function persistInjectionMarks(scope, golden, last, fallback) {
     let validated = false;
     let refused = false;
     const sessionPath = join(active.projectRoot, '.NeuroStrata', 'active_session.json');
+    if (sessionParentLookupNeeded(active.sessionId, active.projectRoot))
+        await resolveSessionParent(active.sessionId, active.projectRoot);
+    if (wsRefusesStaleScope(sessionPath, active))
+        return;
+    const childSlot = wsUsesOwnWorkingSetSlot(active.sessionId);
     const persisted = mutateSessionFileLocked(active.projectRoot, sessionPath, (current) => {
         ran = true;
         const parent = current ?? {};
         let base;
         let baseScope = active;
-        if (Object.hasOwn(parent, 'working_set')) {
-            const held = wsWritableWorkingSet(sessionPath, active, parent.working_set);
+        const raw = childSlot
+            ? wsChildWorkingSetRaw(parent, active.sessionId)
+            : Object.hasOwn(parent, 'working_set')
+                ? parent.working_set
+                : undefined;
+        if (raw !== undefined) {
+            const held = childSlot
+                ? wsWritableChildWorkingSet(sessionPath, active, raw)
+                : wsWritableWorkingSet(sessionPath, active, raw);
             if (held === null) {
                 refused = true;
                 return undefined;
@@ -5814,7 +6217,10 @@ export async function persistInjectionMarks(scope, golden, last, fallback) {
         if (next === null)
             return parent;
         validated = true;
-        parent.working_set = next;
+        if (childSlot)
+            wsSetChildWorkingSet(parent, active.sessionId, next);
+        else
+            parent.working_set = next;
         return parent;
     }, WORKING_SET_MAX_ACTIVE_SESSION_BYTES);
     if (!ran)
@@ -6337,14 +6743,37 @@ const settledPending = new Map();
  */
 const failedGiveBacks = new Map();
 const FAILED_GIVE_BACKS_MAX = 64;
+function boundedSessionKey(session) {
+    // Bounded deterministic key (F0377/V15): never embed raw session strings.
+    // SHA-256 of the tuple, truncated to 64 bits: collisions are far below the
+    // number of live sessions, and the map key stays short.
+    const raw = JSON.stringify([
+        session.session_id ?? null,
+        session.agent_id ?? null
+    ]);
+    return createHash('sha256').update(raw, 'utf8').digest('hex').slice(0, 16);
+}
 function giveBackKey(namespace, session) {
-    return `${namespace}\u0000${JSON.stringify(session)}`;
+    return `${namespace}\u0000${boundedSessionKey(session)}`;
 }
 /** Adds `requests` to `map`'s list for `key`, once each, newest kept. */
 function appendBounded(map, key, requests) {
+    // Merge and dedupe before the cap: a retried request keeps its newest
+    // position instead of appearing twice. The cap drops the oldest requests;
+    // that is safe because the daemon's own settle window releases an
+    // unsettled pending request's keys anyway (SETTLE_AFTER), so a lost
+    // give-back cannot keep a rule marked as sent forever.
     const kept = [...(map.get(key) ?? []), ...requests];
     map.set(key, [...new Set(kept)].slice(-FAILED_GIVE_BACKS_MAX));
 }
+/** Test handle for the bounded give-back bookkeeping (F0377/F0382). */
+export const __giveBackTest = {
+    sessionKey: boundedSessionKey,
+    giveBackKey,
+    appendBounded,
+    failed: () => failedGiveBacks,
+    max: FAILED_GIVE_BACKS_MAX
+};
 /** Gives `requests` back; on failure they are kept for the next call. */
 async function giveBackRequests(namespace, session, requests) {
     if (!mcpClient || requests.length === 0 || !session.session_id)
@@ -6380,10 +6809,28 @@ async function settleRequests(namespace, session, requests) {
     }
 }
 /**
- * `namespace:path` of files the OpenCode before-handler looked up for a call
- * it let run; its after-handler skips their lookup.
+ * Files the before-handler looked up for a call it let run, by
+ * `namespace\0absolute path`, with the time it was recorded. The
+ * after-handler consumes an entry once within [`TOUCH_PAIR_TTL_MS`].
+ *
+ * The pair belongs to one tool call, and hosts report the session on only
+ * one side (the before event often has none while the after event names
+ * one), so a session- or memory-keyed entry could never match. Memory-level
+ * dedup is the daemon's delivery-key ledger; this only avoids repeating the
+ * lookup, and the TTL keeps a stale entry from suppressing a later call.
  */
-const beforeHandledTouches = new Set();
+const beforeHandledTouches = new Map();
+/** How long a before-handler record may suppress one after-handler lookup. */
+const TOUCH_PAIR_TTL_MS = 60_000;
+/** Key of one file-touch lookup pair (F0372). */
+function beforeHandledKey(namespace, path) {
+    return `${namespace}\u0000${path}`;
+}
+/** Test handle for the file-touch pair bookkeeping. */
+export const __fileTouchDedupTest = {
+    key: beforeHandledKey,
+    ttlMs: TOUCH_PAIR_TTL_MS
+};
 export function parseFileMemoryHits(text) {
     const start = text.indexOf('{');
     const end = text.lastIndexOf('}');
@@ -6719,10 +7166,16 @@ export async function prefetchMemoriesForFiles(namespace, filePaths, opts) {
         // nothing found.
         const notLookedUp = asString(entry.not_looked_up);
         const error = asString(entry.error);
+        // Bounded (F0380/V19): plugin-appended error lines count against the
+        // same reply budget as rows, so a failing path cannot bloat the context.
+        const appendBoundedSnippet = (line) => {
+            const max = 240;
+            snippets.push(line.length > max ? line.slice(0, max) + '...' : line);
+        };
         if (notLookedUp)
-            snippets.push(`[NeuroStrata] Not looked up for ${path}: ${notLookedUp}. Call neurostrata_memories_for_file for it.`);
+            appendBoundedSnippet(`[NeuroStrata] Not looked up for ${path}: ${notLookedUp}. Call neurostrata_memories_for_file for it.`);
         else if (error)
-            snippets.push(`[NeuroStrata] Governing-memory lookup failed for ${path}: ${error.slice(0, 200)}. Call neurostrata_memories_for_file for it.`);
+            appendBoundedSnippet(`[NeuroStrata] Governing-memory lookup failed for ${path}: ${error.slice(0, 200)}. Call neurostrata_memories_for_file for it.`);
         out.push({
             path,
             request: requestId,
@@ -6927,9 +7380,12 @@ function buildSubagentContextHeaderInternal(namespace, taskId, extraContext, opt
         lookupRule =
             '- Mandatory Graph-First Lookup Rule: Before editing any file, check whether its path and governing memory IDs (`mem-...`) are already listed in the auto-injected context block in your prompt. For any file you touch that is NOT listed in that block, call `neurostrata_memories_for_file` first (or `neurostrata_search_memory` / `neurostrata_related`).\n';
     }
-    const contextMissing = taskId && options?.taskLookupFailed
-        ? `- (Task context could not be loaded${readOnly ? '' : ': call neurostrata_get_snapshot and neurostrata_search_memory'})\n`
-        : '';
+    // The Golden Rules come with a task's context, so without a task there are none.
+    const contextMissing = !taskId
+        ? `- (Golden Rules not included${readOnly ? '' : ': call neurostrata_get_snapshot'})\n`
+        : options?.taskLookupFailed
+            ? `- (Task context could not be loaded${readOnly ? '' : ': call neurostrata_get_snapshot and neurostrata_search_memory'})\n`
+            : '';
     return (`${SUBAGENT_CONTEXT_MARKER} (AUTO-INJECTED BY NEUROSTRATA PLUGIN)\n` +
         `- Namespace: \`${markdownCodeSpanValue(namespace)}\` | Active Task ID: \`${markdownCodeSpanValue(taskLabel)}\`\n` +
         contextMissing +
@@ -7061,33 +7517,52 @@ function taskRank(rec, preferredTaskId, sessionId, projectRoot) {
     return sameWorktree ? 2 : 1;
 }
 /**
- * Resolve the active task from the daemon (fail-soft). Caches activeTaskId,
- * activeSessionId and cachedTaskInjection.
+ * Resolve the active task from the daemon (fail-soft for task identity).
+ * Caches activeTaskId, activeSessionId and cachedTaskInjection. The
+ * promptInjectionState tells a caller that asked for the block whether it is
+ * safe to launch a subagent.
  */
 export async function resolveActiveTaskFromDaemon(namespace, preferredTaskId, 
 // false: the caller needs the active task id only. The daemon builds each
 // row's prompt block with a search per in-progress task, which outlasts the
 // request limit when many tasks are in progress; the pre-edit guard does not
 // read the block. Nothing is cached then, so a later subagent call asks again.
-withPromptInjection = true) {
+// Required, not defaulted: every caller states whether it wants the block,
+// so the type checker, not a textual count, enumerates them.
+withPromptInjection) {
+    // Only an explicit false is the lean listing. A caller that omits the flag
+    // at runtime (a dynamic or un-upgraded call site TypeScript cannot see)
+    // keeps the old default: the block is required, so a daemon that cannot
+    // supply it fails the launch closed.
+    const requiresBlock = withPromptInjection !== false;
     if (!mcpClient) {
         return {
             taskId: activeTaskId,
             sessionId: activeSessionId,
-            promptInjection: null
+            promptInjection: null,
+            promptInjectionState: requiresBlock ? 'unavailable' : 'not_requested'
         };
     }
     const cacheInjection = (id, block) => {
-        if (withPromptInjection)
+        if (requiresBlock)
             cachedTaskInjection.set(id, block);
     };
     try {
         const text = await mcpClient.callTool('neurostrata_task_list', {
             namespace,
             status: 'in_progress',
-            ...(withPromptInjection ? {} : { include_prompt_injection: false })
+            // The daemon builds the block only when asked.
+            include_prompt_injection: requiresBlock
         });
-        const tasks = taskListRows(text) ?? [];
+        const tasks = taskListRows(text);
+        if (tasks === null) {
+            return {
+                taskId: activeTaskId,
+                sessionId: activeSessionId,
+                promptInjection: null,
+                promptInjectionState: requiresBlock ? 'malformed' : 'not_requested'
+            };
+        }
         const projectRoot = effectiveProjectRoot(config);
         let target = null;
         let targetRank = -1;
@@ -7145,56 +7620,128 @@ withPromptInjection = true) {
             if (preferredTaskId && !cachedTaskInjection.has(preferredTaskId)) {
                 cacheInjection(preferredTaskId, promptInjection);
             }
+            const effectiveInjection = preferredTaskId
+                ? (cachedTaskInjection.get(preferredTaskId) ?? promptInjection)
+                : promptInjection;
             return {
                 taskId: preferredTaskId ?? taskId ?? null,
                 sessionId: sessionId ?? activeSessionId,
-                promptInjection: preferredTaskId
-                    ? (cachedTaskInjection.get(preferredTaskId) ?? promptInjection)
-                    : promptInjection
+                promptInjection: effectiveInjection,
+                // A whitespace-only block is not available: the launch guard
+                // requires a non-empty trimmed block, so the state must agree.
+                promptInjectionState: requiresBlock
+                    ? effectiveInjection?.trim()
+                        ? 'available'
+                        : 'missing'
+                    : 'not_requested'
             };
         }
         if (preferredTaskId && !cachedTaskInjection.has(preferredTaskId)) {
             cacheInjection(preferredTaskId, null);
         }
+        return {
+            taskId: activeTaskId,
+            sessionId: activeSessionId,
+            promptInjection: null,
+            promptInjectionState: requiresBlock ? 'missing' : 'not_requested'
+        };
     }
     catch {
         // fail-soft: daemon unreachable or "Unknown tool"
+        return {
+            taskId: activeTaskId,
+            sessionId: activeSessionId,
+            promptInjection: null,
+            promptInjectionState: requiresBlock ? 'unavailable' : 'not_requested'
+        };
     }
-    return {
-        taskId: activeTaskId,
-        sessionId: activeSessionId,
-        promptInjection: null
+}
+/**
+ * The daemon's Golden Rules block plus the governing memories of repo file
+ * paths named in the prompt. Shared by the fail-soft enrichment and the
+ * launch paths so both carry the same context.
+ */
+async function collectSubagentExtraContext(prompt, namespace, injection, deadline = Infinity) {
+    const extraLines = [];
+    if (injection)
+        extraLines.push(injection);
+    const files = extractRepoFilePaths(prompt).slice(0, 5);
+    const seenInPrompt = new Set();
+    for (const fp of files) {
+        // A daemon that did not answer in time is not asked again per file.
+        if (Date.now() >= deadline)
+            break;
+        try {
+            const snippets = await recallMemoriesForSubagentFile(namespace, fp, seenInPrompt, deadline);
+            extraLines.push(...snippets);
+        }
+        catch {
+            // prefetch failures never block subagent injection
+        }
+    }
+    return extraLines.join('\n');
+}
+/**
+ * Prefetch governing memories for repo file paths mentioned in a subagent prompt and
+ * inject the daemon's subagent_prompt_injection plus any recalled snippets into the
+ * target prompt. Idempotent.
+ */
+export async function enrichAndInjectSubagentPrompt(target, namespace, taskId) {
+    if (typeof target.prompt !== 'string' ||
+        target.prompt.includes(SUBAGENT_CONTEXT_MARKER)) {
+        return false;
+    }
+    let effectiveTaskId = taskId ?? null;
+    let injection = null;
+    if (!effectiveTaskId) {
+        const resolved = await resolveActiveTaskFromDaemon(namespace, null, true);
+        effectiveTaskId = resolved.taskId;
+        injection = resolved.promptInjection;
+    }
+    else if (!cachedTaskInjection.has(effectiveTaskId)) {
+        const resolved = await resolveActiveTaskFromDaemon(namespace, effectiveTaskId, true);
+        injection =
+            cachedTaskInjection.get(effectiveTaskId) ??
+                resolved.promptInjection ??
+                null;
+    }
+    else {
+        injection = cachedTaskInjection.get(effectiveTaskId) ?? null;
+    }
+    const headerOptions = {
+        agentId: resolveSubagentAgentId(target),
+        codeMode: detectCodeMode(pluginCtx, config)
     };
+    return injectSubagentPrompt(target, namespace, effectiveTaskId, await collectSubagentExtraContext(target.prompt, namespace, injection), headerOptions);
 }
 const DAEMON_BUSY_RETRY_MS = 300;
 /** A task listing, asked again while the daemon says its database is busy. */
 async function taskListUntil(args, deadline) {
-    if (!mcpClient)
-        throw new Error('no MCP client');
     for (;;) {
         const text = await mcpClient
-            .callTool('neurostrata_task_list', args, deadline)
+            ?.callTool('neurostrata_task_list', args, deadline)
             .catch((err) => `ERROR: ${String(err)}`);
-        const rows = taskListRows(text);
+        const rows = taskListRows(text ?? '');
         if (rows)
             return rows.map(asRecord);
-        if (!text.includes('database is busy') ||
+        if (!text?.includes('database is busy') ||
             Date.now() + DAEMON_BUSY_RETRY_MS >= deadline)
-            throw new Error(text);
+            throw new Error(!text || text.startsWith('ERROR')
+                ? 'neurostrata_task_list was unavailable'
+                : 'neurostrata_task_list returned a malformed response');
         await new Promise((done) => setTimeout(done, DAEMON_BUSY_RETRY_MS));
     }
 }
 /**
- * The task a subagent launch belongs to, and its prompt block. With a session
- * id it is a task that caller holds, never another session's or another
- * subagent's: a subagent's own claim first, then the session's own; of several,
- * the one the session file names, else `knownTaskId`. Without one,
- * `knownTaskId` while it is in progress. The rows are listed without blocks
- * first, then the one block is asked for: the daemon runs a search per block.
- * Both calls share one time limit, and a failure never stops the launch.
+ * The task a subagent launch belongs to, and its prompt block. With a session id it is a task that caller holds, never
+ * another session's or another subagent's: a subagent's own claim first, then
+ * the session's own; of several, the one the session file names, else
+ * `knownTaskId`. Without one, `knownTaskId` while it is in progress. The rows
+ * are listed without blocks first, then the one block is asked for: the daemon
+ * runs a search per block. `deadline` (epoch ms) bounds both calls. `failed`:
+ * the task, or its block, could not be loaded.
  */
-async function lookUpLaunchTask(namespace, knownTaskId, sessionId, agentId) {
-    const deadline = Date.now() + config.subagentLookupTimeoutMs;
+export async function resolveSubagentPromptInjection(namespace, knownTaskId, sessionId, agentId, deadline = Date.now() + config.subagentLookupTimeoutMs) {
     const listing = { namespace, status: 'in_progress' };
     const caller = sessionId ? callerSession(sessionId, agentId) : null;
     const session = caller?.sessionId ?? null;
@@ -7212,8 +7759,7 @@ async function lookUpLaunchTask(namespace, knownTaskId, sessionId, agentId) {
             return 0;
         return taskRank(rec, current, session, projectRoot) + (holder ? 10 : 0);
     };
-    let taskId = session ? null : knownTaskId;
-    let failed = false;
+    let taskId = session ? null : (knownTaskId ?? null);
     try {
         if (session) {
             let best = 0;
@@ -7225,63 +7771,78 @@ async function lookUpLaunchTask(namespace, knownTaskId, sessionId, agentId) {
                 taskId = asString(rec.id) ?? null;
             }
         }
-        if (taskId && !cachedTaskInjection.has(taskId)) {
-            const rows = await taskListUntil({ ...listing, id: taskId, include_prompt_injection: true }, deadline);
-            // A daemon from before the `id` filter lists every task.
+        if (taskId) {
+            const rows = await taskListUntil({ ...listing, query: taskId, include_prompt_injection: true }, deadline);
+            // The filter also finds tasks that only mention the id.
             const own = rows.find((rec) => asString(rec.id) === taskId);
             // The holder can change between the two requests.
             if (!own || (session && !ownRank(own)))
                 taskId = null;
             else {
-                const block = asString(own.subagent_prompt_injection);
-                if (block)
-                    cachedTaskInjection.set(taskId, block);
-                else
-                    failed = true;
+                const injection = asString(own.subagent_prompt_injection);
+                if (injection?.trim())
+                    return { taskId, injection, failed: false };
             }
         }
     }
     catch {
-        failed = true;
+        return { taskId, injection: null, failed: true };
     }
-    const block = taskId ? (cachedTaskInjection.get(taskId) ?? null) : null;
-    return { taskId, block, failed, deadline };
+    return { taskId, injection: null, failed: taskId !== null };
 }
 /**
- * Prefetch governing memories for repo file paths mentioned in a subagent prompt and
- * inject the daemon's subagent_prompt_injection plus any recalled snippets into the
- * target prompt. Idempotent. `sessionId` is the launching session, whose own tasks
- * come before `taskId` (see [lookUpLaunchTask]).
+ * Every prompt-carrying object a subagent call may hand us: the call itself
+ * plus its nested `input`/`args` payloads, once each by identity. Shared by
+ * the PreToolUse reply and the execute.before hook so both paths inject
+ * identically.
  */
-export async function enrichAndInjectSubagentPrompt(target, namespace, taskId, sessionId, agentId) {
-    if (typeof target.prompt !== 'string' ||
-        target.prompt.includes(SUBAGENT_CONTEXT_MARKER)) {
-        return false;
-    }
-    const launch = await lookUpLaunchTask(namespace, taskId ?? null, sessionId, agentId);
-    const headerOptions = {
-        agentId: resolveSubagentAgentId(target),
-        codeMode: detectCodeMode(pluginCtx, config),
-        taskLookupFailed: launch.failed
+function collectSubagentPromptTargets(value) {
+    const targets = [];
+    const seen = new Set();
+    const add = (candidate) => {
+        if (!candidate ||
+            typeof candidate !== 'object' ||
+            Array.isArray(candidate) ||
+            seen.has(candidate)) {
+            return;
+        }
+        seen.add(candidate);
+        targets.push(candidate);
     };
-    const extraLines = [];
-    if (launch.block)
-        extraLines.push(launch.block);
-    const files = extractRepoFilePaths(target.prompt).slice(0, 5);
-    const seenInPrompt = new Set();
-    for (const fp of files) {
-        // A daemon that did not answer in time is not asked again per file.
-        if (Date.now() >= launch.deadline)
-            break;
-        try {
-            const snippets = await recallMemoriesForSubagentFile(namespace, fp, seenInPrompt, launch.deadline);
-            extraLines.push(...snippets);
-        }
-        catch {
-            // prefetch failures never block subagent injection
-        }
+    add(value);
+    if (value && typeof value === 'object' && !Array.isArray(value)) {
+        const record = value;
+        add(record.input);
+        add(record.args);
     }
-    return injectSubagentPrompt(target, namespace, launch.taskId, extraLines.join('\n'), headerOptions);
+    return targets;
+}
+/**
+ * Give every prompt target the launch's task, its Golden Rules block and the
+ * memories of the files it names. Used by every subagent launch path (core
+ * hooks and the harness shims). It never stops a launch: the header says when
+ * the task or its context could not be loaded.
+ */
+export async function guardSubagentPromptInjection(targets, namespace, taskId, sessionId, agentId) {
+    const deadline = Date.now() + config.subagentLookupTimeoutMs;
+    const launch = await resolveSubagentPromptInjection(namespace, taskId, sessionId, agentId, deadline);
+    for (const target of targets) {
+        const prompt = target.prompt;
+        if (typeof prompt !== 'string')
+            continue;
+        // A marker alone proves nothing (stale, carried over, or spoofed): a
+        // marked prompt is left alone only when it has the current block.
+        if (prompt.includes(SUBAGENT_CONTEXT_MARKER) &&
+            (!launch.injection || prompt.includes(launch.injection)))
+            continue;
+        const context = await collectSubagentExtraContext(prompt, namespace, launch.injection, deadline);
+        target.prompt =
+            buildSubagentContextHeader(namespace, launch.taskId, context, {
+                agentId: resolveSubagentAgentId(target),
+                codeMode: detectCodeMode(pluginCtx, config),
+                taskLookupFailed: launch.failed
+            }) + prompt;
+    }
 }
 // ──────────────────────────────────────────────────────────────────────
 // Session / task tracking state
@@ -7326,8 +7887,19 @@ function trackNativeTaskToolCall(toolName, payloadArgs, outerInput, worktreeHint
     }
     if (MEMORY_MUTATION_TOOLS.has(toolName)) {
         cachedTaskInjection.clear();
-        // The memories a pending touch would re-deliver may be gone: start over.
-        clearPendingPrefetch();
+        // The memories a pending touch would re-deliver may be gone: start over
+        // for the mutating session only. Another session's pending touches belong
+        // to its own context and must survive this reset (F0465). Pending touches
+        // are keyed by the caller's top-level session (handleHookEvent prefetches
+        // under callerSession), so a child session's mutation must clear its
+        // parent's entries, not the child-keyed ones none exist under.
+        const prefetchSessionId = resetSessionId
+            ? callerSession(resetSessionId).sessionId
+            : null;
+        if (prefetchSessionId)
+            clearPendingPrefetchForSession(prefetchSessionId);
+        else
+            clearPendingPrefetch();
         return;
     }
     if (toolName === 'neurostrata_task_complete') {
@@ -7415,12 +7987,17 @@ export function resetState() {
     beforeHandledTouches.clear();
     openCodeSessionStream = false;
     sessionParents.clear();
+    resolvedSessionRoots.clear();
+    unresolvedSessionLookups.clear();
+    sessionParentFolders.clear();
+    endedSessions.clear();
     resetAllSessionEpochs();
 }
 export function resetClientForTesting() {
     mcpClient = undefined;
     startHandoffsToShow.clear();
     openCodeSessionsHere.clear();
+    pluginCtx = null;
     resetState();
 }
 export function getTrackingState(worktree) {
@@ -7698,6 +8275,9 @@ export function resetAllSessionEpochs() {
 export async function sessionContextHandler(event, config) {
     const sessionId = asString(event?.sessionID ?? event?.session_id);
     injectStartHandoffs(event, sessionId);
+    if (sessionId &&
+        sessionParentLookupNeeded(sessionId, effectiveProjectRoot(config)))
+        await resolveSessionParent(sessionId, effectiveProjectRoot(config));
     const scope = workingSetHookScope(config, sessionId);
     if (!scope || !event || typeof event !== 'object')
         return;
@@ -7734,8 +8314,14 @@ export async function sessionContextHandler(event, config) {
                 omitImmortalRules: true
             });
             const tier0Changed = upsertWorkingSetSystemPrefix(event.system, tier0.text);
-            // The plugin's own frame is not history, so it does not count there.
-            if (cycle.changed)
+            // The plugin's own frame is not history, so it does not count there. A
+            // subagent saves no frame, so it cannot tell a change: it folds nothing.
+            // A call that just took the shared slot over from another session (or
+            // wrote the first record) has no own history to fold either: the frame
+            // it sends is all this session has.
+            if (cycle.changed &&
+                cycle.hadOwnState &&
+                sessionOwnsRootSlot(scope.sessionId))
                 event.messages = projectWorkingSetMessages(event.messages.filter((message) => !wsIsOwnMessage(message)), state).messages;
             upsertWorkingSetMessageTailDelta(event.messages, delta.text);
             // Persist the golden mark only when this call demonstrably delivered the
@@ -7817,6 +8403,9 @@ export async function sessionPromptHandler(event, config) {
 export async function sessionCompactionHandler(event, config) {
     const sessionId = asString(event?.sessionID ?? event?.session_id);
     incrementSessionEpoch(sessionId);
+    if (sessionId &&
+        sessionParentLookupNeeded(sessionId, effectiveProjectRoot(config)))
+        await resolveSessionParent(sessionId, effectiveProjectRoot(config));
     // The event stream reports the compaction (session.compaction.ended),
     // which starts the daemon's recall epoch over; without a stream this
     // hook reports it instead.
@@ -8266,6 +8855,9 @@ const executeAfterHandler = async (output, secondArg) => {
                                 ? event.content
                                 : '';
     const sessionId = asString(event?.sessionID ?? event?.session_id ?? meta?.sessionID ?? meta?.session_id);
+    if (sessionId &&
+        sessionParentLookupNeeded(sessionId, effectiveProjectRoot(config)))
+        await resolveSessionParent(sessionId, effectiveProjectRoot(config));
     const epoch = currentSessionEpoch(sessionId);
     const scope = workingSetHookScope(config, sessionId);
     const resultContent = event?.result?.content;
@@ -8347,7 +8939,7 @@ const executeAfterHandler = async (output, secondArg) => {
             suffixParts.push(`[NeuroStrata Plugin — TASK INTENT DETECTED]\nDetected intent markers: ${markerList} — consider creating a task to track this work.`);
         }
     }
-    // 3. JIT file-touch recall (deduplicated per sessionId:epoch:absolutePath).
+    // 3. JIT file-touch recall (deduplicated per sessionId:agentId:epoch:absolutePath).
     if (toolName !== '' && isFileTouchTool(toolName)) {
         const filePath = event?.args?.path ??
             event?.args?.filePath ??
@@ -8356,19 +8948,28 @@ const executeAfterHandler = async (output, secondArg) => {
         if (filePath) {
             const fp = absoluteToolPath(String(filePath), agentDirFromCtx(pluginCtx));
             const resolved = {};
-            const dedupKey = `${sessionId ?? '__no_session__'}:${epoch}:${fp}`;
+            const agentId = asString(event?.agent_id) ??
+                asString(event?.agentId) ??
+                (sessionId ? callerSession(sessionId).agentId : undefined);
+            // The daemon scopes a subagent's context by (top-level session,
+            // agent): a parent lifecycle reset must clear its child's ledger, and
+            // two subagents of one session must not suppress each other's files
+            // (F0388/F0390).
+            const dedupKey = `${sessionId ?? '__no_session__'}:${agentId ?? ''}:${epoch}:${fp}`;
             const seen = sessionSeenFiles(sessionId);
-            if (beforeHandledTouches.delete(`${config.namespace}:${fp}`)) {
+            // A before-handler record for this path, still fresh, means the lookup
+            // for this call already happened: consume it once (F0372).
+            const pairKey = beforeHandledKey(config.namespace, fp);
+            const pairedAt = beforeHandledTouches.get(pairKey);
+            if (pairedAt !== undefined)
+                beforeHandledTouches.delete(pairKey);
+            if (pairedAt !== undefined &&
+                Date.now() - pairedAt <= TOUCH_PAIR_TTL_MS) {
                 // The before-handler already looked this file up for the call.
             }
             else if (!seen.has(dedupKey)) {
                 let snippets = [];
                 try {
-                    const agentId = asString(event?.agent_id) ??
-                        asString(event?.agentId) ??
-                        (sessionId ? callerSession(sessionId).agentId : undefined);
-                    // The daemon scopes a subagent's context by (top-level session,
-                    // agent): a parent lifecycle reset must clear its child's ledger.
                     const prefetchSessionId = sessionId
                         ? callerSession(sessionId).sessionId
                         : sessionId;
@@ -8523,6 +9124,7 @@ const executeBeforeHandler = async (input) => {
         cachedTaskInjection.clear();
     }
     // Enhancement 1: resolve active task from daemon before the mutating guard.
+    // A subagent launch looks up its own task in its branch below.
     if (!activeTaskId && isMutatingTool(toolName)) {
         try {
             await resolveActiveTaskFromDaemon(config.namespace, null, false);
@@ -8533,34 +9135,20 @@ const executeBeforeHandler = async (input) => {
     }
     // Enhancement 2 & 3: subagent tool prompt enrichment.
     if (isSubagentTool(toolName)) {
-        const targets = [];
-        if (input?.input && typeof input.input === 'object') {
-            targets.push(input.input);
-        }
-        if (input?.args && typeof input.args === 'object') {
-            targets.push(input.args);
-        }
-        if (targets.length === 0 && input && typeof input === 'object') {
-            targets.push(input);
-        }
-        for (const target of targets) {
-            try {
-                await enrichAndInjectSubagentPrompt(target, config.namespace, activeTaskGuessed ? null : activeTaskId, hostSessionId);
-            }
-            catch {
-                injectSubagentPrompt(target, config.namespace, null, undefined, {
-                    agentId: resolveSubagentAgentId(target),
-                    codeMode: detectCodeMode(pluginCtx, config),
-                    taskLookupFailed: true
-                });
-            }
-        }
+        // A child session the event stream missed must not pass for a root.
+        const root = effectiveProjectRoot(config);
+        if (hostSessionId && sessionParentLookupNeeded(hostSessionId, root))
+            await resolveSessionParent(hostSessionId, root);
+        await guardSubagentPromptInjection(collectSubagentPromptTargets(input), config.namespace, activeTaskGuessed ? null : activeTaskId, hostSessionId);
     }
     // Bug 5: file-touch recall, for every file the call touches.
     let recalls = [];
     if (isFileTouchTool(toolName)) {
         const files = extractFilePaths(args, altArgs, input?.input).map((f) => absoluteToolPath(f, agentDirFromCtx(pluginCtx)));
         const sessionId = hostSessionId ?? activeSessionId;
+        if (sessionId &&
+            sessionParentLookupNeeded(sessionId, effectiveProjectRoot(config)))
+            await resolveSessionParent(sessionId, effectiveProjectRoot(config));
         const agentId = sessionId ? callerSession(sessionId).agentId : undefined;
         // The daemon scopes a subagent's context by (top-level session, agent): a
         // parent lifecycle reset must clear its child's ledger.
@@ -8584,9 +9172,13 @@ const executeBeforeHandler = async (input) => {
         if (beforeHandledTouches.size > 256)
             beforeHandledTouches.clear();
         await confirmPrefetchDelivery(config.namespace, recalls);
+        // Keyed by absolute path (F0372): the after event may name a session the
+        // before event did not, so a session-scoped key could never match. The
+        // entry is consumed once and expires.
+        const now = Date.now();
         for (const r of recalls)
             if (r.path)
-                beforeHandledTouches.add(`${config.namespace}:${r.path}`);
+                beforeHandledTouches.set(beforeHandledKey(config.namespace, r.path), now);
     };
     if (block) {
         input.additionalContext = block;
@@ -8621,6 +9213,9 @@ const executeBeforeHandler = async (input) => {
         // A subagent's child session is checked, and counts its edits, as its
         // top session's: the task it works on is the parent's claim.
         const guardSessionId = hostSessionId ?? activeSessionId ?? undefined;
+        if (guardSessionId &&
+            sessionParentLookupNeeded(guardSessionId, projectRoot))
+            await resolveSessionParent(guardSessionId, projectRoot);
         const caller = guardSessionId ? callerSession(guardSessionId) : undefined;
         const session_id = caller?.sessionId;
         const active_task_id = asString(args.active_task_id) ?? activeTaskId;
@@ -8821,6 +9416,9 @@ export async function handleHookEvent(event) {
         sessionId: eventSessionId,
         agentId: asString(event.agent_id) ?? asString(event.agentId)
     };
+    if (eventSessionId &&
+        sessionParentLookupNeeded(eventSessionId, effectiveProjectRoot(config)))
+        await resolveSessionParent(eventSessionId, effectiveProjectRoot(config));
     if (hookEventName === 'PreToolUse') {
         // The agent's own NeuroStrata call goes straight to the daemon, so a
         // pending lifecycle report (a handover first of all) is sent before it.
@@ -8870,9 +9468,9 @@ export async function handleHookEvent(event) {
                 cachedTaskInjection.clear();
             }
         }
-        // Subagent tools: enrich & inject subagent prompt, return allow + updatedInput.
+        // Subagent tools: inject the task context; a launch is never stopped.
         if (isSubagentTool(toolNameRaw)) {
-            await enrichAndInjectSubagentPrompt(toolInput, config.namespace, activeTaskGuessed ? null : activeTaskId, eventSessionId, touchSession.agentId);
+            await guardSubagentPromptInjection(collectSubagentPromptTargets(toolInput), config.namespace, activeTaskGuessed ? null : activeTaskId, eventSessionId, touchSession.agentId);
             // Codex rejects `continue` on PreToolUse replies; the allow decision
             // alone is the contract. `continue` stays on Stop replies below.
             return {
@@ -9318,9 +9916,15 @@ export function openCodeSessionReport(event, folder, notOurs) {
     switch (asString(e.type)) {
         case 'session.created': {
             const parent = asString(data.parentID);
+            // A session id the stream saw end may come back: a created event is the
+            // stream speaking about it again, so its earlier end no longer holds.
+            endedSessions.delete(session);
+            resolvedSessionRoots.delete(session);
+            unresolvedSessionLookups.delete(session);
             // A child session in this folder is a subagent: its calls are sent
-            // as its top session's (see [callerSession]).
-            if (parent && where && !elsewhere) {
+            // as its top session's (see [callerSession]). The location can be
+            // missing from the event, but the parent is still the truth.
+            if (parent && !elsewhere) {
                 recordSessionParent(session, parent);
                 keepSessionParent(folder, session, parent);
             }
@@ -9351,6 +9955,10 @@ export function openCodeSessionReport(event, folder, notOurs) {
             return report;
         }
         case 'session.deleted':
+            endedSessions.add(session);
+            boundSessionParentCache(endedSessions);
+            resolvedSessionRoots.delete(session);
+            unresolvedSessionLookups.delete(session);
             if (!elsewhere && sessionParents.delete(session))
                 keepSessionParent(folder, session, null);
             if (elsewhere || notOurs.delete(session)) {
@@ -9692,6 +10300,22 @@ function createOpenClawShim() {
         mkdir: 'mkdir'
     };
     const OPENCLAW_SHELL_TOOLS = ['terminal', 'bash', 'shell', 'command'];
+    // Harness-prefixed spellings of a subagent tool: `functions.Task` (OpenAI
+    // function namespace), `mcp__<server>__Task` (MCP) and `openclaw_Task`
+    // (runner prefix). Only these namespaces normalize: a plain tool such as
+    // `my_task` must not be mistaken for a subagent launch.
+    const OPENCLAW_TOOL_NAMESPACES = new Set(['functions', 'mcp', 'openclaw']);
+    function normalizeOpenClawToolName(name) {
+        if (isSubagentTool(name))
+            return name;
+        const parts = name.split(/[.:_]+/).filter(Boolean);
+        if (parts.length < 2)
+            return name;
+        const bare = parts[parts.length - 1];
+        return OPENCLAW_TOOL_NAMESPACES.has(parts[0]) && isSubagentTool(bare)
+            ? bare
+            : name;
+    }
     function guardToHookResponse(guard) {
         if (guard.verdict === 'reject') {
             return {
@@ -9723,7 +10347,7 @@ function createOpenClawShim() {
         const hookEventName = asString(event.hook_event_name) ??
             asString(event.eventName) ??
             'PreToolUse';
-        const toolName = asString(event.tool_name) ?? asString(event.toolName) ?? '';
+        const toolName = normalizeOpenClawToolName(asString(event.tool_name) ?? asString(event.toolName) ?? '');
         const rawInput = event.tool_input ?? event.input ?? event.args ?? {};
         const toolInput = asRecord(rawInput);
         if (hookEventName !== 'PreToolUse') {
@@ -9736,6 +10360,22 @@ function createOpenClawShim() {
                 }
             }
             return { continue: true };
+        }
+        if (isSubagentTool(toolName)) {
+            const targets = [toolInput];
+            for (const key of ['input', 'args']) {
+                const nested = asRecord(toolInput[key]);
+                if (Object.keys(nested).length > 0)
+                    targets.push(nested);
+            }
+            await guardSubagentPromptInjection(targets, config.namespace, activeTaskId, asString(event.session_id) ?? activeSessionId);
+            return {
+                hookSpecificOutput: {
+                    hookEventName: 'PreToolUse',
+                    permissionDecision: 'allow',
+                    updatedInput: toolInput
+                }
+            };
         }
         const fileOpType = OPENCLAW_FILE_OP_TOOLS[toolName];
         const hookOpts = {
@@ -9810,11 +10450,18 @@ function createOpenClawShim() {
                     sessionId: activeSessionId
                 });
                 const snippets = recalls.flatMap((r) => r.snippets);
+                const recalled = recalls.filter((r) => r.snippets.length > 0);
                 if (snippets.length > 0) {
                     const conversation = requireCtx().conversation;
-                    if (typeof conversation?.injectSystemMessage !== 'function')
-                        throw new Error('conversation.injectSystemMessage is unavailable');
-                    await conversation.injectSystemMessage(`[NeuroStrata] Governing memories for ${op.path}:\n${snippets.join('\n')}`);
+                    if (typeof conversation?.injectSystemMessage !== 'function') {
+                        // The recall happened but cannot reach the agent: say so as the
+                        // injection failure it is, with how many recalls were lost, not
+                        // as a prefetch error (F0383).
+                        requireCtx().logger?.warn?.(`File-touch recall not injected: conversation.injectSystemMessage is unavailable (${recalled.length} recall(s) lost)`, { path: op.path, lost: recalled.length });
+                    }
+                    else {
+                        await conversation.injectSystemMessage(`[NeuroStrata] Governing memories for ${op.path}:\n${snippets.join('\n')}`);
+                    }
                 }
             }
             catch (error) {

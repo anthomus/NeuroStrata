@@ -9,8 +9,9 @@ import {
   detectTaskIntentsLocal,
   discoverProjectNamespace,
   fetchContextPlan,
-  injectSubagentPrompt,
+  guardSubagentPromptInjection,
   initialize,
+  isSubagentTool,
   loadDaemonToken,
   markWorkingSetTouches,
   parseGuardValidate,
@@ -149,13 +150,6 @@ function createHermesShim() {
     'write',
     'patch_file',
     'edit'
-  ]
-  const HERMES_SUBAGENT_TOOLS = [
-    'delegate_task',
-    'subagent',
-    'Task',
-    'task',
-    'dispatch_agent'
   ]
   const HERMES_MUTATING_TOOLS = [
     'write_file',
@@ -308,13 +302,21 @@ function createHermesShim() {
 
   async function injectSubagent(input: any): Promise<void> {
     const name = toolName(input)
-    if (!HERMES_SUBAGENT_TOOLS.includes(name)) return
+    if (!isSubagentTool(name)) return
+    const targets: Record<string, unknown>[] = []
     for (const key of ['input', 'args']) {
       const target = asRecord(input?.[key])
-      if (Object.keys(target).length > 0) {
-        injectSubagentPrompt(target, config.namespace, activeTaskId)
-      }
+      if (Object.keys(target).length > 0) targets.push(target)
     }
+    if (targets.length === 0) targets.push(asRecord(input))
+    await guardSubagentPromptInjection(
+      targets,
+      config.namespace,
+      activeTaskId,
+      asString(input?.session_id) ??
+        asString(input?.sessionID) ??
+        activeSessionId
+    )
   }
 
   async function hermesInitialize(ctx: HermesPluginContext): Promise<void> {
@@ -612,6 +614,13 @@ function createHermesShim() {
       session_id: event.session_id,
       tool_use_id: event.tool_use_id
     })
+    if (isSubagentTool(name)) {
+      await injectSubagent({
+        tool: name,
+        input: toolInput,
+        session_id: event.session_id
+      })
+    }
     if (HERMES_MUTATING_TOOLS.includes(name)) {
       const guard = await runMutatingToolGuard({
         name,
