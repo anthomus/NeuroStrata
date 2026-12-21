@@ -3285,7 +3285,16 @@ fn wire_harness_config(
                                     ensure_claude_hook(h_obj, event, None, |_| true, &cmd, &runs);
                                 }
                             }
-                            ensure_claude_session_end_timeout(h_obj, &runs);
+                            // Only the installer's exact command: a user's command
+                            // that runs the runner and then more keeps its own limits.
+                            let exact = |command: &str| {
+                                installer_hook_parts(command, abs_runner, project_root).is_some_and(
+                                    |(_, repaired)| {
+                                        Some(repaired) == claude_hook_command(abs_runner)
+                                    },
+                                )
+                            };
+                            ensure_claude_session_end_timeout(h_obj, &exact);
                             // An older installer wrote a matcher without
                             // NotebookEdit, so notebook edits skipped the
                             // guard. Widen only our own entry, and only when
@@ -5345,6 +5354,10 @@ mod tests {
         list[0].as_object_mut().unwrap().remove("timeout");
         let user = json!({ "type": "command", "command": "echo user-end" });
         list.push(user.clone());
+        let ours = list[0]["command"].as_str().unwrap().to_string();
+        let extended =
+            json!({ "type": "command", "command": format!("{ours} && project-policy-check") });
+        list.push(extended.clone());
         write(&older);
         install();
         let refreshed = read();
@@ -5355,6 +5368,7 @@ mod tests {
             "{list}"
         );
         assert_eq!(list[1], user);
+        assert_eq!(list[2], extended, "a user's command that extends ours");
         assert_eq!(
             refreshed["hooks"]["SessionEnd"].as_array().unwrap().len(),
             1
