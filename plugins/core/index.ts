@@ -9947,8 +9947,7 @@ export async function resolveActiveTaskFromDaemon(
 }> {
   // Only an explicit false is the lean listing. A caller that omits the flag
   // at runtime (a dynamic or un-upgraded call site TypeScript cannot see)
-  // keeps the old default: the block is required, so a daemon that cannot
-  // supply it fails the launch closed.
+  // keeps the old default: the block is required.
   const requiresBlock = withPromptInjection !== false
   if (!mcpClient) {
     return {
@@ -10016,7 +10015,6 @@ export async function resolveActiveTaskFromDaemon(
       if (taskId) {
         if (!preferredTaskId || taskId === preferredTaskId) {
           activeTaskId = taskId
-          activeTaskGuessed = targetRank < OWN_TASK_RANK
           // Never store an opaque token as the active session id; keep the real
           // session id for MCP calls. Adopt a raw id only when present
           // (non-redacted); preferredTaskId may intentionally switch sessions.
@@ -10296,26 +10294,27 @@ export async function guardSubagentPromptInjection(
   namespace: string,
   taskId?: string | null,
   sessionId?: string | null,
-  agentId?: string
+  agentId?: string,
+  // unknownParent: the host could not say whose subagent this session is.
+  options: { deadline?: number; unknownParent?: boolean } = {}
 ): Promise<void> {
-  const deadline = Date.now() + config.subagentLookupTimeoutMs
-  const launch = await resolveSubagentPromptInjection(
-    namespace,
-    taskId,
-    sessionId,
-    agentId,
-    deadline
-  )
+  const deadline =
+    options.deadline ?? Date.now() + config.subagentLookupTimeoutMs
+  const launch: SubagentPromptInjectionResult = options.unknownParent
+    ? { taskId: null, injection: null, failed: true }
+    : await resolveSubagentPromptInjection(
+        namespace,
+        taskId,
+        sessionId,
+        agentId,
+        deadline
+      )
   for (const target of targets) {
     const prompt = target.prompt
     if (typeof prompt !== 'string') continue
     // A marker alone proves nothing (stale, carried over, or spoofed): a
     // marked prompt is left alone only when it has the current block.
-    if (
-      prompt.includes(SUBAGENT_CONTEXT_MARKER) &&
-      (!launch.injection || prompt.includes(launch.injection))
-    )
-      continue
+    if (launch.injection && prompt.includes(launch.injection)) continue
     const context = await collectSubagentExtraContext(
       prompt,
       namespace,
@@ -10414,14 +10413,38 @@ function trackNativeTaskToolCall(
       if (activeTaskId) cachedTaskInjection.delete(activeTaskId)
     }
     activeTaskId = taskId
-    activeTaskGuessed = false
   }
+  launchTaskId = launchTaskAfter(toolName, payloadArgs, launchTaskId)
+}
+
+/**
+ * The task a later subagent launch may name as the caller's own, after a task
+ * tool call: a claim or a move to in progress sets it; finishing, releasing or
+ * blocking that task clears it. A note says nothing about who holds a task.
+ */
+export function launchTaskAfter(
+  toolName: string,
+  args: Record<string, unknown>,
+  current: string | null
+): string | null {
+  const id = asString(args.id)
+  const status = asString(args.status)
+  if (!id) return current
+  if (
+    toolName === 'neurostrata_task_claim' ||
+    (toolName === 'neurostrata_task_update' && status === 'in_progress')
+  )
+    return id
+  const ended =
+    toolName === 'neurostrata_task_complete' ||
+    (toolName === 'neurostrata_task_update' && status !== undefined)
+  return ended && id === current ? null : current
 }
 
 export let activeSessionId: string | null = null
 export let activeTaskId: string | null = null
-/** activeTaskId came from a listing and is not known to be this session's. */
-let activeTaskGuessed = false
+/** The task this process saw the session claim (see [launchTaskAfter]). */
+let launchTaskId: string | null = null
 export let mutationsSinceNote = 0
 
 /**
@@ -10505,6 +10528,7 @@ function resetMutationsSinceNote(
 export function resetState(): void {
   activeSessionId = null
   activeTaskId = null
+  launchTaskId = null
   mutationsSinceNote = 0
   mutationsByScope.clear()
   cachedTaskInjection.clear()
@@ -11784,7 +11808,7 @@ const executeBeforeHandler = async (input: any): Promise<any> => {
     if (inspection.id) {
       cachedTaskInjection.delete(inspection.id)
       activeTaskId = inspection.id
-      activeTaskGuessed = false
+      if (inspection.taskClaimed) launchTaskId = inspection.id
     }
     if (inspection.sessionId) activeSessionId = inspection.sessionId
     if (inspection.taskClaimed && !inspection.id) {
@@ -11812,6 +11836,7 @@ const executeBeforeHandler = async (input: any): Promise<any> => {
       )
     }
     if (inspection.taskCompleted) {
+      launchTaskId = null
       if (activeTaskId) cachedTaskInjection.delete(activeTaskId)
       activeTaskId = null
     }
@@ -11846,14 +11871,28 @@ const executeBeforeHandler = async (input: any): Promise<any> => {
   // Enhancement 2 & 3: subagent tool prompt enrichment.
   if (isSubagentTool(toolName)) {
     // A child session the event stream missed must not pass for a root.
+    const deadline = Date.now() + config.subagentLookupTimeoutMs
     const root = effectiveProjectRoot(config)
-    if (hostSessionId && sessionParentLookupNeeded(hostSessionId, root))
-      await resolveSessionParent(hostSessionId, root)
+    let unknownParent = false
+    if (hostSessionId && sessionParentLookupNeeded(hostSessionId, root)) {
+      let timer: ReturnType<typeof setTimeout> | undefined
+      await Promise.race([
+        resolveSessionParent(hostSessionId, root),
+        new Promise((done) => {
+          timer = setTimeout(done, deadline - Date.now())
+        })
+      ])
+      clearTimeout(timer)
+      unknownParent = !sessionOwnsRootSlot(hostSessionId)
+      unknownParent &&= rootSessionOf(hostSessionId) === hostSessionId
+    }
     await guardSubagentPromptInjection(
       collectSubagentPromptTargets(input),
       config.namespace,
-      activeTaskGuessed ? null : activeTaskId,
-      hostSessionId
+      launchTaskId,
+      hostSessionId,
+      undefined,
+      { deadline, unknownParent }
     )
   }
 
@@ -12251,7 +12290,7 @@ export async function handleHookEvent(
       if (inspection.id) {
         cachedTaskInjection.delete(inspection.id)
         activeTaskId = inspection.id
-        activeTaskGuessed = false
+        if (inspection.taskClaimed) launchTaskId = inspection.id
       }
       if (inspection.sessionId) activeSessionId = inspection.sessionId
       if (inspection.taskClaimed && !inspection.id) {
@@ -12274,6 +12313,7 @@ export async function handleHookEvent(
         )
       }
       if (inspection.taskCompleted) {
+        launchTaskId = null
         if (activeTaskId) cachedTaskInjection.delete(activeTaskId)
         activeTaskId = null
       }
@@ -12287,7 +12327,7 @@ export async function handleHookEvent(
       await guardSubagentPromptInjection(
         collectSubagentPromptTargets(toolInput),
         config.namespace,
-        activeTaskGuessed ? null : activeTaskId,
+        launchTaskId,
         eventSessionId,
         touchSession.agentId
       )

@@ -10,6 +10,7 @@ import {
   guardSubagentPromptInjection,
   initialize,
   isSubagentTool,
+  launchTaskAfter,
   loadDaemonToken,
   markWorkingSetTouches,
   parseGuardValidate,
@@ -92,6 +93,7 @@ function createOpenClawShim() {
   let sessionProjectDir: string | undefined
   let activeSessionId: string | null = null
   let activeTaskId: string | null = null
+  let launchTaskId: string | null = null
   let mutationsSinceNote = 0
   const mutationsByScope: Map<string, number> = new Map()
 
@@ -274,6 +276,7 @@ function createOpenClawShim() {
     resetState()
     activeSessionId = null
     activeTaskId = null
+    launchTaskId = null
     mutationsSinceNote = 0
     mutationsByScope.clear()
   }
@@ -463,8 +466,9 @@ function createOpenClawShim() {
       await guardSubagentPromptInjection(
         targets,
         config.namespace,
-        activeTaskId,
-        asString(event.session_id) ?? activeSessionId
+        // OpenClaw claims do not carry the host session id yet (#790): the
+        // launch uses only the task this process saw claimed.
+        launchTaskId
       )
       return {
         hookSpecificOutput: {
@@ -540,6 +544,11 @@ function createOpenClawShim() {
       }
       if (toolName.includes('neurostrata_task_complete')) activeTaskId = null
       else if (taskId) activeTaskId = taskId
+      launchTaskId = launchTaskAfter(
+        toolName.slice(toolName.indexOf('neurostrata_')),
+        toolInput,
+        launchTaskId
+      )
     }
     return {
       hookSpecificOutput: {

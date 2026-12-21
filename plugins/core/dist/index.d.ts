@@ -1179,7 +1179,16 @@ export declare function resolveSubagentPromptInjection(namespace: string, knownT
  * hooks and the harness shims). It never stops a launch: the header says when
  * the task or its context could not be loaded.
  */
-export declare function guardSubagentPromptInjection(targets: Record<string, unknown>[], namespace: string, taskId?: string | null, sessionId?: string | null, agentId?: string): Promise<void>;
+export declare function guardSubagentPromptInjection(targets: Record<string, unknown>[], namespace: string, taskId?: string | null, sessionId?: string | null, agentId?: string, options?: {
+    deadline?: number;
+    unknownParent?: boolean;
+}): Promise<void>;
+/**
+ * The task a later subagent launch may name as the caller's own, after a task
+ * tool call: a claim or a move to in progress sets it; finishing, releasing or
+ * blocking that task clears it. A note says nothing about who holds a task.
+ */
+export declare function launchTaskAfter(toolName: string, args: Record<string, unknown>, current: string | null): string | null;
 export declare let activeSessionId: string | null;
 export declare let activeTaskId: string | null;
 export declare let mutationsSinceNote: number;

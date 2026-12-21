@@ -157,6 +157,7 @@ import {
   injectSubagentPrompt,
   extractRepoFilePaths,
   enrichAndInjectSubagentPrompt,
+  launchTaskAfter,
   resolveActiveTaskFromDaemon,
   createHarnessPlugin,
   initialize,
@@ -1973,7 +1974,7 @@ describe('a subagent launch goes ahead without the Golden Rules', () => {
     ['task_list errors', 'rpc-error'],
     ['the block is missing', 'missing-injection']
   ]) {
-    it(`PreToolUse subagent leaves a marked prompt alone when ${label}`, async () => {
+    it(`PreToolUse subagent puts a current header before a stale one when ${label}`, async () => {
       const { server, url } = await createMockDaemonServer({ taskListMode })
       try {
         await start(url)
@@ -1985,7 +1986,9 @@ describe('a subagent launch goes ahead without the Golden Rules', () => {
           tool_input: target
         })
         assert.equal(out.hookSpecificOutput.permissionDecision, 'allow')
-        assert.equal(target.prompt, markedPrompt())
+        assert.ok(target.prompt.startsWith('### NeuroStrata'), target.prompt)
+        assert.ok(target.prompt.endsWith(markedPrompt()), target.prompt)
+        assert.ok(target.prompt.length > markedPrompt().length)
       } finally {
         server.close()
         resetModuleState()
@@ -2553,6 +2556,56 @@ describe("a subagent launch gets only the launching session's own task", () => {
       }
     })
     assert.ok(prompt.includes('### Block of task-mine'), prompt)
+  })
+
+  it('a note on a task never makes it the launch task', () => {
+    assert.equal(
+      launchTaskAfter('neurostrata_task_update', { id: 'b', note: 'hi' }, 'a'),
+      'a'
+    )
+    assert.equal(
+      launchTaskAfter('neurostrata_task_claim', { id: 'b' }, 'a'),
+      'b'
+    )
+    assert.equal(
+      launchTaskAfter(
+        'neurostrata_task_update',
+        { id: 'b', status: 'in_progress' },
+        null
+      ),
+      'b'
+    )
+    assert.equal(
+      launchTaskAfter(
+        'neurostrata_task_update',
+        { id: 'b', status: 'open' },
+        'b'
+      ),
+      null
+    )
+    assert.equal(
+      launchTaskAfter(
+        'neurostrata_task_update',
+        { id: 'c', status: 'open' },
+        'b'
+      ),
+      'b'
+    )
+    assert.equal(
+      launchTaskAfter('neurostrata_task_complete', { id: 'b' }, 'b'),
+      null
+    )
+  })
+
+  it('an OpenCode child whose parent the host cannot name is a failed lookup', async () => {
+    const { prompt, asked } = await launch(listing([row('task-x', 'sub-1')]), {
+      event: { sessionID: 'sub-1' },
+      viaOpenCode: true,
+      config: { subagentLookupTimeoutMs: 300 },
+      session: { get: () => new Promise(() => {}) }
+    })
+    assert.match(prompt, LOST)
+    assert.equal(asked.length, 0)
   })
 
   it('a row that only matches the query is not taken', async () => {

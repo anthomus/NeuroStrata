@@ -119,7 +119,7 @@ describe('OpenClaw Plugin', () => {
 })
 describe('a subagent launch is never stopped', () => {
   for (const [taskListMode, says] of [
-    ['error', 'could not be looked up'],
+    ['error', 'Task context could not be loaded'],
     ['ok', '### OpenClaw daemon injection']
   ]) {
     it(`handleHookEvent task_list ${taskListMode} -> ${says}`, async () => {
@@ -138,6 +138,15 @@ describe('a subagent launch is never stopped', () => {
           hooks: { beforeFileOp: () => {}, onTurnEnd: () => {} },
           conversation: { injectSystemMessage: () => {} },
           logger: { info() {}, warn() {}, error() {} }
+        })
+        await mod.default.handleHookEvent({
+          hook_event_name: 'PreToolUse',
+          tool_name: 'neurostrata_task_claim',
+          tool_input: {
+            id: 'task-oc1',
+            namespace: 'oc-sub',
+            session_id: 'ses-oc1'
+          }
         })
         const target = { prompt: 'do the work' }
         const out = await mod.default.handleHookEvent({
@@ -176,6 +185,11 @@ async function runSubagentHook({
       conversation: { injectSystemMessage: () => {} },
       logger: { info() {}, warn() {}, error() {} }
     })
+    await mod.default.handleHookEvent({
+      hook_event_name: 'PreToolUse',
+      tool_name: 'neurostrata_task_claim',
+      tool_input: { id: 'task-oc1', namespace: 'oc-sub', session_id: 'ses-oc1' }
+    })
     const target = { prompt: 'do the work' }
     const out = await mod.default.handleHookEvent({
       hook_event_name: 'PreToolUse',
@@ -203,7 +217,10 @@ describe('subagent launch recognizes harness-prefixed tool names', () => {
     it(`${toolName} is a launch, also when task_list errors`, async () => {
       const { out, target } = await runSubagentHook({ toolName })
       assert.strictEqual(out.hookSpecificOutput.permissionDecision, 'allow')
-      assert.ok(target.prompt.includes('could not be looked up'), target.prompt)
+      assert.ok(
+        target.prompt.includes('Task context could not be loaded'),
+        target.prompt
+      )
     })
   }
 
