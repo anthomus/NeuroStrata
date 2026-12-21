@@ -939,6 +939,43 @@ pub fn touch(task: &mut Map<String, Value>, session: &str, now: i64, at: &str) -
     true
 }
 
+/// The token a history entry records for `caller_session`: `None` unless it
+/// names a real session (see [`is_session`]).
+pub fn history_token(caller_session: Option<&str>) -> Option<String> {
+    let s = caller_session?.trim();
+    is_session(Some(s)).then(|| opaque_session_token(s))
+}
+
+/// The `by` of a new history entry: the caller's agent name (see
+/// [`is_name`]), else the token of its real session, else `"unknown"`. Never
+/// the raw session id, and never a name stored for another holder: task tools
+/// pass the name `caller_assignee` gives.
+pub fn history_actor(agent: Option<&str>, caller_session: Option<&str>) -> String {
+    agent
+        .map(str::trim)
+        .filter(|a| is_name(a, caller_session.map(str::trim)))
+        .map(String::from)
+        .or_else(|| history_token(caller_session))
+        .unwrap_or_else(|| "unknown".to_string())
+}
+
+/// Whether a history `entry` was written by `caller_session`: by its token, or,
+/// for an entry written before tokens, by its raw `session` (compared trimmed).
+/// An entry with a token is never matched by a raw `session` beside it. A caller that is not a real session (blank, `"unknown"`) matches
+/// nothing, by the same test as [`history_token`].
+pub fn entry_is_from(entry: &serde_json::Value, caller_session: &str) -> bool {
+    let Some(token) = history_token(Some(caller_session)) else {
+        return false;
+    };
+    match entry.get("session_token") {
+        Some(stored) => stored.as_str() == Some(token.as_str()),
+        None => entry
+            .get("session")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| s.trim() == caller_session.trim()),
+    }
+}
+
 /// Deterministic opaque token for a session id. Lets callers compare session
 /// identity without exposing the raw id in task responses.
 pub fn opaque_session_token(session_id: &str) -> String {
@@ -1001,6 +1038,35 @@ pub fn claim_view(c: &Claim, state: KernelClaimState) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn entry_is_from_matches_token_or_old_raw_session_and_never_blank() {
+        let tok = opaque_session_token("ses-1");
+        assert!(entry_is_from(&json!({"session_token": tok}), "ses-1"));
+        assert!(entry_is_from(&json!({"session": "ses-1"}), " ses-1"));
+        assert!(entry_is_from(&json!({"session": " ses-1 "}), "ses-1"));
+        assert!(!entry_is_from(&json!({"session_token": tok}), "ses-2"));
+        // A token decides alone, whatever raw session sits beside it.
+        let both = json!({"session_token": tok, "session": "ses-2"});
+        assert!(entry_is_from(&both, "ses-1"));
+        assert!(!entry_is_from(&both, "ses-2"));
+        assert!(!entry_is_from(
+            &json!({"session_token": 7, "session": "ses-2"}),
+            "ses-2"
+        ));
+        assert!(!entry_is_from(&json!({"session": ""}), ""));
+        assert!(!entry_is_from(&json!({"session": ""}), "  "));
+        assert!(!entry_is_from(&json!({"session": "unknown"}), "unknown"));
+        assert!(!entry_is_from(&json!({"session": "  "}), "  "));
+        for anon in ["", "  ", "unknown", " unknown "] {
+            let t = opaque_session_token(anon);
+            assert!(
+                !entry_is_from(&json!({"session_token": t}), anon),
+                "{anon:?}"
+            );
+            assert!(!entry_is_from(&json!({"session": anon}), anon), "{anon:?}");
+        }
+    }
 
     const NOW: i64 = 1_800_000_000;
 

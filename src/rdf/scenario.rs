@@ -1483,14 +1483,13 @@ pub async fn apply_action_in_scenario(
                 };
                 let note = render_template_string(note_template, &bound_params)
                     .map_err(|f| ActionError::SubmissionRejected(vec![f]))?;
-                let session_tag = format!("scenario_action:{}", definition.slug);
                 let (_bstat, _astat, after_payload) = crate::task::stage_task_transition_at(
                     &task_id,
                     &before_payload,
                     new_status,
                     &note,
                     &effective_principal,
-                    &session_tag,
+                    &format!("scenario_action:{}", definition.slug),
                     now_ts,
                 )
                 .map_err(|e| {
@@ -2116,6 +2115,90 @@ mod tests {
             authenticated_principal: "admin".to_string(),
             requested_principal: Some("bosun".to_string()),
         }
+    }
+
+    #[tokio::test]
+    async fn a_scenario_action_transition_names_the_action_in_via() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = LadybugStore::new(tmp.path().join("db"), 4).expect("store");
+        let ns = "scen-via";
+        store.init(ns).await.expect("init");
+        let sec = admin_sec();
+
+        let task = MemoryPayload {
+            content: "t".to_string(),
+            user_id: "bosun".to_string(),
+            memory_type: "task".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: serde_json::json!({ "task": { "status": "open", "history": [] } }),
+        };
+        store
+            .upsert(ns, "task-1", vec![0.1; 4], task)
+            .await
+            .expect("seed task");
+        let action = MemoryPayload {
+            content: "Action: block-task".to_string(),
+            user_id: "bosun".to_string(),
+            memory_type: "action_type".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: serde_json::json!({
+                "action_type": {
+                    "slug": "block-task",
+                    "title": "Block Task",
+                    "description": "Blocks a task",
+                    "required_role": "editor",
+                    "parameters": {
+                        "task_id": { "param_type": "memory_id", "required": true, "target_memory_type": "task" }
+                    },
+                    "submission_criteria": [],
+                    "effects": [{
+                        "op": "transition_task",
+                        "target_param": "task_id",
+                        "new_status": "blocked",
+                        "note_template": "waiting"
+                    }]
+                }
+            }),
+        };
+        store
+            .upsert(ns, "act-block", vec![0.1; 4], action)
+            .await
+            .expect("seed action");
+        create_scenario(
+            &store,
+            ns,
+            Some("scen-1".to_string()),
+            None,
+            Some(1800),
+            &sec,
+        )
+        .expect("create scenario");
+
+        let mut params = BTreeMap::new();
+        params.insert("task_id".to_string(), serde_json::json!("task-1"));
+        apply_action_in_scenario(&store, ns, "scen-1", "block-task", params, &sec)
+            .await
+            .expect("apply action in scenario");
+
+        let scenario = store
+            .scenarios()
+            .get(ns, "scen-1", chrono::Utc::now().timestamp())
+            .expect("scenario");
+        let staged = scenario.staged_upserts.get("task-1").expect("staged task");
+        let history = staged.metadata["task"]["history"].as_array().unwrap();
+        assert_eq!(history.len(), 1, "{history:?}");
+        let entry = &history[0];
+        assert_eq!(
+            entry["via"],
+            serde_json::json!("scenario_action:block-task")
+        );
+        assert_eq!(entry["by"], serde_json::json!("bosun"));
+        assert!(entry.get("session").is_none(), "{entry}");
+        assert!(entry.get("session_token").is_none(), "{entry}");
     }
 
     #[tokio::test]
