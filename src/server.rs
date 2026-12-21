@@ -4917,6 +4917,7 @@ async fn record_graph_query_for_caller_root(
     // (the one resolver), or to none; without a session: root > lowest id.
     // The last tier keeps the one-task (no worktree stamped) case working.
     let session = crate::task::caller_session_id(caller_session);
+    let mut renewed = false;
     let chosen = match session.as_deref() {
         Some(session_id) => {
             let caller = crate::task::resolve::Caller {
@@ -4935,7 +4936,7 @@ async fn record_graph_query_for_caller_root(
                     crate::task::claim::ReviveCall::Write,
                 )
             }) {
-                crate::task::resolve::renew_seen_at(
+                renewed = crate::task::resolve::renew_seen_at(
                     store,
                     &ns,
                     &row.id,
@@ -4962,6 +4963,21 @@ async fn record_graph_query_for_caller_root(
     let Some(chosen) = chosen else {
         return;
     };
+    // The count and recent_queries are a hint for the task's replies, not a
+    // ledger: the session ledger above records every lookup. Rewriting the
+    // task row on every file a session reads cost about 0.8 s per lookup, so
+    // the row is written for the task's first lookup and then only when the
+    // claim renewal (at most every SEEN_AT_REFRESH_SECS) writes it anyway.
+    let counted = chosen
+        .payload
+        .metadata
+        .get("task")
+        .and_then(|t| t.get("graph_queries_count"))
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    if counted > 0 && !renewed {
+        return;
+    }
     let task_id = chosen.id.clone();
 
     static STAMP_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
