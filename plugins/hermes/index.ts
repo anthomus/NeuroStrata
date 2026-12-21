@@ -12,6 +12,7 @@ import {
   guardSubagentPromptInjection,
   initialize,
   isSubagentTool,
+  launchTaskAfter,
   loadDaemonToken,
   markWorkingSetTouches,
   parseGuardValidate,
@@ -74,6 +75,7 @@ function createHermesShim() {
   let sessionProjectDir: string | undefined
   let activeSessionId: string | null = null
   let activeTaskId: string | null = null
+  let launchTaskId: string | null = null
   let mutationsSinceNote = 0
   const mutationsByScope: Map<string, number> = new Map()
   let executeRegistered = false
@@ -296,6 +298,7 @@ function createHermesShim() {
     resetState()
     activeSessionId = null
     activeTaskId = null
+    launchTaskId = null
     mutationsSinceNote = 0
     mutationsByScope.clear()
   }
@@ -309,14 +312,9 @@ function createHermesShim() {
       if (Object.keys(target).length > 0) targets.push(target)
     }
     if (targets.length === 0) targets.push(asRecord(input))
-    await guardSubagentPromptInjection(
-      targets,
-      config.namespace,
-      activeTaskId,
-      asString(input?.session_id) ??
-        asString(input?.sessionID) ??
-        activeSessionId
-    )
+    // Hermes claims do not carry the host session id yet (#790): the launch
+    // uses only the task this process saw claimed.
+    await guardSubagentPromptInjection(targets, config.namespace, launchTaskId)
   }
 
   async function hermesInitialize(ctx: HermesPluginContext): Promise<void> {
@@ -530,6 +528,7 @@ function createHermesShim() {
       }
       if (name === 'neurostrata_task_complete') activeTaskId = null
       else if (taskId) activeTaskId = taskId
+      launchTaskId = launchTaskAfter(name, args, launchTaskId)
     }
 
     if (HERMES_MUTATING_TOOLS.includes(name)) {
@@ -567,7 +566,10 @@ function createHermesShim() {
           eventId('onTurnEnd', turn.turnId),
           turn.turnId
         )
-        if (result.frame) upsertWorkingSetFrame(turn, result.frame)
+        // Deliver only when the boundary says the frame went out: a turn
+        // that changed nothing must not rewrite the sink (F0595).
+        if (result.changed && result.frame)
+          upsertWorkingSetFrame(turn, result.frame)
       } catch {
         // Turn-boundary GC is fail-soft.
       }
@@ -614,6 +616,7 @@ function createHermesShim() {
       session_id: event.session_id,
       tool_use_id: event.tool_use_id
     })
+    launchTaskId = launchTaskAfter(name, toolInput, launchTaskId)
     if (isSubagentTool(name)) {
       await injectSubagent({
         tool: name,
@@ -655,7 +658,7 @@ function createHermesShim() {
       hookSpecificOutput: {
         hookEventName: 'PreToolUse',
         permissionDecision: 'allow',
-        ...(scoped ? { updatedInput: toolInput } : {})
+        ...(scoped || isSubagentTool(name) ? { updatedInput: toolInput } : {})
       }
     }
   }

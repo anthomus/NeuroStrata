@@ -582,13 +582,20 @@ test('subagent launch goes ahead when task_list errors (beforeToolCall)', async 
       },
       logger: { info() {}, warn() {}, error() {} }
     })
+    await hooks.beforeToolCall({
+      tool: 'neurostrata_task_claim',
+      input: { id: 'task-h1', namespace: 'hermes', session_id: 'ses-h1' }
+    })
     const target = { prompt: 'do the work' }
     await hooks.beforeToolCall({
       tool: 'subagent',
       session_id: 'ses-h1',
       input: target
     })
-    assert.ok(target.prompt.includes('could not be looked up'), target.prompt)
+    assert.ok(
+      target.prompt.includes('Task context could not be loaded'),
+      target.prompt
+    )
   } finally {
     mod.resetState()
     server.close()
@@ -597,7 +604,7 @@ test('subagent launch goes ahead when task_list errors (beforeToolCall)', async 
 
 test('subagent hook allows the launch with and without the daemon block', async () => {
   for (const [taskListMode, says] of [
-    ['error', 'could not be looked up'],
+    ['error', 'Task context could not be loaded'],
     ['ok', '### Hermes daemon injection']
   ]) {
     const { server, url } = await createMockDaemonServer(0, { taskListMode })
@@ -613,6 +620,11 @@ test('subagent hook allows the launch with and without the daemon block', async 
           strictMode: false
         },
         logger: { info() {}, warn() {}, error() {} }
+      })
+      await mod.default.handleHookEvent({
+        hook_event_name: 'PreToolUse',
+        tool_name: 'neurostrata_task_claim',
+        tool_input: { id: 'task-h1', namespace: 'hermes', session_id: 'ses-h1' }
       })
       const target = { prompt: 'do the work' }
       const out = await mod.default.handleHookEvent({
@@ -686,6 +698,10 @@ test('spawn_agent allows with the daemon block', async () => {
         }
       },
       logger: { info() {}, warn() {}, error() {} }
+    })
+    await hooks.beforeToolCall({
+      tool: 'neurostrata_task_claim',
+      input: { id: 'task-h1', namespace: 'hermes', session_id: 'ses-h1' }
     })
     const target = { prompt: 'do the work' }
     await hooks.beforeToolCall({
