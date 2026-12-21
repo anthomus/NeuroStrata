@@ -7657,7 +7657,10 @@ async fn record_graph_query_inner(
     // under the per-task claim lock from the claim path so concurrent dispatches
     // cannot lose increments across their `.await` points.
     if count_task {
-        let rows = store.list(&ns, None, Some("task")).await.unwrap_or_default();
+        let rows = store
+            .list(&ns, None, Some("task"))
+            .await
+            .unwrap_or_default();
         if let Some(r) = rows
             .iter()
             .filter(|r| gate::is_task(r) && gate::task_status(r) == Status::InProgress)
@@ -7774,8 +7777,20 @@ pub(crate) fn current_session_id() -> String {
 /// JSON ledger — never memory rows, so no ReBAC or mesh surface sees them.
 pub async fn record_tool_receipt(
     store: &Arc<dyn VectorStore>,
+    fields: tool_receipts::ReceiptFields,
+    caller_root: Option<&str>,
+) {
+    record_tool_receipt_with(store, fields, caller_root, true).await
+}
+
+/// [`record_tool_receipt`]; `renew_claim: false` leaves the claim renewal to
+/// the handler. A file lookup renews in its own handler so the renewal's
+/// write carries its lookup count; a receipt renewal would carry none.
+pub async fn record_tool_receipt_with(
+    store: &Arc<dyn VectorStore>,
     mut fields: tool_receipts::ReceiptFields,
     caller_root: Option<&str>,
+    renew_claim: bool,
 ) {
     if check_namespace(&fields.namespace).is_err() {
         return;
@@ -7823,9 +7838,10 @@ pub async fn record_tool_receipt(
                         agent_id: None,
                     };
                     let own = resolve::active_task_for(&rows, &caller, is_active);
-                    if let Some(row) = own
-                        .filter(|r| resolve::renewal_due(r, &caller, now, claim::ReviveCall::Write))
-                    {
+                    if let Some(row) = own.filter(|r| {
+                        renew_claim
+                            && resolve::renewal_due(r, &caller, now, claim::ReviveCall::Write)
+                    }) {
                         resolve::renew_seen_at(
                             store,
                             &ns,

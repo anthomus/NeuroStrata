@@ -182,33 +182,27 @@ pub(crate) async fn renew_seen_at(
     folder: Option<&str>,
     call: claim::ReviveCall,
 ) -> bool {
-    renew_seen_at_and(
-        store,
-        namespace,
-        task_id,
-        caller_session,
-        now,
+    let caller = Caller {
+        session_id: caller_session,
         folder,
-        call,
-        |_| {},
-    )
-    .await
+        agent_id: None,
+    };
+    renew_seen_at_and(store, namespace, task_id, &caller, now, call, |_| {}).await
 }
 
 /// [`renew_seen_at`], and `also` edits the task object in the same locked
 /// write, so a caller's extra fields land only when the renewal does and
 /// cannot overwrite a writer that committed in between.
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn renew_seen_at_and(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
     task_id: &str,
-    caller_session: &str,
+    caller: &Caller<'_>,
     now: i64,
-    folder: Option<&str>,
     call: claim::ReviveCall,
     also: impl FnOnce(&mut serde_json::Map<String, Value>),
 ) -> bool {
+    let (caller_session, folder) = (caller.session_id, caller.folder);
     if !claim::is_session(Some(caller_session)) {
         return false;
     }
@@ -220,6 +214,10 @@ pub(crate) async fn renew_seen_at_and(
     if task.status() != super::machine::Status::InProgress {
         return false;
     }
+    // Read the clock again under the lock: a caller that waited here behind
+    // another renewal must see that renewal's stamp as fresh, not as
+    // future-dated, so it neither renews twice nor moves seen_at back.
+    let now = now.max(chrono::Utc::now().timestamp());
     let value = task
         .payload
         .metadata

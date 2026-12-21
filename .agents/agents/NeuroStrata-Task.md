@@ -33,7 +33,7 @@ You are an autonomous task-completion subagent governed by the **NeuroStrata 3-T
   - `neurostrata_related` (`namespace`, `id`, `max_hops`)
   - `neurostrata_search_memory` (`mode`: `"hybrid"` (default) | `"vector"` | `"lexical"` | `"lexical-inhouse"`, optional `include_references: true`)
   - `neurostrata_sparql_query`
-- Every lookup records into `.NeuroStrata/session_queries.json`; `task.graph_queries_count` moves on file lookups (`neurostrata_memories_for_file`, `neurostrata_context_plan` file_touch) only when they renew the caller's claim; `neurostrata_related`, `neurostrata_search_memory` and `neurostrata_sparql_query` renew without counting; `neurostrata_locate`, `neurostrata_object_view` and `neurostrata_diff_tour` count every call.
+- Every lookup records into `.NeuroStrata/session_queries.json`; `task.graph_queries_count` moves on file lookups (`neurostrata_memories_for_file`, `neurostrata_context_plan` file_touch) only when they renew the caller's claim; `neurostrata_related`, `neurostrata_search_memory` and `neurostrata_sparql_query` renew without counting; `neurostrata_locate`, `neurostrata_object_view` and `neurostrata_taxonomy` count every call, and `neurostrata_diff_tour` counts once per changed file.
 - **Verifiable Graph-First predicate:** Before editing any file, check whether its path and governing memory IDs (`mem-...`) are already listed under `### NeuroStrata Task & Graph Context` in your prompt. For any file you touch that is NOT listed in that block, call `neurostrata_memories_for_file` first.
 - When touching external crates/libraries/SDKs, query `tools.context7["resolve-library-id"]` and `tools.context7["query-docs"]` via `execute` so implementations use idiomatic APIs.
 

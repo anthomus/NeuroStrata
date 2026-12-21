@@ -620,7 +620,7 @@ async fn _with_watch_inner(call: McpCall) -> Value {
                                 "namespace": { "type": "string", "description": "The exact project name (e.g., 'NeuroStrata')." },
                                 "path": { "type": "string", "description": "The file path (e.g. src/lib.rs), normalized the same way ingestion normalizes it." },
                                 "project_root": { "type": "string", "description": "Optional absolute path to the project root." },
-                                "session_id": { "type": "string", "description": "Optional. Names the calling session. When that session holds the claim on its active task and the claim is due for renewal, the lookup renews it and updates the task's lookup count." },
+                                "session_id": { "type": "string", "description": "Optional. Names the calling session. When that session holds the claim on its active task, the claim is due for renewal, and project_root (if given) is the claim's own folder, the lookup renews it and updates the task's lookup count." },
                                 "symbol": { "type": "string", "description": "Optional code symbol (e.g. startSync()) to look up governance for." },
                                 "include_ancestors": { "type": "boolean", "description": "Include memories governing ancestor directories. Default true." },
                                 "memory_types": { "type": "array", "items": { "type": "string" }, "description": "Memory types to return. Default [\"rule\",\"fact\",\"procedure\"]." },
@@ -2545,7 +2545,17 @@ async fn _with_watch_inner(call: McpCall) -> Value {
                                         fields.trigger_id = followed_trigger;
                                     }
                                 }
-                                crate::task::record_tool_receipt(&store, fields, caller_root).await;
+                                // A file lookup's handler owns the renewal, so
+                                // its write carries the lookup count.
+                                let file_lookup =
+                                    name == "neurostrata_memories_for_file" || is_file_touch;
+                                crate::task::record_tool_receipt_with(
+                                    &store,
+                                    fields,
+                                    caller_root,
+                                    !file_lookup,
+                                )
+                                .await;
                             }
                         }
                     } else if matches!(
@@ -4974,9 +4984,8 @@ async fn record_graph_query_for_caller_root(
         store,
         &ns,
         &chosen.id,
-        &session_id,
+        &caller,
         now,
-        root,
         crate::task::claim::ReviveCall::Write,
         stamp,
     )
@@ -20963,6 +20972,51 @@ mod tests {
         );
     }
 
+    /// A lookup that read the clock before waiting behind another renewal
+    /// does not renew or count again: the locked write reads the clock
+    /// itself, so the other renewal's stamp is fresh, not future-dated.
+    #[tokio::test]
+    async fn graph_query_renewal_with_an_older_clock_counts_once() {
+        let store: Arc<dyn VectorStore> = Arc::new(crate::guard::testkit::MockStore::new());
+        let ns = "LookupRenewalClock";
+        let vector = StubEmbedder.embed("seed").await.unwrap();
+        let mut task = payload("a task");
+        task.memory_type = "task".to_string();
+        task.metadata = task_claimed_by("s1");
+        store
+            .upsert(ns, "task-a", vector, task)
+            .await
+            .expect("seed task");
+        let caller = crate::task::resolve::Caller {
+            session_id: "s1",
+            folder: None,
+            agent_id: None,
+        };
+        let now = chrono::Utc::now().timestamp();
+        let bump = |obj: &mut serde_json::Map<String, Value>| {
+            let n = obj
+                .get("graph_queries_count")
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            obj.insert("graph_queries_count".into(), serde_json::json!(n + 1));
+        };
+        let call = crate::task::claim::ReviveCall::Write;
+        let renew = |at: i64| {
+            crate::task::resolve::renew_seen_at_and(&store, ns, "task-a", &caller, at, call, bump)
+        };
+        assert!(renew(now).await, "the due renewal writes");
+        let seen =
+            |row: &crate::traits::MemoryPayload| row.metadata["task"]["claim"]["seen_at"].clone();
+        let before = seen(&store.get(ns, "task-a").await.unwrap().unwrap().1);
+        assert!(!renew(now - 30).await, "a stale clock does not renew again");
+        let row = store.get(ns, "task-a").await.unwrap().unwrap().1;
+        assert_eq!(
+            row.metadata["task"]["graph_queries_count"].as_i64(),
+            Some(1)
+        );
+        assert_eq!(seen(&row), before, "seen_at never moves back");
+    }
+
     /// A completion committed after the lookup chose the task and before its
     /// locked write is not overwritten: the write re-reads the row under the
     /// task's claim lock and finds it no longer in progress.
@@ -22361,6 +22415,53 @@ mod tests {
         );
     }
 
+    /// Through the full tools/call dispatch, a holder's lookup whose claim is
+    /// due raises the count to 1: the post-dispatch receipt leaves the
+    /// renewal to the lookup, so the renewal's write carries the count.
+    #[tokio::test]
+    async fn memories_for_file_dispatch_counts_a_due_lookup() {
+        let (store, _rule_id) = store_with_one_rule("probe").await;
+        let vector = StubEmbedder.embed("task").await.unwrap();
+        let mut task_payload = payload("task");
+        task_payload.memory_type = "task".to_string();
+        task_payload.metadata = task_claimed_by("ses-a");
+        store
+            .upsert("probe", "task-active", vector, task_payload)
+            .await
+            .expect("seed active task");
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join(".NeuroStrata")).unwrap();
+        let request = JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Some(serde_json::json!(1)),
+            method: "tools/call".to_string(),
+            params: Some(serde_json::json!({
+                "name": "neurostrata_memories_for_file",
+                "arguments": {
+                    "namespace": "probe", "path": "src/lib.rs",
+                    "project_root": tmp.path().to_string_lossy(),
+                    "session_id": "ses-a",
+                }
+            })),
+        };
+        let (bus, _seen) = recording_bus();
+        let reply = process_mcp_request(
+            request,
+            Arc::new(StubEmbedder),
+            store.clone(),
+            Arc::new(crate::ingest_jobs::IngestJobs::new()),
+            None,
+            bus,
+        )
+        .await;
+        let (_, task) = store.get("probe", "task-active").await.unwrap().unwrap();
+        assert_eq!(
+            task.metadata["task"]["graph_queries_count"],
+            serde_json::json!(1),
+            "{reply}"
+        );
+    }
+
     /// A file touch writes a ledger row per looked-up file; the task's count
     /// moves only on the lookup that renews the claim, so a second file right
     /// after leaves it. A control call with no files records nothing.
@@ -22493,11 +22594,21 @@ mod tests {
         assert_eq!(b.metadata["task"]["graph_queries_count"], Value::Null);
 
         let touch = serde_json::json!({
-            "namespace": "probe", "trigger": "file_touch", "files": ["src/lib.rs"],
+            "namespace": "probe", "trigger": "file_touch", "files": ["src/main.rs"],
             "project_root": root_b.to_string_lossy(),
         });
-        let ledger = crate::context::delivered::DeliveredLedger::default();
-        file_touch_plan(&touch, &store, &ledger).await;
+        let delivered = crate::context::delivered::DeliveredLedger::default();
+        file_touch_plan(&touch, &store, &delivered).await;
+        let doc: Value = serde_json::from_str(&std::fs::read_to_string(&ledger).unwrap())
+            .expect("valid ledger JSON");
+        assert!(
+            doc["queries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|q| q["query"] == "src/main.rs"),
+            "the file touch's own ledger row is missing: {doc}"
+        );
         let (_, a) = store.get("probe", "task-A").await.unwrap().unwrap();
         let (_, b) = store.get("probe", "task-B").await.unwrap().unwrap();
         assert_eq!(

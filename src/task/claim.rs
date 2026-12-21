@@ -2493,8 +2493,8 @@ mod tests {
         (
             "src/task/resolve.rs",
             "agent_id:",
-            1,
-            "Caller carries the fragment into the resolver",
+            2,
+            "Caller carries the fragment into the resolver; renew_seen_at builds a session Caller with none",
         ),
         (
             "src/task/resolve.rs",
