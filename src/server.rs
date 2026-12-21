@@ -20833,7 +20833,7 @@ mod tests {
     /// claim: a due lookup stamps, one right after does not, and another
     /// session's lookup never does. The ledger records every lookup.
     #[tokio::test]
-    async fn a_lookup_counts_on_the_task_only_when_it_renews_the_claim() {
+    async fn graph_query_counts_on_the_task_only_when_it_renews_the_claim() {
         let store: Arc<dyn VectorStore> = Arc::new(crate::guard::testkit::MockStore::new());
         let ns = "LookupCountOnRenewal";
         let vector = StubEmbedder.embed("seed").await.unwrap();
