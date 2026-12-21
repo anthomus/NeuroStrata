@@ -5481,11 +5481,11 @@ mod tests {
         owner: &str,
         mesh: Option<serde_json::Value>,
     ) -> (
+        crate::test_support::TempTestDir,
         std::sync::Arc<dyn VectorStore>,
         VaultSyncConfig,
         String,
         crate::traits::MemoryPayload,
-        crate::test_support::TempTestDir,
     ) {
         let root = crate::test_support::temp_test_dir(&format!("ns-vault-{label}"));
         let vault = root.join("vault");
@@ -5594,7 +5594,7 @@ mod tests {
         literal.canonical_sha256 = literal.fingerprint();
         std::fs::write(vault.join("preferred.md"), literal.to_markdown()).expect("write preferred");
 
-        (store, config, preferred, before, root)
+        (root, store, config, preferred, before)
     }
 
     async fn assert_declarer_head_unchanged(
@@ -5652,7 +5652,7 @@ mod tests {
     #[tokio::test]
     async fn unchanged_foreign_declarer_does_not_rebind_protected_edges() {
         let ns = "vaultforeign";
-        let (store, config, preferred, before, _root) =
+        let (_root, store, config, preferred, before) =
             seed_unchanged_alias_declarer("foreign-unchanged", ns, "peer-a", None).await;
         let root = config.project_root.clone().expect("root");
         let result = import_vault(config, store.clone(), std::sync::Arc::new(TestEmbedder))
@@ -5682,7 +5682,7 @@ mod tests {
     #[tokio::test]
     async fn unchanged_mesh_owned_declarer_does_not_rebind_protected_edges() {
         let ns = "vaultmesh";
-        let (store, config, preferred, before, _root) = seed_unchanged_alias_declarer(
+        let (_root, store, config, preferred, before) = seed_unchanged_alias_declarer(
             "mesh-unchanged",
             ns,
             "me",
@@ -5721,7 +5721,7 @@ mod tests {
     #[tokio::test]
     async fn owned_unchanged_declarer_still_rebinds_preferred_target() {
         let ns = "vaultowned";
-        let (store, config, preferred, before, _root) =
+        let (_root, store, config, preferred, before) =
             seed_unchanged_alias_declarer("owned-unchanged", ns, "me", None).await;
         let root = config.project_root.clone().expect("root");
         let result = import_vault(config, store.clone(), std::sync::Arc::new(TestEmbedder))

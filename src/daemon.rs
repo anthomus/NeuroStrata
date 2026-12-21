@@ -3978,9 +3978,7 @@ mod tests {
     /// directories so an earlier run's leftover can never be read as this
     /// run's output.
     fn scratch_root(tag: &str) -> crate::test_support::TempTestDir {
-        let dir =
-            crate::test_support::temp_test_path(&format!("neurostrata-daemon-bus-test-{tag}"));
-        dir
+        crate::test_support::temp_test_path(&format!("neurostrata-daemon-bus-test-{tag}"))
     }
 
     /// What the daemon registers and what its store then sees, one level below

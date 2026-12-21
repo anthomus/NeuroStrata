@@ -105,8 +105,7 @@ impl AsRef<std::path::Path> for TempTestDir {
     }
 }
 
-/// A [`TempTestDir`] that exists and is empty. `prefix` starts the name of the
-/// folder in the temp dir.
+/// A [`TempTestDir`] that exists and is empty. `prefix` starts its name.
 pub(crate) fn temp_test_dir(prefix: &str) -> TempTestDir {
     let dir = temp_test_path(prefix);
     std::fs::create_dir(&dir).expect("create a temp folder for the test");
@@ -117,13 +116,14 @@ pub(crate) fn temp_test_dir(prefix: &str) -> TempTestDir {
 /// opens a database there or checks that the code creates the folder.
 pub(crate) fn temp_test_path(prefix: &str) -> TempTestDir {
     let dir = tempfile::Builder::new()
-        .prefix(&format!("{prefix}-"))
+        .prefix("ns-test-")
         .tempdir()
         .expect("create a temp folder for the test");
-    TempTestDir {
-        path: dir.path().join("t"),
-        _dir: dir,
-    }
+    // The random part keeps the names of two folders with one prefix distinct.
+    let outer = dir.path().file_name().unwrap().to_string_lossy();
+    let unique = outer.trim_start_matches("ns-test-");
+    let path = dir.path().join(format!("{prefix}-{unique}"));
+    TempTestDir { path, _dir: dir }
 }
 
 impl AsRef<std::ffi::OsStr> for TempTestDir {

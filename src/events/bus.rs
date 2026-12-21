@@ -2629,9 +2629,7 @@ mod tests {
     }
 
     fn outbox_dir(tag: &str) -> crate::test_support::TempTestDir {
-        let dir =
-            crate::test_support::temp_test_path(&format!("neurostrata-bus-outbox-test-{tag}"));
-        dir
+        crate::test_support::temp_test_path(&format!("neurostrata-bus-outbox-test-{tag}"))
     }
 
     fn seeded_outbox(dir: &std::path::Path) -> EventOutbox {

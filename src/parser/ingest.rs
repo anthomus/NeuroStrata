@@ -7664,11 +7664,11 @@ use super::x;"#;
     async fn ingest_twice_with_carry_fault(
         fault: CarryFault,
     ) -> (
+        crate::test_support::TempTestDir,
+        crate::test_support::TempTestDir,
         anyhow::Result<()>,
         Arc<dyn VectorStore>,
         String,
-        crate::test_support::TempTestDir,
-        crate::test_support::TempTestDir,
     ) {
         let db = crate::test_support::temp_test_dir("ns-carry-db");
         let inner: Arc<dyn VectorStore> = Arc::new(
@@ -7727,7 +7727,7 @@ use super::x;"#;
             &[],
         )
         .await;
-        (outcome, inner, source_key, dir, db)
+        (dir, db, outcome, inner, source_key)
     }
 
     /// The assertions every carry fault must satisfy: the ingest fails naming
@@ -7765,7 +7765,7 @@ use super::x;"#;
 
     #[tokio::test]
     async fn par04_failed_carry_forward_upsert_aborts_the_ingest() {
-        let (outcome, inner, source_key, dir, db) =
+        let (dir, db, outcome, inner, source_key) =
             ingest_twice_with_carry_fault(CarryFault::Upsert).await;
         assert_carry_fault_aborted(outcome);
         assert_generation_1_survives(&inner, &source_key).await;
@@ -7777,7 +7777,7 @@ use super::x;"#;
     async fn par04_failed_carry_forward_list_aborts_the_ingest() {
         // Largest blast radius: a failed list of the previous generation's
         // rows used to carry nothing at all and still publish.
-        let (outcome, inner, source_key, dir, db) =
+        let (dir, db, outcome, inner, source_key) =
             ingest_twice_with_carry_fault(CarryFault::List).await;
         assert_carry_fault_aborted(outcome);
         assert_generation_1_survives(&inner, &source_key).await;
@@ -7789,7 +7789,7 @@ use super::x;"#;
     async fn par04_failed_carry_forward_get_aborts_the_ingest() {
         // At the row fetch: a failed get used to drop that node from the new
         // generation and still publish.
-        let (outcome, inner, source_key, dir, db) =
+        let (dir, db, outcome, inner, source_key) =
             ingest_twice_with_carry_fault(CarryFault::Get).await;
         assert_carry_fault_aborted(outcome);
         assert_generation_1_survives(&inner, &source_key).await;

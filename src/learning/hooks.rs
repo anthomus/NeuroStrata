@@ -950,8 +950,7 @@ mod tests {
     use serde_json::json as j;
 
     fn tmp_dir(tag: &str) -> crate::test_support::TempTestDir {
-        let p = crate::test_support::temp_test_path(&format!("cap-e-hooks-{tag}"));
-        p
+        crate::test_support::temp_test_path(&format!("cap-e-hooks-{tag}"))
     }
 
     struct NoDup;
