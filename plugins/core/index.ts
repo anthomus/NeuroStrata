@@ -10179,6 +10179,13 @@ async function taskListUntil(
   }
 }
 
+/** A launch's task and its prompt block; `failed`: either could not be loaded. */
+export type SubagentPromptInjectionResult = {
+  taskId: string | null
+  injection: string | null
+  failed: boolean
+}
+
 /**
  * The task a subagent launch belongs to, and its prompt block. With a session id it is a task that caller holds, never
  * another session's or another subagent's: a subagent's own claim first, then
@@ -10194,11 +10201,7 @@ export async function resolveSubagentPromptInjection(
   sessionId?: string | null,
   agentId?: string,
   deadline = Date.now() + config.subagentLookupTimeoutMs
-): Promise<{
-  taskId: string | null
-  injection: string | null
-  failed: boolean
-}> {
+): Promise<SubagentPromptInjectionResult> {
   const listing = { namespace, status: 'in_progress' }
   const caller = sessionId ? callerSession(sessionId, agentId) : null
   const session = caller?.sessionId ?? null
