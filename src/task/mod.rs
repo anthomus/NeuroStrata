@@ -21628,7 +21628,7 @@ exit 0
         let got = receipt_ledger_root(None, &store, "RLR_EXPIRED").await;
         assert_eq!(
             got,
-            Some(active_root),
+            Some(active_root.to_path_buf()),
             "active relocated row must win over expired canonical"
         );
 
