@@ -652,9 +652,8 @@ mod tests {
     use super::*;
     use std::fs;
 
-    fn make_temp_dir(name: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("ns-gliner-{}", name));
-        let _ = std::fs::remove_dir_all(&dir);
+    fn make_temp_dir(name: &str) -> crate::test_support::TempTestDir {
+        let dir = crate::test_support::temp_test_dir(&format!("ns-gliner-{name}"));
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }

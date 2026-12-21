@@ -17479,14 +17479,8 @@ mod tests {
     /// the payload shape without touching the operator's home config.
     #[test]
     fn path_only_storage_status_dispatches_wal_age_and_persisted_recovery() {
-        let root = std::env::temp_dir().join(format!(
-            "ns-storage-status-cli-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
+        let root_tmp = crate::test_support::temp_test_dir("ns-storage-status-cli");
+        let root = root_tmp.path().join("ns-storage-status-cli");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let db = root.join("cli.lbug");
@@ -18494,11 +18488,8 @@ mod tests {
         let previous = std::env::var("NEUROSTRATA_MODEL").ok();
         std::env::remove_var("NEUROSTRATA_MODEL");
 
-        let root = std::env::temp_dir().join(format!(
-            "ns-write-half-{}-{}",
-            std::process::id(),
-            uuid::Uuid::new_v4()
-        ));
+        let root_tmp = crate::test_support::temp_test_dir("ns-write-half");
+        let root = root_tmp.path().join("ns-write-half");
         let config_dir = root.join("config");
         std::fs::create_dir_all(&config_dir).unwrap();
         let write_config = |model: &str| {
@@ -18574,11 +18565,8 @@ mod tests {
         let previous = std::env::var("NEUROSTRATA_MODEL").ok();
         std::env::remove_var("NEUROSTRATA_MODEL");
 
-        let root = std::env::temp_dir().join(format!(
-            "ns-write-half-msg-{}-{}",
-            std::process::id(),
-            uuid::Uuid::new_v4()
-        ));
+        let root_tmp = crate::test_support::temp_test_dir("ns-write-half-msg");
+        let root = root_tmp.path().join("ns-write-half-msg");
         let config_dir = root.join("config");
         std::fs::create_dir_all(&config_dir).unwrap();
         let write_config = |model: &str| {
@@ -18651,11 +18639,8 @@ mod tests {
         let previous = std::env::var("NEUROSTRATA_MODEL").ok();
         std::env::remove_var("NEUROSTRATA_MODEL");
 
-        let root = std::env::temp_dir().join(format!(
-            "ns-write-half-generic-{}-{}",
-            std::process::id(),
-            uuid::Uuid::new_v4()
-        ));
+        let root_tmp = crate::test_support::temp_test_dir("ns-write-half-generic");
+        let root = root_tmp.path().join("ns-write-half-generic");
         let config_dir = root.join("config");
         std::fs::create_dir_all(&config_dir).unwrap();
         std::fs::write(
@@ -18705,11 +18690,8 @@ mod tests {
         let previous = std::env::var("NEUROSTRATA_MODEL").ok();
         std::env::remove_var("NEUROSTRATA_MODEL");
 
-        let root = std::env::temp_dir().join(format!(
-            "ns-write-half-identity-{}-{}",
-            std::process::id(),
-            uuid::Uuid::new_v4()
-        ));
+        let root_tmp = crate::test_support::temp_test_dir("ns-write-half-identity");
+        let root = root_tmp.path().join("ns-write-half-identity");
         let config_dir = root.join("config");
         std::fs::create_dir_all(&config_dir).unwrap();
         std::fs::write(
@@ -18782,11 +18764,8 @@ mod tests {
     #[tokio::test]
     async fn stub_embedder_vector_round_trips_through_the_store() {
         use crate::traits::VectorStore;
-        let dir = std::env::temp_dir().join(format!(
-            "ns-stub-roundtrip-{}-{}",
-            std::process::id(),
-            uuid::Uuid::new_v4()
-        ));
+        let dir_tmp = crate::test_support::temp_test_dir("ns-stub-roundtrip");
+        let dir = dir_tmp.path().join("ns-stub-roundtrip");
         let store: Arc<dyn VectorStore> =
             Arc::new(crate::store::LadybugStore::for_testing(&dir, 4).expect("open temp"));
         store.init("probe").await.expect("init");
@@ -18818,11 +18797,8 @@ mod tests {
     #[tokio::test]
     async fn metrics_query_by_stage_name_only_sweeps_all_kinds() {
         use crate::time_series::{MetricKind, ALL_METRIC_KINDS};
-        let dir = std::env::temp_dir().join(format!(
-            "ns-metrics-sweep-{}-{}",
-            std::process::id(),
-            uuid::Uuid::new_v4()
-        ));
+        let dir_tmp = crate::test_support::temp_test_dir("ns-metrics-sweep");
+        let dir = dir_tmp.path().join("ns-metrics-sweep");
         let store: Arc<dyn VectorStore> =
             Arc::new(crate::store::LadybugStore::for_testing(&dir, 4).expect("open temp"));
         store.init("probe").await.expect("init");
@@ -20006,7 +19982,8 @@ mod tests {
     /// `graph_expanded_ids` disappears on exactly the path callers hit most.
     #[tokio::test]
     async fn lexical_empty_results_report_include_related_warning_and_graph_contract() {
-        let dir = std::env::temp_dir().join(format!("ns-lex-empty-{}", uuid::Uuid::new_v4()));
+        let dir_tmp = crate::test_support::temp_test_dir("ns-lex-empty");
+        let dir = dir_tmp.path().join("ns-lex-empty");
         let store: Arc<dyn VectorStore> = Arc::new(
             crate::store::ladybug::LadybugStore::for_testing(&dir, 4).expect("open temp database"),
         );
@@ -20412,9 +20389,9 @@ mod tests {
     }
 
     async fn store_with_one_rule(namespace: &str) -> (Arc<dyn VectorStore>, String) {
-        let dir = std::env::temp_dir().join(format!("ns-supersede-{}", uuid::Uuid::new_v4()));
         let store: Arc<dyn VectorStore> = Arc::new(
-            crate::store::ladybug::LadybugStore::for_testing(&dir, 4).expect("open temp database"),
+            crate::store::ladybug::LadybugStore::for_testing_in_temp("ns-supersede", 4)
+                .expect("open temp database"),
         );
         store.init(namespace).await.expect("create the schema");
         let id = uuid::Uuid::new_v4().to_string();
@@ -20986,7 +20963,8 @@ mod tests {
 
     #[tokio::test]
     async fn capability_fixture_add_memory_survives_reopen() {
-        let dir = std::env::temp_dir().join(format!("ns-cap-fixture-{}", uuid::Uuid::new_v4()));
+        let dir_tmp = crate::test_support::temp_test_dir("ns-cap-fixture");
+        let dir = dir_tmp.path().join("ns-cap-fixture");
         let store: Arc<dyn VectorStore> = Arc::new(
             crate::store::ladybug::LadybugStore::for_testing(&dir, 4).expect("open temp database"),
         );
@@ -21028,9 +21006,9 @@ mod tests {
 
     // ── Capability C remediation: production presentation surfaces ────────
     async fn store_with_deprecated_rule(namespace: &str) -> (Arc<dyn VectorStore>, String) {
-        let dir = std::env::temp_dir().join(format!("ns-capc-{}", uuid::Uuid::new_v4()));
         let store: Arc<dyn VectorStore> = Arc::new(
-            crate::store::ladybug::LadybugStore::for_testing(&dir, 4).expect("open temp database"),
+            crate::store::ladybug::LadybugStore::for_testing_in_temp("ns-capc", 4)
+                .expect("open temp database"),
         );
         store.init(namespace).await.expect("init schema");
         let id = uuid::Uuid::new_v4().to_string();
@@ -21138,7 +21116,8 @@ mod tests {
     #[tokio::test]
     async fn memories_for_file_max_chars_sends_whole_or_pointer_never_cut() {
         let namespace = "probe";
-        let dir = std::env::temp_dir().join(format!("ns-whole-{}", uuid::Uuid::new_v4()));
+        let dir_tmp = crate::test_support::temp_test_dir("ns-whole");
+        let dir = dir_tmp.path().join("ns-whole");
         let store: Arc<dyn VectorStore> = Arc::new(
             crate::store::ladybug::LadybugStore::for_testing(&dir, 4).expect("open temp database"),
         );
@@ -23790,7 +23769,8 @@ mod tests {
     /// after the copies, and the agent reads each one to decide.
     #[tokio::test]
     async fn supersede_lists_the_nearest_live_rules_and_facts() {
-        let dir = std::env::temp_dir().join(format!("ns-supersede-{}", uuid::Uuid::new_v4()));
+        let dir_tmp = crate::test_support::temp_test_dir("ns-supersede");
+        let dir = dir_tmp.path().join("ns-supersede");
         let store: Arc<dyn VectorStore> = Arc::new(
             crate::store::ladybug::LadybugStore::for_testing(&dir, 4).expect("open temp database"),
         );
@@ -23942,9 +23922,9 @@ mod tests {
     /// claim and enough fillers just off the other claim's vector to fill its
     /// candidate pool. Returns the listed ids, the copy's id and the reply.
     async fn similar_after_rewrite(which: RewriteCopy) -> (Vec<String>, String, String) {
-        let dir = std::env::temp_dir().join(format!("ns-supersede-{}", uuid::Uuid::new_v4()));
         let store: Arc<dyn VectorStore> = Arc::new(
-            crate::store::ladybug::LadybugStore::for_testing(&dir, 4).expect("open temp database"),
+            crate::store::ladybug::LadybugStore::for_testing_in_temp("ns-supersede", 4)
+                .expect("open temp database"),
         );
         store.init("probe").await.unwrap();
         let old_text = "build every container image with podman and never call another container engine in this repository";
@@ -24121,7 +24101,8 @@ mod tests {
     /// copies of the same type.
     #[tokio::test]
     async fn supersede_of_a_context_memory_lists_its_live_context_copy() {
-        let dir = std::env::temp_dir().join(format!("ns-supersede-{}", uuid::Uuid::new_v4()));
+        let dir_tmp = crate::test_support::temp_test_dir("ns-supersede");
+        let dir = dir_tmp.path().join("ns-supersede");
         let store: Arc<dyn VectorStore> = Arc::new(
             crate::store::ladybug::LadybugStore::for_testing(&dir, 4).expect("open temp database"),
         );
@@ -24266,7 +24247,8 @@ mod tests {
     /// only to archive the new row if it says the same.
     #[tokio::test]
     async fn add_memory_never_offers_a_mesh_row_a_judgment_model_matched_for_retiring() {
-        let dir = std::env::temp_dir().join(format!("ns-add-nearest-{}", uuid::Uuid::new_v4()));
+        let dir_tmp = crate::test_support::temp_test_dir("ns-add-nearest");
+        let dir = dir_tmp.path().join("ns-add-nearest");
         let store: Arc<dyn VectorStore> = Arc::new(
             crate::store::ladybug::LadybugStore::for_testing(&dir, 4).expect("open temp database"),
         );
@@ -24308,7 +24290,8 @@ mod tests {
     /// line or by the nearest list.
     #[tokio::test]
     async fn add_memory_does_not_name_a_matched_row_the_caller_may_not_read() {
-        let dir = std::env::temp_dir().join(format!("ns-add-nearest-{}", uuid::Uuid::new_v4()));
+        let dir_tmp = crate::test_support::temp_test_dir("ns-add-nearest");
+        let dir = dir_tmp.path().join("ns-add-nearest");
         let store: Arc<dyn VectorStore> = Arc::new(
             crate::store::ladybug::LadybugStore::for_testing(&dir, 4).expect("open temp database"),
         );
@@ -24367,7 +24350,8 @@ mod tests {
     /// from the mesh.
     #[tokio::test]
     async fn add_memory_blocked_on_a_row_the_caller_may_not_read_gives_no_retirement_advice() {
-        let dir = std::env::temp_dir().join(format!("ns-add-nearest-{}", uuid::Uuid::new_v4()));
+        let dir_tmp = crate::test_support::temp_test_dir("ns-add-nearest");
+        let dir = dir_tmp.path().join("ns-add-nearest");
         let store: Arc<dyn VectorStore> = Arc::new(
             crate::store::ladybug::LadybugStore::for_testing(&dir, 4).expect("open temp database"),
         );
@@ -24443,7 +24427,8 @@ mod tests {
             ),
             (attempt.clone(), attempt, "it records a failed attempt"),
         ] {
-            let dir = std::env::temp_dir().join(format!("ns-add-nearest-{}", uuid::Uuid::new_v4()));
+            let dir_tmp = crate::test_support::temp_test_dir("ns-add-nearest");
+            let dir = dir_tmp.path().join("ns-add-nearest");
             let store: Arc<dyn VectorStore> = Arc::new(
                 crate::store::ladybug::LadybugStore::for_testing(&dir, 4)
                     .expect("open temp database"),
@@ -24488,7 +24473,8 @@ mod tests {
                 "Nothing was stored.",
             ),
         ] {
-            let dir = std::env::temp_dir().join(format!("ns-add-nearest-{}", uuid::Uuid::new_v4()));
+            let dir_tmp = crate::test_support::temp_test_dir("ns-add-nearest");
+            let dir = dir_tmp.path().join("ns-add-nearest");
             let store: Arc<dyn VectorStore> = Arc::new(
                 crate::store::ladybug::LadybugStore::for_testing(&dir, 4)
                     .expect("open temp database"),
@@ -24544,7 +24530,8 @@ mod tests {
                 false,
             ),
         ] {
-            let dir = std::env::temp_dir().join(format!("ns-add-nearest-{}", uuid::Uuid::new_v4()));
+            let dir_tmp = crate::test_support::temp_test_dir("ns-add-nearest");
+            let dir = dir_tmp.path().join("ns-add-nearest");
             let store: Arc<dyn VectorStore> = Arc::new(
                 crate::store::ladybug::LadybugStore::for_testing(&dir, 4)
                     .expect("open temp database"),
@@ -24674,7 +24661,8 @@ mod tests {
     /// a mesh row matched by a failed attempt keeps its own reason.
     #[tokio::test]
     async fn add_memory_of_a_failed_attempt_matched_to_a_mesh_row_keeps_the_mesh_reason() {
-        let dir = std::env::temp_dir().join(format!("ns-add-nearest-{}", uuid::Uuid::new_v4()));
+        let dir_tmp = crate::test_support::temp_test_dir("ns-add-nearest");
+        let dir = dir_tmp.path().join("ns-add-nearest");
         let store: Arc<dyn VectorStore> = Arc::new(
             crate::store::ladybug::LadybugStore::for_testing(&dir, 4).expect("open temp database"),
         );
@@ -25057,9 +25045,8 @@ mod tests {
         only_for: Option<Vec<f32>>,
         rule_unreadable: bool,
     ) -> (NearestFailingStore, String) {
-        let dir = std::env::temp_dir().join(format!("ns-add-nearest-{}", uuid::Uuid::new_v4()));
-        let inner =
-            crate::store::ladybug::LadybugStore::for_testing(&dir, 4).expect("open temp database");
+        let inner = crate::store::ladybug::LadybugStore::for_testing_in_temp("ns-add-nearest", 4)
+            .expect("open temp database");
         inner.init("probe").await.unwrap();
         let id = uuid::Uuid::new_v4().to_string();
         inner
@@ -25176,7 +25163,8 @@ mod tests {
     /// not a rule or fact.
     #[tokio::test]
     async fn add_memory_lists_none_when_nothing_is_stored_and_skips_other_types() {
-        let dir = std::env::temp_dir().join(format!("ns-add-nearest-{}", uuid::Uuid::new_v4()));
+        let dir_tmp = crate::test_support::temp_test_dir("ns-add-nearest");
+        let dir = dir_tmp.path().join("ns-add-nearest");
         let store: Arc<dyn VectorStore> = Arc::new(
             crate::store::ladybug::LadybugStore::for_testing(&dir, 4).expect("open temp database"),
         );
@@ -25394,7 +25382,8 @@ mod tests {
     /// declared target as declared (blocking), not orphaned.
     #[tokio::test]
     async fn add_memory_strips_caller_exact_edge_targets_so_ac4_catches_declared_target() {
-        let dir = std::env::temp_dir().join(format!("ns-add-exact-{}", uuid::Uuid::new_v4()));
+        let dir_tmp = crate::test_support::temp_test_dir("ns-add-exact");
+        let dir = dir_tmp.path().join("ns-add-exact");
         let store: Arc<dyn VectorStore> = Arc::new(
             crate::store::ladybug::LadybugStore::for_testing(&dir, 4).expect("open temp database"),
         );
@@ -25993,7 +25982,8 @@ mod tests {
         const SENTINEL: &str = "src-leak-sentinel";
         let (store, _) = store_with_one_rule("probe").await;
         let emb: Arc<dyn Embedder> = Arc::new(StubEmbedder);
-        let base = std::env::temp_dir().join(format!("ns-src-leak-{}", uuid::Uuid::new_v4()));
+        let base_tmp = crate::test_support::temp_test_dir("ns-src-leak");
+        let base = base_tmp.path().join("ns-src-leak");
         let project = base.join(SENTINEL).join("proj");
         std::fs::create_dir_all(project.join(".NeuroStrata")).unwrap();
         std::fs::create_dir_all(project.join("src")).unwrap();
@@ -26066,8 +26056,8 @@ mod tests {
 
         // What a mesh peer receives: the published record, its canonical
         // N-Quads included, names no local directory.
-        let mesh_base =
-            std::env::temp_dir().join(format!("ns-src-leak-mesh-{}", uuid::Uuid::new_v4()));
+        let mesh_base_tmp = crate::test_support::temp_test_dir("ns-src-leak-mesh");
+        let mesh_base = mesh_base_tmp.path().join("ns-src-leak-mesh");
         std::fs::create_dir_all(&mesh_base).unwrap();
         let mesh = crate::synaptic_mesh::storage::MeshStorage::init(
             &mesh_base,
@@ -26533,7 +26523,8 @@ mod tests {
 
     #[tokio::test]
     async fn future_expiry_supersede_succeeds_and_transfers_expiry() {
-        let dir = std::env::temp_dir().join(format!("ns-supersede-{}", uuid::Uuid::new_v4()));
+        let dir_tmp = crate::test_support::temp_test_dir("ns-supersede");
+        let dir = dir_tmp.path().join("ns-supersede");
         let store: Arc<dyn VectorStore> = Arc::new(
             crate::store::ladybug::LadybugStore::for_testing(&dir, 4).expect("open temp database"),
         );
@@ -26597,7 +26588,8 @@ mod tests {
     /// silently became permanently active.
     #[tokio::test]
     async fn future_expiry_keeps_its_stored_shape_through_supersede() {
-        let dir = std::env::temp_dir().join(format!("ns-supersede-shape-{}", uuid::Uuid::new_v4()));
+        let dir_tmp = crate::test_support::temp_test_dir("ns-supersede-shape");
+        let dir = dir_tmp.path().join("ns-supersede-shape");
         let store: Arc<dyn VectorStore> = Arc::new(
             crate::store::ladybug::LadybugStore::for_testing(&dir, 4).expect("open temp database"),
         );
@@ -26644,7 +26636,8 @@ mod tests {
     /// is released deliberately rather than by accident.
     #[tokio::test]
     async fn superseding_a_claimed_task_inherits_the_claim_and_names_the_release_path() {
-        let dir = std::env::temp_dir().join(format!("ns-supersede-claim-{}", uuid::Uuid::new_v4()));
+        let dir_tmp = crate::test_support::temp_test_dir("ns-supersede-claim");
+        let dir = dir_tmp.path().join("ns-supersede-claim");
         let store: Arc<dyn VectorStore> = Arc::new(
             crate::store::ladybug::LadybugStore::for_testing(&dir, 4).expect("open temp database"),
         );
@@ -26699,7 +26692,8 @@ mod tests {
     /// carried over AND named in the reply -- never silently stale.
     #[tokio::test]
     async fn supersede_replaces_structural_metadata_and_reports_what_it_kept() {
-        let dir = std::env::temp_dir().join(format!("ns-supersede-{}", uuid::Uuid::new_v4()));
+        let dir_tmp = crate::test_support::temp_test_dir("ns-supersede");
+        let dir = dir_tmp.path().join("ns-supersede");
         let store: Arc<dyn VectorStore> = Arc::new(
             crate::store::ladybug::LadybugStore::for_testing(&dir, 4).expect("open temp database"),
         );
@@ -26758,7 +26752,8 @@ mod tests {
     /// are refused rather than guessed.
     #[tokio::test]
     async fn supersede_replaces_locations_and_honours_the_content_governs_line() {
-        let dir = std::env::temp_dir().join(format!("ns-supersede-{}", uuid::Uuid::new_v4()));
+        let dir_tmp = crate::test_support::temp_test_dir("ns-supersede");
+        let dir = dir_tmp.path().join("ns-supersede");
         let store: Arc<dyn VectorStore> = Arc::new(
             crate::store::ladybug::LadybugStore::for_testing(&dir, 4).expect("open temp database"),
         );
@@ -26941,11 +26936,8 @@ mod tests {
     /// old source says where the wrong wording came from, not where this does.
     #[tokio::test]
     async fn a_passed_source_replaces_the_provenance_on_the_correction() {
-        let store = crate::store::ladybug::LadybugStore::for_testing(
-            std::env::temp_dir().join(format!("ns-supersede-{}", uuid::Uuid::new_v4())),
-            4,
-        )
-        .expect("open temp database");
+        let store = crate::store::ladybug::LadybugStore::for_testing_in_temp("ns-supersede", 4)
+            .expect("open temp database");
         let store: Arc<dyn VectorStore> = Arc::new(store);
         store.init("probe").await.expect("create the schema");
         let emb: Arc<dyn Embedder> = Arc::new(StubEmbedder);
@@ -27120,11 +27112,8 @@ mod tests {
     /// reply names what it inherited so nobody reads "superseded" as "re-sourced".
     #[tokio::test]
     async fn an_omitted_source_carries_the_old_provenance_over_and_says_so() {
-        let store = crate::store::ladybug::LadybugStore::for_testing(
-            std::env::temp_dir().join(format!("ns-supersede-{}", uuid::Uuid::new_v4())),
-            4,
-        )
-        .expect("open temp database");
+        let store = crate::store::ladybug::LadybugStore::for_testing_in_temp("ns-supersede", 4)
+            .expect("open temp database");
         let store: Arc<dyn VectorStore> = Arc::new(store);
         store.init("probe").await.expect("create the schema");
         let id = uuid::Uuid::new_v4().to_string();
@@ -27277,9 +27266,9 @@ mod tests {
 
     /// A row owned by `owner`, with `metadata` already in place.
     async fn store_with_owned_row(owner: &str, metadata: Value) -> (Arc<dyn VectorStore>, String) {
-        let dir = std::env::temp_dir().join(format!("ns-metadata-acl-{}", uuid::Uuid::new_v4()));
         let store: Arc<dyn VectorStore> = Arc::new(
-            crate::store::ladybug::LadybugStore::for_testing(&dir, 4).expect("open temp database"),
+            crate::store::ladybug::LadybugStore::for_testing_in_temp("ns-metadata-acl", 4)
+                .expect("open temp database"),
         );
         store.init("probe").await.expect("create the schema");
         let id = "acl-row".to_string();
@@ -27447,7 +27436,8 @@ mod tests {
 
     #[tokio::test]
     async fn snapshot_handler_missing_namespace_is_err() {
-        let dir = std::env::temp_dir().join(format!("ns-snap-{}", uuid::Uuid::new_v4()));
+        let dir_tmp = crate::test_support::temp_test_dir("ns-snap");
+        let dir = dir_tmp.path().join("ns-snap");
         let store: Arc<dyn VectorStore> = Arc::new(
             crate::store::ladybug::LadybugStore::for_testing(&dir, 4).expect("open temp database"),
         );
@@ -27459,9 +27449,9 @@ mod tests {
         namespace: &str,
         pinned_first: bool,
     ) -> (Arc<dyn VectorStore>, [String; 6]) {
-        let dir = std::env::temp_dir().join(format!("ns-snap-once-{}", uuid::Uuid::new_v4()));
         let store: Arc<dyn VectorStore> = Arc::new(
-            crate::store::ladybug::LadybugStore::for_testing(&dir, 4).expect("open temp database"),
+            crate::store::ladybug::LadybugStore::for_testing_in_temp("ns-snap-once", 4)
+                .expect("open temp database"),
         );
         store.init(namespace).await.expect("create schema");
         let ids = ["1", "2", "3", "4", "5", "6"].map(|s| s.to_string());
@@ -28711,8 +28701,8 @@ mod tests {
     /// must NOT fall through to the "Unknown tool" handler.
     #[tokio::test]
     async fn a_mesh_tool_routes_through_the_wire_surface() {
-        let scratch =
-            std::env::temp_dir().join(format!("ns-mcp-mesh-route-{}", uuid::Uuid::new_v4()));
+        let scratch_tmp = crate::test_support::temp_test_dir("ns-mcp-mesh-route");
+        let scratch = scratch_tmp.path().join("ns-mcp-mesh-route");
         std::fs::create_dir_all(&scratch).unwrap();
         let (store, _) = store_with_one_rule("probe").await;
         let ingests = Arc::new(crate::ingest_jobs::IngestJobs::new());
@@ -29923,9 +29913,8 @@ mod tests {
         use crate::store::ladybug::LadybugStore;
         use crate::traits::MemoryPayload;
 
-        let dir =
-            std::env::temp_dir().join(format!("ns-dc-seed-{}-{}", namespace, uuid::Uuid::new_v4()));
-        let ladybug_store = Arc::new(LadybugStore::for_testing(&dir, 4).expect("open temp"));
+        let ladybug_store =
+            Arc::new(LadybugStore::for_testing_in_temp("ns-dc-seed", 4).expect("open temp"));
         let store: Arc<dyn VectorStore> = ladybug_store.clone();
         store.init(namespace).await.expect("init schema");
         let (bus, _seen) = recording_bus();
@@ -29981,12 +29970,8 @@ mod tests {
         use crate::store::ladybug::LadybugStore;
         use crate::traits::MemoryPayload;
 
-        let dir = std::env::temp_dir().join(format!(
-            "ns-dc-resolvable-{}-{}",
-            namespace,
-            uuid::Uuid::new_v4()
-        ));
-        let ladybug_store = Arc::new(LadybugStore::for_testing(&dir, 4).expect("open temp"));
+        let ladybug_store =
+            Arc::new(LadybugStore::for_testing_in_temp("ns-dc-resolvable", 4).expect("open temp"));
         let store: Arc<dyn VectorStore> = ladybug_store.clone();
         store.init(namespace).await.expect("init schema");
         let (bus, _seen) = recording_bus();
@@ -30467,7 +30452,8 @@ mod tests {
         // Scratch root: without an explicit project_root the tool falls back to
         // the working directory, and a test must not append to the repo's own
         // Episodic Buffer.
-        let root = std::env::temp_dir().join(format!("ns-procedure-mcp-{}", uuid::Uuid::new_v4()));
+        let root_tmp = crate::test_support::temp_test_dir("ns-procedure-mcp");
+        let root = root_tmp.path().join("ns-procedure-mcp");
         std::fs::create_dir_all(&root).expect("scratch project root");
         let call = |id: &str| {
             let ingests = ingests.clone();
@@ -30632,7 +30618,8 @@ mod tests {
             proc_row.payload.metadata
         );
 
-        let root = std::env::temp_dir().join(format!("ns-task3-local-{}", uuid::Uuid::new_v4()));
+        let root_tmp = crate::test_support::temp_test_dir("ns-task3-local");
+        let root = root_tmp.path().join("ns-task3-local");
         std::fs::create_dir_all(&root).expect("scratch root");
         let outcome_text = crate::tools::procedure::handle_procedure_perform(
             serde_json::json!({
@@ -31302,7 +31289,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_fact_written_with_a_free_text_domain_is_recalled_by_its_slug_tag() {
-        let dir = std::env::temp_dir().join(format!("ns-recall-real-{}", uuid::Uuid::new_v4()));
+        let dir_tmp = crate::test_support::temp_test_dir("ns-recall-real");
+        let dir = dir_tmp.path().join("ns-recall-real");
         // Create the parent directory for both the store and buffer
         std::fs::create_dir_all(&dir).expect("create parent dir");
         // Use a subdirectory path for the LadybugStore database (not created yet)
@@ -31461,7 +31449,8 @@ mod tests {
     /// post-dispatch receipt (under "global") — MCP completeness is 100%.
     #[tokio::test]
     async fn tools_call_without_namespace_still_records_receipt() {
-        let root = std::env::temp_dir().join(format!("ns-mcp-no-ns-{}", uuid::Uuid::new_v4()));
+        let root_tmp = crate::test_support::temp_test_dir("ns-mcp-no-ns");
+        let root = root_tmp.path().join("ns-mcp-no-ns");
         std::fs::create_dir_all(root.join(".git")).expect("worktree marker");
         let store = Arc::new(MockStore::new());
         let ingests = Arc::new(crate::ingest_jobs::IngestJobs::new());
@@ -31525,7 +31514,8 @@ mod tests {
     /// namespace afterwards either.
     #[tokio::test]
     async fn graph_receipt_skips_resolution_when_the_namespace_was_refused() {
-        let root = std::env::temp_dir().join(format!("ns-mcp-bad-ns-{}", uuid::Uuid::new_v4()));
+        let root_tmp = crate::test_support::temp_test_dir("ns-mcp-bad-ns");
+        let root = root_tmp.path().join("ns-mcp-bad-ns");
         std::fs::create_dir_all(root.join(".git")).expect("worktree marker");
         let mock = Arc::new(MockStore::new());
         let store: Arc<dyn VectorStore> = mock.clone();
@@ -31564,7 +31554,8 @@ mod tests {
     /// Uses the branch-tolerant pattern from disabled_mode_is_a_no_op.
     #[tokio::test]
     async fn append_log_mcp_call_returns_recalled_in_text_result() {
-        let root = std::env::temp_dir().join(format!("ns-append-log-mcp-{}", uuid::Uuid::new_v4()));
+        let root_tmp = crate::test_support::temp_test_dir("ns-append-log-mcp");
+        let root = root_tmp.path().join("ns-append-log-mcp");
         std::fs::create_dir_all(&root).expect("scratch project root");
         let store = Arc::new(MockStore::new());
         store.init("probe").await.unwrap();
@@ -31679,8 +31670,8 @@ mod tests {
             .await
             .expect("seed the pinned rule");
 
-        let proj_root =
-            std::env::temp_dir().join(format!("ns-session-file-{}", uuid::Uuid::new_v4()));
+        let proj_root_tmp = crate::test_support::temp_test_dir("ns-session-file");
+        let proj_root = proj_root_tmp.path().join("ns-session-file");
         // A `.NeuroStrata` folder marks a project; the session file is written only there.
         std::fs::create_dir_all(proj_root.join(".NeuroStrata")).unwrap();
         let session_file = proj_root.join(".NeuroStrata").join("active_session.json");
@@ -31994,8 +31985,8 @@ mod tests {
     #[tokio::test]
     async fn a_late_cleanup_keeps_a_new_claim_of_the_same_task() {
         let (store, _) = store_with_one_rule("probe").await;
-        let proj_root =
-            std::env::temp_dir().join(format!("ns-session-reclaim-{}", uuid::Uuid::new_v4()));
+        let proj_root_tmp = crate::test_support::temp_test_dir("ns-session-reclaim");
+        let proj_root = proj_root_tmp.path().join("ns-session-reclaim");
         std::fs::create_dir_all(proj_root.join(".NeuroStrata")).unwrap();
         let session_file = proj_root.join(".NeuroStrata").join("active_session.json");
         let read_session = || -> Value {
@@ -32093,8 +32084,8 @@ mod tests {
         assert!(claimed.contains("in_progress"), "claim failed: {claimed}");
 
         // The old worktree's file still names the task under its old session.
-        let old_root =
-            std::env::temp_dir().join(format!("ns-session-takeover-{}", uuid::Uuid::new_v4()));
+        let old_root_tmp = crate::test_support::temp_test_dir("ns-session-takeover");
+        let old_root = old_root_tmp.path().join("ns-session-takeover");
         let session_file = old_root.join(".NeuroStrata").join("active_session.json");
         std::fs::create_dir_all(session_file.parent().unwrap()).unwrap();
         let stale = serde_json::json!({
@@ -32135,7 +32126,8 @@ mod tests {
     /// (src/server.rs:2468) -- so this pins an outgoing GOVERNS edge's text.
     #[tokio::test]
     async fn an_outgoing_directed_edge_is_printed_from_the_primary() {
-        let dir = std::env::temp_dir().join(format!("ns-outgoing-render-{}", uuid::Uuid::new_v4()));
+        let dir_tmp = crate::test_support::temp_test_dir("ns-outgoing-render");
+        let dir = dir_tmp.path().join("ns-outgoing-render");
         let store =
             crate::store::ladybug::LadybugStore::for_testing(&dir, 4).expect("open temp database");
         store.init("probe").await.expect("create the schema");
@@ -32203,7 +32195,8 @@ mod tests {
     /// intermediate, to the neighbour that governs the intermediate.
     #[tokio::test]
     async fn a_two_hop_path_is_printed_from_the_primary_to_the_neighbour() {
-        let dir = std::env::temp_dir().join(format!("ns-two-hop-render-{}", uuid::Uuid::new_v4()));
+        let dir_tmp = crate::test_support::temp_test_dir("ns-two-hop-render");
+        let dir = dir_tmp.path().join("ns-two-hop-render");
         let store =
             crate::store::ladybug::LadybugStore::for_testing(&dir, 4).expect("open temp database");
         store.init("probe").await.expect("create the schema");
@@ -32290,8 +32283,8 @@ mod tests {
     /// path the relation appears in.
     #[tokio::test]
     async fn an_undirected_relation_is_printed_once_with_an_undirected_connector() {
-        let dir =
-            std::env::temp_dir().join(format!("ns-undirected-render-{}", uuid::Uuid::new_v4()));
+        let dir_tmp = crate::test_support::temp_test_dir("ns-undirected-render");
+        let dir = dir_tmp.path().join("ns-undirected-render");
         let store =
             crate::store::ladybug::LadybugStore::for_testing(&dir, 4).expect("open temp database");
         store.init("probe").await.expect("create the schema");
@@ -32389,8 +32382,8 @@ mod tests {
     /// backward one -- the graph's own directions on both hops.
     #[tokio::test]
     async fn a_two_hop_path_with_a_directed_first_hop_shows_its_orientation() {
-        let dir =
-            std::env::temp_dir().join(format!("ns-two-hop-directed-{}", uuid::Uuid::new_v4()));
+        let dir_tmp = crate::test_support::temp_test_dir("ns-two-hop-directed");
+        let dir = dir_tmp.path().join("ns-two-hop-directed");
         let store =
             crate::store::ladybug::LadybugStore::for_testing(&dir, 4).expect("open temp database");
         store.init("probe").await.expect("create the schema");
@@ -32522,7 +32515,8 @@ mod tests {
 
     #[tokio::test]
     async fn snapshot_doctor_does_not_report_a_stored_plain_target() {
-        let dir = std::env::temp_dir().join(format!("ns-snap-doc-{}", uuid::Uuid::new_v4()));
+        let dir_tmp = crate::test_support::temp_test_dir("ns-snap-doc");
+        let dir = dir_tmp.path().join("ns-snap-doc");
         let store: Arc<dyn VectorStore> = Arc::new(
             crate::store::ladybug::LadybugStore::for_testing(&dir, 4).expect("open temp database"),
         );
@@ -32899,7 +32893,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_f9_multi_domain_node_sets_and_domain_expansion_false() {
-        let dir = std::env::temp_dir().join(format!("ns-f9-srv-{}", uuid::Uuid::new_v4()));
+        let dir_tmp = crate::test_support::temp_test_dir("ns-f9-srv");
+        let dir = dir_tmp.path().join("ns-f9-srv");
         let lb = crate::store::ladybug::LadybugStore::for_testing(&dir, 4).expect("store");
         lb.init("probe-f9").await.unwrap();
         let store: Arc<dyn VectorStore> = Arc::new(lb);
@@ -32978,7 +32973,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_f22_handle_distill_extracts_and_dedups_candidates() {
-        let dir = std::env::temp_dir().join(format!("ns-f22-distill-{}", uuid::Uuid::new_v4()));
+        let dir_tmp = crate::test_support::temp_test_dir("ns-f22-distill");
+        let dir = dir_tmp.path().join("ns-f22-distill");
         let lb = crate::store::ladybug::LadybugStore::for_testing(&dir, 4).expect("store");
         lb.init("probe-f22").await.unwrap();
         let store: Arc<dyn VectorStore> = Arc::new(lb);
@@ -33024,7 +33020,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_f23_handle_feedback_memory_persistence_validation_and_ranking() {
-        let dir = std::env::temp_dir().join(format!("ns-f23-feedback-{}", uuid::Uuid::new_v4()));
+        let dir_tmp = crate::test_support::temp_test_dir("ns-f23-feedback");
+        let dir = dir_tmp.path().join("ns-f23-feedback");
         let lb = crate::store::ladybug::LadybugStore::for_testing(&dir, 4).expect("store");
         lb.init("probe-f23").await.unwrap();
         let store: Arc<dyn VectorStore> = Arc::new(lb);
@@ -33133,7 +33130,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_handle_search_memory_applies_search_filters() {
-        let dir = std::env::temp_dir().join(format!("ns-sf-{}", uuid::Uuid::new_v4()));
+        let dir_tmp = crate::test_support::temp_test_dir("ns-sf");
+        let dir = dir_tmp.path().join("ns-sf");
         let store: Arc<dyn crate::traits::VectorStore> =
             Arc::new(crate::store::LadybugStore::for_testing(&dir, 4).expect("open temp database"));
         store.init("probe").await.expect("init namespace");
@@ -35970,7 +35968,8 @@ mod context_plan_tests {
     async fn snapshot_surfaces_global_and_pinned_golden_rules_above_top5_and_persists_active_session(
     ) {
         use crate::traits::MemoryPayload;
-        let tmp_dir = std::env::temp_dir().join(format!("ns-golden-snap-{}", uuid::Uuid::new_v4()));
+        let tmp_dir_tmp = crate::test_support::temp_test_dir("ns-golden-snap");
+        let tmp_dir = tmp_dir_tmp.path().join("ns-golden-snap");
         std::fs::create_dir_all(&tmp_dir).unwrap();
         let store: Arc<dyn crate::traits::VectorStore> =
             Arc::new(crate::store::LadybugStore::for_testing(tmp_dir.join("db"), 4).expect("open"));
@@ -36325,8 +36324,8 @@ mod context_plan_tests {
     #[tokio::test]
     async fn snapshot_writes_task_block_without_rules_retired_after_claim() {
         use crate::traits::MemoryPayload;
-        let tmp_dir =
-            std::env::temp_dir().join(format!("ns-fresh-task-snap-{}", uuid::Uuid::new_v4()));
+        let tmp_dir_tmp = crate::test_support::temp_test_dir("ns-fresh-task-snap");
+        let tmp_dir = tmp_dir_tmp.path().join("ns-fresh-task-snap");
         std::fs::create_dir_all(&tmp_dir).unwrap();
         let store: Arc<dyn crate::traits::VectorStore> = Arc::new(
             crate::store::LadybugStore::for_testing(&tmp_dir.join("db"), 4).expect("open"),
@@ -37626,8 +37625,8 @@ mod snapshot_narrow_read_tests {
     }
 
     async fn test_store() -> LadybugStore {
-        let dir = std::env::temp_dir().join(format!("ns-snapshot-narrow-{}", uuid::Uuid::new_v4()));
-        let store = LadybugStore::for_testing(&dir, 4).expect("open temp database");
+        let store =
+            LadybugStore::for_testing_in_temp("ns-snapshot-narrow", 4).expect("open temp database");
         store.init(NS).await.expect("create the schema");
         store
     }

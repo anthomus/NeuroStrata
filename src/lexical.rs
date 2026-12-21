@@ -1176,14 +1176,8 @@ mod tests {
     fn test_open_falls_back_to_ram_when_dir_unusable() {
         // A plain file where a directory is required: open_or_create cannot
         // proceed, so open degrades to a RAM-backed index.
-        let blocker = std::env::temp_dir().join(format!(
-            "ns-lexical-blocker-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let blocker_tmp = crate::test_support::temp_test_dir("ns-lexical-blocker");
+        let blocker = blocker_tmp.path().join("ns-lexical-blocker");
         std::fs::write(&blocker, b"not a directory").unwrap();
         let idx = TantivyLexicalIndex::open(&blocker).expect("fallback index");
         assert!(idx.index_dir().is_none(), "fallback must be RAM-backed");
@@ -1929,14 +1923,8 @@ mod tests {
             INDEX_VERSION.ends_with("-tantivy-v4"),
             "the archived-encoding change must invalidate v3 indexes, got: {INDEX_VERSION}"
         );
-        let dir = std::env::temp_dir().join(format!(
-            "ns-lexical-version-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let dir_tmp = crate::test_support::temp_test_dir("ns-lexical-version");
+        let dir = dir_tmp.path().join("ns-lexical-version");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("index_version.txt"), "0.0.0-tantivy-v3\n").unwrap();
         std::fs::write(dir.join("stale-tombstone-marker"), b"v3").unwrap();

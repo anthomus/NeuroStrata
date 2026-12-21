@@ -1434,14 +1434,8 @@ mod tests {
 
     /// Scratch dir keyed by pid + tag + uuid: parallel tests never collide,
     /// and a leftover from a crashed run is cleared first.
-    fn scratch(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "neurostrata-mesh-storage-{}-{}-{}",
-            std::process::id(),
-            tag,
-            Uuid::new_v4()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
+    fn scratch(tag: &str) -> crate::test_support::TempTestDir {
+        let dir = crate::test_support::temp_test_dir(&format!("neurostrata-mesh-storage-{tag}"));
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }
@@ -2486,7 +2480,8 @@ mod tests {
         assert!(out.stderr.is_empty(), "a quiet git writes no stderr");
 
         // And a real push to a bare remote still lands its refs.
-        let remote = scratch("git-success-remote").join("team.git");
+        let remote_dir = scratch("git-success-remote");
+        let remote = remote_dir.join("team.git");
         let init = Command::new("git")
             .args(["init", "--bare", "-q", &remote.to_string_lossy()])
             .output()

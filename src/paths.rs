@@ -285,7 +285,7 @@ fn raw_host_path(path: &str) -> Option<PathBuf> {
 
 /// Canonical form via `dunce`, which on Windows returns `C:\x` rather than the
 /// `\\?\C:\x` that `std::fs::canonicalize` gives.
-fn canonical(path: &Path) -> Option<PathBuf> {
+pub(crate) fn canonical(path: &Path) -> Option<PathBuf> {
     dunce::canonicalize(path).ok()
 }
 

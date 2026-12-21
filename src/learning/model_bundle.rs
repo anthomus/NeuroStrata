@@ -107,8 +107,11 @@ mod tests {
     use super::*;
     use std::fs;
 
-    fn temp_bundle_with_manifest(label: &str, manifest: Option<&str>) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("ns-bundle-{label}-{}", uuid::Uuid::new_v4()));
+    fn temp_bundle_with_manifest(
+        label: &str,
+        manifest: Option<&str>,
+    ) -> crate::test_support::TempTestDir {
+        let dir = crate::test_support::temp_test_dir(&format!("ns-bundle-{label}"));
         std::fs::create_dir_all(&dir).unwrap();
         if let Some(manifest) = manifest {
             std::fs::write(dir.join("manifest.json"), manifest).unwrap();
@@ -226,9 +229,8 @@ mod tests {
         assert_eq!(bundle.version, "0.3.7-legacy");
     }
 
-    fn temp_bundle(name: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("ns-model-bundle-{}", name));
-        let _ = fs::remove_dir_all(&d);
+    fn temp_bundle(name: &str) -> crate::test_support::TempTestDir {
+        let d = crate::test_support::temp_test_dir(&format!("ns-model-bundle-{name}"));
         fs::create_dir_all(&d).unwrap();
         d
     }

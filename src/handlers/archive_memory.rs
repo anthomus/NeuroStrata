@@ -281,12 +281,13 @@ mod tests {
         tag: &str,
     ) -> (std::sync::Arc<dyn crate::traits::VectorStore>, String) {
         use crate::traits::VectorStore;
-        let dir = std::env::temp_dir().join(format!(
-            "ns-archive-allow-global-{tag}-{}",
-            uuid::Uuid::new_v4()
-        ));
-        let store: Arc<dyn VectorStore> =
-            Arc::new(crate::store::LadybugStore::for_testing(&dir, 4).expect("open temp"));
+        let store: Arc<dyn VectorStore> = Arc::new(
+            crate::store::LadybugStore::for_testing_in_temp(
+                &format!("ns-archive-allow-global-{tag}"),
+                4,
+            )
+            .expect("open temp"),
+        );
         store.init("global").await.expect("global table exists");
         let id = uuid::Uuid::new_v4().to_string();
         let vector = vec![0.1, 0.2, 0.3, 0.4];
@@ -375,11 +376,8 @@ mod tests {
     #[tokio::test]
     async fn archiving_a_project_local_namespace_does_not_need_allow_global() {
         use crate::traits::VectorStore;
-        let dir = std::env::temp_dir().join(format!(
-            "ns-archive-project-{}-{}",
-            std::process::id(),
-            uuid::Uuid::new_v4()
-        ));
+        let dir_tmp = crate::test_support::temp_test_dir("ns-archive-project");
+        let dir = dir_tmp.path().join("ns-archive-project");
         let store: Arc<dyn VectorStore> =
             Arc::new(crate::store::LadybugStore::for_testing(&dir, 4).expect("open temp"));
         store.init("probe").await.expect("probe table exists");

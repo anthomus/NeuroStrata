@@ -600,13 +600,8 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
 
-    fn scratch(tag: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "neurostrata-buffer-test-{}-{}",
-            std::process::id(),
-            tag
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
+    fn scratch(tag: &str) -> crate::test_support::TempTestDir {
+        let dir = crate::test_support::temp_test_dir(&format!("neurostrata-buffer-test-{tag}"));
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }
@@ -1551,7 +1546,7 @@ mod tests {
         let per_writer = 20usize;
         let mut joins = Vec::new();
         for w in 0..writers {
-            let root = root.clone();
+            let root = root.to_path_buf();
             joins.push(std::thread::spawn(move || {
                 for i in 0..per_writer {
                     let marker = format!("ENTRY-{}-{}", w, i);

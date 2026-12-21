@@ -661,9 +661,9 @@ mod tests {
     use crate::traits::MemoryPayload;
 
     async fn empty_store(namespace: &str) -> Arc<dyn VectorStore> {
-        let dir = std::env::temp_dir().join(format!("ns-procedure-{}", uuid::Uuid::new_v4()));
         let store: Arc<dyn VectorStore> = Arc::new(
-            crate::store::ladybug::LadybugStore::for_testing(&dir, 4).expect("open temp database"),
+            crate::store::ladybug::LadybugStore::for_testing_in_temp("ns-procedure", 4)
+                .expect("open temp database"),
         );
         store.init(namespace).await.expect("create the schema");
         store
@@ -697,13 +697,8 @@ mod tests {
 
     /// Scratch project root, so the Episodic Buffer write lands somewhere
     /// disposable instead of in the working directory.
-    fn scratch(tag: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "neurostrata-procedure-test-{}-{}",
-            std::process::id(),
-            tag
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
+    fn scratch(tag: &str) -> crate::test_support::TempTestDir {
+        let dir = crate::test_support::temp_test_dir(&format!("neurostrata-procedure-test-{tag}"));
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }
@@ -949,9 +944,10 @@ mod tests {
         .await;
         let before = stored(&store, "probe", "proc-import").await;
 
+        let root = scratch("import");
         let reply: Value = serde_json::from_str(
             &handle_procedure_perform(
-                json!({ "id": "proc-import", "project_root": scratch("import").display().to_string() }),
+                json!({ "id": "proc-import", "project_root": root.display().to_string() }),
                 store.clone(),
             )
             .await,
@@ -1571,7 +1567,7 @@ mod tests {
         let racers = 6usize;
         let mut responded: Vec<Value> = Vec::new();
         for _ in 0..racers {
-            let (store, root) = (store.clone(), root.clone());
+            let (store, root) = (store.clone(), root.to_path_buf());
             responded.push(
                 tokio::spawn(async move {
                     serde_json::from_str(

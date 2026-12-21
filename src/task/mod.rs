@@ -15884,7 +15884,8 @@ mod tests {
     /// concurrent change (which would blame a writer that does not exist).
     #[test]
     fn an_unreadable_hook_target_is_not_reported_as_changed() {
-        let dir = std::env::temp_dir().join(format!("ns-hook-read-{}", std::process::id()));
+        let dir_tmp = crate::test_support::temp_test_dir("ns-hook-read");
+        let dir = dir_tmp.path().join("ns-hook-read");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let target = dir.join("pre-push");
@@ -15907,7 +15908,8 @@ mod tests {
     /// retries with the next candidate (P3-7).
     #[test]
     fn a_taken_hook_temp_name_is_skipped_not_overwritten() {
-        let dir = std::env::temp_dir().join(format!("ns-hook-temp-{}", std::process::id()));
+        let dir_tmp = crate::test_support::temp_test_dir("ns-hook-temp");
+        let dir = dir_tmp.path().join("ns-hook-temp");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let taken = dir.join("taken");
@@ -15934,7 +15936,8 @@ mod tests {
     /// never silently skips a guard the hook claims to run.
     #[test]
     fn bootstrap_scaffolds_every_prepush_project_gate() {
-        let root = std::env::temp_dir().join(format!("ns-scaffold-gates-{}", std::process::id()));
+        let root_tmp = crate::test_support::temp_test_dir("ns-scaffold-gates");
+        let root = root_tmp.path().join("ns-scaffold-gates");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join(".git").join("hooks")).unwrap();
         std::fs::write(root.join(".git").join("config"), "[core]\n").unwrap();
@@ -15996,7 +15999,8 @@ mod tests {
     /// project state, hook hygiene returns before installing anything.
     #[test]
     fn hook_hygiene_leaves_a_non_git_folder_alone() {
-        let root = std::env::temp_dir().join(format!("ns-hygiene-nongit-{}", std::process::id()));
+        let root_tmp = crate::test_support::temp_test_dir("ns-hygiene-nongit");
+        let root = root_tmp.path().join("ns-hygiene-nongit");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
 
@@ -16048,7 +16052,8 @@ mod tests {
     #[test]
     fn hook_hygiene_seeds_all_tracked_hook_artifacts_on_fresh_project() {
         use std::os::unix::fs::PermissionsExt;
-        let root = std::env::temp_dir().join(format!("ns-hygiene-seed-{}", std::process::id()));
+        let root_tmp = crate::test_support::temp_test_dir("ns-hygiene-seed");
+        let root = root_tmp.path().join("ns-hygiene-seed");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join(".git").join("hooks")).unwrap();
 
@@ -16094,7 +16099,8 @@ mod tests {
     #[test]
     fn set_executable_reports_a_failure_and_sets_the_bit() {
         use std::os::unix::fs::PermissionsExt;
-        let root = std::env::temp_dir().join(format!("ns-set-exec-{}", std::process::id()));
+        let root_tmp = crate::test_support::temp_test_dir("ns-set-exec");
+        let root = root_tmp.path().join("ns-set-exec");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
 
@@ -16121,7 +16127,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn hook_hygiene_preserves_local_pre_commit_edit_but_updates_stale_hash() {
-        let root = std::env::temp_dir().join(format!("ns-hook-precommit-{}", std::process::id()));
+        let root_tmp = crate::test_support::temp_test_dir("ns-hook-precommit");
+        let root = root_tmp.path().join("ns-hook-precommit");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join(".git").join("hooks")).unwrap();
 
@@ -16176,8 +16183,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn hook_hygiene_keeps_previous_pre_commit_backups() {
-        let root =
-            std::env::temp_dir().join(format!("ns-hook-precommit-bak-{}", std::process::id()));
+        let root_tmp = crate::test_support::temp_test_dir("ns-hook-precommit-bak");
+        let root = root_tmp.path().join("ns-hook-precommit-bak");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join(".git").join("hooks")).unwrap();
 
@@ -16284,8 +16291,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn hook_hygiene_preserves_custom_pre_commit_with_task_gate_text_and_current_sha() {
-        let root =
-            std::env::temp_dir().join(format!("ns-hook-precommit-taskgate-{}", std::process::id()));
+        let root_tmp = crate::test_support::temp_test_dir("ns-hook-precommit-taskgate");
+        let root = root_tmp.path().join("ns-hook-precommit-taskgate");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join(".git").join("hooks")).unwrap();
 
@@ -16345,7 +16352,8 @@ mod tests {
             SCAFFOLDED_TASK_COVERAGE_GATE.contains("untracked work items"),
             "the guard must carry the task-ID gate marker"
         );
-        let path = std::env::temp_dir().join(format!("ns-gate-scaffold-{}.sh", std::process::id()));
+        let path_tmp = crate::test_support::temp_test_dir("ns-gate-scaffold");
+        let path = path_tmp.path().join("ns-gate-scaffold");
         std::fs::write(&path, SCAFFOLDED_TASK_COVERAGE_GATE).unwrap();
         let syntax = std::process::Command::new("bash")
             .arg("-n")
@@ -16453,9 +16461,9 @@ mod tests {
     /// A fresh store with the global schema in place but no rows: listing on
     /// a schema-less store is an error, not an empty result.
     async fn temp_store() -> Arc<dyn VectorStore> {
-        let dir = std::env::temp_dir().join(format!("ns-task-{}", uuid::Uuid::new_v4()));
         let store: Arc<dyn VectorStore> = Arc::new(
-            crate::store::ladybug::LadybugStore::for_testing(&dir, 4).expect("open temp database"),
+            crate::store::ladybug::LadybugStore::for_testing_in_temp("ns-task", 4)
+                .expect("open temp database"),
         );
         store.init("global").await.expect("create the schema");
         store
@@ -16473,8 +16481,8 @@ mod tests {
         let store = temp_store().await;
         let ns = "RegRootNs";
         store.init(ns).await.expect("init namespace schema");
-        let worktree =
-            std::env::temp_dir().join(format!("ns-ledger-registry-{}", uuid::Uuid::new_v4()));
+        let worktree_tmp = crate::test_support::temp_test_dir("ns-ledger-registry");
+        let worktree = worktree_tmp.path().join("ns-ledger-registry");
         std::fs::create_dir_all(worktree.join(".git")).unwrap();
         crate::registry::cache_project_root(&store, Some(&emb()), ns, worktree.to_str().unwrap())
             .await;
@@ -16542,8 +16550,8 @@ mod tests {
             .expect("scratch dir");
         let scratch = scratch_dir.path().to_path_buf();
         assert!(!scratch.join(".git").exists() && !scratch.join(".NeuroStrata").exists());
-        let worktree =
-            std::env::temp_dir().join(format!("ns-real-worktree-{}", uuid::Uuid::new_v4()));
+        let worktree_tmp = crate::test_support::temp_test_dir("ns-real-worktree");
+        let worktree = worktree_tmp.path().join("ns-real-worktree");
         std::fs::create_dir_all(worktree.join(".git")).unwrap();
         crate::registry::cache_project_root(&store, Some(&emb()), ns, worktree.to_str().unwrap())
             .await;
@@ -18396,7 +18404,8 @@ exit 0
     /// instruction instead of re-instructing.
     #[test]
     fn git_projects_get_the_default_instance_and_verified_subtraction() {
-        let root = std::env::temp_dir().join(format!("ns-setup-git-{}", std::process::id()));
+        let root_tmp = crate::test_support::temp_test_dir("ns-setup-git");
+        let root = root_tmp.path().join("ns-setup-git");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join(".git").join("hooks")).unwrap();
         std::fs::write(root.join(".git").join("config"), "[core]\n").unwrap();
@@ -18430,7 +18439,8 @@ exit 0
     /// made CI the default and locked out every non-GitHub project.
     #[test]
     fn git_clause_leads_with_hooks_and_demotes_ci_to_optional() {
-        let root = std::env::temp_dir().join(format!("ns-clause-{}", std::process::id()));
+        let root_tmp = crate::test_support::temp_test_dir("ns-clause");
+        let root = root_tmp.path().join("ns-clause");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join(".git").join("hooks")).unwrap();
         std::fs::write(root.join(".git").join("config"), "[core]\n").unwrap();
@@ -18489,7 +18499,8 @@ exit 0
     /// stay in the must-wire list, never be subtracted as verified.
     #[test]
     fn git_pre_push_without_a_hook_stays_in_the_must_wire_list() {
-        let root = std::env::temp_dir().join(format!("ns-nohook-{}", std::process::id()));
+        let root_tmp = crate::test_support::temp_test_dir("ns-nohook");
+        let root = root_tmp.path().join("ns-nohook");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join(".git").join("hooks")).unwrap();
         std::fs::write(root.join(".git").join("config"), "[core]\n").unwrap();
@@ -18521,7 +18532,8 @@ exit 0
     /// pipeline guards are enforced (fix round 1, Important #1).
     #[test]
     fn installed_scaffolded_hook_verifies_the_gate_without_faking_pipeline_coverage() {
-        let root = std::env::temp_dir().join(format!("ns-hooked-{}", std::process::id()));
+        let root_tmp = crate::test_support::temp_test_dir("ns-hooked");
+        let root = root_tmp.path().join("ns-hooked");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join(".git").join("hooks")).unwrap();
         std::fs::write(root.join(".git").join("config"), "[core]\n").unwrap();
@@ -18558,7 +18570,8 @@ exit 0
     /// A guard the project actually put in PROJECT_GATES is reported as such.
     #[test]
     fn guards_wired_into_project_gates_are_reported_from_the_hook_body() {
-        let root = std::env::temp_dir().join(format!("ns-pgates-{}", std::process::id()));
+        let root_tmp = crate::test_support::temp_test_dir("ns-pgates");
+        let root = root_tmp.path().join("ns-pgates");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join(".git").join("hooks")).unwrap();
         std::fs::write(root.join(".git").join("config"), "[core]\n").unwrap();
@@ -18587,7 +18600,8 @@ exit 0
     /// exists to prevent.
     #[test]
     fn hooked_project_gets_no_scaffold_files_and_no_install_instruction() {
-        let root = std::env::temp_dir().join(format!("ns-hooked-files-{}", std::process::id()));
+        let root_tmp = crate::test_support::temp_test_dir("ns-hooked-files");
+        let root = root_tmp.path().join("ns-hooked-files");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join(".git").join("hooks")).unwrap();
         std::fs::write(root.join(".git").join("config"), "[core]\n").unwrap();
@@ -18622,7 +18636,8 @@ exit 0
     /// nudges toward the hook, because that is the broader defense.
     #[test]
     fn ci_only_pipeline_guards_report_hook_runs_this_false() {
-        let root = std::env::temp_dir().join(format!("ns-cionly-{}", std::process::id()));
+        let root_tmp = crate::test_support::temp_test_dir("ns-cionly");
+        let root = root_tmp.path().join("ns-cionly");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join(".git").join("hooks")).unwrap();
         std::fs::write(root.join(".git").join("config"), "[core]\n").unwrap();
@@ -18662,7 +18677,8 @@ exit 0
         if which_git().is_none() {
             return;
         }
-        let root = std::env::temp_dir().join(format!("ns-hookspath-{}", std::process::id()));
+        let root_tmp = crate::test_support::temp_test_dir("ns-hookspath");
+        let root = root_tmp.path().join("ns-hookspath");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         git_in(&root, &["init", "-q"]);
@@ -18687,7 +18703,8 @@ exit 0
         if which_git().is_none() {
             return;
         }
-        let root = std::env::temp_dir().join(format!("ns-stalehook-{}", std::process::id()));
+        let root_tmp = crate::test_support::temp_test_dir("ns-stalehook");
+        let root = root_tmp.path().join("ns-stalehook");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         git_in(&root, &["init", "-q"]);
@@ -18729,7 +18746,8 @@ exit 0
         if which_git().is_none() {
             return;
         }
-        let root = std::env::temp_dir().join(format!("ns-hookspath-src-{}", std::process::id()));
+        let root_tmp = crate::test_support::temp_test_dir("ns-hookspath-src");
+        let root = root_tmp.path().join("ns-hookspath-src");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         git_in(&root, &["init", "-q"]);
@@ -18852,7 +18870,8 @@ exit 0
     /// still need a chokepoint stay uncovered.
     #[test]
     fn non_git_projects_get_no_scaffold_and_no_hooks_path() {
-        let root = std::env::temp_dir().join(format!("ns-nogit-{}", std::process::id()));
+        let root_tmp = crate::test_support::temp_test_dir("ns-nogit");
+        let root = root_tmp.path().join("ns-nogit");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
 
@@ -18887,7 +18906,8 @@ exit 0
         if which_bash().is_none() || which_git().is_none() {
             return; // nothing to smoke-test with
         }
-        let root = std::env::temp_dir().join(format!("ns-hookrun-{}", std::process::id()));
+        let root_tmp = crate::test_support::temp_test_dir("ns-hookrun");
+        let root = root_tmp.path().join("ns-hookrun");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("scripts").join("hooks")).unwrap();
         std::fs::create_dir_all(root.join("bin")).unwrap();
@@ -19019,7 +19039,8 @@ exit 0
     /// presence. One tooling JS file must not outvote eight Go files.
     #[test]
     fn language_suggestions_follow_file_counts_not_manifests() {
-        let root = std::env::temp_dir().join(format!("ns-setup-dom-{}", std::process::id()));
+        let root_tmp = crate::test_support::temp_test_dir("ns-setup-dom");
+        let root = root_tmp.path().join("ns-setup-dom");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(root.join("go.mod"), "module x").unwrap();
@@ -21083,8 +21104,8 @@ exit 0
             .build()
             .unwrap();
         let _env = crate::daemon::project_root_env_test_lock();
-        let daemon_root =
-            std::env::temp_dir().join(format!("ns-rlr-daemon-{}", std::process::id()));
+        let daemon_root_tmp = crate::test_support::temp_test_dir("ns-rlr-daemon");
+        let daemon_root = daemon_root_tmp.path().join("ns-rlr-daemon");
         let _ = std::fs::remove_dir_all(&daemon_root);
         std::fs::create_dir_all(daemon_root.join(".git")).unwrap();
         let _root = crate::rebac::tests::EnvGuard::set(
@@ -21098,9 +21119,8 @@ exit 0
     }
 
     async fn receipt_ledger_root_registry_row_patterns_p2_5_body(daemon_root: &std::path::Path) {
-        fn mkroot(name: &str) -> std::path::PathBuf {
-            let dir = std::env::temp_dir().join(format!("ns-rlr-{name}-{}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&dir);
+        fn mkroot(name: &str) -> crate::test_support::TempTestDir {
+            let dir = crate::test_support::temp_test_dir(&format!("ns-rlr-{name}"));
             std::fs::create_dir_all(dir.join(".git")).unwrap();
             dir
         }
@@ -21122,7 +21142,7 @@ exit 0
             .await
             .unwrap();
         let got = receipt_ledger_root(None, &store, "RLR_CANON").await;
-        assert_eq!(got, Some(root));
+        assert_eq!(got, Some(root.to_path_buf()));
 
         // relocated-marked
         let store = store_with_namespace("RLR_RELOC").await;
@@ -21141,7 +21161,7 @@ exit 0
             .await
             .unwrap();
         let got = receipt_ledger_root(None, &store, "RLR_RELOC").await;
-        assert_eq!(got, Some(root));
+        assert_eq!(got, Some(root.to_path_buf()));
 
         // inactive canonical: no active authority, so the daemon root is used
         let store = store_with_namespace("RLR_INACTIVE").await;
@@ -21394,8 +21414,8 @@ exit 0
             .build()
             .unwrap();
         let _env = crate::daemon::project_root_env_test_lock();
-        let daemon_root =
-            std::env::temp_dir().join(format!("ns-rgq-daemon-{}", std::process::id()));
+        let daemon_root_tmp = crate::test_support::temp_test_dir("ns-rgq-daemon");
+        let daemon_root = daemon_root_tmp.path().join("ns-rgq-daemon");
         let _ = std::fs::remove_dir_all(&daemon_root);
         std::fs::create_dir_all(daemon_root.join(".git")).unwrap();
         let _root = crate::rebac::tests::EnvGuard::set(
@@ -21482,8 +21502,8 @@ exit 0
 
         // inactive canonical: no active authority, so the daemon root is used
         let store = store_with_namespace("RGQ_INACTIVE").await;
-        let inactive_root =
-            std::env::temp_dir().join(format!("ns-rgq-inactive-{}", std::process::id()));
+        let inactive_root_tmp = crate::test_support::temp_test_dir("ns-rgq-inactive");
+        let inactive_root = inactive_root_tmp.path().join("ns-rgq-inactive");
         let _ = std::fs::remove_dir_all(&inactive_root);
         std::fs::create_dir_all(&inactive_root).unwrap();
         let cid = crate::registry::registry_row_id("RGQ_INACTIVE");
@@ -35435,8 +35455,8 @@ exit 0
         // Bootstrap checks project_root against NEUROSTRATA_PROJECT_ROOT when
         // it is set; sibling tests set it under this lock.
         let _env_guard = crate::daemon::project_root_env_test_lock();
-        let root =
-            std::env::temp_dir().join(format!("ns-bootstrap-secret-{}", uuid::Uuid::new_v4()));
+        let root_tmp = crate::test_support::temp_test_dir("ns-bootstrap-secret");
+        let root = root_tmp.path().join("ns-bootstrap-secret");
         std::fs::create_dir_all(&root).unwrap();
         let store = temp_store().await;
         let token = scanner_fixture();
@@ -38344,7 +38364,8 @@ exit 0
             .any(|a| a == "T_HIGH_BLAST:abc123"));
 
         // Isolated worktree ledger seeded with that attributed receipt.
-        let tmp = std::env::temp_dir().join(format!("ns-advisory-e2e-{}", uuid::Uuid::new_v4()));
+        let tmp_tmp = crate::test_support::temp_test_dir("ns-advisory-e2e");
+        let tmp = tmp_tmp.path().join("ns-advisory-e2e");
         let ns_dir = tmp.join(".NeuroStrata");
         std::fs::create_dir_all(&ns_dir).unwrap();
         let mut event = fields.to_value();
@@ -38954,7 +38975,8 @@ exit 0
         // Setup checks project_root against NEUROSTRATA_PROJECT_ROOT when it is
         // set; sibling tests set it under this lock.
         let _env_guard = crate::daemon::project_root_env_test_lock();
-        let root = std::env::temp_dir().join(format!("ns-setup-{}", uuid::Uuid::new_v4()));
+        let root_tmp = crate::test_support::temp_test_dir("ns-setup");
+        let root = root_tmp.path().join("ns-setup");
         std::fs::create_dir_all(root.join(".git/hooks")).unwrap();
         std::fs::create_dir_all(root.join(".beads")).unwrap();
         std::fs::create_dir_all(root.join(".github/workflows")).unwrap();
@@ -39071,7 +39093,8 @@ exit 0
         // Setup checks project_root against NEUROSTRATA_PROJECT_ROOT when it is
         // set; sibling tests set it under this lock.
         let _env_guard = crate::daemon::project_root_env_test_lock();
-        let root = std::env::temp_dir().join(format!("ns-setup-clean-{}", uuid::Uuid::new_v4()));
+        let root_tmp = crate::test_support::temp_test_dir("ns-setup-clean");
+        let root = root_tmp.path().join("ns-setup-clean");
         std::fs::create_dir_all(root.join(".git/hooks")).unwrap();
         std::fs::write(root.join("package.json"), "{}").unwrap();
 
@@ -39133,7 +39156,8 @@ exit 0
         let fixture = format!(
             "{{\"_type\":\"issue\",\"id\":\"clean-1\",\"title\":\"Clean first\",\"status\":\"open\",\"priority\":2,\"issue_type\":\"task\",\"dependencies\":[{{\"issue_id\":\"clean-1\",\"depends_on_id\":\"bad-2\",\"type\":\"blocks\"}}]}}\n{{\"_type\":\"issue\",\"id\":\"bad-2\",\"title\":\"Bad second {token}\",\"status\":\"open\",\"priority\":2,\"issue_type\":\"task\"}}\n"
         );
-        let path = std::env::temp_dir().join(format!("beads-{}.jsonl", uuid::Uuid::new_v4()));
+        let path_tmp = crate::test_support::temp_test_dir("beads");
+        let path = path_tmp.path().join("beads");
         std::fs::write(&path, fixture).unwrap();
         let summary = import_beads(store.clone(), emb(), "proj", &path.to_string_lossy())
             .await
@@ -39173,7 +39197,8 @@ exit 0
         let fixture = format!(
             "{{\"_type\":\"issue\",\"id\":\"clean-1\",\"title\":\"Clean first\",\"status\":\"open\",\"priority\":2,\"issue_type\":\"task\"}}\n{{\"_type\":\"issue\",\"id\":\"bad-2\",\"title\":\"Open thing\",\"labels\":[\"{token}\"],\"status\":\"open\",\"priority\":2,\"issue_type\":\"task\"}}\n"
         );
-        let path = std::env::temp_dir().join(format!("beads-{}.jsonl", uuid::Uuid::new_v4()));
+        let path_tmp = crate::test_support::temp_test_dir("beads");
+        let path = path_tmp.path().join("beads");
         std::fs::write(&path, fixture).unwrap();
         let result = import_beads(store.clone(), emb(), "proj", &path.to_string_lossy()).await;
         std::fs::remove_file(&path).ok();

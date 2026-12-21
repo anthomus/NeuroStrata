@@ -331,13 +331,8 @@ mod tests {
     use serde_json::json;
     use uuid::Uuid;
 
-    fn scratch(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "ns-mesh-conflict-{tag}-{}-{}",
-            std::process::id(),
-            Uuid::new_v4()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
+    fn scratch(tag: &str) -> crate::test_support::TempTestDir {
+        let dir = crate::test_support::temp_test_dir(&format!("ns-mesh-conflict-{tag}"));
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }

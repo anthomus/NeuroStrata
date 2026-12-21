@@ -1395,9 +1395,8 @@ mod tests {
     }
 
     /// A fresh temp cache root for the verifier fixtures.
-    fn fresh_cache_dir(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("ns-checksum-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+    fn fresh_cache_dir(tag: &str) -> crate::test_support::TempTestDir {
+        let dir = crate::test_support::temp_test_dir(&format!("ns-checksum-{tag}"));
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }
@@ -1608,7 +1607,8 @@ mod tests {
         let previous = std::env::var("NEUROSTRATA_MODEL").ok();
         std::env::set_var("NEUROSTRATA_MODEL", "");
 
-        let root = std::env::temp_dir().join(format!("ns-pin-proxy-{}", std::process::id()));
+        let root_tmp = crate::test_support::temp_test_dir("ns-pin-proxy");
+        let root = root_tmp.path().join("ns-pin-proxy");
         let _ = std::fs::remove_dir_all(&root);
         let config_dir = root.join("config");
         std::fs::create_dir_all(&config_dir).unwrap();

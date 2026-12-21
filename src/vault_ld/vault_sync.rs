@@ -1833,7 +1833,8 @@ mod tests {
 
     #[tokio::test]
     async fn import_mints_stubs_and_preserves_prior_head() {
-        let root = std::env::temp_dir().join(format!("ns-vault-{}", uuid::Uuid::new_v4()));
+        let root_tmp = crate::test_support::temp_test_dir("ns-vault");
+        let root = root_tmp.path().join("ns-vault");
         let vault = root.join("vault");
         std::fs::create_dir_all(&vault).expect("create vault");
         let store: std::sync::Arc<dyn VectorStore> = std::sync::Arc::new(
@@ -1895,7 +1896,8 @@ mod tests {
     /// remainder spells `..`. Mirror daemon::check_caller_path exactly.
     #[test]
     fn canonicalize_rejects_dotdot_in_nonexistent_remainder() {
-        let root = std::env::temp_dir().join(format!("ns-j6-{}", uuid::Uuid::new_v4()));
+        let root_tmp = crate::test_support::temp_test_dir("ns-j6");
+        let root = root_tmp.path().join("ns-j6");
         std::fs::create_dir_all(root.join("vault")).expect("create root");
         // The spelling climbs out of the root: Windows resolves `missing\..`
         // lexically, so there the containment check refuses it instead.
@@ -1911,8 +1913,10 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn canonicalize_rejects_symlink_escape() {
-        let root = std::env::temp_dir().join(format!("ns-j6-{}", uuid::Uuid::new_v4()));
-        let outside = std::env::temp_dir().join(format!("ns-out-{}", uuid::Uuid::new_v4()));
+        let root_tmp = crate::test_support::temp_test_dir("ns-j6");
+        let root = root_tmp.path().join("ns-j6");
+        let outside_tmp = crate::test_support::temp_test_dir("ns-out");
+        let outside = outside_tmp.path().join("ns-out");
         std::fs::create_dir_all(&root).expect("create root");
         std::fs::create_dir_all(&outside).expect("create outside");
         std::os::unix::fs::symlink(&outside, root.join("escape")).expect("symlink");
@@ -1949,7 +1953,8 @@ mod tests {
     /// Finding 3: a related-only edit is a new version, not a silent no-op.
     #[tokio::test]
     async fn related_only_edit_creates_history_and_updates_edges() {
-        let root = std::env::temp_dir().join(format!("ns-rel-{}", uuid::Uuid::new_v4()));
+        let root_tmp = crate::test_support::temp_test_dir("ns-rel");
+        let root = root_tmp.path().join("ns-rel");
         let vault = root.join("vault");
         std::fs::create_dir_all(&vault).expect("create vault");
         let store: std::sync::Arc<dyn VectorStore> = std::sync::Arc::new(
@@ -2009,7 +2014,8 @@ mod tests {
     /// sovereign — even an admin principal may not overwrite it via import.
     #[tokio::test]
     async fn import_refuses_mesh_owned_row_not_written_by_principal() {
-        let root = std::env::temp_dir().join(format!("ns-mesh-{}", uuid::Uuid::new_v4()));
+        let root_tmp = crate::test_support::temp_test_dir("ns-mesh");
+        let root = root_tmp.path().join("ns-mesh");
         let vault = root.join("vault");
         std::fs::create_dir_all(&vault).expect("create vault");
         let store: std::sync::Arc<dyn VectorStore> = std::sync::Arc::new(
@@ -2067,7 +2073,8 @@ mod tests {
     /// not be overwritten by an unrelated principal.
     #[tokio::test]
     async fn import_refuses_private_row_not_owned_by_principal() {
-        let root = std::env::temp_dir().join(format!("ns-priv-{}", uuid::Uuid::new_v4()));
+        let root_tmp = crate::test_support::temp_test_dir("ns-priv");
+        let root = root_tmp.path().join("ns-priv");
         let vault = root.join("vault");
         std::fs::create_dir_all(&vault).expect("create vault");
         let store: std::sync::Arc<dyn VectorStore> = std::sync::Arc::new(
@@ -2118,7 +2125,8 @@ mod tests {
     /// the same caller-path authority and create a safe nested path.
     #[tokio::test]
     async fn handler_creates_nested_output_dir_and_writes_canvas() {
-        let root = std::env::temp_dir().join(format!("ns-out-{}", uuid::Uuid::new_v4()));
+        let root_tmp = crate::test_support::temp_test_dir("ns-out");
+        let root = root_tmp.path().join("ns-out");
         let vault = root.join("vault");
         std::fs::create_dir_all(&vault).expect("create vault");
         let store: std::sync::Arc<dyn VectorStore> = std::sync::Arc::new(
@@ -2155,10 +2163,12 @@ mod tests {
     /// the shared handler even when the directory already exists on disk.
     #[tokio::test]
     async fn handler_rejects_output_dir_escape() {
-        let root = std::env::temp_dir().join(format!("ns-out-{}", uuid::Uuid::new_v4()));
+        let root_tmp = crate::test_support::temp_test_dir("ns-out");
+        let root = root_tmp.path().join("ns-out");
         let vault = root.join("vault");
         std::fs::create_dir_all(&vault).expect("create vault");
-        let outside = std::env::temp_dir().join(format!("ns-outside-{}", uuid::Uuid::new_v4()));
+        let outside_tmp = crate::test_support::temp_test_dir("ns-outside");
+        let outside = outside_tmp.path().join("ns-outside");
         std::fs::create_dir_all(&outside).expect("create outside");
         let store: std::sync::Arc<dyn VectorStore> = std::sync::Arc::new(
             crate::store::ladybug::LadybugStore::for_testing(root.join("db"), 4)
@@ -2205,7 +2215,8 @@ mod tests {
     /// failure must leave no head and no orphan history row.
     #[tokio::test]
     async fn embed_failure_writes_nothing() {
-        let root = std::env::temp_dir().join(format!("ns-emb-{}", uuid::Uuid::new_v4()));
+        let root_tmp = crate::test_support::temp_test_dir("ns-emb");
+        let root = root_tmp.path().join("ns-emb");
         let vault = root.join("vault");
         std::fs::create_dir_all(&vault).expect("create vault");
         let store: std::sync::Arc<dyn VectorStore> = std::sync::Arc::new(
@@ -2258,7 +2269,8 @@ mod tests {
     /// lock; the head always carries a real history row, never orphaned.
     #[tokio::test]
     async fn concurrent_same_note_import_has_no_head_without_history() {
-        let root = std::env::temp_dir().join(format!("ns-conc-{}", uuid::Uuid::new_v4()));
+        let root_tmp = crate::test_support::temp_test_dir("ns-conc");
+        let root = root_tmp.path().join("ns-conc");
         let vault = root.join("vault");
         std::fs::create_dir_all(&vault).expect("create vault");
         let store: std::sync::Arc<dyn VectorStore> = std::sync::Arc::new(
@@ -2314,7 +2326,8 @@ mod tests {
     /// surrounding whitespace must re-import as a byte-identical no-op.
     #[tokio::test]
     async fn surrounding_whitespace_does_not_create_new_version() {
-        let root = std::env::temp_dir().join(format!("ns-ws-{}", uuid::Uuid::new_v4()));
+        let root_tmp = crate::test_support::temp_test_dir("ns-ws");
+        let root = root_tmp.path().join("ns-ws");
         let vault = root.join("vault");
         std::fs::create_dir_all(&vault).expect("create vault");
         let store: std::sync::Arc<dyn VectorStore> = std::sync::Arc::new(
@@ -2385,7 +2398,8 @@ mod tests {
     /// any sovereignty gate, so it skips without error or write.
     #[tokio::test]
     async fn protected_row_identical_content_is_noop_not_error() {
-        let root = std::env::temp_dir().join(format!("ns-prot-{}", uuid::Uuid::new_v4()));
+        let root_tmp = crate::test_support::temp_test_dir("ns-prot");
+        let root = root_tmp.path().join("ns-prot");
         let vault = root.join("vault");
         std::fs::create_dir_all(&vault).expect("create vault");
         let store: std::sync::Arc<dyn VectorStore> = std::sync::Arc::new(
@@ -2437,7 +2451,8 @@ mod tests {
     /// zero writes.
     #[tokio::test]
     async fn protected_row_changed_content_still_refused_with_zero_writes() {
-        let root = std::env::temp_dir().join(format!("ns-prot2-{}", uuid::Uuid::new_v4()));
+        let root_tmp = crate::test_support::temp_test_dir("ns-prot2");
+        let root = root_tmp.path().join("ns-prot2");
         let vault = root.join("vault");
         std::fs::create_dir_all(&vault).expect("create vault");
         let store: std::sync::Arc<dyn VectorStore> = std::sync::Arc::new(
@@ -2484,7 +2499,8 @@ mod tests {
     /// Closure finding 4: handler-level secret rejection, with zero writes.
     #[tokio::test]
     async fn handler_import_rejects_secret_with_zero_writes() {
-        let root = std::env::temp_dir().join(format!("ns-sec-{}", uuid::Uuid::new_v4()));
+        let root_tmp = crate::test_support::temp_test_dir("ns-sec");
+        let root = root_tmp.path().join("ns-sec");
         let vault = root.join("vault");
         std::fs::create_dir_all(&vault).expect("create vault");
         let store: std::sync::Arc<dyn VectorStore> = std::sync::Arc::new(
@@ -2633,7 +2649,8 @@ mod tests {
     /// Closure finding 4: handler-level SHACL rejection, with zero writes.
     #[tokio::test]
     async fn handler_import_rejects_shacl_invalid_note_with_zero_writes() {
-        let root = std::env::temp_dir().join(format!("ns-shacl-{}", uuid::Uuid::new_v4()));
+        let root_tmp = crate::test_support::temp_test_dir("ns-shacl");
+        let root = root_tmp.path().join("ns-shacl");
         let vault = root.join("vault");
         std::fs::create_dir_all(&vault).expect("create vault");
         let store: std::sync::Arc<dyn VectorStore> = std::sync::Arc::new(
@@ -2729,7 +2746,8 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn import_continues_past_unreadable_file() {
-        let root = std::env::temp_dir().join(format!("ns-cap-broken-{}", uuid::Uuid::new_v4()));
+        let root_tmp = crate::test_support::temp_test_dir("ns-cap-broken");
+        let root = root_tmp.path().join("ns-cap-broken");
         let vault = root.join("vault");
         std::fs::create_dir_all(&vault).expect("create vault");
         let store: std::sync::Arc<dyn VectorStore> = std::sync::Arc::new(
@@ -2769,7 +2787,8 @@ mod tests {
     /// any note is read or upserted.
     #[tokio::test]
     async fn import_file_count_cap_fails_before_any_write() {
-        let root = std::env::temp_dir().join(format!("ns-cap-files-{}", uuid::Uuid::new_v4()));
+        let root_tmp = crate::test_support::temp_test_dir("ns-cap-files");
+        let root = root_tmp.path().join("ns-cap-files");
         let vault = root.join("vault");
         std::fs::create_dir_all(&vault).expect("create vault");
         let store: std::sync::Arc<dyn VectorStore> = std::sync::Arc::new(
@@ -2816,7 +2835,8 @@ mod tests {
     /// upsert loop starts.
     #[tokio::test]
     async fn import_total_bytes_cap_fails_before_any_write() {
-        let root = std::env::temp_dir().join(format!("ns-cap-total-{}", uuid::Uuid::new_v4()));
+        let root_tmp = crate::test_support::temp_test_dir("ns-cap-total");
+        let root = root_tmp.path().join("ns-cap-total");
         let vault = root.join("vault");
         std::fs::create_dir_all(&vault).expect("create vault");
         let store: std::sync::Arc<dyn VectorStore> = std::sync::Arc::new(
@@ -2863,7 +2883,8 @@ mod tests {
     /// abort.
     #[tokio::test]
     async fn import_oversized_file_is_reported_and_skipped() {
-        let root = std::env::temp_dir().join(format!("ns-cap-size-{}", uuid::Uuid::new_v4()));
+        let root_tmp = crate::test_support::temp_test_dir("ns-cap-size");
+        let root = root_tmp.path().join("ns-cap-size");
         let vault = root.join("vault");
         std::fs::create_dir_all(&vault).expect("create vault");
         let store: std::sync::Arc<dyn VectorStore> = std::sync::Arc::new(
@@ -2907,7 +2928,8 @@ mod tests {
     /// Issue #284: export honors the same caps before touching the filesystem.
     #[tokio::test]
     async fn export_file_count_cap_fails_without_writing() {
-        let root = std::env::temp_dir().join(format!("ns-cap-exp-{}", uuid::Uuid::new_v4()));
+        let root_tmp = crate::test_support::temp_test_dir("ns-cap-exp");
+        let root = root_tmp.path().join("ns-cap-exp");
         let vault = root.join("vault");
         std::fs::create_dir_all(&vault).expect("create vault");
         let store: std::sync::Arc<dyn VectorStore> = std::sync::Arc::new(
@@ -2972,7 +2994,8 @@ mod tests {
     /// never silently overwritten while inflating `notes_exported`.
     #[tokio::test]
     async fn export_vault_reports_filename_collision_without_overwrite() {
-        let root = std::env::temp_dir().join(format!("ns-col-{}", uuid::Uuid::new_v4()));
+        let root_tmp = crate::test_support::temp_test_dir("ns-col");
+        let root = root_tmp.path().join("ns-col");
         let vault = root.join("vault");
         std::fs::create_dir_all(&vault).expect("create vault");
         let store = std::sync::Arc::new(
@@ -3065,7 +3088,8 @@ mod tests {
     /// separator reaching the filesystem is the bug.
     #[tokio::test]
     async fn export_flattens_windows_separator_id() {
-        let root = std::env::temp_dir().join(format!("ns-exp-{}", uuid::Uuid::new_v4()));
+        let root_tmp = crate::test_support::temp_test_dir("ns-exp");
+        let root = root_tmp.path().join("ns-exp");
         let vault = root.join("vault");
         std::fs::create_dir_all(&vault).expect("create vault");
         let store = std::sync::Arc::new(
@@ -3131,7 +3155,8 @@ mod tests {
             );
         }
 
-        let root = std::env::temp_dir().join(format!("ns-custom-type-{}", uuid::Uuid::new_v4()));
+        let root_tmp = crate::test_support::temp_test_dir("ns-custom-type");
+        let root = root_tmp.path().join("ns-custom-type");
         let vault = root.join("vault");
         std::fs::create_dir_all(&vault).expect("create vault");
         let store: std::sync::Arc<dyn VectorStore> = std::sync::Arc::new(
@@ -3208,7 +3233,8 @@ mod tests {
     /// to a wider audience than the prior head granted.
     #[tokio::test]
     async fn import_preserves_prior_head_visible_to_and_eligibility() {
-        let root = std::env::temp_dir().join(format!("ns-visible-{}", uuid::Uuid::new_v4()));
+        let root_tmp = crate::test_support::temp_test_dir("ns-visible");
+        let root = root_tmp.path().join("ns-visible");
         let vault = root.join("vault");
         std::fs::create_dir_all(&vault).expect("create vault");
         let store: std::sync::Arc<dyn VectorStore> = std::sync::Arc::new(
@@ -3271,7 +3297,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn open_export_destination_refuses_symlink_without_precheck() {
-        let root = std::env::temp_dir().join(format!("ns-exp-open-{}", uuid::Uuid::new_v4()));
+        let root_tmp = crate::test_support::temp_test_dir("ns-exp-open");
+        let root = root_tmp.path().join("ns-exp-open");
         std::fs::create_dir_all(&root).expect("create root");
         let victim = root.join("victim.md");
         std::fs::write(&victim, "untouched").expect("write victim");
@@ -3293,10 +3320,12 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn export_refuses_symlinked_note_and_canvas_destinations() {
-        let root = std::env::temp_dir().join(format!("ns-expsym-{}", uuid::Uuid::new_v4()));
+        let root_tmp = crate::test_support::temp_test_dir("ns-expsym");
+        let root = root_tmp.path().join("ns-expsym");
         let vault = root.join("vault");
         std::fs::create_dir_all(&vault).expect("create vault");
-        let outside = std::env::temp_dir().join(format!("ns-outsym-{}", uuid::Uuid::new_v4()));
+        let outside_tmp = crate::test_support::temp_test_dir("ns-outsym");
+        let outside = outside_tmp.path().join("ns-outsym");
         std::fs::create_dir_all(&outside).expect("create outside");
         let store: std::sync::Arc<dyn VectorStore> = std::sync::Arc::new(
             crate::store::ladybug::LadybugStore::for_testing(root.join("db"), 4)
@@ -3384,10 +3413,12 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn export_refuses_all_notes_when_one_destination_is_symlinked() {
-        let root = std::env::temp_dir().join(format!("ns-expsym-partial-{}", uuid::Uuid::new_v4()));
+        let root_tmp = crate::test_support::temp_test_dir("ns-expsym-partial");
+        let root = root_tmp.path().join("ns-expsym-partial");
         let vault = root.join("vault");
         std::fs::create_dir_all(&vault).expect("create vault");
-        let outside = std::env::temp_dir().join(format!("ns-outsym-{}", uuid::Uuid::new_v4()));
+        let outside_tmp = crate::test_support::temp_test_dir("ns-outsym");
+        let outside = outside_tmp.path().join("ns-outsym");
         std::fs::create_dir_all(&outside).expect("create outside");
         let store: std::sync::Arc<dyn VectorStore> = std::sync::Arc::new(
             crate::store::ladybug::LadybugStore::for_testing(root.join("db"), 4)
@@ -3449,7 +3480,8 @@ mod tests {
     /// must neither replace the head nor drop `metadata.task`.
     #[tokio::test]
     async fn import_unchanged_task_roundtrip_is_a_noop_and_keeps_task_state() {
-        let root = std::env::temp_dir().join(format!("ns-task-noop-{}", uuid::Uuid::new_v4()));
+        let root_tmp = crate::test_support::temp_test_dir("ns-task-noop");
+        let root = root_tmp.path().join("ns-task-noop");
         let vault = root.join("vault");
         std::fs::create_dir_all(&vault).expect("create vault");
         let store: std::sync::Arc<dyn VectorStore> = std::sync::Arc::new(
@@ -3523,7 +3555,8 @@ mod tests {
     /// task state (status, claim, blockers, history) on the new live head.
     #[tokio::test]
     async fn import_task_edit_preserves_task_state() {
-        let root = std::env::temp_dir().join(format!("ns-task-edit-{}", uuid::Uuid::new_v4()));
+        let root_tmp = crate::test_support::temp_test_dir("ns-task-edit");
+        let root = root_tmp.path().join("ns-task-edit");
         let vault = root.join("vault");
         std::fs::create_dir_all(&vault).expect("create vault");
         let store: std::sync::Arc<dyn VectorStore> = std::sync::Arc::new(
@@ -3597,7 +3630,8 @@ mod tests {
     /// all four fields, so the next export would restore them.
     #[tokio::test]
     async fn import_reconciles_preserved_edge_fields_with_edited_links() {
-        let root = std::env::temp_dir().join(format!("ns-edge-reconcile-{}", uuid::Uuid::new_v4()));
+        let root_tmp = crate::test_support::temp_test_dir("ns-edge-reconcile");
+        let root = root_tmp.path().join("ns-edge-reconcile");
         let vault = root.join("vault");
         std::fs::create_dir_all(&vault).expect("create vault");
         let store: std::sync::Arc<dyn VectorStore> = std::sync::Arc::new(
@@ -3714,8 +3748,8 @@ mod tests {
     /// the edge declarations its live head no longer carries.
     #[tokio::test]
     async fn history_copy_does_not_materialize_retired_edges() {
-        let root =
-            std::env::temp_dir().join(format!("ns-vault-history-edges-{}", uuid::Uuid::new_v4()));
+        let root_tmp = crate::test_support::temp_test_dir("ns-vault-history-edges");
+        let root = root_tmp.path().join("ns-vault-history-edges");
         let vault = root.join("vault");
         std::fs::create_dir_all(&vault).expect("create vault");
         let store: std::sync::Arc<dyn VectorStore> = std::sync::Arc::new(
@@ -3847,7 +3881,8 @@ mod tests {
     /// absent from the vault must not be replaced by a stub.
     #[tokio::test]
     async fn import_does_not_stub_over_existing_head_absent_from_vault() {
-        let root = std::env::temp_dir().join(format!("ns-stub-over-{}", uuid::Uuid::new_v4()));
+        let root_tmp = crate::test_support::temp_test_dir("ns-stub-over");
+        let root = root_tmp.path().join("ns-stub-over");
         let vault = root.join("vault");
         std::fs::create_dir_all(&vault).expect("create vault");
         let store: std::sync::Arc<dyn VectorStore> = std::sync::Arc::new(
@@ -3929,8 +3964,10 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn import_refuses_md_symlink_outside_authorized_roots() {
-        let root = std::env::temp_dir().join(format!("ns-symlink-{}", uuid::Uuid::new_v4()));
-        let outside = std::env::temp_dir().join(format!("ns-symlink-out-{}", uuid::Uuid::new_v4()));
+        let root_tmp = crate::test_support::temp_test_dir("ns-symlink");
+        let root = root_tmp.path().join("ns-symlink");
+        let outside_tmp = crate::test_support::temp_test_dir("ns-symlink-out");
+        let outside = outside_tmp.path().join("ns-symlink-out");
         let vault = root.join("vault");
         std::fs::create_dir_all(&vault).expect("create vault");
         std::fs::create_dir_all(&outside).expect("create outside");
@@ -4012,7 +4049,8 @@ mod tests {
     /// #343: a WikiLink must reach the graph, not just metadata.
     #[tokio::test]
     async fn import_materializes_wikilink_edges_and_exports_without_duplicates() {
-        let root = std::env::temp_dir().join(format!("ns-vault-edges-{}", uuid::Uuid::new_v4()));
+        let root_tmp = crate::test_support::temp_test_dir("ns-vault-edges");
+        let root = root_tmp.path().join("ns-vault-edges");
         let vault = root.join("vault");
         std::fs::create_dir_all(&vault).expect("create vault");
         let store: std::sync::Arc<dyn VectorStore> = std::sync::Arc::new(
@@ -4074,8 +4112,8 @@ mod tests {
     /// RELATES_TO edges, so mention-detector links and GOVERNS survive.
     #[tokio::test]
     async fn reimport_retires_stored_edges_for_removed_wikilinks() {
-        let root =
-            std::env::temp_dir().join(format!("ns-vault-retire-edges-{}", uuid::Uuid::new_v4()));
+        let root_tmp = crate::test_support::temp_test_dir("ns-vault-retire-edges");
+        let root = root_tmp.path().join("ns-vault-retire-edges");
         let vault = root.join("vault");
         std::fs::create_dir_all(&vault).expect("create vault");
         let store: std::sync::Arc<dyn VectorStore> = std::sync::Arc::new(
@@ -4223,8 +4261,8 @@ mod tests {
     /// reimport fingerprint is stable.
     #[tokio::test]
     async fn vault_targets_survive_symbol_path_collisions() {
-        let root =
-            std::env::temp_dir().join(format!("ns-vault-exact-targets-{}", uuid::Uuid::new_v4()));
+        let root_tmp = crate::test_support::temp_test_dir("ns-vault-exact-targets");
+        let root = root_tmp.path().join("ns-vault-exact-targets");
         let vault = root.join("vault");
         std::fs::create_dir_all(&vault).expect("create vault");
         let store: std::sync::Arc<dyn VectorStore> = std::sync::Arc::new(
@@ -4332,10 +4370,8 @@ mod tests {
     /// not capture it just because the note has not been written yet.
     #[tokio::test]
     async fn qualified_wikilink_binds_exact_note_before_symbol_resolution() {
-        let root = std::env::temp_dir().join(format!(
-            "ns-vault-qualified-targets-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let root_tmp = crate::test_support::temp_test_dir("ns-vault-qualified-targets");
+        let root = root_tmp.path().join("ns-vault-qualified-targets");
         let vault = root.join("vault");
         std::fs::create_dir_all(&vault).expect("create vault");
         let store: std::sync::Arc<dyn VectorStore> = std::sync::Arc::new(
@@ -4459,8 +4495,8 @@ mod tests {
     /// infer the symbol and leave the imported edge set changed.
     #[tokio::test]
     async fn relink_preserves_exact_vault_targets_across_ingestion() {
-        let root =
-            std::env::temp_dir().join(format!("ns-vault-replay-targets-{}", uuid::Uuid::new_v4()));
+        let root_tmp = crate::test_support::temp_test_dir("ns-vault-replay-targets");
+        let root = root_tmp.path().join("ns-vault-replay-targets");
         let vault = root.join("vault");
         std::fs::create_dir_all(&vault).expect("create vault");
         let store: std::sync::Arc<dyn VectorStore> = std::sync::Arc::new(
@@ -4600,10 +4636,8 @@ mod tests {
     /// reconciliation-owned, so they survive.
     #[tokio::test]
     async fn reimport_retires_replayed_vault_declaration_edges() {
-        let root = std::env::temp_dir().join(format!(
-            "ns-vault-replay-ownership-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let root_tmp = crate::test_support::temp_test_dir("ns-vault-replay-ownership");
+        let root = root_tmp.path().join("ns-vault-replay-ownership");
         let vault = root.join("vault");
         std::fs::create_dir_all(&vault).expect("create vault");
         let store: std::sync::Arc<dyn VectorStore> = std::sync::Arc::new(
@@ -4764,10 +4798,8 @@ mod tests {
     /// must be retired with it; ordinary relink edges stay untouched.
     #[tokio::test]
     async fn replay_reconciles_obsolete_exact_bindings() {
-        let root = std::env::temp_dir().join(format!(
-            "ns-vault-replay-reconcile-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let root_tmp = crate::test_support::temp_test_dir("ns-vault-replay-reconcile");
+        let root = root_tmp.path().join("ns-vault-replay-reconcile");
         let vault = root.join("vault");
         std::fs::create_dir_all(&vault).expect("create vault");
         let store: std::sync::Arc<dyn VectorStore> = std::sync::Arc::new(
@@ -4903,8 +4935,8 @@ mod tests {
     /// `7::path` stub.
     #[tokio::test]
     async fn qualified_note_id_binds_verbatim_before_alias_stripping() {
-        let root =
-            std::env::temp_dir().join(format!("ns-vault-verbatim-id-{}", uuid::Uuid::new_v4()));
+        let root_tmp = crate::test_support::temp_test_dir("ns-vault-verbatim-id");
+        let root = root_tmp.path().join("ns-vault-verbatim-id");
         let vault = root.join("vault");
         std::fs::create_dir_all(&vault).expect("create vault");
         let store: std::sync::Arc<dyn VectorStore> = std::sync::Arc::new(
@@ -5016,8 +5048,8 @@ mod tests {
     /// and an unchanged reimport can never repair it.
     #[tokio::test]
     async fn stored_verbatim_target_outranks_vault_alias_during_reconciliation() {
-        let root =
-            std::env::temp_dir().join(format!("ns-vault-dual-set-keep-{}", uuid::Uuid::new_v4()));
+        let root_tmp = crate::test_support::temp_test_dir("ns-vault-dual-set-keep");
+        let root = root_tmp.path().join("ns-vault-dual-set-keep");
         let vault = root.join("vault");
         std::fs::create_dir_all(&vault).expect("create vault");
         let store: std::sync::Arc<dyn VectorStore> = std::sync::Arc::new(
@@ -5141,10 +5173,8 @@ mod tests {
     /// the initial lookup succeeded.
     #[tokio::test]
     async fn forward_reference_rebinds_preferred_target_after_alias_fallback() {
-        let root = std::env::temp_dir().join(format!(
-            "ns-vault-pending-preferred-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let root_tmp = crate::test_support::temp_test_dir("ns-vault-pending-preferred");
+        let root = root_tmp.path().join("ns-vault-pending-preferred");
         let vault = root.join("vault");
         std::fs::create_dir_all(&vault).expect("create vault");
         let store: std::sync::Arc<dyn VectorStore> = std::sync::Arc::new(
@@ -5260,10 +5290,8 @@ mod tests {
     /// must not mint a second content version of the declarer.
     #[tokio::test]
     async fn unchanged_declarer_rebinds_when_preferred_target_arrives() {
-        let root = std::env::temp_dir().join(format!(
-            "ns-vault-unchanged-rebind-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let root_tmp = crate::test_support::temp_test_dir("ns-vault-unchanged-rebind");
+        let root = root_tmp.path().join("ns-vault-unchanged-rebind");
         let vault = root.join("vault");
         std::fs::create_dir_all(&vault).expect("create vault");
         let store: std::sync::Arc<dyn VectorStore> = std::sync::Arc::new(
@@ -5457,8 +5485,9 @@ mod tests {
         VaultSyncConfig,
         String,
         crate::traits::MemoryPayload,
+        crate::test_support::TempTestDir,
     ) {
-        let root = std::env::temp_dir().join(format!("ns-vault-{label}-{}", uuid::Uuid::new_v4()));
+        let root = crate::test_support::temp_test_dir(&format!("ns-vault-{label}"));
         let vault = root.join("vault");
         std::fs::create_dir_all(&vault).expect("create vault");
         let store: std::sync::Arc<dyn VectorStore> = std::sync::Arc::new(
@@ -5565,7 +5594,7 @@ mod tests {
         literal.canonical_sha256 = literal.fingerprint();
         std::fs::write(vault.join("preferred.md"), literal.to_markdown()).expect("write preferred");
 
-        (store, config, preferred, before)
+        (store, config, preferred, before, root)
     }
 
     async fn assert_declarer_head_unchanged(
@@ -5623,7 +5652,7 @@ mod tests {
     #[tokio::test]
     async fn unchanged_foreign_declarer_does_not_rebind_protected_edges() {
         let ns = "vaultforeign";
-        let (store, config, preferred, before) =
+        let (store, config, preferred, before, _root) =
             seed_unchanged_alias_declarer("foreign-unchanged", ns, "peer-a", None).await;
         let root = config.project_root.clone().expect("root");
         let result = import_vault(config, store.clone(), std::sync::Arc::new(TestEmbedder))
@@ -5653,7 +5682,7 @@ mod tests {
     #[tokio::test]
     async fn unchanged_mesh_owned_declarer_does_not_rebind_protected_edges() {
         let ns = "vaultmesh";
-        let (store, config, preferred, before) = seed_unchanged_alias_declarer(
+        let (store, config, preferred, before, _root) = seed_unchanged_alias_declarer(
             "mesh-unchanged",
             ns,
             "me",
@@ -5692,7 +5721,7 @@ mod tests {
     #[tokio::test]
     async fn owned_unchanged_declarer_still_rebinds_preferred_target() {
         let ns = "vaultowned";
-        let (store, config, preferred, before) =
+        let (store, config, preferred, before, _root) =
             seed_unchanged_alias_declarer("owned-unchanged", ns, "me", None).await;
         let root = config.project_root.clone().expect("root");
         let result = import_vault(config, store.clone(), std::sync::Arc::new(TestEmbedder))
@@ -5717,10 +5746,8 @@ mod tests {
     /// the exported link union as a second RELATES_TO declaration.
     #[tokio::test]
     async fn unchanged_owned_rule_keeps_governs_without_relates_to_rebind() {
-        let root = std::env::temp_dir().join(format!(
-            "ns-vault-governs-unchanged-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let root_tmp = crate::test_support::temp_test_dir("ns-vault-governs-unchanged");
+        let root = root_tmp.path().join("ns-vault-governs-unchanged");
         let vault = root.join("vault");
         std::fs::create_dir_all(&vault).expect("create vault");
         let store: std::sync::Arc<dyn VectorStore> = std::sync::Arc::new(
@@ -6027,7 +6054,8 @@ mod tests {
     /// must not leave the old head with its previously stored edge deleted.
     #[tokio::test]
     async fn failed_reimport_keeps_existing_edges_with_the_old_head() {
-        let root = std::env::temp_dir().join(format!("ns-vault-atomic-{}", uuid::Uuid::new_v4()));
+        let root_tmp = crate::test_support::temp_test_dir("ns-vault-atomic");
+        let root = root_tmp.path().join("ns-vault-atomic");
         let vault = root.join("vault");
         std::fs::create_dir_all(&vault).expect("create vault");
         let store: std::sync::Arc<dyn VectorStore> = std::sync::Arc::new(
@@ -6105,7 +6133,8 @@ mod tests {
     /// #344: retired rows must not be presented as current knowledge.
     #[tokio::test]
     async fn export_excludes_retired_rows_and_keeps_canvas_coherent() {
-        let root = std::env::temp_dir().join(format!("ns-vault-retired-{}", uuid::Uuid::new_v4()));
+        let root_tmp = crate::test_support::temp_test_dir("ns-vault-retired");
+        let root = root_tmp.path().join("ns-vault-retired");
         let vault = root.join("vault");
         std::fs::create_dir_all(&vault).expect("create vault");
         let store: std::sync::Arc<dyn VectorStore> = std::sync::Arc::new(
@@ -6198,8 +6227,8 @@ mod tests {
     /// resurrect the retired note.
     #[tokio::test]
     async fn export_tombstones_stale_files_without_touching_user_notes() {
-        let root =
-            std::env::temp_dir().join(format!("ns-vault-stale-export-{}", uuid::Uuid::new_v4()));
+        let root_tmp = crate::test_support::temp_test_dir("ns-vault-stale-export");
+        let root = root_tmp.path().join("ns-vault-stale-export");
         let vault = root.join("vault");
         std::fs::create_dir_all(&vault).expect("create vault");
         let store: std::sync::Arc<dyn VectorStore> = std::sync::Arc::new(
@@ -6308,7 +6337,8 @@ mod tests {
     /// another namespace's exports and hand-written YAML-LD notes.
     #[tokio::test]
     async fn export_tombstones_only_its_own_namespace_in_a_shared_vault() {
-        let root = std::env::temp_dir().join(format!("ns-vault-shared-{}", uuid::Uuid::new_v4()));
+        let root_tmp = crate::test_support::temp_test_dir("ns-vault-shared");
+        let root = root_tmp.path().join("ns-vault-shared");
         let vault = root.join("vault");
         std::fs::create_dir_all(&vault).expect("create vault");
         let store: std::sync::Arc<dyn VectorStore> = std::sync::Arc::new(
@@ -6410,8 +6440,8 @@ mod tests {
     /// principal must not be renamed to `.retired` by a re-export.
     #[tokio::test]
     async fn reexport_preserves_active_exports_unreadable_to_principal() {
-        let root =
-            std::env::temp_dir().join(format!("ns-vault-rebac-export-{}", uuid::Uuid::new_v4()));
+        let root_tmp = crate::test_support::temp_test_dir("ns-vault-rebac-export");
+        let root = root_tmp.path().join("ns-vault-rebac-export");
         let vault = root.join("vault");
         std::fs::create_dir_all(&vault).expect("create vault");
         let store: std::sync::Arc<dyn VectorStore> = std::sync::Arc::new(
@@ -6474,7 +6504,8 @@ mod tests {
     /// #344: a stale export's history file must not become live knowledge.
     #[tokio::test]
     async fn import_ignores_stale_vault_history_files() {
-        let root = std::env::temp_dir().join(format!("ns-vault-stale-{}", uuid::Uuid::new_v4()));
+        let root_tmp = crate::test_support::temp_test_dir("ns-vault-stale");
+        let root = root_tmp.path().join("ns-vault-stale");
         let vault = root.join("vault");
         std::fs::create_dir_all(&vault).expect("create vault");
         let store: std::sync::Arc<dyn VectorStore> = std::sync::Arc::new(
@@ -6546,7 +6577,8 @@ mod tests {
     /// #345: a type-only edit must not be swallowed as "unchanged".
     #[tokio::test]
     async fn type_only_edit_creates_new_head_version() {
-        let root = std::env::temp_dir().join(format!("ns-vault-type-{}", uuid::Uuid::new_v4()));
+        let root_tmp = crate::test_support::temp_test_dir("ns-vault-type");
+        let root = root_tmp.path().join("ns-vault-type");
         let vault = root.join("vault");
         std::fs::create_dir_all(&vault).expect("create vault");
         let store: std::sync::Arc<dyn VectorStore> = std::sync::Arc::new(
@@ -6600,7 +6632,8 @@ mod tests {
     /// #345: upgrading identity must not re-version unchanged legacy heads.
     #[tokio::test]
     async fn legacy_v1_head_reimport_is_not_mass_versioned() {
-        let root = std::env::temp_dir().join(format!("ns-vault-legacy-{}", uuid::Uuid::new_v4()));
+        let root_tmp = crate::test_support::temp_test_dir("ns-vault-legacy");
+        let root = root_tmp.path().join("ns-vault-legacy");
         let vault = root.join("vault");
         std::fs::create_dir_all(&vault).expect("create vault");
         let store: std::sync::Arc<dyn VectorStore> = std::sync::Arc::new(
@@ -6645,7 +6678,8 @@ mod tests {
     /// #345: once stamped v2, a byte-identical reimport remains a no-op.
     #[tokio::test]
     async fn unchanged_v2_reimport_is_a_noop() {
-        let root = std::env::temp_dir().join(format!("ns-vault-v2-{}", uuid::Uuid::new_v4()));
+        let root_tmp = crate::test_support::temp_test_dir("ns-vault-v2");
+        let root = root_tmp.path().join("ns-vault-v2");
         let vault = root.join("vault");
         std::fs::create_dir_all(&vault).expect("create vault");
         let store: std::sync::Arc<dyn VectorStore> = std::sync::Arc::new(
@@ -6741,8 +6775,8 @@ mod tests {
             // write lands on the canonical row it resolved to.
             ("probe::note-1", "probe::note-1"),
         ] {
-            let root =
-                std::env::temp_dir().join(format!("ns-vault-lineage-{}", uuid::Uuid::new_v4()));
+            let root_tmp = crate::test_support::temp_test_dir("ns-vault-lineage");
+            let root = root_tmp.path().join("ns-vault-lineage");
             let vault = root.join("vault");
             std::fs::create_dir_all(&vault).expect("create vault");
             let lb = std::sync::Arc::new(

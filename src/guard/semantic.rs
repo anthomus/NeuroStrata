@@ -848,7 +848,8 @@ mod tests {
         use crate::guard::testkit::StubEmbedder;
         use crate::traits::{Embedder, VectorStore};
 
-        let dir = std::env::temp_dir().join(format!("ns-hit-count-{}", uuid::Uuid::new_v4()));
+        let dir_tmp = crate::test_support::temp_test_dir("ns-hit-count");
+        let dir = dir_tmp.path().join("ns-hit-count");
         let store: Arc<dyn VectorStore> = Arc::new(
             crate::store::ladybug::LadybugStore::for_testing(&dir, 4).expect("open temp database"),
         );
@@ -983,7 +984,8 @@ mod tests {
         use crate::guard::testkit::StubEmbedder;
         use crate::traits::{Embedder, VectorStore};
 
-        let dir = std::env::temp_dir().join(format!("ns-guard-3000-{}", uuid::Uuid::new_v4()));
+        let dir_tmp = crate::test_support::temp_test_dir("ns-guard-3000");
+        let dir = dir_tmp.path().join("ns-guard-3000");
         let store: Arc<dyn VectorStore> = Arc::new(
             crate::store::ladybug::LadybugStore::for_testing(&dir, 4).expect("open temp database"),
         );

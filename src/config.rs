@@ -792,11 +792,8 @@ mod tests {
     use super::*;
     use std::path::Path;
 
-    fn temp_dir(label: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "ns-project-context-{label}-{}",
-            uuid::Uuid::new_v4()
-        ));
+    fn temp_dir(label: &str) -> crate::test_support::TempTestDir {
+        let dir = crate::test_support::temp_test_dir(&format!("ns-project-context-{label}"));
         fs::create_dir_all(&dir).unwrap();
         dir
     }

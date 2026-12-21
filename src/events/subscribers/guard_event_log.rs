@@ -1000,7 +1000,6 @@ mod tests {
     use crate::events::{ThalamicBus, ThalamicPulse};
     use crate::store::LadybugStore;
     use crate::traits::VectorStore;
-    use std::path::PathBuf;
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
@@ -1022,13 +1021,9 @@ mod tests {
 
     /// A fresh store per test, in a directory named after the test, so a
     /// leftover from an earlier run can never be read back as this run's output.
-    fn scratch(tag: &str) -> (PathBuf, LadybugStore) {
-        let dir = std::env::temp_dir().join(format!(
-            "neurostrata-guard-event-log-test-{}-{}",
-            std::process::id(),
-            tag
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
+    fn scratch(tag: &str) -> (crate::test_support::TempTestDir, LadybugStore) {
+        let dir =
+            crate::test_support::temp_test_dir(&format!("neurostrata-guard-event-log-test-{tag}"));
         std::fs::create_dir_all(&dir).unwrap();
         let store = LadybugStore::for_testing(
             dir.join("guard.lbug").to_string_lossy().to_string(),
@@ -1045,7 +1040,14 @@ mod tests {
     /// so a namespace that has just seen a mutation always has the `Memory`
     /// table. A fixture that skipped it would fail with `Table Memory does not
     /// exist` and prove nothing about the subscriber.
-    async fn wired(tag: &str, namespaces: &[&str]) -> (PathBuf, ThalamicBus, Arc<LadybugStore>) {
+    async fn wired(
+        tag: &str,
+        namespaces: &[&str],
+    ) -> (
+        crate::test_support::TempTestDir,
+        ThalamicBus,
+        Arc<LadybugStore>,
+    ) {
         let (dir, store) = scratch(tag);
         for namespace in namespaces {
             store

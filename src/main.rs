@@ -4497,10 +4497,8 @@ mod tests {
     /// error (issue #417).
     #[tokio::test]
     async fn cli_ingest_dry_run_refuses_reserved_destination_before_reading_the_tree() {
-        let missing = std::env::temp_dir().join(format!(
-            "ns-dry-run-reserved-missing-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let missing_tmp = crate::test_support::temp_test_dir("ns-dry-run-reserved-missing");
+        let missing = missing_tmp.path().join("ns-dry-run-reserved-missing");
         let missing_str = missing.to_str().expect("utf-8 path");
 
         // Inject the tree walk so an actual probe is observable: the missing
@@ -4699,7 +4697,8 @@ mod tests {
 
     #[tokio::test]
     async fn direct_report_on_absent_store_creates_no_store_file() {
-        let root = std::env::temp_dir().join(format!("ns-gate-absent-{}", uuid::Uuid::new_v4()));
+        let root_tmp = crate::test_support::temp_test_dir("ns-gate-absent");
+        let root = root_tmp.path().join("ns-gate-absent");
         std::fs::create_dir_all(&root).expect("create fixture root");
         let db = root.join("ladybug.db");
         let config: Config = serde_json::from_value(serde_json::json!({
@@ -4732,8 +4731,8 @@ mod tests {
         let _home = crate::rebac::tests::HomeGuard::empty();
         let _model = crate::rebac::tests::EnvGuard::unset("NEUROSTRATA_MODEL");
         let _key = crate::rebac::tests::EnvGuard::unset("NS_TEST_MISSING_KEY");
-        let root =
-            std::env::temp_dir().join(format!("ns-cli-root-registry-{}", uuid::Uuid::new_v4()));
+        let root_tmp = crate::test_support::temp_test_dir("ns-cli-root-registry");
+        let root = root_tmp.path().join("ns-cli-root-registry");
         let config_dir = _home.home().join(".config").join("neurostrata");
         std::fs::create_dir_all(&config_dir).unwrap();
         // A remote model with no API key makes build_embedder fail fast; the
@@ -4775,7 +4774,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn stage_snapshot_member_refuses_a_symlinked_destination() {
-        let root = std::env::temp_dir().join(format!("mcp-stage-symlink-{}", std::process::id()));
+        let root_tmp = crate::test_support::temp_test_dir("mcp-stage-symlink");
+        let root = root_tmp.path().join("mcp-stage-symlink");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let from = root.join("member");
@@ -4834,7 +4834,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn restore_copy_leaves_a_foreign_stage_symlink_alone() {
-        let root = std::env::temp_dir().join(format!("mcp-restore-foreign-{}", std::process::id()));
+        let root_tmp = crate::test_support::temp_test_dir("mcp-restore-foreign");
+        let root = root_tmp.path().join("mcp-restore-foreign");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let snapshot = root.join("snapshot");
@@ -4871,7 +4872,8 @@ mod tests {
         // Issue #87: a companion copy that fails midway must not leave the
         // store file at the target — the restore is staged, committed only
         // as a whole set, and the staged files are removed on error.
-        let root = std::env::temp_dir().join(format!("mcp-restore-atomic-{}", std::process::id()));
+        let root_tmp = crate::test_support::temp_test_dir("mcp-restore-atomic");
+        let root = root_tmp.path().join("mcp-restore-atomic");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let snapshot = root.join("snapshot");
@@ -4908,8 +4910,8 @@ mod tests {
         // directory blocks the commit, so the call fails before target is
         // touched, the pre-existing WAL is preserved intact, and the target
         // file is absent.
-        let root =
-            std::env::temp_dir().join(format!("mcp-restore-sidecar-dir-{}", std::process::id()));
+        let root_tmp = crate::test_support::temp_test_dir("mcp-restore-sidecar-dir");
+        let root = root_tmp.path().join("mcp-restore-sidecar-dir");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let snapshot = root.join("snapshot");
@@ -5029,8 +5031,8 @@ mod tests {
         // it (and its contents) exactly as found, and the restore simply uses
         // a different random stage name instead of being wedged by it (J-3,
         // J-4, J-5, J-7).
-        let root =
-            std::env::temp_dir().join(format!("mcp-restore-stage-dir-{}", std::process::id()));
+        let root_tmp = crate::test_support::temp_test_dir("mcp-restore-stage-dir");
+        let root = root_tmp.path().join("mcp-restore-stage-dir");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let snapshot = root.join("snapshot");
@@ -5071,8 +5073,8 @@ mod tests {
         // link, so the old code passed the path to `remove_dir_all`;
         // the refusal must key on `symlink_metadata` and leave both
         // the link and its target alone.
-        let root =
-            std::env::temp_dir().join(format!("mcp-restore-stage-link-{}", std::process::id()));
+        let root_tmp = crate::test_support::temp_test_dir("mcp-restore-stage-link");
+        let root = root_tmp.path().join("mcp-restore-stage-link");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let snapshot = root.join("snapshot");
@@ -5108,8 +5110,8 @@ mod tests {
         // #212a review finding (Codex P1): a regular file at the
         // staging path is refused with the same message, not passed
         // to a deletion attempt that fails with a misleading error.
-        let root =
-            std::env::temp_dir().join(format!("mcp-restore-stage-file-{}", std::process::id()));
+        let root_tmp = crate::test_support::temp_test_dir("mcp-restore-stage-file");
+        let root = root_tmp.path().join("mcp-restore-stage-file");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let snapshot = root.join("snapshot");
@@ -5137,7 +5139,8 @@ mod tests {
         // creator marker. A later restore must reclaim it (dead pid, our
         // marker, only our entry shapes) instead of accumulating leftovers or
         // refusing forever (J-3, J-5).
-        let root = std::env::temp_dir().join(format!("mcp-restore-reclaim-{}", std::process::id()));
+        let root_tmp = crate::test_support::temp_test_dir("mcp-restore-reclaim");
+        let root = root_tmp.path().join("mcp-restore-reclaim");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let snapshot = root.join("snapshot");
@@ -5164,8 +5167,8 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn dead_stage_reclaim_restores_the_only_copy_of_a_stashed_companion() {
-        let root =
-            std::env::temp_dir().join(format!("mcp-restore-reclaim-stash-{}", std::process::id()));
+        let root_tmp = crate::test_support::temp_test_dir("mcp-restore-reclaim-stash");
+        let root = root_tmp.path().join("mcp-restore-reclaim-stash");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
 
@@ -5196,10 +5199,8 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn dead_stage_reclaim_refuses_when_companion_dest_is_occupied() {
-        let root = std::env::temp_dir().join(format!(
-            "mcp-restore-reclaim-stash-occupied-{}",
-            std::process::id()
-        ));
+        let root_tmp = crate::test_support::temp_test_dir("mcp-restore-reclaim-stash-occupied");
+        let root = root_tmp.path().join("mcp-restore-reclaim-stash-occupied");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
 
@@ -5237,10 +5238,8 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn dead_stage_reclaim_refuses_an_unknown_stash_index() {
-        let root = std::env::temp_dir().join(format!(
-            "mcp-restore-reclaim-stash-badidx-{}",
-            std::process::id()
-        ));
+        let root_tmp = crate::test_support::temp_test_dir("mcp-restore-reclaim-stash-badidx");
+        let root = root_tmp.path().join("mcp-restore-reclaim-stash-badidx");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
 
@@ -5265,8 +5264,8 @@ mod tests {
 
     #[test]
     fn rollback_helper_removes_an_unchanged_installed_member() {
-        let root =
-            std::env::temp_dir().join(format!("mcp-restore-rollback-ours-{}", std::process::id()));
+        let root_tmp = crate::test_support::temp_test_dir("mcp-restore-rollback-ours");
+        let root = root_tmp.path().join("mcp-restore-rollback-ours");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
 
@@ -5292,10 +5291,8 @@ mod tests {
 
     #[test]
     fn rollback_helper_preserves_a_foreign_replacement() {
-        let root = std::env::temp_dir().join(format!(
-            "mcp-restore-rollback-foreign-{}",
-            std::process::id()
-        ));
+        let root_tmp = crate::test_support::temp_test_dir("mcp-restore-rollback-foreign");
+        let root = root_tmp.path().join("mcp-restore-rollback-foreign");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
 
@@ -5328,10 +5325,8 @@ mod tests {
 
     #[test]
     fn rollback_helper_treats_an_absent_dest_as_removed() {
-        let root = std::env::temp_dir().join(format!(
-            "mcp-restore-rollback-absent-{}",
-            std::process::id()
-        ));
+        let root_tmp = crate::test_support::temp_test_dir("mcp-restore-rollback-absent");
+        let root = root_tmp.path().join("mcp-restore-rollback-absent");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let stage = root.join("stage");
@@ -5350,10 +5345,8 @@ mod tests {
 
     #[test]
     fn rollback_helper_never_overwrites_an_earlier_quarantine() {
-        let root = std::env::temp_dir().join(format!(
-            "mcp-restore-rollback-discard-{}",
-            std::process::id()
-        ));
+        let root_tmp = crate::test_support::temp_test_dir("mcp-restore-rollback-discard");
+        let root = root_tmp.path().join("mcp-restore-rollback-discard");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let stage = root.join("stage");
@@ -5379,8 +5372,8 @@ mod tests {
 
     #[test]
     fn restore_hooks_reach_the_commit_loop() {
-        let root =
-            std::env::temp_dir().join(format!("mcp-restore-hooks-reach-{}", std::process::id()));
+        let root_tmp = crate::test_support::temp_test_dir("mcp-restore-hooks-reach");
+        let root = root_tmp.path().join("mcp-restore-hooks-reach");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let snapshot = root.join("snapshot");
@@ -5417,8 +5410,8 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn dead_stage_reclaim_multi_stash_is_all_or_nothing() {
-        let root =
-            std::env::temp_dir().join(format!("mcp-restore-reclaim-multi-{}", std::process::id()));
+        let root_tmp = crate::test_support::temp_test_dir("mcp-restore-reclaim-multi");
+        let root = root_tmp.path().join("mcp-restore-reclaim-multi");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
 
@@ -5467,10 +5460,8 @@ mod tests {
         // is a hard link to the symlink itself, so comparing it against the
         // target's inode rejected our own reservation and left the companion
         // occupied. The identity must be pinned without following the link.
-        let root = std::env::temp_dir().join(format!(
-            "mcp-restore-reclaim-symlink-stash-{}",
-            std::process::id()
-        ));
+        let root_tmp = crate::test_support::temp_test_dir("mcp-restore-reclaim-symlink-stash");
+        let root = root_tmp.path().join("mcp-restore-reclaim-symlink-stash");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
 
@@ -5517,8 +5508,8 @@ mod tests {
     #[test]
     fn open_pinned_nofollow_pins_a_symlink_itself_on_windows() {
         use std::os::windows::fs::MetadataExt;
-        let root =
-            std::env::temp_dir().join(format!("mcp-restore-nofollow-{}", std::process::id()));
+        let root_tmp = crate::test_support::temp_test_dir("mcp-restore-nofollow");
+        let root = root_tmp.path().join("mcp-restore-nofollow");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let target = root.join("target");
@@ -5568,10 +5559,8 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn dead_stage_reclaim_never_deletes_an_entry_swapped_in_after_validation() {
-        let root = std::env::temp_dir().join(format!(
-            "mcp-restore-reclaim-swap-window-{}",
-            std::process::id()
-        ));
+        let root_tmp = crate::test_support::temp_test_dir("mcp-restore-reclaim-swap-window");
+        let root = root_tmp.path().join("mcp-restore-reclaim-swap-window");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let stage = root.join(".restored.restore-0-deadbeef");
@@ -5603,10 +5592,8 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn dead_stage_reclaim_takes_a_markerless_dir_only_after_grace() {
-        let root = std::env::temp_dir().join(format!(
-            "mcp-restore-reclaim-markerless-{}",
-            std::process::id()
-        ));
+        let root_tmp = crate::test_support::temp_test_dir("mcp-restore-reclaim-markerless");
+        let root = root_tmp.path().join("mcp-restore-reclaim-markerless");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let stage = root.join(".restored.restore-0-deadbeef");
@@ -5639,8 +5626,8 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_crashed_commit_is_recovered_from_its_journal() {
-        let root =
-            std::env::temp_dir().join(format!("mcp-restore-journal-replay-{}", std::process::id()));
+        let root_tmp = crate::test_support::temp_test_dir("mcp-restore-journal-replay");
+        let root = root_tmp.path().join("mcp-restore-journal-replay");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let target = root.join("restored");
@@ -5711,10 +5698,8 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn dead_stage_reclaim_releases_reservations_when_cleanup_changes() {
-        let root = std::env::temp_dir().join(format!(
-            "mcp-restore-reclaim-changed-{}",
-            std::process::id()
-        ));
+        let root_tmp = crate::test_support::temp_test_dir("mcp-restore-reclaim-changed");
+        let root = root_tmp.path().join("mcp-restore-reclaim-changed");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let stage = root.join(".restored.restore-0-deadbeef");
@@ -5752,10 +5737,8 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn dead_stage_reclaim_self_heals_a_crashed_reservation() {
-        let root = std::env::temp_dir().join(format!(
-            "mcp-restore-reclaim-crash-reserved-{}",
-            std::process::id()
-        ));
+        let root_tmp = crate::test_support::temp_test_dir("mcp-restore-reclaim-crash-reserved");
+        let root = root_tmp.path().join("mcp-restore-reclaim-crash-reserved");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
 
@@ -5782,10 +5765,8 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn dead_stage_reclaim_preserves_sole_copy_when_stash_missing_before_undo() {
-        let root = std::env::temp_dir().join(format!(
-            "mcp-restore-reclaim-missing-stash-{}",
-            std::process::id()
-        ));
+        let root_tmp = crate::test_support::temp_test_dir("mcp-restore-reclaim-missing-stash");
+        let root = root_tmp.path().join("mcp-restore-reclaim-missing-stash");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let stage = root.join(".restored.restore-0-deadbeef");
@@ -5825,10 +5806,8 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn dead_stage_reclaim_preserves_all_companions_when_multi_stash_missing_before_undo() {
-        let root = std::env::temp_dir().join(format!(
-            "mcp-restore-reclaim-multi-missing-{}",
-            std::process::id()
-        ));
+        let root_tmp = crate::test_support::temp_test_dir("mcp-restore-reclaim-multi-missing");
+        let root = root_tmp.path().join("mcp-restore-reclaim-multi-missing");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let stage = root.join(".restored.restore-0-deadbeef");
@@ -5884,10 +5863,8 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn dead_stage_reclaim_preserves_foreign_dest_when_stash_missing_before_undo() {
-        let root = std::env::temp_dir().join(format!(
-            "mcp-restore-reclaim-foreign-missing-{}",
-            std::process::id()
-        ));
+        let root_tmp = crate::test_support::temp_test_dir("mcp-restore-reclaim-foreign-missing");
+        let root = root_tmp.path().join("mcp-restore-reclaim-foreign-missing");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let stage = root.join(".restored.restore-0-deadbeef");
@@ -5927,10 +5904,8 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn dead_stage_reclaim_never_deletes_an_entry_planted_after_scan() {
-        let root = std::env::temp_dir().join(format!(
-            "mcp-restore-reclaim-planted-{}",
-            std::process::id()
-        ));
+        let root_tmp = crate::test_support::temp_test_dir("mcp-restore-reclaim-planted");
+        let root = root_tmp.path().join("mcp-restore-reclaim-planted");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
 
@@ -5960,8 +5935,8 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn dead_stage_reclaim_reclaims_a_retained_same_process_stage() {
-        let root =
-            std::env::temp_dir().join(format!("mcp-restore-reclaim-self-{}", std::process::id()));
+        let root_tmp = crate::test_support::temp_test_dir("mcp-restore-reclaim-self");
+        let root = root_tmp.path().join("mcp-restore-reclaim-self");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let stage = root.join(format!(".restored.restore-{}-deadbeef", std::process::id()));
@@ -5979,10 +5954,8 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn dead_stage_reclaim_refuses_a_live_same_process_stage() {
-        let root = std::env::temp_dir().join(format!(
-            "mcp-restore-reclaim-self-live-{}",
-            std::process::id()
-        ));
+        let root_tmp = crate::test_support::temp_test_dir("mcp-restore-reclaim-self-live");
+        let root = root_tmp.path().join("mcp-restore-reclaim-self-live");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let stage = root.join(format!(".restored.restore-{}-cafebabe", std::process::id()));
@@ -6013,8 +5986,8 @@ mod tests {
 
     #[test]
     fn restore_commit_rollback_preserves_a_swapped_foreign_dest() {
-        let root =
-            std::env::temp_dir().join(format!("mcp-restore-commit-swap-{}", std::process::id()));
+        let root_tmp = crate::test_support::temp_test_dir("mcp-restore-commit-swap");
+        let root = root_tmp.path().join("mcp-restore-commit-swap");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let snapshot = root.join("snapshot");
@@ -6053,8 +6026,8 @@ mod tests {
         // file after hashing (same inode, same length) still matched and the
         // unverified bytes were installed. The metadata captured at hashing
         // time must be what the install is validated against.
-        let root =
-            std::env::temp_dir().join(format!("mcp-restore-staged-rewrite-{}", std::process::id()));
+        let root_tmp = crate::test_support::temp_test_dir("mcp-restore-staged-rewrite");
+        let root = root_tmp.path().join("mcp-restore-staged-rewrite");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let snapshot = root.join("snapshot");
@@ -6093,8 +6066,8 @@ mod tests {
 
     #[test]
     fn restore_stashing_unwind_restores_already_stashed_companions() {
-        let root =
-            std::env::temp_dir().join(format!("mcp-restore-stash-unwind-{}", std::process::id()));
+        let root_tmp = crate::test_support::temp_test_dir("mcp-restore-stash-unwind");
+        let root = root_tmp.path().join("mcp-restore-stash-unwind");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let snapshot = root.join("snapshot");
@@ -6185,8 +6158,8 @@ mod tests {
 
     #[test]
     fn rollback_stash_restore_refuses_an_occupied_dest() {
-        let root =
-            std::env::temp_dir().join(format!("mcp-restore-stash-occupied-{}", std::process::id()));
+        let root_tmp = crate::test_support::temp_test_dir("mcp-restore-stash-occupied");
+        let root = root_tmp.path().join("mcp-restore-stash-occupied");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
 
@@ -6216,8 +6189,8 @@ mod tests {
 
     #[test]
     fn rollback_stash_restore_restores_an_empty_dest() {
-        let root =
-            std::env::temp_dir().join(format!("mcp-restore-stash-empty-{}", std::process::id()));
+        let root_tmp = crate::test_support::temp_test_dir("mcp-restore-stash-empty");
+        let root = root_tmp.path().join("mcp-restore-stash-empty");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
 
@@ -6242,8 +6215,8 @@ mod tests {
 
     #[test]
     fn stash_restore_multi_keeps_stage_when_one_dest_is_occupied() {
-        let root =
-            std::env::temp_dir().join(format!("mcp-restore-stash-multi-{}", std::process::id()));
+        let root_tmp = crate::test_support::temp_test_dir("mcp-restore-stash-multi");
+        let root = root_tmp.path().join("mcp-restore-stash-multi");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let stage = root.join("stage");
@@ -6294,8 +6267,8 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::{Arc, Barrier};
 
-        let root =
-            std::env::temp_dir().join(format!("mcp-restore-noreplace-race-{}", std::process::id()));
+        let root_tmp = crate::test_support::temp_test_dir("mcp-restore-noreplace-race");
+        let root = root_tmp.path().join("mcp-restore-noreplace-race");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let dest = root.join("dest");
@@ -6366,8 +6339,8 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::{Arc, Barrier};
 
-        let root =
-            std::env::temp_dir().join(format!("mcp-restore-stash-race-{}", std::process::id()));
+        let root_tmp = crate::test_support::temp_test_dir("mcp-restore-stash-race");
+        let root = root_tmp.path().join("mcp-restore-stash-race");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let dest = root.join("dest.wal");
@@ -6447,8 +6420,8 @@ mod tests {
 
     #[test]
     fn stash_restore_multi_drops_stage_when_all_dests_are_empty() {
-        let root =
-            std::env::temp_dir().join(format!("mcp-restore-stash-all-{}", std::process::id()));
+        let root_tmp = crate::test_support::temp_test_dir("mcp-restore-stash-all");
+        let root = root_tmp.path().join("mcp-restore-stash-all");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let stage = root.join("stage");
@@ -6575,10 +6548,8 @@ mod tests {
 
     #[test]
     fn project_context_dispatch_persists_bind_lists_and_rejects_unknown_unbind() {
-        let root = std::env::temp_dir().join(format!(
-            "ns-project-context-dispatch-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let root_tmp = crate::test_support::temp_test_dir("ns-project-context-dispatch");
+        let root = root_tmp.path().join("ns-project-context-dispatch");
         let marker = root.join("project/.NeuroStrata");
         std::fs::create_dir_all(&marker).unwrap();
         let config_path = root.join("config.json");
@@ -6657,11 +6628,8 @@ mod tests {
     #[test]
     fn set_hook_executable_marks_the_file_executable_on_unix() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = std::env::temp_dir().join(format!(
-            "ns-set-hook-exec-{}-{}",
-            std::process::id(),
-            uuid::Uuid::new_v4()
-        ));
+        let dir_tmp = crate::test_support::temp_test_dir("ns-set-hook-exec");
+        let dir = dir_tmp.path().join("ns-set-hook-exec");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("pre-push");
         std::fs::write(&path, "#!/bin/sh\necho ok\n").unwrap();
@@ -6695,7 +6663,8 @@ mod tests {
 
     #[test]
     fn equivalent_store_spellings_share_one_daemon_lock_path() {
-        let root = std::env::temp_dir().join(format!("ns-lock-canon-{}", uuid::Uuid::new_v4()));
+        let root_tmp = crate::test_support::temp_test_dir("ns-lock-canon");
+        let root = root_tmp.path().join("ns-lock-canon");
         std::fs::create_dir_all(root.join("store")).unwrap();
         let direct = root.join("store").join("ladybug.db");
         let dotted = root.join(".").join("store").join("ladybug.db");
@@ -6730,9 +6699,8 @@ mod tests {
 
     #[test]
     fn a_held_daemon_lock_is_seen_and_goes_with_its_holder() {
-        let db = std::env::temp_dir()
-            .join(format!("ns-daemon-lock-{}", uuid::Uuid::new_v4()))
-            .join("ladybug.db");
+        let db_tmp = crate::test_support::temp_test_dir("ns-daemon-lock");
+        let db = db_tmp.path().join("ns-daemon-lock").join("ladybug.db");
         assert!(!daemon_holds_lock(&db), "nothing holds a fresh lock");
 
         let held = take_daemon_lock(&db).expect("the first daemon takes the lock");
@@ -6751,7 +6719,8 @@ mod tests {
 
     #[test]
     fn a_starting_daemon_waits_out_a_brief_holder() {
-        let root = std::env::temp_dir().join(format!("ns-brief-lock-{}", uuid::Uuid::new_v4()));
+        let root_tmp = crate::test_support::temp_test_dir("ns-brief-lock");
+        let root = root_tmp.path().join("ns-brief-lock");
         let db = root.join("ladybug.db");
         // Stands in for a status probe that took the free lock for a moment.
         let probe = take_daemon_lock(&db).expect("the probe takes the lock");
@@ -6771,7 +6740,8 @@ mod tests {
 
     #[test]
     fn shutdown_reads_only_the_exit_report_of_the_daemon_it_stops() {
-        let root = std::env::temp_dir().join(format!("ns-exit-report-{}", uuid::Uuid::new_v4()));
+        let root_tmp = crate::test_support::temp_test_dir("ns-exit-report");
+        let root = root_tmp.path().join("ns-exit-report");
         let db = root.join("ladybug.db");
 
         let first = take_daemon_lock(&db).expect("the first daemon takes the lock");
@@ -6805,7 +6775,8 @@ mod tests {
 
     #[test]
     fn shutdown_still_reads_a_report_an_older_daemon_left_in_the_lock_file() {
-        let root = std::env::temp_dir().join(format!("ns-legacy-report-{}", uuid::Uuid::new_v4()));
+        let root_tmp = crate::test_support::temp_test_dir("ns-legacy-report");
+        let root = root_tmp.path().join("ns-legacy-report");
         let db = root.join("ladybug.db");
         std::fs::create_dir_all(&root).unwrap();
         // What a daemon built before the separate exit report leaves behind.
@@ -6838,7 +6809,8 @@ mod tests {
     /// daemon's and must not be taken for this one's final checkpoint.
     #[test]
     fn shutdown_does_not_credit_a_parked_report_to_the_daemon_that_parked_it() {
-        let root = std::env::temp_dir().join(format!("ns-parked-crash-{}", uuid::Uuid::new_v4()));
+        let root_tmp = crate::test_support::temp_test_dir("ns-parked-crash");
+        let root = root_tmp.path().join("ns-parked-crash");
         let db = root.join("ladybug.db");
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(daemon_lock_path(&db), FINAL_CHECKPOINT_OK).unwrap();
@@ -6857,7 +6829,8 @@ mod tests {
 
     #[test]
     fn only_a_different_process_id_is_a_replacement() {
-        let root = std::env::temp_dir().join(format!("ns-lock-holder-{}", uuid::Uuid::new_v4()));
+        let root_tmp = crate::test_support::temp_test_dir("ns-lock-holder");
+        let root = root_tmp.path().join("ns-lock-holder");
         let db = root.join("ladybug.db");
         std::fs::create_dir_all(&root).unwrap();
         let pid_file = daemon_pid_path(&db);
@@ -6883,7 +6856,8 @@ mod tests {
 
     #[test]
     fn a_cli_command_holding_the_store_keeps_the_proxy_from_starting_a_daemon() {
-        let root = std::env::temp_dir().join(format!("ns-cli-holds-{}", uuid::Uuid::new_v4()));
+        let root_tmp = crate::test_support::temp_test_dir("ns-cli-holds");
+        let root = root_tmp.path().join("ns-cli-holds");
         let db = root.join("ladybug.db");
         let db_str = db.to_str().unwrap().to_string();
 
@@ -6903,8 +6877,8 @@ mod tests {
 
     #[test]
     fn a_lock_that_cannot_be_checked_counts_as_held() {
-        let root =
-            std::env::temp_dir().join(format!("ns-unreadable-lock-{}", uuid::Uuid::new_v4()));
+        let root_tmp = crate::test_support::temp_test_dir("ns-unreadable-lock");
+        let root = root_tmp.path().join("ns-unreadable-lock");
         let db = root.join("ladybug.db");
         // A directory where the lock file belongs: it exists but cannot be locked.
         std::fs::create_dir_all(daemon_lock_path(&db)).unwrap();
@@ -6921,7 +6895,8 @@ mod tests {
 
     #[test]
     fn a_stale_lock_file_does_not_make_the_proxy_wait() {
-        let root = std::env::temp_dir().join(format!("ns-stale-lock-{}", uuid::Uuid::new_v4()));
+        let root_tmp = crate::test_support::temp_test_dir("ns-stale-lock");
+        let root = root_tmp.path().join("ns-stale-lock");
         let db = root.join("ladybug.db");
         let db_str = db.to_str().expect("temp path is utf-8");
         assert!(!proxy_should_wait_for_daemon(Some(db_str)), "no file");
@@ -7047,9 +7022,8 @@ mod tests {
 
     /// A fresh git repo in a temp dir, with a commit-ready identity.
     #[cfg(unix)]
-    fn t4_repo(tag: &str) -> std::path::PathBuf {
-        let root = std::env::temp_dir().join(format!("ns-t4-{}-{}", tag, std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+    fn t4_repo(tag: &str) -> crate::test_support::TempTestDir {
+        let root = crate::test_support::temp_test_dir(&format!("ns-t4-{tag}"));
         std::fs::create_dir_all(&root).unwrap();
         t4_git_ok(&root, &["init", "-q", "-b", "main"]);
         t4_git_ok(&root, &["config", "user.email", "t4@example.invalid"]);
@@ -7059,7 +7033,7 @@ mod tests {
 
     /// `t4_repo` plus a bare remote and one seed commit, ready to push.
     #[cfg(unix)]
-    fn t4_repo_with_remote(tag: &str) -> std::path::PathBuf {
+    fn t4_repo_with_remote(tag: &str) -> crate::test_support::TempTestDir {
         let root = t4_repo(tag);
         let remote = root.join("remote.git");
         t4_git_ok(&root, &["init", "-q", "--bare", remote.to_str().unwrap()]);
@@ -7319,7 +7293,8 @@ mod tests {
             "cargo test builds the CLI binary at {}",
             bin.display()
         );
-        let home = std::env::temp_dir().join(format!("ns-t4-clihome-{}", std::process::id()));
+        let home_tmp = crate::test_support::temp_test_dir("ns-t4-clihome");
+        let home = home_tmp.path().join("ns-t4-clihome");
         let _ = std::fs::remove_dir_all(&home);
         std::fs::create_dir_all(&home).unwrap();
 
@@ -8501,8 +8476,8 @@ mod tests {
         let _model_env = crate::model_choice::model_env_test_lock().await;
         let previous = std::env::var("NEUROSTRATA_MODEL").ok();
         std::env::remove_var("NEUROSTRATA_MODEL");
-        let root =
-            std::env::temp_dir().join(format!("ns-fallback-add-adopt-{}", uuid::Uuid::new_v4()));
+        let root_tmp = crate::test_support::temp_test_dir("ns-fallback-add-adopt");
+        let root = root_tmp.path().join("ns-fallback-add-adopt");
         let config_dir = root.join("config");
         std::fs::create_dir_all(&config_dir).unwrap();
         let write_config = |model: &str| {
@@ -8605,8 +8580,8 @@ mod tests {
         let _model_env = crate::model_choice::model_env_test_lock().await;
         let previous = std::env::var("NEUROSTRATA_MODEL").ok();
         std::env::remove_var("NEUROSTRATA_MODEL");
-        let root =
-            std::env::temp_dir().join(format!("ns-fallback-edit-adopt-{}", uuid::Uuid::new_v4()));
+        let root_tmp = crate::test_support::temp_test_dir("ns-fallback-edit-adopt");
+        let root = root_tmp.path().join("ns-fallback-edit-adopt");
         let config_dir = root.join("config");
         std::fs::create_dir_all(&config_dir).unwrap();
         let write_config = |model: &str| {
@@ -8733,8 +8708,8 @@ mod tests {
         let _model_env = crate::model_choice::model_env_test_lock().await;
         let previous = std::env::var("NEUROSTRATA_MODEL").ok();
         std::env::remove_var("NEUROSTRATA_MODEL");
-        let root =
-            std::env::temp_dir().join(format!("ns-fallback-ingest-adopt-{}", uuid::Uuid::new_v4()));
+        let root_tmp = crate::test_support::temp_test_dir("ns-fallback-ingest-adopt");
+        let root = root_tmp.path().join("ns-fallback-ingest-adopt");
         let config_dir = root.join("config");
         std::fs::create_dir_all(&config_dir).unwrap();
         let write_config = |model: &str| {
@@ -8837,8 +8812,8 @@ mod tests {
         let _model_env = crate::model_choice::model_env_test_lock().await;
         let previous = std::env::var("NEUROSTRATA_MODEL").ok();
         std::env::remove_var("NEUROSTRATA_MODEL");
-        let root =
-            std::env::temp_dir().join(format!("ns-fallback-write-arms-{}", uuid::Uuid::new_v4()));
+        let root_tmp = crate::test_support::temp_test_dir("ns-fallback-write-arms");
+        let root = root_tmp.path().join("ns-fallback-write-arms");
         let config_dir = root.join("config");
         std::fs::create_dir_all(&config_dir).unwrap();
         let write_config = |model: &str| {
@@ -8928,9 +8903,12 @@ mod tests {
 
     fn restore_copy_fixture(
         tag: &str,
-    ) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
-        let root =
-            std::env::temp_dir().join(format!("ns-restore-copy-{}-{}", tag, uuid::Uuid::new_v4()));
+    ) -> (
+        crate::test_support::TempTestDir,
+        std::path::PathBuf,
+        std::path::PathBuf,
+    ) {
+        let root = crate::test_support::temp_test_dir(&format!("ns-restore-copy-{tag}"));
         let snapshot_dir = root.join("snapshot");
         let target = root.join("target").join("ladybug.store");
         std::fs::create_dir_all(&snapshot_dir).unwrap();
@@ -9003,7 +8981,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    fn restore_verify_fixture(tag: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+    fn restore_verify_fixture(tag: &str) -> (crate::test_support::TempTestDir, std::path::PathBuf) {
         // Built the way export builds a snapshot: a ladybug.store file,
         // a manifest.json carrying the snapshot format/version, and a
         // checksums.json written by write_checksums over the actual
@@ -9011,11 +8989,7 @@ mod tests {
         // and no sidecar are written, so their checksums are absent —
         // verify_snapshot treats an absent, unmentioned WAL (and
         // sidecar) as not part of the snapshot.
-        let root = std::env::temp_dir().join(format!(
-            "ns-restore-verify-{}-{}",
-            tag,
-            uuid::Uuid::new_v4()
-        ));
+        let root = crate::test_support::temp_test_dir(&format!("ns-restore-verify-{tag}"));
         let snapshot_dir = root.join("snapshot");
         std::fs::create_dir_all(&snapshot_dir).unwrap();
         std::fs::write(snapshot_dir.join("ladybug.store"), b"snapshot-db").unwrap();
@@ -9133,7 +9107,8 @@ mod tests {
         // could be captured at different instants while every per-file check
         // still passed. The copy has to hold the lock for its whole window: a
         // competing lock must not be acquirable while it runs.
-        let root = std::env::temp_dir().join(format!("ns-lock-window-{}", uuid::Uuid::new_v4()));
+        let root_tmp = crate::test_support::temp_test_dir("ns-lock-window");
+        let root = root_tmp.path().join("ns-lock-window");
         std::fs::create_dir_all(&root).unwrap();
         let db = root.join("ladybug.store");
         std::fs::write(&db, b"db-bytes").unwrap();
@@ -9203,7 +9178,8 @@ mod tests {
         // mmapped database and its WAL at different instants. While a process
         // holds the store lock the store may be mid-checkpoint, so the
         // uncoordinated file copy is refused; a quiescent store still exports.
-        let root = std::env::temp_dir().join(format!("ns-no-open-lock-{}", uuid::Uuid::new_v4()));
+        let root_tmp = crate::test_support::temp_test_dir("ns-no-open-lock");
+        let root = root_tmp.path().join("ns-no-open-lock");
         std::fs::create_dir_all(&root).unwrap();
         let db = root.join("ladybug.store");
 
@@ -9238,7 +9214,8 @@ mod tests {
         // #209 (V5): a lock that cannot be taken is not "the lock is free".
         // The refusal must surface the failure rather than let the copy run
         // against a store whose owner cannot be established.
-        let root = std::env::temp_dir().join(format!("ns-no-open-probe-{}", uuid::Uuid::new_v4()));
+        let root_tmp = crate::test_support::temp_test_dir("ns-no-open-probe");
+        let root = root_tmp.path().join("ns-no-open-probe");
         std::fs::create_dir_all(&root).unwrap();
         let db = root.join("ladybug.store");
         // A directory where the lock file belongs: the lock cannot be taken.
@@ -9268,7 +9245,8 @@ mod tests {
         // #209 (J7): the automatic fallback after a refused strict open copies
         // the same files as `--no-open`, so it must take the same lock gate —
         // and it must take it before the first file copy, not after.
-        let root = std::env::temp_dir().join(format!("ns-fallback-lock-{}", uuid::Uuid::new_v4()));
+        let root_tmp = crate::test_support::temp_test_dir("ns-fallback-lock");
+        let root = root_tmp.path().join("ns-fallback-lock");
         std::fs::create_dir_all(&root).unwrap();
         let db = root.join("ladybug.store");
         std::fs::write(&db, b"db-bytes").unwrap();
@@ -9296,7 +9274,8 @@ mod tests {
     fn the_fallback_refuses_when_the_lock_cannot_be_taken() {
         // An untakeable lock means "cannot show the store is free", so the
         // automatic fallback refuses and places no snapshot (#209, J7).
-        let root = std::env::temp_dir().join(format!("ns-fallback-probe-{}", uuid::Uuid::new_v4()));
+        let root_tmp = crate::test_support::temp_test_dir("ns-fallback-probe");
+        let root = root_tmp.path().join("ns-fallback-probe");
         std::fs::create_dir_all(&root).unwrap();
         let db = root.join("ladybug.store");
         std::fs::write(&db, b"db-bytes").unwrap();
@@ -9320,7 +9299,8 @@ mod tests {
     fn the_no_open_copy_refuses_while_the_lock_is_held_and_copies_nothing() {
         // The gate has to run before the first `export_database_files` call: a
         // check that fires after the copy is not a gate (#209).
-        let root = std::env::temp_dir().join(format!("ns-no-open-arm-{}", uuid::Uuid::new_v4()));
+        let root_tmp = crate::test_support::temp_test_dir("ns-no-open-arm");
+        let root = root_tmp.path().join("ns-no-open-arm");
         std::fs::create_dir_all(&root).unwrap();
         let db = root.join("ladybug.store");
         std::fs::write(&db, b"db-bytes").unwrap();
@@ -10216,8 +10196,8 @@ mod tests {
 
     #[test]
     fn final_checkpoint_report_is_the_exit_report_whole_content() {
-        let root =
-            std::env::temp_dir().join(format!("ns-exit-report-content-{}", uuid::Uuid::new_v4()));
+        let root_tmp = crate::test_support::temp_test_dir("ns-exit-report-content");
+        let root = root_tmp.path().join("ns-exit-report-content");
         let db = root.join("ladybug.db");
         std::fs::create_dir_all(&root).unwrap();
 

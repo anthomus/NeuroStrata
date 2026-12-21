@@ -835,7 +835,8 @@ mod tests {
 
     #[test]
     fn kge_save_and_load_roundtrip() {
-        let dir = std::env::temp_dir().join(format!("neurostrata-kge-test-{}", std::process::id()));
+        let dir_tmp = crate::test_support::temp_test_dir("neurostrata-kge-test");
+        let dir = dir_tmp.path().join("neurostrata-kge-test");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let model_path = dir.join("model.bin");
@@ -861,7 +862,8 @@ mod tests {
 
     #[test]
     fn kge_load_bails_on_header_meta_version_mismatch() {
-        let dir = std::env::temp_dir().join(format!("neurostrata-kge-ver-{}", std::process::id()));
+        let dir_tmp = crate::test_support::temp_test_dir("neurostrata-kge-ver");
+        let dir = dir_tmp.path().join("neurostrata-kge-ver");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let model_path = dir.join("model.bin");

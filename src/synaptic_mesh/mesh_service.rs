@@ -914,8 +914,8 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn scratch(label: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("ns-mesh-svc-{}-{}", label, Uuid::new_v4()));
+    fn scratch(label: &str) -> crate::test_support::TempTestDir {
+        let dir = crate::test_support::temp_test_dir(&format!("ns-mesh-svc-{label}"));
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }
@@ -924,7 +924,7 @@ mod tests {
     fn service_init_writes_pointer_and_status_reports_it() {
         let base = scratch("base");
         let project = scratch("proj");
-        let mut svc = MeshService::new(project.clone());
+        let mut svc = MeshService::new(project.to_path_buf());
         let id = svc
             .init_mesh(
                 &base,
@@ -948,7 +948,7 @@ mod tests {
     fn init_mesh_refuses_a_second_pointer_and_preserves_the_first() {
         let base = scratch("idem-base");
         let project = scratch("idem-proj");
-        let mut svc = MeshService::new(project.clone());
+        let mut svc = MeshService::new(project.to_path_buf());
         let first = svc
             .init_mesh(&base, "node-idem", "first-team", &[], None)
             .expect("first init");
@@ -983,7 +983,8 @@ mod tests {
     /// silent fallback to the project namespace.
     #[test]
     fn init_refuses_malformed_namespace_declarations() {
-        let base = std::env::temp_dir().join(format!("ns-mesh-ns-{}", uuid::Uuid::new_v4()));
+        let base_tmp = crate::test_support::temp_test_dir("ns-mesh-ns");
+        let base = base_tmp.path().join("ns-mesh-ns");
         let project = base.join("probe");
         std::fs::create_dir_all(&project).unwrap();
         for namespace in [
@@ -1019,7 +1020,7 @@ mod tests {
     fn init_mesh_with_no_namespaces_defaults_to_the_project_namespace() {
         let base = scratch("nsdef-base");
         let project = scratch("nsdef-proj");
-        let mut svc = MeshService::new(project.clone());
+        let mut svc = MeshService::new(project.to_path_buf());
         svc.init_mesh(&base, "node-nsdef", "nsdef-team", &[], None)
             .expect("init");
         let expected_ns = project
@@ -1040,13 +1041,13 @@ mod tests {
     fn fresh_service_finds_mesh_through_pointer() {
         let base = scratch("base2");
         let project = scratch("proj2");
-        let mut first = MeshService::new(project.clone());
+        let mut first = MeshService::new(project.to_path_buf());
         let id = first
             .init_mesh(&base, "node-b", "shared", &["ns".into()], None)
             .unwrap();
         drop(first);
         // New-process simulation: a fresh service with no cached handle.
-        let mut second = MeshService::new(project);
+        let mut second = MeshService::new(project.to_path_buf());
         let report = second.status().expect("lazy resolve via pointer");
         assert!(report.contains(&id));
         // push without a remote must error honestly, not panic
@@ -1057,10 +1058,12 @@ mod tests {
     #[test]
     fn no_mesh_paths_collapse_to_the_canonical_reply() {
         let project = scratch("lonely");
-        let mut svc = MeshService::new(project);
+        let mut svc = MeshService::new(project.to_path_buf());
+        let ctx_proj = scratch("ctx-proj");
+        let ctx_base = scratch("ctx-base");
         let ctx = MeshContext {
-            project_root: scratch("ctx-proj"),
-            base_root: scratch("ctx-base"),
+            project_root: ctx_proj.to_path_buf(),
+            base_root: ctx_base.to_path_buf(),
             node_id: "n".into(),
         };
         for cmd in [
@@ -1081,12 +1084,12 @@ mod tests {
         let base = scratch("jbase");
         let project_a = scratch("jproj-a");
         let project_b = scratch("jproj-b");
-        let mut a = MeshService::new(project_a);
+        let mut a = MeshService::new(project_a.to_path_buf());
         let id = a
             .init_mesh(&base, "node-j", "adopted", &["ns".into()], None)
             .unwrap();
         let mesh_dir = base.join(&id);
-        let mut b = MeshService::new(project_b.clone());
+        let mut b = MeshService::new(project_b.to_path_buf());
         b.open_mesh(&mesh_dir).expect("join");
         let read = b
             .read_pointer(&project_b)
@@ -1106,7 +1109,7 @@ mod tests {
             "junk-line",
         )
         .unwrap();
-        let svc = MeshService::new(project);
+        let svc = MeshService::new(project.to_path_buf());
         let err = svc
             .status()
             .expect_err("garbage pointer must not read as joined");
@@ -1416,7 +1419,7 @@ mod tests {
             &base,
         );
         assert!(init.contains("mesh created"), "init reply: {init}");
-        let svc = MeshService::new(project.clone());
+        let svc = MeshService::new(project.to_path_buf());
         let (mesh_id, dir, _) = svc
             .read_pointer(&project)
             .expect("pointer readable")
@@ -1650,7 +1653,7 @@ mod tests {
         let bare = base.join("team.git");
         git_ok(&base, &["init", "--bare", "-q", &bare.to_string_lossy()]);
 
-        let mut svc = MeshService::new(project.clone());
+        let mut svc = MeshService::new(project.to_path_buf());
         svc.init_mesh(
             &base,
             "node-7",
@@ -1679,7 +1682,7 @@ mod tests {
         let project = scratch("sync-dead-proj");
         let dead_remote = base.join("does-not-exist.git");
 
-        let mut svc = MeshService::new(project.clone());
+        let mut svc = MeshService::new(project.to_path_buf());
         svc.init_mesh(
             &base,
             "node-7",
@@ -1709,7 +1712,7 @@ mod tests {
     #[test]
     fn sync_enqueue_without_a_mesh_is_quiet_nothing_to_do() {
         let project = scratch("sync-lonely-proj");
-        let mut svc = MeshService::new(project);
+        let mut svc = MeshService::new(project.to_path_buf());
         let reply = sync_enqueue_line(&mut svc);
         assert!(
             reply.contains("no mesh joined") && reply.contains("nothing to do"),

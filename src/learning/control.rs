@@ -194,16 +194,8 @@ pub fn read_control(root: &Path) -> Result<Option<LearningControlRequest>, Strin
 mod tests {
     use super::*;
 
-    fn temp_root() -> std::path::PathBuf {
-        use std::sync::atomic::{AtomicI64, Ordering};
-        static SEQ: AtomicI64 = AtomicI64::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "ns-learning-control-{}-{}",
-            std::process::id(),
-            chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
-                + SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::remove_dir_all(&dir).ok();
+    fn temp_root() -> crate::test_support::TempTestDir {
+        let dir = crate::test_support::temp_test_dir("ns-learning-control");
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }
@@ -373,7 +365,8 @@ mod offline_purge_tests {
 
     #[test]
     fn purge_observations_offline_requires_confirm_purge() {
-        let dir = std::env::temp_dir().join(format!("ns-purge-{}", std::process::id()));
+        let dir_tmp = crate::test_support::temp_test_dir("ns-purge");
+        let dir = dir_tmp.path().join("ns-purge");
         std::fs::remove_dir_all(&dir).ok();
         std::fs::create_dir_all(&dir).unwrap();
         assert_eq!(
@@ -384,11 +377,8 @@ mod offline_purge_tests {
 
     #[test]
     fn purge_observations_offline_discards_observations_and_dataset() {
-        let dir = std::env::temp_dir().join(format!(
-            "ns-purge-{}-{}",
-            std::process::id(),
-            chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
-        ));
+        let dir_tmp = crate::test_support::temp_test_dir("ns-purge");
+        let dir = dir_tmp.path().join("ns-purge");
         std::fs::remove_dir_all(&dir).ok();
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::create_dir_all(dir.join("observations")).unwrap();
