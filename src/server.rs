@@ -20711,6 +20711,37 @@ mod tests {
         );
     }
 
+    /// Task metadata whose claim `session` holds with a `seen_at` older than
+    /// `SEEN_AT_REFRESH_SECS`: lookups write the task row only when they
+    /// renew the claim, so the holder's next lookup must be due.
+    fn task_claimed_by(session: &str) -> Value {
+        let old = chrono::Utc::now().timestamp() - crate::task::claim::SEEN_AT_REFRESH_SECS - 60;
+        let at = chrono::DateTime::from_timestamp(old, 0)
+            .unwrap()
+            .format("%Y-%m-%dT%H:%M:%SZ")
+            .to_string();
+        let mut task = serde_json::Map::new();
+        task.insert("status".into(), serde_json::json!("in_progress"));
+        task.insert("title".into(), serde_json::json!("a task"));
+        task.insert("updated_at".into(), serde_json::json!(at));
+        let claim = crate::task::claim::Claim {
+            holder: crate::task::claim::Holder {
+                session_id: session.to_string(),
+                agent_id: None,
+            },
+            worktree: None,
+            branch: None,
+            claimed_at: Some(at.clone()),
+            seen_at: Some(at),
+            ended: None,
+            history: vec![],
+            legacy: false,
+            corrupt_downgraded: false,
+        };
+        crate::task::claim::write_claim(&mut task, &claim, Some(session));
+        serde_json::json!({ "task": task })
+    }
+
     /// #527: a graph-query hint carrying a secret is redacted into the
     /// caller-root task stamp instead of dropping the whole record, so the
     /// dispatch still lands in `recent_queries` and `graph_queries_count`.
@@ -20721,8 +20752,7 @@ mod tests {
         let vector = StubEmbedder.embed("seed").await.unwrap();
         let mut task = payload("a task");
         task.memory_type = "task".to_string();
-        task.metadata =
-            serde_json::json!({ "task": { "status": "in_progress", "title": "a task" } });
+        task.metadata = task_claimed_by("ses-a");
         store
             .upsert(ns, "task-a", vector, task)
             .await
@@ -20739,7 +20769,7 @@ mod tests {
             "neurostrata_memories_for_file",
             &format!("find {key}"),
             Some(&caller_root),
-            None,
+            Some("ses-a"),
         )
         .await;
 
@@ -20764,21 +20794,11 @@ mod tests {
     async fn graph_query_credits_the_caller_session_task() {
         let store: Arc<dyn VectorStore> = Arc::new(crate::guard::testkit::MockStore::new());
         let ns = "CallerSessionQueryCredit";
-        for (id, session, updated) in [
-            ("task-a", "ses-a", "2026-01-01T00:00:00Z"),
-            ("task-b", "ses-b", "2026-01-02T00:00:00Z"),
-        ] {
+        for (id, session) in [("task-a", "ses-a"), ("task-b", "ses-b")] {
             let vector = StubEmbedder.embed(id).await.unwrap();
             let mut task = payload("a task");
             task.memory_type = "task".to_string();
-            task.metadata = serde_json::json!({
-                "task": {
-                    "status": "in_progress",
-                    "title": "a task",
-                    "session_id": session,
-                    "updated_at": updated,
-                }
-            });
+            task.metadata = task_claimed_by(session);
             store.upsert(ns, id, vector, task).await.expect("seed task");
         }
         let tmp = tempfile::tempdir().unwrap();
@@ -20806,6 +20826,66 @@ mod tests {
             a.metadata["task"]["graph_queries_count"].as_i64(),
             None,
             "another session's task is never credited"
+        );
+    }
+
+    /// The task row's count moves only when the holder's lookup renews its
+    /// claim: a due lookup stamps, one right after does not, and another
+    /// session's lookup never does. The ledger records every lookup.
+    #[tokio::test]
+    async fn a_lookup_counts_on_the_task_only_when_it_renews_the_claim() {
+        let store: Arc<dyn VectorStore> = Arc::new(crate::guard::testkit::MockStore::new());
+        let ns = "LookupCountOnRenewal";
+        let vector = StubEmbedder.embed("seed").await.unwrap();
+        let mut task = payload("a task");
+        task.memory_type = "task".to_string();
+        task.metadata = task_claimed_by("s1");
+        store
+            .upsert(ns, "task-a", vector, task)
+            .await
+            .expect("seed task");
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join(".NeuroStrata")).unwrap();
+        let caller_root = tmp.path().to_str().unwrap().to_string();
+
+        let mut expected_ledger = 0;
+        for (session, hint, count) in [
+            ("s1", "src/one.rs", 1),
+            ("s1", "src/two.rs", 1),
+            ("s2", "src/three.rs", 1),
+        ] {
+            record_graph_query_for_caller_root(
+                &store,
+                ns,
+                "neurostrata_memories_for_file",
+                hint,
+                Some(&caller_root),
+                Some(session),
+            )
+            .await;
+            expected_ledger += 1;
+            let row = store.get(ns, "task-a").await.unwrap().unwrap().1;
+            assert_eq!(
+                row.metadata["task"]["graph_queries_count"].as_i64(),
+                Some(count),
+                "after {session} looked up {hint}"
+            );
+            let ledger: Value = serde_json::from_str(
+                &std::fs::read_to_string(tmp.path().join(".NeuroStrata/session_queries.json"))
+                    .expect("session ledger written"),
+            )
+            .unwrap();
+            assert_eq!(
+                ledger["queries"].as_array().map(Vec::len),
+                Some(expected_ledger),
+                "every lookup gets a ledger row: {ledger}"
+            );
+        }
+        let row = store.get(ns, "task-a").await.unwrap().unwrap().1;
+        assert_eq!(
+            row.metadata["task"]["recent_queries"],
+            serde_json::json!(["neurostrata_memories_for_file:src/one.rs"]),
+            "only the renewing lookup's hint is stamped"
         );
     }
 
@@ -22103,18 +22183,17 @@ mod tests {
     }
 
     /// Regression for #383: a successful memories_for_file lookup must write a
-    /// queries[] row (the pre-commit Graph-First check reads only queries[]) and
-    /// increment the active task's graph_queries_count. The post-dispatch
-    /// events[] receipt keeps digests only, so it cannot substitute for either.
+    /// queries[] row (the pre-commit Graph-First check reads only queries[]) and,
+    /// when it renews the caller session's claim, increment that task's
+    /// graph_queries_count. The post-dispatch events[] receipt keeps digests
+    /// only, so it cannot substitute for either.
     #[tokio::test]
     async fn memories_for_file_records_query_row_and_increments_count() {
         let (store, _rule_id) = store_with_one_rule("probe").await;
         let vector = StubEmbedder.embed("task").await.unwrap();
         let mut task_payload = payload("task");
         task_payload.memory_type = "task".to_string();
-        task_payload.metadata = serde_json::json!({
-            "task": { "status": "in_progress", "title": "active" }
-        });
+        task_payload.metadata = task_claimed_by("ses-a");
         store
             .upsert("probe", "task-active", vector, task_payload)
             .await
@@ -22129,6 +22208,7 @@ mod tests {
             "namespace": "probe",
             "path": "src/lib.rs",
             "project_root": root.to_string_lossy(),
+            "session_id": "ses-a",
         });
         let text = handle_memories_for_file(arguments, store.clone()).await;
         let parsed: Value = serde_json::from_str(&text).expect("valid JSON");
@@ -22157,28 +22237,39 @@ mod tests {
         );
     }
 
-    /// A file touch counts once per looked-up file, as memories_for_file
-    /// did; a control call with no files counts nothing.
+    /// A file touch writes a ledger row per looked-up file; the task's count
+    /// moves only on the lookup that renews the claim, so a second file right
+    /// after leaves it. A control call with no files records nothing.
     #[tokio::test]
-    async fn file_touch_counts_each_looked_up_file_and_control_calls_nothing() {
+    async fn file_touch_counts_on_the_renewing_lookup_and_control_calls_nothing() {
         let (store, _rule_id) = store_with_one_rule("probe").await;
         let vector = StubEmbedder.embed("task").await.unwrap();
         let mut task_payload = payload("task");
         task_payload.memory_type = "task".to_string();
-        task_payload.metadata = serde_json::json!({
-            "task": { "status": "in_progress", "title": "active" }
-        });
+        task_payload.metadata = task_claimed_by("ses-a");
         store
             .upsert("probe", "task-active", vector, task_payload)
             .await
             .expect("seed active task");
         let tmp = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(tmp.path().join(".NeuroStrata")).unwrap();
+        let ledger = tmp.path().join(".NeuroStrata/session_queries.json");
         let count = || async {
             let (_, task) = store.get("probe", "task-active").await.unwrap().unwrap();
             task.metadata["task"]["graph_queries_count"].clone()
         };
-        for (files, expected) in [(vec!["src/lib.rs"], 1), (vec![], 1)] {
+        let ledger_rows = || {
+            std::fs::read_to_string(&ledger)
+                .ok()
+                .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+                .and_then(|doc| doc["queries"].as_array().map(Vec::len))
+                .unwrap_or(0)
+        };
+        for (files, expected, rows) in [
+            (vec!["src/lib.rs"], 1, 1),
+            (vec!["src/main.rs"], 1, 2),
+            (vec![], 1, 2),
+        ] {
             let request = JsonRpcRequest {
                 jsonrpc: "2.0".to_string(),
                 id: Some(serde_json::json!(1)),
@@ -22188,6 +22279,7 @@ mod tests {
                     "arguments": {
                         "namespace": "probe", "trigger": "file_touch", "files": files,
                         "project_root": tmp.path().to_string_lossy(),
+                        "session_id": "ses-a",
                     }
                 })),
             };
@@ -22203,6 +22295,7 @@ mod tests {
             )
             .await;
             assert_eq!(count().await, serde_json::json!(expected), "{reply}");
+            assert_eq!(ledger_rows(), rows, "{reply}");
         }
     }
 
