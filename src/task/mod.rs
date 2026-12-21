@@ -8708,14 +8708,17 @@ pub(crate) async fn claim_into(
     let claim_state = claim::liveness(read.as_ref(), updated, now);
     let mut current = if real { read.clone() } else { None };
     // The session itself claims what its subagent took: it is the session's
-    // own from here on, so its launches get the task. An ended claim keeps
-    // the subagent's name for the history.
+    // own from here on, so its launches get the task. The subagent's claim
+    // goes to the history, handed over to the session.
     let mut taken_back = false;
     if let Some(c) = current
         .as_mut()
         .filter(|c| holder.agent_id.is_none() && c.ended.is_none())
+        .filter(|c| c.holder.session_id == session && c.holder.agent_id.is_some())
     {
-        taken_back = c.holder.session_id == session && c.holder.agent_id.take().is_some();
+        let to = claim::Holder::of_caller(c.holder.session_id.clone(), None);
+        claim::hand_over(c, to, &at, "taken back by its session".into());
+        taken_back = true;
     }
     let fields = task.claim_fields();
     let row_holder = fields.session_id.unwrap_or("").to_string();
@@ -9930,6 +9933,48 @@ pub async fn handle_task_update(
         );
     }
     let from = task.status();
+    // The session sets its own subagent's in-progress task to in_progress: it
+    // takes the task back, as a claim does; the rest of the update then runs.
+    let caller = caller_session_id(arg_str(&args, "session_id"));
+    let subagents_claim = |payload: &MemoryPayload| {
+        payload
+            .metadata
+            .get("task")
+            .and_then(claim::read_claim)
+            .is_some_and(|c| {
+                c.ended.is_none()
+                    && c.holder.agent_id.is_some()
+                    && Some(&c.holder.session_id) == caller.as_ref()
+            })
+    };
+    if target == Some(Status::InProgress)
+        && from == Status::InProgress
+        && arg_str(&args, "agent_id").is_none()
+        && subagents_claim(&task.payload)
+    {
+        let mut claim_args = json!({
+            "id": id,
+            "namespace": namespace,
+            "session_id": caller,
+            "assignee": assignee
+                .clone()
+                .or_else(|| task.claim_fields().assignee.map(String::from))
+                .unwrap_or_else(|| "unknown".to_string()),
+        });
+        for key in ["worktree", "branch", "project_root"] {
+            if let Some(value) = args.get(key) {
+                claim_args[key] = value.clone();
+            }
+        }
+        let reply = handle_task_claim(claim_args, store.clone()).await;
+        if reply.starts_with("ERROR") {
+            return reply;
+        }
+        (task, vector) = match load_task(&store, &namespace, &effective_id).await {
+            Ok(found) => found,
+            Err(e) => return e,
+        };
+    }
     // A status transition OR any non-status field change requires holder
     // ownership. Evaluate the non-status fields independently of whether a
     // status was supplied: a caller that echoes the current status alongside a
@@ -41856,6 +41901,44 @@ exit 0
         let after = rows().await;
         assert!(after[1].get("agent_id").is_none(), "{}", after[1]);
         assert_eq!(after[1]["session_token"], before[1]["session_token"]);
+        // The subagent's claim is kept in the history, handed over.
+        let read = read_task(&store, &ids[1]).await;
+        let past = read["claim"]["history"].as_array().unwrap();
+        assert_eq!(
+            past.last().unwrap()["holder"]["agent_id"],
+            "sub-1",
+            "{read}"
+        );
+
+        // An update to in_progress takes it back too, straight from the subagent.
+        let in_s2 = |more: Value| {
+            let mut args = json!({
+                "id": ids[1], "namespace": "MyProj", "assignee": "agent-a",
+                "session_id": "s2", "project_root": root.path().to_string_lossy(),
+            });
+            for (key, value) in more.as_object().unwrap() {
+                args[key] = value.clone();
+            }
+            args
+        };
+        handle_task_update(
+            in_s2(json!({ "status": "open", "note": "free" })),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        handle_task_claim(in_s2(json!({ "agent_id": "sub-3" })), store.clone()).await;
+        assert_eq!(rows().await[1]["agent_id"], "sub-3");
+        let reply = handle_task_update(
+            in_s2(json!({ "status": "in_progress", "note": "mine" })),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        assert!(!reply.starts_with("ERROR"), "{reply}");
+        let back = rows().await;
+        assert!(back[1].get("agent_id").is_none(), "{}", back[1]);
+        assert_eq!(back[1]["status"], "in_progress", "{}", back[1]);
 
         // Also when the subagent's claim is on a task that was unblocked.
         let of = |more: Value| {
