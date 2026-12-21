@@ -2309,6 +2309,48 @@ const startHandoffsToShow = new Map();
  *  Rules) while it takes a start, so a session's first context waits for its
  *  own start, at most SESSION_EVENT_TIMEOUT_MS. */
 const startReportsInFlight = new Map();
+/** OpenCode top-level sessions whose start has been reported (from the
+ *  event stream or from their first context). */
+const startsReported = new Set();
+/**
+ * OpenCode: reports a top-level session's start from its first context when
+ * the event stream has not. OpenCode 2.6 sends no `session.created`, so
+ * without this no start reaches the daemon: no Golden Rules are written to
+ * the session file and no handoffs come back. Returns at once; the report
+ * is waited for through [startReportsInFlight].
+ */
+function reportOpenCodeStartOnce(sessionId, cfg) {
+    const client = mcpClient;
+    if (!sessionId || !client || !cfg.namespace)
+        return;
+    if (startsReported.has(sessionId) || startReportsInFlight.has(sessionId))
+        return;
+    // A subagent's child session counts as its top session; it starts nothing.
+    if (rootSessionOf(sessionId) !== sessionId)
+        return;
+    startsReported.add(sessionId);
+    const folder = effectiveProjectRoot(cfg);
+    const body = {
+        namespace: cfg.namespace,
+        session_id: sessionId,
+        folder,
+        kind: 'start'
+    };
+    const sent = client
+        .sendSessionEvent(body, folder)
+        .then((result) => {
+        openCodeSessionsHere.add(sessionId);
+        rememberStartHandoffs(body, result);
+    })
+        .catch((err) => {
+        console.error('neurostrata: session start report failed:', err);
+    });
+    startReportsInFlight.set(sessionId, sent);
+    void sent.finally(() => {
+        if (startReportsInFlight.get(sessionId) === sent)
+            startReportsInFlight.delete(sessionId);
+    });
+}
 /** Waits for the session's start report, once; never longer than the
  *  report's own timeout, and never throws. */
 async function awaitStartReport(sessionId) {
@@ -8433,6 +8475,7 @@ export function resetClientForTesting() {
     mcpClient = undefined;
     startHandoffsToShow.clear();
     startReportsInFlight.clear();
+    startsReported.clear();
     openCodeSessionsHere.clear();
     pluginCtx = null;
     resetState();
@@ -8717,6 +8760,7 @@ export function resetAllSessionEpochs() {
  */
 export async function sessionContextHandler(event, config) {
     const sessionId = asString(event?.sessionID ?? event?.session_id);
+    reportOpenCodeStartOnce(sessionId, config);
     // Only a report still in flight costs a wait (no extra await otherwise).
     if (sessionId && startReportsInFlight.has(sessionId))
         await awaitStartReport(sessionId);
@@ -10461,6 +10505,12 @@ export async function watchOpenCodeSessions(stream, folder) {
             const client = mcpClient;
             if (!body || !client)
                 continue;
+            // A start the session's first context already reported is not sent twice.
+            if (body.kind === 'start') {
+                if (startsReported.has(body.session_id))
+                    continue;
+                startsReported.add(body.session_id);
+            }
             sending = sending
                 .then(async () => {
                 const result = await client.sendSessionEvent(body, folder);

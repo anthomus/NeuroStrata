@@ -1413,6 +1413,7 @@ test('opencode: the first context of a session waits for its start report', asyn
   // The daemon rewrites the session file's Golden Rules while it takes a
   // start, so the first context must not be built before that answer.
   let answered = false
+  const starts = []
   const server = http.createServer((req, res) => {
     let body = ''
     req.on('data', (c) => (body += c))
@@ -1426,6 +1427,7 @@ test('opencode: the first context of a session waits for its start report', asyn
         )
       }
       if (req.url !== '/session/event') return reply()
+      starts.push(JSON.parse(body))
       setTimeout(() => {
         answered = true
         reply()
@@ -1467,6 +1469,63 @@ test('opencode: the first context of a session waits for its start report', asyn
     const t0 = Date.now()
     await hooks.context({ sessionID: 'ses_w', system: [], messages: [] })
     assert.ok(Date.now() - t0 < 250)
+    // The stream's start is the only one: the context does not send another.
+    assert.deepEqual(starts.map((r) => [r.kind, r.session_id]), [['start', 'ses_w']])
+  } finally {
+    server.close()
+    resetModuleState()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('opencode: without session.created, the first context reports the start', async () => {
+  // OpenCode 2.6 sends no session.created: the first context reports the
+  // session's start itself and waits for it; a later context sends nothing.
+  const starts = []
+  const server = http.createServer((req, res) => {
+    let body = ''
+    req.on('data', (c) => (body += c))
+    req.on('end', () => {
+      const reply = () => {
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(
+          req.url === '/session/event'
+            ? JSON.stringify({ ok: true, did: [], skipped: null })
+            : JSON.stringify({ jsonrpc: '2.0', id: 1, result: { tools: [] } })
+        )
+      }
+      if (req.url !== '/session/event') return reply()
+      setTimeout(() => {
+        starts.push(JSON.parse(body))
+        reply()
+      }, 200)
+    })
+  })
+  await new Promise((done) => server.listen(0, '127.0.0.1', done))
+  const root = canonicalTempDir('ns-opencode-start-from-context-')
+  mkdirSync(join(root, '.git'))
+  mkdirSync(join(root, '.NeuroStrata'))
+  try {
+    const hooks = {}
+    await plugin.setup({
+      directory: root,
+      config: {
+        endpoint: `http://127.0.0.1:${server.address().port}/mcp`,
+        namespace: 'LifecycleNs',
+        bearerToken: 't'
+      },
+      session: { hook: (name, fn) => (hooks[name] = fn) },
+      event: { subscribe: () => stream([]) }
+    })
+    await hooks.context({ sessionID: 'ses_n', system: [], messages: [] })
+    assert.deepEqual(
+      starts.map((r) => [r.kind, r.session_id, r.folder]),
+      [['start', 'ses_n', root]],
+      'the first context reported the start and waited for its answer'
+    )
+    await hooks.context({ sessionID: 'ses_n', system: [], messages: [] })
+    await new Promise((r) => setTimeout(r, 300))
+    assert.equal(starts.length, 1, 'a later context sends no second start')
   } finally {
     server.close()
     resetModuleState()
@@ -1521,8 +1580,10 @@ test('an opencode session sees the handoffs its start reply names', async () => 
     let body = ''
     req.on('data', (c) => (body += c))
     req.on('end', () => {
-      const start =
-        req.url === '/session/event' && JSON.parse(body).kind === 'start'
+      // Like the daemon, each start's reply names that session's handoffs
+      // only: ses_o's first context reports its own start and gets none.
+      const report = req.url === '/session/event' ? JSON.parse(body) : {}
+      const start = report.kind === 'start' && report.session_id === 'ses_h'
       res.writeHead(200, { 'Content-Type': 'application/json' })
       res.end(
         req.url === '/session/event'
