@@ -844,7 +844,7 @@ pub(super) fn is_lifecycle_note(note: &str) -> bool {
 fn handoff_note_entry<'a>(task: &'a Value, session: &str, note: &str) -> Option<&'a Value> {
     let untimed = untimed_handoff(note)?;
     task.get("history")?.as_array()?.iter().find(|h| {
-        h.get("session").and_then(Value::as_str) == Some(session)
+        super::claim::entry_is_from(h, session)
             && h.get("note")
                 .and_then(Value::as_str)
                 .and_then(untimed_handoff)
@@ -982,8 +982,12 @@ fn note_ctx(task: &Task, session: &str, note: String) -> Ctx {
     Ctx {
         reason: note,
         extraction_edge_exists: false,
-        actor: task.claim_fields().assignee.unwrap_or(session).to_string(),
-        session: session.to_string(),
+        actor: claim::history_actor(
+            claim::stored_name(task.payload.metadata.get("task")).as_deref(),
+            Some(session),
+        ),
+        caller_session: Some(session.to_string()),
+        via: None,
     }
 }
 
@@ -1394,7 +1398,12 @@ async fn hand_over_session(
             continue;
         };
         let at = utc(now);
-        let raw_note = format!("session {old} replaced by {new} ({reason})");
+        let token = |s: &str| claim::history_actor(None, Some(s));
+        let raw_note = format!(
+            "session {} replaced by {} ({reason})",
+            token(old),
+            token(new)
+        );
         let note = redact_into(&raw_note, &mut Vec::new());
         let to = Holder {
             session_id: new.to_string(),
@@ -2556,8 +2565,11 @@ mod tests {
         assert!(moved.ended.is_none());
         assert_eq!(moved.history[0].holder.session_id, "ses-a");
         assert_eq!(moved.history[0].ended.reason, EndReason::HandedOver);
-        assert!(notes(&task_of(&f.store, "t-a").await)
-            .contains(&"session ses-a replaced by ses-c (clear)".to_string()));
+        assert!(notes(&task_of(&f.store, "t-a").await).contains(&format!(
+            "session {} replaced by {} (clear)",
+            claim::opaque_session_token("ses-a"),
+            claim::opaque_session_token("ses-c")
+        )));
         assert_eq!(claim_of(&f.store, "t-b").await.holder.session_id, "ses-b");
         // The replaced session's claim in another folder moves too.
         assert_eq!(
@@ -2586,6 +2598,36 @@ mod tests {
         let c = claim_of(&f.store, "t-2").await;
         assert_eq!(c.holder.session_id, "ses-x", "after the grace it stays");
         assert_eq!(c.ended.unwrap().reason, EndReason::SessionEnded);
+    }
+
+    #[tokio::test]
+    async fn the_replacement_note_names_tokens() {
+        let f = fixture().await;
+        seed(&f.store, "t-a", ("ses-a", None), &f.root(), NOW).await;
+        send(&f, "admin", event("end", "ses-a", &f.root()), NOW).await;
+        let mut ev = event("start", "ses-c", &f.root());
+        ev["replaces"] = json!("ses-a");
+        ev["reason"] = json!("clear");
+        send(&f, "admin", ev, NOW + 5).await;
+        let task = task_of(&f.store, "t-a").await;
+        let want = format!(
+            "session {} replaced by {} (clear)",
+            claim::opaque_session_token("ses-a"),
+            claim::opaque_session_token("ses-c")
+        );
+        assert!(want.contains("sid:"), "{want}");
+        assert!(notes(&task).contains(&want), "{:?}", notes(&task));
+        assert!(is_lifecycle_note(&want));
+        let last = task["history"].as_array().unwrap().last().unwrap().clone();
+        // The claim's name carries over to the new session; the entry is
+        // that session's, by token.
+        assert_eq!(last["by"], "agent", "{last}");
+        assert_eq!(
+            last["session_token"],
+            json!(claim::opaque_session_token("ses-c")),
+            "{last}"
+        );
+        assert!(!last.to_string().contains("ses-a"), "{last}");
     }
 
     /// F0292 (#746): a start naming a predecessor whose end was reported by a
@@ -2653,6 +2695,39 @@ mod tests {
         );
     }
 
+    /// The daemon's own notes on a claim without a name are by the session's
+    /// public token, also when an older version stored a placeholder.
+    #[tokio::test]
+    async fn daemon_notes_on_an_unnamed_claim_are_by_the_session_token() {
+        for stored in [Value::Null, json!("unknown"), json!("ses-a")] {
+            let f = fixture().await;
+            seed(&f.store, "t-1", ("ses-a", None), &f.root(), NOW).await;
+            let (mut task, vector) = load_task(&f.store, NS, "t-1").await.unwrap();
+            task.payload.metadata["task"]["assignee"] = stored.clone();
+            save_task(&f.store, NS, "t-1", vector, task.payload)
+                .await
+                .unwrap();
+            send(&f, "admin", event("end", "ses-a", &f.root()), NOW).await;
+            let mut start = event("start", "ses-c", &f.root());
+            start["replaces"] = json!("ses-a");
+            send(&f, "admin", start, NOW + 1).await;
+
+            let task = task_of(&f.store, "t-1").await;
+            let entries = task["history"].as_array().unwrap();
+            let written: Vec<_> = entries
+                .iter()
+                .rev()
+                .take(2)
+                .map(|e| (e["session_token"].clone(), e["by"].clone()))
+                .collect();
+            let by_token = |s: &str| {
+                let t = json!(claim::opaque_session_token(s));
+                (t.clone(), t)
+            };
+            assert_eq!(written, [by_token("ses-c"), by_token("ses-a")], "{stored}");
+        }
+    }
+
     /// The handover, not a fallback, is how a session after `/clear` gets
     /// its work: the new session resolves to its predecessor's claim, and a
     /// session in another window still gets nothing.
@@ -2700,7 +2775,10 @@ mod tests {
         );
         assert!(c.ended.is_none(), "no manufactured end record");
         assert!(
-            !notes(&task).iter().any(|n| n.contains("replaced by ses-c")),
+            !notes(&task).iter().any(|n| n.contains(&format!(
+                "replaced by {}",
+                claim::opaque_session_token("ses-c")
+            ))),
             "no handover note"
         );
     }
@@ -3229,6 +3307,41 @@ mod tests {
         .await;
         assert_eq!(reply["ok"], json!(true), "{reply}");
         assert!(claim_of(&f.store, "t-admin").await.ended.is_some());
+    }
+
+    /// A claim a session-end event ended keeps no session id; a later
+    /// takeover note still names the old holder by its token.
+    #[tokio::test]
+    async fn takeover_after_a_session_end_names_the_old_holder_by_token() {
+        let f = fixture().await;
+        seed(&f.store, "t-1", ("ses-A", None), &f.root(), NOW).await;
+        let reply = send(&f, "admin", event("end", "ses-A", &f.root()), NOW + 5).await;
+        assert_eq!(reply["ok"], json!(true), "{reply}");
+        assert!(claim_of(&f.store, "t-1").await.ended.is_some());
+        let reply = crate::task::handle_task_claim(
+            json!({ "namespace": NS, "id": "t-1", "session_id": "ses-B",
+                    "assignee": "agent-b" }),
+            f.store.clone(),
+        )
+        .await;
+        assert!(!reply.starts_with("ERROR"), "{reply}");
+        let task = task_of(&f.store, "t-1").await;
+        let token = claim::opaque_session_token("ses-A");
+        let notes: Vec<&str> = task["history"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|h| h["note"].as_str())
+            .collect();
+        let took = notes
+            .iter()
+            .find(|n| n.contains("took over a stale claim by"))
+            .unwrap_or_else(|| panic!("no takeover note: {notes:?}"));
+        assert!(took.contains(&token), "{took}");
+        assert!(
+            !took.contains("unknown") && !took.contains("ses-A"),
+            "{took}"
+        );
     }
 
     /// F0408: a future-dated claim makes the event stamp predate the claim's
@@ -4563,6 +4676,90 @@ mod tests {
         assert!(!repeats_handoff(&task, "ses-b", &note_at(NOW)));
         let other = "handoff (end, ".to_string() + &utc(NOW) + "): status blocked.";
         assert!(!repeats_handoff(&task, "ses-a", &other));
+    }
+
+    #[test]
+    fn replay_dedupe_matches_a_new_entry_by_token() {
+        let note = |h: i64| format!("handoff (end, {}): status in_progress.", utc(h));
+        let task = json!({ "history": [
+            { "session_token": claim::opaque_session_token("ses-a"), "at": utc(NOW - 9), "note": note(NOW - 9) },
+        ]});
+        assert!(repeats_handoff(&task, "ses-a", &note(NOW)));
+        assert!(!repeats_handoff(&task, "ses-b", &note(NOW)));
+    }
+
+    #[test]
+    fn replay_dedupe_still_matches_an_old_raw_entry() {
+        let note = |h: i64| format!("handoff (end, {}): status in_progress.", utc(h));
+        let task = json!({ "history": [
+            { "session": "ses-a", "at": utc(NOW - 9), "note": note(NOW - 9) },
+        ]});
+        assert!(repeats_handoff(&task, "ses-a", &note(NOW)));
+        assert!(!repeats_handoff(&task, "ses-b", &note(NOW)));
+    }
+
+    #[test]
+    fn anonymous_entries_are_never_deduped() {
+        let note = |h: i64| format!("handoff (end, {}): status in_progress.", utc(h));
+        for anon in ["", "  ", "unknown"] {
+            let task = json!({ "history": [
+                { "session": anon, "at": utc(NOW - 9), "note": note(NOW - 9) },
+                { "session_token": claim::opaque_session_token(anon), "at": utc(NOW - 8), "note": note(NOW - 8) },
+                { "at": utc(NOW - 7), "note": note(NOW - 7) },
+            ]});
+            assert!(!repeats_handoff(&task, anon, &note(NOW)), "{anon:?}");
+        }
+    }
+
+    #[test]
+    fn the_replaced_note_parse_reads_tokens_and_old_raw_ids() {
+        let tok = |s: &str| claim::opaque_session_token(s);
+        let new_note = format!(
+            "session {} replaced by {} (clear)",
+            tok("ses-a"),
+            tok("ses-c")
+        );
+        assert!(is_lifecycle_note(&new_note));
+        assert!(is_lifecycle_note("session ses-a replaced by ses-c (clear)"));
+        assert!(is_lifecycle_note(
+            "session unknown replaced by unknown (clear)"
+        ));
+        assert!(!is_lifecycle_note("session a b replaced by ses-c (clear)"));
+    }
+
+    /// A handover on a raw-id assignee writes the caller's token as `by`
+    /// and puts no raw session id in any entry it adds.
+    #[tokio::test]
+    async fn a_handover_on_a_raw_assignee_leaks_no_raw_id() {
+        let f = fixture().await;
+        seed(&f.store, "t-a", ("ses-old", None), &f.root(), NOW).await;
+        let (vector, mut payload) = f.store.get(NS, "t-a").await.unwrap().expect("task row");
+        payload.metadata["task"]["assignee"] = json!("ses-old");
+        f.store.upsert(NS, "t-a", vector, payload).await.unwrap();
+        let seeded = task_of(&f.store, "t-a").await;
+        assert_eq!(seeded["assignee"], "ses-old", "{seeded}");
+        let before = seeded["history"].as_array().map_or(0, Vec::len);
+        send(&f, "admin", event("end", "ses-old", &f.root()), NOW).await;
+        let mut ev = event("start", "ses-new", &f.root());
+        ev["replaces"] = json!("ses-old");
+        ev["reason"] = json!("clear");
+        send(&f, "admin", ev, NOW + 5).await;
+        let task = task_of(&f.store, "t-a").await;
+        let added: Vec<&Value> = task["history"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .skip(before)
+            .collect();
+        let last = added.last().expect("a handover entry");
+        assert_eq!(
+            last["by"],
+            json!(claim::opaque_session_token("ses-new")),
+            "{last}"
+        );
+        for e in &added {
+            assert!(!e.to_string().contains("ses-old"), "{e}");
+        }
     }
 
     /// P2-12: a write failure for one task mid-report reports the tasks
