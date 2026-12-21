@@ -25906,12 +25906,20 @@ exit 0
 
         let entry = note(json!({ "session_id": "ses_a", "note": "the holder's note" })).await;
         assert_eq!(entry["note"], "the holder's note", "{entry}");
-        assert_eq!(entry["session_token"], json!(claim::opaque_session_token("ses_a")), "{entry}");
+        assert_eq!(
+            entry["session_token"],
+            json!(claim::opaque_session_token("ses_a")),
+            "{entry}"
+        );
         assert_eq!(entry["by"], "agent-ses_a", "{entry}");
 
         let entry = note(json!({ "session_id": "ses_b", "note": "another session's note" })).await;
         assert_eq!(entry["note"], "another session's note", "{entry}");
-        assert_eq!(entry["session_token"], json!(claim::opaque_session_token("ses_b")), "{entry}");
+        assert_eq!(
+            entry["session_token"],
+            json!(claim::opaque_session_token("ses_b")),
+            "{entry}"
+        );
         assert_eq!(
             entry["by"],
             json!(claim::opaque_session_token("ses_b")),
@@ -25981,7 +25989,11 @@ exit 0
         let rename = json!({ "session_id": "ses_a", "title": "held, renamed", "note": "clearer" });
         ok("rename", update_with(&store, &id, rename).await);
         for entry in newest_entries(&store, &id, 2).await {
-            assert_eq!(entry["session_token"], json!(claim::opaque_session_token("ses_a")), "{entry}");
+            assert_eq!(
+                entry["session_token"],
+                json!(claim::opaque_session_token("ses_a")),
+                "{entry}"
+            );
             assert_eq!(entry["by"], "agent-z", "{entry}");
         }
 
