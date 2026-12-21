@@ -2545,15 +2545,23 @@ async fn _with_watch_inner(call: McpCall) -> Value {
                                         fields.trigger_id = followed_trigger;
                                     }
                                 }
-                                // A file lookup's handler owns the renewal, so
-                                // its write carries the lookup count.
-                                let file_lookup =
-                                    name == "neurostrata_memories_for_file" || is_file_touch;
+                                // A file lookup that ran owns the renewal in
+                                // its handler, so that write carries the
+                                // count. A lookup that failed or found no
+                                // graph backend renewed nothing, so its
+                                // receipt renews as every other call's does.
+                                let handler_renewed = (name == "neurostrata_memories_for_file"
+                                    || is_file_touch)
+                                    && !matches!(
+                                        fields.status,
+                                        crate::task::tool_receipts::ReceiptStatus::Failed
+                                            | crate::task::tool_receipts::ReceiptStatus::Unsupported
+                                    );
                                 crate::task::record_tool_receipt_with(
                                     &store,
                                     fields,
                                     caller_root,
-                                    !file_lookup,
+                                    !handler_renewed,
                                 )
                                 .await;
                             }
@@ -4946,7 +4954,7 @@ async fn record_graph_query_for_caller_root(
         return;
     };
     #[cfg(test)]
-    run_lookup_stamp_test_hook(store, &ns, &chosen.id).await;
+    run_lookup_test_hook(&LOOKUP_STAMP_TEST_HOOK, store, &ns, &chosen.id).await;
     // The ledger above records every lookup. Rewriting the task row on every
     // file a session reads cost about 0.8 s per lookup, so the count and
     // recent_queries ride on the claim renewal's own locked write (at most
@@ -4980,21 +4988,39 @@ async fn record_graph_query_for_caller_root(
         }
         task_obj.insert("recent_queries".to_string(), json!(recent));
     };
+    // Revive only the end this lookup saw: a session end that lands after
+    // the choice (a /clear whose successor is about to take the claim over)
+    // must stay ended. The clock is read under the lock, so a lookup that
+    // waited behind another renewal sees that stamp as fresh.
+    let seen_end = chosen
+        .payload
+        .metadata
+        .get("task")
+        .and_then(crate::task::claim::read_claim)
+        .and_then(|c| c.ended);
+    let revive = match &seen_end {
+        Some(end) => crate::task::resolve::Revive::SeenEnd(end),
+        None => crate::task::resolve::Revive::Never,
+    };
     crate::task::resolve::renew_seen_at_and(
         store,
         &ns,
         &chosen.id,
         &caller,
-        now,
-        crate::task::claim::ReviveCall::Write,
+        || chrono::Utc::now().timestamp(),
+        revive,
         stamp,
     )
     .await;
+    #[cfg(test)]
+    run_lookup_test_hook(&LOOKUP_RENEWED_TEST_HOOK, store, &ns, &chosen.id).await;
 }
 
-/// Test seam: runs after a lookup chose the task to stamp and before the
-/// locked renewal, so a test can commit another write in between. Keyed by
-/// namespace so tests running in parallel never see each other's hook.
+/// Test seams around a lookup's renewal: `LOOKUP_STAMP_TEST_HOOK` runs after
+/// the lookup chose the task and before the locked renewal, so a test can
+/// commit another write in between; `LOOKUP_RENEWED_TEST_HOOK` runs after the
+/// renewal, before the dispatch receipt. Keyed by namespace so tests running
+/// in parallel never see or replace each other's hook.
 #[cfg(test)]
 type LookupStampHook = Arc<
     dyn Fn(Arc<dyn VectorStore>, String, String) -> futures::future::BoxFuture<'static, ()>
@@ -5003,16 +5029,35 @@ type LookupStampHook = Arc<
 >;
 
 #[cfg(test)]
-static LOOKUP_STAMP_TEST_HOOK: std::sync::Mutex<Option<(String, LookupStampHook)>> =
-    std::sync::Mutex::new(None);
+type LookupHooks = std::sync::Mutex<Vec<(String, LookupStampHook)>>;
 
 #[cfg(test)]
-async fn run_lookup_stamp_test_hook(store: &Arc<dyn VectorStore>, ns: &str, task_id: &str) {
-    let hook = LOOKUP_STAMP_TEST_HOOK
+static LOOKUP_STAMP_TEST_HOOK: LookupHooks = std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+static LOOKUP_RENEWED_TEST_HOOK: LookupHooks = std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+fn set_lookup_test_hook(hooks: &LookupHooks, ns: &str, hook: Option<LookupStampHook>) {
+    let mut hooks = hooks.lock().unwrap();
+    hooks.retain(|(hook_ns, _)| hook_ns != ns);
+    if let Some(hook) = hook {
+        hooks.push((ns.to_string(), hook));
+    }
+}
+
+#[cfg(test)]
+async fn run_lookup_test_hook(
+    hooks: &LookupHooks,
+    store: &Arc<dyn VectorStore>,
+    ns: &str,
+    task_id: &str,
+) {
+    let hook = hooks
         .lock()
         .unwrap()
-        .as_ref()
-        .filter(|(hook_ns, _)| hook_ns == ns)
+        .iter()
+        .find(|(hook_ns, _)| hook_ns == ns)
         .map(|(_, hook)| hook.clone());
     if let Some(hook) = hook {
         hook(store.clone(), ns.to_string(), task_id.to_string()).await;
@@ -20972,49 +21017,131 @@ mod tests {
         );
     }
 
-    /// A lookup that read the clock before waiting behind another renewal
-    /// does not renew or count again: the locked write reads the clock
-    /// itself, so the other renewal's stamp is fresh, not future-dated.
-    #[tokio::test]
-    async fn graph_query_renewal_with_an_older_clock_counts_once() {
+    /// Seeds `task-a`, claimed by `s1`, with `metadata` and returns the store
+    /// and a caller root with a session ledger folder.
+    async fn lookup_store(
+        ns: &str,
+        metadata: Value,
+    ) -> (Arc<dyn VectorStore>, tempfile::TempDir, String) {
         let store: Arc<dyn VectorStore> = Arc::new(crate::guard::testkit::MockStore::new());
-        let ns = "LookupRenewalClock";
         let vector = StubEmbedder.embed("seed").await.unwrap();
         let mut task = payload("a task");
         task.memory_type = "task".to_string();
-        task.metadata = task_claimed_by("s1");
+        task.metadata = metadata;
         store
             .upsert(ns, "task-a", vector, task)
             .await
             .expect("seed task");
-        let caller = crate::task::resolve::Caller {
-            session_id: "s1",
-            folder: None,
-            agent_id: None,
-        };
-        let now = chrono::Utc::now().timestamp();
-        let bump = |obj: &mut serde_json::Map<String, Value>| {
-            let n = obj
-                .get("graph_queries_count")
-                .and_then(Value::as_i64)
-                .unwrap_or(0);
-            obj.insert("graph_queries_count".into(), serde_json::json!(n + 1));
-        };
-        let call = crate::task::claim::ReviveCall::Write;
-        let renew = |at: i64| {
-            crate::task::resolve::renew_seen_at_and(&store, ns, "task-a", &caller, at, call, bump)
-        };
-        assert!(renew(now).await, "the due renewal writes");
-        let seen =
-            |row: &crate::traits::MemoryPayload| row.metadata["task"]["claim"]["seen_at"].clone();
-        let before = seen(&store.get(ns, "task-a").await.unwrap().unwrap().1);
-        assert!(!renew(now - 30).await, "a stale clock does not renew again");
-        let row = store.get(ns, "task-a").await.unwrap().unwrap().1;
-        assert_eq!(
-            row.metadata["task"]["graph_queries_count"].as_i64(),
-            Some(1)
-        );
-        assert_eq!(seen(&row), before, "seen_at never moves back");
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join(".NeuroStrata")).unwrap();
+        let caller_root = tmp.path().to_str().unwrap().to_string();
+        (store, tmp, caller_root)
+    }
+
+    async fn lookup_task(store: &Arc<dyn VectorStore>, ns: &str) -> Value {
+        store.get(ns, "task-a").await.unwrap().unwrap().1.metadata["task"].clone()
+    }
+
+    /// A lookup that chose the task, then waited while another renewal
+    /// stamped the claim a second later, does not renew or count again: the
+    /// locked write reads the clock itself, so that stamp is fresh, not
+    /// future-dated, and seen_at never moves back.
+    #[tokio::test]
+    async fn graph_query_renewal_with_an_older_clock_counts_once() {
+        let ns = "LookupRenewalClock";
+        let (store, _tmp, caller_root) = lookup_store(ns, task_claimed_by("s1")).await;
+        let hook: LookupStampHook = Arc::new(|store, ns, id| {
+            futures::FutureExt::boxed(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+                assert!(
+                    crate::task::resolve::renew_seen_at(
+                        &store,
+                        &ns,
+                        &id,
+                        "s1",
+                        chrono::Utc::now().timestamp(),
+                        None,
+                        crate::task::claim::ReviveCall::Write,
+                    )
+                    .await,
+                    "the other renewal writes"
+                );
+            })
+        });
+        set_lookup_test_hook(&LOOKUP_STAMP_TEST_HOOK, ns, Some(hook));
+        let before = chrono::Utc::now().timestamp();
+        record_graph_query_for_caller_root(
+            &store,
+            ns,
+            "neurostrata_memories_for_file",
+            "src/lib.rs",
+            Some(&caller_root),
+            Some("s1"),
+        )
+        .await;
+        set_lookup_test_hook(&LOOKUP_STAMP_TEST_HOOK, ns, None);
+        let task = lookup_task(&store, ns).await;
+        assert_eq!(task["graph_queries_count"], Value::Null, "{task}");
+        let seen = task["claim"]["seen_at"].as_str().unwrap();
+        let seen = chrono::DateTime::parse_from_rfc3339(seen)
+            .unwrap()
+            .timestamp();
+        assert!(seen > before, "seen_at kept the later stamp: {task}");
+    }
+
+    /// A lookup that chose a live claim does not revive it when the
+    /// session's end (a /clear) commits before the lookup's locked write:
+    /// the claim stays ended for the successor's handover, and nothing is
+    /// counted.
+    #[tokio::test]
+    async fn graph_query_does_not_revive_an_end_that_lands_after_it_chose() {
+        let ns = "LookupEndRace";
+        let (store, _tmp, caller_root) = lookup_store(ns, task_claimed_by("s1")).await;
+        let hook: LookupStampHook = Arc::new(|store, ns, id| {
+            futures::FutureExt::boxed(async move {
+                let lock = crate::task::claim_lock(&id);
+                let _guard = lock.lock().await;
+                let (vector, mut row) = store.get(&ns, &id).await.unwrap().unwrap();
+                let task = row.metadata["task"].as_object_mut().unwrap();
+                let mut c = crate::task::claim::read_claim(&Value::Object(task.clone())).unwrap();
+                let _ = crate::task::claim::end_claim(
+                    &mut c,
+                    crate::task::claim::EndReason::SessionEnded,
+                    &crate::task::machine::timestamp(),
+                    None,
+                    None,
+                );
+                crate::task::claim::write_claim(task, &c, None);
+                store.upsert(&ns, &id, vector, row).await.unwrap();
+            })
+        });
+        set_lookup_test_hook(&LOOKUP_STAMP_TEST_HOOK, ns, Some(hook));
+        record_graph_query_for_caller_root(
+            &store,
+            ns,
+            "neurostrata_memories_for_file",
+            "src/lib.rs",
+            Some(&caller_root),
+            Some("s1"),
+        )
+        .await;
+        set_lookup_test_hook(&LOOKUP_STAMP_TEST_HOOK, ns, None);
+        let task = lookup_task(&store, ns).await;
+        assert!(task["claim"]["ended"].is_object(), "the end stands: {task}");
+        assert_eq!(task["graph_queries_count"], Value::Null, "{task}");
+
+        // The holder's next lookup saw the end, so it may revive it.
+        record_graph_query_for_caller_root(
+            &store,
+            ns,
+            "neurostrata_memories_for_file",
+            "src/lib.rs",
+            Some(&caller_root),
+            Some("s1"),
+        )
+        .await;
+        let task = lookup_task(&store, ns).await;
+        assert!(task["claim"]["ended"].is_null(), "revived: {task}");
     }
 
     /// A completion committed after the lookup chose the task and before its
@@ -21045,7 +21172,7 @@ mod tests {
                 store.upsert(&ns, &id, vector, row).await.unwrap();
             })
         });
-        *LOOKUP_STAMP_TEST_HOOK.lock().unwrap() = Some((ns.to_string(), hook));
+        set_lookup_test_hook(&LOOKUP_STAMP_TEST_HOOK, ns, Some(hook));
         record_graph_query_for_caller_root(
             &store,
             ns,
@@ -21055,7 +21182,7 @@ mod tests {
             Some("s1"),
         )
         .await;
-        *LOOKUP_STAMP_TEST_HOOK.lock().unwrap() = None;
+        set_lookup_test_hook(&LOOKUP_STAMP_TEST_HOOK, ns, None);
 
         let row = store.get(ns, "task-a").await.unwrap().unwrap().1;
         assert_eq!(
@@ -22522,6 +22649,136 @@ mod tests {
             assert_eq!(count().await, serde_json::json!(expected), "{reply}");
             assert_eq!(ledger_rows(), rows, "{reply}");
         }
+    }
+
+    /// Runs one tools/call through the full dispatch.
+    async fn dispatch_tool(store: &Arc<dyn VectorStore>, name: &str, arguments: Value) -> String {
+        let request = JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Some(serde_json::json!(1)),
+            method: "tools/call".to_string(),
+            params: Some(serde_json::json!({ "name": name, "arguments": arguments })),
+        };
+        let (bus, _seen) = recording_bus();
+        process_mcp_request(
+            request,
+            Arc::new(StubEmbedder),
+            store.clone(),
+            Arc::new(crate::ingest_jobs::IngestJobs::new()),
+            None,
+            bus,
+        )
+        .await
+        .to_string()
+    }
+
+    /// A store with one rule and `task-active`, claimed by `ses-a` and due
+    /// for renewal, plus a project root with a session ledger folder.
+    async fn store_with_a_due_claim(ns: &str) -> (Arc<dyn VectorStore>, tempfile::TempDir) {
+        let (store, _rule_id) = store_with_one_rule(ns).await;
+        let vector = StubEmbedder.embed("task").await.unwrap();
+        let mut task_payload = payload("task");
+        task_payload.memory_type = "task".to_string();
+        task_payload.metadata = task_claimed_by("ses-a");
+        store
+            .upsert(ns, "task-active", vector, task_payload)
+            .await
+            .expect("seed active task");
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join(".NeuroStrata")).unwrap();
+        (store, tmp)
+    }
+
+    async fn active_task(store: &Arc<dyn VectorStore>, ns: &str) -> Value {
+        let (_, task) = store.get(ns, "task-active").await.unwrap().unwrap();
+        task.metadata["task"].clone()
+    }
+
+    /// On both lookup routes the handler is the only renewal: a hook makes
+    /// the claim due again after the handler renewed it, and the dispatch
+    /// receipt that follows must leave that seen_at alone.
+    #[tokio::test]
+    async fn the_receipt_does_not_renew_after_a_lookup_renewed() {
+        let due = || {
+            let old =
+                chrono::Utc::now().timestamp() - crate::task::claim::SEEN_AT_REFRESH_SECS - 60;
+            chrono::DateTime::from_timestamp(old, 0)
+                .unwrap()
+                .format("%Y-%m-%dT%H:%M:%SZ")
+                .to_string()
+        };
+        for (ns, name) in [
+            ("ProbeReceiptMff", "neurostrata_memories_for_file"),
+            ("ProbeReceiptTouch", "neurostrata_context_plan"),
+        ] {
+            let (store, tmp) = store_with_a_due_claim(ns).await;
+            let stamped = Arc::new(std::sync::Mutex::new(String::new()));
+            let hook: LookupStampHook = {
+                let stamped = stamped.clone();
+                Arc::new(move |store: Arc<dyn VectorStore>, ns: String, id: String| {
+                    let at = due();
+                    *stamped.lock().unwrap() = at.clone();
+                    futures::FutureExt::boxed(async move {
+                        let lock = crate::task::claim_lock(&id);
+                        let _guard = lock.lock().await;
+                        let (vector, mut row) = store.get(&ns, &id).await.unwrap().unwrap();
+                        row.metadata["task"]["claim"]["seen_at"] = serde_json::json!(at);
+                        store.upsert(&ns, &id, vector, row).await.unwrap();
+                    })
+                })
+            };
+            set_lookup_test_hook(&LOOKUP_RENEWED_TEST_HOOK, ns, Some(hook));
+            let root = tmp.path().to_string_lossy().to_string();
+            let arguments = if name == "neurostrata_memories_for_file" {
+                serde_json::json!({
+                    "namespace": ns, "path": "src/lib.rs",
+                    "project_root": root, "session_id": "ses-a",
+                })
+            } else {
+                serde_json::json!({
+                    "namespace": ns, "trigger": "file_touch", "files": ["src/lib.rs"],
+                    "project_root": root, "session_id": "ses-a",
+                })
+            };
+            let reply = dispatch_tool(&store, name, arguments).await;
+            set_lookup_test_hook(&LOOKUP_RENEWED_TEST_HOOK, ns, None);
+            let task = active_task(&store, ns).await;
+            assert!(
+                !stamped.lock().unwrap().is_empty(),
+                "{name}: hook ran: {reply}"
+            );
+            assert_eq!(
+                task["claim"]["seen_at"],
+                serde_json::json!(*stamped.lock().unwrap()),
+                "{name}: the receipt did not renew: {reply}"
+            );
+            assert_eq!(task["graph_queries_count"], serde_json::json!(1), "{name}");
+        }
+    }
+
+    /// A lookup that fails (here: a path outside the project) renewed
+    /// nothing in its handler, so its receipt renews the holder's claim as
+    /// on main, without counting.
+    #[tokio::test]
+    async fn a_failed_lookup_still_renews_the_claim_without_counting() {
+        let ns = "ProbeFailedLookup";
+        let (store, tmp) = store_with_a_due_claim(ns).await;
+        let before = active_task(&store, ns).await["claim"]["seen_at"].clone();
+        let other = tempfile::tempdir().unwrap();
+        let outside = other.path().join("src").join("lib.rs");
+        let reply = dispatch_tool(
+            &store,
+            "neurostrata_memories_for_file",
+            serde_json::json!({
+                "namespace": ns, "path": outside.to_string_lossy(),
+                "project_root": tmp.path().to_string_lossy(), "session_id": "ses-a",
+            }),
+        )
+        .await;
+        assert!(reply.contains("failed"), "the lookup failed: {reply}");
+        let task = active_task(&store, ns).await;
+        assert_ne!(task["claim"]["seen_at"], before, "renewed: {reply}");
+        assert_eq!(task["graph_queries_count"], Value::Null, "not counted");
     }
 
     /// A lookup that names no session, by memories_for_file or file_touch,
