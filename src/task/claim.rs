@@ -2819,7 +2819,10 @@ mod tests {
         let mut task = row.as_object().unwrap().clone();
         write_claim(&mut task, &c, None);
         let again = read_claim(&Value::Object(task)).expect("readable now");
-        assert!(again.holder_unknown && !again.corrupt_downgraded, "{again:?}");
+        assert!(
+            again.holder_unknown && !again.corrupt_downgraded,
+            "{again:?}"
+        );
 
         let bare = json!({"claim": {"holder": 7}});
         assert!(read_claim(&bare).is_none());

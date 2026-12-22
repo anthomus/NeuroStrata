@@ -43485,7 +43485,11 @@ exit 0
         assert_eq!(sibling[1]["corrupt_downgraded"], true, "{}", sibling[1]);
         claim(None).await;
         let repaired = rows().await;
-        assert!(repaired[1].get("corrupt_downgraded").is_none(), "{}", repaired[1]);
+        assert!(
+            repaired[1].get("corrupt_downgraded").is_none(),
+            "{}",
+            repaired[1]
+        );
         payload.metadata["task"]["claim"] = saved;
         store.upsert("MyProj", &ids[1], vec, payload).await.unwrap();
 
