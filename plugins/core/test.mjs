@@ -1845,12 +1845,13 @@ describe('resolveActiveTaskFromDaemon', () => {
       ],
       [
         'subagent prompt, task known',
-        [true],
+        [false, true],
         () =>
           enrichAndInjectSubagentPrompt(
             { prompt: 'do the work' },
             'ns',
-            'task-d1'
+            'task-d1',
+            'sess-d1'
           )
       ]
     ]
@@ -2912,6 +2913,103 @@ describe("a subagent launch gets only the launching session's own task", () => {
     assert.ok(prompt.includes('### Block of task-y'), prompt)
   })
 
+  it("the exported enrichment never injects another session's task named by id", async () => {
+    let target
+    await launch(listing([row('task-b', 'other')]), {
+      before: async () => {
+        target = { prompt: 'do the work' }
+        await enrichAndInjectSubagentPrompt(target, 'ns', 'task-b')
+        await enrichAndInjectSubagentPrompt(
+          (target = { prompt: 'do the work' }),
+          'ns',
+          'task-b',
+          'mine'
+        )
+      }
+    })
+    assert.ok(!target.prompt.includes('### Block of task-b'), target.prompt)
+  })
+
+  it('an OpenCode child launch gets the task the child claimed last, not its parent', async () => {
+    const claim = (id, sessionID) =>
+      handleHookEvent({
+        hook_event_name: 'PreToolUse',
+        tool_name: 'neurostrata_task_claim',
+        tool_input: { id, namespace: 'ns' },
+        session_id: sessionID
+      })
+    const childRow = (id) => ({ ...row(id, 'mine'), agent_id: 'sub-1' })
+    const { prompt } = await launch(
+      listing([childRow('task-a'), childRow('task-b'), row('task-y', 'mine')]),
+      {
+        event: { sessionID: 'sub-1' },
+        viaOpenCode: true,
+        session: {
+          get: async ({ sessionID }) =>
+            sessionID === 'sub-1'
+              ? { id: sessionID, parentID: 'mine' }
+              : { id: sessionID }
+        },
+        before: async () => {
+          await resolveSessionParent('sub-1')
+          await claim('task-a', 'sub-1')
+          await claim('task-b', 'sub-1')
+          await claim('task-y', 'mine')
+        }
+      }
+    )
+    assert.ok(prompt.includes('### Block of task-b'), prompt)
+  })
+
+  it("a subagent's claim does not change which task the main agent's launch gets", async () => {
+    const { prompt } = await launch(
+      listing([
+        row('task-x', 'mine'),
+        row('task-y', 'mine'),
+        { ...row('task-z', 'mine'), agent_id: 'sub-1' }
+      ]),
+      {
+        before: async () => {
+          await handleHookEvent({
+            hook_event_name: 'PreToolUse',
+            tool_name: 'neurostrata_task_claim',
+            tool_input: { id: 'task-y', namespace: 'ns' },
+            session_id: 'mine'
+          })
+          await handleHookEvent({
+            hook_event_name: 'PreToolUse',
+            tool_name: 'neurostrata_task_claim',
+            tool_input: { id: 'task-z', namespace: 'ns' },
+            session_id: 'mine',
+            agent_id: 'sub-1'
+          })
+        }
+      }
+    )
+    assert.ok(prompt.includes('### Block of task-y'), prompt)
+  })
+
+  it('a prompt that already has the block loses a failed header on recovery', async () => {
+    let target
+    await launch(listing([row('task-mine', 'mine')]), {
+      before: async () => {
+        target = { prompt: '### Block of task-mine\ndo the work' }
+        await guardSubagentPromptInjection(
+          [target],
+          'ns',
+          null,
+          'mine',
+          undefined,
+          {
+            deadline: Date.now() - 1
+          }
+        )
+        await guardSubagentPromptInjection([target], 'ns', null, 'mine')
+      }
+    })
+    assert.equal(target.prompt, '### Block of task-mine\ndo the work')
+  })
+
   it('a row that only matches the query is not taken', async () => {
     const { prompt } = await launch(
       listing([row('task-10', 'other'), row('task-1', 'mine')])
@@ -3309,13 +3407,14 @@ describe('enrichAndInjectSubagentPrompt', () => {
       const changed = await enrichAndInjectSubagentPrompt(
         target,
         'ns',
-        'task-c'
+        'task-c',
+        'sess-c'
       )
       assert.equal(changed, true)
       assert.ok(target.prompt.includes('### Cached injection'))
-      // The named task is asked for by its id, never taken from a cache that
-      // another task's block may have filled.
-      assert.equal(counters.taskList, callsBefore + 1)
+      // The session's own tasks are listed, then the named one is asked for
+      // by its id, never taken from a cache another task's block filled.
+      assert.equal(counters.taskList, callsBefore + 2)
     } finally {
       server.close()
       resetModuleState()
@@ -8367,7 +8466,8 @@ describe('round-6: task_update title invalidation, AST summary formatting, dev s
         await enrichAndInjectSubagentPrompt(
           target,
           'r6-ns',
-          'task-update-title'
+          'task-update-title',
+          'sess-1'
         )
         // Should have used the new injection since cache was invalidated
         assert.ok(
