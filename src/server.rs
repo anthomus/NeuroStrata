@@ -3520,8 +3520,8 @@ async fn file_touch_plan(
             }
         },
     };
-    // A stateless call names its session only to credit the lookup: the
-    // ledger is neither read nor written.
+    // A stateless call turns off only the delivery record: the ledger is
+    // neither read nor written, and its session still renews the claim.
     let stateless = arguments.get("stateless").and_then(Value::as_bool) == Some(true);
     // The ledger scope binds the request principal inside SessionScope::new
     // (#794), so a caller-supplied session/agent id can only reach scopes
@@ -22456,6 +22456,34 @@ mod tests {
                 "{name}: {reply}"
             );
         }
+    }
+
+    /// Only a file lookup's receipt adds a sample: another tool's receipt
+    /// carrying paths renews a due claim and leaves the counters alone.
+    #[tokio::test]
+    async fn only_a_file_lookup_receipt_adds_a_sample() {
+        let ns = "ProbeLocateNoSample";
+        let (tmp, store) = store_with_task(ns, task_claimed_by("ses-a")).await;
+        let before = active_task(&store, ns).await["claim"]["seen_at"].clone();
+        let fields = crate::task::tool_receipts::build_dispatch_receipt(
+            "evt-locate".to_string(),
+            1,
+            "ses-a".to_string(),
+            ns.to_string(),
+            "neurostrata_locate".to_string(),
+            "q",
+            &serde_json::json!({ "memories": [ { "id": "m1" } ] }).to_string(),
+            false,
+            4,
+        );
+        let root = tmp.path().to_string_lossy().into_owned();
+        crate::task::record_tool_receipt(&store, fields, Some(&root), &["src/lib.rs".to_string()])
+            .await;
+        let task = active_task(&store, ns).await;
+        assert_ne!(task["claim"]["seen_at"], before, "a due claim renews");
+        assert_eq!(task["graph_queries_count"], Value::Null);
+        assert_eq!(task["graph_queried"], Value::Null);
+        assert_eq!(task["recent_queries"], Value::Null);
     }
 
     /// The sample records the tool's `path`, not another argument that the
