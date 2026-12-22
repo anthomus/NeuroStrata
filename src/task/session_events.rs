@@ -63,6 +63,10 @@ const REASON_MAX_CHARS: usize = 64;
 /// The `skipped` reason of a report whose folder the namespace does not own;
 /// the route answers it with HTTP 403.
 pub const FOLDER_NOT_AUTHORIZED: &str = "folder not authorized";
+/// The `skipped` reason when the project's registered root could not be
+/// read or is ambiguous: a store failure, so the report is answered `503`
+/// and sent again rather than dropped.
+pub const REGISTRY_UNREADABLE: &str = "registry root ambiguous/unreadable";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionEventKind {
@@ -207,7 +211,7 @@ pub(crate) async fn report_namespace_checked(
         Err(e) => {
             let msg = crate::registry::registry_error_message(&namespace, &e);
             tracing::warn!(namespace = %namespace, error = %msg, "session event refused: registry root ambiguous/unreadable");
-            return Err("registry root ambiguous/unreadable");
+            return Err(REGISTRY_UNREADABLE);
         }
     };
     let homes = super::session_home_dirs();
@@ -476,6 +480,11 @@ pub(crate) async fn handle_session_event_at(
 ) -> Value {
     let namespace = match report_namespace_checked(&ev, &store).await {
         Ok(namespace) => namespace,
+        Err(REGISTRY_UNREADABLE) => {
+            let mut did = Outcome::default();
+            did.failed.push(REGISTRY_UNREADABLE.to_string());
+            return did.into_reply();
+        }
         Err(reason) => return reply(vec![], Some(reason)),
     };
     // The checks above proved these are present.
