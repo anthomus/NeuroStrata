@@ -37372,6 +37372,7 @@ mod context_plan_tests {
                 history: vec![],
                 legacy: false,
                 corrupt_downgraded: false,
+                holder_unknown: false,
             };
             if *ended {
                 let outcome = crate::task::claim::end_claim(
