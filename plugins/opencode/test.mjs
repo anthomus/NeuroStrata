@@ -2536,6 +2536,104 @@ test("an OpenCode subagent's task calls carry its top session as session_id and 
   }
 })
 
+test("a subagent's guard and task calls wait for a slow parent lookup", async () => {
+  // A host lookup slower than the first context's 1.5 s wait must not leave
+  // the child to be sent as a top-level session.
+  const calls = []
+  const server = http.createServer((req, res) => {
+    let body = ''
+    req.on('data', (c) => (body += c))
+    req.on('end', () => {
+      const rpc = body ? JSON.parse(body) : {}
+      if (rpc.method === 'tools/call') calls.push(rpc.params)
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(
+        req.url === '/session/event'
+          ? JSON.stringify({ ok: true, did: [], skipped: null })
+          : JSON.stringify({
+              jsonrpc: '2.0',
+              id: rpc.id ?? 1,
+              result: {
+                tools: [
+                  { name: 'neurostrata_guard_validate' },
+                  { name: 'neurostrata_task_create' }
+                ],
+                content: [{ type: 'text', text: '{"verdict":"allow"}' }]
+              }
+            })
+      )
+    })
+  })
+  await new Promise((done) => server.listen(0, '127.0.0.1', done))
+  const root = canonicalTempDir('ns-opencode-slow-parent-')
+  mkdirSync(join(root, '.git'))
+  mkdirSync(join(root, '.NeuroStrata'))
+  try {
+    let before
+    const hooks = {}
+    await plugin.setup({
+      directory: root,
+      config: {
+        endpoint: `http://127.0.0.1:${server.address().port}/mcp`,
+        namespace: 'SlowParentNs',
+        bearerToken: 't',
+        strictMode: true,
+        requestTimeoutMs: 2000
+      },
+      session: {
+        hook: (name, fn) => (hooks[name] = fn),
+        get: ({ sessionID }) =>
+          new Promise((r) =>
+            setTimeout(
+              () =>
+                r(
+                  sessionID.startsWith('ses_kid')
+                    ? { id: sessionID, parentID: 'ses_top' }
+                    : { id: sessionID }
+                ),
+              1900
+            )
+          )
+      },
+      tool: {
+        hook: async (name, cb) => {
+          if (name === 'execute.before') before = cb
+        }
+      },
+      event: { subscribe: () => stream([]) }
+    })
+    // The first context stops waiting at 1.5 s; the guard still waits.
+    await hooks.context(ctxFor('ses_kid1'))
+    await before({
+      tool: 'bash',
+      args: { command: 'cargo build' },
+      sessionID: 'ses_kid1'
+    })
+    const guard = calls
+      .filter((c) => c.name === 'neurostrata_guard_validate')
+      .at(-1)?.arguments
+    assert.equal(guard?.session_id, 'ses_top')
+    assert.equal(guard?.agent_id, 'ses_kid1')
+    // A task call from a child the plugin has not seen yet.
+    const args = {
+      id: 'task-parent',
+      namespace: 'SlowParentNs',
+      status: 'blocked'
+    }
+    await before({
+      tool: 'neurostrata_task_update',
+      args,
+      sessionID: 'ses_kid2'
+    })
+    assert.equal(args.session_id, 'ses_top')
+    assert.equal(args.agent_id, 'ses_kid2')
+  } finally {
+    server.close()
+    resetModuleState()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
 /** Like [stream]; `drained` resolves once the watcher has taken every event. */
 function drainedStream(events) {
   let done

@@ -2768,35 +2768,50 @@ const startLookupRetries = new Map<string, number>()
 const START_LOOKUP_RETRIES = 3
 
 /** Parent lookups still out, so a later call joins the same lookup rather
- *  than starting another, and lookups that already ran past the wait. */
+ *  than starting another, and lookups that already ran past the bounded
+ *  wait. */
 const parentLookupsInFlight = new Map<string, Promise<void>>()
 const parentLookupsOverdue = new Set<string>()
 
-/** The host's parent lookup for a session, waited on for at most
- *  SESSION_EVENT_TIMEOUT_MS, once: a lookup that does not answer in time
- *  leaves the session unplaced (no start this time, its own working-set
- *  slot), and later calls do not wait on it again while it is still out. */
-async function resolveSessionParentBounded(
-  sessionId: string | undefined,
+/** The host's parent lookup for a session: the one still out, else a new one. */
+function sessionParentLookup(
+  sessionId: string,
   folder?: string
 ): Promise<void> {
-  if (!sessionId) return
-  let lookup = parentLookupsInFlight.get(sessionId)
-  if (lookup && parentLookupsOverdue.has(sessionId)) return
-  if (!lookup) {
-    const started = resolveSessionParent(sessionId, folder).finally(() => {
+  const out = parentLookupsInFlight.get(sessionId)
+  if (out) return out
+  const started = resolveSessionParent(sessionId, folder)
+    .catch(() => undefined)
+    .finally(() => {
       if (parentLookupsInFlight.get(sessionId) === started) {
         parentLookupsInFlight.delete(sessionId)
         parentLookupsOverdue.delete(sessionId)
       }
     })
-    lookup = started
-    parentLookupsInFlight.set(sessionId, lookup)
-  }
+  parentLookupsInFlight.set(sessionId, started)
+  return started
+}
+
+/** For hooks that only shape context (start report, rules, working set): the
+ *  parent lookup, waited on for at most SESSION_EVENT_TIMEOUT_MS, once. A
+ *  lookup that does not answer in time leaves the session unplaced (no start
+ *  this time, its own working-set slot), and later context hooks do not wait
+ *  on it again while it is still out. */
+async function resolveSessionParentBounded(
+  sessionId: string | undefined,
+  folder?: string
+): Promise<void> {
+  if (!sessionId) return
+  if (
+    parentLookupsInFlight.has(sessionId) &&
+    parentLookupsOverdue.has(sessionId)
+  )
+    return
+  const lookup = sessionParentLookup(sessionId, folder)
   let timer: ReturnType<typeof setTimeout> | undefined
   let overdue = false
   await Promise.race([
-    lookup.catch(() => undefined),
+    lookup,
     new Promise((resolve) => {
       timer = setTimeout(() => {
         overdue = true
@@ -2807,6 +2822,17 @@ async function resolveSessionParentBounded(
   if (timer) clearTimeout(timer)
   if (overdue && parentLookupsInFlight.get(sessionId) === lookup)
     parentLookupsOverdue.add(sessionId)
+}
+
+/** For hooks that send the session's identity (task calls, the edit guard,
+ *  file recall): the whole parent lookup, joining one still out, so a child
+ *  is never sent as a top-level session because its host was slow. */
+async function resolveCallerSessionParent(
+  sessionId: string | undefined,
+  folder: string
+): Promise<void> {
+  if (!sessionId || !sessionParentLookupNeeded(sessionId, folder)) return
+  await sessionParentLookup(sessionId, folder)
 }
 
 /** Before a first context reports a start: a session whose earlier lookup
@@ -11821,11 +11847,7 @@ const executeAfterHandler = async (
   const sessionId = asString(
     event?.sessionID ?? event?.session_id ?? meta?.sessionID ?? meta?.session_id
   )
-  if (
-    sessionId &&
-    sessionParentLookupNeeded(sessionId, effectiveProjectRoot(config))
-  )
-    await resolveSessionParentBounded(sessionId, effectiveProjectRoot(config))
+  await resolveCallerSessionParent(sessionId, effectiveProjectRoot(config))
   const epoch = currentSessionEpoch(sessionId)
   const scope = workingSetHookScope(config, sessionId)
   const resultContent = event?.result?.content
@@ -12075,6 +12097,11 @@ const executeBeforeHandler = async (input: any): Promise<any> => {
   addSessionWorktree(toolName, args, effectiveProjectRoot(config))
   const hostSessionId =
     asString(input?.sessionID) ?? asString(input?.session_id)
+  if (SESSION_STAMPED_TOOLS.includes(toolName))
+    await resolveCallerSessionParent(
+      hostSessionId,
+      effectiveProjectRoot(config)
+    )
   for (const target of new Set([args, altArgs]))
     stampHarnessSessionId(toolName, target, hostSessionId)
 
@@ -12168,11 +12195,10 @@ const executeBeforeHandler = async (input: any): Promise<any> => {
       absoluteToolPath(f, agentDirFromCtx(pluginCtx))
     )
     const sessionId = hostSessionId ?? activeSessionId
-    if (
-      sessionId &&
-      sessionParentLookupNeeded(sessionId, effectiveProjectRoot(config))
+    await resolveCallerSessionParent(
+      sessionId ?? undefined,
+      effectiveProjectRoot(config)
     )
-      await resolveSessionParentBounded(sessionId, effectiveProjectRoot(config))
     const agentId = sessionId ? callerSession(sessionId).agentId : undefined
     // The daemon scopes a subagent's context by (top-level session, agent): a
     // parent lifecycle reset must clear its child's ledger.
@@ -12251,11 +12277,7 @@ const executeBeforeHandler = async (input: any): Promise<any> => {
     // A subagent's child session is checked, and counts its edits, as its
     // top session's: the task it works on is the parent's claim.
     const guardSessionId = hostSessionId ?? activeSessionId ?? undefined
-    if (
-      guardSessionId &&
-      sessionParentLookupNeeded(guardSessionId, projectRoot)
-    )
-      await resolveSessionParentBounded(guardSessionId, projectRoot)
+    await resolveCallerSessionParent(guardSessionId, projectRoot)
     const caller = guardSessionId ? callerSession(guardSessionId) : undefined
     const session_id = caller?.sessionId
     const active_task_id = asString(args.active_task_id) ?? activeTaskId
@@ -12510,14 +12532,7 @@ export async function handleHookEvent(
     sessionId: eventSessionId,
     agentId: asString(event.agent_id) ?? asString(event.agentId)
   }
-  if (
-    eventSessionId &&
-    sessionParentLookupNeeded(eventSessionId, effectiveProjectRoot(config))
-  )
-    await resolveSessionParentBounded(
-      eventSessionId,
-      effectiveProjectRoot(config)
-    )
+  await resolveCallerSessionParent(eventSessionId, effectiveProjectRoot(config))
 
   if (hookEventName === 'PreToolUse') {
     // The agent's own NeuroStrata call goes straight to the daemon, so a
