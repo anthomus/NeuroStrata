@@ -66,10 +66,12 @@ their verdicts don't change, and a test pins that.
   - an id, in order;
   - the scenario;
   - the session it belongs to, as the driver knows it (the driver sends
-    one session's turns at a time, and `liveSession` and `twoSessions`
-    switch sessions in known turns). When the driver can't tell, it
+    one session's turns at a time, and `twoSessions` switches sessions in
+    known turns; `liveSession` stays one session across its daemon
+    restart, which is logged as an event). When the driver can't tell, it
     writes `unknown`;
-  - the route;
+  - the route, as a fixed label (`messages`, `responses`, `chat`,
+    `count_tokens`) or `other`; the path itself is never copied;
   - the headers on a fixed allowlist: `anthropic-beta`, `anthropic-version`
     and `openai-beta`. Cache keys are stored as a short hash, so they can
     be compared without being kept.
@@ -99,8 +101,10 @@ their verdicts don't change, and a test pins that.
 - **Cache keys** (`prompt_cache_key`, `metadata.user_id` and
   `cache_control` ids) are replaced by a short hash in the copy that is
   written to disk. The in-memory request that the checks read is left
-  unchanged. A test seeds a sentinel key and checks that it appears in no
-  exported file.
+  unchanged. A test seeds a sentinel key and checks that it appears in none
+  of the capture files (requests, calls, events, `run.json`). The child
+  programs' own diagnostic logs are not part of the capture, and pages
+  and fixtures are never built from them.
 - **One small move:** the `Model` class and the log writer move into
   `scripts/smoke-model.mjs`, which can be imported without starting
   anything. The smoke script imports it, and the writer and reader test
@@ -159,8 +163,9 @@ them into place, so a failed or competing run never leaves a mix.
   or an end, are listed with what the driver or the store saw. They are
   never tied to the nearest request.
 - **Caching:** each request is compared with the previous request of the
-  same session, never with a request of `unknown` session. Parts are compared in the
-  order the API builds its cache prefix in:
+  same session, never with a request of `unknown` session. Parts are compared field by field, in a fixed order per API. That
+  shows what the harness changed between requests; it does not show what
+  a provider actually caches:
   - Anthropic Messages: `tools`, `system`, `messages`. Explicit
     `cache_control` breakpoints are listed.
   - Responses: `instructions`, `tools`, `input`.
@@ -192,7 +197,7 @@ them into place, so a failed or competing run never leaves a mix.
 - Pages are built from an allowlist of fields: routes, tool names, part
   names, sizes, and hashes of placeholders and keys. No text from a
   request is copied onto a page.
-- Routes must match one of the exact routes the model serves, and tool
+- Routes appear only as their fixed labels, and tool
   names must match `[A-Za-z0-9_.:-]+`. Both are escaped for Markdown.
 - Before writing a page or a test fixture, the script scans the rest of
   it and refuses on:
@@ -203,7 +208,7 @@ them into place, so a failed or competing run never leaves a mix.
 
 ### Size
 
-- New log lines count against the existing per-model budget.
+- New log lines count only against their own budget (above).
 - A page lists the tool inventory once per session, so pages stay
   small.
 - A page longer than 200 KB is refused, with a message naming the
@@ -251,6 +256,9 @@ settles them as tests, without adding new parts:
 - call ids that are reserved before a turn is awaited;
 - events labeled requested, observed or inferred;
 - replay detection;
+- the expected record counts that prove a capture is complete;
+- where `run.json` sits when the logs could not be copied;
+- versions that could not be read (shown as `unavailable`);
 - writing the four pages as one step;
 - limits on what the reader loads;
 - updating the smoke docs.
