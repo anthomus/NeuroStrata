@@ -12,9 +12,6 @@ import {
   guardSubagentPromptInjection,
   initialize,
   isSubagentTool,
-  launchTaskAfter,
-  launchTaskOf,
-  updateLaunchTask,
   loadDaemonToken,
   markWorkingSetTouches,
   parseGuardValidate,
@@ -325,7 +322,7 @@ function createHermesShim() {
     await guardSubagentPromptInjection(
       targets,
       config.namespace,
-      launchTaskOf(hostSession, hostAgentId),
+      null,
       hostSession,
       hostAgentId
     )
@@ -555,9 +552,6 @@ function createHermesShim() {
       }
       if (name === 'neurostrata_task_complete') activeTaskId = null
       else if (taskId) activeTaskId = taskId
-      updateLaunchTask(hostSession, hostAgentId, (current) =>
-        launchTaskAfter(name, args, current)
-      )
     }
 
     if (HERMES_MUTATING_TOOLS.includes(name)) {
@@ -650,9 +644,6 @@ function createHermesShim() {
       session_id: hostSession,
       tool_use_id: event.tool_use_id
     })
-    updateLaunchTask(hostSession, hostAgentId, (current) =>
-      launchTaskAfter(name, toolInput, current)
-    )
     if (isSubagentTool(name)) {
       await injectSubagent({
         tool: name,
