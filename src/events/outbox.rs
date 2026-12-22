@@ -50,6 +50,13 @@
 //! restarts at 1 and can never collide with an offset that outlived the
 //! entries.
 //!
+//! Open reads an offsets file that cannot be read or parsed as empty and
+//! starts a new generation. A running handle refreshes both files before each
+//! append, acknowledgment and dead letter, and fails that operation if either
+//! file cannot be read, or if the offsets file is missing or does not parse;
+//! it never goes on with what it last saw. A missing entries file is no
+//! error: the next append creates it again.
+//!
 //! ## The pending ceiling
 //!
 //! Compaction reclaims only acknowledged entries, so it cannot bound a file
@@ -922,7 +929,12 @@ impl EventOutbox {
                 )))
             }
         }
-        let disk = read_offsets(&self.dir);
+        // Unlike open, a refresh cannot read a bad offsets file as empty:
+        // after a compaction it holds the only record of the highest
+        // sequence, so this handle could hand that sequence out again under
+        // the same generation. A restart reads it tolerantly and starts a
+        // new generation instead.
+        let disk = read_offsets_strict(&self.dir)?;
         inner.offsets.base_seq = inner.offsets.base_seq.max(disk.base_seq);
         if inner.offsets.generation == 0 {
             inner.offsets.generation = disk.generation;
@@ -1384,36 +1396,40 @@ impl EventOutbox {
 /// The offsets, read tolerantly: a missing file is a fresh outbox; a file that
 /// does not parse (or has another format version) is reported and read as
 /// all-zero -- redelivery is the safe failure direction under at-least-once.
+/// Only open reads this way, because it then starts a new generation.
 fn read_offsets(dir: &Path) -> Offsets {
-    let path = dir.join(OFFSETS_FILE_NAME);
-    let text = match std::fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Offsets::default(),
-        Err(err) => {
-            tracing::warn!(
-                "event outbox: offsets file {} unreadable ({err}); treating every entry as unacknowledged",
-                path.display()
-            );
-            return Offsets::default();
+    match read_offsets_strict(dir) {
+        Ok(offsets) => offsets,
+        Err(EventOutboxError::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {
+            Offsets::default()
         }
+        Err(err) => {
+            tracing::warn!("event outbox: {err}; treating every entry as unacknowledged");
+            Offsets::default()
+        }
+    }
+}
+
+/// The offsets, or an error when the file is missing, unreadable, does not
+/// parse or has another format version.
+fn read_offsets_strict(dir: &Path) -> Result<Offsets, EventOutboxError> {
+    let path = dir.join(OFFSETS_FILE_NAME);
+    let text = std::fs::read_to_string(&path).map_err(|err| {
+        EventOutboxError::Io(std::io::Error::new(
+            err.kind(),
+            format!("offsets file {} unreadable: {err}", path.display()),
+        ))
+    })?;
+    let invalid = |why: String| {
+        EventOutboxError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("offsets file {} {why}", path.display()),
+        ))
     };
     match serde_json::from_str::<Offsets>(&text) {
-        Ok(offsets) if offsets.v == FORMAT_VERSION => offsets,
-        Ok(offsets) => {
-            tracing::warn!(
-                "event outbox: offsets file {} has unsupported version {}; treating every entry as unacknowledged",
-                path.display(),
-                offsets.v
-            );
-            Offsets::default()
-        }
-        Err(err) => {
-            tracing::warn!(
-                "event outbox: offsets file {} unparseable ({err}); treating every entry as unacknowledged",
-                path.display()
-            );
-            Offsets::default()
-        }
+        Ok(offsets) if offsets.v == FORMAT_VERSION => Ok(offsets),
+        Ok(offsets) => Err(invalid(format!("has unsupported version {}", offsets.v))),
+        Err(err) => Err(invalid(format!("unparseable: {err}"))),
     }
 }
 
@@ -1964,8 +1980,8 @@ mod tests {
         assert_eq!(logged.lines().count(), 1, "{logged}");
     }
 
-    /// A refresh never hands out a sequence an entry on disk holds, even
-    /// when the offsets file cannot be parsed.
+    /// A refresh never hands out a sequence an entry on disk holds: with an
+    /// offsets file it cannot parse, it refuses the append.
     #[test]
     fn an_unparsable_offsets_file_does_not_reuse_a_sequence() {
         let dir = scratch("refresh-offsets");
@@ -1975,13 +1991,56 @@ mod tests {
             .append(EventClass::Mesh, &created("first"))
             .expect("the first handle appends");
         std::fs::write(dir.join(OFFSETS_FILE_NAME), b"not json").expect("spoil the offsets");
-        let next = second
-            .append(EventClass::Mesh, &created("second"))
-            .expect("the second handle appends");
+        let appended = second.append(EventClass::Mesh, &created("second"));
         assert!(
-            next > taken,
-            "sequence {next} reused or went back past {taken}"
+            matches!(&appended, Err(EventOutboxError::Io(e)) if e.kind() == std::io::ErrorKind::InvalidData),
+            "expected a refusal, got {appended:?} (sequence {taken} already taken)"
         );
+    }
+
+    /// After a compaction empties the entries file, only the offsets file
+    /// still holds the highest sequence. A refresh that cannot parse it must
+    /// fail rather than hand out a sequence again; a restart recovers.
+    #[test]
+    fn a_spoiled_offsets_file_after_compaction_does_not_reuse_a_sequence() {
+        let dir = scratch("refresh-offsets-compacted");
+        let first = EventOutbox::open(&dir).expect("the first handle opens");
+        let second = EventOutbox::open(&dir).expect("the second handle opens");
+        let mut taken = 0;
+        for id in ["one", "two", "three"] {
+            taken = first
+                .append(EventClass::Mesh, &created(id))
+                .expect("the first handle appends");
+            first
+                .advance(EventClass::Mesh, taken)
+                .expect("the first handle acknowledges");
+        }
+        first.compact_if_needed().expect("compaction runs");
+        assert!(
+            std::fs::read(dir.join(OUTBOX_FILE_NAME))
+                .expect("read")
+                .is_empty(),
+            "compaction emptied the entries file"
+        );
+        let generation = first.generation();
+        std::fs::write(dir.join(OFFSETS_FILE_NAME), b"not json").expect("spoil the offsets");
+
+        let appended = second.append(EventClass::Mesh, &created("second"));
+        assert!(
+            matches!(&appended, Err(EventOutboxError::Io(e)) if e.kind() == std::io::ErrorKind::InvalidData),
+            "expected a refusal, got {appended:?} (sequence {taken} already taken)"
+        );
+
+        drop((first, second));
+        let reopened = EventOutbox::open(&dir).expect("a restart opens the outbox");
+        assert_ne!(
+            reopened.generation(),
+            generation,
+            "a restart starts a new generation"
+        );
+        reopened
+            .append(EventClass::Mesh, &created("after the restart"))
+            .expect("appends work again after a restart");
     }
 
     #[test]
