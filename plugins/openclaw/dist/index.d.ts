@@ -103,6 +103,7 @@ export declare function findProjectRoot(startDir?: string, home?: string): strin
 export declare function readHarnessConfig(harness: string, projectDir: string, runnerDir?: string): {
     namespace?: string;
 };
+export declare const SESSION_LOCK_TIMEOUT_MS = 2500;
 /** J-19: one normalized wait for every timer. Invalid overrides fall back;
  *  valid ones are clamped to what setTimeout can represent (above 2^31-1 ms
  *  Node fires almost immediately, which is the opposite of a long wait). */
@@ -425,8 +426,25 @@ export declare class NeuroStrataMCPClient {
      * the cap rather than evicting them. When an earlier report
      * finds the daemon still away, this one stays queued without a second
      * request, so a hook waits for one timeout at most.
+     *
+     * `queuedId` names this report when `queueEnd` saved it already;
+     * `ending` is a Claude `/clear` end's pairing record, saved in the same
+     * write as the report (or alone when that write failed).
      */
-    sendSessionEvent(rawBody: SessionEventBody, projectRoot: string, transcriptPath?: string): Promise<SessionEventResult>;
+    sendSessionEvent(rawBody: SessionEventBody, projectRoot: string, transcriptPath?: string, options?: {
+        queuedId?: string;
+        ending?: EndingRecord;
+    }): Promise<SessionEventResult>;
+    /** Ends saved by `queueEnd` whose own `sendSessionEvent` has not begun. */
+    private readonly awaitingTurn;
+    /**
+     * Saves an `end` before its turn to be sent comes: the host may quit while
+     * earlier reports are still going out. It pushes out no older report.
+     * Until its own `sendSessionEvent` (pass the returned id as `queuedId`),
+     * this client's flushes leave it where it is, so it does not overtake a
+     * report that still waits for its turn. Undefined when not saved.
+     */
+    queueEnd(body: SessionEventBody, projectRoot: string, transcriptPath?: string): string | undefined;
     /**
      * Sends the reports pending for `projectRoot`, oldest first, removing each
      * from the file once the daemon answers it. Returns false when the daemon
@@ -434,9 +452,8 @@ export declare class NeuroStrataMCPClient {
      * same report: the daemon applies a replay as a no-op (an end finds the
      * claim already ended, a start finds it already moved).
      *
-     * `excludeId` skips one entry that the caller is already sending, so the
-     * same report is not posted twice in one call while still letting earlier
-     * pending reports go first.
+     * `excludeId` names the entry the caller is sending itself: only the
+     * reports ahead of it go out, so none dated after it overtakes it.
      */
     flushSessionEvents(projectRoot: string, excludeId?: string): Promise<boolean>;
     /** Bind the folder whose pending reports go out before the next call. */
@@ -1309,6 +1326,16 @@ export declare const ENDING_SESSION_MAX_AGE_MS = 30000;
  * `max` characters. Undefined when there is none or the file is unreadable.
  */
 export declare function lastAssistantExcerpt(transcriptPath: string | undefined, max?: number): string | undefined;
+interface EndingSession {
+    session_id: string;
+    folder: string;
+    at: number;
+}
+/** An ending session under the process id its successor is found by. */
+interface EndingRecord {
+    key: string;
+    entry: EndingSession;
+}
 /**
  * The session a starting one replaces, from harness facts only:
  * - Claude Code: a `clear` start in the same Claude process (`CLAUDE_PID`)
@@ -1329,8 +1356,9 @@ export declare function findReplacedSession(event: Record<string, unknown>, env:
 /**
  * SessionEnd (`end`) and PreCompact (`compact`): asks the daemon to write the
  * handoff note on the session's tasks, and on `end` to end its claims. A
- * Claude `/clear` end first records itself under its Claude process, so the
- * start that follows can take its claims over. Never throws.
+ * Claude `/clear` end also records itself under its Claude process, in the
+ * same write as its report, so the start that follows can take its claims
+ * over. Never throws.
  */
 export declare function writeSessionHandoff(event: Record<string, unknown>, env?: Record<string, string | undefined>): Promise<SessionEventResult | undefined>;
 /**

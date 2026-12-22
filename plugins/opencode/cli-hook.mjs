@@ -300,7 +300,8 @@ async function main() {
       ...envConfig,
       ...readHarnessConfig(HARNESS, projectDir, RUNNER_DIR)
     },
-    projectDir
+    projectDir,
+    capabilityCheck: noDecisionEvent !== 'SessionEnd'
   })
   // Handler chain: execute.before-style handleHookEvent takes precedence, then
   // the Claude handleClaudeHookEvent alias, falling back to the default export.

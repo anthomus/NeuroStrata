@@ -234,7 +234,11 @@ async function main() {
     // override the one in .NeuroStrata/neurostrata-plugin.json.
     const namespace = process.env.NEUROSTRATA_NAMESPACE;
     const envConfig = namespace ? { namespace } : {};
-    await init({ config: { ...envConfig, ...config }, projectDir });
+    await init({
+      config: { ...envConfig, ...config },
+      projectDir,
+      capabilityCheck: noDecisionEvent !== "SessionEnd"
+    });
   }
   const handler =
     mod.handleHookEvent ??
@@ -6435,7 +6439,8 @@ export async function lifecycleHookStep(name, event) {
         // `namespace: undefined` is never passed, and `projectDir` travels
         // with it for root-lookup spelling.
         assert!(CLI_HOOK_RUNNER_MJS.contains("readHarnessConfig(HARNESS, projectDir, RUNNER_DIR)"));
-        assert!(CLI_HOOK_RUNNER_MJS.contains(", projectDir });"));
+        let runner: String = CLI_HOOK_RUNNER_MJS.split_whitespace().collect();
+        assert!(runner.contains("init({config:{...envConfig,...config},projectDir,"));
     }
 
     /// Ownership is this project's canonical runner, not any path ending in

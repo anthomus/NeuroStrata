@@ -742,7 +742,7 @@ function safeProjectStateDir(root, stateDir, sessionPath) {
  */
 // setTimeout clamps delays above 2^31-1 ms to 1 ms; never pass more.
 const MAX_TIMER_DELAY_MS = 2_147_483_647;
-const SESSION_LOCK_TIMEOUT_MS = 2500;
+export const SESSION_LOCK_TIMEOUT_MS = 2500;
 /** J-19: one normalized wait for every timer. Invalid overrides fall back;
  *  valid ones are clamped to what setTimeout can represent (above 2^31-1 ms
  *  Node fires almost immediately, which is the opposite of a long wait). */
@@ -2441,7 +2441,7 @@ function sessionStatePath(projectRoot) {
  * it again when the report goes out. Returns the queued entry, or null
  * when it could not be saved.
  */
-function enqueuePendingSessionEvent(projectRoot, body, now = Date.now(), transcriptPath, auth, cap = SESSION_EVENT_PENDING_MAX, tokenless = false) {
+function enqueuePendingSessionEvent(projectRoot, body, now = Date.now(), transcriptPath, auth, cap = SESSION_EVENT_PENDING_MAX, tokenless = false, ending) {
     const owned = (e) => sessionEventOwned(e, auth, tokenless);
     const { excerpt: _notKept, ...stored } = body;
     // The event time is stamped at queueing (P2-5): a report flushed much
@@ -2449,13 +2449,21 @@ function enqueuePendingSessionEvent(projectRoot, body, now = Date.now(), transcr
     // survives the delay. (Direct sends stamp it in sendSessionEvent.)
     if (!stored.occurred_at)
         stored.occurred_at = new Date(now).toISOString();
-    const entry = { id: randomUUID(), at: now, body: stored };
+    // Reports are kept in the order things happened, not the order their
+    // requests failed: a report queued again goes back to its own place.
+    const happened = Date.parse(stored.occurred_at);
+    const at = Number.isNaN(happened) ? now : happened;
+    const entry = { id: randomUUID(), at, body: stored };
     if (transcriptPath)
         entry.transcript_path = transcriptPath;
     if (auth)
         entry.auth = auth;
     const saved = mutateSessionFileLocked(projectRoot, sessionStatePath(projectRoot), (current) => {
-        const state = current ?? {};
+        // A Claude /clear end and the record its successor pairs with are one
+        // write, so neither is on disk without the other.
+        const state = ending
+            ? withLifecycleEntry(current, 'ending_sessions', ending.key, ending.entry)
+            : (current ?? {});
         return {
             ...state,
             pending_events: livePendingEvents([
@@ -2668,8 +2676,13 @@ export class NeuroStrataMCPClient {
      * the cap rather than evicting them. When an earlier report
      * finds the daemon still away, this one stays queued without a second
      * request, so a hook waits for one timeout at most.
+     *
+     * `queuedId` names this report when `queueEnd` saved it already;
+     * `ending` is a Claude `/clear` end's pairing record, saved in the same
+     * write as the report (or alone when that write failed).
      */
-    async sendSessionEvent(rawBody, projectRoot, transcriptPath) {
+    async sendSessionEvent(rawBody, projectRoot, transcriptPath, options = {}) {
+        const { queuedId, ending } = options;
         // Every report carries its event time, direct or queued: the daemon
         // tells a replay (stamped when the event happened) from a later real
         // end (stamped after a revival) by it, and the grace runs from it.
@@ -2685,32 +2698,44 @@ export class NeuroStrataMCPClient {
         // this one report is persisted over the cap instead of evicting a
         // live report the active token cannot send. It is still saved before
         // posting, so a killed runner loses nothing.
-        let entry = null;
-        const pendingAtCap = readPendingSessionEvents(projectRoot, now).length >=
-            SESSION_EVENT_PENDING_MAX;
-        if (pendingAtCap) {
-            if (!(await this.flushSessionEvents(projectRoot))) {
-                const queued = enqueuePendingSessionEvent(projectRoot, body, now, transcriptPath, auth, SESSION_EVENT_PENDING_MAX, !this.token);
-                if (queued)
-                    this.pendingRoot = projectRoot;
-                return { ok: false, status: 0 };
-            }
-        }
-        const stillAtCap = pendingAtCap &&
-            readPendingSessionEvents(projectRoot, now).length >=
+        // A pairing record whose write with the report failed is tried alone.
+        const keepEnding = (saved) => {
+            if (!saved && ending)
+                writeLifecycleEntry(projectRoot, 'ending_sessions', ending.key, ending.entry);
+        };
+        let entryId = queuedId;
+        if (queuedId)
+            this.awaitingTurn.delete(queuedId);
+        else {
+            const pendingAtCap = readPendingSessionEvents(projectRoot, now).length >=
                 SESSION_EVENT_PENDING_MAX;
-        // Persist before posting: a runner killed mid-request must not lose
-        // the report (issue #767 / neurostrata-a6q2).
-        entry = enqueuePendingSessionEvent(projectRoot, body, now, transcriptPath, auth, stillAtCap ? SESSION_EVENT_PENDING_MAX + 1 : SESSION_EVENT_PENDING_MAX, !this.token);
-        if (!(await this.flushSessionEvents(projectRoot, entry?.id))) {
-            if (entry)
+            if (pendingAtCap) {
+                if (!(await this.flushSessionEvents(projectRoot))) {
+                    const queued = enqueuePendingSessionEvent(projectRoot, body, now, transcriptPath, auth, SESSION_EVENT_PENDING_MAX, !this.token, ending);
+                    keepEnding(queued);
+                    if (queued)
+                        this.pendingRoot = projectRoot;
+                    return { ok: false, status: 0 };
+                }
+            }
+            const stillAtCap = pendingAtCap &&
+                readPendingSessionEvents(projectRoot, now).length >=
+                    SESSION_EVENT_PENDING_MAX;
+            // Persist before posting: a runner killed mid-request must not lose
+            // the report (issue #767 / neurostrata-a6q2).
+            const entry = enqueuePendingSessionEvent(projectRoot, body, now, transcriptPath, auth, stillAtCap ? SESSION_EVENT_PENDING_MAX + 1 : SESSION_EVENT_PENDING_MAX, !this.token, ending);
+            keepEnding(entry);
+            entryId = entry?.id;
+        }
+        if (!(await this.flushSessionEvents(projectRoot, entryId))) {
+            if (entryId)
                 this.pendingRoot = projectRoot;
             return { ok: false, status: 0 };
         }
         const result = await this.postSessionEvent(body);
-        if (entry) {
+        if (entryId) {
             if (result.ok || !sessionEventRetriable(result.status)) {
-                dropPendingSessionEvent(projectRoot, entry.id, Date.now(), (e) => sessionEventOwned(e, auth, !this.token));
+                dropPendingSessionEvent(projectRoot, entryId, Date.now(), (e) => sessionEventOwned(e, auth, !this.token));
             }
             else {
                 this.pendingRoot = projectRoot;
@@ -2723,6 +2748,22 @@ export class NeuroStrataMCPClient {
         }
         return result;
     }
+    /** Ends saved by `queueEnd` whose own `sendSessionEvent` has not begun. */
+    awaitingTurn = new Set();
+    /**
+     * Saves an `end` before its turn to be sent comes: the host may quit while
+     * earlier reports are still going out. It pushes out no older report.
+     * Until its own `sendSessionEvent` (pass the returned id as `queuedId`),
+     * this client's flushes leave it where it is, so it does not overtake a
+     * report that still waits for its turn. Undefined when not saved.
+     */
+    queueEnd(body, projectRoot, transcriptPath) {
+        const entry = enqueuePendingSessionEvent(projectRoot, body, Date.now(), transcriptPath, sessionEventAuthBinding(this.endpoint, this.token), Number.POSITIVE_INFINITY, !this.token);
+        if (!entry)
+            return undefined;
+        this.awaitingTurn.add(entry.id);
+        return entry.id;
+    }
     /**
      * Sends the reports pending for `projectRoot`, oldest first, removing each
      * from the file once the daemon answers it. Returns false when the daemon
@@ -2730,9 +2771,8 @@ export class NeuroStrataMCPClient {
      * same report: the daemon applies a replay as a no-op (an end finds the
      * claim already ended, a start finds it already moved).
      *
-     * `excludeId` skips one entry that the caller is already sending, so the
-     * same report is not posted twice in one call while still letting earlier
-     * pending reports go first.
+     * `excludeId` names the entry the caller is sending itself: only the
+     * reports ahead of it go out, so none dated after it overtakes it.
      */
     async flushSessionEvents(projectRoot, excludeId) {
         const now = Date.now();
@@ -2745,7 +2785,12 @@ export class NeuroStrataMCPClient {
         // tokened client. Legacy no-auth entries are accepted only for no-token
         // clients (cannot bypass a real token binding).
         for (const e of pending) {
-            if (excludeId && e.id === excludeId)
+            if (e.id === excludeId) {
+                if (e !== pending.at(-1))
+                    this.pendingRoot = projectRoot;
+                break;
+            }
+            if (this.awaitingTurn.has(e.id))
                 continue;
             if (!sessionEventOwned(e, binding, !this.token))
                 continue;
@@ -2754,7 +2799,9 @@ export class NeuroStrataMCPClient {
                 this.pendingRoot = projectRoot;
                 return false;
             }
-            dropPendingSessionEvent(projectRoot, e.id, now, owned);
+            // The clock now, not from before the request: a report saved meanwhile
+            // must not read as one from the future and be dropped.
+            dropPendingSessionEvent(projectRoot, e.id, Date.now(), owned);
             rememberStartHandoffs(e.body, result);
         }
         return true;
@@ -9935,7 +9982,10 @@ export async function initialize(ctx) {
     if (ctx?.hooks?.onTurnEnd && typeof ctx.hooks.onTurnEnd === 'function') {
         await ctx.hooks.onTurnEnd(onTurnEnd);
     }
-    await negotiateCapabilities();
+    // A SessionEnd runner passes false: its hook may be stopped at any moment,
+    // so nothing is asked of the daemon before the end is saved.
+    if (ctx?.capabilityCheck !== false)
+        await negotiateCapabilities();
     console.error('[NeuroStrata] plugin initialized', {
         namespace: config.namespace,
         endpoint: config.endpoint,
@@ -10416,21 +10466,28 @@ function readLifecycleState(root) {
     return state;
 }
 function writeLifecycleEntry(root, map, key, entry) {
+    mutateSessionFileLocked(root, sessionStatePath(root), (current) => withLifecycleEntry(current, map, key, entry));
+}
+function withLifecycleEntry(current, map, key, entry) {
+    return { ...current, [map]: { ...asRecord(current?.[map]), [key]: entry } };
+}
+/** Removes the pairing of `sessionId`, not one a later `/clear` in the same
+ *  process wrote in its place meanwhile. */
+function clearLifecycleEntry(root, map, key, sessionId) {
     mutateSessionFileLocked(root, sessionStatePath(root), (current) => {
-        const state = current ?? {};
-        const entries = { ...asRecord(state[map]) };
-        if (entry === null)
-            delete entries[key];
-        else
-            entries[key] = entry;
-        return { ...state, [map]: entries };
+        const entries = { ...asRecord(current?.[map]) };
+        if (asRecord(entries[key]).session_id !== sessionId)
+            return undefined;
+        delete entries[key];
+        return { ...current, [map]: entries };
     });
 }
 /**
  * SessionEnd (`end`) and PreCompact (`compact`): asks the daemon to write the
  * handoff note on the session's tasks, and on `end` to end its claims. A
- * Claude `/clear` end first records itself under its Claude process, so the
- * start that follows can take its claims over. Never throws.
+ * Claude `/clear` end also records itself under its Claude process, in the
+ * same write as its report, so the start that follows can take its claims
+ * over. Never throws.
  */
 export async function writeSessionHandoff(event, env = process.env) {
     try {
@@ -10443,17 +10500,17 @@ export async function writeSessionHandoff(event, env = process.env) {
         if (!body)
             return undefined;
         const claudePid = pidKey(env.CLAUDE_PID);
-        if (kind === 'end' && body.reason === 'clear' && claudePid)
-            writeLifecycleEntry(root, 'ending_sessions', claudePid, {
-                session_id: body.session_id,
-                folder: root,
-                at: Date.now()
-            });
+        const ending = kind === 'end' && body.reason === 'clear' && claudePid
+            ? {
+                key: claudePid,
+                entry: { session_id: body.session_id, folder: root, at: Date.now() }
+            }
+            : undefined;
         const transcript = asString(event.transcript_path ?? event.transcriptPath);
         const excerpt = lastAssistantExcerpt(transcript);
         if (excerpt)
             body.excerpt = excerpt;
-        return await mcpClient.sendSessionEvent(body, root, transcript);
+        return await mcpClient.sendSessionEvent(body, root, transcript, { ending });
     }
     catch {
         return undefined;
@@ -10489,7 +10546,7 @@ export async function reportSessionStart(event, env = process.env) {
         // The Claude pairing is kept until the daemon took the start, so a retry
         // still finds it.
         if (replaced && result.ok && replaced.map === 'ending_sessions')
-            writeLifecycleEntry(root, replaced.map, replaced.key, null);
+            clearLifecycleEntry(root, replaced.map, replaced.key, replaced.sessionId);
         return result;
     }
     catch {
@@ -10603,15 +10660,21 @@ export async function watchOpenCodeSessions(stream, folder) {
     // session.created must be mapped before its first task call, also while
     // the daemon is slow to take an earlier report.
     let sending = Promise.resolve();
+    let happened = 0;
     try {
         for await (const event of events) {
             const body = openCodeSessionReport(event, folder, notOurs);
             const client = mcpClient;
             if (!body || !client)
                 continue;
+            // Two events may arrive in one millisecond; the queue keeps their order.
+            happened = Math.max(Date.now(), happened + 1);
+            body.occurred_at = new Date(happened).toISOString();
+            // Its turn to be sent may come after OpenCode has quit.
+            const queuedId = body.kind === 'end' ? client.queueEnd(body, folder) : undefined;
             sending = sending
                 .then(async () => {
-                const result = await client.sendSessionEvent(body, folder);
+                const result = await client.sendSessionEvent(body, folder, undefined, { queuedId });
                 // After a compaction or an end the handoffs are history.
                 if (body.kind !== 'start')
                     startHandoffsToShow.delete(body.session_id);
