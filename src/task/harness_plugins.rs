@@ -742,6 +742,10 @@ fn widen_legacy_session_scope(
     }
 }
 
+/// A hook timeout in seconds and the commands it applies to: those the
+/// predicate accepts as the installer's exact one.
+type HookTimeout<'a> = (u64, &'a dyn Fn(&str) -> bool);
+
 /// Adds an entry running `cmd` (with `matcher`, when given) to Claude's
 /// `event` hooks unless an entry whose matcher passes `matcher_counts`
 /// already runs the installer's runner. A user's own entries stay; an event
@@ -761,7 +765,7 @@ fn ensure_claude_hook(
     matcher_counts: impl Fn(Option<&str>) -> bool,
     cmd: &str,
     runs: &impl Fn(&str) -> bool,
-    timeout: Option<(u64, &dyn Fn(&str) -> bool)>,
+    timeout: Option<HookTimeout<'_>>,
 ) {
     let Some(entries) = hooks
         .entry(event)
