@@ -1000,8 +1000,6 @@ fn archive(claim: &mut Claim, ended: Ended) {
 }
 
 /// Moves the claim to `to`, recording the previous holder as handed over.
-// Called once the hand-over tool lands; tested here so its record is fixed.
-#[allow(dead_code)]
 pub fn hand_over(claim: &mut Claim, to: Holder, at: &str, note: String) {
     let ended = Ended {
         reason: EndReason::HandedOver,
@@ -2481,13 +2479,13 @@ mod tests {
             "src/task/mod.rs",
             "holder.agent_id",
             2,
-            "claim_into takes back only for a caller with no agent, and a session's own claim drops the agent",
+            "claim_into takes back only for a caller with no agent, and a claim revived by another agent archives the ended one",
         ),
         (
             "src/task/mod.rs",
             "held.holder.agent_id",
             1,
-            "a session's own claim on its subagent's live claim clears the agent",
+            "a claim revived by another agent than the one whose claim ended goes to the history",
         ),
         (
             "src/task/mod.rs",

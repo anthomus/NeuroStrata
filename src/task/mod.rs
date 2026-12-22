@@ -8955,9 +8955,12 @@ pub(crate) async fn claim_into(
                 held.claimed_at = Some(at.clone());
                 held.legacy = false;
             }
-            claim::revive(&mut held, &at);
-            if holder.agent_id.is_none() {
-                held.holder.agent_id = None;
+            if revive && held.holder.agent_id != holder.agent_id {
+                // The ended claim was another agent's (the session's subagent,
+                // or the session itself): it goes to the history as it ended.
+                claim::replace_holder(&mut held, holder, &at, claim::EndReason::SessionEnded);
+            } else {
+                claim::revive(&mut held, &at);
             }
             held.branch = branch;
             held.worktree = worktree;
@@ -28732,6 +28735,31 @@ exit 0
         assert!(secs_ago(&task["claim"]["seen_at"]) < 60, "{task}");
         assert_eq!(task["claim"]["history"], json!([]), "{task}");
         assert_eq!(task["session_id"], "ses_a", "{task}");
+    }
+
+    #[tokio::test]
+    async fn a_session_reviving_its_subagents_ended_claim_keeps_the_subagent_in_history() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim_with(&store, &id, "ses_a", json!({ "agent_id": "sub-1" })).await;
+        edit_task(&store, &id, |t| {
+            t["claim"]["ended"] = json!({
+                "reason": "session_ended",
+                "at": stamp_secs_ago(300),
+                "by": { "session_id": "ses_a" }
+            });
+            t.as_object_mut().unwrap().remove("session_id");
+        })
+        .await;
+
+        let reply = claim_as(&store, &id, "ses_a").await;
+        let task = stored_task(&store, &id).await;
+        assert!(task["claim"]["ended"].is_null(), "{reply} {task}");
+        assert!(task["claim"]["holder"]["agent_id"].is_null(), "{task}");
+        let history = task["claim"]["history"].as_array().expect("history");
+        assert_eq!(history.len(), 1, "{task}");
+        assert_eq!(history[0]["holder"]["agent_id"], "sub-1", "{task}");
+        assert_eq!(history[0]["ended"]["reason"], "session_ended", "{task}");
     }
 
     /// Blocking ends the holder's claim exactly as moving the task back to
