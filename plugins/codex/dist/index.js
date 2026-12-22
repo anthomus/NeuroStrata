@@ -8230,20 +8230,14 @@ async function collectSubagentExtraContext(prompt, namespace, injection, deadlin
  * target prompt. Idempotent.
  */
 export async function enrichAndInjectSubagentPrompt(target, namespace, taskId, sessionId, agentId) {
-    if (typeof target.prompt !== 'string' ||
-        target.prompt.includes(SUBAGENT_CONTEXT_MARKER)) {
+    // The launch guard itself: only a task the caller's session holds,
+    // preferring `taskId`; without a session id, none. True when the prompt
+    // changed.
+    const before = target.prompt;
+    if (typeof before !== 'string')
         return false;
-    }
-    // The launch lookup: only a task the caller's session holds, preferring
-    // `taskId`; without a session id, none.
-    const deadline = Date.now() + config.subagentLookupTimeoutMs;
-    const launch = await resolveSubagentPromptInjection(namespace, taskId ?? null, sessionId, agentId, deadline);
-    const headerOptions = {
-        agentId: resolveSubagentAgentId(target),
-        codeMode: detectCodeMode(pluginCtx, config),
-        taskLookupFailed: launch.failed
-    };
-    return injectSubagentPrompt(target, namespace, launch.taskId, await collectSubagentExtraContext(target.prompt, namespace, launch.injection, deadline), headerOptions);
+    await guardSubagentPromptInjection([target], namespace, taskId, sessionId, agentId);
+    return target.prompt !== before;
 }
 const DAEMON_BUSY_RETRY_MS = 300;
 /** A task listing, asked again while the daemon says its database is busy. */
@@ -8394,13 +8388,8 @@ options = {}
         // A hook that runs twice on one launch replaces the header it added the
         // first time, so the prompt keeps one header.
         const added = launchHeaders.get(target);
-        // A failed lookup never replaces the header an earlier one gave, and
-        // neither does one that brings the same block: the earlier header may
-        // hold file memories this run could not load.
-        if (added &&
-            prompt.startsWith(added) &&
-            (launch.failed ||
-                (launch.injection !== null && added.includes(launch.injection))))
+        // A failed lookup never replaces the header an earlier one gave.
+        if (added && launch.failed && prompt.startsWith(added))
             continue;
         const body = added && prompt.startsWith(added) ? prompt.slice(added.length) : prompt;
         // A marker alone proves nothing (stale, carried over, or spoofed): a
@@ -8419,6 +8408,14 @@ options = {}
             taskLookupFailed: launch.failed
         });
         if (body.startsWith(header))
+            continue;
+        // Of two headers with the same block, the one with more file memories
+        // stays: either run's file lookups may have failed.
+        if (body !== prompt &&
+            added &&
+            launch.injection &&
+            added.includes(launch.injection) &&
+            added.length >= header.length)
             continue;
         target.prompt = header + body;
         launchHeaders.set(target, header);
@@ -8559,7 +8556,14 @@ export function updateLaunchTask(session, agent, next) {
 }
 export function launchTaskOf(session, agent) {
     const key = launchKey(session, agent);
-    return key ? (launchTasks.get(key) ?? null) : null;
+    if (!key)
+        return null;
+    // A subagent with no claim of its own inherits its session's.
+    const own = launchTasks.get(key);
+    if (own)
+        return own;
+    const root = key.slice(0, key.indexOf('\u0000'));
+    return launchTasks.get(`${root}\u0000`) ?? null;
 }
 export let mutationsSinceNote = 0;
 /**
@@ -9721,6 +9725,20 @@ const executeBeforeHandler = async (input) => {
     const altArgs = asRecord(input?.args);
     addSessionWorktree(toolName, args, effectiveProjectRoot(config));
     const hostSessionId = asString(input?.sessionID) ?? asString(input?.session_id);
+    // A stamped call names the caller as the daemon reads it, so a child the
+    // event stream missed is asked about first: its claim must not be a root's.
+    if (hostSessionId &&
+        SESSION_STAMPED_TOOLS.includes(toolName) &&
+        sessionParentLookupNeeded(hostSessionId, effectiveProjectRoot(config))) {
+        let timer;
+        await Promise.race([
+            resolveSessionParent(hostSessionId, effectiveProjectRoot(config)),
+            new Promise((done) => {
+                timer = setTimeout(done, config.subagentLookupTimeoutMs);
+            })
+        ]);
+        clearTimeout(timer);
+    }
     for (const target of new Set([args, altArgs]))
         stampHarnessSessionId(toolName, target, hostSessionId);
     // Bug 3: OpenCode V2 Code Mode execution inspection.

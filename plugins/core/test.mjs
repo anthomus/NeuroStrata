@@ -2399,7 +2399,7 @@ describe("a subagent launch gets only the launching session's own task", () => {
           }
         }
       })
-      await before?.(counters)
+      await before?.(counters, beforeExec)
       counters.taskListArgs.length = 0
       const input = event.tool_input ?? { prompt: 'do the work' }
       if (viaOpenCode) {
@@ -2914,20 +2914,16 @@ describe("a subagent launch gets only the launching session's own task", () => {
   })
 
   it("the exported enrichment never injects another session's task named by id", async () => {
-    let target
+    const bare = { prompt: 'do the work' }
+    const scoped = { prompt: 'do the work' }
     await launch(listing([row('task-b', 'other')]), {
       before: async () => {
-        target = { prompt: 'do the work' }
-        await enrichAndInjectSubagentPrompt(target, 'ns', 'task-b')
-        await enrichAndInjectSubagentPrompt(
-          (target = { prompt: 'do the work' }),
-          'ns',
-          'task-b',
-          'mine'
-        )
+        await enrichAndInjectSubagentPrompt(bare, 'ns', 'task-b')
+        await enrichAndInjectSubagentPrompt(scoped, 'ns', 'task-b', 'mine')
       }
     })
-    assert.ok(!target.prompt.includes('### Block of task-b'), target.prompt)
+    for (const target of [bare, scoped])
+      assert.ok(!target.prompt.includes('task-b'), target.prompt)
   })
 
   it('an OpenCode child launch gets the task the child claimed last, not its parent', async () => {
@@ -2987,6 +2983,74 @@ describe("a subagent launch gets only the launching session's own task", () => {
       }
     )
     assert.ok(prompt.includes('### Block of task-y'), prompt)
+  })
+
+  it('a subagent with no claim of its own gets the task its session claimed last', async () => {
+    const claim = (id, agent_id) =>
+      handleHookEvent({
+        hook_event_name: 'PreToolUse',
+        tool_name: 'neurostrata_task_claim',
+        tool_input: { id, namespace: 'ns' },
+        session_id: 'mine',
+        ...(agent_id ? { agent_id } : {})
+      })
+    const { prompt } = await launch(
+      listing([
+        row('task-x', 'mine'),
+        row('task-y', 'mine'),
+        { ...row('task-z', 'mine'), agent_id: 'sub-1' }
+      ]),
+      {
+        event: { session_id: 'mine', agent_id: 'sub-2' },
+        before: async () => {
+          await claim('task-x')
+          await claim('task-y')
+          await claim('task-z', 'sub-1')
+        }
+      }
+    )
+    assert.ok(prompt.includes('### Block of task-y'), prompt)
+  })
+
+  it("an OpenCode child's first claim, before its parent is known, is its own", async () => {
+    const childRow = (id) => ({ ...row(id, 'mine'), agent_id: 'sub-1' })
+    const { prompt } = await launch(
+      listing([childRow('task-a'), childRow('task-b')]),
+      {
+        event: { sessionID: 'sub-1' },
+        viaOpenCode: true,
+        session: {
+          get: async ({ sessionID }) =>
+            sessionID === 'sub-1'
+              ? { id: sessionID, parentID: 'mine' }
+              : { id: sessionID }
+        },
+        before: async (_counters, beforeExec) => {
+          const claim = (id) =>
+            beforeExec({
+              tool: 'neurostrata_task_claim',
+              sessionID: 'sub-1',
+              input: { id, namespace: 'ns' }
+            })
+          await claim('task-b')
+        }
+      }
+    )
+    assert.ok(prompt.includes('### Block of task-b'), prompt)
+  })
+
+  it('the exported enrichment replaces an old header from another task', async () => {
+    let target
+    await launch(listing([row('task-mine', 'mine')]), {
+      before: async () => {
+        target = {
+          prompt:
+            '### NeuroStrata Task & Graph Context (AUTO-INJECTED BY NEUROSTRATA PLUGIN)\n### Block of task-old\n\ndo the work'
+        }
+        await enrichAndInjectSubagentPrompt(target, 'ns', null, 'mine')
+      }
+    })
+    assert.ok(target.prompt.includes('### Block of task-mine'), target.prompt)
   })
 
   it('a prompt that already has the block loses a failed header on recovery', async () => {
