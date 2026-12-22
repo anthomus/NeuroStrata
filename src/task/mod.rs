@@ -7853,14 +7853,17 @@ pub async fn record_tool_receipt(
                         let sample: resolve::OnRefresh<'_> = &|obj: &mut Map<String, Value>| {
                             stamp_graph_queries(obj, "neurostrata_memories_for_file", &hints)
                         };
+                        let renewal = resolve::Renewal {
+                            task_id: &row.id,
+                            caller_session: session_id,
+                            now,
+                            folder: worktree,
+                            call: claim::ReviveCall::Write,
+                        };
                         resolve::renew_seen_at_with(
                             store,
                             &ns,
-                            &row.id,
-                            session_id,
-                            now,
-                            worktree,
-                            claim::ReviveCall::Write,
+                            renewal,
                             lookup_ran.then_some(sample),
                         )
                         .await;

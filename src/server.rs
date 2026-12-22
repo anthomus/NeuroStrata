@@ -1498,7 +1498,7 @@ async fn _with_watch_inner(call: McpCall) -> Value {
                                 "deny_egress": { "type": "boolean", "description": "When true, restrict planning to local-only context (no external egress)." },
                                 "format": { "type": "string", "enum": ["json", "text"], "description": "Output format." },
                                 "trigger": { "type": "string", "description": "\"file_touch\": the governing memories of the files one tool call touches, for a harness plugin. Each of files is looked up as neurostrata_memories_for_file looks up a path (limit 5, no AST neighborhood); the memories are dealt across the files in turns, whole within max_bytes (default 6,500 characters) or as pointers. The reply's files holds one memories_for_file-shaped entry per file (path, resolved_path, memories each with delivery_key, not_shown, error when its lookup failed) and context_epoch for a session-scoped call. Only trigger, namespace, files, max_bytes, project_root, session_id, agent_id, known_epoch, request_id, forget_request, pending, settled, and stateless are read." },
-                                "session_id": { "type": "string", "description": "file_touch only: the caller's session. The daemon leaves out what it sent the session whole this epoch, naming the ids in already_delivered, and remembers what it sends whole now. The reply names the epoch in context_epoch. Without it the call is stateless." },
+                                "session_id": { "type": "string", "description": "file_touch only: the caller's session. The daemon leaves out what it sent the session whole this epoch, naming the ids in already_delivered, and remembers what it sends whole now. The reply names the epoch in context_epoch. It also renews the caller's claim and lets the lookup count on the caller's task (stateless: true keeps that and turns off only the delivery record). Without it the call is stateless, no claim is renewed and nothing is counted." },
                                 "agent_id": { "type": "string", "description": "file_touch only: a subagent's id; a subagent has its own context, so its own delivered set." },
                                 "known_epoch": { "type": "integer", "description": "file_touch only: the context_epoch the caller last saw for this session. When it differs from the daemon's current epoch (a clear or compaction from another process), nothing is suppressed for this reply so a stale view cannot hide memories; the reply's context_epoch re-derives the caller's value." },
                                 "pending": { "type": "boolean", "description": "file_touch only: the guard may still deny this call (a mutating tool). What it sends keeps no other call from sending the same memories until it is settled, or for 60 seconds. Requires request_id; inert with stateless." },
@@ -22489,6 +22489,22 @@ mod tests {
                 .contains(&serde_json::json!("session_id")),
             "session_id stays optional: {schema}"
         );
+        let tools = response["result"]["tools"].as_array().unwrap();
+        for name in ["neurostrata_memories_for_file", "neurostrata_context_plan"] {
+            let tool = tools.iter().find(|t| t["name"] == name).unwrap();
+            let text = tool["inputSchema"]["properties"]["session_id"]["description"]
+                .as_str()
+                .unwrap_or_default();
+            assert!(
+                text.contains("renews the caller's claim")
+                    || text.contains("Renews the caller's claim"),
+                "{name}: {text}"
+            );
+            assert!(
+                text.contains("lets the lookup count on the caller's task"),
+                "{name}: {text}"
+            );
+        }
     }
 
     /// A file touch of several files counts once and records each path it
@@ -22514,6 +22530,64 @@ mod tests {
             ]),
             "{reply}"
         );
+    }
+
+    /// A file touch with one good file and one outside the project counts
+    /// once, from the good file only: the failed file is neither in
+    /// `recent_queries` nor in the ledger.
+    #[tokio::test]
+    async fn a_mixed_file_touch_counts_only_its_good_file() {
+        let ns = "ProbeMixedTouch";
+        let (store, tmp) = store_with_task(ns, task_claimed_by("ses-a")).await;
+        let other = tempfile::tempdir().unwrap();
+        let outside = other.path().join("src").join("lib.rs");
+        let outside = outside.to_string_lossy().to_string();
+        let name = "neurostrata_context_plan";
+        let reply = dispatch_tool(
+            &store,
+            name,
+            lookup_arguments(ns, name, &["src/lib.rs", &outside], tmp.path()),
+        )
+        .await;
+        let task = active_task(&store, ns).await;
+        assert_eq!(task["graph_queries_count"], serde_json::json!(1), "{reply}");
+        assert_eq!(
+            task["recent_queries"],
+            serde_json::json!(["neurostrata_memories_for_file:src/lib.rs"]),
+            "{reply}"
+        );
+        let ledger = tmp.path().join(".NeuroStrata/session_queries.json");
+        let doc: Value =
+            serde_json::from_str(&std::fs::read_to_string(&ledger).expect("ledger written"))
+                .expect("valid ledger JSON");
+        let queries: Vec<&str> = doc["queries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|q| q["query"].as_str())
+            .collect();
+        assert_eq!(queries, vec!["src/lib.rs"], "{doc}");
+    }
+
+    /// A file touch whose files all fail leaves a due claim's task row as it
+    /// was: no renewal, no count.
+    #[tokio::test]
+    async fn an_all_failed_file_touch_leaves_the_task_row_unchanged() {
+        let ns = "ProbeAllFailedTouch";
+        let (store, tmp) = store_with_task(ns, task_claimed_by("ses-a")).await;
+        let before = active_task(&store, ns).await;
+        let other = tempfile::tempdir().unwrap();
+        let a = other.path().join("src").join("lib.rs");
+        let b = other.path().join("src").join("main.rs");
+        let (a, b) = (a.to_string_lossy(), b.to_string_lossy());
+        let name = "neurostrata_context_plan";
+        let reply = dispatch_tool(
+            &store,
+            name,
+            lookup_arguments(ns, name, &[a.as_ref(), b.as_ref()], tmp.path()),
+        )
+        .await;
+        assert_eq!(active_task(&store, ns).await, before, "{reply}");
     }
 
     /// A file touch writes a ledger row per looked-up file; the task's count

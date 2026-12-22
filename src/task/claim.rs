@@ -693,7 +693,9 @@ pub fn seen_at_due(claim: &Claim, now: i64) -> bool {
         .and_then(|t| age_of_timestamp(t, now))
         // A future stamp (negative age — clock rollback or a corrupt
         // clock) is due at once so the holder's next call **repairs** it:
-        // `renew_seen_at` rewrites the stored stamp to the daemon's `now`.
+        // `renew_seen_at` rewrites the stored stamp to the daemon's `now`
+        // (a stamp less than one window ahead is instead another call's
+        // newer renewal, and `renew_seen_at` leaves it in place).
         // Leaving it in place would strand the claim, because [`state`]
         // clamps a negative age to zero and keeps reading Live until the
         // wall clock passes the stored stamp plus the stale window. This
