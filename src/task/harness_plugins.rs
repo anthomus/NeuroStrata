@@ -162,11 +162,16 @@ let failedEventName;
 let failedToolName;
 // A launch by its bare name or a prefixed spelling (`functions.Task`,
 // `openclaw_Task`, `mcp__harness__Task`), as the OpenClaw shim reads it.
+// Only the namespace is stripped; the rest must be a launch name whole, so
+// `mcp__jira__create_task` is not one.
 function isLaunch(name) {
   if (typeof mod.isSubagentTool !== "function" || typeof name !== "string" || !name) return false;
-  if (mod.isSubagentTool(name)) return true;
-  const parts = name.split(/[.:_]+/).filter(Boolean);
-  return parts.length > 1 && ["functions", "mcp", "openclaw", HARNESS].includes(parts[0]) && mod.isSubagentTool(parts[parts.length - 1]);
+  const bare = name.startsWith("mcp__")
+    ? name.slice(name.lastIndexOf("__") + 2)
+    : name.startsWith("functions.")
+      ? name.slice("functions.".length)
+      : [`openclaw_`, `${HARNESS}_`].reduce((n, p) => (n.startsWith(p) ? n.slice(p.length) : n), name);
+  return mod.isSubagentTool(name) || mod.isSubagentTool(bare);
 }
 
 async function main() {
@@ -6676,6 +6681,9 @@ export default {};
         if flags.contains(&"PREFIXED_LAUNCH") {
             input["tool_name"] = json!("functions.Task");
         }
+        if flags.contains(&"MCP_TASK_TOOL") {
+            input["tool_name"] = json!("mcp__jira__create_task");
+        }
         child
             .stdin
             .take()
@@ -6803,7 +6811,7 @@ export default {};
             "permissionDecisionReason": "Error: boom"
         }});
         type DenyCase<'a> = (Option<&'a str>, Option<&'a str>, &'a [&'a str], Value);
-        let denies: [DenyCase<'_>; 4] = [
+        let denies: [DenyCase<'_>; 5] = [
             (
                 None,
                 Some("preToolUse"),
@@ -6817,6 +6825,12 @@ export default {};
                 copilot_deny("Error: early"),
             ),
             (Some("PreToolUse"), None, &["THROW"], deny.clone()),
+            (
+                Some("PreToolUse"),
+                None,
+                &["THROW", "MCP_TASK_TOOL"],
+                deny.clone(),
+            ),
             (None, None, &["THROW"], deny),
         ];
         for (named, copilot, flags, expected) in denies {
