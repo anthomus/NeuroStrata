@@ -13891,8 +13891,8 @@ pub(crate) fn is_current_hook(content: &str, kind: HookKind) -> bool {
     hook_marker_sha(content).as_deref() == Some(kind.scaffold_sha256().as_str())
 }
 
-/// The scaffolded `pre-commit` hook: records the module-query ledger and
-/// stamps `graph_queried` on the active task before any commit lands.
+/// The scaffolded `pre-commit` hook: reads the session ledger and warns about
+/// staged files that have no recorded lookup.
 pub(crate) const SCAFFOLDED_PRE_COMMIT_HOOK: &str = r#"#!/bin/bash
 # NeuroStrata pre-commit hook — scaffolded by neurostrata-bootstrap.
 #

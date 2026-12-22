@@ -1024,8 +1024,8 @@ pub(crate) enum HooksCommands {
     },
 
     /// Write the pre-commit hook into the directory git runs hooks from
-    /// (core.hooksPath honored): stamps session_queries.json and task.graph_queried
-    /// when committing files in governed modules. Optional — only run on git repos.
+    /// (core.hooksPath honored): reads session_queries.json and warns about
+    /// staged files with no recorded lookup. Optional — only run on git repos.
     InstallPreCommit,
 }
 

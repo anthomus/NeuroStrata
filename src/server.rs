@@ -620,7 +620,7 @@ async fn _with_watch_inner(call: McpCall) -> Value {
                                 "namespace": { "type": "string", "description": "The exact project name (e.g., 'NeuroStrata')." },
                                 "path": { "type": "string", "description": "The file path (e.g. src/lib.rs), normalized the same way ingestion normalizes it." },
                                 "project_root": { "type": "string", "description": "Optional absolute path to the project root." },
-                                "session_id": { "type": "string", "description": "Optional caller session id. Renews the caller's claim and lets the lookup count on the caller's task; without it no claim is renewed and nothing is counted." },
+                                "session_id": { "type": "string", "description": "Optional caller session id. Renews the caller's claim (its session's own claim, when the call comes from that claim's folder) and lets the lookup count on that task; without it no claim is renewed and nothing is counted." },
                                 "symbol": { "type": "string", "description": "Optional code symbol (e.g. startSync()) to look up governance for." },
                                 "include_ancestors": { "type": "boolean", "description": "Include memories governing ancestor directories. Default true." },
                                 "memory_types": { "type": "array", "items": { "type": "string" }, "description": "Memory types to return. Default [\"rule\",\"fact\",\"procedure\"]." },
@@ -1498,7 +1498,7 @@ async fn _with_watch_inner(call: McpCall) -> Value {
                                 "deny_egress": { "type": "boolean", "description": "When true, restrict planning to local-only context (no external egress)." },
                                 "format": { "type": "string", "enum": ["json", "text"], "description": "Output format." },
                                 "trigger": { "type": "string", "description": "\"file_touch\": the governing memories of the files one tool call touches, for a harness plugin. Each of files is looked up as neurostrata_memories_for_file looks up a path (limit 5, no AST neighborhood); the memories are dealt across the files in turns, whole within max_bytes (default 6,500 characters) or as pointers. The reply's files holds one memories_for_file-shaped entry per file (path, resolved_path, memories each with delivery_key, not_shown, error when its lookup failed) and context_epoch for a session-scoped call. Only trigger, namespace, files, max_bytes, project_root, session_id, agent_id, known_epoch, request_id, forget_request, pending, settled, and stateless are read." },
-                                "session_id": { "type": "string", "description": "file_touch only: the caller's session. The daemon leaves out what it sent the session whole this epoch, naming the ids in already_delivered, and remembers what it sends whole now. The reply names the epoch in context_epoch. It also renews the caller's claim and lets the lookup count on the caller's task (stateless: true keeps that and turns off only the delivery record). Without it the call is stateless, no claim is renewed and nothing is counted." },
+                                "session_id": { "type": "string", "description": "file_touch only: the caller's session. The daemon leaves out what it sent the session whole this epoch, naming the ids in already_delivered, and remembers what it sends whole now. The reply names the epoch in context_epoch. It also renews the caller's claim (its session's own claim, when the call comes from that claim's folder) and lets the lookup count on that task (stateless: true keeps that and turns off only the delivery record). Without it the call is stateless, no claim is renewed and nothing is counted." },
                                 "agent_id": { "type": "string", "description": "file_touch only: a subagent's id; a subagent has its own context, so its own delivered set." },
                                 "known_epoch": { "type": "integer", "description": "file_touch only: the context_epoch the caller last saw for this session. When it differs from the daemon's current epoch (a clear or compaction from another process), nothing is suppressed for this reply so a stale view cannot hide memories; the reply's context_epoch re-derives the caller's value." },
                                 "pending": { "type": "boolean", "description": "file_touch only: the guard may still deny this call (a mutating tool). What it sends keeps no other call from sending the same memories until it is settled, or for 60 seconds. Requires request_id; inert with stateless." },
@@ -22386,6 +22386,20 @@ mod tests {
             assert_eq!(task["graph_queries_count"], Value::Null, "{name}: {reply}");
             assert_eq!(task["claim"]["seen_at"], before, "{name}: {reply}");
         }
+
+        // The plugins send `stateless: true` with `session_id` when unsure of
+        // the recall epoch: that turns off only the delivery record, so the
+        // touch still renews a due claim and counts.
+        let ns = "ProbeRouteStateless";
+        let name = "neurostrata_context_plan";
+        let (tmp, store) = store_with_task(ns, task_claimed_by("ses-a")).await;
+        let before = active_task(&store, ns).await["claim"]["seen_at"].clone();
+        let mut args = lookup_arguments(ns, name, &["src/lib.rs"], tmp.path());
+        args["stateless"] = serde_json::json!(true);
+        let reply = dispatch_tool(&store, name, args).await;
+        let task = active_task(&store, ns).await;
+        assert_eq!(task["graph_queries_count"], serde_json::json!(1), "{reply}");
+        assert_ne!(task["claim"]["seen_at"], before, "{reply}");
     }
 
     /// The sample records the tool's `path`, not another argument that the
@@ -22533,7 +22547,7 @@ mod tests {
                 "{name}: {text}"
             );
             assert!(
-                text.contains("lets the lookup count on the caller's task"),
+                text.contains("lets the lookup count on that task"),
                 "{name}: {text}"
             );
         }
