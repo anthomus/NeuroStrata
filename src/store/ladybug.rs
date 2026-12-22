@@ -48489,7 +48489,6 @@ eurostrata\src\daemon.rs",
         body(&conn);
         drop(conn);
         drop(raw);
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     fn attestation_node_ddl(width: usize) -> String {
@@ -61040,8 +61039,6 @@ mod wal_preservation {
             2,
             "one artifact per side, no duplicates"
         );
-
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// `#212`: the refusal restore must never write through a symlink planted
@@ -61096,7 +61093,6 @@ mod wal_preservation {
                 .is_symlink(),
             "the planted link is left in place for the operator"
         );
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// `#212`: the refusal restore recreates its target `0600`. The mode on
@@ -61123,7 +61119,6 @@ mod wal_preservation {
             0o600,
             "the restored WAL is 0600 even when the target already existed (#212)"
         );
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -61178,8 +61173,6 @@ mod wal_preservation {
             "{}",
             foreign.message
         );
-
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -61257,7 +61250,6 @@ mod wal_preservation {
             Some(value) => std::env::set_var("NEUROSTRATA_SNAPSHOT_RETENTION_COUNT", value),
             None => std::env::remove_var("NEUROSTRATA_SNAPSHOT_RETENTION_COUNT"),
         }
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// `#207` P2: when the active copy succeeds and the frozen copy fails, the
@@ -61325,8 +61317,6 @@ mod wal_preservation {
                 .any(|p| p.to_string_lossy().contains(".corrupted.")),
             "nothing was quarantined"
         );
-
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -61336,7 +61326,6 @@ mod wal_preservation {
         std::fs::write(&db, b"db").unwrap();
         let preserved = preserve_wal_pair(&db).expect("nothing to preserve is not an error");
         assert_eq!(preserved, PreservedPair::default());
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[cfg(unix)]
@@ -61360,7 +61349,6 @@ mod wal_preservation {
             text.contains(".wal"),
             "the error must name the side: {text}"
         );
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -61387,7 +61375,6 @@ mod wal_preservation {
             remaining <= keep,
             "stale artifacts must still be pruned with no WAL: {remaining} > {keep}"
         );
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// Delta 3 of the preservation refactor: dedupe must return the
@@ -61427,8 +61414,6 @@ mod wal_preservation {
             Some(newer.as_path()),
             "dedupe must reuse the newest identical artifact, not the oldest"
         );
-
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -61443,7 +61428,6 @@ mod wal_preservation {
             copy_regular_file_create_new_0600(&src, &dst).is_err(),
             "an occupied destination must fail rather than overwrite"
         );
-        let _ = std::fs::remove_dir_all(&root);
     }
 }
 
@@ -74082,29 +74066,9 @@ mod store_identity {
     use serde_json::json;
 
     struct Fixture {
-        root: crate::test_support::TempTestDir,
+        _root: crate::test_support::TempTestDir,
         db: PathBuf,
         config_dir: PathBuf,
-    }
-
-    impl Drop for Fixture {
-        fn drop(&mut self) {
-            // The root holds ladybug.db: never remove that directory. Only
-            // the fixture's own config directory is cleaned up; the DB
-            // directory is left intact (#457 re-review).
-            let temp_root = std::env::temp_dir();
-            let name = self
-                .root
-                .file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or("");
-            if self.root.parent() == Some(temp_root.as_path())
-                && name.starts_with("ns-store-identity-")
-                && self.root != temp_root
-            {
-                let _ = std::fs::remove_dir_all(&self.config_dir);
-            }
-        }
     }
 
     fn fixture(tag: &str) -> Fixture {
@@ -74118,7 +74082,7 @@ mod store_identity {
         .expect("write fixture embedders.json");
         Fixture {
             db: root.join("ladybug.db"),
-            root,
+            _root: root,
             config_dir,
         }
     }

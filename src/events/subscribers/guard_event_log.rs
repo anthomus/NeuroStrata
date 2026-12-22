@@ -1040,15 +1040,14 @@ mod tests {
     /// so a namespace that has just seen a mutation always has the `Memory`
     /// table. A fixture that skipped it would fail with `Table Memory does not
     /// exist` and prove nothing about the subscriber.
-    async fn wired(
-        tag: &str,
-        namespaces: &[&str],
-    ) -> (
-        crate::test_support::TempTestDir,
-        ThalamicBus,
-        Arc<LadybugStore>,
-    ) {
-        let (dir, store) = scratch(tag);
+    async fn wired(tag: &str, namespaces: &[&str]) -> (ThalamicBus, Arc<LadybugStore>) {
+        // The bus dispatcher keeps its own handle to the store, so the folder
+        // guard lives inside the store and goes only when the last handle does.
+        let store = LadybugStore::for_testing_in_temp(
+            &format!("neurostrata-guard-event-log-test-{tag}"),
+            TEST_DIMENSIONS,
+        )
+        .expect("a throwaway store opens");
         for namespace in namespaces {
             store
                 .init(namespace)
@@ -1059,7 +1058,7 @@ mod tests {
         let bus = ThalamicBus::new(16);
         bus.attach_store(store.clone());
         bus.register(Box::new(GuardEventLog::new(TEST_DIMENSIONS)));
-        (dir, bus, store)
+        (bus, store)
     }
 
     /// Every audit row in a namespace, oldest first.
@@ -1151,7 +1150,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_guard_verdict_persists_an_audit_row() {
-        let (_dir, bus, store) = wired("row", &["guarded"]).await;
+        let (bus, store) = wired("row", &["guarded"]).await;
 
         bus.emit(
             guarded("guarded", "guard-validate-1-2"),
@@ -1200,7 +1199,7 @@ mod tests {
     /// a trail of verdicts where a trail of calls was promised.
     #[tokio::test]
     async fn two_calls_on_one_trace_id_are_two_rows() {
-        let (_dir, bus, store) = wired("drill", &["retried"]).await;
+        let (bus, store) = wired("drill", &["retried"]).await;
 
         bus.emit(
             guarded("retried", "guard-validate-9-9"),
@@ -1243,7 +1242,7 @@ mod tests {
     #[tokio::test]
     async fn the_row_carries_a_32_bit_digest_and_never_the_payload() {
         const SECRET: &str = "AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI";
-        let (_dir, bus, store) = wired("digest", &["hashed"]).await;
+        let (bus, store) = wired("digest", &["hashed"]).await;
 
         bus.emit(
             ThalamicPulse::GuardedActionFired {
@@ -1292,7 +1291,7 @@ mod tests {
     /// every reader would have to work out which of them were real calls.
     #[tokio::test]
     async fn a_storage_mutation_writes_no_audit_row() {
-        let (_dir, bus, store) = wired("ignored", &["ignored"]).await;
+        let (bus, store) = wired("ignored", &["ignored"]).await;
 
         bus.emit(
             guarded("ignored", "guard-validate-1-1"),

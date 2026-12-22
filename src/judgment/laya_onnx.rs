@@ -2153,7 +2153,6 @@ mod tests {
             let res2 = p.judge_duplicates(&mem, &[]).await;
             assert!(res2.unwrap().is_empty());
         }
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
@@ -2176,7 +2175,6 @@ mod tests {
             let p = LayaOnnxProvider::load(&dir, sem, &fixture_anchor(&dir))
                 .expect("bundle with manifest and model loads");
             assert!(!p.health_check().await.unwrap());
-            let _ = std::fs::remove_dir_all(&dir);
         }
     }
 
@@ -2201,7 +2199,6 @@ mod tests {
                                                               // Manifest fields must be stored, not discarded.
             assert_eq!(p.model_version(), "v1");
             assert_eq!(p.embedder_id(), "laya");
-            let _ = std::fs::remove_dir_all(&dir);
         }
     }
 
@@ -3188,6 +3185,30 @@ mod tests {
         let enforced = chmod_injection_is_enforced();
         let root_tmp = crate::test_support::temp_test_dir("ns-swap-legacy-uuid");
         let root = root_tmp.path().join("ns-swap-legacy-uuid");
+        // Restores write permission on every folder under the root when the
+        // test ends, also when an assertion fails, so the guard can remove it.
+        struct Writable<'a>(&'a std::path::Path);
+        impl Drop for Writable<'_> {
+            fn drop(&mut self) {
+                fn walk(dir: &std::path::Path) {
+                    let Ok(entries) = std::fs::read_dir(dir) else {
+                        return;
+                    };
+                    for entry in entries.flatten() {
+                        let path = entry.path();
+                        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                            let _ = std::fs::set_permissions(
+                                &path,
+                                std::fs::Permissions::from_mode(0o755),
+                            );
+                            walk(&path);
+                        }
+                    }
+                }
+                walk(self.0);
+            }
+        }
+        let _writable = Writable(&root);
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let target = root.join("bundle");
@@ -3368,7 +3389,6 @@ mod tests {
         assert!(!p.may_block(Some("v0"), true));
         // Inline task extraction -> never model-blocks.
         assert!(!p.may_block(Some("v1"), false));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn sha256_hex(bytes: &[u8]) -> String {
@@ -5717,8 +5737,8 @@ mod ensure_ready_tests {
     fn load_accepts_round_tripped_temperature_and_rejects_genuinely_different() {
         // 50.0 has ULP 2^-18 (~3.81e-6), which exceeds f32::EPSILON (~1.19e-7).
         // A lossy decimal round-trip can land one ULP away; that must validate.
-        let dir =
-            std::env::temp_dir().join(format!("ns-laya-temp-roundtrip-{}", uuid::Uuid::new_v4()));
+        let dir_tmp = crate::test_support::temp_test_dir("ns-laya-temp-roundtrip");
+        let dir = dir_tmp.path().join("ns-laya-temp-roundtrip");
         let model = b"fake";
         let mut manifest = base_manifest(model);
         let anchor = LayaTrustAnchor {
@@ -5745,7 +5765,8 @@ mod ensure_ready_tests {
         assert!((p.temperature() - 50.0).abs() < 1e-4);
 
         // Genuinely different temperature must still fail closed.
-        let dir2 = std::env::temp_dir().join(format!("ns-laya-temp-diff-{}", uuid::Uuid::new_v4()));
+        let dir2_tmp = crate::test_support::temp_test_dir("ns-laya-temp-diff");
+        let dir2 = dir2_tmp.path().join("ns-laya-temp-diff");
         manifest["temperature"] = serde_json::json!(51.0);
         write_laya_bundle(&dir2, manifest, model, None);
         let err = LayaOnnxProvider::load(
@@ -5760,7 +5781,6 @@ mod ensure_ready_tests {
             "{err}"
         );
         let _ = std::fs::remove_dir_all(&dir);
-        let _ = std::fs::remove_dir_all(&dir2);
     }
 
     #[test]

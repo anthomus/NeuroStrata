@@ -335,7 +335,6 @@ mod tests {
         let written = fetch_model(&url, &hash, &out).unwrap();
         assert_eq!(written, out);
         assert_eq!(std::fs::read(&out).unwrap(), data);
-        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]
@@ -353,7 +352,6 @@ mod tests {
             &out
         )
         .is_err());
-        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]
@@ -366,7 +364,6 @@ mod tests {
         let out = tmp.join("out.bin");
         let url = format!("file://{}", src.display());
         assert!(fetch_model(&url, "", &out).is_err());
-        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]
@@ -416,8 +413,6 @@ mod tests {
         let out = fetch_from_registry("laya-test", &tmp).unwrap();
         assert_eq!(out, tmp.join("model.onnx"));
         assert_eq!(std::fs::read(&out).unwrap(), data);
-
-        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]
@@ -448,8 +443,6 @@ mod tests {
 
         extract_tar_gz(&archive, &tmp).unwrap();
         assert_eq!(std::fs::read(tmp.join("model.onnx")).unwrap(), b"hello");
-
-        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]
@@ -473,6 +466,5 @@ mod tests {
         let archive = encoder.finish().unwrap();
 
         assert!(extract_tar_gz(&archive, &tmp).is_err());
-        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

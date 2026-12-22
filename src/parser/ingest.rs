@@ -5006,7 +5006,7 @@ mod tests {
     /// the path as a directory again.
     #[tokio::test]
     async fn a_directory_replaced_by_a_file_publishes_the_file_node() {
-        let (tmp, db, store, schema) = kind_fixture("dir-to-file").await;
+        let (tmp, _db, store, schema) = kind_fixture("dir-to-file").await;
         std::fs::create_dir_all(tmp.join("thing")).expect("create directory");
         std::fs::write(tmp.join("thing").join("inner.txt"), "inner").expect("write inner");
         ingest_directory(
@@ -5085,7 +5085,6 @@ mod tests {
             "the file node is now the previous generation, so nothing changed"
         );
         std::fs::remove_dir_all(&tmp).ok();
-        std::fs::remove_dir_all(&db).ok();
     }
 
     /// A file replaced by an empty directory stages no content, so only the
@@ -5093,7 +5092,7 @@ mod tests {
     /// the deleted file's node, symbols and sections served as live.
     #[tokio::test]
     async fn a_file_replaced_by_an_empty_directory_is_a_change() {
-        let (tmp, db, store, schema) = kind_fixture("file-to-dir").await;
+        let (tmp, _db, store, schema) = kind_fixture("file-to-dir").await;
         std::fs::write(tmp.join("thing.rs"), "pub fn gone() {}").expect("write file");
         ingest_directory(
             &tmp,
@@ -5152,7 +5151,6 @@ mod tests {
             "the deleted file's rows are not served: {leftovers:?}"
         );
         std::fs::remove_dir_all(&tmp).ok();
-        std::fs::remove_dir_all(&db).ok();
     }
 
     #[tokio::test]
@@ -5368,7 +5366,7 @@ mod tests {
     #[tokio::test]
     async fn generation_summary_matches_list_for_two_sources_in_one_namespace() {
         use crate::traits::GenerationRow;
-        let (tmp_a, db, store, schema) = kind_fixture("gensum-two-a").await;
+        let (tmp_a, _db, store, schema) = kind_fixture("gensum-two-a").await;
         let tmp_b_tmp = crate::test_support::temp_test_dir("ns-gensum-two-b");
         let tmp_b = tmp_b_tmp.path().join("ns-gensum-two-b");
         std::fs::create_dir_all(&tmp_b).expect("create second source");
@@ -5477,7 +5475,6 @@ mod tests {
 
         std::fs::remove_dir_all(&tmp_a).ok();
         std::fs::remove_dir_all(&tmp_b).ok();
-        std::fs::remove_dir_all(&db).ok();
     }
 
     #[tokio::test]
@@ -7765,36 +7762,30 @@ use super::x;"#;
 
     #[tokio::test]
     async fn par04_failed_carry_forward_upsert_aborts_the_ingest() {
-        let (dir, db, outcome, inner, source_key) =
+        let (_dir, _db, outcome, inner, source_key) =
             ingest_twice_with_carry_fault(CarryFault::Upsert).await;
         assert_carry_fault_aborted(outcome);
         assert_generation_1_survives(&inner, &source_key).await;
-        std::fs::remove_dir_all(&dir).ok();
-        std::fs::remove_dir_all(&db).ok();
     }
 
     #[tokio::test]
     async fn par04_failed_carry_forward_list_aborts_the_ingest() {
         // Largest blast radius: a failed list of the previous generation's
         // rows used to carry nothing at all and still publish.
-        let (dir, db, outcome, inner, source_key) =
+        let (_dir, _db, outcome, inner, source_key) =
             ingest_twice_with_carry_fault(CarryFault::List).await;
         assert_carry_fault_aborted(outcome);
         assert_generation_1_survives(&inner, &source_key).await;
-        std::fs::remove_dir_all(&dir).ok();
-        std::fs::remove_dir_all(&db).ok();
     }
 
     #[tokio::test]
     async fn par04_failed_carry_forward_get_aborts_the_ingest() {
         // At the row fetch: a failed get used to drop that node from the new
         // generation and still publish.
-        let (dir, db, outcome, inner, source_key) =
+        let (_dir, _db, outcome, inner, source_key) =
             ingest_twice_with_carry_fault(CarryFault::Get).await;
         assert_carry_fault_aborted(outcome);
         assert_generation_1_survives(&inner, &source_key).await;
-        std::fs::remove_dir_all(&dir).ok();
-        std::fs::remove_dir_all(&db).ok();
     }
 
     /// A transient summary failure used to leave `prev_stamps` empty, which
@@ -7933,7 +7924,7 @@ use super::x;"#;
     #[tokio::test]
     async fn read_failure_aborts_generation() {
         use std::os::unix::fs::PermissionsExt;
-        let (tmp, db, store, schema) = kind_fixture("read-failure").await;
+        let (tmp, _db, store, schema) = kind_fixture("read-failure").await;
         let file = tmp.join("locked.rs");
         std::fs::write(&file, "fn locked() {}").expect("write file");
         let mut perms = std::fs::metadata(&file).expect("stat").permissions();
@@ -7974,7 +7965,6 @@ use super::x;"#;
         perms.set_mode(0o644);
         std::fs::set_permissions(&file, perms).ok();
         std::fs::remove_dir_all(&tmp).ok();
-        std::fs::remove_dir_all(&db).ok();
     }
 
     /// The file-to-directory invariant: after the path changes kind, the new
@@ -7982,7 +7972,7 @@ use super::x;"#;
     /// rows.
     #[tokio::test]
     async fn file_to_directory_asserts_old_rows_dead() {
-        let (tmp, db, store, schema) = kind_fixture("file-to-dir-dead").await;
+        let (tmp, _db, store, schema) = kind_fixture("file-to-dir-dead").await;
         std::fs::write(tmp.join("thing.rs"), "pub fn gone() {}").expect("write file");
         ingest_directory(
             &tmp,
@@ -8035,7 +8025,6 @@ use super::x;"#;
                 .collect::<Vec<_>>()
         );
         std::fs::remove_dir_all(&tmp).ok();
-        std::fs::remove_dir_all(&db).ok();
     }
 
     /// Records every embed_batch payload so tests can observe how the

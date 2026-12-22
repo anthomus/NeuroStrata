@@ -1265,8 +1265,6 @@ mod tests {
             "a protected path survives beyond the budget"
         );
         assert!(!middle.exists());
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     /// `#212`: the status reports the age of the newest active/frozen WAL, and

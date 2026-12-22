@@ -603,7 +603,6 @@ mod tests {
 
         // The scratch dir is pid-scoped, so nothing later would ever reclaim the
         // 500KB filler.
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// An agent-authored line that happens to carry the same tab pair. Matching
@@ -687,9 +686,6 @@ mod tests {
             !primary_text.contains("AnchoredSecondProject"),
             "the primary buffer never saw the anchored namespace: {primary_text:?}"
         );
-
-        let _ = std::fs::remove_dir_all(&primary);
-        let _ = std::fs::remove_dir_all(&secondary);
     }
 
     /// Without an explicit anchor map, a sibling checkout whose directory
@@ -727,8 +723,6 @@ mod tests {
             primary_text.contains("NowhereElseToGo"),
             "the unresolvable namespace stays on the construction root: {primary_text:?}"
         );
-
-        let _ = std::fs::remove_dir_all(&workspace);
     }
 
     /// A namespace that is not a usable directory name never anchors anywhere:

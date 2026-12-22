@@ -392,6 +392,5 @@ mod tests {
         assert_eq!(did, did3);
         assert_eq!(pubkey, pubkey3);
         // Clean up
-        let _ = fs::remove_file(&tmp);
     }
 }

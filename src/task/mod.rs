@@ -40832,7 +40832,8 @@ exit 0
 {"_type":"issue","id":"not json"#;
 
     async fn import_fixture(store: &Arc<dyn VectorStore>, namespace: &str) -> ImportSummary {
-        let path = std::env::temp_dir().join(format!("beads-{}.jsonl", uuid::Uuid::new_v4()));
+        let path_tmp = crate::test_support::temp_test_dir("beads");
+        let path = path_tmp.path().join("beads.jsonl");
         std::fs::write(&path, BEADS_FIXTURE).unwrap();
         let summary = import_beads(store.clone(), emb(), namespace, &path.to_string_lossy())
             .await

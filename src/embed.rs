@@ -1436,7 +1436,6 @@ mod tests {
         let err = verify_model_checksum(&dir, &EmbeddingModel::NomicEmbedTextV15, "deadbeef")
             .unwrap_err();
         assert!(err.to_string().contains("checksum mismatch"), "{err}");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1445,7 +1444,6 @@ mod tests {
         let err = verify_model_checksum(&dir, &EmbeddingModel::NomicEmbedTextV15, "deadbeef")
             .unwrap_err();
         assert!(err.to_string().contains("model file not found"), "{err}");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1462,7 +1460,6 @@ mod tests {
         );
         verify_model_checksum(&dir, &EmbeddingModel::NomicEmbedTextV15, &sha256_hex(bytes))
             .expect("the default model verifies against the file fastembed loads");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1524,7 +1521,6 @@ mod tests {
             verify_model_checksum(&dir, &EmbeddingModel::BGESmallENV15Q, &sha256_hex(b"decoy"))
                 .unwrap_err();
         assert!(err.to_string().contains("checksum mismatch"), "{err}");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1551,7 +1547,6 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("refs/main"), "{err}");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1571,7 +1566,6 @@ mod tests {
         std::fs::write(model_dir.join("refs").join("main"), "testrev").unwrap();
         verify_model_checksum(&dir, &EmbeddingModel::NomicEmbedTextV15, &sha256_hex(bytes))
             .expect("a valid refs/main selects its snapshot");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

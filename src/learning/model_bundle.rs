@@ -156,7 +156,6 @@ mod tests {
         .unwrap();
         assert_eq!(bundle.version, provider.model_version());
         assert_eq!(bundle.version, "candidate-7");
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -206,7 +205,6 @@ mod tests {
                 "manifest {manifest} must be refused, but load succeeded with version {:?}",
                 res.map(|b| b.version)
             );
-            let _ = std::fs::remove_dir_all(&dir);
         }
     }
 
@@ -250,7 +248,6 @@ mod tests {
             crate::judgment::CalibrationTier::Gold
         ));
         assert_eq!(b.embedder_id, "e1");
-        let _ = fs::remove_dir_all(&d);
     }
 
     #[test]
@@ -267,7 +264,6 @@ mod tests {
         assert!(msg.contains("embedder_id"));
         assert!(msg.contains("other"));
         assert!(msg.contains("expected"));
-        let _ = fs::remove_dir_all(&d);
     }
 
     #[test]
@@ -294,7 +290,5 @@ mod tests {
         fs::write(d2.join("model.onnx"), model_content).unwrap();
         fs::write(d2.join("manifest.json"), r#"{"model_version":"v1","model_sha256":"0000000000000000000000000000000000000000000000000000000000000000","embedder_id":"e"}"#).unwrap();
         assert!(ModelBundle::load(&d2, "e").is_err());
-        let _ = fs::remove_dir_all(&d);
-        let _ = fs::remove_dir_all(&d2);
     }
 }

@@ -128,8 +128,8 @@ fn the_buffer_line_formats_are_pinned() {
 /// reimplementation of the buffer's judgment code.
 #[test]
 fn the_episodic_buffer_writes_persist_entry_ids_and_round_trip_content() {
-    let root =
-        std::env::temp_dir().join(format!("neurostrata-ack-contract-{}", std::process::id()));
+    let root_tmp = tempfile::tempdir().expect("temp dir");
+    let root = root_tmp.path().join("neurostrata-ack-contract");
     let _ = fs::remove_dir_all(&root);
     let sessions = root.join(".NeuroStrata").join("sessions");
     fs::create_dir_all(&sessions).unwrap();
@@ -259,8 +259,8 @@ fn receipt_store_replays_receipt_lines_idempotently_and_judges_currency() {
     // Write the receipt keys one-per-line, then replay that file into a
     // fresh store: the same idempotency holds on replay, and no phantom
     // receipt is born from lines that were never in the ledger.
-    let dir =
-        std::env::temp_dir().join(format!("neurostrata-receipt-lines-{}", std::process::id()));
+    let dir_tmp = tempfile::tempdir().expect("temp dir");
+    let dir = dir_tmp.path().join("neurostrata-receipt-lines");
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     let log_path = dir.join("receipts.keys");

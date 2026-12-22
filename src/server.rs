@@ -25142,9 +25142,9 @@ mod tests {
     /// array entry; reading only arrays used to drop it without a word.
     #[tokio::test]
     async fn add_memory_of_an_exact_copy_keeps_a_string_link_and_appends_the_new_id() {
-        let dir = std::env::temp_dir().join(format!("ns-add-nearest-{}", uuid::Uuid::new_v4()));
         let store: Arc<dyn VectorStore> = Arc::new(
-            crate::store::ladybug::LadybugStore::for_testing(&dir, 4).expect("open temp database"),
+            crate::store::ladybug::LadybugStore::for_testing_in_temp("ns-add-nearest", 4)
+                .expect("open temp database"),
         );
         store.init("probe").await.unwrap();
         let row = seed_rule(
@@ -25186,9 +25186,9 @@ mod tests {
     /// it and must not claim the memory was reused with its link saved.
     #[tokio::test]
     async fn add_memory_of_an_exact_copy_names_a_missing_task_and_does_not_claim_reuse() {
-        let dir = std::env::temp_dir().join(format!("ns-add-nearest-{}", uuid::Uuid::new_v4()));
         let store: Arc<dyn VectorStore> = Arc::new(
-            crate::store::ladybug::LadybugStore::for_testing(&dir, 4).expect("open temp database"),
+            crate::store::ladybug::LadybugStore::for_testing_in_temp("ns-add-nearest", 4)
+                .expect("open temp database"),
         );
         store.init("probe").await.unwrap();
         let row = seed_rule(

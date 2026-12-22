@@ -7398,7 +7398,6 @@ mod tests {
             assert_eq!(target, root.join(".git").join("hooks").join("pre-push"));
             assert!(target.is_file());
         }
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// Task 4, Step 1: the installed bytes ARE the scaffolded hook — the
@@ -7426,7 +7425,6 @@ mod tests {
                 "the installed hook is executable ({})",
                 tag
             );
-            let _ = std::fs::remove_dir_all(&root);
         }
     }
 
@@ -7582,7 +7580,6 @@ mod tests {
             "the hook announces its skip, never silent: {}",
             String::from_utf8_lossy(&skipped.stderr)
         );
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// Task 4, Step 1: the installed hook, when `neurostrata-mcp` is not
@@ -7606,7 +7603,6 @@ mod tests {
             "the missing binary is announced, never silent: {}",
             String::from_utf8_lossy(&out.stderr)
         );
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// Task 4 fix round (F5): a gate that exits 2 — could-not-check,
@@ -7636,7 +7632,6 @@ mod tests {
             "the could-not-run is announced, never silent: {}",
             String::from_utf8_lossy(&out.stderr)
         );
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// Task 4, Step 1: the parallel PRE_PUSH_HOOK const is removed by
@@ -9192,7 +9187,7 @@ mod tests {
 
     #[test]
     fn restore_copy_drops_orphan_target_wal_and_sidecar_when_snapshot_has_none() {
-        let (root, snapshot_dir, target) = restore_copy_fixture("orphans");
+        let (_root, snapshot_dir, target) = restore_copy_fixture("orphans");
         // The target DB file is absent (the Restore arm's guard passes),
         // but the old store's WAL and sidecar were left behind as orphans.
         let target_wal = restore_target_wal_path(&target);
@@ -9211,12 +9206,11 @@ mod tests {
             !target_sidecar.exists(),
             "the orphan target sidecar must not survive a restore whose snapshot has none"
         );
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn restore_copy_overwrites_orphan_target_wal_and_sidecar_from_snapshot() {
-        let (root, snapshot_dir, target) = restore_copy_fixture("overwrite");
+        let (_root, snapshot_dir, target) = restore_copy_fixture("overwrite");
         std::fs::write(snapshot_dir.join("ladybug.store.wal"), b"snapshot-wal").unwrap();
         std::fs::write(
             snapshot_dir.join("ladybug.store.store-state.json"),
@@ -9233,19 +9227,17 @@ mod tests {
         assert_eq!(std::fs::read(&target).unwrap(), b"snapshot-db");
         assert_eq!(std::fs::read(&target_wal).unwrap(), b"snapshot-wal");
         assert_eq!(std::fs::read(&target_sidecar).unwrap(), b"snapshot-sidecar");
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn restore_copy_without_snapshot_wal_or_sidecar_and_no_orphans_succeeds() {
-        let (root, snapshot_dir, target) = restore_copy_fixture("plain");
+        let (_root, snapshot_dir, target) = restore_copy_fixture("plain");
 
         copy_snapshot_into_place(&snapshot_dir, &target).expect("restore copy");
 
         assert_eq!(std::fs::read(&target).unwrap(), b"snapshot-db");
         assert!(!restore_target_wal_path(&target).exists());
         assert!(!crate::model_choice::store_state_path(&target).exists());
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     fn restore_verify_fixture(tag: &str) -> (crate::test_support::TempTestDir, std::path::PathBuf) {
@@ -9275,16 +9267,14 @@ mod tests {
 
     #[test]
     fn restore_verify_accepts_valid_snapshot() {
-        let (root, snapshot_dir) = restore_verify_fixture("valid");
+        let (_root, snapshot_dir) = restore_verify_fixture("valid");
 
         ensure_snapshot_verified(&snapshot_dir).expect("a valid snapshot verifies");
-
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn restore_verify_rejects_tampered_store_bytes() {
-        let (root, snapshot_dir) = restore_verify_fixture("tampered");
+        let (_root, snapshot_dir) = restore_verify_fixture("tampered");
         std::fs::write(snapshot_dir.join("ladybug.store"), b"tampered-db").unwrap();
 
         let result = ensure_snapshot_verified(&snapshot_dir);
@@ -9293,7 +9283,6 @@ mod tests {
             result.is_err(),
             "store bytes that no longer match checksums.json must fail verification"
         );
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -9318,12 +9307,11 @@ mod tests {
             !target.exists(),
             "the unverified bytes are not installed at the target"
         );
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn restore_verify_rejects_missing_manifest() {
-        let (root, snapshot_dir) = restore_verify_fixture("no-manifest");
+        let (_root, snapshot_dir) = restore_verify_fixture("no-manifest");
         std::fs::remove_file(snapshot_dir.join("manifest.json")).unwrap();
 
         let result = ensure_snapshot_verified(&snapshot_dir);
@@ -9332,7 +9320,6 @@ mod tests {
             result.is_err(),
             "a snapshot with no manifest.json must fail verification"
         );
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -9341,7 +9328,7 @@ mod tests {
         // after a crash, so the restore path accepts integrity even when the
         // snapshot is not coordinated. It must not, however, claim full
         // validity: the pair was captured without the store lock.
-        let (root, snapshot_dir) = restore_verify_fixture("uncoordinated");
+        let (_root, snapshot_dir) = restore_verify_fixture("uncoordinated");
         let manifest = std::fs::read_to_string(snapshot_dir.join("manifest.json")).unwrap();
         let manifest = manifest
             .replacen("\"coordinated\":true", "\"coordinated\":false", 1)
@@ -9361,8 +9348,6 @@ mod tests {
         );
         ensure_snapshot_verified(&snapshot_dir)
             .expect("an uncoordinated but intact snapshot stays restorable");
-
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -9596,7 +9581,7 @@ mod tests {
         // #209 (V5): a `wal_kind: both` snapshot restores both byte streams
         // under their own names. The restore set owns both companion names, so
         // whatever the target held before is replaced or dropped as a unit.
-        let (root, snapshot_dir, target) = restore_copy_fixture("both-wal");
+        let (_root, snapshot_dir, target) = restore_copy_fixture("both-wal");
         std::fs::write(snapshot_dir.join("ladybug.store.wal"), b"active-bytes").unwrap();
         std::fs::write(
             snapshot_dir.join("ladybug.store.wal.checkpoint"),
@@ -9640,14 +9625,13 @@ mod tests {
             !restore_companion_path(&target, ".shadow").exists(),
             "a stale shadow the snapshot does not carry is dropped"
         );
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn restore_copy_refuses_a_both_wal_snapshot_missing_a_side() {
         // Fail closed: a manifest that promises both sides but carries one must
         // not restore as a homogeneous pair.
-        let (root, snapshot_dir, target) = restore_copy_fixture("both-missing");
+        let (_root, snapshot_dir, target) = restore_copy_fixture("both-missing");
         std::fs::write(snapshot_dir.join("ladybug.store.wal"), b"active-bytes").unwrap();
         std::fs::write(
             snapshot_dir.join("manifest.json"),
@@ -9669,14 +9653,13 @@ mod tests {
             !target.exists(),
             "a refused restore places no store at the target"
         );
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn restore_copy_reads_a_version_1_legacy_snapshot_as_active() {
         // Pre-#209 snapshots are version 1 with no `wal_kind`; their WAL was
         // the active `.wal`, so it keeps restoring under that name.
-        let (root, snapshot_dir, target) = restore_copy_fixture("v1-legacy");
+        let (_root, snapshot_dir, target) = restore_copy_fixture("v1-legacy");
         std::fs::write(snapshot_dir.join("ladybug.store.wal"), b"legacy-wal").unwrap();
         std::fs::write(
             snapshot_dir.join("manifest.json"),
@@ -9694,7 +9677,6 @@ mod tests {
             b"legacy-wal"
         );
         assert!(!restore_companion_path(&target, ".wal.checkpoint").exists());
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -9702,7 +9684,7 @@ mod tests {
         // #209 (J7): `both` needs format version 2. A version 1 manifest that
         // claims it is refused instead of trusted, because a v1 reader would
         // drop the frozen side.
-        let (root, snapshot_dir, target) = restore_copy_fixture("v1-both");
+        let (_root, snapshot_dir, target) = restore_copy_fixture("v1-both");
         std::fs::write(snapshot_dir.join("ladybug.store.wal"), b"active-bytes").unwrap();
         std::fs::write(
             snapshot_dir.join("ladybug.store.wal.checkpoint"),
@@ -9728,12 +9710,11 @@ mod tests {
             !target.exists(),
             "a refused restore places no store at the target"
         );
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn restore_copy_refuses_a_version_2_manifest_without_wal_kind() {
-        let (root, snapshot_dir, target) = restore_copy_fixture("v2-no-kind");
+        let (_root, snapshot_dir, target) = restore_copy_fixture("v2-no-kind");
         std::fs::write(snapshot_dir.join("ladybug.store.wal"), b"wal-bytes").unwrap();
         std::fs::write(
             snapshot_dir.join("manifest.json"),
@@ -9754,14 +9735,13 @@ mod tests {
             !target.exists(),
             "a refused restore places no store at the target"
         );
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn restore_copy_refuses_a_none_wal_snapshot_carrying_a_wal_member() {
         // #209 (Codex P2): the manifest says there is no WAL, so a WAL member
         // is refused before any file is staged rather than silently dropped.
-        let (root, snapshot_dir, target) = restore_copy_fixture("none-with-wal");
+        let (_root, snapshot_dir, target) = restore_copy_fixture("none-with-wal");
         std::fs::write(snapshot_dir.join("ladybug.store.wal"), b"unexpected-wal").unwrap();
         std::fs::write(
             snapshot_dir.join("manifest.json"),
@@ -9784,12 +9764,11 @@ mod tests {
             !target.exists(),
             "a refused restore places no store at the target"
         );
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn restore_copy_restores_a_clean_none_wal_snapshot() {
-        let (root, snapshot_dir, target) = restore_copy_fixture("none-clean");
+        let (_root, snapshot_dir, target) = restore_copy_fixture("none-clean");
         std::fs::write(
             snapshot_dir.join("manifest.json"),
             format!(
@@ -9811,7 +9790,6 @@ mod tests {
             !restore_companion_path(&target, ".wal.checkpoint").exists(),
             "a none-wal snapshot places no frozen WAL"
         );
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -9819,7 +9797,7 @@ mod tests {
         // #209 (J7): `active` plus a leftover frozen member is not a pair this
         // reader owns; restoring it would place bytes the manifest never
         // promised.
-        let (root, snapshot_dir, target) = restore_copy_fixture("active-with-frozen");
+        let (_root, snapshot_dir, target) = restore_copy_fixture("active-with-frozen");
         std::fs::write(snapshot_dir.join("ladybug.store.wal"), b"active-bytes").unwrap();
         std::fs::write(
             snapshot_dir.join("ladybug.store.wal.checkpoint"),
@@ -9846,12 +9824,11 @@ mod tests {
             !target.exists(),
             "a refused restore places no store at the target"
         );
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn restore_copy_refuses_a_both_wal_snapshot_missing_the_active_side() {
-        let (root, snapshot_dir, target) = restore_copy_fixture("both-missing-active");
+        let (_root, snapshot_dir, target) = restore_copy_fixture("both-missing-active");
         std::fs::write(
             snapshot_dir.join("ladybug.store.wal.checkpoint"),
             b"frozen-bytes",
@@ -9877,7 +9854,6 @@ mod tests {
             !target.exists(),
             "a refused restore places no store at the target"
         );
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     fn restore_companion_path(target: &std::path::Path, suffix: &str) -> std::path::PathBuf {
@@ -9891,7 +9867,7 @@ mod tests {
         // #209: a snapshot of a crashed checkpoint restores its WAL under the
         // frozen name, together with the shadow and pinned marker the engine
         // needs to replay the checkpointed prefix.
-        let (root, snapshot_dir, target) = restore_copy_fixture("frozen");
+        let (_root, snapshot_dir, target) = restore_copy_fixture("frozen");
         std::fs::write(snapshot_dir.join("ladybug.store.wal"), b"frozen-wal").unwrap();
         std::fs::write(snapshot_dir.join("ladybug.store.shadow"), b"shadow-pages").unwrap();
         std::fs::write(
@@ -9931,14 +9907,13 @@ mod tests {
             b"pinned-marker",
             "the pinned-checkpoint marker is restored beside the store"
         );
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn restore_copy_keeps_an_active_wal_active() {
         // Legacy snapshots carry no `wal_kind`; their WAL was copied from the
         // active `<db>.wal`, so it restores under that name as before.
-        let (root, snapshot_dir, target) = restore_copy_fixture("active");
+        let (_root, snapshot_dir, target) = restore_copy_fixture("active");
         std::fs::write(snapshot_dir.join("ladybug.store.wal"), b"active-wal").unwrap();
 
         copy_snapshot_into_place(&snapshot_dir, &target).expect("restore copy");
@@ -9948,7 +9923,6 @@ mod tests {
             b"active-wal"
         );
         assert!(!restore_companion_path(&target, ".wal.checkpoint").exists());
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -9956,7 +9930,7 @@ mod tests {
         // A leftover active `.wal` beside the target would pair with the
         // restored frozen `.wal.checkpoint` and make the engine refuse the
         // store, so the restore set owns both names (#209).
-        let (root, snapshot_dir, target) = restore_copy_fixture("stale-active");
+        let (_root, snapshot_dir, target) = restore_copy_fixture("stale-active");
         std::fs::write(snapshot_dir.join("ladybug.store.wal"), b"frozen-wal").unwrap();
         std::fs::write(
             snapshot_dir.join("manifest.json"),
@@ -9983,7 +9957,6 @@ mod tests {
             std::fs::read(restore_companion_path(&target, ".wal.checkpoint")).unwrap(),
             b"frozen-wal"
         );
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     // ── hooks install: the marker branch (root-marker spec 6.4) ──────────
@@ -10599,7 +10572,6 @@ mod tests {
         );
 
         restore_test_barrier::disarm();
-        let _ = std::fs::remove_dir_all(&root);
     }
 }
 

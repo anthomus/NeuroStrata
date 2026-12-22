@@ -9963,10 +9963,9 @@ mod tests {
     /// marker into provenance-gated resolution/AC4 classification.
     #[tokio::test]
     async fn action_metadata_template_cannot_mint_vault_provenance() {
-        let tmp =
-            std::env::temp_dir().join(format!("ns-action-vault-forge-{}", uuid::Uuid::new_v4()));
-        let _ = std::fs::remove_dir_all(&tmp);
-        let store = crate::store::ladybug::LadybugStore::for_testing(&tmp, 4).expect("store");
+        let store =
+            crate::store::ladybug::LadybugStore::for_testing_in_temp("ns-action-vault-forge", 4)
+                .expect("store");
         let ns = "ns-action-vault-forge";
         store.init(ns).await.unwrap();
 
@@ -10047,8 +10046,6 @@ mod tests {
             "action row must not gain exact-target provenance: {:?}",
             persisted.metadata
         );
-
-        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     /// A TransitionTask must not commit while a task handler holds the row's
