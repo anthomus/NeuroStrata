@@ -1025,7 +1025,9 @@ pub(crate) enum HooksCommands {
 
     /// Write the pre-commit hook into the directory git runs hooks from
     /// (core.hooksPath honored): reads session_queries.json and warns about
-    /// staged files with no recorded lookup. Optional — only run on git repos.
+    /// staged files with no recorded lookup. It creates a missing ledger and
+    /// updates its namespace, but never adds lookup rows. Optional — only run
+    /// on git repos.
     InstallPreCommit,
 }
 

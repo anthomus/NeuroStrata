@@ -13892,7 +13892,8 @@ pub(crate) fn is_current_hook(content: &str, kind: HookKind) -> bool {
 }
 
 /// The scaffolded `pre-commit` hook: reads the session ledger and warns about
-/// staged files that have no recorded lookup.
+/// staged files that have no recorded lookup. It creates a missing ledger and
+/// updates its namespace, but never adds lookup rows.
 pub(crate) const SCAFFOLDED_PRE_COMMIT_HOOK: &str = r#"#!/bin/bash
 # NeuroStrata pre-commit hook — scaffolded by neurostrata-bootstrap.
 #
