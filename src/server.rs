@@ -3990,11 +3990,11 @@ fn proxy_client() -> reqwest::Client {
 /// explicit root, so downstream task handlers attribute the call to the right
 /// worktree instead of the daemon's global checkout.
 ///
-/// A `task_claim` that names another `worktree` or `project_root` gets the
-/// `cwd` too. That root still decides where the claim is recorded; `cwd`
-/// tells the daemon the folder the session runs in, so it can sign the
-/// session's proof there and the session's own end and compaction reports
-/// from that folder are not refused.
+/// A `task_claim` or `task_update` (an update can claim a task) that names
+/// another `worktree` or `project_root` gets the `cwd` too. That root still
+/// decides where the claim is recorded; `cwd` tells the daemon the folder the
+/// session runs in, so it can sign the session's proof there and the
+/// session's own end and compaction reports from that folder are not refused.
 fn inject_proxy_caller_cwd(request: &Value, caller_cwd: Option<&std::path::Path>) -> Value {
     let is_tools_call = request.get("method").and_then(|v| v.as_str()) == Some("tools/call");
     let (Some(cwd_path), true) = (caller_cwd, is_tools_call) else {
@@ -4007,11 +4007,13 @@ fn inject_proxy_caller_cwd(request: &Value, caller_cwd: Option<&std::path::Path>
     else {
         return request.clone();
     };
-    let is_claim = request
-        .get("params")
-        .and_then(|p| p.get("name"))
-        .and_then(|v| v.as_str())
-        == Some("neurostrata_task_claim");
+    let is_claim = matches!(
+        request
+            .get("params")
+            .and_then(|p| p.get("name"))
+            .and_then(|v| v.as_str()),
+        Some("neurostrata_task_claim" | "neurostrata_task_update")
+    );
     let roots: &[&str] = if is_claim {
         &["cwd"]
     } else {
@@ -17453,7 +17455,11 @@ mod tests {
         // The request is cloned, never mutated in place.
         assert!(req["params"]["arguments"].get("cwd").is_none());
 
-        for tool in ["neurostrata_task_claim", "neurostrata_task_update"] {
+        for tool in [
+            "neurostrata_task_claim",
+            "neurostrata_task_update",
+            "neurostrata_task_get",
+        ] {
             for key in ["cwd", "worktree", "project_root"] {
                 let mut args = serde_json::Map::new();
                 args.insert("id".to_string(), serde_json::json!("t"));
@@ -17474,7 +17480,9 @@ mod tests {
                 // other tools get no cwd beside an explicit root.
                 let expected = match (tool, key) {
                     (_, "cwd") => serde_json::json!("/explicit/root"),
-                    ("neurostrata_task_claim", _) => serde_json::json!(cwd.to_string_lossy()),
+                    ("neurostrata_task_claim" | "neurostrata_task_update", _) => {
+                        serde_json::json!(cwd.to_string_lossy())
+                    }
                     _ => serde_json::Value::Null,
                 };
                 assert_eq!(
