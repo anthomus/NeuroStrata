@@ -253,11 +253,42 @@ struct RulingRelated {
     content: String,
 }
 
+#[cfg(test)]
 fn capped_note(note: &str) -> &str {
     match note.char_indices().nth(RULING_NOTE_MAX_CHARS) {
         Some((idx, _)) => &note[..idx],
         None => note,
     }
+}
+
+/// Bounded note for ruling search/embed: keeps the 2000-char cap but ensures a
+/// detected ruling clause is present even when it appears late in the note.
+fn capped_ruling_note(note: &str) -> String {
+    let total = note.chars().count();
+    if total <= RULING_NOTE_MAX_CHARS {
+        return note.to_string();
+    }
+    if let Some(sig) = crate::task::intent::detect_ruling_signals(note).first() {
+        let starts: Vec<usize> = note.char_indices().map(|(b, _)| b).collect();
+        let start_ci = starts.binary_search(&sig.start).unwrap_or_else(|i| i);
+        let end_ci = starts
+            .binary_search(&sig.end)
+            .unwrap_or_else(|i| i)
+            .min(total);
+        if start_ci < RULING_NOTE_MAX_CHARS && end_ci <= RULING_NOTE_MAX_CHARS {
+            return note.chars().take(RULING_NOTE_MAX_CHARS).collect();
+        }
+        let window_end = end_ci.min(total);
+        let window_start = window_end.saturating_sub(RULING_NOTE_MAX_CHARS);
+        let start_b = starts[window_start];
+        let end_b = if window_end == total {
+            note.len()
+        } else {
+            starts[window_end]
+        };
+        return note[start_b..end_b].to_string();
+    }
+    note.chars().take(RULING_NOTE_MAX_CHARS).collect()
 }
 
 /// Whether the ruling nudge may name this row: a live rule or fact, not the
@@ -353,9 +384,9 @@ async fn rules_a_ruling_may_change(
     note: &str,
     deadline: tokio::time::Instant,
 ) -> anyhow::Result<Vec<RulingRelated>> {
-    let note = capped_note(note);
+    let note = capped_ruling_note(note);
     let emb2 = Arc::clone(emb);
-    let note_owned = note.to_string();
+    let note_owned = note.clone();
     let mut embed_handle = tokio::spawn(async move { emb2.embed(&note_owned).await });
     let vector = match tokio::time::timeout_at(deadline, &mut embed_handle).await {
         Ok(Ok(Ok(v))) => v,
@@ -734,7 +765,7 @@ const FOLLOW_UP_ACTIVATED_NOTE: &str = "follow-up activated: its parent completi
 /// author kind, so the rows already stored can only be told by the move and
 /// the wording together. `from == to` alone is not enough: an agent's note can
 /// ride on a move. A new automatic note must be added here.
-fn is_automatic_note(entry: &Value, note: &str) -> bool {
+pub(crate) fn is_automatic_note(entry: &Value, note: &str) -> bool {
     let moved = |from: &str, to: &str| {
         entry.get("from").and_then(Value::as_str) == Some(from)
             && entry.get("to").and_then(Value::as_str) == Some(to)
@@ -2677,6 +2708,42 @@ fn truncate_on_grapheme_boundary(text: &str, max: usize) -> (&str, bool) {
     (&text[..end], true)
 }
 
+/// Bounded preview for a ruling note: keeps the 2048-byte cap but ensures the
+/// matched ruling clause is present when it appears late in the note.
+fn truncate_ruling_preview(text: &str, max_bytes: usize) -> (String, bool) {
+    if text.len() <= max_bytes {
+        return (text.to_string(), false);
+    }
+    if let Some(sig) = crate::task::intent::detect_ruling_signals(text).first() {
+        let mut end = sig.end.min(text.len());
+        while end > 0 && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        if end <= max_bytes {
+            let (prefix, cut) = truncate_on_grapheme_boundary(text, max_bytes);
+            return (prefix.to_string(), cut);
+        }
+        let mut start = end.saturating_sub(max_bytes);
+        while start < end && !text.is_char_boundary(start) {
+            start += 1;
+        }
+        while text[start..end].len() > max_bytes {
+            let Some((_, ch)) = text[start..end].char_indices().next() else {
+                break;
+            };
+            start += ch.len_utf8();
+            while start < end && !text.is_char_boundary(start) {
+                start += 1;
+            }
+        }
+        if start < end {
+            return (text[start..end].to_string(), true);
+        }
+    }
+    let (prefix, cut) = truncate_on_grapheme_boundary(text, max_bytes);
+    (prefix.to_string(), cut)
+}
+
 /// One related ruling before its reply fields are built: the stamp the reader
 /// sees (second precision; sort and display must agree), the owning task id,
 /// the whole note (the sort key and dedupe input, never the truncated display
@@ -2841,7 +2908,7 @@ fn assemble_related_rulings(
             })
             .clone();
         let (note_text, note_truncated) =
-            truncate_on_grapheme_boundary(&candidate.note, RELATED_RULINGS_TEXT_MAX_BYTES);
+            truncate_ruling_preview(&candidate.note, RELATED_RULINGS_TEXT_MAX_BYTES);
         let at_rfc3339 = candidate
             .at
             .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
@@ -9007,7 +9074,15 @@ pub(crate) async fn claim_into(
             // A legacy claim has no seen_at to renew: it keeps main's rule
             // until a write makes it a claim object.
             let due = !held.legacy && claim::seen_at_due(&held, now);
-            if !(revive || due || backfilled || taken_back) {
+            // A repeat claim turns the holder back to this task. A subagent's
+            // call on its session's task says nothing about the session.
+            let again = !held.legacy
+                && held.holder.agent_id == holder.agent_id
+                && held.last_claimed_at.as_ref().or(held.claimed_at.as_ref()) != Some(&at);
+            if again {
+                claim::claim_again(&mut held, &at);
+            }
+            if !(revive || due || backfilled || taken_back || again) {
                 return Ok(ClaimOutcome::Held {
                     wrote: false,
                     scope,
@@ -9024,7 +9099,7 @@ pub(crate) async fn claim_into(
                 // goes to the history. A subagent resuming the session's own
                 // claim leaves the session the holder.
                 claim::replace_holder(&mut held, holder, &at, claim::EndReason::SessionEnded);
-            } else {
+            } else if revive || due || backfilled || taken_back {
                 claim::revive(&mut held, &at);
             }
             held.branch = branch;
@@ -9218,6 +9293,10 @@ pub(crate) async fn claim_into(
         // carries on from when it was claimed.
         Some(mut c) if !c.legacy && c.ended.is_none() && c.holder.session_id == session => {
             claim::revive(&mut c, &at);
+            // As above: a subagent's call does not count for the session.
+            if c.holder.agent_id == holder.agent_id {
+                claim::claim_again(&mut c, &at);
+            }
             c
         }
         Some(mut c) => {
@@ -9255,8 +9334,12 @@ pub(crate) async fn claim_into(
             worktree: None,
             branch: None,
             claimed_at: Some(at.clone()),
+            last_claimed_at: None,
+            earlier_claims: vec![],
             seen_at: Some(at),
             ended: None,
+            revived_at: None,
+            end_event_ids: vec![],
             history: prior_history,
             legacy: false,
             corrupt_downgraded: false,
@@ -10860,10 +10943,17 @@ pub async fn task_get_with_delivery(
         .unwrap_or_default();
     if let Some(obj) = summary.as_object_mut() {
         if !include_history && notes.len() > TASK_GET_RECENT_NOTES {
-            obj.insert(
-                "history".to_string(),
-                json!(notes[notes.len() - TASK_GET_RECENT_NOTES..]),
-            );
+            let (cut, recent) = notes.split_at(notes.len() - TASK_GET_RECENT_NOTES);
+            // An older version kept the handoff in the history, where the cut
+            // would hide it.
+            let full = json!({ "history": notes });
+            let handoff = session_events::handoff_entry(&full)
+                .filter(|h| cut.contains(h) && !recent.contains(h))
+                .cloned();
+            if let Some(handoff) = handoff {
+                obj.insert("last_handoff".to_string(), handoff);
+            }
+            obj.insert("history".to_string(), json!(recent));
         }
         obj.insert("history_count".to_string(), json!(notes.len()));
     }
@@ -21460,9 +21550,29 @@ exit 0
         assert_eq!(capped_note("short note"), "short note");
     }
 
-    /// Records the char count of every text handed to the embedder.
+    #[test]
+    fn ruling_excerpt_windows_map_spans_across_curly_apostrophes() {
+        let prefix = "I haven\u{2019}t decided yet. ".repeat(200);
+        let note = format!("{prefix}Owner ruled: keep the late clause.");
+        let capped = capped_ruling_note(&note);
+        assert!(
+            capped.contains("Owner ruled: keep the late clause."),
+            "bounded note must keep the late ruling clause: {capped:?}"
+        );
+        assert!(capped.chars().count() <= RULING_NOTE_MAX_CHARS);
+
+        let (preview, cut) = truncate_ruling_preview(&note, RELATED_RULINGS_TEXT_MAX_BYTES);
+        assert!(cut, "long note must be flagged as truncated");
+        assert!(
+            preview.contains("Owner ruled: keep the late clause."),
+            "bounded preview must keep the late ruling clause: {preview:?}"
+        );
+        assert!(preview.len() <= RELATED_RULINGS_TEXT_MAX_BYTES);
+    }
+
+    /// Records every text handed to the embedder.
     struct RecordingEmbedder {
-        seen: Arc<std::sync::Mutex<Vec<usize>>>,
+        seen: Arc<std::sync::Mutex<Vec<String>>>,
     }
 
     #[async_trait::async_trait]
@@ -21471,7 +21581,7 @@ exit 0
             self.seen
                 .lock()
                 .expect("recording lock")
-                .push(text.chars().count());
+                .push(text.to_string());
             StubEmbedder.embed(text).await
         }
         fn dimensions(&self) -> usize {
@@ -21490,7 +21600,34 @@ exit 0
         let _rows = ruling_candidates(&recorder, &store, "MyProj", Some(&note), ruling_deadline())
             .await
             .expect("a ruling note");
-        assert_eq!(*seen.lock().expect("recording lock"), vec![2000]);
+        let texts = seen.lock().expect("recording lock").clone();
+        assert_eq!(texts.len(), 1);
+        assert_eq!(texts[0].chars().count(), RULING_NOTE_MAX_CHARS);
+        assert!(
+            texts[0].contains("Owner: no need to wait"),
+            "embed input must keep the ruling clause: {:?}",
+            texts[0]
+        );
+
+        // A multibyte prefix can push the decision past the cap; the bounded
+        // search input must still include the matched ruling clause.
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorder: Arc<dyn Embedder> = Arc::new(RecordingEmbedder {
+            seen: Arc::clone(&seen),
+        });
+        let prefix = "é".repeat(RULING_NOTE_MAX_CHARS + 160);
+        let note = format!("{prefix} Decided to retain the index.");
+        let _rows = ruling_candidates(&recorder, &store, "MyProj", Some(&note), ruling_deadline())
+            .await
+            .expect("a ruling note");
+        let texts = seen.lock().expect("recording lock").clone();
+        assert_eq!(texts.len(), 1);
+        assert_eq!(texts[0].chars().count(), RULING_NOTE_MAX_CHARS);
+        assert!(
+            texts[0].contains("Decided to retain the index."),
+            "embed input must include the late ruling clause: {:?}",
+            texts[0]
+        );
     }
 
     /// The re-read's floor is reserved inside the total budget, not added past
@@ -25479,6 +25616,71 @@ exit 0
     }
 
     #[tokio::test]
+    async fn task_get_shows_an_old_handoff_the_cut_history_leaves_out() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        let note = |text: String| {
+            handle_task_update(
+                json!({ "namespace": "MyProj", "id": id, "note": text }),
+                emb(),
+                store.clone(),
+            )
+        };
+        let old = "handoff (compact, 2026-12-09T10:00:00Z): status in_progress.";
+        note(old.to_string()).await;
+        for n in 1..TASK_GET_RECENT_NOTES {
+            note(format!("note {n}")).await;
+        }
+        let read = read_task(&store, &id).await;
+        assert_eq!(read["task"]["history"][0]["note"], old, "{read}");
+        assert!(read["task"].get("last_handoff").is_none(), "{read}");
+
+        note("one more".to_string()).await;
+        let read = read_task(&store, &id).await;
+        assert_eq!(read["task"]["last_handoff"]["note"], old, "{read}");
+        assert_eq!(
+            read["task"]["history"].as_array().unwrap().len(),
+            TASK_GET_RECENT_NOTES,
+            "{read}"
+        );
+
+        let fresh = "handoff (compact, 2026-12-09T11:00:00Z): status in_progress.";
+        note(fresh.to_string()).await;
+        let read = read_task(&store, &id).await;
+        assert!(read["task"].get("last_handoff").is_none(), "{read}");
+        assert_eq!(
+            read["task"]["history"][TASK_GET_RECENT_NOTES - 1]["note"],
+            fresh,
+            "{read}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_fresh_claim_shows_the_latest_handoff_in_its_history() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        let old = "handoff (compact, 2026-12-09T10:00:00Z): status in_progress.";
+        handle_task_update(
+            json!({ "namespace": "MyProj", "id": id, "note": old }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        handle_task_update(
+            json!({ "namespace": "MyProj", "id": id, "note": "plain note" }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        let reply: Value = serde_json::from_str(&claim_as(&store, &id, "ses_a").await).unwrap();
+        let history = reply["task"]["history"].as_array().expect("history");
+        assert!(
+            history.iter().any(|h| h["note"] == json!(old)),
+            "the fresh claim sees the handoff: {reply}"
+        );
+    }
+
+    #[tokio::test]
     async fn task_get_reads_a_done_task_and_refuses_a_non_task() {
         let store = store_with_namespace("MyProj").await;
         let id = create_task(&store, "MyProj", "the work", 2).await;
@@ -26754,6 +26956,42 @@ exit 0
             entry.get("title_truncated").is_none(),
             "short title must not be flagged: {entry}"
         );
+    }
+
+    /// A late ruling in a long note must survive the 2048-byte preview cap:
+    /// the detector scans the whole note, so the excerpt keeps the matched
+    /// clause instead of only the prefix.
+    #[tokio::test]
+    async fn related_rulings_keeps_late_ruling_clause_in_bounded_note_preview() {
+        let store = store_with_namespace("MyProj").await;
+        let reader = create_related_task(&store, "reader", json!({ "labels": ["y"] })).await;
+        let source = create_related_task(&store, "source", json!({ "labels": ["y"] })).await;
+        let prefix = "é".repeat(2100);
+        let note = format!("{prefix} Decided to retain the index.");
+        add_dated_note(&store, &source, &note, 1).await;
+
+        let read: Value = serde_json::from_str(
+            &handle_task_get(
+                json!({ "id": reader, "namespace": "MyProj" }),
+                store.clone(),
+            )
+            .await,
+        )
+        .unwrap();
+        let entry = read["related_rulings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["task_id"] == json!(source))
+            .cloned()
+            .unwrap_or_else(|| panic!("no ruling for {source}: {read}"));
+        let note_text = entry["note"].as_str().unwrap();
+        assert!(
+            note_text.contains("Decided to retain the index."),
+            "bounded preview must keep the late ruling clause: {entry}"
+        );
+        assert!(note_text.len() <= RELATED_RULINGS_TEXT_MAX_BYTES, "{entry}");
+        assert_eq!(entry["note_truncated"], true, "{entry}");
     }
 
     /// The published contract must keep naming the bound and both flags, and

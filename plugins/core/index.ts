@@ -12780,7 +12780,8 @@ export function lastAssistantExcerpt(
       asString(message.role) === 'assistant'
     if (!assistant) continue
     const said = messageText(message.content).replace(/\s+/g, ' ').trim()
-    if (said) return said.slice(0, max)
+    if (said && !/^no response requested\.?$/i.test(said))
+      return said.slice(0, max)
   }
   return undefined
 }
