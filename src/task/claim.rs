@@ -2479,13 +2479,13 @@ mod tests {
             "src/task/mod.rs",
             "holder.agent_id",
             2,
-            "claim_into takes back only for a caller with no agent, and only that caller archives its subagent's ended claim",
+            "claim_into takes back only for a caller with no agent, and an ended subagent claim is archived for any other agent",
         ),
         (
             "src/task/mod.rs",
             "held.holder.agent_id",
-            1,
-            "the session resuming its subagent's ended claim archives that claim",
+            2,
+            "a subagent's ended claim taken by its session or a sibling is archived",
         ),
         (
             "src/task/mod.rs",

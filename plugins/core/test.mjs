@@ -2841,6 +2841,77 @@ describe("a subagent launch gets only the launching session's own task", () => {
     assert.equal(target.prompt.split(HEADER).length, 2, target.prompt)
   })
 
+  it('a second run whose lookup recovers replaces the failed header', async () => {
+    let target
+    await launch(listing([row('task-mine', 'mine')]), {
+      before: async () => {
+        target = { prompt: 'do the work' }
+        await guardSubagentPromptInjection(
+          [target],
+          'ns',
+          null,
+          'mine',
+          undefined,
+          {
+            deadline: Date.now() - 1
+          }
+        )
+        await guardSubagentPromptInjection([target], 'ns', null, 'mine')
+      }
+    })
+    assert.equal(target.prompt.split(HEADER).length, 2, target.prompt)
+    assert.ok(target.prompt.includes('### Block of task-mine'), target.prompt)
+  })
+
+  it('a nested OpenCode child that joins a chain known from a reload gets its task', async () => {
+    const root = canonicalTempDir('ns-core-launch-nested-')
+    try {
+      mkdirSync(join(root, '.NeuroStrata'), { recursive: true })
+      writeFileSync(
+        join(root, '.NeuroStrata', 'active_session.json'),
+        JSON.stringify({ session_parents: { mid: 'mine' } })
+      )
+      const { prompt } = await launch(listing([row('task-mine', 'mine')]), {
+        event: { sessionID: 'leaf' },
+        viaOpenCode: true,
+        projectDir: root,
+        session: {
+          get: async ({ sessionID }) =>
+            sessionID === 'leaf'
+              ? { id: sessionID, parentID: 'mid' }
+              : { id: sessionID }
+        }
+      })
+      assert.ok(prompt.includes('### Block of task-mine'), prompt)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it("another session's claim does not change which own task a session's launch gets", async () => {
+    const claim = (id, session_id) =>
+      handleHookEvent({
+        hook_event_name: 'PreToolUse',
+        tool_name: 'neurostrata_task_claim',
+        tool_input: { id, namespace: 'ns' },
+        session_id
+      })
+    const { prompt } = await launch(
+      listing([
+        row('task-x', 'mine'),
+        row('task-y', 'mine'),
+        row('task-z', 'other')
+      ]),
+      {
+        before: async () => {
+          await claim('task-y', 'mine')
+          await claim('task-z', 'other')
+        }
+      }
+    )
+    assert.ok(prompt.includes('### Block of task-y'), prompt)
+  })
+
   it('a row that only matches the query is not taken', async () => {
     const { prompt } = await launch(
       listing([row('task-10', 'other'), row('task-1', 'mine')])

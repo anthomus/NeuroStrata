@@ -11,6 +11,8 @@ import {
   initialize,
   isSubagentTool,
   launchTaskAfter,
+  launchTaskOf,
+  updateLaunchTask,
   loadDaemonToken,
   markWorkingSetTouches,
   parseGuardValidate,
@@ -94,7 +96,6 @@ function createOpenClawShim() {
   let sessionProjectDir: string | undefined
   let activeSessionId: string | null = null
   let activeTaskId: string | null = null
-  let launchTaskId: string | null = null
   let mutationsSinceNote = 0
   const mutationsByScope: Map<string, number> = new Map()
 
@@ -277,7 +278,6 @@ function createOpenClawShim() {
     resetState()
     activeSessionId = null
     activeTaskId = null
-    launchTaskId = null
     mutationsSinceNote = 0
     mutationsByScope.clear()
   }
@@ -471,12 +471,11 @@ function createOpenClawShim() {
           targets.push(nested)
       }
       // Claims carry the host session id (#919), so the launch gets only a
-      // task that session holds. A host that sends no id keeps the task this
-      // process saw claimed.
+      // task that session holds. A host that sends no id gets no task.
       await guardSubagentPromptInjection(
         targets,
         config.namespace,
-        launchTaskId,
+        launchTaskOf(hostSession),
         hostSession,
         hostAgentId
       )
@@ -556,10 +555,12 @@ function createOpenClawShim() {
       }
       if (toolName.includes('neurostrata_task_complete')) activeTaskId = null
       else if (taskId) activeTaskId = taskId
-      launchTaskId = launchTaskAfter(
-        toolName.slice(toolName.indexOf('neurostrata_')),
-        toolInput,
-        launchTaskId
+      updateLaunchTask(hostSession, (current) =>
+        launchTaskAfter(
+          toolName.slice(toolName.indexOf('neurostrata_')),
+          toolInput,
+          current
+        )
       )
     }
     return {

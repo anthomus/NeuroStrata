@@ -1209,6 +1209,8 @@ export declare function launchTaskAfter(toolName: string, args: Record<string, u
 export declare function launchTaskAfterCodeMode(calls: CodeModeInspection['taskCalls'], current: string | null): string | null;
 export declare let activeSessionId: string | null;
 export declare let activeTaskId: string | null;
+export declare function updateLaunchTask(session: string | null | undefined, next: (current: string | null) => string | null): void;
+export declare function launchTaskOf(session: string | null | undefined): string | null;
 export declare let mutationsSinceNote: number;
 /**
  * Per-(session, task, worktree) Breath mutation counters (#572) so mutations

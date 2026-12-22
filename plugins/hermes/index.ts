@@ -13,6 +13,8 @@ import {
   initialize,
   isSubagentTool,
   launchTaskAfter,
+  launchTaskOf,
+  updateLaunchTask,
   loadDaemonToken,
   markWorkingSetTouches,
   parseGuardValidate,
@@ -76,7 +78,6 @@ function createHermesShim() {
   let sessionProjectDir: string | undefined
   let activeSessionId: string | null = null
   let activeTaskId: string | null = null
-  let launchTaskId: string | null = null
   let mutationsSinceNote = 0
   const mutationsByScope: Map<string, number> = new Map()
   let executeRegistered = false
@@ -299,7 +300,6 @@ function createHermesShim() {
     resetState()
     activeSessionId = null
     activeTaskId = null
-    launchTaskId = null
     mutationsSinceNote = 0
     mutationsByScope.clear()
   }
@@ -316,8 +316,7 @@ function createHermesShim() {
     }
     if (targets.length === 0) targets.push(asRecord(input))
     // Claims carry the host session id (#919), so the launch gets only a task
-    // that session holds. A host that sends no id keeps the task this process
-    // saw claimed.
+    // that session holds. A host that sends no id gets no task.
     const hostSession =
       asString(input?.session_id) ??
       asString(input?.sessionId) ??
@@ -326,7 +325,7 @@ function createHermesShim() {
     await guardSubagentPromptInjection(
       targets,
       config.namespace,
-      launchTaskId,
+      launchTaskOf(hostSession),
       hostSession,
       hostAgentId
     )
@@ -556,7 +555,9 @@ function createHermesShim() {
       }
       if (name === 'neurostrata_task_complete') activeTaskId = null
       else if (taskId) activeTaskId = taskId
-      launchTaskId = launchTaskAfter(name, args, launchTaskId)
+      updateLaunchTask(hostSession, (current) =>
+        launchTaskAfter(name, args, current)
+      )
     }
 
     if (HERMES_MUTATING_TOOLS.includes(name)) {
@@ -649,7 +650,9 @@ function createHermesShim() {
       session_id: hostSession,
       tool_use_id: event.tool_use_id
     })
-    launchTaskId = launchTaskAfter(name, toolInput, launchTaskId)
+    updateLaunchTask(hostSession, (current) =>
+      launchTaskAfter(name, toolInput, current)
+    )
     if (isSubagentTool(name)) {
       await injectSubagent({
         tool: name,
