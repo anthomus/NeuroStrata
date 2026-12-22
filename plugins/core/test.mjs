@@ -158,6 +158,7 @@ import {
   extractRepoFilePaths,
   enrichAndInjectSubagentPrompt,
   resolveSessionParent,
+  launchToolName,
   guardSubagentPromptInjection,
   resolveSubagentPromptInjection,
   resolveActiveTaskFromDaemon,
@@ -2936,6 +2937,21 @@ describe("a subagent launch gets only the launching session's own task", () => {
       }
     })
     assert.ok(prompt.includes('### Block of task-b'), prompt)
+  })
+
+  it('launchToolName strips only a namespace', () => {
+    for (const [name, want] of [
+      ['Task', 'Task'],
+      ['functions.Task', 'Task'],
+      ['mcp__harness__Task', 'Task'],
+      ['openclaw_Task', 'Task'],
+      ['mcp__jira__create_task', null],
+      ['mcp__jira__create__task', null],
+      ['functions.create_task', null],
+      ['my_task', null],
+      ['openclaw_create_task', null]
+    ])
+      assert.equal(launchToolName(name, ['openclaw']), want, name)
   })
 
   it('a row that only matches the query is not taken', async () => {

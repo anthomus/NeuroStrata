@@ -10,6 +10,7 @@ import {
   guardSubagentPromptInjection,
   initialize,
   isSubagentTool,
+  launchToolName,
   loadDaemonToken,
   markWorkingSetTouches,
   parseGuardValidate,
@@ -391,16 +392,8 @@ function createOpenClawShim() {
   // function namespace), `mcp__<server>__Task` (MCP) and `openclaw_Task`
   // (runner prefix). Only these namespaces normalize: a plain tool such as
   // `my_task` must not be mistaken for a subagent launch.
-  const OPENCLAW_TOOL_NAMESPACES = new Set(['functions', 'mcp', 'openclaw'])
-
   function normalizeOpenClawToolName(name: string): string {
-    if (isSubagentTool(name)) return name
-    const parts = name.split(/[.:_]+/).filter(Boolean)
-    if (parts.length < 2) return name
-    const bare = parts[parts.length - 1]
-    return OPENCLAW_TOOL_NAMESPACES.has(parts[0]) && isSubagentTool(bare)
-      ? bare
-      : name
+    return launchToolName(name, ['openclaw']) ?? name
   }
 
   function guardToHookResponse(guard: OpenClawGuard): Record<string, unknown> {

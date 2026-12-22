@@ -6540,6 +6540,28 @@ export function isSubagentTool(name) {
     return SUBAGENT_TOOLS.has(name);
 }
 /**
+ * The launch tool a namespaced spelling names, or null: `mcp__<server>__X`,
+ * `functions.X` or `<prefix>_X`, where X must be a launch name whole. Only
+ * the namespace is stripped, so `mcp__jira__create_task` is no launch.
+ */
+export function launchToolName(name, prefixes = []) {
+    if (isSubagentTool(name))
+        return name;
+    let rest = null;
+    if (name.startsWith('mcp__')) {
+        const parts = name.split('__');
+        rest = parts.length === 3 ? parts[2] : null;
+    }
+    else if (name.startsWith('functions.')) {
+        rest = name.slice('functions.'.length);
+    }
+    else {
+        const prefix = prefixes.find((p) => name.startsWith(`${p}_`));
+        rest = prefix ? name.slice(prefix.length + 1) : null;
+    }
+    return rest && isSubagentTool(rest) ? rest : null;
+}
+/**
  * Whether a hook event comes from a subagent. A subagent shares its parent's
  * session id, so a missed signal lets it take the only copy of a changed rule
  * and the main agent never sees it. Every field the hosts are known to send is
@@ -10938,17 +10960,8 @@ function createOpenClawShim() {
     // function namespace), `mcp__<server>__Task` (MCP) and `openclaw_Task`
     // (runner prefix). Only these namespaces normalize: a plain tool such as
     // `my_task` must not be mistaken for a subagent launch.
-    const OPENCLAW_TOOL_NAMESPACES = new Set(['functions', 'mcp', 'openclaw']);
     function normalizeOpenClawToolName(name) {
-        if (isSubagentTool(name))
-            return name;
-        const parts = name.split(/[.:_]+/).filter(Boolean);
-        if (parts.length < 2)
-            return name;
-        const bare = parts[parts.length - 1];
-        return OPENCLAW_TOOL_NAMESPACES.has(parts[0]) && isSubagentTool(bare)
-            ? bare
-            : name;
+        return launchToolName(name, ['openclaw']) ?? name;
     }
     function guardToHookResponse(guard) {
         if (guard.verdict === 'reject') {
