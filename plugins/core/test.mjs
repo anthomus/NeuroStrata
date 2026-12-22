@@ -2816,6 +2816,31 @@ describe("a subagent launch gets only the launching session's own task", () => {
     }
   })
 
+  it('a task the caller names beats the newest listed one in this worktree', async () => {
+    const root = canonicalTempDir('ns-core-launch-named-')
+    try {
+      mkdirSync(join(root, '.NeuroStrata'), { recursive: true })
+      writeFileSync(
+        join(root, '.NeuroStrata', 'active_session.json'),
+        JSON.stringify({ sessions: { mine: { task_id: 'task-y' } } })
+      )
+      let target
+      await launch(
+        listing([row('task-y', 'mine', root), row('task-x', 'mine')]),
+        {
+          projectDir: root,
+          before: async () => {
+            target = { prompt: 'do the work' }
+            await enrichAndInjectSubagentPrompt(target, 'ns', 'task-x', 'mine')
+          }
+        }
+      )
+      assert.ok(target.prompt.includes('### Block of task-x'), target.prompt)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
   it("an OpenCode child's newer claim as a subagent beats its early claim", async () => {
     const root = canonicalTempDir('ns-core-launch-child2-')
     try {

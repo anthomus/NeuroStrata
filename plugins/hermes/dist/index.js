@@ -8318,7 +8318,8 @@ export async function resolveSubagentPromptInjection(namespace, knownTaskId, ses
         const named = id && id === knownTaskId ? 1 : 0;
         const listed = at >= 0 ? 1000 - Math.min(at, 999) : 0;
         const here = rank > OWN_TASK_RANK ? 1 : 0;
-        return 1 + here + 2 * listed + 2000 * named + 4000 * whose;
+        // Each weight is above the sum of all below it.
+        return 1 + here + 2 * listed + 4000 * named + 8000 * whose;
     };
     // Without the caller's session no task can be shown to be its own.
     if (!session)

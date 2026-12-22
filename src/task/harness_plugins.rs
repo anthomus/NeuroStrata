@@ -160,6 +160,14 @@ const hasWorkingSet = typeof mod.WORKING_SET_FRAME_OPEN === "string";
 let failedEventName;
 // The tool of the failed event: a subagent launch is never refused.
 let failedToolName;
+// A launch by its bare name or a prefixed spelling (`functions.Task`,
+// `openclaw_Task`, `mcp__harness__Task`), as the OpenClaw shim reads it.
+function isLaunch(name) {
+  if (typeof mod.isSubagentTool !== "function" || typeof name !== "string" || !name) return false;
+  if (mod.isSubagentTool(name)) return true;
+  const parts = name.split(/[.:_]+/).filter(Boolean);
+  return parts.length > 1 && ["functions", "mcp", "openclaw", HARNESS].includes(parts[0]) && mod.isSubagentTool(parts[parts.length - 1]);
+}
 
 async function main() {
   // Redirect all diagnostic logging to stderr so stdout carries only the
@@ -318,7 +326,7 @@ main().catch(async (err) => {
   }
   // A subagent launch is never refused: it goes ahead without the task
   // context the failed hook could not add.
-  if (typeof mod.isSubagentTool === "function" && mod.isSubagentTool(failedToolName ?? "")) {
+  if (isLaunch(failedToolName)) {
     await writeStdout(JSON.stringify(process.env.NEUROSTRATA_HOOK_EVENT
       ? { permissionDecision: "allow" }
       : { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "allow" } }));
@@ -6665,6 +6673,9 @@ export default {};
             input["toolName"] = json!("Agent");
             input["tool_name"] = json!("Task");
         }
+        if flags.contains(&"PREFIXED_LAUNCH") {
+            input["tool_name"] = json!("functions.Task");
+        }
         child
             .stdin
             .take()
@@ -6714,7 +6725,8 @@ export default {};
     /// a bundle that exports `handlePostToolUseEvent` gets it through
     /// `handleHookEvent`. A failed event replies in its own shape: Stop gets
     /// `{}` with exit code 2 (a block for Claude Code), PreToolUse a deny (an
-    /// unnamed event counts as one), and every other event `{}`.
+    /// unnamed event counts as one) except a subagent launch, which is
+    /// allowed, and every other event `{}`.
     #[allow(clippy::type_complexity)]
     #[test]
     fn installed_runner_replies_in_the_shape_of_the_event() {
@@ -6818,7 +6830,16 @@ export default {};
             );
         }
         // A subagent launch is never refused, even when the hook fails.
-        let allows: [DenyCase<'_>; 3] = [
+        let allows: [DenyCase<'_>; 4] = [
+            (
+                Some("PreToolUse"),
+                None,
+                &["THROW", "PREFIXED_LAUNCH"],
+                json!({ "hookSpecificOutput": {
+                    "hookEventName": "PreToolUse",
+                    "permissionDecision": "allow"
+                }}),
+            ),
             (
                 None,
                 Some("preToolUse"),
