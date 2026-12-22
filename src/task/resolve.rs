@@ -182,48 +182,34 @@ pub(crate) async fn renew_seen_at(
     folder: Option<&str>,
     call: claim::ReviveCall,
 ) -> bool {
-    let caller = Caller {
-        session_id: caller_session,
+    renew_seen_at_with(
+        store,
+        namespace,
+        task_id,
+        caller_session,
+        now,
         folder,
-        agent_id: None,
-    };
-    let revive = match call {
-        claim::ReviveCall::Write => Revive::AnyEnd,
-        claim::ReviveCall::Read => Revive::Never,
-    };
-    renew_seen_at_and(store, namespace, task_id, &caller, || now, revive, |_| {}).await
+        call,
+        None,
+    )
+    .await
 }
 
-/// Which ended claim a locked renewal may revive.
-#[derive(Debug, Clone, Copy)]
-pub(crate) enum Revive<'a> {
-    /// A read: never revive.
-    Never,
-    /// A working call: revive the holder session's recent end.
-    AnyEnd,
-    /// Revive only the end the caller saw when it chose the task. A caller
-    /// that saw the claim live must not revive an end that landed after it
-    /// chose, such as a `/clear` whose successor is about to take over.
-    SeenEnd(&'a claim::Ended),
-}
-
-/// [`renew_seen_at`], and `also` edits the task object in the same locked
-/// write, so a caller's extra fields land only when the renewal does and
-/// cannot overwrite a writer that committed in between. `also` runs only
-/// when `seen_at` was due, so a revival inside the refresh window writes
-/// the claim without it. `clock` is read once under the lock, after the
-/// reload, so a caller that waited behind another renewal judges that
-/// renewal's stamp by the time it holds the lock.
-pub(crate) async fn renew_seen_at_and(
+/// [`renew_seen_at`], plus `on_refresh`: applied to the task object in the
+/// same locked save, only when the renewal refreshes `seen_at` (never on a
+/// revival) and the previous stamp is not in the future (a stepped-back
+/// clock is repaired, not sampled). A file lookup's count rides on it.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn renew_seen_at_with(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
     task_id: &str,
-    caller: &Caller<'_>,
-    clock: impl FnOnce() -> i64,
-    revive: Revive<'_>,
-    also: impl FnOnce(&mut serde_json::Map<String, Value>),
+    caller_session: &str,
+    now: i64,
+    folder: Option<&str>,
+    call: claim::ReviveCall,
+    on_refresh: Option<&(dyn Fn(&mut serde_json::Map<String, Value>) + Sync)>,
 ) -> bool {
-    let (caller_session, folder) = (caller.session_id, caller.folder);
     if !claim::is_session(Some(caller_session)) {
         return false;
     }
@@ -235,7 +221,6 @@ pub(crate) async fn renew_seen_at_and(
     if task.status() != super::machine::Status::InProgress {
         return false;
     }
-    let now = clock();
     let value = task
         .payload
         .metadata
@@ -260,25 +245,27 @@ pub(crate) async fn renew_seen_at_and(
     let at = chrono::DateTime::from_timestamp(now, 0)
         .map(|t| t.format("%Y-%m-%dT%H:%M:%SZ").to_string())
         .unwrap_or_else(super::machine::timestamp);
-    let may_revive = match revive {
-        Revive::Never => false,
-        Revive::AnyEnd => true,
-        Revive::SeenEnd(seen) => c.ended.as_ref() == Some(seen),
-    } && claim::may_revive(&c, now, claim::ReviveCall::Write);
-    let count = claim::seen_at_due(&c, now);
+    let mut sample = false;
     match claim::state(&c, claim::updated_at_of(Some(&value), now), now) {
-        KernelClaimState::EndedByHolderSession if may_revive => claim::revive(&mut c, &at),
+        KernelClaimState::EndedByHolderSession if claim::may_revive(&c, now, call) => {
+            claim::revive(&mut c, &at)
+        }
         KernelClaimState::Live | KernelClaimState::Stale
             if c.ended.is_none() && claim::seen_at_due(&c, now) =>
         {
+            sample = !c
+                .seen_at
+                .as_deref()
+                .and_then(|t| gate::age_of_timestamp(t, now))
+                .is_some_and(|age| age < 0);
             c.seen_at = Some(at)
         }
         _ => return false,
     }
     let obj = super::task_obj_mut(&mut task.payload);
     claim::write_claim(obj, &c, None);
-    if count {
-        also(obj);
+    if let Some(on_refresh) = on_refresh.filter(|_| sample) {
+        on_refresh(obj);
     }
     if let Err(e) = super::save_task(store, namespace, task_id, vector, task.payload).await {
         tracing::warn!("renewing the claim on {task_id} failed: {e}");
@@ -793,126 +780,6 @@ mod tests {
             "an end older than the bound does not revive"
         );
         assert!(stored_claim(&store, ns).await.ended.is_some());
-    }
-
-    fn count_one(obj: &mut serde_json::Map<String, Value>) {
-        obj.insert("counted".into(), json!(true));
-    }
-
-    async fn counted(store: &Arc<dyn VectorStore>, ns: &str) -> bool {
-        let (_, p) = store.get(ns, "task-r").await.unwrap().unwrap();
-        p.metadata["task"]["counted"] == json!(true)
-    }
-
-    /// The locked renewal reads only the clock it is given, so these checks
-    /// hold for an injected time decades before or after the wall clock.
-    #[tokio::test]
-    async fn renewal_reads_only_the_clock_it_is_given() {
-        for now in [1_000_000_000, 4_000_000_000] {
-            let (store, ns) = renew_store(&iso(now - 100), false).await;
-            assert!(
-                !renew_seen_at(
-                    &store,
-                    ns,
-                    "task-r",
-                    "ses-a",
-                    now,
-                    None,
-                    claim::ReviveCall::Write
-                )
-                .await,
-                "a fresh stamp at {now} is not renewed"
-            );
-            let (store, ns) = renew_store(&iso(now - 30), true).await;
-            assert!(
-                renew_seen_at(
-                    &store,
-                    ns,
-                    "task-r",
-                    "ses-a",
-                    now,
-                    None,
-                    claim::ReviveCall::Write
-                )
-                .await,
-                "a recent end at {now} is revived"
-            );
-            assert_eq!(stored_claim(&store, ns).await.seen_at, Some(iso(now)));
-        }
-    }
-
-    /// A caller that chose the task while its claim was live does not
-    /// revive an end that landed after the choice; a caller revives only
-    /// the end it saw.
-    #[tokio::test]
-    async fn a_renewal_revives_only_the_end_its_caller_saw() {
-        let now = 1_800_000_000;
-        let caller = Caller {
-            session_id: "ses-a",
-            folder: None,
-            agent_id: None,
-        };
-        let (store, ns) = renew_store(&iso(now - 600), true).await;
-        let end = stored_claim(&store, ns).await.ended.unwrap();
-        let mut other_end = end.clone();
-        other_end.at = iso(now - 900);
-        for (revive, why) in [
-            (Revive::Never, "the caller saw the claim live"),
-            (Revive::SeenEnd(&other_end), "the caller saw an earlier end"),
-        ] {
-            assert!(
-                !renew_seen_at_and(&store, ns, "task-r", &caller, || now, revive, count_one).await,
-                "{why}"
-            );
-            assert!(stored_claim(&store, ns).await.ended.is_some(), "{why}");
-            assert!(!counted(&store, ns).await, "{why}");
-        }
-        assert!(
-            renew_seen_at_and(
-                &store,
-                ns,
-                "task-r",
-                &caller,
-                || now,
-                Revive::SeenEnd(&end),
-                count_one
-            )
-            .await
-        );
-        assert!(stored_claim(&store, ns).await.ended.is_none(), "revived");
-        assert!(
-            counted(&store, ns).await,
-            "seen_at was due, so the revival counts"
-        );
-    }
-
-    /// A revival inside the refresh window writes the claim but not the
-    /// caller's extra fields, so a count moves at most once per
-    /// SEEN_AT_REFRESH_SECS.
-    #[tokio::test]
-    async fn a_revival_inside_the_refresh_window_does_not_count() {
-        let now = 1_800_000_000;
-        let caller = Caller {
-            session_id: "ses-a",
-            folder: None,
-            agent_id: None,
-        };
-        let (store, ns) = renew_store(&iso(now - 30), true).await;
-        assert!(
-            renew_seen_at_and(
-                &store,
-                ns,
-                "task-r",
-                &caller,
-                || now,
-                Revive::AnyEnd,
-                count_one
-            )
-            .await,
-            "the claim is revived"
-        );
-        assert!(stored_claim(&store, ns).await.ended.is_none());
-        assert!(!counted(&store, ns).await, "seen_at was 30 s old");
     }
 
     /// P2-9: naming the holder's id from another folder neither renews nor

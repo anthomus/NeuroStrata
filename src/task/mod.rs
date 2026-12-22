@@ -7578,11 +7578,6 @@ async fn record_graph_query_inner(
     // dropping the lookup: redact the hint before either history write so a
     // pasted credential cannot survive in either log.
     let hint = crate::secrets::redact(query_hint).0;
-    let entry_str = format!(
-        "{}:{}",
-        tool_name,
-        hint.chars().take(80).collect::<String>()
-    );
     let mut project_root: Option<String> = caller_root
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -7672,28 +7667,7 @@ async fn record_graph_query_inner(
                 let obj = task_obj_mut(&mut payload);
                 // Re-check under the lock: the task may have left in_progress.
                 if obj.get("status").and_then(Value::as_str) == Some(Status::InProgress.as_str()) {
-                    let count = obj
-                        .get("graph_queries_count")
-                        .and_then(|v| v.as_i64())
-                        .unwrap_or(0)
-                        + 1;
-                    obj.insert("graph_queries_count".to_string(), json!(count));
-                    obj.insert("graph_queried".to_string(), json!(true));
-                    let mut recent: Vec<String> = obj
-                        .get("recent_queries")
-                        .and_then(|v| v.as_array())
-                        .map(|arr| {
-                            arr.iter()
-                                .filter_map(|x| x.as_str().map(String::from))
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    recent.push(entry_str.clone());
-                    if recent.len() > 10 {
-                        let drop_n = recent.len() - 10;
-                        recent.drain(0..drop_n);
-                    }
-                    obj.insert("recent_queries".to_string(), json!(recent));
+                    stamp_graph_queries(obj, tool_name, &[query_hint]);
                     let _ = store.upsert(&ns, &r.id, vec, payload).await;
                 }
             }
@@ -7757,6 +7731,41 @@ async fn record_graph_query_inner(
     }
 }
 
+/// Add one graph-query sample to a task object: `graph_queries_count` + 1,
+/// `graph_queried`, and one `recent_queries` entry per hint (redacted, cut to
+/// 80 characters; the newest 10 kept).
+pub(crate) fn stamp_graph_queries(obj: &mut Map<String, Value>, tool_name: &str, hints: &[&str]) {
+    let count = obj
+        .get("graph_queries_count")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0)
+        + 1;
+    obj.insert("graph_queries_count".to_string(), json!(count));
+    obj.insert("graph_queried".to_string(), json!(true));
+    let mut recent: Vec<String> = obj
+        .get("recent_queries")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default();
+    for hint in hints {
+        let hint = crate::secrets::redact(hint).0;
+        recent.push(format!(
+            "{}:{}",
+            tool_name,
+            hint.chars().take(80).collect::<String>()
+        ));
+    }
+    if recent.len() > 10 {
+        let drop_n = recent.len() - 10;
+        recent.drain(0..drop_n);
+    }
+    obj.insert("recent_queries".to_string(), json!(recent));
+}
+
 /// Session identifier stamped onto a receipt whose call carried no session:
 /// a process-local id, so local runs still attribute an event. The daemon's
 /// environment is not read, because one daemon serves every session.
@@ -7771,35 +7780,28 @@ pub(crate) fn current_session_id() -> String {
 /// that writes `events[]` receipts; every outcome field comes from the real
 /// handler response. It keeps a caller-supplied `task_id` for attribution and
 /// otherwise falls back to the stable active in-progress task, then bumps the
-/// additive-only `tool_invocations` counter. Legacy
-/// `queries[]` rows and the `graph_queries_count`/`graph_queried` stamps belong
+/// additive-only `tool_invocations` counter. Legacy `queries[]` rows belong
 /// exclusively to the handler-internal recorders. Receipts stay in the local
 /// JSON ledger — never memory rows, so no ReBAC or mesh surface sees them.
+///
+/// `lookup_paths` are the files a file lookup looked up. A file lookup that
+/// did not fail adds its graph-query sample to the caller's own task only in
+/// the claim renewal's `seen_at` refresh (see [`resolve::renew_seen_at_with`]):
+/// at most once per refresh window, never on a revival.
 pub async fn record_tool_receipt(
-    store: &Arc<dyn VectorStore>,
-    fields: tool_receipts::ReceiptFields,
-    caller_root: Option<&str>,
-) {
-    record_tool_receipt_with(store, fields, caller_root, true).await
-}
-
-/// [`record_tool_receipt`]; `renew_claim: false` leaves the claim renewal to
-/// the handler. A file lookup renews in its own handler so the renewal's
-/// write carries its lookup count; a receipt renewal would carry none.
-pub async fn record_tool_receipt_with(
     store: &Arc<dyn VectorStore>,
     mut fields: tool_receipts::ReceiptFields,
     caller_root: Option<&str>,
-    renew_claim: bool,
+    lookup_paths: &[String],
 ) {
     if check_namespace(&fields.namespace).is_err() {
         return;
     }
     let ns = crate::server::resolve_namespace(store, &fields.namespace).await;
 
-    // Review fix round 2: ATTRIBUTION ONLY. Never touch `graph_queries_count`,
-    // `graph_queried` or `recent_queries`; those belong exclusively to the
-    // handler-internal recorders, and bumping them here double-counts a dispatch.
+    // Review fix round 2: ATTRIBUTION ONLY, except a file lookup's sample,
+    // which rides on the claim renewal below. Other tools' counts belong to
+    // the handler-internal recorders; bumping them here double-counts.
     //
     // Panel C15: a non-empty `fields.task_id` is the caller's real task context
     // and always wins. The generic MCP dispatch forwards no task id, but it does
@@ -7838,11 +7840,22 @@ pub async fn record_tool_receipt_with(
                         agent_id: None,
                     };
                     let own = resolve::active_task_for(&rows, &caller, is_active);
-                    if let Some(row) = own.filter(|r| {
-                        renew_claim
-                            && resolve::renewal_due(r, &caller, now, claim::ReviveCall::Write)
-                    }) {
-                        resolve::renew_seen_at(
+                    if let Some(row) = own
+                        .filter(|r| resolve::renewal_due(r, &caller, now, claim::ReviveCall::Write))
+                    {
+                        let hints: Vec<&str> = lookup_paths.iter().map(String::as_str).collect();
+                        let lookup_ran = fields.tool == "neurostrata_memories_for_file"
+                            && !hints.is_empty()
+                            && !matches!(
+                                fields.status,
+                                tool_receipts::ReceiptStatus::Failed
+                                    | tool_receipts::ReceiptStatus::Unsupported
+                            );
+                        let sample: &(dyn Fn(&mut Map<String, Value>) + Sync) =
+                            &|obj: &mut Map<String, Value>| {
+                                stamp_graph_queries(obj, "neurostrata_memories_for_file", &hints)
+                            };
+                        resolve::renew_seen_at_with(
                             store,
                             &ns,
                             &row.id,
@@ -7850,6 +7863,7 @@ pub async fn record_tool_receipt_with(
                             now,
                             worktree,
                             claim::ReviveCall::Write,
+                            lookup_ran.then_some(sample),
                         )
                         .await;
                     }
@@ -16859,7 +16873,7 @@ mod tests {
             "q",
             "r",
         );
-        record_tool_receipt(&store, fields, None).await;
+        record_tool_receipt(&store, fields, None, &[]).await;
 
         let ledger = worktree.join(".NeuroStrata").join("session_queries.json");
         assert!(
@@ -18239,7 +18253,7 @@ exit 0
         // tempdir instead of walking out to the enclosing worktree root.
         std::fs::create_dir_all(tmp.path().join(".NeuroStrata")).unwrap();
         let caller_root = tmp.path().to_str().unwrap().to_string();
-        record_tool_receipt(&store, fields, Some(&caller_root)).await;
+        record_tool_receipt(&store, fields, Some(&caller_root), &[]).await;
 
         // Counters and task metadata must be byte-identical after recording.
         let after = store
@@ -18466,7 +18480,7 @@ exit 0
             1,
         );
         assert!(fields.task_id.is_empty());
-        record_tool_receipt(&store, fields, Some(&caller_root)).await;
+        record_tool_receipt(&store, fields, Some(&caller_root), &[]).await;
 
         let ledger: Value = serde_json::from_str(
             &std::fs::read_to_string(tmp.path().join(".NeuroStrata/session_queries.json"))
@@ -18554,7 +18568,7 @@ exit 0
             1,
         );
         assert!(fields.task_id.is_empty());
-        record_tool_receipt(&store, fields, Some(&caller_root)).await;
+        record_tool_receipt(&store, fields, Some(&caller_root), &[]).await;
 
         assert_eq!(
             receipt_attributed_task(&tmp).as_deref(),
@@ -18604,7 +18618,7 @@ exit 0
             false,
             1,
         );
-        record_tool_receipt(&store, fields, Some(&caller_root)).await;
+        record_tool_receipt(&store, fields, Some(&caller_root), &[]).await;
 
         assert_eq!(
             receipt_attributed_task(&tmp).as_deref(),
@@ -18654,7 +18668,7 @@ exit 0
             false,
             1,
         );
-        record_tool_receipt(&store, fields, Some(&caller_root)).await;
+        record_tool_receipt(&store, fields, Some(&caller_root), &[]).await;
 
         assert_eq!(
             receipt_attributed_task(&tmp).as_deref(),
@@ -18698,7 +18712,7 @@ exit 0
             false,
             1,
         );
-        record_tool_receipt(&store, fields, Some(&caller_root)).await;
+        record_tool_receipt(&store, fields, Some(&caller_root), &[]).await;
 
         assert_ne!(
             receipt_attributed_task(&tmp).as_deref(),
@@ -18734,7 +18748,7 @@ exit 0
             1,
         );
         fields.task_id = "explicit-task".to_string();
-        record_tool_receipt(&store, fields, Some(&caller_root)).await;
+        record_tool_receipt(&store, fields, Some(&caller_root), &[]).await;
 
         assert_eq!(
             receipt_attributed_task(&tmp).as_deref(),
@@ -23128,7 +23142,7 @@ exit 0
             "q",
             "r",
         );
-        record_tool_receipt(&store, fields, Some(nowhere.to_str().unwrap())).await;
+        record_tool_receipt(&store, fields, Some(nowhere.to_str().unwrap()), &[]).await;
         std::env::remove_var("NEUROSTRATA_PROJECT_ROOT");
         assert!(!nowhere.join(".NeuroStrata").exists());
         assert!(!ledger_at(&home).exists());

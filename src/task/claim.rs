@@ -2493,8 +2493,8 @@ mod tests {
         (
             "src/task/resolve.rs",
             "agent_id:",
-            2,
-            "Caller carries the fragment into the resolver; renew_seen_at builds a session Caller with none",
+            1,
+            "Caller carries the fragment into the resolver",
         ),
         (
             "src/task/resolve.rs",
@@ -2536,8 +2536,8 @@ mod tests {
         (
             "src/server.rs",
             "agent_id:",
-            4,
-            "the claim and update paths build the holder from the argument; two resolver callers carry no agent",
+            3,
+            "the claim and update paths build the holder from the argument; one resolver caller carries no agent",
         ),
     ];
 
