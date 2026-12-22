@@ -2466,9 +2466,11 @@ async function resolveSessionParentBounded(sessionId, folder) {
  * file recall): places the session's whole chain, up to a session the host
  * confirmed as a root, joining lookups still out, also a known parent's own.
  * Waits at most the plugin's per-call limit (`requestTimeoutMs`). Returns
- * false when the host has not answered by then: the caller then sends no
- * identity at all, never the child as a top-level session. The lookup that
- * ran late is let go, so the next identity call asks the host again.
+ * false when the host has not answered by then, or its lookup failed (an
+ * error, an answer that does not name the session, a malformed parent): the
+ * caller then sends no identity at all, never the session under its own id,
+ * since an OpenCode subagent's own id never holds its parent's claim. A late
+ * or failed lookup is let go, so the next identity call asks the host again.
  */
 async function resolveCallerSessionParent(sessionId, folder) {
     if (!sessionId)
@@ -2476,6 +2478,9 @@ async function resolveCallerSessionParent(sessionId, folder) {
     const deadline = Date.now() + config.requestTimeoutMs;
     for (let depth = 0; depth <= SESSION_PARENT_MAX_DEPTH; depth++) {
         const top = rootSessionOf(sessionId);
+        // A lookup that failed before is asked again rather than trusted.
+        if (unresolvedSessionLookups.has(top) && hostSessionGet() !== null)
+            unresolvedSessionLookups.delete(top);
         if (!sessionParentLookupNeeded(top, folder))
             return true;
         const lookup = sessionParentLookup(top, folder);
@@ -2495,11 +2500,17 @@ async function resolveCallerSessionParent(sessionId, folder) {
             }
             return false;
         }
+        if (unresolvedSessionLookups.has(top))
+            return false;
     }
     return !sessionParentLookupNeeded(rootSessionOf(sessionId), folder);
 }
 /** Why an identity call was not sent: the host did not place its session. */
 function unplacedSessionMessage(sessionId) {
+    if (unresolvedSessionLookups.has(rootSessionOf(sessionId)))
+        return (`NeuroStrata: OpenCode's lookup of session ${sessionId} failed, so ` +
+            `whether it is a subagent is unknown and this call was not sent under ` +
+            `a guessed session. Try it again.`);
     return (`NeuroStrata: OpenCode did not say within ${config.requestTimeoutMs} ms ` +
         `whether session ${sessionId} is a subagent, so this call was not sent ` +
         `under a guessed session. Try it again.`);

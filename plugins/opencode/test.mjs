@@ -2742,6 +2742,55 @@ test('a task call or guard whose host never places the session is refused, not s
   }
 })
 
+test('a task call or guard whose host lookup fails is refused, not sent under its own id', async () => {
+  const daemon = await allowingDaemon()
+  const asked = { ses_err: 0, ses_bad: 0 }
+  const { root, before } = await setupIdentityPlugin(
+    daemon,
+    'ns-opencode-failed-lookup-',
+    {
+      get: async ({ sessionID }) => {
+        asked[sessionID] = (asked[sessionID] ?? 0) + 1
+        if (sessionID === 'ses_err') throw new Error('host error')
+        return { id: sessionID, parentID: 42 }
+      }
+    }
+  )
+  try {
+    for (const sessionID of ['ses_err', 'ses_bad']) {
+      const args = { id: 'task-f', namespace: 'IdentityNs', status: 'blocked' }
+      await assert.rejects(
+        before({ tool: 'neurostrata_task_update', args, sessionID }),
+        new RegExp(`lookup of session ${sessionID} failed`)
+      )
+      assert.equal(args.session_id, undefined, 'no session id is stamped')
+      const firstAsks = asked[sessionID]
+      await assert.rejects(
+        before({
+          tool: 'bash',
+          args: { command: 'cargo build' },
+          sessionID
+        }),
+        /failed, so whether it is a subagent is unknown/
+      )
+      assert.ok(
+        asked[sessionID] > firstAsks,
+        'the next identity call asks the host again'
+      )
+    }
+    assert.equal(
+      daemon.calls.filter((c) => c.name === 'neurostrata_guard_validate')
+        .length,
+      0,
+      'the guard is never asked under a guessed session'
+    )
+  } finally {
+    daemon.close()
+    resetModuleState()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
 test("a subagent's task call waits for its known parent's own lookup", async () => {
   const daemon = await allowingDaemon()
   const events = drainedStream([
