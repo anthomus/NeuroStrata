@@ -2022,9 +2022,10 @@ export async function resolveSessionParent(sessionId, folder) {
     }
     const rawParent = asRecord(info).parentID;
     const parent = asString(rawParent);
-    // A parent field that is set but not another session's id (itself, or not
-    // a string) is a failed lookup, never a root; an absent or empty one is.
-    if ((rawParent != null && typeof rawParent !== 'string') ||
+    // A parent field that is there but not another session's id (null, itself,
+    // or not a string) is a failed lookup, never a root; an absent or empty
+    // one is.
+    if ((rawParent !== undefined && typeof rawParent !== 'string') ||
         rawParent === sessionId) {
         unresolvedSessionLookups.add(sessionId);
         boundSessionParentCache(unresolvedSessionLookups);
@@ -2053,7 +2054,7 @@ export async function resolveSessionParent(sessionId, folder) {
             return;
         const rawAncestor = asRecord(ancestorInfo).parentID;
         const ancestor = asString(rawAncestor);
-        if ((rawAncestor != null && typeof rawAncestor !== 'string') ||
+        if ((rawAncestor !== undefined && typeof rawAncestor !== 'string') ||
             rawAncestor === current)
             return;
         if (!ancestor) {
@@ -9775,7 +9776,7 @@ const executeBeforeHandler = async (input) => {
         }
     }
     // Enhancement 2 & 3: subagent tool prompt enrichment.
-    if (isSubagentTool(toolName)) {
+    if (launchToolName(toolName) !== null) {
         // A child session the event stream missed must not pass for a root.
         const deadline = Date.now() + config.subagentLookupTimeoutMs;
         const root = effectiveProjectRoot(config);
@@ -10138,7 +10139,7 @@ export async function handleHookEvent(event) {
             }
         }
         // Subagent tools: inject the task context; a launch is never stopped.
-        if (isSubagentTool(toolNameRaw)) {
+        if (launchToolName(toolNameRaw) !== null) {
             await guardSubagentPromptInjection(collectSubagentPromptTargets(toolInput), config.namespace, null, eventSessionId, touchSession.agentId);
             // Codex rejects `continue` on PreToolUse replies; the allow decision
             // alone is the contract. `continue` stays on Stop replies below.
@@ -10382,7 +10383,7 @@ export function lastAssistantExcerpt(transcriptPath, max = HANDOFF_EXCERPT_MAX) 
         if (!assistant)
             continue;
         const said = messageText(message.content).replace(/\s+/g, ' ').trim();
-        if (said)
+        if (said && !/^no response requested\.?$/i.test(said))
             return said.slice(0, max);
     }
     return undefined;

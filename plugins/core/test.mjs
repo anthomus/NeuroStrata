@@ -2654,7 +2654,8 @@ describe("a subagent launch gets only the launching session's own task", () => {
       {},
       { id: 'someone-else' },
       { id: 'sub-1', parentID: 'sub-1' },
-      { id: 'sub-1', parentID: 42 }
+      { id: 'sub-1', parentID: 42 },
+      { id: 'sub-1', parentID: null }
     ]) {
       const { prompt } = await launch(listing([row('task-x', 'sub-1')]), {
         event: { sessionID: 'sub-1' },
@@ -2943,6 +2944,34 @@ describe("a subagent launch gets only the launching session's own task", () => {
       }
     })
     assert.ok(prompt.includes('### Block of task-b'), prompt)
+  })
+
+  it('a namespaced launch gets its task through a healthy hook', async () => {
+    const { prompt } = await launch(listing([row('task-mine', 'mine')]), {
+      event: { session_id: 'mine', tool_name: 'mcp__harness__Task' }
+    })
+    assert.ok(prompt.includes('### Block of task-mine'), prompt)
+  })
+
+  it("an ancestor's malformed reply is a failed lookup", async () => {
+    for (const midReply of [
+      { id: 'mid', parentID: 'mid' },
+      { id: 'mid', parentID: 42 },
+      { id: 'mid', parentID: null }
+    ]) {
+      const { prompt, asked } = await launch(listing([row('task-x', 'mid')]), {
+        event: { sessionID: 'sub-1' },
+        viaOpenCode: true,
+        session: {
+          get: async ({ sessionID }) =>
+            sessionID === 'sub-1'
+              ? { id: sessionID, parentID: 'mid' }
+              : midReply
+        }
+      })
+      assert.match(prompt, LOST, JSON.stringify(midReply))
+      assert.equal(asked.length, 0)
+    }
   })
 
   it('launchToolName strips only a namespace', () => {
@@ -19786,6 +19815,19 @@ describe('session start, end and compaction reports', () => {
       )
       assert.equal(lastAssistantExcerpt(path).length, 600)
       assert.equal(lastAssistantExcerpt(join(dir, 'missing.jsonl')), undefined)
+      const said = (text) =>
+        JSON.stringify({ type: 'assistant', message: { content: text } })
+      writeFileSync(
+        path,
+        [
+          said('Read the spec'),
+          said('Wrote the parser'),
+          said('No response requested.')
+        ].join('\n')
+      )
+      assert.equal(lastAssistantExcerpt(path), 'Wrote the parser')
+      writeFileSync(path, said('No response requested.'))
+      assert.equal(lastAssistantExcerpt(path), undefined)
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }

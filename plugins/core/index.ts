@@ -2317,10 +2317,11 @@ export async function resolveSessionParent(
   }
   const rawParent = asRecord(info).parentID
   const parent = asString(rawParent)
-  // A parent field that is set but not another session's id (itself, or not
-  // a string) is a failed lookup, never a root; an absent or empty one is.
+  // A parent field that is there but not another session's id (null, itself,
+  // or not a string) is a failed lookup, never a root; an absent or empty
+  // one is.
   if (
-    (rawParent != null && typeof rawParent !== 'string') ||
+    (rawParent !== undefined && typeof rawParent !== 'string') ||
     rawParent === sessionId
   ) {
     unresolvedSessionLookups.add(sessionId)
@@ -2348,7 +2349,7 @@ export async function resolveSessionParent(
     const rawAncestor = asRecord(ancestorInfo).parentID
     const ancestor = asString(rawAncestor)
     if (
-      (rawAncestor != null && typeof rawAncestor !== 'string') ||
+      (rawAncestor !== undefined && typeof rawAncestor !== 'string') ||
       rawAncestor === current
     )
       return
@@ -12022,7 +12023,7 @@ const executeBeforeHandler = async (input: any): Promise<any> => {
   }
 
   // Enhancement 2 & 3: subagent tool prompt enrichment.
-  if (isSubagentTool(toolName)) {
+  if (launchToolName(toolName) !== null) {
     // A child session the event stream missed must not pass for a root.
     const deadline = Date.now() + config.subagentLookupTimeoutMs
     const root = effectiveProjectRoot(config)
@@ -12488,7 +12489,7 @@ export async function handleHookEvent(
     }
 
     // Subagent tools: inject the task context; a launch is never stopped.
-    if (isSubagentTool(toolNameRaw)) {
+    if (launchToolName(toolNameRaw) !== null) {
       await guardSubagentPromptInjection(
         collectSubagentPromptTargets(toolInput),
         config.namespace,
@@ -12779,7 +12780,8 @@ export function lastAssistantExcerpt(
       asString(message.role) === 'assistant'
     if (!assistant) continue
     const said = messageText(message.content).replace(/\s+/g, ' ').trim()
-    if (said) return said.slice(0, max)
+    if (said && !/^no response requested\.?$/i.test(said))
+      return said.slice(0, max)
   }
   return undefined
 }
