@@ -679,6 +679,46 @@ test('subagent hook allows the launch with and without the daemon block', async 
   }
 })
 
+test("a launch without a session id does not get this process's claimed task", async () => {
+  const { server, url } = await createMockDaemonServer(0, {
+    taskListMode: 'ok'
+  })
+  const mod = await import('./dist/index.js')
+  try {
+    mod.resetState()
+    await mod.default.setup({
+      config: {
+        namespace: 'hermes-nosess',
+        endpoint: url,
+        bearerToken: 'tok',
+        requestTimeoutMs: 500,
+        strictMode: false
+      },
+      logger: { info() {}, warn() {}, error() {} }
+    })
+    await mod.default.handleHookEvent({
+      hook_event_name: 'PreToolUse',
+      session_id: 'ses-h1',
+      tool_name: 'neurostrata_task_claim',
+      tool_input: { id: 'task-h1', namespace: 'hermes-nosess' }
+    })
+    const target = { prompt: 'do the work' }
+    await mod.default.handleHookEvent({
+      hook_event_name: 'PreToolUse',
+      tool_name: 'Task',
+      tool_input: target
+    })
+    assert.ok(!target.prompt.includes('task-h1'), target.prompt)
+    assert.ok(
+      target.prompt.includes('unclaimed (claim a task first)'),
+      target.prompt
+    )
+  } finally {
+    mod.resetState()
+    server.close()
+  }
+})
+
 test("a launch from another session does not get this process's claimed task", async () => {
   const { server, url } = await createMockDaemonServer(0, {
     taskListMode: 'ok'

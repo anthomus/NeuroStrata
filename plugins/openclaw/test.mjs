@@ -164,6 +164,46 @@ describe('a subagent launch is never stopped', () => {
     })
   }
 
+  it("a launch without a session id does not get this process's claimed task", async () => {
+    const { server, url } = await startSubagentDaemon({ taskListMode: 'ok' })
+    const mod = await import('./dist/index.js')
+    mod.resetState()
+    try {
+      await mod.default.setup({
+        config: {
+          namespace: 'oc-sub',
+          endpoint: url,
+          bearerToken: 'tok',
+          strictMode: false,
+          requestTimeoutMs: 500
+        },
+        hooks: { beforeFileOp: () => {}, onTurnEnd: () => {} },
+        conversation: { injectSystemMessage: () => {} },
+        logger: { info() {}, warn() {}, error() {} }
+      })
+      await mod.default.handleHookEvent({
+        hook_event_name: 'PreToolUse',
+        session_id: 'ses-oc1',
+        tool_name: 'neurostrata_task_claim',
+        tool_input: { id: 'task-oc1', namespace: 'oc-sub' }
+      })
+      const target = { prompt: 'do the work' }
+      await mod.default.handleHookEvent({
+        hook_event_name: 'PreToolUse',
+        tool_name: 'Task',
+        tool_input: target
+      })
+      assert.ok(!target.prompt.includes('task-oc1'), target.prompt)
+      assert.ok(
+        target.prompt.includes('unclaimed (claim a task first)'),
+        target.prompt
+      )
+    } finally {
+      mod.resetState()
+      server.close()
+    }
+  })
+
   it("a launch from another session does not get this process's claimed task", async () => {
     const { server, url } = await startSubagentDaemon({ taskListMode: 'ok' })
     const mod = await import('./dist/index.js')

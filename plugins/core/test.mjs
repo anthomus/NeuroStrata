@@ -1838,8 +1838,9 @@ describe('resolveActiveTaskFromDaemon', () => {
           })
       ],
       [
+        // No task named: nothing is listed, so no other task can be taken.
         'subagent prompt, task unknown',
-        [true],
+        [],
         () => enrichAndInjectSubagentPrompt({ prompt: 'do the work' }, 'ns')
       ],
       [
@@ -1904,8 +1905,10 @@ describe('resolveActiveTaskFromDaemon', () => {
       join(REPO_ROOT, 'plugins', 'core', 'index.ts'),
       'utf8'
     )
+    // The two pre-edit guards; launches and the exported enrichment use the
+    // exact-id lookup instead.
     const lookups = source.match(/await resolveActiveTaskFromDaemon\(/g) ?? []
-    assert.equal(lookups.length, 4)
+    assert.equal(lookups.length, 2)
     assert.doesNotMatch(
       source,
       /withPromptInjection\s*=/,
@@ -2719,7 +2722,7 @@ describe("a subagent launch gets only the launching session's own task", () => {
           throw new Error('host is down')
         }
       },
-      // The first launch's lookup failed; this launch does not ask again.
+      // The first launch's lookup failed; this launch asks again and fails.
       before: () => resolveSessionParent('sub-1')
     })
     assert.match(prompt, LOST)
@@ -2739,6 +2742,103 @@ describe("a subagent launch gets only the launching session's own task", () => {
     })
     assert.match(prompt, LOST)
     assert.equal(asked.length, 0)
+  })
+
+  it("after a reload, a known OpenCode child's launch asks the host about its parent", async () => {
+    const root = canonicalTempDir('ns-core-launch-reload-')
+    try {
+      mkdirSync(join(root, '.NeuroStrata'), { recursive: true })
+      writeFileSync(
+        join(root, '.NeuroStrata', 'active_session.json'),
+        JSON.stringify({ session_parents: { 'sub-1': 'mine' } })
+      )
+      const { prompt } = await launch(listing([row('task-mine', 'mine')]), {
+        event: { sessionID: 'sub-1' },
+        viaOpenCode: true,
+        projectDir: root,
+        session: { get: async ({ sessionID }) => ({ id: sessionID }) }
+      })
+      assert.ok(prompt.includes('### Block of task-mine'), prompt)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('a parent lookup that failed once is asked again on the next launch', async () => {
+    let calls = 0
+    const { prompt } = await launch(listing([row('task-mine', 'mine')]), {
+      event: { sessionID: 'sub-1' },
+      viaOpenCode: true,
+      session: {
+        get: async ({ sessionID }) => {
+          if (++calls === 1) throw new Error('host blinked')
+          return sessionID === 'sub-1'
+            ? { id: sessionID, parentID: 'mine' }
+            : { id: sessionID }
+        }
+      },
+      before: () => resolveSessionParent('sub-1')
+    })
+    assert.ok(prompt.includes('### Block of task-mine'), prompt)
+  })
+
+  it('a host reply that is not the session asked for is a failed lookup', async () => {
+    for (const reply of [null, {}, { id: 'someone-else' }]) {
+      const { prompt } = await launch(listing([row('task-x', 'sub-1')]), {
+        event: { sessionID: 'sub-1' },
+        viaOpenCode: true,
+        session: { get: async () => reply }
+      })
+      assert.match(prompt, LOST, JSON.stringify(reply))
+    }
+  })
+
+  it('a launch without a session id gets no task, even one this process saw claimed', async () => {
+    const { prompt } = await launch(listing([row('task-mine', 'mine')]), {
+      event: {},
+      before: () =>
+        handleHookEvent({
+          hook_event_name: 'PreToolUse',
+          tool_name: 'neurostrata_task_claim',
+          tool_input: { id: 'task-mine', namespace: 'ns' },
+          session_id: 'mine'
+        })
+    })
+    assert.match(prompt, NO_OWN_TASK)
+    assert.ok(!prompt.includes('task-mine'), prompt)
+  })
+
+  it("the exported enrichment never injects another task's block", async () => {
+    let target
+    await launch(listing([row('task-b', 'other')]), {
+      before: async () => {
+        target = { prompt: 'do the work' }
+        await enrichAndInjectSubagentPrompt(target, 'ns', 'task-a')
+      }
+    })
+    assert.ok(!target.prompt.includes('task-b'), target.prompt)
+    assert.ok(!target.prompt.includes('task-a'), target.prompt)
+  })
+
+  it('a second run of the guard on one target adds no header, even when its context differs', async () => {
+    let target
+    await launch(listing([row('task-mine', 'mine')]), {
+      before: async () => {
+        target = { prompt: 'do the work' }
+        await guardSubagentPromptInjection([target], 'ns', null, 'mine')
+        await guardSubagentPromptInjection(
+          [target],
+          'ns',
+          null,
+          'mine',
+          undefined,
+          {
+            deadline: Date.now() - 1
+          }
+        )
+      }
+    })
+    assert.equal(target.prompt.split(HEADER).length, 2, target.prompt)
   })
 
   it('a row that only matches the query is not taken', async () => {
@@ -3106,7 +3206,7 @@ describe('enrichAndInjectSubagentPrompt', () => {
     }
   })
 
-  it('uses cached injection without re-resolving when task id given', async () => {
+  it('asks for the named task by its id, not the cache', async () => {
     const { server, url, counters } = await createMockDaemonServer({
       returnTask: [
         {
@@ -3142,8 +3242,9 @@ describe('enrichAndInjectSubagentPrompt', () => {
       )
       assert.equal(changed, true)
       assert.ok(target.prompt.includes('### Cached injection'))
-      // enrich with a known taskId does NOT call task_list again (uses cache).
-      assert.equal(counters.taskList, callsBefore)
+      // The named task is asked for by its id, never taken from a cache that
+      // another task's block may have filled.
+      assert.equal(counters.taskList, callsBefore + 1)
     } finally {
       server.close()
       resetModuleState()
@@ -7757,7 +7858,11 @@ describe('native task tool tracking + hook registration + pre-commit awk fallbac
 
       // 3. First child subagent mentions src/shared.rs -> gets both daemon injection AND src/shared.rs memories
       const child1 = { prompt: 'Inspect src/shared.rs' }
-      await beforeExecFn({ name: 'subagent', input: child1 })
+      await beforeExecFn({
+        name: 'subagent',
+        sessionID: 'sess-1',
+        input: child1
+      })
       assert.ok(
         child1.prompt.includes('### Native claimed daemon injection'),
         'fetches and injects daemon prompt injection on cache miss'
@@ -7769,7 +7874,11 @@ describe('native task tool tracking + hook registration + pre-commit awk fallbac
 
       // 4. Second child subagent also mentions src/shared.rs + src/other.rs -> still gets memories without duplicate mem-rule-1 in same prompt
       const child2 = { prompt: 'Update src/shared.rs and src/other.rs' }
-      await beforeExecFn({ name: 'subagent', input: child2 })
+      await beforeExecFn({
+        name: 'subagent',
+        sessionID: 'sess-1',
+        input: child2
+      })
       const ruleMatches = child2.prompt.match(/mem-rule-1/g) || []
       assert.equal(
         ruleMatches.length,
