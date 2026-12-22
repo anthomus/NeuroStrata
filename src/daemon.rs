@@ -697,6 +697,47 @@ pub(crate) fn build_thalamic_bus(
     }
 }
 
+pub(crate) async fn startup_recovery_pass(
+    store: &Arc<dyn VectorStore>,
+    bus: &Arc<ThalamicBus>,
+) -> bool {
+    let pulses = crate::task::replay_pending_completion_events(store, bus).await;
+    // Legacy staged follow-ups whose parent already finished are opened in the
+    // same recovery loop: the commit list did not exist when they were parked,
+    // so nothing else would ever activate them.
+    let activation = crate::task::activate_legacy_staged_follow_ups(store).await;
+    let clean = pulses.emitted.is_empty()
+        && !pulses.pending
+        && activation.activated.is_empty()
+        && !activation.pending;
+    if !clean {
+        tracing::warn!(
+            "startup recovery pending: {} completion pulse(s), {} follow-up(s) activated, replay pending: {}, activation pending: {}; retrying",
+            pulses.emitted.len(),
+            activation.activated.len(),
+            pulses.pending,
+            activation.pending
+        );
+    }
+    clean
+}
+
+pub(crate) async fn run_startup_recovery_loop(
+    store: Arc<dyn VectorStore>,
+    bus: Arc<ThalamicBus>,
+    period: std::time::Duration,
+) {
+    let mut interval = tokio::time::interval(period);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        interval.tick().await;
+        let _clean = startup_recovery_pass(&store, &bus).await;
+        // Stay armed even after a clean pass: a completion whose emit fails
+        // after this pass leaves a durable outbox row that must be replayed
+        // without a daemon restart (ns-748).
+    }
+}
+
 fn register_default_subscribers(
     bus: &Arc<ThalamicBus>,
     vector_store: Arc<dyn VectorStore>,
@@ -710,48 +751,18 @@ fn register_default_subscribers(
     bus.register(Box::new(
         crate::events::subscribers::PostIngestNormalize::new(),
     ));
-    // One recovery runs once subscribers are in place: the bus cannot replay
-    // a pulse lost between the parent's commit and `emit`. It uses durable
+    // Recovery runs once subscribers are in place: the bus cannot replay a
+    // pulse lost between the parent's commit and `emit`. It uses durable
     // store state, not in-memory bus state, so it needs no old process. A
     // transient store error must not strand it until the next daemon
-    // restart: repeat the pass while it reports unfinished work.
+    // restart, and a later emit failure must not wait for a restart either.
     let replay_store = vector_store.clone();
     let replay_bus = Arc::clone(bus);
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
-        handle.spawn(crate::store::ladybug::in_background("completion-replay", async move {
-            let mut interval = tokio::time::interval(std::time::Duration::from_secs(30));
-            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            loop {
-                interval.tick().await;
-                let pulses =
-                    crate::task::replay_pending_completion_events(&replay_store, &replay_bus).await;
-                // Legacy staged follow-ups whose parent already finished are
-                // opened in the same recovery loop: the commit list did not
-                // exist when they were parked, so nothing else would ever
-                // activate them.
-                let activation =
-                    crate::task::activate_legacy_staged_follow_ups(&replay_store).await;
-                // Exit only when the pass is genuinely finished: no work done
-                // this pass AND nothing left pending. A pass whose scan failed
-                // reports pending with empty lists -- reading that as "done"
-                // would strand the retained work until the next restart,
-                // which is what this loop exists to prevent.
-                if pulses.emitted.is_empty()
-                    && !pulses.pending
-                    && activation.activated.is_empty()
-                    && !activation.pending
-                {
-                    break;
-                }
-                tracing::warn!(
-                    "startup recovery pending: {} completion pulse(s), {} follow-up(s) activated, replay pending: {}, activation pending: {}; retrying",
-                    pulses.emitted.len(),
-                    activation.activated.len(),
-                    pulses.pending,
-                    activation.pending
-                );
-            }
-        }));
+        handle.spawn(crate::store::ladybug::in_background(
+            "completion-replay",
+            run_startup_recovery_loop(replay_store, replay_bus, std::time::Duration::from_secs(30)),
+        ));
     } else {
         tracing::warn!(
             "no current tokio runtime; skipping startup recovery loop (pending completion events will not be replayed in this process)"
@@ -3269,39 +3280,70 @@ async fn handle_http_session_event(
 ) -> impl axum::response::IntoResponse {
     let principal = request_authenticated_principal(&headers);
     let event = crate::task::session_events::SessionEvent::from_json(&req);
-    // Resolve to the stored namespace id so lifecycle reset reaches the same
-    // scope a file touch recorded (touch resolves; case-folding alone misses
-    // aliases). (#666 V20)
-    if let Some(namespace) = event
-        .namespace
-        .as_deref()
-        .filter(|ns| crate::server::check_namespace_arg(ns).is_ok())
-    {
-        let resolved_namespace =
-            crate::server::resolve_namespace(&state.vector_store, namespace).await;
-        // As the caller, like a tool call: both must reach the same scope.
-        crate::server::as_principal(&principal, || {
-            crate::task::session_events::begin_recall_epoch(
-                &event,
-                &resolved_namespace,
-                &state.delivered,
-            )
-        });
-    }
-    // A session the plugin does not report on (a child, another folder):
-    // its recall epoch starts over and nothing else is applied.
-    if req.get("recall_only").and_then(serde_json::Value::as_bool) == Some(true) {
-        return (
-            axum::http::StatusCode::OK,
-            axum::Json(serde_json::json!({"ok": true, "recall_only": true})),
-        );
+    let recall_only = req.get("recall_only").and_then(serde_json::Value::as_bool) == Some(true);
+    if recall_only {
+        // A session the plugin does not report on (a child, another folder):
+        // its recall epoch starts over and nothing else is applied. The
+        // folder check runs first: a report from a folder the namespace does
+        // not own neither resets an epoch nor is applied (F0374).
+        let reply = match crate::task::session_events::report_namespace_checked(
+            &event,
+            &state.vector_store,
+        )
+        .await
+        {
+            Ok(resolved_namespace) => {
+                // As the caller, like a tool call: both must reach the
+                // same scope. Resolved to the stored namespace id so the
+                // reset reaches the scope a file touch recorded (#666 V20).
+                crate::server::as_principal(&principal, || {
+                    crate::task::session_events::begin_recall_epoch(
+                        &event,
+                        &resolved_namespace,
+                        &state.delivered,
+                    )
+                });
+                serde_json::json!({"ok": true, "recall_only": true})
+            }
+            Err(reason) => serde_json::json!({
+                "ok": reason != crate::task::session_events::FOLDER_NOT_AUTHORIZED,
+                "did": [],
+                "skipped": reason,
+                "recall_only": true,
+            }),
+        };
+        let status =
+            axum::http::StatusCode::from_u16(crate::task::session_events::http_status(&reply))
+                .unwrap_or(axum::http::StatusCode::OK);
+        return (status, axum::Json(reply));
     }
     let reply = crate::task::session_events::handle_session_event(
-        event,
+        event.clone(),
         state.vector_store.clone(),
         &principal,
     )
     .await;
+    // The reset runs only for a report the daemon did not refuse: a skipped
+    // report applies nothing, not even an epoch reset (F0374). Resolve to
+    // the stored namespace id so it reaches the scope a file touch recorded
+    // (#666 V20).
+    if reply.get("skipped").is_none_or(serde_json::Value::is_null) {
+        if let Some(namespace) = event
+            .namespace
+            .as_deref()
+            .filter(|ns| crate::server::check_namespace_arg(ns).is_ok())
+        {
+            let resolved_namespace =
+                crate::server::resolve_namespace(&state.vector_store, namespace).await;
+            crate::server::as_principal(&principal, || {
+                crate::task::session_events::begin_recall_epoch(
+                    &event,
+                    &resolved_namespace,
+                    &state.delivered,
+                )
+            });
+        }
+    }
     let status = axum::http::StatusCode::from_u16(crate::task::session_events::http_status(&reply))
         .unwrap_or(axum::http::StatusCode::OK);
     (status, axum::Json(reply))
@@ -3382,6 +3424,101 @@ async fn handle_http_learning_control(
     clippy::cloned_ref_to_slice_refs
 )]
 mod tests {
+    /// #748: recovery loop must stay armed after a clean pass so a completion
+    /// whose emit fails later is replayed without a daemon restart.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn startup_recovery_loop_stays_armed_after_clean_pass() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store: std::sync::Arc<dyn crate::traits::VectorStore> = std::sync::Arc::new(
+            crate::store::LadybugStore::for_testing(tmp.path().join("db"), 4).expect("store"),
+        );
+        store.init("MyProj").await.unwrap();
+
+        let task_id = "task-rearm";
+        let lesson_id = "lesson-rearm";
+        let now = chrono::Utc::now().timestamp();
+        let task_payload = crate::traits::MemoryPayload {
+            content: "done task".to_string(),
+            user_id: "u".to_string(),
+            memory_type: "task".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: serde_json::json!({
+                "task": { "status": "done", "updated_at": now, "history": [] },
+                "namespace": "MyProj"
+            }),
+        };
+        store
+            .upsert("MyProj", task_id, vec![0.0; 4], task_payload)
+            .await
+            .unwrap();
+        let lesson_payload = crate::traits::MemoryPayload {
+            content: "lesson".to_string(),
+            user_id: "u".to_string(),
+            memory_type: "fact".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: serde_json::json!({ "extracted_from": [task_id] }),
+        };
+        store
+            .upsert("MyProj", lesson_id, vec![0.0; 4], lesson_payload)
+            .await
+            .unwrap();
+        let outbox_id = crate::task::completion_event_outbox_id(task_id);
+        let outbox_payload = crate::traits::MemoryPayload {
+            content: lesson_id.to_string(),
+            user_id: "system".to_string(),
+            memory_type: "event_outbox".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: serde_json::json!({
+                "event_outbox": {
+                    "task_id": task_id,
+                    "lesson_id": lesson_id,
+                    "namespace": "MyProj",
+                    "staged_at": now
+                },
+                "eligibility": "private"
+            }),
+        };
+
+        // Clean pass first (no outbox row yet), then row appears after loop is
+        // already armed; the loop must replay it without restart.
+        let bus = std::sync::Arc::new(crate::events::ThalamicBus::new(32));
+        let handle = tokio::spawn(super::run_startup_recovery_loop(
+            store.clone(),
+            bus.clone(),
+            std::time::Duration::from_millis(20),
+        ));
+
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        assert!(
+            store.get("MyProj", &outbox_id).await.unwrap().is_none(),
+            "no row before insertion"
+        );
+
+        store
+            .upsert("MyProj", &outbox_id, vec![0.0; 4], outbox_payload)
+            .await
+            .unwrap();
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            if store.get("MyProj", &outbox_id).await.unwrap().is_none() {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "re-armed loop must replay outbox row added after a clean pass (ns-748)"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        handle.abort();
+    }
+
     #[test]
     fn mcp_envelope_validation_accepts_a_well_formed_request() {
         let request = serde_json::json!({
@@ -3946,6 +4083,15 @@ mod tests {
             Ok(RelocateOutcome::Moved)
         }
         async fn list_namespaces(&self) -> anyhow::Result<Vec<String>> {
+            Ok(Vec::new())
+        }
+        async fn list_marked_registry_rows(
+            &self,
+            _namespace: &str,
+            _limit: usize,
+        ) -> anyhow::Result<Vec<crate::traits::SearchResult>> {
+            // No registry rows are ever seeded here: the honest answer is an
+            // empty list, not the trait's "unsupported" error.
             Ok(Vec::new())
         }
         async fn export_graph(
@@ -5975,8 +6121,9 @@ mod tests {
         )
         .unwrap();
 
-        // CLI chat body (the CLI calls handle_chat_ask with no request scope).
-        let cli_out = crate::server::handle_chat_ask(&args, state.embedder.clone(), store).await;
+        // CLI chat body (the CLI calls handle_chat_ask_cli with no request scope).
+        let cli_out =
+            crate::server::handle_chat_ask_cli(&args, state.embedder.clone(), store).await;
         let cli: serde_json::Value = serde_json::from_str(&cli_out).unwrap();
 
         for (path, body) in [("mcp", &mcp), ("http", &http), ("cli", &cli)] {
@@ -5999,6 +6146,15 @@ mod tests {
         use axum::response::IntoResponse;
         let root = scratch_root("session-event-ledger");
         std::fs::create_dir_all(&root).unwrap();
+        // A folder the namespace does not own: its marker names another one,
+        // so the folder check refuses reports from it.
+        let foreign_root = scratch_root("session-event-ledger-foreign");
+        std::fs::create_dir_all(&foreign_root).unwrap();
+        crate::root_marker::write_new_marker(
+            &foreign_root,
+            &crate::root_marker::RootConfig::new("other-ns"),
+        )
+        .unwrap();
         let state = caller_path_state(&root, vec![]).await;
         // As file_touch_plan builds it for memories stored under "NS", in a
         // request without a principal header.
@@ -6018,7 +6174,7 @@ mod tests {
         }
         let body = serde_json::json!({
             "namespace": "ns", "session_id": "s1", "folder": root.to_string_lossy(),
-            "kind": "compact", "reason": "auto"
+            "kind": "start", "reason": "clear"
         });
         let _ = handle_http_session_event(
             State(state.clone()),
@@ -6032,21 +6188,46 @@ mod tests {
             .delivered
             .is_delivered(&scope("s1", Some("a1")), "m1#abc"));
         assert!(state.delivered.is_delivered(&scope("s2", None), "m1#abc"));
-        // A recall-only report resets the epoch and applies nothing else.
+        // A recall-only report from a folder the namespace does not own
+        // resets nothing: the delivered key is neither dropped from the
+        // ledger nor re-sent (F0374).
         state.delivered.mark_delivered(&scope("s2", None), &key);
-        let only = serde_json::json!({
-            "namespace": "ns", "session_id": "s2", "folder": "/elsewhere",
+        let foreign = serde_json::json!({
+            "namespace": "ns", "session_id": "s2", "folder": foreign_root.to_string_lossy(),
             "kind": "compact", "recall_only": true
         });
         let reply = handle_http_session_event(
             State(state.clone()),
             axum::http::HeaderMap::new(),
-            Json(only),
+            Json(foreign),
+        )
+        .await
+        .into_response();
+        assert_eq!(reply.status(), axum::http::StatusCode::FORBIDDEN);
+        assert!(
+            state.delivered.is_delivered(&scope("s2", None), "m1#abc"),
+            "a foreign folder's recall-only report must not drop the key"
+        );
+        // The same report from an owned folder resets the epoch once and
+        // applies nothing else.
+        let ours = serde_json::json!({
+            "namespace": "ns", "session_id": "s2", "folder": root.to_string_lossy(),
+            "kind": "compact", "recall_only": true
+        });
+        let reply = handle_http_session_event(
+            State(state.clone()),
+            axum::http::HeaderMap::new(),
+            Json(ours),
         )
         .await
         .into_response();
         assert_eq!(reply.status(), axum::http::StatusCode::OK);
         assert!(!state.delivered.is_delivered(&scope("s2", None), "m1#abc"));
+        // A touch that records after the reset suppresses the next one: the
+        // reset did not leave the scope unable to record (no repeated
+        // re-send).
+        state.delivered.mark_delivered(&scope("s2", None), &key);
+        assert!(state.delivered.is_delivered(&scope("s2", None), "m1#abc"));
     }
 
     /// One client's two routes into the ledger, over a real store with one
@@ -6054,6 +6235,9 @@ mod tests {
     /// accepts the principal the header names. `who: None` sends no header.
     struct LedgerRoutes {
         state: AppState,
+        /// The namespace's project root: reports must come from it to be
+        /// applied at all (F0374).
+        root: std::path::PathBuf,
         _base: crate::test_support::BasePrincipal,
     }
 
@@ -6082,6 +6266,7 @@ mod tests {
             let state = state_with_store(&root, vec![], store).await;
             Self {
                 state,
+                root,
                 _base: crate::test_support::base_principal("admin"),
             }
         }
@@ -6100,7 +6285,7 @@ mod tests {
         /// A start of session `s1` for `reason`, over POST /session/event.
         async fn report(&self, who: Option<&'static str>, reason: &str) {
             let event = serde_json::json!({
-                "namespace": "ns", "session_id": "s1", "folder": "/elsewhere",
+                "namespace": "ns", "session_id": "s1", "folder": self.root.to_string_lossy(),
                 "kind": "start", "reason": reason, "recall_only": true
             });
             let _ = with_authenticated_admin_transport(handle_http_session_event(
@@ -6114,7 +6299,7 @@ mod tests {
         /// An end of session `s1`, over POST /session/event.
         async fn end(&self, who: Option<&'static str>) {
             let event = serde_json::json!({
-                "namespace": "ns", "session_id": "s1", "folder": "/elsewhere",
+                "namespace": "ns", "session_id": "s1", "folder": self.root.to_string_lossy(),
                 "kind": "end", "recall_only": true
             });
             let _ = with_authenticated_admin_transport(handle_http_session_event(
@@ -6286,8 +6471,12 @@ mod tests {
             worktree: Some(root_s.clone()),
             branch: None,
             claimed_at: Some(at.clone()),
+            last_claimed_at: None,
+            earlier_claims: vec![],
             seen_at: Some(at.clone()),
             ended: None,
+            revived_at: None,
+            end_event_ids: vec![],
             history: vec![],
             legacy: false,
             corrupt_downgraded: false,
