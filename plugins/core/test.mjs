@@ -3159,6 +3159,22 @@ describe("a subagent launch gets only the launching session's own task", () => {
     }
   })
 
+  it('a task found damaged on the second request falls to the next one', async () => {
+    const base = listing([row('task-a', 'mine'), row('task-b', 'mine')])
+    const { prompt, asked } = await launch((args) =>
+      args.query === 'task-a'
+        ? JSON.stringify({
+            tasks: [{ ...row('task-a', 'mine'), corrupt_downgraded: true }]
+          })
+        : base(args)
+    )
+    assert.ok(prompt.includes('### Block of task-b'), prompt)
+    assert.ok(
+      asked.some((a) => a.query === 'task-a'),
+      JSON.stringify(asked)
+    )
+  })
+
   it('a task whose holder record is unreadable is never given', async () => {
     // The only task: the lookup failed, so the brief names the task.
     const only = await launch(
@@ -3238,6 +3254,7 @@ describe("a subagent launch gets only the launching session's own task", () => {
       assert.equal(counters.guardArgs.at(-1)?.agent_id, 'a-1')
       assert.equal(counters.guardArgs.at(-1)?.session_id, 'mine')
       // A session id in the tool's input never overrides the host's.
+      counters.guardArgs.length = 0
       await handleHookEvent({
         hook_event_name: 'PreToolUse',
         session_id: 'mine',
@@ -3245,6 +3262,7 @@ describe("a subagent launch gets only the launching session's own task", () => {
         tool_name: 'Write',
         tool_input: { file_path: 'src/b.rs', content: 'x', session_id: 'other' }
       })
+      assert.equal(counters.guardArgs.length, 1)
       assert.equal(counters.guardArgs.at(-1)?.session_id, 'mine')
       assert.equal(counters.guardArgs.at(-1)?.agent_id, 'a-1')
     } finally {
@@ -5268,6 +5286,51 @@ describe('prefetchMemoriesForFile whole-or-pointer recall', () => {
         output.includes('[NeuroStrata rule mem-retry] Retried rule.'),
         output
       )
+    } finally {
+      server.close()
+      resetModuleState()
+      rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  it("a sibling subagent's recall record does not stop another's retry", async () => {
+    const handlers = {}
+    const tmpDir = mkdtempSync(join(tmpdir(), 'ns-core-sibling-pair-'))
+    mkdirSync(join(tmpDir, '.NeuroStrata'), { recursive: true })
+    const body = {
+      memories: [{ id: 'mem-a', memory_type: 'rule', content: 'A rule.' }]
+    }
+    const { server, calls } = await fileRecallDaemon(
+      { 'src/sib.ts': body },
+      {
+        handlers,
+        location: {
+          directory: tmpDir,
+          project: { root: tmpDir, canonical: tmpDir }
+        }
+      }
+    )
+    const lookups = () => calls.filter((a) => (a.files ?? []).length > 0).length
+    try {
+      const touch = (agent_id, callID) => ({
+        tool: 'read',
+        callID,
+        session_id: 'ses-sib',
+        agent_id,
+        input: { path: 'src/sib.ts' }
+      })
+      await handlers['execute.before'](touch('a-1', 'call-a'))
+      const before = lookups()
+      await handlers['execute.after'](
+        {
+          tool: 'read',
+          callID: 'call-b',
+          session_id: 'ses-sib',
+          agent_id: 'a-2'
+        },
+        { args: { path: 'src/sib.ts' }, status: 'completed', output: 'text' }
+      )
+      assert.equal(lookups(), before + 1, 'the second subagent looked again')
     } finally {
       server.close()
       resetModuleState()

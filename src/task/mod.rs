@@ -1685,7 +1685,9 @@ pub fn task_summary(id: &str, payload: &MemoryPayload, with_history: bool) -> Va
     }
     // An unreadable claim lost its holder's agent: a launch must not take it
     // for the session's own.
-    if task.is_some_and(claim::corrupt_claim_object) {
+    if task.is_some_and(claim::corrupt_claim_object)
+        || held.as_ref().is_some_and(|c| c.holder_unknown)
+    {
         summary["corrupt_downgraded"] = json!(true);
     }
     let history = field("history");
@@ -9088,7 +9090,15 @@ pub(crate) async fn claim_into(
             if again {
                 claim::claim_again(&mut held, &at);
             }
-            if !(revive || due || backfilled || taken_back || again) {
+            // The session's own claim on a claim whose agent is unknown makes
+            // it the session's, readable again.
+            let repaired =
+                holder.agent_id.is_none() && (held.corrupt_downgraded || held.holder_unknown);
+            if repaired {
+                held.corrupt_downgraded = false;
+                held.holder_unknown = false;
+            }
+            if !(revive || due || backfilled || taken_back || again || repaired) {
                 return Ok(ClaimOutcome::Held {
                     wrote: false,
                     scope,
@@ -9349,6 +9359,7 @@ pub(crate) async fn claim_into(
             history: prior_history,
             legacy: false,
             corrupt_downgraded: false,
+            holder_unknown: false,
         },
     };
     held.branch = scope.branch.clone();
@@ -10481,7 +10492,10 @@ pub async fn handle_task_update(
                         .and_then(claim::read_claim)
                         // Live or ended: the claim decides whether it revives.
                         .is_some_and(|c| {
-                            c.holder.agent_id.is_some() && c.holder.session_id == session
+                            (c.holder.agent_id.is_some()
+                                || c.corrupt_downgraded
+                                || c.holder_unknown)
+                                && c.holder.session_id == session
                         })
                 }) =>
         {
@@ -43454,6 +43468,24 @@ exit 0
         let damaged = rows().await;
         assert_eq!(damaged[1]["corrupt_downgraded"], true, "{}", damaged[1]);
         assert!(damaged[1].get("agent_id").is_none(), "{}", damaged[1]);
+        // A sibling subagent's claim keeps it marked; the session's own
+        // claim repairs it.
+        let claim = |agent: Option<&str>| {
+            let mut args = json!({
+                "id": ids[1], "namespace": "MyProj", "assignee": "agent-a",
+                "session_id": "s2", "project_root": root.path().to_string_lossy(),
+            });
+            if let Some(agent) = agent {
+                args["agent_id"] = json!(agent);
+            }
+            handle_task_claim(args, store.clone())
+        };
+        claim(Some("sub-2")).await;
+        let sibling = rows().await;
+        assert_eq!(sibling[1]["corrupt_downgraded"], true, "{}", sibling[1]);
+        claim(None).await;
+        let repaired = rows().await;
+        assert!(repaired[1].get("corrupt_downgraded").is_none(), "{}", repaired[1]);
         payload.metadata["task"]["claim"] = saved;
         store.upsert("MyProj", &ids[1], vec, payload).await.unwrap();
 

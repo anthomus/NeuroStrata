@@ -460,6 +460,7 @@ mod tests {
             history: vec![],
             legacy: false,
             corrupt_downgraded: false,
+            holder_unknown: false,
         };
         let obj = row.payload.metadata["task"].as_object_mut().unwrap();
         claim::write_claim(obj, &c, None);

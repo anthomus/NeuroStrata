@@ -6480,6 +6480,7 @@ mod tests {
             history: vec![],
             legacy: false,
             corrupt_downgraded: false,
+            holder_unknown: false,
         };
         crate::task::claim::write_claim(&mut task, &claim, Some("agent"));
         let vector = emb.embed("t-victim").await.unwrap();

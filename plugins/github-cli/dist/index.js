@@ -7367,7 +7367,7 @@ function beforeHandledPathKey(namespace, path) {
 }
 /** Records the memories a before-handler lookup delivered for `path`. An
  *  entry without `memoryKey` pairs a pointer-only delivery by path. */
-function recordBeforeHandled(namespace, entries, session, epoch = 0) {
+function recordBeforeHandled(namespace, entries, session, epoch = 0, agent) {
     const now = Date.now();
     const lookupId = ++beforeHandledLookupSeq;
     for (const [key, entry] of beforeHandledTouches) {
@@ -7391,6 +7391,7 @@ function recordBeforeHandled(namespace, entries, session, epoch = 0) {
             at: now,
             path: entry.path,
             session,
+            agent,
             epoch,
             lookupId
         });
@@ -7404,7 +7405,7 @@ function recordBeforeHandled(namespace, entries, session, epoch = 0) {
 }
 /** Consumes one fresh record for `path` that `session` and `epoch` may pair
  *  with; true when the after handler can skip its duplicate lookup. */
-function consumeBeforeHandled(namespace, path, session, epoch = 0) {
+function consumeBeforeHandled(namespace, path, session, epoch = 0, agent) {
     const now = Date.now();
     const prefix = `${namespace}\u0000`;
     let matched;
@@ -7416,6 +7417,8 @@ function consumeBeforeHandled(namespace, path, session, epoch = 0) {
             continue;
         }
         if (entry.epoch !== epoch)
+            continue;
+        if ((entry.agent ?? '') !== (agent ?? ''))
             continue;
         if (entry.session !== undefined &&
             session !== undefined &&
@@ -8469,32 +8472,36 @@ export async function resolveSubagentPromptInjection(namespace, knownTaskId, ses
     let damaged = false;
     const unreadable = (rec) => rec.corrupt_downgraded === true;
     try {
-        let best = 0;
+        // This caller's tasks, best first.
+        const ranked = [];
         for (const rec of await taskListUntil({ ...listing, include_prompt_injection: false }, deadline)) {
             const rank = ownRank(rec);
-            if (rank && unreadable(rec)) {
+            const id = asString(rec.id);
+            if (!rank || !id)
+                continue;
+            if (unreadable(rec))
                 damaged = true;
-                continue;
-            }
-            if (rank <= best)
-                continue;
-            best = rank;
-            taskId = asString(rec.id) ?? null;
+            else
+                ranked.push({ id, rank });
         }
-        if (taskId) {
-            const rows = await taskListUntil({ ...listing, query: taskId, include_prompt_injection: true }, deadline);
+        ranked.sort((a, b) => b.rank - a.rank);
+        // A task can change between the two requests: then the next one is
+        // tried, within the same time limit.
+        for (const { id } of ranked) {
+            taskId = id;
+            const rows = await taskListUntil({ ...listing, query: id, include_prompt_injection: true }, deadline);
             // The filter also finds tasks that only mention the id.
-            const own = rows.find((rec) => asString(rec.id) === taskId);
-            // The holder can change between the two requests.
+            const own = rows.find((rec) => asString(rec.id) === id);
             if (own && unreadable(own))
                 damaged = true;
-            if (!own || !ownRank(own) || unreadable(own))
+            if (!own || !ownRank(own) || unreadable(own)) {
                 taskId = null;
-            else {
-                const injection = asString(own.subagent_prompt_injection);
-                if (injection?.trim())
-                    return launchLookup(taskId, injection, false);
+                continue;
             }
+            const injection = asString(own.subagent_prompt_injection);
+            if (injection?.trim())
+                return launchLookup(id, injection, false);
+            break;
         }
     }
     catch {
@@ -9720,7 +9727,7 @@ const executeAfterHandler = async (output, secondArg) => {
             const pairSession = sessionId
                 ? callerSession(sessionId).sessionId
                 : undefined;
-            if (consumeBeforeHandled(config.namespace, fp, pairSession, currentSessionEpoch(pairSession))) {
+            if (consumeBeforeHandled(config.namespace, fp, pairSession, currentSessionEpoch(pairSession), agentId)) {
                 // The before-handler already looked this file up for the call.
             }
             else if (!seen.has(dedupKey)) {
@@ -9933,6 +9940,7 @@ const executeBeforeHandler = async (input) => {
     // The top-level session the recall ran for: the pair key the after
     // handler pairs with (F0372).
     let recallPairSession;
+    let recallPairAgent;
     if (isFileTouchTool(toolName)) {
         const files = extractFilePaths(args, altArgs, input?.input).map((f) => absoluteToolPath(f, agentDirFromCtx(pluginCtx)));
         const sessionId = hostSessionId ?? activeSessionId;
@@ -9950,6 +9958,7 @@ const executeBeforeHandler = async (input) => {
             ? callerSession(sessionId, recallAgent).sessionId
             : sessionId;
         recallPairSession = prefetchSessionId ?? undefined;
+        recallPairAgent = agentId;
         recalls = await prefetchMemoriesForFiles(config.namespace, files, {
             recordLedgerDir: config.projectRoot,
             projectRoot: config.projectRoot,
@@ -9977,7 +9986,7 @@ const executeBeforeHandler = async (input) => {
             if (r.memoryIds.length === 0)
                 return r.hasPointer ? [{ path: r.path }] : [];
             return r.memoryIds.map((memoryKey) => ({ memoryKey, path: r.path }));
-        }), recallPairSession, currentSessionEpoch(recallPairSession));
+        }), recallPairSession, currentSessionEpoch(recallPairSession), recallPairAgent);
     };
     if (block) {
         input.additionalContext = block;
