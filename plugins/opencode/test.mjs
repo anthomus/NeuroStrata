@@ -1460,7 +1460,8 @@ test('opencode: the first context of a session waits for its start report', asyn
           ])
       }
     })
-    await new Promise((r) => setTimeout(r, 20))
+    for (let i = 0; i < 100 && starts.length === 0; i++)
+      await new Promise((r) => setTimeout(r, 10))
     assert.equal(typeof hooks.context, 'function')
     assert.deepEqual(
       starts.map((r) => [r.kind, r.session_id]),
@@ -1544,7 +1545,7 @@ test('opencode: without session.created, the first context reports the start', a
 /** A daemon that records each session report and answers it after
  *  `delayMs` (a number, or a function of the report's kind); a start's reply
  *  names one handoff note. */
-async function recordingDaemon(delayMs) {
+async function recordingDaemon(delayMs, onReport = () => {}) {
   const delayFor = (report) =>
     typeof delayMs === 'function' ? delayMs(report.kind, report) : delayMs
   const reports = []
@@ -1561,6 +1562,7 @@ async function recordingDaemon(delayMs) {
       }
       const report = JSON.parse(body)
       reports.push(report)
+      onReport(report)
       setTimeout(() => {
         res.writeHead(200, { 'Content-Type': 'application/json' })
         res.end(
@@ -1854,9 +1856,21 @@ test('opencode: a parent lookup that never answers does not hold the first conte
     event: { subscribe: () => stream([]) }
   })
   try {
+    writeFileSync(
+      join(root, '.NeuroStrata', 'active_session.json'),
+      JSON.stringify({
+        namespace: 'LifecycleNs',
+        golden_rules: ['[rule] r1: Run the parser tests before a push.']
+      })
+    )
     const t0 = Date.now()
     await hooks.context(ctxFor('ses_h'))
     assert.ok(Date.now() - t0 < 2500, 'the context went on without the host')
+    for (let i = 0; i < 3; i++) {
+      const t = Date.now()
+      await hooks.context(ctxFor('ses_h'))
+      assert.ok(Date.now() - t < 500, 'a later context does not wait again')
+    }
     assert.deepEqual(daemon.reports, [], 'an unplaced session reports no start')
   } finally {
     daemon.close()
@@ -1924,6 +1938,137 @@ test('opencode: a first context places a session the stream had not, so its end 
         ['end', 'ses_p', undefined]
       ]
     )
+  } finally {
+    daemon.close()
+    resetModuleState()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+for (const [label, answer] of [
+  ['no answer', null],
+  ['an error', { error: { message: 'not found' } }],
+  ['another session', { id: 'ses_other' }]
+]) {
+  test(`opencode: a host lookup that returns ${label} starts nothing`, async () => {
+    const daemon = await recordingDaemon(5)
+    const { root, hooks } = await setupOpenCode(
+      daemon,
+      'ns-opencode-bad-answer-',
+      {
+        session: { get: async () => answer },
+        event: { subscribe: () => stream([]) }
+      }
+    )
+    try {
+      await hooks.context(ctxFor('ses_b'))
+      await new Promise((r) => setTimeout(r, 30))
+      assert.deepEqual(daemon.reports, [])
+    } finally {
+      daemon.close()
+      resetModuleState()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+}
+
+test('opencode: a host lookup that answers under data places the session', async () => {
+  const daemon = await recordingDaemon(5)
+  const { root, hooks } = await setupOpenCode(
+    daemon,
+    'ns-opencode-data-answer-',
+    {
+      session: {
+        get: async ({ sessionID }) =>
+          sessionID === 'ses_kid'
+            ? { data: { id: sessionID, parentID: 'ses_top' } }
+            : { data: { id: sessionID } }
+      },
+      event: { subscribe: () => stream([]) }
+    }
+  )
+  try {
+    await hooks.context(ctxFor('ses_kid'))
+    await hooks.context(ctxFor('ses_top'))
+    assert.deepEqual(
+      daemon.reports.map((r) => [r.kind, r.session_id]),
+      [['start', 'ses_top']]
+    )
+  } finally {
+    daemon.close()
+    resetModuleState()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('opencode: a later creation event with no location keeps a started session placed', async () => {
+  const daemon = await recordingDaemon(5)
+  let release
+  const released = new Promise((r) => (release = r))
+  const { root, hooks } = await setupOpenCode(
+    daemon,
+    'ns-opencode-late-created-',
+    {
+      event: {
+        subscribe: () => ({
+          async *[Symbol.asyncIterator]() {
+            await released
+            yield { type: 'session.created', data: { sessionID: 'ses_l' } }
+            yield { type: 'session.deleted', data: { sessionID: 'ses_l' } }
+          }
+        })
+      }
+    }
+  )
+  try {
+    await hooks.context(ctxFor('ses_l'))
+    release()
+    await settle(daemon.reports, 2)
+    assert.deepEqual(
+      daemon.reports.map((r) => [r.kind, r.session_id]),
+      [
+        ['start', 'ses_l'],
+        ['end', 'ses_l']
+      ]
+    )
+  } finally {
+    daemon.close()
+    resetModuleState()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('opencode: the first model call after a correction carries the new rule, not the old', async () => {
+  // The daemon rewrites the session file's Golden Rules while it takes the
+  // start; the first context is built from the rewritten file.
+  const oldRule = '[rule] r1: Run the parser tests before a push.'
+  const newRule = '[rule] r2: Run the parser and store tests before a push.'
+  let folder = ''
+  const daemon = await recordingDaemon(150, (report) => {
+    if (report.kind !== 'start') return
+    writeFileSync(
+      join(folder, '.NeuroStrata', 'active_session.json'),
+      JSON.stringify({ namespace: 'LifecycleNs', golden_rules: [newRule] })
+    )
+  })
+  const { root, hooks } = await setupOpenCode(
+    daemon,
+    'ns-opencode-corrected-',
+    {
+      event: { subscribe: () => stream([]) }
+    }
+  )
+  folder = root
+  try {
+    writeFileSync(
+      join(root, '.NeuroStrata', 'active_session.json'),
+      JSON.stringify({ namespace: 'LifecycleNs', golden_rules: [oldRule] })
+    )
+    const first = ctxFor('ses_c')
+    await hooks.context(first)
+    const seen = JSON.stringify(first.system)
+    assert.ok(seen.includes('Run the parser and store tests'), seen)
+    assert.ok(!seen.includes('Run the parser tests before'), seen)
   } finally {
     daemon.close()
     resetModuleState()

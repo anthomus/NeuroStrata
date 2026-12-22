@@ -686,7 +686,21 @@ async fn replace_session(
     if moved.is_empty() && elsewhere.is_empty() {
         return;
     }
-    let golden = super::collect_golden_rules(store, namespace, None).await;
+    // The session files' rules are replaced with these, so a failed read must
+    // not pass for an empty list. The claims moved in the store either way;
+    // the next claim or snapshot in each folder writes them to its file.
+    let golden = match super::try_collect_golden_rules(store, namespace).await {
+        Ok(golden) => golden,
+        Err(e) => {
+            tracing::warn!(
+                operation = "session_handover_rules",
+                namespace = %namespace,
+                error = %e,
+                "could not read the Golden Rules; leaving the session files as they are"
+            );
+            return;
+        }
+    };
     // Another folder's session file may still map `old` to a claim that
     // moved: a refresh there drops that stale entry. It adds none for `new`,
     // whose session file is the start folder's. A folder with no session
@@ -2456,6 +2470,31 @@ mod tests {
         );
     }
 
+    const GLOBAL_RULE: &str = "Keep secrets out of commit messages.";
+
+    /// A rule in the machine-wide namespace, which every project's Golden
+    /// Rules include: a failed global listing would drop it.
+    async fn seed_global_rule(store: &Arc<dyn VectorStore>) {
+        store.init("global").await.unwrap();
+        store
+            .upsert(
+                "global",
+                &uuid::Uuid::new_v4().to_string(),
+                StubEmbedder.embed(GLOBAL_RULE).await.unwrap(),
+                MemoryPayload {
+                    content: GLOBAL_RULE.to_string(),
+                    user_id: "owner".to_string(),
+                    memory_type: "rule".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: json!({}),
+                },
+            )
+            .await
+            .unwrap();
+    }
+
     /// A start whose Golden Rules cannot be read leaves the session file's
     /// rules as they are and still takes the start: a start reported as
     /// failed would be sent again.
@@ -2480,9 +2519,11 @@ mod tests {
             )
             .await
             .unwrap();
+        seed_global_rule(&f.store).await;
         send(&f, "admin", event("start", "ses-1", &f.root()), NOW).await;
         let before = session_file(f.repo.path())["golden_rules"].clone();
         assert!(before.to_string().contains(rule), "{before}");
+        assert!(before.to_string().contains(GLOBAL_RULE), "{before}");
 
         let flaky = Arc::new(FlakyStore {
             inner: f.store.clone(),
@@ -2496,6 +2537,55 @@ mod tests {
         let reply = handle_session_event_at(start, store, "admin", NOW + 60).await;
         assert_eq!(reply["ok"], json!(true), "{reply}");
         assert_eq!(http_status(&reply), 200, "{reply}");
+        assert_eq!(session_file(f.repo.path())["golden_rules"], before);
+    }
+
+    /// A `/clear` start that hands a claim over while the Golden Rules cannot
+    /// be read leaves the session file's rules as they are, and still moves
+    /// the claim.
+    #[tokio::test]
+    async fn a_handover_that_cannot_read_the_rules_keeps_the_files_rules() {
+        let f = fixture().await;
+        let rule = "Run the parser tests before a push.";
+        f.store
+            .upsert(
+                NS,
+                &uuid::Uuid::new_v4().to_string(),
+                StubEmbedder.embed(rule).await.unwrap(),
+                MemoryPayload {
+                    content: rule.to_string(),
+                    user_id: "owner".to_string(),
+                    memory_type: "rule".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: json!({ "pinned": true }),
+                },
+            )
+            .await
+            .unwrap();
+        seed_global_rule(&f.store).await;
+        send(&f, "admin", event("start", "ses-0", &f.root()), NOW).await;
+        let before = session_file(f.repo.path())["golden_rules"].clone();
+        assert!(before.to_string().contains(rule), "{before}");
+        assert!(before.to_string().contains(GLOBAL_RULE), "{before}");
+        seed(&f.store, "t-1", ("ses-a", None), &f.root(), NOW).await;
+        send(&f, "admin", event("end", "ses-a", &f.root()), NOW + 5).await;
+
+        let flaky = Arc::new(FlakyStore {
+            inner: f.store.clone(),
+            fail_writes: AtomicBool::new(false),
+            fail_list: AtomicBool::new(false),
+            fail_write_id: std::sync::Mutex::new(None),
+            fail_list_in: std::sync::Mutex::new(Some("global".to_string())),
+        });
+        let store: Arc<dyn VectorStore> = flaky;
+        let mut start = event("start", "ses-c", &f.root());
+        start["replaces"] = json!("ses-a");
+        let reply =
+            handle_session_event_at(SessionEvent::from_json(&start), store, "admin", NOW + 7).await;
+        assert_eq!(reply["ok"], json!(true), "{reply}");
+        assert_eq!(claim_of(&f.store, "t-1").await.holder.session_id, "ses-c");
         assert_eq!(session_file(f.repo.path())["golden_rules"], before);
     }
 

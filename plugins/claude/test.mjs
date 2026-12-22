@@ -1602,7 +1602,8 @@ function runHookAsync(event, cwd, env) {
   })
 }
 
-/** mode: 'down' (nothing listens), a status code, 'hang', or a JSON reply. */
+/** mode: 'down' (nothing listens), a status code, 'hang', a JSON reply, or
+ *  a function called with each report before an empty reply. */
 function lifecycleStandIn(mode) {
   if (mode === 'down')
     return Promise.resolve({ endpoint: 'http://127.0.0.1:1/mcp', close() {} })
@@ -1612,6 +1613,14 @@ function lifecycleStandIn(mode) {
     req.on('end', () => {
       if (req.url === '/session/event') {
         if (mode === 'hang') return
+        if (typeof mode === 'function') {
+          mode(JSON.parse(body))
+          res.writeHead(200, { 'Content-Type': 'application/json' })
+          res.end(
+            JSON.stringify({ ok: true, did: [], skipped: null, handoffs: [] })
+          )
+          return
+        }
         if (typeof mode === 'number') {
           res.writeHead(mode)
           res.end()
@@ -1648,6 +1657,47 @@ function lifecycleRepo(endpoint) {
   )
   return { base, repo }
 }
+
+test('a session start frame shows the rule the daemon wrote while taking the start', async () => {
+  // The daemon rewrites the session file's Golden Rules while it takes a
+  // start, so a corrected rule reaches the frame built after the report.
+  const oldRule = '[rule] r1: Run the parser tests before a push.'
+  const newRule = '[rule] r2: Run the parser and store tests before a push.'
+  let repoDir = ''
+  const daemon = await lifecycleStandIn((report) => {
+    if (report.kind !== 'start') return
+    const file = join(repoDir, '.NeuroStrata', 'active_session.json')
+    writeFileSync(
+      file,
+      JSON.stringify({ namespace: 'LifecycleNs', golden_rules: [newRule] })
+    )
+  })
+  const { base, repo } = lifecycleRepo(daemon.endpoint)
+  repoDir = repo
+  try {
+    writeFileSync(
+      join(repo, '.NeuroStrata', 'active_session.json'),
+      JSON.stringify({ namespace: 'LifecycleNs', golden_rules: [oldRule] })
+    )
+    const run = await runHookAsync(
+      {
+        hook_event_name: 'SessionStart',
+        session_id: 'ses-r',
+        source: 'startup',
+        cwd: repo
+      },
+      repo,
+      runnerEnv({ CLAUDE_PROJECT_DIR: repo })
+    )
+    assert.equal(run.status, 0, run.stderr)
+    const frame = JSON.stringify(JSON.parse(run.stdout))
+    assert.ok(frame.includes('Run the parser and store tests'), frame)
+    assert.ok(!frame.includes('Run the parser tests before'), frame)
+  } finally {
+    daemon.close()
+    rmSync(base, { recursive: true, force: true })
+  }
+})
 
 test('lifecycle report never blocks the hook', async () => {
   for (const mode of ['down', 404, 'hang']) {

@@ -2011,7 +2011,23 @@ export async function resolveSessionParent(sessionId, folder) {
         boundSessionParentCache(unresolvedSessionLookups);
         return;
     }
-    const parent = asString(asRecord(info).parentID);
+    // Only an answer that is this session (an object, or one under `data`,
+    // with no error and no other id) places it; anything else leaves it
+    // unknown, never a root.
+    const answer = asRecord(info);
+    const session = answer.data && typeof answer.data === 'object'
+        ? asRecord(answer.data)
+        : answer;
+    const answeredId = asString(session.id);
+    if (info === null ||
+        typeof info !== 'object' ||
+        answer.error !== undefined ||
+        (answeredId !== undefined && answeredId !== sessionId)) {
+        unresolvedSessionLookups.add(sessionId);
+        boundSessionParentCache(unresolvedSessionLookups);
+        return;
+    }
+    const parent = asString(session.parentID);
     if (!parent || parent === sessionId) {
         resolvedSessionRoots.add(sessionId);
         boundSessionParentCache(resolvedSessionRoots);
@@ -2031,7 +2047,10 @@ export async function resolveSessionParent(sessionId, folder) {
         catch {
             return;
         }
-        const ancestor = asString(asRecord(ancestorInfo).parentID);
+        const ancestorAnswer = asRecord(ancestorInfo);
+        const ancestor = asString((ancestorAnswer.data && typeof ancestorAnswer.data === 'object'
+            ? asRecord(ancestorAnswer.data)
+            : ancestorAnswer).parentID);
         if (!ancestor || ancestor === current) {
             resolvedSessionRoots.add(current);
             boundSessionParentCache(resolvedSessionRoots);
@@ -2336,29 +2355,45 @@ const openCodeNotOurs = new Set();
  *  parent lookup failed; a session the host cannot place reports no start. */
 const startLookupRetries = new Map();
 const START_LOOKUP_RETRIES = 3;
-/** Parent lookups a context is waiting on, so a later context joins the same
- *  lookup rather than starting another. */
+/** Parent lookups still out, so a later call joins the same lookup rather
+ *  than starting another, and lookups that already ran past the wait. */
 const parentLookupsInFlight = new Map();
+const parentLookupsOverdue = new Set();
 /** The host's parent lookup for a session, waited on for at most
- *  SESSION_EVENT_TIMEOUT_MS: a lookup that does not answer in time leaves
- *  the session unplaced, so it reports no start this time. */
+ *  SESSION_EVENT_TIMEOUT_MS, once: a lookup that does not answer in time
+ *  leaves the session unplaced (no start this time, its own working-set
+ *  slot), and later calls do not wait on it again while it is still out. */
 async function resolveSessionParentBounded(sessionId, folder) {
+    if (!sessionId)
+        return;
     let lookup = parentLookupsInFlight.get(sessionId);
+    if (lookup && parentLookupsOverdue.has(sessionId))
+        return;
     if (!lookup) {
-        lookup = resolveSessionParent(sessionId, folder).finally(() => {
-            parentLookupsInFlight.delete(sessionId);
+        const started = resolveSessionParent(sessionId, folder).finally(() => {
+            if (parentLookupsInFlight.get(sessionId) === started) {
+                parentLookupsInFlight.delete(sessionId);
+                parentLookupsOverdue.delete(sessionId);
+            }
         });
+        lookup = started;
         parentLookupsInFlight.set(sessionId, lookup);
     }
     let timer;
+    let overdue = false;
     await Promise.race([
         lookup.catch(() => undefined),
         new Promise((resolve) => {
-            timer = setTimeout(resolve, SESSION_EVENT_TIMEOUT_MS);
+            timer = setTimeout(() => {
+                overdue = true;
+                resolve(undefined);
+            }, SESSION_EVENT_TIMEOUT_MS);
         })
     ]);
     if (timer)
         clearTimeout(timer);
+    if (overdue && parentLookupsInFlight.get(sessionId) === lookup)
+        parentLookupsOverdue.add(sessionId);
 }
 /** Before a first context reports a start: a session whose earlier lookup
  *  failed is asked about again, a bounded number of times. */
@@ -2400,7 +2435,6 @@ function reportOpenCodeStartOnce(sessionId, cfg) {
     if (!sessionOwnsRootSlot(sessionId))
         return;
     startsReported.add(sessionId);
-    boundSessionParentCache(startsReported);
     // Seen here before the report goes out, as a stream start is: a later
     // location-less compaction or end of the session is then reported too.
     openCodeNotOurs.delete(sessionId);
@@ -2436,7 +2470,8 @@ async function awaitStartReport(sessionId) {
     ]);
     if (timer)
         clearTimeout(timer);
-    startReportsInFlight.delete(sessionId);
+    if (startReportsInFlight.get(sessionId) === pending)
+        startReportsInFlight.delete(sessionId);
 }
 /** A delivered report's effect on the handoffs a session is shown: a start
  *  keeps the ones it named until its session is shown them; after a
@@ -4342,7 +4377,7 @@ export async function loadWorkingSet(scopeInput) {
     if (active === null)
         return wsBlankState(wsFallbackScope(scopeInput));
     if (sessionParentLookupNeeded(active.sessionId, active.projectRoot))
-        await resolveSessionParent(active.sessionId, active.projectRoot);
+        await resolveSessionParentBounded(active.sessionId, active.projectRoot);
     const clean = wsBlankState(active);
     const loaded = wsReadParent(active);
     if (loaded.status !== 'valid' || !loaded.parent)
@@ -4379,7 +4414,7 @@ export async function persistWorkingSet(scopeInput, stateInput) {
     if (isHomeWithoutGit(scope.projectRoot))
         return;
     if (sessionParentLookupNeeded(scope.sessionId, scope.projectRoot))
-        await resolveSessionParent(scope.sessionId, scope.projectRoot);
+        await resolveSessionParentBounded(scope.sessionId, scope.projectRoot);
     const state = wsValidateState(stateInput, scope);
     if (state === null)
         return;
@@ -5095,7 +5130,7 @@ export async function recordReadOutput(scopeInput, rawText, toolName, filePath, 
         return;
     const sessionPath = join(scope.projectRoot, '.NeuroStrata', 'active_session.json');
     if (sessionParentLookupNeeded(scope.sessionId, scope.projectRoot))
-        await resolveSessionParent(scope.sessionId, scope.projectRoot);
+        await resolveSessionParentBounded(scope.sessionId, scope.projectRoot);
     if (wsRefusesStaleScope(sessionPath, scope))
         return;
     const childSlot = wsUsesOwnWorkingSetSlot(scope.sessionId);
@@ -6660,7 +6695,7 @@ export async function persistInjectionMarks(scope, golden, last, fallback, deliv
     let refused = false;
     const sessionPath = join(active.projectRoot, '.NeuroStrata', 'active_session.json');
     if (sessionParentLookupNeeded(active.sessionId, active.projectRoot))
-        await resolveSessionParent(active.sessionId, active.projectRoot);
+        await resolveSessionParentBounded(active.sessionId, active.projectRoot);
     if (wsRefusesStaleScope(sessionPath, active))
         return;
     const childSlot = wsUsesOwnWorkingSetSlot(active.sessionId);
@@ -8679,6 +8714,7 @@ export function resetClientForTesting() {
     openCodeNotOurs.clear();
     startLookupRetries.clear();
     parentLookupsInFlight.clear();
+    parentLookupsOverdue.clear();
     pluginCtx = null;
     resetState();
 }
@@ -9100,7 +9136,7 @@ export async function sessionCompactionHandler(event, config) {
     incrementSessionEpoch(sessionId);
     if (sessionId &&
         sessionParentLookupNeeded(sessionId, effectiveProjectRoot(config)))
-        await resolveSessionParent(sessionId, effectiveProjectRoot(config));
+        await resolveSessionParentBounded(sessionId, effectiveProjectRoot(config));
     // The event stream reports the compaction (session.compaction.ended),
     // which starts the daemon's recall epoch over; without a stream this
     // hook reports it instead.
@@ -9555,7 +9591,7 @@ const executeAfterHandler = async (output, secondArg) => {
     const sessionId = asString(event?.sessionID ?? event?.session_id ?? meta?.sessionID ?? meta?.session_id);
     if (sessionId &&
         sessionParentLookupNeeded(sessionId, effectiveProjectRoot(config)))
-        await resolveSessionParent(sessionId, effectiveProjectRoot(config));
+        await resolveSessionParentBounded(sessionId, effectiveProjectRoot(config));
     const epoch = currentSessionEpoch(sessionId);
     const scope = workingSetHookScope(config, sessionId);
     const resultContent = event?.result?.content;
@@ -9847,7 +9883,7 @@ const executeBeforeHandler = async (input) => {
         const sessionId = hostSessionId ?? activeSessionId;
         if (sessionId &&
             sessionParentLookupNeeded(sessionId, effectiveProjectRoot(config)))
-            await resolveSessionParent(sessionId, effectiveProjectRoot(config));
+            await resolveSessionParentBounded(sessionId, effectiveProjectRoot(config));
         const agentId = sessionId ? callerSession(sessionId).agentId : undefined;
         // The daemon scopes a subagent's context by (top-level session, agent): a
         // parent lifecycle reset must clear its child's ledger.
@@ -9919,7 +9955,7 @@ const executeBeforeHandler = async (input) => {
         const guardSessionId = hostSessionId ?? activeSessionId ?? undefined;
         if (guardSessionId &&
             sessionParentLookupNeeded(guardSessionId, projectRoot))
-            await resolveSessionParent(guardSessionId, projectRoot);
+            await resolveSessionParentBounded(guardSessionId, projectRoot);
         const caller = guardSessionId ? callerSession(guardSessionId) : undefined;
         const session_id = caller?.sessionId;
         const active_task_id = asString(args.active_task_id) ?? activeTaskId;
@@ -10122,7 +10158,7 @@ export async function handleHookEvent(event) {
     };
     if (eventSessionId &&
         sessionParentLookupNeeded(eventSessionId, effectiveProjectRoot(config)))
-        await resolveSessionParent(eventSessionId, effectiveProjectRoot(config));
+        await resolveSessionParentBounded(eventSessionId, effectiveProjectRoot(config));
     if (hookEventName === 'PreToolUse') {
         // The agent's own NeuroStrata call goes straight to the daemon, so a
         // pending lifecycle report (a handover first of all) is sent before it.
@@ -10648,6 +10684,13 @@ export function openCodeSessionReport(event, folder, notOurs) {
             }
             else
                 openCodeSessionsElsewhere.delete(session);
+            // A session its first context already started here keeps that place
+            // when a later event says nothing about where it is.
+            if (!where &&
+                !parent &&
+                startsReported.has(session) &&
+                openCodeSessionsHere.has(session))
+                return undefined;
             // A session already known as a child (host lookup, kept map) starts
             // nothing, even when this event names no parent.
             if (!where || elsewhere || parent || rootSessionOf(session) !== session) {
@@ -10729,7 +10772,6 @@ export async function watchOpenCodeSessions(stream, folder) {
                 if (startsReported.has(body.session_id))
                     continue;
                 startsReported.add(body.session_id);
-                boundSessionParentCache(startsReported);
             }
             const sent = queueOpenCodeReport(async () => {
                 applyReportHandoffs(body, await client.sendSessionEvent(body, folder));
