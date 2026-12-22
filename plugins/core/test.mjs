@@ -3159,6 +3159,80 @@ describe("a subagent launch gets only the launching session's own task", () => {
     }
   })
 
+  it('a row whose claim could not be read is not taken', async () => {
+    const { prompt } = await launch(
+      listing([{ ...row('task-x', 'mine'), corrupt_downgraded: true }])
+    )
+    assert.ok(!prompt.includes('### Block of task-x'), prompt)
+  })
+
+  it("a raw patch on execute.before keeps the host's agent id", async () => {
+    const { server, url, counters } = await createMockDaemonServer({
+      returnTask: listing([])
+    })
+    try {
+      let beforeExec = null
+      await initialize({
+        config: {
+          namespace: 'ns',
+          endpoint: url,
+          bearerToken: 'tok',
+          requestTimeoutMs: 2000,
+          strictMode: true
+        },
+        session: { get: async ({ sessionID }) => ({ id: sessionID }) },
+        hooks: {
+          beforeToolExec: async (fn) => {
+            beforeExec = fn
+          }
+        }
+      })
+      await beforeExec({
+        tool: 'apply_patch',
+        input:
+          '*** Begin Patch\n*** Update File: src/a.rs\n@@\n-a\n+b\n*** End Patch',
+        session_id: 'mine',
+        agent_id: 'a-1'
+      }).catch(() => {})
+      assert.equal(counters.contextPlanArgs.at(-1)?.agent_id, 'a-1')
+      assert.equal(counters.guardArgs.at(-1)?.agent_id, 'a-1')
+    } finally {
+      server.closeAllConnections?.()
+      server.close()
+      resetModuleState()
+    }
+  })
+
+  it("the PreToolUse guard sends the host's subagent", async () => {
+    const { server, url, counters } = await createMockDaemonServer({
+      returnTask: listing([])
+    })
+    try {
+      await initialize({
+        config: {
+          namespace: 'ns',
+          endpoint: url,
+          bearerToken: 'tok',
+          requestTimeoutMs: 2000,
+          strictMode: true
+        }
+      })
+      await handleHookEvent({
+        hook_event_name: 'PreToolUse',
+        session_id: 'mine',
+        agent_id: 'a-1',
+        tool_name: 'Write',
+        tool_input: { file_path: 'src/a.rs', content: 'x' }
+      })
+      assert.equal(counters.guardArgs.at(-1)?.agent_id, 'a-1')
+      assert.equal(counters.guardArgs.at(-1)?.session_id, 'mine')
+    } finally {
+      server.closeAllConnections?.()
+      server.close()
+      resetModuleState()
+    }
+  })
+
   it('a listing row without a task id is a failed lookup', async () => {
     const { prompt } = await launch(() => JSON.stringify({ tasks: [null] }))
     assert.match(prompt, LOST)
@@ -5172,6 +5246,51 @@ describe('prefetchMemoriesForFile whole-or-pointer recall', () => {
       assert.ok(
         output.includes('[NeuroStrata rule mem-retry] Retried rule.'),
         output
+      )
+    } finally {
+      server.close()
+      resetModuleState()
+      rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  it('execute.after reads the sessionId spelling', async () => {
+    const handlers = {}
+    const tmpDir = mkdtempSync(join(tmpdir(), 'ns-core-after-camel-'))
+    mkdirSync(join(tmpDir, '.NeuroStrata'), { recursive: true })
+    const body = { memories: [], error: 'daemon unavailable' }
+    const { server, calls } = await fileRecallDaemon(
+      { 'src/camel.ts': body },
+      {
+        handlers,
+        location: {
+          directory: tmpDir,
+          project: { root: tmpDir, canonical: tmpDir }
+        }
+      }
+    )
+    try {
+      await handlers['execute.before']({
+        tool: 'read',
+        callID: 'call-camel',
+        sessionId: 'ses-camel',
+        input: { path: 'src/camel.ts' }
+      })
+      delete body.error
+      await handlers['execute.after']({
+        name: 'read',
+        callID: 'call-camel',
+        sessionId: 'ses-camel',
+        args: { path: 'src/camel.ts' },
+        status: 'completed',
+        result: { content: 'file text', output: 'file text' }
+      })
+      const lookups = calls.filter((a) => (a.files ?? []).length > 0)
+      assert.equal(lookups.length, 2)
+      assert.equal(
+        lookups[1].session_id,
+        'ses-camel',
+        JSON.stringify(lookups[1])
       )
     } finally {
       server.close()

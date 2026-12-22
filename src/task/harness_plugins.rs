@@ -180,10 +180,9 @@ function isLaunch(name) {
   // `openclaw_X` is OpenClaw's own spelling, a launch only there.
   const prefixes = HARNESS === "openclaw" ? ["openclaw"] : [];
   if (typeof mod.launchToolName === "function") return mod.launchToolName(name, prefixes) !== null;
-  const bare = name.replace(/^functions\./, "");
-  return BARE_LAUNCH_TOOLS.includes(
-    HARNESS === "openclaw" ? bare.replace(/^openclaw_/, "") : bare
-  );
+  // One prefix at most, as core's launchToolName strips.
+  const prefix = HARNESS === "openclaw" ? /^(functions\.|openclaw_)/ : /^functions\./;
+  return BARE_LAUNCH_TOOLS.includes(name.replace(prefix, ""));
 }
 
 async function main() {
@@ -6895,6 +6894,9 @@ export default {};
         if flags.contains(&"OPENCLAW_LAUNCH") {
             input["tool_name"] = json!("openclaw_Task");
         }
+        if flags.contains(&"STACKED_LAUNCH") {
+            input["tool_name"] = json!("functions.openclaw_Task");
+        }
         child
             .stdin
             .take()
@@ -7090,6 +7092,20 @@ export default {};
                     "{flags:?} {reply}"
                 );
             }
+        }
+        // A name with two prefixes is no launch, as in core.
+        for bundle in ["NO_BUNDLE", "BROKEN_BUNDLE"] {
+            let flags = [bundle, "AS_OPENCLAW", "STACKED_LAUNCH"];
+            let Some((reply, status)) = run_installed_runner(Some("PreToolUse"), None, &flags)
+            else {
+                return;
+            };
+            assert_eq!(status, 0, "{flags:?}");
+            assert_eq!(
+                reply["hookSpecificOutput"]["permissionDecision"],
+                json!("deny"),
+                "{flags:?} {reply}"
+            );
         }
         // `openclaw_Task` is a launch only for OpenClaw's own runner.
         for bundle in ["NO_BUNDLE", "BROKEN_BUNDLE", "THROW"] {

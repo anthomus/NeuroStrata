@@ -965,6 +965,7 @@ test('790: OpenClaw file guards use the host session id over a caller-supplied o
       hook_event_name: 'PreToolUse',
       tool_name: 'write',
       session_id: 'ses-host',
+      agent_id: 'agent-9',
       tool_input: {
         path: '/tmp/oc-790.rs',
         content: 'x',
@@ -974,6 +975,8 @@ test('790: OpenClaw file guards use the host session id over a caller-supplied o
     assert.equal(out.hookSpecificOutput.permissionDecision, 'allow')
     assert.ok(seen.length > 0, 'guard_validate was called')
     assert.equal(seen[0].session_id, 'ses-host')
+    // The host's subagent: its own claim is the task the edit is for.
+    assert.equal(seen[0].agent_id, 'agent-9')
   } finally {
     server.close()
     mod.resetState()

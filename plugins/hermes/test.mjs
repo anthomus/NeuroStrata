@@ -93,7 +93,7 @@ function makeMockRpcResponse(id, resultObj, errorObj = null) {
 function createMockDaemonServer(port = 0, { taskListMode = 'error' } = {}) {
   // Cross-test call counter, surfaced so tests can assert a deduped touch
   // did not re-query the daemon.
-  const counters = { memoriesForFile: 0, taskList: 0 }
+  const counters = { memoriesForFile: 0, taskList: 0, guardArgs: [] }
   return new Promise((resolve) => {
     const server = http.createServer((req, res) => {
       if (req.method !== 'POST') {
@@ -223,6 +223,7 @@ function createMockDaemonServer(port = 0, { taskListMode = 'error' } = {}) {
               return
             }
             if (name === 'neurostrata_guard_validate') {
+              counters.guardArgs.push(payload?.params?.arguments ?? {})
               res.writeHead(200, { 'Content-Type': 'application/json' })
               res.end(
                 makeMockRpcResponse(id, {
@@ -852,6 +853,39 @@ test('a namespaced launch is a launch on both routes; an MCP tool is not', async
       mod.resetState()
       server.close()
     }
+  }
+})
+
+test("the edit guard sends the host's subagent", async () => {
+  const { server, url, counters } = await createMockDaemonServer()
+  const mod = await import('./dist/index.js')
+  try {
+    mod.resetState()
+    await mod.default.setup({
+      config: {
+        namespace: 'hermes-guard-agent',
+        endpoint: url,
+        bearerToken: 'tok',
+        requestTimeoutMs: 2000,
+        strictMode: true
+      },
+      logger: { info() {}, warn() {}, error() {} }
+    })
+    await mod.default
+      .handleHookEvent({
+        hook_event_name: 'PreToolUse',
+        session_id: 'ses-h1',
+        agent_id: 'agent-9',
+        tool_name: 'write_file',
+        tool_input: { path: 'src/a.rs', content: 'x' }
+      })
+      .catch(() => {})
+    assert.ok(counters.guardArgs.length > 0, 'guard_validate was called')
+    assert.equal(counters.guardArgs.at(-1).session_id, 'ses-h1')
+    assert.equal(counters.guardArgs.at(-1).agent_id, 'agent-9')
+  } finally {
+    mod.resetState()
+    server.close()
   }
 })
 

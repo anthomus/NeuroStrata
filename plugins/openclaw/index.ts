@@ -327,6 +327,7 @@ function createOpenClawShim() {
     payload: string,
     opts?: {
       sessionId?: string | null
+      agentId?: string
       taskId?: string | null
       worktree?: string | null
     }
@@ -349,6 +350,8 @@ function createOpenClawShim() {
       const text = await mcpClient.callTool('neurostrata_guard_validate', {
         namespace: config.namespace,
         session_id,
+        // The host's subagent: its own claim is the task the edit is for.
+        ...(opts?.agentId ? { agent_id: opts.agentId } : {}),
         active_task_id,
         worktree,
         action_type: actionType,
@@ -481,6 +484,7 @@ function createOpenClawShim() {
     const fileOpType = OPENCLAW_FILE_OP_TOOLS[toolName]
     const hookOpts = {
       sessionId: hostSession ?? activeSessionId,
+      agentId: hostSession ? hostAgentId : undefined,
       taskId: asString(toolInput.active_task_id) ?? activeTaskId,
       worktree:
         asString(toolInput.worktree) ??
