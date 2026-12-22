@@ -10415,14 +10415,18 @@ export async function guardSubagentPromptInjection(
   for (const target of targets) {
     const prompt = target.prompt
     if (typeof prompt !== 'string') continue
-    // A hook that runs twice on one launch adds nothing the second time.
+    // A hook that runs twice on one launch replaces the header it added the
+    // first time, so the prompt keeps one header.
     const added = launchHeaders.get(target)
-    if (added && prompt.startsWith(added)) continue
+    // A failed lookup never replaces the header an earlier one gave.
+    if (added && launch.failed && prompt.startsWith(added)) continue
+    const body =
+      added && prompt.startsWith(added) ? prompt.slice(added.length) : prompt
     // A marker alone proves nothing (stale, carried over, or spoofed): a
     // marked prompt is left alone only when it has the current block.
-    if (launch.injection && prompt.includes(launch.injection)) continue
+    if (launch.injection && body.includes(launch.injection)) continue
     const context = await collectSubagentExtraContext(
-      prompt,
+      body,
       namespace,
       launch.injection,
       deadline
@@ -10437,15 +10441,15 @@ export async function guardSubagentPromptInjection(
         taskLookupFailed: launch.failed
       }
     )
-    if (prompt.startsWith(header)) continue
-    target.prompt = header + prompt
+    if (body.startsWith(header)) continue
+    target.prompt = header + body
     launchHeaders.set(target, header)
   }
   return { ok: true }
 }
 
 /** The header each launch target was given, so a second run of a hook on the
- *  same object adds none: its recall may name more files than the first. */
+ *  same object replaces it: its lookup or recall may differ from the first. */
 const launchHeaders = new WeakMap<object, string>()
 
 // ──────────────────────────────────────────────────────────────────────
@@ -10532,7 +10536,9 @@ function trackNativeTaskToolCall(
     }
     activeTaskId = taskId
   }
-  launchTaskId = launchTaskAfter(toolName, payloadArgs, launchTaskId)
+  updateLaunchTask(resetSessionId, (current) =>
+    launchTaskAfter(toolName, payloadArgs, current)
+  )
 }
 
 /**
@@ -10576,8 +10582,25 @@ export function launchTaskAfterCodeMode(
 
 export let activeSessionId: string | null = null
 export let activeTaskId: string | null = null
-/** The task this process saw the session claim (see [launchTaskAfter]). */
-let launchTaskId: string | null = null
+/** The task this process saw each session claim (see [launchTaskAfter]),
+ *  by the session id the call carried. */
+const launchTasks = new Map<string, string>()
+
+export function updateLaunchTask(
+  session: string | null | undefined,
+  next: (current: string | null) => string | null
+): void {
+  if (!session) return
+  const id = next(launchTasks.get(session) ?? null)
+  if (id) launchTasks.set(session, id)
+  else launchTasks.delete(session)
+}
+
+export function launchTaskOf(
+  session: string | null | undefined
+): string | null {
+  return session ? (launchTasks.get(session) ?? null) : null
+}
 export let mutationsSinceNote = 0
 
 /**
@@ -10661,7 +10684,7 @@ function resetMutationsSinceNote(
 export function resetState(): void {
   activeSessionId = null
   activeTaskId = null
-  launchTaskId = null
+  launchTasks.clear()
   mutationsSinceNote = 0
   mutationsByScope.clear()
   cachedTaskInjection.clear()
@@ -11938,7 +11961,9 @@ const executeBeforeHandler = async (input: any): Promise<any> => {
       input?.input?.code ?? input?.args?.code ?? input?.code ?? ''
     )
     const inspection = inspectCodeModeExecution(code)
-    launchTaskId = launchTaskAfterCodeMode(inspection.taskCalls, launchTaskId)
+    updateLaunchTask(inspection.sessionId ?? hostSessionId, (current) =>
+      launchTaskAfterCodeMode(inspection.taskCalls, current)
+    )
     if (inspection.id) {
       cachedTaskInjection.delete(inspection.id)
       activeTaskId = inspection.id
@@ -12010,8 +12035,15 @@ const executeBeforeHandler = async (input: any): Promise<any> => {
       // The top of the chain the host has not confirmed as a root: the
       // launching session, or a parent known from an earlier load of the
       // plugin. A launch asks again even after a failed lookup.
-      const top = rootSessionOf(hostSessionId)
-      if (!sessionOwnsRootSlot(top)) {
+      // Each answer may join a chain already known, whose own top is then
+      // asked, until a root is confirmed or the time is up.
+      const asked = new Set<string>()
+      for (
+        let top = rootSessionOf(hostSessionId);
+        !sessionOwnsRootSlot(top) && !asked.has(top) && Date.now() < deadline;
+        top = rootSessionOf(hostSessionId)
+      ) {
+        asked.add(top)
         unresolvedSessionLookups.delete(top)
         let timer: ReturnType<typeof setTimeout> | undefined
         await Promise.race([
@@ -12028,7 +12060,7 @@ const executeBeforeHandler = async (input: any): Promise<any> => {
     await guardSubagentPromptInjection(
       collectSubagentPromptTargets(input),
       config.namespace,
-      launchTaskId,
+      launchTaskOf(hostSessionId),
       hostSessionId,
       undefined,
       { deadline, unknownParent }
@@ -12426,7 +12458,9 @@ export async function handleHookEvent(
         toolInput.code ?? asRecord(toolInput.input)?.code ?? ''
       )
       const inspection = inspectCodeModeExecution(code)
-      launchTaskId = launchTaskAfterCodeMode(inspection.taskCalls, launchTaskId)
+      updateLaunchTask(inspection.sessionId ?? eventSessionId, (current) =>
+        launchTaskAfterCodeMode(inspection.taskCalls, current)
+      )
       if (inspection.id) {
         cachedTaskInjection.delete(inspection.id)
         activeTaskId = inspection.id
@@ -12465,7 +12499,7 @@ export async function handleHookEvent(
       await guardSubagentPromptInjection(
         collectSubagentPromptTargets(toolInput),
         config.namespace,
-        launchTaskId,
+        launchTaskOf(eventSessionId),
         eventSessionId,
         touchSession.agentId
       )

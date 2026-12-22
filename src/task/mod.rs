@@ -9019,10 +9019,10 @@ pub(crate) async fn claim_into(
                 held.claimed_at = Some(at.clone());
                 held.legacy = false;
             }
-            if revive && holder.agent_id.is_none() && held.holder.agent_id.is_some() {
-                // The session resumes what its subagent held: the subagent's
-                // ended claim goes to the history. A subagent's repeat claim
-                // leaves the holder as it was.
+            if revive && held.holder.agent_id.is_some() && held.holder.agent_id != holder.agent_id {
+                // A subagent's ended claim taken by its session or a sibling
+                // goes to the history. A subagent resuming the session's own
+                // claim leaves the session the holder.
                 claim::replace_holder(&mut held, holder, &at, claim::EndReason::SessionEnded);
             } else {
                 claim::revive(&mut held, &at);
@@ -28875,6 +28875,31 @@ exit 0
         let task = stored_task(&store, &id).await;
         assert!(task["claim"]["ended"].is_null(), "{reply} {task}");
         assert!(task["claim"]["holder"]["agent_id"].is_null(), "{task}");
+        let history = task["claim"]["history"].as_array().expect("history");
+        assert_eq!(history.len(), 1, "{task}");
+        assert_eq!(history[0]["holder"]["agent_id"], "sub-1", "{task}");
+        assert_eq!(history[0]["ended"]["reason"], "session_ended", "{task}");
+    }
+
+    #[tokio::test]
+    async fn a_sibling_subagent_claiming_an_ended_subagent_claim_becomes_the_holder() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim_with(&store, &id, "ses_a", json!({ "agent_id": "sub-1" })).await;
+        edit_task(&store, &id, |t| {
+            t["claim"]["ended"] = json!({
+                "reason": "session_ended",
+                "at": stamp_secs_ago(300),
+                "by": { "session_id": "ses_a" }
+            });
+            t.as_object_mut().unwrap().remove("session_id");
+        })
+        .await;
+
+        let reply = claim_with(&store, &id, "ses_a", json!({ "agent_id": "sub-2" })).await;
+        let task = stored_task(&store, &id).await;
+        assert!(task["claim"]["ended"].is_null(), "{reply} {task}");
+        assert_eq!(task["claim"]["holder"]["agent_id"], "sub-2", "{task}");
         let history = task["claim"]["history"].as_array().expect("history");
         assert_eq!(history.len(), 1, "{task}");
         assert_eq!(history[0]["holder"]["agent_id"], "sub-1", "{task}");
