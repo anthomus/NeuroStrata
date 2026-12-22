@@ -1545,8 +1545,8 @@ test('opencode: without session.created, the first context reports the start', a
  *  `delayMs` (a number, or a function of the report's kind); a start's reply
  *  names one handoff note. */
 async function recordingDaemon(delayMs) {
-  const delayFor = (kind) =>
-    typeof delayMs === 'function' ? delayMs(kind) : delayMs
+  const delayFor = (report) =>
+    typeof delayMs === 'function' ? delayMs(report.kind, report) : delayMs
   const reports = []
   const server = http.createServer((req, res) => {
     let body = ''
@@ -1574,7 +1574,7 @@ async function recordingDaemon(delayMs) {
                 : []
           })
         )
-      }, delayFor(report.kind))
+      }, delayFor(report))
     })
   })
   await new Promise((done) => server.listen(0, '127.0.0.1', done))
@@ -1714,6 +1714,264 @@ test('opencode: a compaction that comes while the first context start is out is 
     assert.ok(
       !JSON.stringify(later.system).includes('stale start note'),
       'the compaction cleared the start handoffs'
+    )
+  } finally {
+    daemon.close()
+    resetModuleState()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+/** The plugin set up against `daemon` in a fresh folder; `extra` adds to
+ *  the host context (`session`, `event`). */
+async function setupOpenCode(daemon, prefix, extra = {}) {
+  const root = canonicalTempDir(prefix)
+  mkdirSync(join(root, '.git'))
+  mkdirSync(join(root, '.NeuroStrata'))
+  const hooks = {}
+  const { session = {}, ...rest } = extra
+  await plugin.setup({
+    directory: root,
+    config: {
+      endpoint: daemon.endpoint,
+      namespace: 'LifecycleNs',
+      bearerToken: 't'
+    },
+    session: { hook: (name, fn) => (hooks[name] = fn), ...session },
+    ...rest
+  })
+  return { root, hooks }
+}
+
+const ctxFor = (sessionID) => ({ sessionID, system: [], messages: [] })
+
+test('opencode: without an event stream, a compaction clears the start handoffs', async () => {
+  const daemon = await recordingDaemon(10)
+  const { root, hooks } = await setupOpenCode(daemon, 'ns-opencode-nostream-')
+  try {
+    const first = ctxFor('ses_q')
+    await hooks.context(first)
+    assert.ok(JSON.stringify(first.system).includes('stale start note'))
+    await hooks.compaction({ sessionID: 'ses_q' })
+    const later = ctxFor('ses_q')
+    await hooks.context(later)
+    assert.deepEqual(
+      daemon.reports.map((r) => [r.kind, r.session_id]),
+      [
+        ['start', 'ses_q'],
+        ['compact', 'ses_q']
+      ]
+    )
+    assert.ok(!JSON.stringify(later.system).includes('stale start note'))
+  } finally {
+    daemon.close()
+    resetModuleState()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('opencode: a session created again after its deletion reports a start again', async () => {
+  const daemon = await recordingDaemon(5)
+  const root = canonicalTempDir('ns-opencode-recreated-')
+  mkdirSync(join(root, '.git'))
+  mkdirSync(join(root, '.NeuroStrata'))
+  try {
+    const here = { directory: root }
+    const created = {
+      type: 'session.created',
+      location: here,
+      data: { sessionID: 'ses_r', location: here }
+    }
+    await plugin.setup({
+      directory: root,
+      config: {
+        endpoint: daemon.endpoint,
+        namespace: 'LifecycleNs',
+        bearerToken: 't'
+      },
+      session: { hook() {} },
+      event: {
+        subscribe: () =>
+          stream([
+            created,
+            {
+              type: 'session.deleted',
+              data: { sessionID: 'ses_r', location: here }
+            },
+            created
+          ])
+      }
+    })
+    await settle(daemon.reports, 3)
+    assert.deepEqual(
+      daemon.reports.map((r) => [r.kind, r.session_id]),
+      [
+        ['start', 'ses_r'],
+        ['end', 'ses_r'],
+        ['start', 'ses_r']
+      ]
+    )
+  } finally {
+    daemon.close()
+    resetModuleState()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('opencode: a failed parent lookup is asked again before the start', async () => {
+  const daemon = await recordingDaemon(5)
+  let asked = 0
+  const { root, hooks } = await setupOpenCode(daemon, 'ns-opencode-retry-', {
+    session: {
+      get: async ({ sessionID }) => {
+        asked++
+        if (asked === 1) throw new Error('host busy')
+        return { id: sessionID }
+      }
+    },
+    event: { subscribe: () => stream([]) }
+  })
+  try {
+    await hooks.context(ctxFor('ses_t'))
+    assert.deepEqual(daemon.reports, [], 'no start while the host cannot say')
+    await hooks.context(ctxFor('ses_t'))
+    await hooks.context(ctxFor('ses_t'))
+    assert.deepEqual(
+      daemon.reports.map((r) => [r.kind, r.session_id]),
+      [['start', 'ses_t']]
+    )
+  } finally {
+    daemon.close()
+    resetModuleState()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('opencode: a parent lookup that never answers does not hold the first context', async () => {
+  const daemon = await recordingDaemon(5)
+  const { root, hooks } = await setupOpenCode(daemon, 'ns-opencode-hung-', {
+    session: { get: () => new Promise(() => {}) },
+    event: { subscribe: () => stream([]) }
+  })
+  try {
+    const t0 = Date.now()
+    await hooks.context(ctxFor('ses_h'))
+    assert.ok(Date.now() - t0 < 2500, 'the context went on without the host')
+    assert.deepEqual(daemon.reports, [], 'an unplaced session reports no start')
+  } finally {
+    daemon.close()
+    resetModuleState()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('opencode: a session the stream placed in another folder reports no start from its context', async () => {
+  const daemon = await recordingDaemon(5)
+  const other = canonicalTempDir('ns-opencode-other-')
+  const { root, hooks } = await setupOpenCode(daemon, 'ns-opencode-away-', {
+    event: {
+      subscribe: () =>
+        stream([
+          {
+            type: 'session.created',
+            data: { sessionID: 'ses_o', location: { directory: other } }
+          }
+        ])
+    }
+  })
+  try {
+    await new Promise((r) => setTimeout(r, 30))
+    await hooks.context(ctxFor('ses_o'))
+    await new Promise((r) => setTimeout(r, 30))
+    assert.deepEqual(daemon.reports, [])
+  } finally {
+    daemon.close()
+    resetModuleState()
+    rmSync(root, { recursive: true, force: true })
+    rmSync(other, { recursive: true, force: true })
+  }
+})
+
+test('opencode: a first context places a session the stream had not, so its end is reported', async () => {
+  const daemon = await recordingDaemon(5)
+  let release
+  const released = new Promise((r) => (release = r))
+  const { root, hooks } = await setupOpenCode(daemon, 'ns-opencode-placed-', {
+    event: {
+      subscribe: () => ({
+        async *[Symbol.asyncIterator]() {
+          // A location-less compaction before the session's first context.
+          yield {
+            type: 'session.compaction.ended',
+            data: { sessionID: 'ses_p' }
+          }
+          await released
+          yield { type: 'session.deleted', data: { sessionID: 'ses_p' } }
+        }
+      })
+    }
+  })
+  try {
+    await settle(daemon.reports, 1)
+    await hooks.context(ctxFor('ses_p'))
+    release()
+    await settle(daemon.reports, 3)
+    assert.deepEqual(
+      daemon.reports.map((r) => [r.kind, r.session_id, r.recall_only]),
+      [
+        ['compact', 'ses_p', true],
+        ['start', 'ses_p', undefined],
+        ['end', 'ses_p', undefined]
+      ]
+    )
+  } finally {
+    daemon.close()
+    resetModuleState()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('opencode: a slow report of one session does not hold another session start', async () => {
+  // Reports are ordered per session: one session's slow start does not use
+  // up another session's wait before its own start is even sent.
+  const daemon = await recordingDaemon((kind, report) =>
+    report.session_id === 'ses_slow' ? 1200 : 5
+  )
+  let release
+  const released = new Promise((r) => (release = r))
+  const { root, hooks } = await setupOpenCode(
+    daemon,
+    'ns-opencode-independent-',
+    {
+      event: {
+        subscribe: () => ({
+          async *[Symbol.asyncIterator]() {
+            await released
+            yield {
+              type: 'session.created',
+              location: { directory: root },
+              data: { sessionID: 'ses_slow', location: { directory: root } }
+            }
+          }
+        })
+      }
+    }
+  )
+  try {
+    release()
+    await settle(daemon.reports, 1)
+    const t0 = Date.now()
+    await hooks.context(ctxFor('ses_fast'))
+    assert.ok(
+      Date.now() - t0 < 600,
+      'the fast session did not wait on the slow one'
+    )
+    assert.deepEqual(
+      daemon.reports.map((r) => [r.kind, r.session_id]),
+      [
+        ['start', 'ses_slow'],
+        ['start', 'ses_fast']
+      ]
     )
   } finally {
     daemon.close()

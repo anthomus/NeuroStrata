@@ -2706,19 +2706,93 @@ const startReportsInFlight = new Map<string, Promise<unknown>>()
  *  event stream or from their first context). */
 const startsReported = new Set<string>()
 
-/** OpenCode: the session reports, from the event stream and from a first
- *  context, sent one after another, so a start is answered before a later
- *  compaction or end of the same session is sent. */
-let openCodeReports: Promise<unknown> = Promise.resolve()
+/** OpenCode: each session's reports (from the event stream, a first
+ *  context or the compaction hook) go out one after another, so a start is
+ *  answered before a later compaction or end of the same session is sent.
+ *  Sessions do not wait on each other. */
+const openCodeReportChains = new Map<string, Promise<unknown>>()
+const openCodeReportsOut = new Set<Promise<unknown>>()
 
 function queueOpenCodeReport(
+  sessionId: string,
   send: () => Promise<void>,
   failure: string
 ): Promise<unknown> {
-  openCodeReports = openCodeReports.then(send).catch((err) => {
+  const before = openCodeReportChains.get(sessionId) ?? Promise.resolve()
+  const sent = before.then(send).catch((err) => {
     console.error(`neurostrata: ${failure}:`, err)
   })
-  return openCodeReports
+  openCodeReportChains.set(sessionId, sent)
+  openCodeReportsOut.add(sent)
+  void sent.finally(() => {
+    openCodeReportsOut.delete(sent)
+    if (openCodeReportChains.get(sessionId) === sent)
+      openCodeReportChains.delete(sessionId)
+  })
+  return sent
+}
+
+/** Every OpenCode report still out, answered. */
+async function openCodeReportsAnswered(): Promise<void> {
+  while (openCodeReportsOut.size > 0) await Promise.all([...openCodeReportsOut])
+}
+
+/** OpenCode sessions the event stream placed in another folder: their
+ *  first context reports no start here. */
+const openCodeSessionsElsewhere = new Set<string>()
+
+/** OpenCode sessions the event stream could not place here (a child, another
+ *  folder, a location-less event for a session never seen): their compaction
+ *  is reported for recall only and their end not at all. Shared with the
+ *  first context, which places a session here when it reports its start. */
+const openCodeNotOurs = new Set<string>()
+
+/** How many times a first context asked the host again for a session whose
+ *  parent lookup failed; a session the host cannot place reports no start. */
+const startLookupRetries = new Map<string, number>()
+const START_LOOKUP_RETRIES = 3
+
+/** Parent lookups a context is waiting on, so a later context joins the same
+ *  lookup rather than starting another. */
+const parentLookupsInFlight = new Map<string, Promise<void>>()
+
+/** The host's parent lookup for a session, waited on for at most
+ *  SESSION_EVENT_TIMEOUT_MS: a lookup that does not answer in time leaves
+ *  the session unplaced, so it reports no start this time. */
+async function resolveSessionParentBounded(
+  sessionId: string,
+  folder: string
+): Promise<void> {
+  let lookup = parentLookupsInFlight.get(sessionId)
+  if (!lookup) {
+    lookup = resolveSessionParent(sessionId, folder).finally(() => {
+      parentLookupsInFlight.delete(sessionId)
+    })
+    parentLookupsInFlight.set(sessionId, lookup)
+  }
+  let timer: ReturnType<typeof setTimeout> | undefined
+  await Promise.race([
+    lookup.catch(() => undefined),
+    new Promise((resolve) => {
+      timer = setTimeout(resolve, SESSION_EVENT_TIMEOUT_MS)
+    })
+  ])
+  if (timer) clearTimeout(timer)
+}
+
+/** Before a first context reports a start: a session whose earlier lookup
+ *  failed is asked about again, a bounded number of times. */
+function retryFailedStartLookup(sessionId: string | undefined): void {
+  if (!sessionId || startsReported.has(sessionId)) return
+  if (!unresolvedSessionLookups.has(sessionId)) return
+  const tries = startLookupRetries.get(sessionId) ?? 0
+  if (tries >= START_LOOKUP_RETRIES) return
+  startLookupRetries.set(sessionId, tries + 1)
+  if (startLookupRetries.size > SESSION_PARENT_CACHE_MAX) {
+    const oldest = startLookupRetries.keys().next().value
+    if (oldest !== undefined) startLookupRetries.delete(oldest)
+  }
+  unresolvedSessionLookups.delete(sessionId)
 }
 
 /**
@@ -2737,12 +2811,15 @@ function reportOpenCodeStartOnce(
   if (startsReported.has(sessionId) || startReportsInFlight.has(sessionId))
     return
   if (endedSessions.has(sessionId)) return
+  if (openCodeSessionsElsewhere.has(sessionId)) return
   // A subagent's child session counts as its top session; it starts nothing.
   // With a host lookup, only a session the host confirmed as a root reports.
   if (!sessionOwnsRootSlot(sessionId)) return
   startsReported.add(sessionId)
+  boundSessionParentCache(startsReported)
   // Seen here before the report goes out, as a stream start is: a later
   // location-less compaction or end of the session is then reported too.
+  openCodeNotOurs.delete(sessionId)
   openCodeSessionsHere.add(sessionId)
   const folder = effectiveProjectRoot(cfg)
   const body: SessionEventBody = {
@@ -2751,9 +2828,13 @@ function reportOpenCodeStartOnce(
     folder,
     kind: 'start'
   }
-  const sent = queueOpenCodeReport(async () => {
-    rememberStartHandoffs(body, await client.sendSessionEvent(body, folder))
-  }, 'session start report failed')
+  const sent = queueOpenCodeReport(
+    sessionId,
+    async () => {
+      applyReportHandoffs(body, await client.sendSessionEvent(body, folder))
+    },
+    'session start report failed'
+  )
   startReportsInFlight.set(sessionId, sent)
   void sent.finally(() => {
     if (startReportsInFlight.get(sessionId) === sent)
@@ -2777,13 +2858,18 @@ async function awaitStartReport(sessionId: string | undefined): Promise<void> {
   startReportsInFlight.delete(sessionId)
 }
 
-/** Keeps the handoffs a delivered start named until its session is shown
- *  them. */
-function rememberStartHandoffs(
+/** A delivered report's effect on the handoffs a session is shown: a start
+ *  keeps the ones it named until its session is shown them; after a
+ *  compaction or an end they are history. */
+function applyReportHandoffs(
   body: SessionEventBody,
   result: SessionEventResult
 ): void {
-  if (body.kind !== 'start' || !result.ok) return
+  if (body.kind !== 'start') {
+    startHandoffsToShow.delete(body.session_id)
+    return
+  }
+  if (!result.ok) return
   const text = renderHandoffs(result.handoffs)
   if (text) startHandoffsToShow.set(body.session_id, text)
 }
@@ -3245,7 +3331,7 @@ export class NeuroStrataMCPClient {
         return false
       }
       dropPendingSessionEvent(projectRoot, e.id, now)
-      rememberStartHandoffs(e.body, result)
+      applyReportHandoffs(e.body, result)
     }
     return true
   }
@@ -10540,7 +10626,12 @@ export function resetClientForTesting(): void {
   startReportsInFlight.clear()
   startsReported.clear()
   openCodeSessionsHere.clear()
-  openCodeReports = Promise.resolve()
+  openCodeReportChains.clear()
+  openCodeReportsOut.clear()
+  openCodeSessionsElsewhere.clear()
+  openCodeNotOurs.clear()
+  startLookupRetries.clear()
+  parentLookupsInFlight.clear()
   pluginCtx = null
   resetState()
 }
@@ -10891,11 +10982,12 @@ export async function sessionContextHandler(
   const sessionId = asString(event?.sessionID ?? event?.session_id)
   // The parent lookup comes first: a subagent's child session must be known
   // as one before its first context could report a start for it.
+  retryFailedStartLookup(sessionId)
   if (
     sessionId &&
     sessionParentLookupNeeded(sessionId, effectiveProjectRoot(config))
   )
-    await resolveSessionParent(sessionId, effectiveProjectRoot(config))
+    await resolveSessionParentBounded(sessionId, effectiveProjectRoot(config))
   reportOpenCodeStartOnce(sessionId, config)
   // Only a report still in flight costs a wait (no extra await otherwise).
   if (sessionId && startReportsInFlight.has(sessionId))
@@ -11058,18 +11150,22 @@ export async function sessionCompactionHandler(
   // which starts the daemon's recall epoch over; without a stream this
   // hook reports it instead.
   if (!openCodeSessionStream && sessionId && mcpClient && config.namespace) {
+    const client = mcpClient
     const folder = effectiveProjectRoot(config)
-    await mcpClient
-      .sendSessionEvent(
-        {
-          namespace: config.namespace,
-          session_id: sessionId,
-          folder,
-          kind: 'compact'
-        },
-        folder
-      )
-      .catch(() => undefined)
+    const body: SessionEventBody = {
+      namespace: config.namespace,
+      session_id: sessionId,
+      folder,
+      kind: 'compact'
+    }
+    // After the session's start, in its order; the handoffs are history.
+    await queueOpenCodeReport(
+      sessionId,
+      async () => {
+        applyReportHandoffs(body, await client.sendSessionEvent(body, folder))
+      },
+      'session compaction report failed'
+    )
   }
   const scope = workingSetHookScope(config, sessionId)
   if (!scope || wsReadParent(scope).status !== 'valid') return
@@ -12856,7 +12952,13 @@ export function openCodeSessionReport(
         recordSessionParent(session, parent)
         keepSessionParent(folder, session, parent)
       }
-      if (!where || elsewhere || parent) {
+      if (elsewhere) {
+        openCodeSessionsElsewhere.add(session)
+        boundSessionParentCache(openCodeSessionsElsewhere)
+      } else openCodeSessionsElsewhere.delete(session)
+      // A session already known as a child (host lookup, kept map) starts
+      // nothing, even when this event names no parent.
+      if (!where || elsewhere || parent || rootSessionOf(session) !== session) {
         notOurs.add(session)
         openCodeSessionsHere.delete(session)
         return undefined
@@ -12887,6 +12989,9 @@ export function openCodeSessionReport(
     case 'session.deleted':
       endedSessions.add(session)
       boundSessionParentCache(endedSessions)
+      // A session created again later reports its start again.
+      startsReported.delete(session)
+      startLookupRetries.delete(session)
       resolvedSessionRoots.delete(session)
       unresolvedSessionLookups.delete(session)
       if (!elsewhere && sessionParents.delete(session))
@@ -12921,7 +13026,7 @@ export async function watchOpenCodeSessions(
   const events = stream as AsyncIterable<unknown> | undefined
   if (!events || typeof events[Symbol.asyncIterator] !== 'function') return
   loadSessionParents(folder)
-  const notOurs = new Set<string>()
+  const notOurs = openCodeNotOurs
   // Reports go out in order (with any start a first context sent), but the
   // loop never waits on one: a subagent's session.created must be mapped
   // before its first task call, also while the daemon is slow to take an
@@ -12935,13 +13040,15 @@ export async function watchOpenCodeSessions(
       if (body.kind === 'start') {
         if (startsReported.has(body.session_id)) continue
         startsReported.add(body.session_id)
+        boundSessionParentCache(startsReported)
       }
-      const sent = queueOpenCodeReport(async () => {
-        const result = await client.sendSessionEvent(body, folder)
-        // After a compaction or an end the handoffs are history.
-        if (body.kind !== 'start') startHandoffsToShow.delete(body.session_id)
-        rememberStartHandoffs(body, result)
-      }, 'session event report failed')
+      const sent = queueOpenCodeReport(
+        body.session_id,
+        async () => {
+          applyReportHandoffs(body, await client.sendSessionEvent(body, folder))
+        },
+        'session event report failed'
+      )
       if (body.kind === 'start') {
         const started = sent
         startReportsInFlight.set(body.session_id, started)
@@ -12956,7 +13063,7 @@ export async function watchOpenCodeSessions(
     // The stream is a convenience: without it OpenCode claims age out.
   }
   // A caller that awaits the watcher sees every report answered.
-  await openCodeReports
+  await openCodeReportsAnswered()
 }
 
 /**

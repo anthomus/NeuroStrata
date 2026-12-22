@@ -2190,6 +2190,8 @@ mod tests {
         fail_writes: AtomicBool,
         fail_list: AtomicBool,
         fail_write_id: std::sync::Mutex<Option<String>>,
+        /// With a namespace set, only listings of that namespace fail.
+        fail_list_in: std::sync::Mutex<Option<String>>,
     }
 
     impl crate::traits::AsAny for FlakyStore {
@@ -2314,7 +2316,12 @@ mod tests {
             user_id: Option<&str>,
             memory_type: Option<&str>,
         ) -> anyhow::Result<Vec<crate::traits::SearchResult>> {
-            if self.fail_list.load(Ordering::SeqCst) {
+            let this_namespace = self
+                .fail_list_in
+                .lock()
+                .map(|held| held.as_deref() == Some(namespace))
+                .unwrap_or(false);
+            if self.fail_list.load(Ordering::SeqCst) || this_namespace {
                 anyhow::bail!("injected list failure");
             }
             self.inner.list(namespace, user_id, memory_type).await
@@ -2449,6 +2456,49 @@ mod tests {
         );
     }
 
+    /// A start whose Golden Rules cannot be read leaves the session file's
+    /// rules as they are and still takes the start: a start reported as
+    /// failed would be sent again.
+    #[tokio::test]
+    async fn a_start_that_cannot_read_the_rules_keeps_the_file_and_the_start() {
+        let f = fixture().await;
+        let rule = "Run the parser tests before a push.";
+        f.store
+            .upsert(
+                NS,
+                &uuid::Uuid::new_v4().to_string(),
+                StubEmbedder.embed(rule).await.unwrap(),
+                MemoryPayload {
+                    content: rule.to_string(),
+                    user_id: "owner".to_string(),
+                    memory_type: "rule".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: json!({ "pinned": true }),
+                },
+            )
+            .await
+            .unwrap();
+        send(&f, "admin", event("start", "ses-1", &f.root()), NOW).await;
+        let before = session_file(f.repo.path())["golden_rules"].clone();
+        assert!(before.to_string().contains(rule), "{before}");
+
+        let flaky = Arc::new(FlakyStore {
+            inner: f.store.clone(),
+            fail_writes: AtomicBool::new(false),
+            fail_list: AtomicBool::new(false),
+            fail_write_id: std::sync::Mutex::new(None),
+            fail_list_in: std::sync::Mutex::new(Some("global".to_string())),
+        });
+        let store: Arc<dyn VectorStore> = flaky;
+        let start = SessionEvent::from_json(&event("start", "ses-2", &f.root()));
+        let reply = handle_session_event_at(start, store, "admin", NOW + 60).await;
+        assert_eq!(reply["ok"], json!(true), "{reply}");
+        assert_eq!(http_status(&reply), 200, "{reply}");
+        assert_eq!(session_file(f.repo.path())["golden_rules"], before);
+    }
+
     /// A start's word that it replaces a session is no proof: without the
     /// daemon's own record of that session's end, its live claim stays put.
     #[tokio::test]
@@ -2506,6 +2556,7 @@ mod tests {
             fail_writes: AtomicBool::new(true),
             fail_list: AtomicBool::new(false),
             fail_write_id: std::sync::Mutex::new(None),
+            fail_list_in: std::sync::Mutex::new(None),
         });
         let store: Arc<dyn VectorStore> = flaky.clone();
         let end = SessionEvent::from_json(&event("end", "ses-a", &f.root()));
@@ -5415,6 +5466,7 @@ mod tests {
             fail_writes: AtomicBool::new(false),
             fail_list: AtomicBool::new(false),
             fail_write_id: std::sync::Mutex::new(Some("t-2".to_string())),
+            fail_list_in: std::sync::Mutex::new(None),
         });
         let store: Arc<dyn VectorStore> = flaky.clone();
         let end = SessionEvent::from_json(&event("end", "ses-a", &f.root()));
@@ -5455,6 +5507,7 @@ mod tests {
             fail_writes: AtomicBool::new(false),
             fail_list: AtomicBool::new(false),
             fail_write_id: std::sync::Mutex::new(Some("t-2".to_string())),
+            fail_list_in: std::sync::Mutex::new(None),
         });
         let store: Arc<dyn VectorStore> = flaky.clone();
         let end = SessionEvent::from_json(&event("end", "ses-a", &f.root()));
