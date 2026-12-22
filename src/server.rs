@@ -620,6 +620,7 @@ async fn _with_watch_inner(call: McpCall) -> Value {
                                 "namespace": { "type": "string", "description": "The exact project name (e.g., 'NeuroStrata')." },
                                 "path": { "type": "string", "description": "The file path (e.g. src/lib.rs), normalized the same way ingestion normalizes it." },
                                 "project_root": { "type": "string", "description": "Optional absolute path to the project root." },
+                                "session_id": { "type": "string", "description": "Optional caller session id. Renews the caller's claim and lets the lookup count on the caller's task; without it no claim is renewed and nothing is counted." },
                                 "symbol": { "type": "string", "description": "Optional code symbol (e.g. startSync()) to look up governance for." },
                                 "include_ancestors": { "type": "boolean", "description": "Include memories governing ancestor directories. Default true." },
                                 "memory_types": { "type": "array", "items": { "type": "string" }, "description": "Memory types to return. Default [\"rule\",\"fact\",\"procedure\"]." },
@@ -2545,13 +2546,24 @@ async fn _with_watch_inner(call: McpCall) -> Value {
                                     }
                                 }
                                 // The files a lookup looked up: a file touch's
-                                // files that did not fail, else the path asked.
+                                // files that did not fail, else the `path` of
+                                // a direct lookup whose reply says it ran. The
+                                // handler's outcome decides, not the receipt
+                                // status: that scans the memories' text too.
                                 let lookup_paths: Vec<String> = if file_touch_text.is_some() {
                                     crate::task::tool_receipts::file_touch_looked_up_paths(
                                         &result_text,
                                     )
-                                } else if name == "neurostrata_memories_for_file" {
-                                    vec![query_raw.to_string()]
+                                } else if name == "neurostrata_memories_for_file"
+                                    && crate::task::tool_receipts::memories_for_file_lookup_ran(
+                                        &result_text,
+                                    )
+                                {
+                                    args_ref
+                                        .and_then(|a| a.get("path"))
+                                        .and_then(Value::as_str)
+                                        .map(|p| vec![p.to_string()])
+                                        .unwrap_or_default()
                                 } else {
                                     Vec::new()
                                 };
@@ -20895,6 +20907,25 @@ mod tests {
         assert_eq!(task["graph_queries_count"], Value::Null, "{task}");
     }
 
+    /// A `seen_at` less than one window ahead is another call's renewal that
+    /// landed after this call read its clock: the lookup writes nothing and
+    /// adds no sample, so `seen_at` never moves back.
+    #[tokio::test]
+    async fn a_near_future_seen_at_is_left_alone_and_not_counted() {
+        let ns = "LookupNearFutureSeenAt";
+        let (_mock, store, _tmp, root) = lookup_store(ns, task_claimed_seen("s1", -60)).await;
+        let before = lookup_task(&store, ns, "task-a").await;
+
+        lookup_receipt(&store, ns, "s1", LOOKUP_FOUND, &["src/lib.rs"], &root).await;
+
+        let task = lookup_task(&store, ns, "task-a").await;
+        assert_eq!(
+            task["claim"]["seen_at"], before["claim"]["seen_at"],
+            "{task}"
+        );
+        assert_eq!(task["graph_queries_count"], Value::Null, "{task}");
+    }
+
     // ── the bus, as the request handlers see it ────────────────────────────────
 
     /// Records every pulse the dispatcher hands it, in order. The bus has no
@@ -22326,6 +22357,140 @@ mod tests {
         }
     }
 
+    /// The sample records the tool's `path`, not another argument that the
+    /// generic receipt reads first (here `query`).
+    #[tokio::test]
+    async fn a_lookup_samples_its_path_not_an_unrelated_query_argument() {
+        let ns = "ProbePathNotQuery";
+        let (store, tmp) = store_with_task(ns, task_claimed_by("ses-a")).await;
+        let reply = dispatch_tool(
+            &store,
+            "neurostrata_memories_for_file",
+            serde_json::json!({
+                "namespace": ns, "path": "src/lib.rs", "query": "other",
+                "project_root": tmp.path().to_string_lossy(), "session_id": "ses-a",
+            }),
+        )
+        .await;
+        let task = active_task(&store, ns).await;
+        assert_eq!(task["graph_queries_count"], serde_json::json!(1), "{reply}");
+        assert_eq!(
+            task["recent_queries"],
+            serde_json::json!(["neurostrata_memories_for_file:src/lib.rs"]),
+            "{reply}"
+        );
+    }
+
+    /// A successful lookup whose returned rule mentions an error still
+    /// counts: the handler's `status` decides, not the receipt's text scan
+    /// (which reads this reply as failed).
+    #[tokio::test]
+    async fn a_lookup_returning_error_prose_still_counts() {
+        let ns = "ProbeErrorProse";
+        let dir = std::env::temp_dir().join(format!("ns-errprose-{}", uuid::Uuid::new_v4()));
+        let store: Arc<dyn VectorStore> = Arc::new(
+            crate::store::ladybug::LadybugStore::for_testing(&dir, 4).expect("open temp database"),
+        );
+        store.init(ns).await.expect("create the schema");
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join(".NeuroStrata")).unwrap();
+        // The file as the caller's worktree ingested it, and a rule that
+        // governs it and mentions an error.
+        let file_id = crate::parser::ingest::generation_scoped_id(ns, 1, "src/lib.rs");
+        let mut file = payload("c");
+        file.memory_type = "file".to_string();
+        file.location = "src/lib.rs".to_string();
+        store
+            .upsert(ns, &file_id, vec![0.0f32; 4], file)
+            .await
+            .expect("seed the file");
+        let mut rule = payload("Handlers that time out answer Error: retry once");
+        rule.metadata = serde_json::json!({ "governs": [file_id] });
+        store
+            .upsert(ns, "rule:error-prose", vec![0.1f32; 4], rule)
+            .await
+            .expect("seed the rule");
+        store
+            .publish_generation(ns, &crate::parser::ingest::source_key_for(tmp.path()), 1)
+            .await
+            .expect("publish the worktree");
+        let mut task_payload = payload("task");
+        task_payload.memory_type = "task".to_string();
+        task_payload.metadata = task_claimed_by("ses-a");
+        store
+            .upsert(
+                ns,
+                "task-active",
+                StubEmbedder.embed("task").await.unwrap(),
+                task_payload,
+            )
+            .await
+            .expect("seed active task");
+
+        let name = "neurostrata_memories_for_file";
+        let reply = dispatch_tool(
+            &store,
+            name,
+            lookup_arguments(ns, name, &["src/lib.rs"], tmp.path()),
+        )
+        .await;
+        let response: Value = serde_json::from_str(&reply).unwrap();
+        let text = response["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(text.contains("Error: retry once"), "rule returned: {reply}");
+        assert_eq!(
+            crate::task::tool_receipts::derive_status(text, false),
+            crate::task::tool_receipts::ReceiptStatus::Failed,
+            "the receipt's text scan reads this reply as failed"
+        );
+        let task = active_task(&store, ns).await;
+        assert_eq!(task["graph_queries_count"], serde_json::json!(1), "{reply}");
+    }
+
+    /// The lookup counts only when the call names its session, so the
+    /// schema declares `session_id`.
+    #[tokio::test]
+    async fn memories_for_file_schema_declares_session_id() {
+        let (store, _) = store_with_one_rule("probe").await;
+        let request = JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Some(serde_json::json!(1)),
+            method: "tools/list".to_string(),
+            params: Some(serde_json::json!({})),
+        };
+        let (bus, _seen) = recording_bus();
+        let response = process_mcp_request(
+            request,
+            Arc::new(StubEmbedder),
+            store,
+            Arc::new(crate::ingest_jobs::IngestJobs::new()),
+            None,
+            bus,
+        )
+        .await;
+        let tool = response["result"]["tools"]
+            .as_array()
+            .expect("tools/list returns an array")
+            .iter()
+            .find(|t| t["name"] == "neurostrata_memories_for_file")
+            .cloned()
+            .expect("memories_for_file is listed");
+        let schema = &tool["inputSchema"];
+        assert_eq!(
+            schema["properties"]["session_id"]["type"],
+            serde_json::json!("string"),
+            "{schema}"
+        );
+        assert!(
+            !schema["required"]
+                .as_array()
+                .unwrap()
+                .contains(&serde_json::json!("session_id")),
+            "session_id stays optional: {schema}"
+        );
+    }
+
     /// A file touch of several files counts once and records each path it
     /// looked up.
     #[tokio::test]
@@ -22412,99 +22577,39 @@ mod tests {
     }
 
     /// A lookup that names no session, by memories_for_file or file_touch,
-    /// still writes its ledger row, but updates no task row in the caller's
-    /// folder or elsewhere: only a claim renewal writes the task row.
+    /// still writes its ledger row through the full dispatch, but leaves a
+    /// due claim's task row as it was: nothing renews or counts without the
+    /// caller's session.
     #[tokio::test]
     async fn a_lookup_without_a_session_writes_the_ledger_and_no_task_row() {
-        let (store, _rule_id) = store_with_one_rule("probe").await;
-        let vector = StubEmbedder.embed("task").await.unwrap();
-        let tmp = tempfile::tempdir().unwrap();
-        let root_a = tmp.path().join("wt-a");
-        let root_b = tmp.path().join("wt-b");
-        std::fs::create_dir_all(root_b.join(".NeuroStrata")).unwrap();
-        let ledger = root_b.join(".NeuroStrata/session_queries.json");
+        for (n, name) in ["neurostrata_memories_for_file", "neurostrata_context_plan"]
+            .into_iter()
+            .enumerate()
+        {
+            let ns = format!("ProbeSessionless{n}");
+            let (store, tmp) = store_with_task(&ns, task_claimed_by("ses-a")).await;
+            let before = active_task(&store, &ns).await;
+            let mut arguments = lookup_arguments(&ns, name, &["src/lib.rs"], tmp.path());
+            arguments.as_object_mut().unwrap().remove("session_id");
+            let reply = dispatch_tool(&store, name, arguments).await;
 
-        let task_payload = |wt: &std::path::Path| {
-            let mut p = payload("task");
-            p.memory_type = "task".to_string();
-            let wt = wt.to_string_lossy();
-            p.metadata = serde_json::json!({
-                "task": {
-                    "status": "in_progress",
-                    "worktree": wt,
-                    "session_id": wt,
-                }
-            });
-            p
-        };
-        // "task-A" sorts before "task-B": the old lowest-id fallback credited A.
-        store
-            .upsert("probe", "task-A", vector.clone(), task_payload(&root_a))
-            .await
-            .unwrap();
-        store
-            .upsert("probe", "task-B", vector, task_payload(&root_b))
-            .await
-            .unwrap();
-
-        let arguments = serde_json::json!({
-            "namespace": "probe",
-            "path": "src/lib.rs",
-            "project_root": root_b.to_string_lossy(),
-        });
-        let text = handle_memories_for_file(arguments, store.clone()).await;
-        let parsed: Value = serde_json::from_str(&text).expect("valid JSON");
-        assert_eq!(parsed["unsupported"], serde_json::json!(false), "{text}");
-
-        // #383 ledger row is still written for the queried path.
-        let doc: Value = serde_json::from_str(
-            &std::fs::read_to_string(&ledger).expect("session ledger written"),
-        )
-        .expect("valid ledger JSON");
-        assert!(
-            doc["queries"].as_array().unwrap().iter().any(|q| {
-                q["tool"] == "neurostrata_memories_for_file" && q["query"] == "src/lib.rs"
-            }),
-            "queries[] row missing: {doc}"
-        );
-
-        // A lookup that names no session renews no claim, so no task row is
-        // rewritten; the ledger row above is the record.
-        let (_, a) = store.get("probe", "task-A").await.unwrap().unwrap();
-        let (_, b) = store.get("probe", "task-B").await.unwrap().unwrap();
-        assert_eq!(
-            a.metadata["task"]["graph_queries_count"]
-                .as_i64()
-                .unwrap_or(0),
-            0
-        );
-        assert_eq!(b.metadata["task"]["graph_queries_count"], Value::Null);
-
-        let touch = serde_json::json!({
-            "namespace": "probe", "trigger": "file_touch", "files": ["src/main.rs"],
-            "project_root": root_b.to_string_lossy(),
-        });
-        let delivered = crate::context::delivered::DeliveredLedger::default();
-        file_touch_plan(&touch, &store, &delivered).await;
-        let doc: Value = serde_json::from_str(&std::fs::read_to_string(&ledger).unwrap())
+            let ledger = tmp.path().join(".NeuroStrata/session_queries.json");
+            let doc: Value = serde_json::from_str(
+                &std::fs::read_to_string(&ledger).expect("session ledger written"),
+            )
             .expect("valid ledger JSON");
-        assert!(
-            doc["queries"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|q| q["query"] == "src/main.rs"),
-            "the file touch's own ledger row is missing: {doc}"
-        );
-        let (_, a) = store.get("probe", "task-A").await.unwrap().unwrap();
-        let (_, b) = store.get("probe", "task-B").await.unwrap().unwrap();
-        assert_eq!(
-            a.metadata["task"]["graph_queries_count"]
-                .as_i64()
-                .unwrap_or(0),
-            0
-        );
-        assert_eq!(b.metadata["task"]["graph_queries_count"], Value::Null);
+            assert!(
+                doc["queries"].as_array().unwrap().iter().any(|q| {
+                    q["tool"] == "neurostrata_memories_for_file" && q["query"] == "src/lib.rs"
+                }),
+                "{name}: queries[] row missing: {doc} / {reply}"
+            );
+            assert_eq!(
+                active_task(&store, &ns).await,
+                before,
+                "{name}: the task row is unchanged: {reply}"
+            );
+        }
     }
 
     /// `include_ast_edges: true` bundles `related_memories` and `ast_summary`

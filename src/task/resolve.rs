@@ -195,10 +195,21 @@ pub(crate) async fn renew_seen_at(
     .await
 }
 
+/// A change applied to the task object in a renewal's locked save.
+pub(crate) type OnRefresh<'a> = &'a (dyn Fn(&mut serde_json::Map<String, Value>) + Sync);
+
 /// [`renew_seen_at`], plus `on_refresh`: applied to the task object in the
 /// same locked save, only when the renewal refreshes `seen_at` (never on a
 /// revival) and the previous stamp is not in the future (a stepped-back
 /// clock is repaired, not sampled). A file lookup's count rides on it.
+///
+/// With `on_refresh`, a stored `seen_at` less than
+/// [`claim::SEEN_AT_REFRESH_SECS`] ahead of `now` is a concurrent renewal
+/// (`now` is read before the lock, so a call that stalled can hold an older
+/// clock than the save it finds): nothing is written or counted, so
+/// `seen_at` never moves back and each window holds one sample. A stamp
+/// further ahead is a clock fault and is repaired as on main. Without
+/// `on_refresh` the renewal is main's, unchanged.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn renew_seen_at_with(
     store: &Arc<dyn VectorStore>,
@@ -208,7 +219,7 @@ pub(crate) async fn renew_seen_at_with(
     now: i64,
     folder: Option<&str>,
     call: claim::ReviveCall,
-    on_refresh: Option<&(dyn Fn(&mut serde_json::Map<String, Value>) + Sync)>,
+    on_refresh: Option<OnRefresh<'_>>,
 ) -> bool {
     if !claim::is_session(Some(caller_session)) {
         return false;
@@ -253,11 +264,16 @@ pub(crate) async fn renew_seen_at_with(
         KernelClaimState::Live | KernelClaimState::Stale
             if c.ended.is_none() && claim::seen_at_due(&c, now) =>
         {
-            sample = !c
+            let ahead = c
                 .seen_at
                 .as_deref()
                 .and_then(|t| gate::age_of_timestamp(t, now))
-                .is_some_and(|age| age < 0);
+                .filter(|age| *age < 0)
+                .map(|age| -age);
+            if on_refresh.is_some() && ahead.is_some_and(|s| s < claim::SEEN_AT_REFRESH_SECS) {
+                return false;
+            }
+            sample = ahead.is_none();
             c.seen_at = Some(at)
         }
         _ => return false,
@@ -706,6 +722,64 @@ mod tests {
             stored_claim(&store, ns).await.ended.is_some(),
             "the future-dated end stands"
         );
+    }
+
+    fn add_sample(obj: &mut serde_json::Map<String, Value>) {
+        let n = obj.get("samples").and_then(Value::as_i64).unwrap_or(0);
+        obj.insert("samples".into(), json!(n + 1));
+    }
+
+    async fn samples(store: &Arc<dyn VectorStore>, ns: &str) -> i64 {
+        let (_, p) = store.get(ns, "task-r").await.unwrap().unwrap();
+        p.metadata["task"]["samples"].as_i64().unwrap_or(0)
+    }
+
+    /// Out of order: call A reads its clock (t0) and stalls; call B renews
+    /// and samples at t0+10; A then finds `seen_at` 10 s ahead of its clock.
+    /// With `on_refresh` that is a concurrent renewal, so A writes and
+    /// samples nothing: `seen_at` stays monotonic and the next sample comes
+    /// a full window after B. A stamp more than a window ahead is a clock
+    /// fault and is repaired without a sample; without `on_refresh` even a
+    /// near-future stamp is repaired, as on main.
+    #[tokio::test]
+    async fn an_out_of_order_renewal_keeps_seen_at_monotonic_and_one_sample_per_window() {
+        let sample: OnRefresh<'static> = &add_sample;
+        let write = crate::task::claim::ReviveCall::Write;
+        let t0 = 1_800_000_000;
+        let (store, ns) = renew_store(&iso(t0 - 400), false).await;
+        let renew = |now: i64, on: Option<OnRefresh<'static>>| {
+            let store = store.clone();
+            async move { renew_seen_at_with(&store, ns, "task-r", "ses-a", now, None, write, on).await }
+        };
+        assert!(renew(t0 + 10, Some(sample)).await, "B renews");
+        assert!(
+            !renew(t0, Some(sample)).await,
+            "A's stale clock writes nothing"
+        );
+        assert_eq!(stored_claim(&store, ns).await.seen_at, Some(iso(t0 + 10)));
+        assert_eq!(samples(&store, ns).await, 1);
+        assert!(
+            !renew(t0 + 300, Some(sample)).await,
+            "290 s after B: not due"
+        );
+        assert_eq!(samples(&store, ns).await, 1);
+        assert!(renew(t0 + 310, Some(sample)).await, "a window after B");
+        assert_eq!(samples(&store, ns).await, 2);
+
+        let (store, ns) = renew_store(&iso(t0 + 600), false).await;
+        assert!(
+            renew_seen_at_with(&store, ns, "task-r", "ses-a", t0, None, write, Some(sample)).await,
+            "a far-future stamp is repaired"
+        );
+        assert_eq!(stored_claim(&store, ns).await.seen_at, Some(iso(t0)));
+        assert_eq!(samples(&store, ns).await, 0, "a repair is not sampled");
+
+        let (store, ns) = renew_store(&iso(t0 + 60), false).await;
+        assert!(
+            renew_seen_at(&store, ns, "task-r", "ses-a", t0, None, write).await,
+            "without on_refresh a near-future stamp is repaired, as on main"
+        );
+        assert_eq!(stored_claim(&store, ns).await.seen_at, Some(iso(t0)));
     }
 
     #[tokio::test]

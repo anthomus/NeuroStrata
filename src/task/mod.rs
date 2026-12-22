@@ -7784,8 +7784,8 @@ pub(crate) fn current_session_id() -> String {
 /// exclusively to the handler-internal recorders. Receipts stay in the local
 /// JSON ledger — never memory rows, so no ReBAC or mesh surface sees them.
 ///
-/// `lookup_paths` are the files a file lookup looked up. A file lookup that
-/// did not fail adds its graph-query sample to the caller's own task only in
+/// `lookup_paths` are the files a file lookup looked up, empty when the
+/// lookup did not run. A file lookup with paths adds its graph-query sample to the caller's own task only in
 /// the claim renewal's `seen_at` refresh (see [`resolve::renew_seen_at_with`]):
 /// at most once per refresh window, never on a revival.
 pub async fn record_tool_receipt(
@@ -7844,17 +7844,15 @@ pub async fn record_tool_receipt(
                         .filter(|r| resolve::renewal_due(r, &caller, now, claim::ReviveCall::Write))
                     {
                         let hints: Vec<&str> = lookup_paths.iter().map(String::as_str).collect();
-                        let lookup_ran = fields.tool == "neurostrata_memories_for_file"
-                            && !hints.is_empty()
-                            && !matches!(
-                                fields.status,
-                                tool_receipts::ReceiptStatus::Failed
-                                    | tool_receipts::ReceiptStatus::Unsupported
-                            );
-                        let sample: &(dyn Fn(&mut Map<String, Value>) + Sync) =
-                            &|obj: &mut Map<String, Value>| {
-                                stamp_graph_queries(obj, "neurostrata_memories_for_file", &hints)
-                            };
+                        // The dispatch passes paths only for a lookup that
+                        // ran, judged from the handler's own outcome; the
+                        // receipt status is a text heuristic over the whole
+                        // reply and would drop a rule that mentions an error.
+                        let lookup_ran =
+                            fields.tool == "neurostrata_memories_for_file" && !hints.is_empty();
+                        let sample: resolve::OnRefresh<'_> = &|obj: &mut Map<String, Value>| {
+                            stamp_graph_queries(obj, "neurostrata_memories_for_file", &hints)
+                        };
                         resolve::renew_seen_at_with(
                             store,
                             &ns,
