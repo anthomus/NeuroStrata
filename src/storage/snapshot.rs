@@ -265,6 +265,7 @@ pub fn list_wal_recovery_artifacts(
 
 /// Prune WAL recovery artifacts beside `store_path` beyond `keep` (clamped to
 /// at least 1), returning the removed paths (#195).
+#[cfg(test)]
 pub fn prune_wal_recovery_artifacts(store_path: &Path, keep: usize) -> Vec<PathBuf> {
     prune_wal_recovery_artifacts_except(store_path, keep, &[])
 }
@@ -273,7 +274,7 @@ pub fn prune_wal_recovery_artifacts(store_path: &Path, keep: usize) -> Vec<PathB
 /// `keep_paths`**, returning the removed paths (#207).
 ///
 /// The retained set is the newest `keep` artifacts (as
-/// [`prune_wal_recovery_artifacts`] does) **plus** every protected path, so a
+/// `prune_wal_recovery_artifacts` does) **plus** every protected path, so a
 /// caller that has just recorded copies of the current WAL pair cannot have one
 /// of them deleted by a retention budget of 1. Protected paths that already fall
 /// inside the newest `keep` are not double-counted; ones outside it simply
@@ -668,7 +669,7 @@ pub fn sha256_file(path: &Path) -> Result<String, SnapshotError> {
             })
             .filter(|e| e.path().is_file() || e.file_type().map(|ft| ft.is_file()).unwrap_or(false))
             .collect();
-        entries.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
+        entries.sort_by_key(|a| a.file_name());
         for entry in entries {
             let p = entry.path();
             let mut file = File::open(&p)?;
