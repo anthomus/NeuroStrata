@@ -20,6 +20,7 @@ import {
   resolveHookProjectDir,
   resolveProjectRoot,
   runWorkingSetTurnBoundary,
+  stampHarnessSessionId,
   upsertWorkingSetFrame,
   usableNamespace,
   type GuardValidateResult,
@@ -445,6 +446,11 @@ function createOpenClawShim() {
     )
     const rawInput = event.tool_input ?? event.input ?? event.args ?? {}
     const toolInput = asRecord(rawInput)
+    const hostSession =
+      asString(event.session_id) ??
+      asString(event.sessionID) ??
+      asString(event.sessionId)
+    const hostAgentId = asString(event.agent_id) ?? asString(event.agentId)
 
     if (hookEventName !== 'PreToolUse') {
       if (hookEventName === 'Stop' && typeof event.transcript === 'string') {
@@ -461,14 +467,18 @@ function createOpenClawShim() {
       const targets: Record<string, unknown>[] = [toolInput]
       for (const key of ['input', 'args']) {
         const nested = asRecord(toolInput[key])
-        if (Object.keys(nested).length > 0) targets.push(nested)
+        if (Object.keys(nested).length > 0 && !targets.includes(nested))
+          targets.push(nested)
       }
+      // Claims carry the host session id (#919), so the launch gets only a
+      // task that session holds. A host that sends no id keeps the task this
+      // process saw claimed.
       await guardSubagentPromptInjection(
         targets,
         config.namespace,
-        // OpenClaw claims do not carry the host session id yet (#790): the
-        // launch uses only the task this process saw claimed.
-        launchTaskId
+        launchTaskId,
+        hostSession,
+        hostAgentId
       )
       return {
         hookSpecificOutput: {
@@ -481,10 +491,7 @@ function createOpenClawShim() {
 
     const fileOpType = OPENCLAW_FILE_OP_TOOLS[toolName]
     const hookOpts = {
-      sessionId:
-        asString(toolInput.session_id) ??
-        asString(event.session_id) ??
-        activeSessionId,
+      sessionId: hostSession ?? activeSessionId,
       taskId: asString(toolInput.active_task_id) ?? activeTaskId,
       worktree:
         asString(toolInput.worktree) ??
@@ -493,6 +500,17 @@ function createOpenClawShim() {
         sessionProjectDir ??
         process.cwd()
     }
+    const scoped = addSessionWorktree(
+      toolName,
+      toolInput,
+      sessionProjectDir ?? asString(event.cwd) ?? process.cwd()
+    )
+    const stamped = stampHarnessSessionId(
+      toolName,
+      toolInput,
+      hostSession,
+      hostAgentId
+    )
     if (fileOpType) {
       const path =
         asString(toolInput.path) ?? asString(toolInput.filePath) ?? ''
@@ -512,11 +530,6 @@ function createOpenClawShim() {
         await runActionGuard(toolName, JSON.stringify(toolInput), hookOpts)
       )
     }
-    const scoped = addSessionWorktree(
-      toolName,
-      toolInput,
-      sessionProjectDir ?? asString(event.cwd) ?? process.cwd()
-    )
     if (
       toolName.includes('neurostrata_task_claim') ||
       toolName.includes('neurostrata_task_update') ||
@@ -525,7 +538,6 @@ function createOpenClawShim() {
       // Only the host event's session id names this session: the tool's
       // caller-supplied session_id argument must never repoint the
       // working-set scope (#517).
-      const hostSession = asString(event.session_id)
       if (hostSession) activeSessionId = hostSession
       const taskId = asString(toolInput.id) ?? activeTaskId
       if (
@@ -554,7 +566,7 @@ function createOpenClawShim() {
       hookSpecificOutput: {
         hookEventName: 'PreToolUse',
         permissionDecision: 'allow',
-        ...(scoped ? { updatedInput: toolInput } : {})
+        ...(scoped || stamped ? { updatedInput: toolInput } : {})
       }
     }
   }

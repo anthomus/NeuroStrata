@@ -158,6 +158,8 @@ import {
   extractRepoFilePaths,
   enrichAndInjectSubagentPrompt,
   launchTaskAfter,
+  launchTaskAfterCodeMode,
+  resolveSessionParent,
   guardSubagentPromptInjection,
   resolveSubagentPromptInjection,
   resolveActiveTaskFromDaemon,
@@ -2544,6 +2546,37 @@ describe("a subagent launch gets only the launching session's own task", () => {
       }
     })
 
+    it(`${via}: the session file still counts when the task seen taken is another's`, async () => {
+      const root = canonicalTempDir('ns-core-launch-lost-')
+      try {
+        mkdirSync(join(root, '.NeuroStrata'), { recursive: true })
+        writeFileSync(
+          join(root, '.NeuroStrata', 'active_session.json'),
+          JSON.stringify({
+            sessions: { mine: { task_id: 'task-b', status: 'in_progress' } }
+          })
+        )
+        const { prompt } = await launch(
+          listing([...rows, row('task-c', 'other')]),
+          {
+            event,
+            viaOpenCode,
+            projectDir: root,
+            before: () =>
+              handleHookEvent({
+                hook_event_name: 'PreToolUse',
+                tool_name: 'neurostrata_task_claim',
+                tool_input: { id: 'task-c', namespace: 'ns' },
+                session_id: 'mine'
+              })
+          }
+        )
+        assert.ok(prompt.includes('### Block of task-b'), prompt)
+      } finally {
+        rmSync(root, { recursive: true, force: true })
+      }
+    })
+
     it(`${via}: a recorded task another session holds now is not taken`, async () => {
       const { prompt } = await launch(
         listing([row('task-a', 'mine'), row('task-b', 'other')]),
@@ -2579,7 +2612,7 @@ describe("a subagent launch gets only the launching session's own task", () => {
   })
 
   it('the exported guard and lookup keep their ok field', async () => {
-    let reply, found, lost
+    let reply, found, lost, none
     await launch(listing([row('task-mine', 'mine')]), {
       before: async () => {
         reply = await guardSubagentPromptInjection(
@@ -2589,6 +2622,7 @@ describe("a subagent launch gets only the launching session's own task", () => {
           'mine'
         )
         found = await resolveSubagentPromptInjection('ns', null, 'mine')
+        none = await resolveSubagentPromptInjection('ns', null, 'nobody')
         lost = await resolveSubagentPromptInjection(
           'ns',
           null,
@@ -2603,6 +2637,10 @@ describe("a subagent launch gets only the launching session's own task", () => {
     assert.equal(found.taskId, 'task-mine')
     assert.equal(lost.ok, false)
     assert.equal(typeof lost.reason, 'string')
+    // An earlier consumer injected whenever `ok` was true.
+    assert.equal(none.ok, false)
+    assert.equal(none.failed, false)
+    assert.equal(typeof none.reason, 'string')
   })
 
   it('a note on a task never makes it the launch task', () => {
@@ -2644,12 +2682,60 @@ describe("a subagent launch gets only the launching session's own task", () => {
     )
   })
 
+  it('a Code Mode script that claims one task and notes another keeps the claim', () => {
+    const { taskCalls } = inspectCodeModeExecution(
+      `await tools.neurostrata.neurostrata_task_claim({ id: 'a', session_id: 's' })
+       await tools.neurostrata.neurostrata_task_update({ id: 'b', note: 'hi' })`
+    )
+    assert.equal(launchTaskAfterCodeMode(taskCalls, null), 'a')
+    const blocked = inspectCodeModeExecution(
+      `neurostrata_task_claim({ id: 'a', session_id: 's' })
+       neurostrata_task_update({ id: 'a', status: 'blocked' })`
+    )
+    assert.equal(launchTaskAfterCodeMode(blocked.taskCalls, null), null)
+    const finished = inspectCodeModeExecution(
+      'neurostrata_task_complete({ id: taskId })'
+    )
+    assert.equal(launchTaskAfterCodeMode(finished.taskCalls, 'a'), null)
+  })
+
   it('an OpenCode child whose parent the host cannot name is a failed lookup', async () => {
     const { prompt, asked } = await launch(listing([row('task-x', 'sub-1')]), {
       event: { sessionID: 'sub-1' },
       viaOpenCode: true,
       config: { subagentLookupTimeoutMs: 300 },
       session: { get: () => new Promise(() => {}) }
+    })
+    assert.match(prompt, LOST)
+    assert.equal(asked.length, 0)
+  })
+
+  it('a launch after a failed parent lookup is still a failed lookup', async () => {
+    const { prompt, asked } = await launch(listing([row('task-x', 'sub-1')]), {
+      event: { sessionID: 'sub-1' },
+      viaOpenCode: true,
+      session: {
+        get: async () => {
+          throw new Error('host is down')
+        }
+      },
+      // The first launch's lookup failed; this launch does not ask again.
+      before: () => resolveSessionParent('sub-1')
+    })
+    assert.match(prompt, LOST)
+    assert.equal(asked.length, 0)
+  })
+
+  it("an OpenCode child whose parent's own parent is unknown is a failed lookup", async () => {
+    const { prompt, asked } = await launch(listing([row('task-x', 'mid')]), {
+      event: { sessionID: 'sub-1' },
+      viaOpenCode: true,
+      session: {
+        get: async ({ sessionID }) => {
+          if (sessionID === 'sub-1') return { id: sessionID, parentID: 'mid' }
+          throw new Error('host is down')
+        }
+      }
     })
     assert.match(prompt, LOST)
     assert.equal(asked.length, 0)
@@ -2709,6 +2795,25 @@ describe("a subagent launch gets only the launching session's own task", () => {
       prompt
     )
     assert.equal(counters.memoriesForFileLookups, 2)
+  })
+
+  it('the exported enrichment ends at the limit when file lookups stay busy', async () => {
+    let elapsed, changed
+    await launch(listing([row('task-mine', 'mine')]), {
+      config: { subagentLookupTimeoutMs: 300 },
+      daemon: { fileBusy: Infinity },
+      before: async () => {
+        const started = Date.now()
+        changed = await enrichAndInjectSubagentPrompt(
+          { prompt: 'read src/lib.rs and do the work' },
+          'ns',
+          'task-mine'
+        )
+        elapsed = Date.now() - started
+      }
+    })
+    assert.equal(changed, true)
+    assert.ok(elapsed < 1500, `took ${elapsed} ms`)
   })
 
   it('a listing that never answers ends at the limit', async () => {

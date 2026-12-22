@@ -6807,7 +6807,7 @@ function extractBalancedCallArgs(code, startAfterOpenParen) {
  * each matched call's own argument slice.
  */
 export function inspectCodeModeExecution(code) {
-    const result = { queriedFiles: [] };
+    const result = { queriedFiles: [], taskCalls: [] };
     const callRe = /\b(neurostrata_(?:task_claim|task_update|task_complete|memories_for_file|locate|archive_memory|add_memory|supersede_memory|update_memory))\b(?:\s*["']\s*\])?\s*\(/g;
     let match;
     while ((match = callRe.exec(code)) !== null) {
@@ -6827,6 +6827,15 @@ export function inspectCodeModeExecution(code) {
         const hasIdKey = /(?:^|[^\w$])["']?id["']?\s*:\s*(?!undefined\b|null\b)\S/.test(argSlice);
         const hasSessionKey = /(?:^|[^\w$])["']?session_id["']?\s*:\s*(?!undefined\b|null\b)\S/.test(argSlice);
         const hasNoteKey = /(?:^|[^\w$])["']?note["']?\s*:\s*(?!undefined\b|null\b)\S/.test(argSlice);
+        const statusMatch = argSlice.match(/(?:^|[^\w$])["']?status["']?\s*:\s*["']([^"']+)["']/);
+        if (tool === 'neurostrata_task_claim' ||
+            tool === 'neurostrata_task_update' ||
+            tool === 'neurostrata_task_complete')
+            result.taskCalls.push({
+                tool,
+                id: idMatch?.[1],
+                status: statusMatch?.[1]
+            });
         if (tool === 'neurostrata_task_claim') {
             if (idMatch)
                 result.id = idMatch[1];
@@ -8188,7 +8197,7 @@ withPromptInjection) {
  * paths named in the prompt. Shared by the fail-soft enrichment and the
  * launch paths so both carry the same context.
  */
-async function collectSubagentExtraContext(prompt, namespace, injection, deadline = Infinity) {
+async function collectSubagentExtraContext(prompt, namespace, injection, deadline = Date.now() + config.subagentLookupTimeoutMs) {
     const extraLines = [];
     if (injection)
         extraLines.push(injection);
@@ -8268,7 +8277,15 @@ function launchLookup(taskId, injection, failed) {
             injection,
             failed
         }
-        : { ok: true, taskId, injection, failed };
+        : injection
+            ? { ok: true, taskId, injection, failed }
+            : {
+                ok: false,
+                reason: 'the caller holds no task in progress',
+                taskId,
+                injection,
+                failed
+            };
 }
 /**
  * The task a subagent launch belongs to, and its prompt block. With a session
@@ -8285,19 +8302,20 @@ export async function resolveSubagentPromptInjection(namespace, knownTaskId, ses
     const caller = sessionId ? callerSession(sessionId, agentId) : null;
     const session = caller?.sessionId ?? null;
     const projectRoot = effectiveProjectRoot(config);
-    // What this process saw the session take is newer than the session file.
-    const current = session
-        ? (knownTaskId ?? readActiveTaskId(projectRoot, session))
-        : null;
+    // What this process saw the session take is newer than the session file;
+    // the file still counts when that task is not one the caller holds.
+    const fileTaskId = session ? readActiveTaskId(projectRoot, session) : null;
     /** 0 for a task this caller does not hold in progress. */
     const ownRank = (rec) => {
         const holder = asString(rec.agent_id);
-        const held = taskRank(rec, null, session, projectRoot) >= OWN_TASK_RANK;
-        if (!held || asString(rec.status) !== 'in_progress')
+        const rank = taskRank(rec, null, session, projectRoot);
+        if (rank < OWN_TASK_RANK || asString(rec.status) !== 'in_progress')
             return 0;
         if (holder && holder !== caller?.agentId)
             return 0;
-        return taskRank(rec, current, session, projectRoot) + (holder ? 10 : 0);
+        const id = asString(rec.id);
+        const named = id === knownTaskId ? 4 : id === fileTaskId ? 2 : 0;
+        return rank + (id ? named : 0) + (holder ? 10 : 0);
     };
     let taskId = session ? null : (knownTaskId ?? null);
     try {
@@ -8382,12 +8400,14 @@ options = {}
         if (launch.injection && prompt.includes(launch.injection))
             continue;
         const context = await collectSubagentExtraContext(prompt, namespace, launch.injection, deadline);
-        target.prompt =
-            buildSubagentContextHeader(namespace, launch.taskId, context, {
-                agentId: resolveSubagentAgentId(target),
-                codeMode: detectCodeMode(pluginCtx, config),
-                taskLookupFailed: launch.failed
-            }) + prompt;
+        const header = buildSubagentContextHeader(namespace, launch.taskId, context, {
+            agentId: resolveSubagentAgentId(target),
+            codeMode: detectCodeMode(pluginCtx, config),
+            taskLookupFailed: launch.failed
+        });
+        // A hook that runs twice on one launch adds nothing the second time.
+        if (!prompt.startsWith(header))
+            target.prompt = header + prompt;
     }
     return { ok: true };
 }
@@ -8482,6 +8502,19 @@ export function launchTaskAfter(toolName, args, current) {
     const ended = toolName === 'neurostrata_task_complete' ||
         (toolName === 'neurostrata_task_update' && status !== undefined);
     return ended && id === current ? null : current;
+}
+/**
+ * [launchTaskAfter] over a Code Mode script's task calls, in order. A
+ * completion whose id is a variable still ends the launch task, as before.
+ */
+export function launchTaskAfterCodeMode(calls, current) {
+    for (const call of calls) {
+        if (call.tool === 'neurostrata_task_complete' && !call.id)
+            current = null;
+        else
+            current = launchTaskAfter(call.tool, call, current);
+    }
+    return current;
 }
 export let activeSessionId = null;
 export let activeTaskId = null;
@@ -9653,11 +9686,10 @@ const executeBeforeHandler = async (input) => {
     if (isCodeExecTool(toolName)) {
         const code = String(input?.input?.code ?? input?.args?.code ?? input?.code ?? '');
         const inspection = inspectCodeModeExecution(code);
+        launchTaskId = launchTaskAfterCodeMode(inspection.taskCalls, launchTaskId);
         if (inspection.id) {
             cachedTaskInjection.delete(inspection.id);
             activeTaskId = inspection.id;
-            if (inspection.taskClaimed)
-                launchTaskId = inspection.id;
         }
         if (inspection.sessionId)
             activeSessionId = inspection.sessionId;
@@ -9680,7 +9712,6 @@ const executeBeforeHandler = async (input) => {
                 effectiveProjectRoot(config));
         }
         if (inspection.taskCompleted) {
-            launchTaskId = null;
             if (activeTaskId)
                 cachedTaskInjection.delete(activeTaskId);
             activeTaskId = null;
@@ -9710,7 +9741,6 @@ const executeBeforeHandler = async (input) => {
         // A child session the event stream missed must not pass for a root.
         const deadline = Date.now() + config.subagentLookupTimeoutMs;
         const root = effectiveProjectRoot(config);
-        let unknownParent = false;
         if (hostSessionId && sessionParentLookupNeeded(hostSessionId, root)) {
             let timer;
             await Promise.race([
@@ -9720,9 +9750,10 @@ const executeBeforeHandler = async (input) => {
                 })
             ]);
             clearTimeout(timer);
-            unknownParent = !sessionOwnsRootSlot(hostSessionId);
-            unknownParent &&= rootSessionOf(hostSessionId) === hostSessionId;
         }
+        // Asked on every launch: a failed lookup is remembered and not retried,
+        // and the top of the chain may be a parent whose own lookup failed.
+        const unknownParent = !!hostSessionId && !sessionOwnsRootSlot(rootSessionOf(hostSessionId));
         await guardSubagentPromptInjection(collectSubagentPromptTargets(input), config.namespace, launchTaskId, hostSessionId, undefined, { deadline, unknownParent });
     }
     // Bug 5: file-touch recall, for every file the call touches.
@@ -10031,11 +10062,10 @@ export async function handleHookEvent(event) {
         if (isCodeExecTool(toolNameRaw)) {
             const code = String(toolInput.code ?? asRecord(toolInput.input)?.code ?? '');
             const inspection = inspectCodeModeExecution(code);
+            launchTaskId = launchTaskAfterCodeMode(inspection.taskCalls, launchTaskId);
             if (inspection.id) {
                 cachedTaskInjection.delete(inspection.id);
                 activeTaskId = inspection.id;
-                if (inspection.taskClaimed)
-                    launchTaskId = inspection.id;
             }
             if (inspection.sessionId)
                 activeSessionId = inspection.sessionId;
@@ -10053,7 +10083,6 @@ export async function handleHookEvent(event) {
                     effectiveProjectRoot(config));
             }
             if (inspection.taskCompleted) {
-                launchTaskId = null;
                 if (activeTaskId)
                     cachedTaskInjection.delete(activeTaskId);
                 activeTaskId = null;
@@ -10850,14 +10879,20 @@ function createHermesShim() {
         const targets = [];
         for (const key of ['input', 'args']) {
             const target = asRecord(input?.[key]);
-            if (Object.keys(target).length > 0)
+            // `input` and `args` may be one object: it gets one header.
+            if (Object.keys(target).length > 0 && !targets.includes(target))
                 targets.push(target);
         }
         if (targets.length === 0)
             targets.push(asRecord(input));
-        // Hermes claims do not carry the host session id yet (#790): the launch
-        // uses only the task this process saw claimed.
-        await guardSubagentPromptInjection(targets, config.namespace, launchTaskId);
+        // Claims carry the host session id (#919), so the launch gets only a task
+        // that session holds. A host that sends no id keeps the task this process
+        // saw claimed.
+        const hostSession = asString(input?.session_id) ??
+            asString(input?.sessionId) ??
+            asString(input?.sessionID);
+        const hostAgentId = asString(input?.agent_id) ?? asString(input?.agentId);
+        await guardSubagentPromptInjection(targets, config.namespace, launchTaskId, hostSession, hostAgentId);
     }
     async function hermesInitialize(ctx) {
         resetHermesState();
@@ -10976,11 +11011,24 @@ function createHermesShim() {
     async function beforeTool(input) {
         const name = toolName(input);
         const args = firstRecord(input?.input, input?.args);
+        if (input &&
+            typeof input === 'object' &&
+            args !== input.input &&
+            args !== input.args) {
+            if ('input' in input || !('args' in input))
+                input.input = args;
+            if ('args' in input)
+                input.args = args;
+        }
         addSessionWorktree(name, args, sessionProjectDir);
         // Only a host-provided event id names this session: a tool's
         // caller-supplied session_id argument must never repoint the
         // working-set scope (#517).
-        const hostSession = asString(input?.session_id) ?? asString(input?.sessionID);
+        const hostSession = asString(input?.session_id) ??
+            asString(input?.sessionId) ??
+            asString(input?.sessionID);
+        const hostAgentId = asString(input?.agent_id) ?? asString(input?.agentId);
+        stampHarnessSessionId(name, args, hostSession, hostAgentId);
         await markTool(input);
         await injectSubagent(input);
         if (HERMES_FILE_TOOLS.includes(name)) {
@@ -11083,6 +11131,10 @@ function createHermesShim() {
             'PreToolUse';
         const name = asString(event.tool_name) ?? asString(event.toolName) ?? '';
         const toolInput = firstRecord(event.tool_input ?? event.input ?? event.args ?? {});
+        const hostSession = asString(event.session_id) ??
+            asString(event.sessionID) ??
+            asString(event.sessionId);
+        const hostAgentId = asString(event.agent_id) ?? asString(event.agentId);
         if (hookEventName !== 'PreToolUse') {
             if (hookEventName === 'Stop' && typeof event.transcript === 'string') {
                 try {
@@ -11097,7 +11149,7 @@ function createHermesShim() {
         await markTool({
             tool: name,
             input: toolInput,
-            session_id: event.session_id,
+            session_id: hostSession,
             tool_use_id: event.tool_use_id
         });
         launchTaskId = launchTaskAfter(name, toolInput, launchTaskId);
@@ -11105,14 +11157,17 @@ function createHermesShim() {
             await injectSubagent({
                 tool: name,
                 input: toolInput,
-                session_id: event.session_id
+                session_id: hostSession,
+                agent_id: hostAgentId
             });
         }
+        const scoped = addSessionWorktree(name, toolInput, sessionProjectDir ?? asString(event.cwd) ?? process.cwd());
+        const stamped = stampHarnessSessionId(name, toolInput, hostSession, hostAgentId);
         if (HERMES_MUTATING_TOOLS.includes(name)) {
             const guard = await runMutatingToolGuard({
                 name,
                 args: toolInput,
-                session_id: asString(event.session_id) ?? activeSessionId ?? undefined
+                session_id: hostSession ?? activeSessionId ?? undefined
             });
             if (guard.verdict === 'reject') {
                 return {
@@ -11133,12 +11188,13 @@ function createHermesShim() {
                 };
             }
         }
-        const scoped = addSessionWorktree(name, toolInput, sessionProjectDir ?? asString(event.cwd) ?? process.cwd());
         return {
             hookSpecificOutput: {
                 hookEventName: 'PreToolUse',
                 permissionDecision: 'allow',
-                ...(scoped || isSubagentTool(name) ? { updatedInput: toolInput } : {})
+                ...(scoped || stamped || isSubagentTool(name)
+                    ? { updatedInput: toolInput }
+                    : {})
             }
         };
     }

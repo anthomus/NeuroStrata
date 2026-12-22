@@ -4507,6 +4507,33 @@ fn run_complete_precheck_test_hook(namespace: &str, task_id: &str) {
     }
 }
 
+/// #748 test seam: fires before replay takes the per-task claim lock, after
+/// it has snapshotted an outbox row. The hook may overwrite the row to
+/// simulate a concurrent re-completion.
+#[cfg(test)]
+static REPLAY_OUTBOX_BEFORE_LOCK_HOOK: std::sync::OnceLock<
+    std::sync::Mutex<Option<Ac4CommitTestHookShared>>,
+> = std::sync::OnceLock::new();
+
+#[cfg(test)]
+fn set_replay_outbox_before_lock_hook(hook: Option<Ac4CommitTestHook>) {
+    let cell = REPLAY_OUTBOX_BEFORE_LOCK_HOOK.get_or_init(|| std::sync::Mutex::new(None));
+    *cell.lock().expect("hook lock") = hook.map(std::sync::Arc::from);
+}
+
+#[cfg(test)]
+fn run_replay_outbox_before_lock_hook(namespace: &str, row_id: &str) {
+    let hook = REPLAY_OUTBOX_BEFORE_LOCK_HOOK
+        .get()
+        .and_then(|m| m.lock().expect("hook lock").clone());
+    if let Some(hook) = hook {
+        hook(namespace, row_id);
+    }
+}
+
+#[cfg(not(test))]
+fn run_replay_outbox_before_lock_hook(_namespace: &str, _row_id: &str) {}
+
 /// Windows only: the lock or break entry is being deleted (`ERROR_DELETE_PENDING`).
 /// It is on its way out, so readers treat it as absent, like `NotFound`.
 fn lock_entry_is_deleting(err: &std::io::Error) -> bool {
@@ -8422,7 +8449,7 @@ fn parent_lock(namespace: &str) -> Arc<tokio::sync::Mutex<()>> {
 }
 
 /// Stable id for the durable record of a completion's Superseded pulse.
-fn completion_event_outbox_id(task_id: &str) -> String {
+pub(crate) fn completion_event_outbox_id(task_id: &str) -> String {
     uuid::Uuid::new_v5(
         &uuid::Uuid::NAMESPACE_OID,
         format!("neurostrata:completion-event:{task_id}").as_bytes(),
@@ -8555,8 +8582,47 @@ pub async fn replay_pending_completion_events(
             // staged the outbox row but not yet committed the parent. Without
             // the lock we could observe "not committed" and delete a live
             // row (#513). Acquire the parent completion lock, then re-check.
+            run_replay_outbox_before_lock_hook(&namespace, &row.id);
             let lock = claim_lock(task_id);
             let _guard = lock.lock().await;
+            // Re-read the outbox row under the lock (ns-748): a concurrent
+            // re-completion can overwrite the same deterministic row id with a
+            // newer lesson before we emit/delete this snapshot.
+            let current_payload = match store.get(&namespace, &row.id).await {
+                Ok(Some((_, payload))) => payload,
+                Ok(None) => continue,
+                Err(e) => {
+                    tracing::warn!(
+                        "completion outbox replay: outbox row read failed for {} in {}, retaining outbox row: {}",
+                        row.id,
+                        namespace,
+                        e
+                    );
+                    pending = true;
+                    continue;
+                }
+            };
+            let current_lesson_id = current_payload
+                .metadata
+                .get("event_outbox")
+                .and_then(|o| o.get("lesson_id"))
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let current_task_id = current_payload
+                .metadata
+                .get("event_outbox")
+                .and_then(|o| o.get("task_id"))
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if current_task_id != task_id
+                || current_lesson_id != lesson_id
+                || current_payload.content != row.payload.content
+            {
+                // Newer completion replaced this deterministic outbox row;
+                // retry on a later pass instead of deleting the newer pulse.
+                pending = true;
+                continue;
+            }
             // Re-read after lock: completion may have committed while we waited.
             let parent = match store.get(&namespace, task_id).await {
                 Ok(pair) => pair.map(|(_, parent)| parent),
@@ -8660,10 +8726,8 @@ pub async fn replay_pending_completion_events(
                 // pulse must never be published for work that did not finish.
                 // A fresh row may belong to an in-flight completion in another
                 // process, so only an old one is discarded.
-                if fresh {
+                if fresh || store.delete(&namespace, &row.id).await.is_err() {
                     pending = true;
-                } else {
-                    let _ = store.delete(&namespace, &row.id).await;
                 }
                 continue;
             }
@@ -8955,9 +9019,12 @@ pub(crate) async fn claim_into(
                 held.claimed_at = Some(at.clone());
                 held.legacy = false;
             }
-            claim::revive(&mut held, &at);
-            if holder.agent_id.is_none() {
-                held.holder.agent_id = None;
+            if revive && held.holder.agent_id != holder.agent_id {
+                // The ended claim was another agent's (the session's subagent,
+                // or the session itself): it goes to the history as it ended.
+                claim::replace_holder(&mut held, holder, &at, claim::EndReason::SessionEnded);
+            } else {
+                claim::revive(&mut held, &at);
             }
             held.branch = branch;
             held.worktree = worktree;
@@ -10164,6 +10231,9 @@ pub async fn handle_task_update(
         }
     };
     let mut new_claim = false;
+    // A blank agent id is the session itself, as the claim reads it.
+    let caller_agent = arg_str(&args, "agent_id").filter(|a| !a.trim().is_empty());
+    let mut taken_back = false;
     let history_before = task
         .task_field("history")
         .and_then(Value::as_array)
@@ -10183,14 +10253,17 @@ pub async fn handle_task_update(
             format!("renamed: '{old_title}' -> '{t}'")
         });
 
+    let caller_session = caller_session_id(arg_str(&args, "session_id")).unwrap_or_default();
     let ctx = Ctx {
         reason: note.clone().unwrap_or_default(),
         extraction_edge_exists: false,
         actor: assignee
             .clone()
+            .or_else(|| caller_agent.map(str::to_string))
+            .or_else(|| (!caller_session.is_empty()).then(|| caller_session.clone()))
             .or_else(|| task.claim_fields().assignee.map(String::from))
             .unwrap_or_else(|| "unknown".to_string()),
-        session: task.claim_fields().session_id.unwrap_or("").to_string(),
+        session: caller_session,
     };
 
     let mut transition: Option<Value> = None;
@@ -10219,7 +10292,7 @@ pub async fn handle_task_update(
             // left to the bare move below, which keeps that attribution.
             // The session's own subagent left a claim on it: the session takes
             // it over, as a claim does.
-            let subagents = arg_str(&args, "agent_id").is_none()
+            let subagents = caller_agent.is_none()
                 && task
                     .payload
                     .metadata
@@ -10259,16 +10332,13 @@ pub async fn handle_task_update(
                             task_obj_mut(&mut task.payload),
                             claim::EndReason::Released,
                             &machine::timestamp(),
-                            Some(claim::Holder::of_caller(
-                                session.clone(),
-                                arg_str(&args, "agent_id"),
-                            )),
+                            Some(claim::Holder::of_caller(session.clone(), caller_agent)),
                             false,
                         );
                     }
                 }
                 let scope = judged_scope(&args, &store, &namespace, "task_update");
-                let holder = claim::Holder::of_caller(session.clone(), arg_str(&args, "agent_id"));
+                let holder = claim::Holder::of_caller(session.clone(), caller_agent);
                 let now = chrono::Utc::now().timestamp();
                 match claim_into(
                     &mut task,
@@ -10313,7 +10383,7 @@ pub async fn handle_task_update(
         // read under the claim lock. The note is then history.
         Some(Status::InProgress)
             if from == Status::InProgress
-                && arg_str(&args, "agent_id").is_none()
+                && caller_agent.is_none()
                 && caller_session_id(arg_str(&args, "session_id")).is_some_and(|session| {
                     task.payload
                         .metadata
@@ -10332,7 +10402,10 @@ pub async fn handle_task_update(
             let now = chrono::Utc::now().timestamp();
             match claim_into(&mut task, holder, scope, None, &ctx, now, None).await {
                 Err(e) | Ok(ClaimOutcome::Refused(e)) => return e,
-                Ok(_) => new_claim = true,
+                Ok(_) => {
+                    new_claim = true;
+                    taken_back = true;
+                }
             }
             for reason in [note.clone(), rename_note.clone()].into_iter().flatten() {
                 let mut hist_ctx = ctx.clone();
@@ -10614,6 +10687,11 @@ pub async fn handle_task_update(
             }
         }
     } else if note.is_some() && task.status() == Status::InProgress {
+        refresh_handoff_after_note(&store, &namespace, &task, &session_roots).await;
+    }
+    // The take-back refreshed the caller's root; the note also reaches the
+    // claim's own worktree, as a note does.
+    if taken_back && note.is_some() {
         refresh_handoff_after_note(&store, &namespace, &task, &session_roots).await;
     }
     drop(_claim_guard);
@@ -28726,6 +28804,31 @@ exit 0
         assert_eq!(task["session_id"], "ses_a", "{task}");
     }
 
+    #[tokio::test]
+    async fn a_session_reviving_its_subagents_ended_claim_keeps_the_subagent_in_history() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim_with(&store, &id, "ses_a", json!({ "agent_id": "sub-1" })).await;
+        edit_task(&store, &id, |t| {
+            t["claim"]["ended"] = json!({
+                "reason": "session_ended",
+                "at": stamp_secs_ago(300),
+                "by": { "session_id": "ses_a" }
+            });
+            t.as_object_mut().unwrap().remove("session_id");
+        })
+        .await;
+
+        let reply = claim_as(&store, &id, "ses_a").await;
+        let task = stored_task(&store, &id).await;
+        assert!(task["claim"]["ended"].is_null(), "{reply} {task}");
+        assert!(task["claim"]["holder"]["agent_id"].is_null(), "{task}");
+        let history = task["claim"]["history"].as_array().expect("history");
+        assert_eq!(history.len(), 1, "{task}");
+        assert_eq!(history[0]["holder"]["agent_id"], "sub-1", "{task}");
+        assert_eq!(history[0]["ended"]["reason"], "session_ended", "{task}");
+    }
+
     /// Blocking ends the holder's claim exactly as moving the task back to
     /// open does, so the next session need not wait for it to go stale.
     #[tokio::test]
@@ -43038,6 +43141,44 @@ exit 0
         let back = rows().await;
         assert!(back[1].get("agent_id").is_none(), "{}", back[1]);
         assert_eq!(back[1]["status"], "in_progress", "{}", back[1]);
+        // The history names the subagent, handed over, and the note is kept once.
+        let read = read_task(&store, &ids[1]).await;
+        let past = read["claim"]["history"].as_array().unwrap();
+        let last = past.last().unwrap();
+        assert_eq!(last["holder"]["agent_id"], "sub-3", "{read}");
+        assert_eq!(last["ended"]["reason"], "handed_over", "{read}");
+        let full: Value = serde_json::from_str(
+            &handle_task_get(
+                json!({ "id": ids[1], "namespace": "MyProj", "include_history": true }),
+                store.clone(),
+            )
+            .await,
+        )
+        .unwrap();
+        let notes = full["task"]["history"].as_array().unwrap();
+        assert_eq!(
+            notes.iter().filter(|h| h["note"] == "mine").count(),
+            1,
+            "{full}"
+        );
+
+        // A blank agent id is the session itself: it takes the task back too.
+        handle_task_update(
+            in_s2(json!({ "status": "open", "note": "free again" })),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        handle_task_claim(in_s2(json!({ "agent_id": "sub-4" })), store.clone()).await;
+        assert_eq!(rows().await[1]["agent_id"], "sub-4");
+        let reply = handle_task_update(
+            in_s2(json!({ "status": "in_progress", "agent_id": " " })),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        assert!(!reply.starts_with("ERROR"), "{reply}");
+        assert!(rows().await[1].get("agent_id").is_none(), "{reply}");
 
         // Also when the subagent's claim is on a task that was unblocked.
         let of = |more: Value| {
@@ -47378,6 +47519,72 @@ exit 0
         );
     }
 
+    /// #748 P2: task_update history must record caller session/principal,
+    /// not the previous holder, for transitions/takeovers.
+    #[tokio::test]
+    async fn task_update_records_caller_context_not_previous_holder() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "ctx attribution", 2).await;
+        let _ = claim_as(&store, &id, "ses_old").await;
+
+        // Make the existing claim stale so a different caller can transition.
+        let (vector, mut payload) = store.get("MyProj", &id).await.unwrap().unwrap();
+        if let Some(task) = payload
+            .metadata
+            .get_mut("task")
+            .and_then(Value::as_object_mut)
+        {
+            task.insert("claim_seen_at".to_string(), json!("2000-01-01T00:00:00Z"));
+            task.insert(
+                "lease_expires_at".to_string(),
+                json!("2000-01-01T00:00:00Z"),
+            );
+            task.insert("updated_at".to_string(), json!("2000-01-01T00:00:00Z"));
+            if let Some(claim) = task.get_mut("claim").and_then(Value::as_object_mut) {
+                claim.insert("seen_at".to_string(), json!("2000-01-01T00:00:00Z"));
+                claim.insert("lease_expires_at".to_string(), json!(0));
+            }
+        }
+        store.upsert("MyProj", &id, vector, payload).await.unwrap();
+
+        let result = handle_task_update(
+            json!({
+                "namespace": "MyProj",
+                "id": id,
+                "status": "blocked",
+                "session_id": "ses_new",
+                "agent_id": "agent-new",
+                "assignee": "agent-new",
+                "note": "blocked by new owner"
+            }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        assert!(
+            !result.contains("ERROR"),
+            "stale takeover update should succeed: {result}"
+        );
+
+        let (_, p) = store.get("MyProj", &id).await.unwrap().unwrap();
+        let history = p.metadata["task"]["history"].as_array().unwrap();
+        let last = history
+            .iter()
+            .rev()
+            .find(|e| e.get("from").and_then(Value::as_str) == Some("in_progress"))
+            .expect("transition entry");
+        assert_eq!(
+            last["session"].as_str(),
+            Some("ses_new"),
+            "history must record caller session: {last}"
+        );
+        assert_eq!(
+            last["by"].as_str(),
+            Some("agent-new"),
+            "history must record caller principal: {last}"
+        );
+    }
+
     #[tokio::test]
     async fn completion_outbox_retained_when_delivery_unconfirmed_and_cleared_on_confirmed_replay()
     {
@@ -47440,6 +47647,170 @@ exit 0
                 .unwrap()
                 .is_none(),
             "event_outbox row must be cleared once replay delivery is confirmed"
+        );
+    }
+
+    /// #748 P1: a stale replay snapshot must not delete a newer completion's
+    /// pending outbox row. Reopen + a second completion overwrites the same
+    /// deterministic row; replay must re-read the row under the lock and skip
+    /// when content no longer matches the snapshot.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn replay_preserves_newer_completion_outbox_when_snapshot_is_stale() {
+        let store = store_with_namespace("MyProj").await;
+        let drop_bus = Arc::new(crate::events::ThalamicBus::new(0));
+
+        // Completion A: leaves lesson A outbox pending.
+        let parent = create_task(&store, "MyProj", "stale replay race", 2).await;
+        claim(&store, &parent).await;
+        handle_task_complete(
+            json!({
+                "namespace": "MyProj",
+                "id": parent,
+                "session_id": "ses_a",
+                "memory": { "content": "lesson A" },
+            }),
+            emb(),
+            store.clone(),
+            None,
+            drop_bus.clone(),
+        )
+        .await
+        .expect("completion A succeeds");
+        let outbox_id = completion_event_outbox_id(&parent);
+        let (_, row_a) = store
+            .get("MyProj", &outbox_id)
+            .await
+            .unwrap()
+            .expect("A outbox");
+
+        // Simulate completion B overwriting the same deterministic outbox row
+        // (reopen + second completion) while A's snapshot is still in flight.
+        let lesson_b = "lesson-b-id".to_string();
+        let lesson_b_payload = MemoryPayload {
+            content: "lesson B".to_string(),
+            user_id: "system".to_string(),
+            memory_type: "lesson".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({
+                "extracted_from": [parent.clone()],
+                "eligibility": "private"
+            }),
+        };
+        store
+            .upsert("MyProj", &lesson_b, vec![0.0; 4], lesson_b_payload)
+            .await
+            .unwrap();
+        let mut row_b = row_a.clone();
+        row_b.content = lesson_b.clone();
+        row_b.metadata["event_outbox"]["lesson_id"] = json!(lesson_b.clone());
+        row_b.metadata["event_outbox"]["staged_at"] = json!(chrono::Utc::now().timestamp());
+        store
+            .upsert("MyProj", &outbox_id, vec![0.0; 4], row_b.clone())
+            .await
+            .unwrap();
+
+        // Restore A in DB so replay's list snapshot reads A; the hook restores B
+        // before replay takes the lock, simulating B overwriting A mid-replay.
+        store
+            .upsert("MyProj", &outbox_id, vec![0.0; 4], row_a.clone())
+            .await
+            .unwrap();
+        let hook_store = store.clone();
+        let hook_row_b = row_b.clone();
+        let hook_outbox_id = outbox_id.clone();
+        set_replay_outbox_before_lock_hook(Some(Box::new(move |_ns, row_id| {
+            if row_id == hook_outbox_id {
+                let store = hook_store.clone();
+                let payload = hook_row_b.clone();
+                let id = hook_outbox_id.clone();
+                tokio::task::block_in_place(|| {
+                    tokio::runtime::Handle::current().block_on(async move {
+                        store
+                            .upsert("MyProj", &id, vec![0.0; 4], payload)
+                            .await
+                            .expect("restore B outbox");
+                    })
+                });
+            }
+        })));
+
+        let (good_bus, seen) = recording_bus();
+        let pass = replay_pending_completion_events(&store, &good_bus).await;
+        set_replay_outbox_before_lock_hook(None);
+
+        // Must NOT emit A and must NOT delete B's row.
+        assert!(
+            !pass.emitted.iter().any(|id| id == &parent),
+            "stale snapshot must not emit/delete a newer completion's outbox: {:?}",
+            pass.emitted
+        );
+        let (_, kept) = store
+            .get("MyProj", &outbox_id)
+            .await
+            .unwrap()
+            .expect("B outbox must be preserved");
+        assert_eq!(
+            kept.content, lesson_b,
+            "newer completion's outbox row must remain"
+        );
+        assert!(
+            pass.pending,
+            "mismatched snapshot should be retried on a later pass"
+        );
+
+        // A clean replay (no hook, snapshot matches DB) delivers B.
+        let pass2 = replay_pending_completion_events(&store, &good_bus).await;
+        assert_eq!(pass2.emitted, vec![parent.clone()]);
+        let pulses = pulses_seen(&seen, 1).await;
+        assert_eq!(pulses.len(), 1);
+        match &pulses[0] {
+            crate::events::ThalamicPulse::Superseded { new_id, .. } => {
+                assert_eq!(new_id, &lesson_b, "delivered pulse must be for lesson B");
+            }
+            other => panic!("expected Superseded, got {:?}", other),
+        }
+        assert!(
+            store.get("MyProj", &outbox_id).await.unwrap().is_none(),
+            "B outbox row cleared after confirmed delivery"
+        );
+    }
+
+    /// #748 P2: a failed delete of a stale rolled-back (unanchored) outbox
+    /// row must not be discarded, or replay can report finished with cleanup
+    /// unfinished.
+    #[tokio::test]
+    async fn replay_reports_pending_when_stale_rolled_back_outbox_delete_fails() {
+        let inner = store_with_namespace("MyProj").await;
+        let task_id = "task-stale-rolled-back";
+        let lesson_id = "lesson-missing";
+        stage_completion_event(&inner, &emb(), "MyProj", task_id, lesson_id)
+            .await
+            .unwrap();
+        let outbox_id = completion_event_outbox_id(task_id);
+        let (_, mut payload) = inner.get("MyProj", &outbox_id).await.unwrap().unwrap();
+        payload.metadata["event_outbox"]["staged_at"] = json!(0);
+        inner
+            .upsert("MyProj", &outbox_id, vec![0.0; 4], payload)
+            .await
+            .unwrap();
+
+        let fault = FaultStore::new(inner.clone());
+        fault
+            .fail_delete
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let store: Arc<dyn VectorStore> = Arc::new(fault);
+
+        let pass = replay_pending_completion_events(&store, &quiet_bus()).await;
+        assert!(pass.emitted.is_empty());
+        assert!(
+            pass.pending,
+            "failed delete of stale rolled-back outbox row must leave replay pending"
+        );
+        assert!(
+            inner.get("MyProj", &outbox_id).await.unwrap().is_some(),
+            "row remains when delete fails"
         );
     }
 
