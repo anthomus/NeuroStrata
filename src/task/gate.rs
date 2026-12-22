@@ -398,7 +398,10 @@ pub(crate) fn age_secs(meta: Option<&Value>, keys: &[&str], now: i64) -> Option<
 /// `seen_at_due` treats a negative age as due so the holder's next call
 /// repairs the stored stamp, and `state()` clamps negative ages to zero so a
 /// future stamp reads as Live for any future skew until repaired (after repair
-/// the stamp ages normally and can go stale).
+/// the stamp ages normally and can go stale). Exception: a renewal through
+/// `resolve::renew_seen_at_with` leaves a stamp less than one
+/// `SEEN_AT_REFRESH_SECS` ahead alone, so Live can last up to the stale window
+/// plus `SEEN_AT_REFRESH_SECS`.
 pub(crate) fn age_of_timestamp(ts: &str, now: i64) -> Option<i64> {
     match chrono::DateTime::parse_from_rfc3339(ts) {
         Ok(stamp) => Some(now.saturating_sub(stamp.timestamp())),

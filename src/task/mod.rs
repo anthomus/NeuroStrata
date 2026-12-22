@@ -8481,8 +8481,9 @@ pub async fn replay_pending_completion_events(
                 // fresh forever. This differs from claim seen_at liveness
                 // (claim.rs::state) which clamps a future seen_at to Live but marks
                 // it due for repair: a live-claim stamp is repaired on the holder's
-                // next call, while an outbox row has no holder to repair it, so
-                // distrust is the safer policy.
+                // next call (a renewal through resolve::renew_seen_at_with leaves
+                // one less than SEEN_AT_REFRESH_SECS ahead alone), while an outbox
+                // row has no holder to repair it, so distrust is the safer policy.
                 .map(|ts| ts <= now && now.saturating_sub(ts) < OUTBOX_FRESHNESS_SECS)
                 .unwrap_or(false);
             // Anchor 4: the lesson row exists and names this task as its

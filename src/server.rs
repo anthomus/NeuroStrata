@@ -20994,8 +20994,17 @@ mod tests {
 
     async fn store_with_one_rule(namespace: &str) -> (Arc<dyn VectorStore>, String) {
         let dir = std::env::temp_dir().join(format!("ns-supersede-{}", uuid::Uuid::new_v4()));
+        store_with_one_rule_in(namespace, &dir).await
+    }
+
+    /// [`store_with_one_rule`] with its database at `dir`, so a caller's
+    /// `TempDir` can own it.
+    async fn store_with_one_rule_in(
+        namespace: &str,
+        dir: &std::path::Path,
+    ) -> (Arc<dyn VectorStore>, String) {
         let store: Arc<dyn VectorStore> = Arc::new(
-            crate::store::ladybug::LadybugStore::for_testing(&dir, 4).expect("open temp database"),
+            crate::store::ladybug::LadybugStore::for_testing(dir, 4).expect("open temp database"),
         );
         store.init(namespace).await.expect("create the schema");
         let id = uuid::Uuid::new_v4().to_string();
@@ -22241,12 +22250,14 @@ mod tests {
     }
 
     /// A store with one rule and `task-active` with `metadata`, plus a
-    /// project root with a session ledger folder.
+    /// project root with a session ledger folder. The `TempDir` also owns the
+    /// database; it comes first so callers drop it after the store.
     async fn store_with_task(
         ns: &str,
         metadata: Value,
-    ) -> (Arc<dyn VectorStore>, tempfile::TempDir) {
-        let (store, _rule_id) = store_with_one_rule(ns).await;
+    ) -> (tempfile::TempDir, Arc<dyn VectorStore>) {
+        let tmp = tempfile::tempdir().unwrap();
+        let (store, _rule_id) = store_with_one_rule_in(ns, &tmp.path().join("db")).await;
         let vector = StubEmbedder.embed("task").await.unwrap();
         let mut task_payload = payload("task");
         task_payload.memory_type = "task".to_string();
@@ -22255,9 +22266,8 @@ mod tests {
             .upsert(ns, "task-active", vector, task_payload)
             .await
             .expect("seed active task");
-        let tmp = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(tmp.path().join(".NeuroStrata")).unwrap();
-        (store, tmp)
+        (tmp, store)
     }
 
     async fn active_task(store: &Arc<dyn VectorStore>, ns: &str) -> Value {
@@ -22288,7 +22298,7 @@ mod tests {
     /// only, so it cannot substitute for the ledger row.
     #[tokio::test]
     async fn memories_for_file_records_query_row_and_increments_count() {
-        let (store, tmp) = store_with_task("probe", task_claimed_by("ses-a")).await;
+        let (tmp, store) = store_with_task("probe", task_claimed_by("ses-a")).await;
         let ledger = tmp.path().join(".NeuroStrata/session_queries.json");
         let name = "neurostrata_memories_for_file";
         let reply = dispatch_tool(
@@ -22323,7 +22333,7 @@ mod tests {
             .enumerate()
         {
             let ns = format!("ProbeRouteDue{n}");
-            let (store, tmp) = store_with_task(&ns, task_claimed_by("ses-a")).await;
+            let (tmp, store) = store_with_task(&ns, task_claimed_by("ses-a")).await;
             let reply = dispatch_tool(
                 &store,
                 name,
@@ -22343,7 +22353,7 @@ mod tests {
             );
 
             let ns = format!("ProbeRouteFresh{n}");
-            let (store, tmp) = store_with_task(&ns, task_claimed_seen("ses-a", 10)).await;
+            let (tmp, store) = store_with_task(&ns, task_claimed_seen("ses-a", 10)).await;
             let before = active_task(&store, &ns).await["claim"]["seen_at"].clone();
             let reply = dispatch_tool(
                 &store,
@@ -22362,7 +22372,7 @@ mod tests {
     #[tokio::test]
     async fn a_lookup_samples_its_path_not_an_unrelated_query_argument() {
         let ns = "ProbePathNotQuery";
-        let (store, tmp) = store_with_task(ns, task_claimed_by("ses-a")).await;
+        let (tmp, store) = store_with_task(ns, task_claimed_by("ses-a")).await;
         let reply = dispatch_tool(
             &store,
             "neurostrata_memories_for_file",
@@ -22387,12 +22397,12 @@ mod tests {
     #[tokio::test]
     async fn a_lookup_returning_error_prose_still_counts() {
         let ns = "ProbeErrorProse";
-        let dir = std::env::temp_dir().join(format!("ns-errprose-{}", uuid::Uuid::new_v4()));
+        let tmp = tempfile::tempdir().unwrap();
         let store: Arc<dyn VectorStore> = Arc::new(
-            crate::store::ladybug::LadybugStore::for_testing(&dir, 4).expect("open temp database"),
+            crate::store::ladybug::LadybugStore::for_testing(tmp.path().join("db"), 4)
+                .expect("open temp database"),
         );
         store.init(ns).await.expect("create the schema");
-        let tmp = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(tmp.path().join(".NeuroStrata")).unwrap();
         // The file as the caller's worktree ingested it, and a rule that
         // governs it and mentions an error.
@@ -22452,7 +22462,8 @@ mod tests {
     /// schema declares `session_id`.
     #[tokio::test]
     async fn memories_for_file_schema_declares_session_id() {
-        let (store, _) = store_with_one_rule("probe").await;
+        let tmp = tempfile::tempdir().unwrap();
+        let (store, _) = store_with_one_rule_in("probe", &tmp.path().join("db")).await;
         let request = JsonRpcRequest {
             jsonrpc: "2.0".to_string(),
             id: Some(serde_json::json!(1)),
@@ -22512,7 +22523,7 @@ mod tests {
     #[tokio::test]
     async fn a_multi_file_touch_counts_once_and_records_its_paths() {
         let ns = "ProbeMultiTouch";
-        let (store, tmp) = store_with_task(ns, task_claimed_by("ses-a")).await;
+        let (tmp, store) = store_with_task(ns, task_claimed_by("ses-a")).await;
         let name = "neurostrata_context_plan";
         let reply = dispatch_tool(
             &store,
@@ -22538,7 +22549,7 @@ mod tests {
     #[tokio::test]
     async fn a_mixed_file_touch_counts_only_its_good_file() {
         let ns = "ProbeMixedTouch";
-        let (store, tmp) = store_with_task(ns, task_claimed_by("ses-a")).await;
+        let (tmp, store) = store_with_task(ns, task_claimed_by("ses-a")).await;
         let other = tempfile::tempdir().unwrap();
         let outside = other.path().join("src").join("lib.rs");
         let outside = outside.to_string_lossy().to_string();
@@ -22574,7 +22585,7 @@ mod tests {
     #[tokio::test]
     async fn an_all_failed_file_touch_leaves_the_task_row_unchanged() {
         let ns = "ProbeAllFailedTouch";
-        let (store, tmp) = store_with_task(ns, task_claimed_by("ses-a")).await;
+        let (tmp, store) = store_with_task(ns, task_claimed_by("ses-a")).await;
         let before = active_task(&store, ns).await;
         let other = tempfile::tempdir().unwrap();
         let a = other.path().join("src").join("lib.rs");
@@ -22595,7 +22606,7 @@ mod tests {
     /// after leaves it. A control call with no files records nothing.
     #[tokio::test]
     async fn file_touch_counts_on_the_renewing_lookup_and_control_calls_nothing() {
-        let (store, tmp) = store_with_task("probe", task_claimed_by("ses-a")).await;
+        let (tmp, store) = store_with_task("probe", task_claimed_by("ses-a")).await;
         let ledger = tmp.path().join(".NeuroStrata/session_queries.json");
         let ledger_rows = || {
             std::fs::read_to_string(&ledger)
@@ -22631,7 +22642,7 @@ mod tests {
     #[tokio::test]
     async fn a_failed_lookup_still_renews_the_claim_without_counting() {
         let ns = "ProbeFailedLookup";
-        let (store, tmp) = store_with_task(ns, task_claimed_by("ses-a")).await;
+        let (tmp, store) = store_with_task(ns, task_claimed_by("ses-a")).await;
         let before = active_task(&store, ns).await["claim"]["seen_at"].clone();
         let other = tempfile::tempdir().unwrap();
         let outside = other.path().join("src").join("lib.rs");
@@ -22661,7 +22672,7 @@ mod tests {
             .enumerate()
         {
             let ns = format!("ProbeSessionless{n}");
-            let (store, tmp) = store_with_task(&ns, task_claimed_by("ses-a")).await;
+            let (tmp, store) = store_with_task(&ns, task_claimed_by("ses-a")).await;
             let before = active_task(&store, &ns).await;
             let mut arguments = lookup_arguments(&ns, name, &["src/lib.rs"], tmp.path());
             arguments.as_object_mut().unwrap().remove("session_id");

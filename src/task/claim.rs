@@ -641,8 +641,12 @@ pub fn state(claim: &Claim, task_updated_at: Option<i64>, now: i64) -> KernelCla
         // reads as Live. That would strand the claim if left unrepaired;
         // [`seen_at_due`] treats a negative age as due so the holder's next call
         // rewrites the stamp to the daemon clock, after which the stamp ages
-        // normally and can go stale. The effective bound is therefore
-        // STALE_AFTER_SECS from the repair point (not from the future stamp).
+        // normally and can go stale. Exception: a renewal through
+        // `resolve::renew_seen_at_with` leaves a stamp less than one
+        // SEEN_AT_REFRESH_SECS ahead alone (it reads as another call's newer
+        // renewal). The effective bound is therefore STALE_AFTER_SECS from the
+        // repair point plus up to SEEN_AT_REFRESH_SECS (not from a far-future
+        // stamp).
         // F0503 (#746): this intentionally differs from outbox freshness
         // (task/mod.rs replay path), which DISTRUSTS a future staged_at (not
         // fresh) because an outbox row has no holder to repair it and a forged
