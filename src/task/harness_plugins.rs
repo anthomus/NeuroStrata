@@ -177,8 +177,13 @@ let failedToolName;
 // failed hook never refuses a launch.
 function isLaunch(name) {
   if (typeof name !== "string" || !name) return false;
-  if (typeof mod.launchToolName === "function") return mod.launchToolName(name, ["openclaw"]) !== null;
-  return BARE_LAUNCH_TOOLS.includes(name.replace(/^(functions\.|openclaw_)/, ""));
+  // `openclaw_X` is OpenClaw's own spelling, a launch only there.
+  const prefixes = HARNESS === "openclaw" ? ["openclaw"] : [];
+  if (typeof mod.launchToolName === "function") return mod.launchToolName(name, prefixes) !== null;
+  const bare = name.replace(/^functions\./, "");
+  return BARE_LAUNCH_TOOLS.includes(
+    HARNESS === "openclaw" ? bare.replace(/^openclaw_/, "") : bare
+  );
 }
 
 async function main() {
@@ -383,6 +388,10 @@ const LEGACY_CLAUDE_PRE_TOOL_USE_MATCHERS: [&str; 2] = [
     "Read|Write|Edit|MultiEdit|Bash|Task",
     "Read|Write|Edit|MultiEdit|NotebookEdit|Bash|Task",
 ];
+/// Claude Code's default hook timeout is ~1.5s, which can kill a SessionEnd
+/// report mid-request. 10s covers Node startup plus the local daemon's own
+/// 1500ms session-event timeout with room for slow CI (neurostrata-a6q2 / #767).
+const CLAUDE_SESSION_END_TIMEOUT_SECS: u64 = 10;
 
 const KNOWN_HARNESSES: &[&str] = &[
     "opencode",
@@ -764,6 +773,12 @@ fn widen_legacy_matcher(
 /// `event` hooks unless an entry whose matcher passes `matcher_counts`
 /// already runs the installer's runner. A user's own entries stay; an event
 /// value that is not a list is left alone.
+///
+/// When `timeout_secs` is given, the installer's own hook command object
+/// carries `"timeout"` (seconds) so Claude Code does not kill a slow
+/// SessionEnd report before the daemon answers (neurostrata-a6q2 / #767).
+/// On refresh, a missing timeout is added to our own hook only; an existing
+/// timeout (including a user-set value) is left untouched.
 fn ensure_claude_hook(
     hooks: &mut serde_json::Map<String, Value>,
     event: &str,
@@ -771,6 +786,7 @@ fn ensure_claude_hook(
     matcher_counts: impl Fn(Option<&str>) -> bool,
     cmd: &str,
     runs: &impl Fn(&str) -> bool,
+    timeout_secs: Option<u64>,
 ) {
     let Some(entries) = hooks
         .entry(event)
@@ -790,9 +806,32 @@ fn ensure_claude_hook(
                 .any(runs)
     });
     if present {
+        if let Some(timeout) = timeout_secs {
+            for entry in entries.iter_mut() {
+                if !matcher_counts(entry.get("matcher").and_then(Value::as_str)) {
+                    continue;
+                }
+                let Some(list) = entry.get_mut("hooks").and_then(Value::as_array_mut) else {
+                    continue;
+                };
+                for hook in list.iter_mut() {
+                    let owned = hook
+                        .get("command")
+                        .and_then(Value::as_str)
+                        .is_some_and(runs);
+                    if owned && hook.get("timeout").is_none() {
+                        hook["timeout"] = json!(timeout);
+                    }
+                }
+            }
+        }
         return;
     }
-    let mut entry = json!({ "hooks": [{ "type": "command", "command": cmd }] });
+    let mut hook = json!({ "type": "command", "command": cmd });
+    if let Some(timeout) = timeout_secs {
+        hook["timeout"] = json!(timeout);
+    }
+    let mut entry = json!({ "hooks": [hook] });
     if let Some(m) = matcher {
         entry["matcher"] = Value::String(m.to_string());
     }
@@ -3277,6 +3316,7 @@ fn wire_harness_config(
                                     |m| m != Some(SESSION_SCOPE_MATCHER),
                                     &cmd,
                                     &runs,
+                                    None,
                                 );
                                 // task_claim and get_snapshot get the session's
                                 // folder as `worktree` (claim scope from a linked
@@ -3288,6 +3328,7 @@ fn wire_harness_config(
                                     |m| m == Some(SESSION_SCOPE_MATCHER),
                                     &cmd,
                                     &runs,
+                                    None,
                                 );
                                 // SessionStart lets the runner record the session's
                                 // folder when Claude Code gives no CLAUDE_PROJECT_DIR.
@@ -3298,6 +3339,7 @@ fn wire_harness_config(
                                     |_| true,
                                     &cmd,
                                     &runs,
+                                    None,
                                 );
                                 ensure_claude_hook(
                                     h_obj,
@@ -3306,14 +3348,40 @@ fn wire_harness_config(
                                     |_| true,
                                     &cmd,
                                     &runs,
+                                    None,
                                 );
-                                ensure_claude_hook(h_obj, "Stop", None, |_| true, &cmd, &runs);
+                                ensure_claude_hook(
+                                    h_obj,
+                                    "Stop",
+                                    None,
+                                    |_| true,
+                                    &cmd,
+                                    &runs,
+                                    None,
+                                );
                                 // SessionEnd and PreCompact let the runner write the
                                 // handoff note before the session ends or its
-                                // context is compacted.
-                                for event in ["SessionEnd", "PreCompact"] {
-                                    ensure_claude_hook(h_obj, event, None, |_| true, &cmd, &runs);
-                                }
+                                // context is compacted. SessionEnd gets an explicit
+                                // timeout (seconds) so Claude Code's ~1.5s default does
+                                // not kill the hook mid-request (neurostrata-a6q2 / #767).
+                                ensure_claude_hook(
+                                    h_obj,
+                                    "SessionEnd",
+                                    None,
+                                    |_| true,
+                                    &cmd,
+                                    &runs,
+                                    Some(CLAUDE_SESSION_END_TIMEOUT_SECS),
+                                );
+                                ensure_claude_hook(
+                                    h_obj,
+                                    "PreCompact",
+                                    None,
+                                    |_| true,
+                                    &cmd,
+                                    &runs,
+                                    None,
+                                );
                             }
                         }
                     }
@@ -5394,6 +5462,30 @@ mod tests {
                 "{event}"
             );
         }
+        // SessionEnd gets an explicit timeout so Claude Code's ~1.5s default does
+        // not kill the end report mid-request (neurostrata-a6q2 / #767). Other
+        // events and user hooks are left without a forced timeout.
+        let end = &entries("SessionEnd")[0]["hooks"][0];
+        assert_eq!(end["timeout"], json!(CLAUDE_SESSION_END_TIMEOUT_SECS));
+        assert!(
+            entries("PreCompact")[0]["hooks"][0]
+                .get("timeout")
+                .is_none(),
+            "PreCompact timeout should not be forced: {:?}",
+            entries("PreCompact")[0]
+        );
+        assert!(
+            entries("SessionStart")[1]["hooks"][0]
+                .get("timeout")
+                .is_none(),
+            "SessionStart timeout should not be forced"
+        );
+        assert!(
+            entries("SessionStart")[0]["hooks"][0]
+                .get("timeout")
+                .is_none(),
+            "user hook timeout should not be forced"
+        );
         // A second install adds nothing.
         let before = std::fs::read_to_string(&cfg).unwrap();
         auto_install_detected_plugins(
@@ -5402,6 +5494,83 @@ mod tests {
             Some("claude"),
         );
         assert_eq!(std::fs::read_to_string(&cfg).unwrap(), before);
+    }
+
+    /// neurostrata-a6q2 / #767: an older install wrote our SessionEnd hook
+    /// without a timeout, so Claude Code's ~1.5s default could kill it
+    /// mid-request. A refresh adds the timeout without changing anything else.
+    #[test]
+    fn claude_refresh_adds_session_end_timeout_to_existing_owned_hook() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path();
+        std::fs::create_dir_all(root.join(".claude")).unwrap();
+        let cfg = root.join(".claude/settings.local.json");
+        auto_install_detected_plugins(
+            root,
+            ConfigNamespace::Set("example-project"),
+            Some("claude"),
+        );
+        let mut doc: Value = serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
+        // Simulate an older install: our SessionEnd hook has no timeout.
+        let end_hook = &mut doc["hooks"]["SessionEnd"][0]["hooks"][0];
+        assert!(
+            end_hook.get("timeout").is_some(),
+            "fresh install sets timeout"
+        );
+        end_hook.as_object_mut().unwrap().remove("timeout");
+        std::fs::write(&cfg, serde_json::to_string_pretty(&doc).unwrap()).unwrap();
+
+        auto_install_detected_plugins(
+            root,
+            ConfigNamespace::Set("example-project"),
+            Some("claude"),
+        );
+        let refreshed: Value =
+            serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(
+            refreshed["hooks"]["SessionEnd"][0]["hooks"][0]["timeout"],
+            json!(CLAUDE_SESSION_END_TIMEOUT_SECS),
+            "refresh adds the missing timeout: {refreshed}"
+        );
+        // Idempotent: no further change.
+        let before = std::fs::read_to_string(&cfg).unwrap();
+        auto_install_detected_plugins(
+            root,
+            ConfigNamespace::Set("example-project"),
+            Some("claude"),
+        );
+        assert_eq!(std::fs::read_to_string(&cfg).unwrap(), before);
+    }
+
+    /// neurostrata-a6q2 / #767: a user-set timeout is intentional and must not
+    /// be overwritten by refresh.
+    #[test]
+    fn claude_refresh_preserves_user_set_session_end_timeout() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path();
+        std::fs::create_dir_all(root.join(".claude")).unwrap();
+        let cfg = root.join(".claude/settings.local.json");
+        auto_install_detected_plugins(
+            root,
+            ConfigNamespace::Set("example-project"),
+            Some("claude"),
+        );
+        let mut doc: Value = serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
+        doc["hooks"]["SessionEnd"][0]["hooks"][0]["timeout"] = json!(60);
+        std::fs::write(&cfg, serde_json::to_string_pretty(&doc).unwrap()).unwrap();
+
+        auto_install_detected_plugins(
+            root,
+            ConfigNamespace::Set("example-project"),
+            Some("claude"),
+        );
+        let refreshed: Value =
+            serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(
+            refreshed["hooks"]["SessionEnd"][0]["hooks"][0]["timeout"],
+            json!(60),
+            "user-set timeout preserved: {refreshed}"
+        );
     }
 
     #[test]
@@ -6618,7 +6787,13 @@ export default {};
     ) -> Option<(Value, i32)> {
         use std::io::Write as _;
         let tmp = tempfile::tempdir().expect("tempdir");
-        let dir = tmp.path().join("github-cli");
+        // AS_OPENCLAW installs the runner as OpenClaw's.
+        let harness = if flags.contains(&"AS_OPENCLAW") {
+            "openclaw"
+        } else {
+            "github-cli"
+        };
+        let dir = tmp.path().join(harness);
         std::fs::create_dir_all(dir.join("dist")).unwrap();
         std::fs::write(dir.join("cli-hook.mjs"), CLI_HOOK_RUNNER_MJS).unwrap();
         std::fs::write(dir.join("package.json"), r#"{"type": "module"}"#).unwrap();
@@ -6899,7 +7074,7 @@ export default {};
             for (tool, decision) in [
                 (Some("LAUNCH"), "allow"),
                 (Some("PREFIXED_LAUNCH"), "allow"),
-                (Some("OPENCLAW_LAUNCH"), "allow"),
+                (Some("OPENCLAW_LAUNCH"), "deny"),
                 (Some("MCP_LAUNCH"), "deny"),
                 (None, "deny"),
             ] {
@@ -6915,6 +7090,20 @@ export default {};
                     "{flags:?} {reply}"
                 );
             }
+        }
+        // `openclaw_Task` is a launch only for OpenClaw's own runner.
+        for bundle in ["NO_BUNDLE", "BROKEN_BUNDLE", "THROW"] {
+            let flags = [bundle, "AS_OPENCLAW", "OPENCLAW_LAUNCH"];
+            let Some((reply, status)) = run_installed_runner(Some("PreToolUse"), None, &flags)
+            else {
+                return;
+            };
+            assert_eq!(status, 0, "{flags:?}");
+            assert_eq!(
+                reply["hookSpecificOutput"]["permissionDecision"],
+                json!("allow"),
+                "{flags:?} {reply}"
+            );
         }
         // A subagent launch is never refused, even when the hook fails.
         let allows: [DenyCase<'_>; 4] = [

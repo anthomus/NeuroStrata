@@ -26,7 +26,7 @@ export interface PluginConfig {
     strictMode: boolean;
     requestTimeoutMs: number;
     /** Total time a subagent launch may wait for its task lookup. */
-    subagentLookupTimeoutMs: number;
+    subagentLookupTimeoutMs?: number;
     intentDetection: {
         enabled: boolean;
         injectReminder: boolean;
@@ -363,7 +363,7 @@ export declare function sessionEventAuthBinding(endpoint: string, token: string 
  * excerpt is not written: `transcriptPath` is, and the excerpt is read from
  * it again when the report goes out.
  */
-export declare function queuePendingSessionEvent(projectRoot: string, body: SessionEventBody, now?: number, transcriptPath?: string, auth?: string): boolean;
+export declare function queuePendingSessionEvent(projectRoot: string, body: SessionEventBody, now?: number, transcriptPath?: string, auth?: string, tokenless?: boolean): boolean;
 export declare class NeuroStrataMCPClient {
     private readonly endpoint;
     private readonly token;
@@ -418,10 +418,17 @@ export declare class NeuroStrataMCPClient {
     private postSessionEventOnce;
     /**
      * Sends a lifecycle report after any earlier ones still pending for
-     * `projectRoot`, keeping order. A report the daemon did not answer is
-     * kept for a retry before this session's next NeuroStrata call. When an
-     * earlier report finds the daemon still away, this one is queued without
-     * a second request, so a hook waits for one timeout at most.
+     * `projectRoot`, keeping order. The report is persisted before it is
+     * posted so a hook killed mid-request leaves it in `pending_events` for
+     * the next start to flush. Once the daemon answers, the exact queued
+     * entry is removed (including a non-retriable answer such as 404 from an
+     * older daemon); only a retriable failure keeps it queued. When the
+     * queue is at its cap, earlier reports go out first so persisting this
+     * one cannot evict a report the daemon can take now. A queue still full
+     * of reports bound to another endpoint or token lets this one sit over
+     * the cap rather than evicting them. When an earlier report
+     * finds the daemon still away, this one stays queued without a second
+     * request, so a hook waits for one timeout at most.
      */
     sendSessionEvent(rawBody: SessionEventBody, projectRoot: string, transcriptPath?: string): Promise<SessionEventResult>;
     /**
@@ -429,10 +436,14 @@ export declare class NeuroStrataMCPClient {
      * from the file once the daemon answers it. Returns false when the daemon
      * is away; that report and the later ones stay. Two runners may send the
      * same report: the daemon applies a replay as a no-op (an end finds the
-     * claim already ended, a start finds it already moved). `deadline` (epoch
-     * ms) bounds them all together; without it each has its own timeout.
+     * claim already ended, a start finds it already moved).
+     *
+     * `excludeId` skips one entry that the caller is already sending, so the
+     * same report is not posted twice in one call while still letting earlier
+     * pending reports go first. `deadline` (epoch ms) bounds them all
+     * together; without it each has its own timeout.
      */
-    flushSessionEvents(projectRoot: string, deadline?: number): Promise<boolean>;
+    flushSessionEvents(projectRoot: string, excludeId?: string, deadline?: number): Promise<boolean>;
     /** Bind the folder whose pending reports go out before the next call. */
     watchPendingSessionEvents(projectRoot: string): void;
     listToolNames(timeoutMs?: number): Promise<string[]>;
