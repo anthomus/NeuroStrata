@@ -30,6 +30,19 @@ const NO_DECISION_EVENTS = {
 const hasWorkingSet = typeof mod.WORKING_SET_FRAME_OPEN === 'string'
 // The event name for a failure reply, in the harness's own spelling.
 let failedEventName
+// The tool of the failed event: a subagent launch is never refused.
+let failedToolName
+// core's SUBAGENT_TOOLS, here because the bundle may be what failed to load.
+const LAUNCH_TOOLS = new Set([
+  'subagent',
+  'Agent',
+  'Task',
+  'task',
+  'dispatch_agent',
+  'spawn_agent',
+  'agent',
+  'delegate_task'
+])
 // The event being handled, so the catch can reply in the right hook shape.
 let currentEvent = null
 
@@ -269,6 +282,9 @@ async function main() {
     event.eventName,
     process.env.NEUROSTRATA_HOOK_EVENT
   ].find((name) => typeof name === 'string' && name)
+  failedToolName = [event.tool_name, event.toolName].find(
+    (name) => typeof name === 'string' && name
+  )
   const noDecisionEvent = failedEventName
     ? NO_DECISION_EVENTS[failedEventName.toLowerCase()]
     : undefined
@@ -381,6 +397,23 @@ main().catch(async (err) => {
   // `{}`, so the session and the tool result go on.
   if (failed !== 'pretooluse') {
     await writeStdout('{}')
+    return
+  }
+  // A subagent launch is never refused: it goes ahead without the task
+  // context the failed hook could not add.
+  if (LAUNCH_TOOLS.has(failedToolName)) {
+    await writeStdout(
+      JSON.stringify(
+        process.env.NEUROSTRATA_HOOK_EVENT
+          ? { permissionDecision: 'allow' }
+          : {
+              hookSpecificOutput: {
+                hookEventName: 'PreToolUse',
+                permissionDecision: 'allow'
+              }
+            }
+      )
+    )
     return
   }
   // Copilot CLI (its hooks file sets NEUROSTRATA_HOOK_EVENT) reads a

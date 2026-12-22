@@ -2758,6 +2758,89 @@ describe("a subagent launch gets only the launching session's own task", () => {
     assert.ok(target.prompt.includes('### Block of task-mine'), target.prompt)
   })
 
+  it("a subagent's claim, newest in the session file, does not hide the session's own newest", async () => {
+    const root = canonicalTempDir('ns-core-launch-order-')
+    try {
+      mkdirSync(join(root, '.NeuroStrata'), { recursive: true })
+      writeFileSync(
+        join(root, '.NeuroStrata', 'active_session.json'),
+        JSON.stringify({
+          sessions: {
+            mine: {
+              task_id: 'task-z',
+              task_ids: ['task-z', 'task-y', 'task-x'],
+              status: 'in_progress'
+            }
+          }
+        })
+      )
+      const rows = [
+        row('task-x', 'mine'),
+        row('task-y', 'mine'),
+        { ...row('task-z', 'mine'), agent_id: 'sub-1' }
+      ]
+      for (const event of [
+        { session_id: 'mine' },
+        { session_id: 'mine', agent_id: 'sub-2' }
+      ]) {
+        const { prompt } = await launch(listing(rows), {
+          event,
+          projectDir: root
+        })
+        assert.ok(prompt.includes('### Block of task-y'), prompt)
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it("an OpenCode child's own early claim beats its parent's task", async () => {
+    const root = canonicalTempDir('ns-core-launch-child-')
+    try {
+      mkdirSync(join(root, '.NeuroStrata'), { recursive: true })
+      writeFileSync(
+        join(root, '.NeuroStrata', 'active_session.json'),
+        JSON.stringify({
+          sessions: { mine: { task_id: 'task-a', status: 'in_progress' } }
+        })
+      )
+      const { prompt } = await launch(
+        listing([row('task-a', 'mine', root), row('task-b', 'sub-1', root)]),
+        {
+          event: { sessionID: 'sub-1' },
+          viaOpenCode: true,
+          projectDir: root,
+          session: {
+            get: async ({ sessionID }) =>
+              sessionID === 'sub-1'
+                ? { id: sessionID, parentID: 'mine' }
+                : { id: sessionID }
+          }
+        }
+      )
+      assert.ok(prompt.includes('### Block of task-b'), prompt)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('two concurrent runs of the guard on one prompt look up once', async () => {
+    let target, asked
+    await launch(listing([row('task-mine', 'mine')]), {
+      before: async (counters) => {
+        target = { prompt: 'do the work' }
+        const start = counters.taskList
+        await Promise.all([
+          guardSubagentPromptInjection([target], 'ns', null, 'mine'),
+          guardSubagentPromptInjection([target], 'ns', null, 'mine')
+        ])
+        asked = counters.taskList - start
+      }
+    })
+    assert.equal(target.prompt.split(HEADER).length, 2, target.prompt)
+    assert.equal(asked, 2, 'one listing and one block request')
+  })
+
   it("an OpenCode child's claim stamped before its parent was known is still its own", async () => {
     const { prompt } = await launch(listing([row('task-b', 'sub-1')]), {
       event: { sessionID: 'sub-1' },
