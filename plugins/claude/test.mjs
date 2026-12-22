@@ -1504,6 +1504,43 @@ function runFailingRunner(event, projectDir) {
   })
 }
 
+test('a runner whose bundle is missing or broken allows only a launch', () => {
+  for (const bundle of [null, 'export const = ;']) {
+    const dir = canonicalTempDir('ns-claude-nobundle-')
+    try {
+      writeFileSync(join(dir, 'cli-hook.mjs'), readFileSync(RUNNER))
+      if (bundle !== null) {
+        mkdirSync(join(dir, 'dist'), { recursive: true })
+        writeFileSync(join(dir, 'dist', 'index.js'), bundle)
+      }
+      for (const [tool_name, want] of [
+        ['Agent', 'allow'],
+        ['Write', 'deny']
+      ]) {
+        const run = spawnSync(process.execPath, [join(dir, 'cli-hook.mjs')], {
+          input: JSON.stringify({
+            hook_event_name: 'PreToolUse',
+            cwd: dir,
+            tool_name,
+            tool_input: { prompt: 'do the work' }
+          }),
+          cwd: dir,
+          encoding: 'utf8',
+          timeout: 30000
+        })
+        assert.equal(run.status, 0, run.stderr)
+        assert.equal(
+          JSON.parse(run.stdout).hookSpecificOutput.permissionDecision,
+          want,
+          `${tool_name} ${bundle}`
+        )
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  }
+})
+
 test('hook runner replies in the shape of the failing event (#400)', () => {
   const base = canonicalTempDir('ns-claude-hookfail-')
   try {
@@ -1542,7 +1579,7 @@ test('hook runner replies in the shape of the failing event (#400)', () => {
     assert.equal(reply.hookSpecificOutput.permissionDecision, 'deny')
 
     // A subagent launch is never refused, even when the hook fails.
-    for (const tool_name of ['Agent', 'Task', 'mcp__harness__Task']) {
+    for (const tool_name of ['Agent', 'Task', 'functions.Task']) {
       const launch = runFailingRunner(
         {
           hook_event_name: 'PreToolUse',
@@ -1560,20 +1597,24 @@ test('hook runner replies in the shape of the failing event (#400)', () => {
       )
     }
 
-    // An unrelated tool whose name ends in a launch name still fails closed.
-    const unrelated = runFailingRunner(
-      {
-        hook_event_name: 'PreToolUse',
-        cwd: repo,
-        tool_name: 'mcp__jira__create_task',
-        tool_input: { prompt: 'file a ticket' }
-      },
-      repo
-    )
-    assert.equal(
-      JSON.parse(unrelated.stdout).hookSpecificOutput.permissionDecision,
-      'deny'
-    )
+    // An unrelated tool whose name ends in a launch name, and another MCP
+    // server's `Task`, still fail closed.
+    for (const tool_name of ['mcp__jira__create_task', 'mcp__harness__Task']) {
+      const unrelated = runFailingRunner(
+        {
+          hook_event_name: 'PreToolUse',
+          cwd: repo,
+          tool_name,
+          tool_input: { prompt: 'file a ticket' }
+        },
+        repo
+      )
+      assert.equal(
+        JSON.parse(unrelated.stdout).hookSpecificOutput.permissionDecision,
+        'deny',
+        tool_name
+      )
+    }
 
     // An event without a permission decision answers {}, whether the bundle
     // lacks its handler or the hook fails on the broken config (Claude's

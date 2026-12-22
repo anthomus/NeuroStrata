@@ -11,7 +11,7 @@ import {
   fetchContextPlan,
   guardSubagentPromptInjection,
   initialize,
-  isSubagentTool,
+  launchToolName,
   loadDaemonToken,
   markWorkingSetTouches,
   parseGuardValidate,
@@ -303,7 +303,7 @@ function createHermesShim() {
 
   async function injectSubagent(input: any): Promise<void> {
     const name = toolName(input)
-    if (!isSubagentTool(name)) return
+    if (launchToolName(name) === null) return
     const targets: Record<string, unknown>[] = []
     for (const key of ['input', 'args']) {
       const target = asRecord(input?.[key])
@@ -644,7 +644,7 @@ function createHermesShim() {
       session_id: hostSession,
       tool_use_id: event.tool_use_id
     })
-    if (isSubagentTool(name)) {
+    if (launchToolName(name) !== null) {
       await injectSubagent({
         tool: name,
         input: toolInput,
@@ -692,7 +692,7 @@ function createHermesShim() {
       hookSpecificOutput: {
         hookEventName: 'PreToolUse',
         permissionDecision: 'allow',
-        ...(scoped || stamped || isSubagentTool(name)
+        ...(scoped || stamped || launchToolName(name) !== null
           ? { updatedInput: toolInput }
           : {})
       }

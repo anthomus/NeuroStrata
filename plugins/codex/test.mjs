@@ -734,6 +734,32 @@ test('a Codex subagent gets a changed rule and the main agent still gets it', ()
   }
 })
 
+test('a Codex subagent start gets the task header as context', () => {
+  const root = canonicalTempDir('ns-codex-subagent-start-')
+  try {
+    writeCodexWorkingSetParent(root)
+    const { hookSpecificOutput: out, ...rest } = runCodexReply(
+      {
+        hook_event_name: 'SubagentStart',
+        session_id: 'ses-codex-gc',
+        agent_id: 'child-1',
+        agent_type: 'default'
+      },
+      root
+    ).reply
+    assert.deepEqual(rest, {})
+    assert.equal(out.hookEventName, 'SubagentStart')
+    assert.ok(!('permissionDecision' in out), JSON.stringify(out))
+    assert.ok(
+      out.additionalContext.includes(SUBAGENT_CONTEXT_MARKER),
+      out.additionalContext
+    )
+  } finally {
+    resetModuleState()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
 test('working-set GC SessionStart UserPromptSubmit and Stop emit native shapes', () => {
   const root = canonicalTempDir('ns-codex-ws-context-')
   try {
@@ -1047,6 +1073,28 @@ test('hook runner replies in the shape of the failing event (#400)', async () =>
     const reply = JSON.parse(pre.stdout)
     assert.equal(reply.hookSpecificOutput.hookEventName, 'PreToolUse')
     assert.equal(reply.hookSpecificOutput.permissionDecision, 'deny')
+    // A subagent launch is never refused, even when the hook fails; another
+    // MCP server's tool of the same name is no launch.
+    for (const [tool_name, want] of [
+      ['spawn_agent', 'allow'],
+      ['Task', 'allow'],
+      ['functions.spawn_agent', 'allow'],
+      ['mcp__harness__Task', 'deny'],
+      ['mcp__jira__create_task', 'deny']
+    ]) {
+      const out = run({
+        hook_event_name: 'PreToolUse',
+        cwd: base,
+        tool_name,
+        tool_input: { prompt: 'do the work' }
+      })
+      assert.equal(out.status, 0, tool_name)
+      assert.equal(
+        JSON.parse(out.stdout).hookSpecificOutput.permissionDecision,
+        want,
+        tool_name
+      )
+    }
     // An event without a permission decision answers {}, whether the bundle
     // lacks its handler or the hook failed; Codex rejects a decision on
     // SessionStart and PreCompact.

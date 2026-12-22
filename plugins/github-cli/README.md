@@ -8,7 +8,7 @@ Provides the same capabilities as the Hermes plugin adapted for the GitHub Copil
 
 - Enforce Zero-Action Start guards before `read`/`view`/`write`/`edit`/`bash`/`shell`/`gh_exec`/`subagent`/`Task`/`agent` operations
 - Prefetch governing memories when files are touched (file-touch recall)
-- Auto-inject subagent context prompts for `subagent`/`Task`/`agent` operations
+- Give each subagent its session's task context when it starts (`subagentStart` hook)
 - Detect task intents and nudge task creation
 - Register via `ctx?.tool?.hook?.("execute.before", ...)`, `ctx?.hooks?.beforeCommand?.(...)`, `ctx?.hooks?.beforeToolCall?.(...)`, `ctx?.hooks?.onTurnEnd?.(onTurnEnd)`
 
@@ -54,7 +54,7 @@ When `read`/`view`/`write`/`edit`/`create`/`str_replace_editor` touches a file, 
 
 ## Subagent Prompt Auto-Injection
 
-When `subagent`/`Task`/`agent` operations occur, the plugin injects the Graph-First Lookup header (namespace, task ID, graph query rules) into the subagent prompt.
+When a subagent starts, the `subagentStart` hook gives it the Graph-First Lookup header (namespace, task ID, graph query rules) as context. Copilot's built-in general-purpose agent does not fire this hook, so its subagents get no header.
 
 ## CLI Commands
 

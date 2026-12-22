@@ -740,6 +740,37 @@ test('working-set GC sessionStart preToolUse and agentStop preserve native shape
   }
 })
 
+test("a subagent start gets the task header as context in Copilot's shape", () => {
+  const root = canonicalTempDir('ns-github-subagent-start-')
+  try {
+    writeGithubWorkingSetParent(root)
+    const camel = runGithubReply(
+      { sessionId: 'ses-github-gc', agentName: 'reviewer' },
+      'subagentStart',
+      root
+    ).reply
+    assert.deepEqual(Object.keys(camel), ['additionalContext'])
+    assert.ok(
+      camel.additionalContext.includes(SUBAGENT_CONTEXT_MARKER),
+      camel.additionalContext
+    )
+    const pascal = runGithubReply(
+      { session_id: 'ses-github-gc', agent_type: 'reviewer' },
+      'SubagentStart',
+      root
+    ).reply
+    assert.equal(pascal.hookSpecificOutput.hookEventName, 'SubagentStart')
+    assert.ok(
+      pascal.hookSpecificOutput.additionalContext.includes(
+        SUBAGENT_CONTEXT_MARKER
+      )
+    )
+  } finally {
+    resetModuleState()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
 test('a subagent PostToolUse gets a changed rule and never marks the frame sent (F0588)', () => {
   const root = canonicalTempDir('ns-github-gr-sub-')
   try {
@@ -963,6 +994,27 @@ test('hook runner replies in the shape of the failing event (#400)', async () =>
     const reply = JSON.parse(pre.stdout)
     assert.equal(reply.hookSpecificOutput.hookEventName, 'PreToolUse')
     assert.equal(reply.hookSpecificOutput.permissionDecision, 'deny')
+    // A subagent launch is never refused, even when the hook fails; another
+    // MCP server's tool of the same name is no launch.
+    for (const [tool_name, want] of [
+      ['task', 'allow'],
+      ['Task', 'allow'],
+      ['mcp__harness__Task', 'deny'],
+      ['mcp__jira__create_task', 'deny']
+    ]) {
+      const out = run({
+        hook_event_name: 'PreToolUse',
+        cwd: base,
+        tool_name,
+        tool_input: { prompt: 'do the work' }
+      })
+      assert.equal(out.status, 0, tool_name)
+      assert.equal(
+        JSON.parse(out.stdout).hookSpecificOutput.permissionDecision,
+        want,
+        tool_name
+      )
+    }
     // Copilot names its event only in NEUROSTRATA_HOOK_EVENT. An event
     // without a permission decision answers {}, whether the bundle lacks its
     // handler or the hook failed; preToolUse gets Copilot's top-level deny.
@@ -987,6 +1039,21 @@ test('hook runner replies in the shape of the failing event (#400)', async () =>
     const copilotPre = JSON.parse(copilot('preToolUse').stdout)
     assert.equal(copilotPre.permissionDecision, 'deny')
     assert.equal(copilotPre.hookSpecificOutput, undefined)
+    // Copilot's own launch tool is allowed in Copilot's top-level shape.
+    const launch = spawnSync(process.execPath, [runner], {
+      input: JSON.stringify({
+        cwd: base,
+        toolName: 'task',
+        toolArgs: { prompt: 'do the work' }
+      }),
+      cwd: base,
+      env: { ...env, NEUROSTRATA_HOOK_EVENT: 'preToolUse' },
+      encoding: 'utf8',
+      timeout: 30000
+    })
+    const copilotLaunch = JSON.parse(launch.stdout)
+    assert.equal(copilotLaunch.permissionDecision, 'allow')
+    assert.equal(copilotLaunch.hookSpecificOutput, undefined)
   } finally {
     rmSync(base, { recursive: true, force: true })
   }

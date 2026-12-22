@@ -4,18 +4,38 @@ import { execFileSync } from 'node:child_process'
 import { readFileSync, realpathSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import plugin, {
+// The bundle loads inside a guard: a missing or broken bundle still gets
+// a reply in the event's shape, and a subagent launch is still allowed.
+let mod = {}
+let bundleError = null
+try {
+  mod = await import('./dist/index.js')
+} catch (err) {
+  bundleError = err
+}
+const plugin = mod.default
+const {
   initialize,
   isSubagentEvent,
   readHarnessConfig,
   resolveHookProjectDir,
   usableNamespace
-} from './dist/index.js'
+} = mod
+// A launch's bare names, for a runner whose bundle did not load (core's
+// SUBAGENT_TOOLS; a test keeps the two equal).
+const BARE_LAUNCH_TOOLS = [
+  'subagent',
+  'Agent',
+  'Task',
+  'task',
+  'dispatch_agent',
+  'spawn_agent',
+  'agent',
+  'delegate_task'
+]
 
 const HARNESS = 'codex'
 const RUNNER_DIR = dirname(fileURLToPath(import.meta.url))
-// The bundle's optional handlers, checked before an event goes to the plugin.
-import * as mod from './dist/index.js'
 
 // Events whose reply carries no permission decision (the session events and
 // PostToolUse), by the lowercase name every harness spelling folds to.
@@ -312,6 +332,7 @@ async function main() {
   failedToolName = [event.tool_name, event.toolName].find(
     (name) => typeof name === 'string' && name
   )
+  if (bundleError) throw bundleError
   const noDecisionEvent = failedEventName
     ? NO_DECISION_EVENTS[failedEventName.toLowerCase()]
     : undefined
@@ -361,7 +382,9 @@ async function main() {
     typeof mod.lifecycleHookStep === 'function'
       ? await mod.lifecycleHookStep(name, event, lifecycleEnv).catch(() => '')
       : ''
-  if (name === 'PreToolUse') {
+  // A subagent's start gets the task header as context (the launch brief is
+  // encrypted); the plugin's reply is already in Codex's shape.
+  if (name === 'PreToolUse' || name === 'SubagentStart') {
     out = await handler(event)
   } else if (name === 'SessionStart' || name === 'UserPromptSubmit') {
     out = await contextReply(workingSetScope(projectDir, event), name)
@@ -419,8 +442,8 @@ main().catch(async (err) => {
   if (
     typeof failedToolName === 'string' &&
     (typeof mod.launchToolName === 'function'
-      ? mod.launchToolName(failedToolName, [HARNESS]) !== null
-      : mod.isSubagentTool?.(failedToolName))
+      ? mod.launchToolName(failedToolName) !== null
+      : BARE_LAUNCH_TOOLS.includes(failedToolName))
   ) {
     await writeStdout(
       JSON.stringify(

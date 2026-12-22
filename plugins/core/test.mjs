@@ -245,7 +245,8 @@ import {
   markWorkingSetTouches,
   wsSyncBridges,
   wsRecallMemoryIds,
-  canonicalToolName
+  canonicalToolName,
+  SUBAGENT_TOOLS
 } from './dist/index.js'
 
 // ──────────────────────────────────────────────────────────────────────
@@ -2948,9 +2949,93 @@ describe("a subagent launch gets only the launching session's own task", () => {
 
   it('a namespaced launch gets its task through a healthy hook', async () => {
     const { prompt } = await launch(listing([row('task-mine', 'mine')]), {
-      event: { session_id: 'mine', tool_name: 'mcp__harness__Task' }
+      event: { session_id: 'mine', tool_name: 'functions.Task' }
     })
     assert.ok(prompt.includes('### Block of task-mine'), prompt)
+    const viaOpenCode = await launch(listing([row('task-mine', 'mine')]), {
+      event: { sessionID: 'mine', tool: 'functions.task' },
+      viaOpenCode: true,
+      session: { get: async ({ sessionID }) => ({ id: sessionID }) }
+    })
+    assert.ok(
+      viaOpenCode.prompt.includes('### Block of task-mine'),
+      viaOpenCode.prompt
+    )
+  })
+
+  it("another MCP server's task tool is no launch and gets no task", async () => {
+    const { server, url, counters } = await createMockDaemonServer({
+      returnTask: listing([row('task-mine', 'mine')])
+    })
+    try {
+      await initialize({
+        config: {
+          namespace: 'ns',
+          endpoint: url,
+          bearerToken: 'tok',
+          requestTimeoutMs: 2000,
+          subagentLookupTimeoutMs: 2000
+        }
+      })
+      for (const tool_name of ['mcp__external__task', 'mcp__external__Agent']) {
+        const input = { prompt: 'file a ticket' }
+        await handleHookEvent({
+          hook_event_name: 'PreToolUse',
+          session_id: 'mine',
+          tool_name,
+          tool_input: input
+        })
+        assert.equal(input.prompt, 'file a ticket', tool_name)
+      }
+      assert.equal(counters.taskListArgs.length, 0)
+    } finally {
+      server.closeAllConnections?.()
+      server.close()
+      resetModuleState()
+    }
+  })
+
+  it("a subagent start gets its session's task as context", async () => {
+    for (const [event, want] of [
+      [
+        { session_id: 'mine', agent_id: 'child-1', agent_type: 'default' },
+        true
+      ],
+      [{ agent_id: 'child-1' }, false]
+    ]) {
+      const { server, url } = await createMockDaemonServer({
+        returnTask: listing([row('task-mine', 'mine')])
+      })
+      try {
+        await initialize({
+          config: {
+            namespace: 'ns',
+            endpoint: url,
+            bearerToken: 'tok',
+            requestTimeoutMs: 2000,
+            subagentLookupTimeoutMs: 2000
+          }
+        })
+        const reply = await handleHookEvent({
+          hook_event_name: 'SubagentStart',
+          ...event
+        })
+        const out = reply.hookSpecificOutput
+        assert.equal(out.hookEventName, 'SubagentStart')
+        assert.ok(!('permissionDecision' in out), JSON.stringify(out))
+        const text = out.additionalContext
+        assert.ok(text.startsWith(HEADER), text)
+        assert.equal(
+          text.includes('### Block of task-mine'),
+          want,
+          JSON.stringify(event)
+        )
+      } finally {
+        server.closeAllConnections?.()
+        server.close()
+        resetModuleState()
+      }
+    }
   })
 
   it("an ancestor's malformed reply is a failed lookup", async () => {
@@ -2974,11 +3059,28 @@ describe("a subagent launch gets only the launching session's own task", () => {
     }
   })
 
+  it("every runner's fallback launch names are core's SUBAGENT_TOOLS", () => {
+    const repo = fileURLToPath(new URL('../../', import.meta.url))
+    const files = [
+      ...['claude', 'codex', 'github-cli', 'opencode'].map((h) =>
+        join(repo, 'plugins', h, 'cli-hook.mjs')
+      ),
+      join(repo, 'src', 'task', 'harness_plugins.rs')
+    ]
+    for (const file of files) {
+      const text = readFileSync(file, 'utf8')
+      const list = /const BARE_LAUNCH_TOOLS = \[([^\]]*)\]/.exec(text)
+      assert.ok(list, file)
+      const names = [...list[1].matchAll(/['"]([^'"]+)['"]/g)].map((m) => m[1])
+      assert.deepEqual(names, [...SUBAGENT_TOOLS], file)
+    }
+  })
+
   it('launchToolName strips only a namespace', () => {
     for (const [name, want] of [
       ['Task', 'Task'],
       ['functions.Task', 'Task'],
-      ['mcp__harness__Task', 'Task'],
+      ['mcp__harness__Task', null],
       ['openclaw_Task', 'Task'],
       ['mcp__jira__create_task', null],
       ['mcp__jira__create__task', null],

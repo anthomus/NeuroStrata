@@ -317,15 +317,10 @@ async function runSubagentHook({
 }
 
 describe('subagent launch recognizes harness-prefixed tool names', () => {
-  // Evidence: the only prefixed spelling in-tree is `mcp__<server>__<tool>`
-  // (Claude Code, see canonicalToolName); `functions.<name>` is the OpenAI
-  // function namespace and `<harness>_<name>` the runner prefix. Nothing else
-  // normalizes, so a tool such as `my_task` stays a plain tool.
-  for (const toolName of [
-    'functions.Task',
-    'openclaw_Task',
-    'mcp__harness__Task'
-  ]) {
+  // `functions.<name>` is the OpenAI function namespace and `openclaw_<name>`
+  // OpenClaw's own prefix. An MCP tool (`mcp__<server>__<tool>`) is another
+  // server's, never a launch, and a tool such as `my_task` stays a plain tool.
+  for (const toolName of ['functions.Task', 'openclaw_Task']) {
     it(`${toolName} is a launch, also when task_list errors`, async () => {
       const { out, target } = await runSubagentHook({ toolName })
       assert.strictEqual(out.hookSpecificOutput.permissionDecision, 'allow')

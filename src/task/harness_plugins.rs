@@ -52,7 +52,19 @@ import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import plugin, * as mod from "./dist/index.js";
+// The bundle loads inside a guard: a missing or broken bundle still gets a
+// reply in the event's shape, and a subagent launch is still allowed.
+let mod = {};
+let bundleError = null;
+try {
+  mod = await import("./dist/index.js");
+} catch (err) {
+  bundleError = err;
+}
+const plugin = mod.default;
+// A launch's bare names, for a runner whose bundle did not load (core's
+// SUBAGENT_TOOLS; a test keeps the two equal).
+const BARE_LAUNCH_TOOLS = ["subagent", "Agent", "Task", "task", "dispatch_agent", "spawn_agent", "agent", "delegate_task"];
 
 // The installer writes this runner to <root>/.NeuroStrata/plugins/<harness>/;
 // the harness config of <root> is read first.
@@ -165,8 +177,8 @@ let failedToolName;
 // failed hook never refuses a launch.
 function isLaunch(name) {
   if (typeof name !== "string" || !name) return false;
-  if (typeof mod.launchToolName === "function") return mod.launchToolName(name, ["openclaw", HARNESS]) !== null;
-  return typeof mod.isSubagentTool === "function" && mod.isSubagentTool(name);
+  if (typeof mod.launchToolName === "function") return mod.launchToolName(name, ["openclaw"]) !== null;
+  return BARE_LAUNCH_TOOLS.includes(name);
 }
 
 async function main() {
@@ -198,6 +210,7 @@ async function main() {
     process.env.NEUROSTRATA_HOOK_EVENT
   ].find((name) => typeof name === "string" && name);
   failedToolName = [event.tool_name, event.toolName].find((name) => typeof name === "string" && name);
+  if (bundleError) throw bundleError;
   const noDecisionEvent = failedEventName ? NO_DECISION_EVENTS[failedEventName.toLowerCase()] : undefined;
   const handled = {
     SessionStart: HARNESS === "claude" || typeof mod.handleSessionStartEvent === "function" || hasWorkingSet,
@@ -1159,9 +1172,11 @@ fn config_toml_wires_runner(
 /// leaves the file alone with a warning (#368 F6).
 /// SessionStart injects the session file; UserPromptSubmit and PostToolUse
 /// carry the working-set prompt/result projection; SessionEnd and PreCompact
-/// write the handoff note.
-const CODEX_HOOK_EVENTS: [(&str, Option<&str>); 8] = [
+/// write the handoff note. SubagentStart gives a subagent its task as
+/// context: Codex encrypts the launch brief, so PreToolUse cannot add it there.
+const CODEX_HOOK_EVENTS: [(&str, Option<&str>); 9] = [
     ("SessionStart", None),
+    ("SubagentStart", None),
     ("PreToolUse", Some(CODEX_PRE_TOOL_USE_MATCHER)),
     ("PreToolUse", Some(SESSION_SCOPE_MATCHER)),
     ("UserPromptSubmit", None),
@@ -1457,10 +1472,13 @@ const COPILOT_HOOKS_REL: &str = ".github/hooks/neurostrata.json";
 /// sessionEnd and preCompact let it write the handoff note. postToolUse lets
 /// it deliver the session-start text a slow start missed and left-out rules:
 /// its `additionalContext` is appended to the tool result, while a preToolUse
-/// reply carries no text on an allowed call. preToolUse and postToolUse are
-/// wired only for a bundle that handles them ([`copilot_hook_events`]).
-const COPILOT_HOOK_EVENTS: [&str; 5] = [
+/// reply carries no text on an allowed call. subagentStart gives a subagent
+/// its task as context (Copilot's general-purpose agent does not fire it).
+/// preToolUse and postToolUse are wired only for a bundle that handles them
+/// ([`copilot_hook_events`]).
+const COPILOT_HOOK_EVENTS: [&str; 6] = [
     "sessionStart",
+    "subagentStart",
     "preToolUse",
     "postToolUse",
     "sessionEnd",
@@ -6628,7 +6646,7 @@ export const isSubagentTool = (name) => LAUNCHES.includes(name);
 // What core's launchToolName answers, for the names these cases use.
 export const launchToolName = (name, prefixes = []) =>
   isSubagentTool(name) ? name
-  : name === "functions.Task" || name === "mcp__harness__Task" ? "Task"
+  : name === "functions.Task" ? "Task"
   : prefixes.some((p) => name === `${p}_Task`) ? "Task"
   : null;
 export async function handleHookEvent() {
@@ -6639,6 +6657,13 @@ export default {};
 "#,
         )
         .unwrap();
+        // NO_BUNDLE removes the bundle; BROKEN_BUNDLE makes it fail to load.
+        if flags.contains(&"NO_BUNDLE") {
+            std::fs::remove_file(dir.join("dist/index.js")).unwrap();
+        }
+        if flags.contains(&"BROKEN_BUNDLE") {
+            std::fs::write(dir.join("dist/index.js"), "export const = ;").unwrap();
+        }
         let mut command = std::process::Command::new("node");
         command
             .arg(dir.join("cli-hook.mjs"))
@@ -6819,7 +6844,7 @@ export default {};
             "permissionDecisionReason": "Error: boom"
         }});
         type DenyCase<'a> = (Option<&'a str>, Option<&'a str>, &'a [&'a str], Value);
-        let denies: [DenyCase<'_>; 5] = [
+        let denies: [DenyCase<'_>; 7] = [
             (
                 None,
                 Some("preToolUse"),
@@ -6839,6 +6864,20 @@ export default {};
                 &["THROW", "MCP_TASK_TOOL"],
                 deny.clone(),
             ),
+            // Another MCP server's `Task`, and a name with the harness as a
+            // prefix, are no launches.
+            (
+                Some("PreToolUse"),
+                None,
+                &["THROW", "MCP_LAUNCH"],
+                deny.clone(),
+            ),
+            (
+                Some("PreToolUse"),
+                None,
+                &["THROW", "HARNESS_LAUNCH"],
+                deny.clone(),
+            ),
             (None, None, &["THROW"], deny),
         ];
         for (named, copilot, flags, expected) in denies {
@@ -6851,26 +6890,25 @@ export default {};
                 "{named:?} {copilot:?} {flags:?}"
             );
         }
+        // A bundle that is missing or does not load is a failed hook: a
+        // launch is allowed and any other tool denied.
+        for flags in [&["NO_BUNDLE"][..], &["BROKEN_BUNDLE"]] {
+            for (launch, decision) in [(true, "allow"), (false, "deny")] {
+                let flags = [flags, if launch { &["LAUNCH"][..] } else { &[] }].concat();
+                let Some((reply, status)) = run_installed_runner(Some("PreToolUse"), None, &flags)
+                else {
+                    return;
+                };
+                assert_eq!(status, 0, "{flags:?}");
+                assert_eq!(
+                    reply["hookSpecificOutput"]["permissionDecision"],
+                    json!(decision),
+                    "{flags:?} {reply}"
+                );
+            }
+        }
         // A subagent launch is never refused, even when the hook fails.
-        let allows: [DenyCase<'_>; 6] = [
-            (
-                Some("PreToolUse"),
-                None,
-                &["THROW", "HARNESS_LAUNCH"],
-                json!({ "hookSpecificOutput": {
-                    "hookEventName": "PreToolUse",
-                    "permissionDecision": "allow"
-                }}),
-            ),
-            (
-                Some("PreToolUse"),
-                None,
-                &["THROW", "MCP_LAUNCH"],
-                json!({ "hookSpecificOutput": {
-                    "hookEventName": "PreToolUse",
-                    "permissionDecision": "allow"
-                }}),
-            ),
+        let allows: [DenyCase<'_>; 4] = [
             (
                 Some("PreToolUse"),
                 None,

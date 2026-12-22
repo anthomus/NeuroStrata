@@ -794,6 +794,67 @@ test('every core subagent tool name is a launch', async () => {
   }
 })
 
+test('a namespaced launch is a launch on both routes; an MCP tool is not', async () => {
+  for (const [name, launch] of [
+    ['functions.delegate_task', true],
+    ['functions.Task', true],
+    ['mcp__harness__Task', false]
+  ]) {
+    const { server, url } = await createMockDaemonServer()
+    const mod = await import('./dist/index.js')
+    try {
+      mod.resetState()
+      const hooks = {}
+      await mod.default.setup({
+        config: {
+          namespace: 'hermes-names',
+          endpoint: url,
+          bearerToken: 'tok',
+          requestTimeoutMs: 500,
+          strictMode: false
+        },
+        hooks: {
+          beforeToolCall: (fn) => {
+            hooks.beforeToolCall = fn
+          }
+        },
+        logger: { info() {}, warn() {}, error() {} }
+      })
+      const before = { prompt: 'do the work' }
+      await hooks.beforeToolCall({ tool: name, input: before })
+      assert.equal(
+        before.prompt.includes(SUBAGENT_CONTEXT_MARKER),
+        launch,
+        name
+      )
+      const viaHook = { prompt: 'do the work' }
+      const out = await mod.default.handleHookEvent({
+        hook_event_name: 'PreToolUse',
+        session_id: 'ses-h1',
+        tool_name: name,
+        tool_input: viaHook
+      })
+      assert.equal(
+        viaHook.prompt.includes(SUBAGENT_CONTEXT_MARKER),
+        launch,
+        name
+      )
+      if (launch) {
+        assert.equal(out.hookSpecificOutput.permissionDecision, 'allow')
+        assert.ok(
+          out.hookSpecificOutput.updatedInput.prompt.includes(
+            SUBAGENT_CONTEXT_MARKER
+          ),
+          name
+        )
+      }
+    } finally {
+      mod.resetState()
+      server.close()
+    }
+  }
+})
+
 test('spawn_agent allows with the daemon block', async () => {
   const { server, url } = await createMockDaemonServer(0, {
     taskListMode: 'ok'

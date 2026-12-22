@@ -3,18 +3,38 @@ import { createHash } from 'node:crypto'
 import { readFileSync, realpathSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import plugin, {
+// The bundle loads inside a guard: a missing or broken bundle still gets
+// a reply in the event's shape, and a subagent launch is still allowed.
+let mod = {}
+let bundleError = null
+try {
+  mod = await import('./dist/index.js')
+} catch (err) {
+  bundleError = err
+}
+const plugin = mod.default
+const {
   initialize,
   isSubagentEvent,
   readHarnessConfig,
   resolveHookProjectDir,
   usableNamespace
-} from './dist/index.js'
+} = mod
+// A launch's bare names, for a runner whose bundle did not load (core's
+// SUBAGENT_TOOLS; a test keeps the two equal).
+const BARE_LAUNCH_TOOLS = [
+  'subagent',
+  'Agent',
+  'Task',
+  'task',
+  'dispatch_agent',
+  'spawn_agent',
+  'agent',
+  'delegate_task'
+]
 
 const HARNESS = 'github-cli'
 const RUNNER_DIR = dirname(fileURLToPath(import.meta.url))
-// The bundle's optional handlers, checked before an event goes to the plugin.
-import * as mod from './dist/index.js'
 
 // Events whose reply carries no permission decision (the session events and
 // PostToolUse), by the lowercase name every harness spelling folds to.
@@ -151,6 +171,23 @@ function stopEventId(event) {
       event?.event_id ??
       event?.id
   )
+}
+
+// A subagent's start: the plugin's header for the subagent, as context. The
+// PascalCase spelling reads hookSpecificOutput; the camelCase event reads a
+// top-level additionalContext.
+async function subagentStartReply(handler, event, pascal) {
+  const reply = await handler({ ...event, hook_event_name: 'SubagentStart' })
+  const text = asString(reply?.hookSpecificOutput?.additionalContext)
+  if (!text) return {}
+  return pascal
+    ? {
+        hookSpecificOutput: {
+          hookEventName: 'SubagentStart',
+          additionalContext: text
+        }
+      }
+    : { additionalContext: text }
 }
 
 function noOpReply(name) {
@@ -354,6 +391,7 @@ async function main() {
   failedToolName = [event.tool_name, event.toolName].find(
     (name) => typeof name === 'string' && name
   )
+  if (bundleError) throw bundleError
   const noDecisionEvent = failedEventName
     ? NO_DECISION_EVENTS[failedEventName.toLowerCase()]
     : undefined
@@ -399,6 +437,8 @@ async function main() {
       : ''
   if (name === 'preToolUse' || name === 'PreToolUse') {
     out = await preToolUseReply(handler, event, name === 'PreToolUse')
+  } else if (name.toLowerCase() === 'subagentstart') {
+    out = await subagentStartReply(handler, event, name === 'SubagentStart')
   } else if (name === 'sessionStart') {
     out = await sessionStartReply(projectDir, event)
   } else if (name === 'postToolUse') {
@@ -458,8 +498,8 @@ main().catch(async (err) => {
   if (
     typeof failedToolName === 'string' &&
     (typeof mod.launchToolName === 'function'
-      ? mod.launchToolName(failedToolName, [HARNESS]) !== null
-      : mod.isSubagentTool?.(failedToolName))
+      ? mod.launchToolName(failedToolName) !== null
+      : BARE_LAUNCH_TOOLS.includes(failedToolName))
   ) {
     await writeStdout(
       JSON.stringify(
