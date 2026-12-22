@@ -161,7 +161,8 @@ let failedEventName;
 // The tool of the failed event: a subagent launch is never refused.
 let failedToolName;
 // A launch by its bare name or a namespaced spelling, by the bundle's own
-// rule (core's launchToolName), so the runner and the shims agree.
+// rule (core's launchToolName, as the OpenClaw shim reads names), so a
+// failed hook never refuses a launch.
 function isLaunch(name) {
   if (typeof name !== "string" || !name) return false;
   if (typeof mod.launchToolName === "function") return mod.launchToolName(name, ["openclaw", HARNESS]) !== null;
@@ -6625,9 +6626,10 @@ export const resolveHookProjectDir = on("THROW_EARLY")
 const LAUNCHES = ["subagent", "Agent", "Task", "task", "dispatch_agent", "spawn_agent", "agent", "delegate_task"];
 export const isSubagentTool = (name) => LAUNCHES.includes(name);
 // What core's launchToolName answers, for the names these cases use.
-export const launchToolName = (name) =>
+export const launchToolName = (name, prefixes = []) =>
   isSubagentTool(name) ? name
   : name === "functions.Task" || name === "mcp__harness__Task" ? "Task"
+  : prefixes.some((p) => name === `${p}_Task`) ? "Task"
   : null;
 export async function handleHookEvent() {
   if (on("THROW")) throw new Error("boom");
@@ -6686,6 +6688,9 @@ export default {};
         }
         if flags.contains(&"MCP_LAUNCH") {
             input["tool_name"] = json!("mcp__harness__Task");
+        }
+        if flags.contains(&"HARNESS_LAUNCH") {
+            input["tool_name"] = json!("github-cli_Task");
         }
         child
             .stdin
@@ -6847,7 +6852,16 @@ export default {};
             );
         }
         // A subagent launch is never refused, even when the hook fails.
-        let allows: [DenyCase<'_>; 5] = [
+        let allows: [DenyCase<'_>; 6] = [
+            (
+                Some("PreToolUse"),
+                None,
+                &["THROW", "HARNESS_LAUNCH"],
+                json!({ "hookSpecificOutput": {
+                    "hookEventName": "PreToolUse",
+                    "permissionDecision": "allow"
+                }}),
+            ),
             (
                 Some("PreToolUse"),
                 None,

@@ -2020,8 +2020,17 @@ export async function resolveSessionParent(sessionId, folder) {
         boundSessionParentCache(unresolvedSessionLookups);
         return;
     }
-    const parent = asString(asRecord(info).parentID);
-    if (!parent || parent === sessionId) {
+    const rawParent = asRecord(info).parentID;
+    const parent = asString(rawParent);
+    // A parent field that is set but not another session's id (itself, or not
+    // a string) is a failed lookup, never a root; an absent or empty one is.
+    if ((rawParent != null && typeof rawParent !== 'string') ||
+        rawParent === sessionId) {
+        unresolvedSessionLookups.add(sessionId);
+        boundSessionParentCache(unresolvedSessionLookups);
+        return;
+    }
+    if (!parent) {
         resolvedSessionRoots.add(sessionId);
         boundSessionParentCache(resolvedSessionRoots);
         return;
@@ -2042,8 +2051,12 @@ export async function resolveSessionParent(sessionId, folder) {
         }
         if (asString(asRecord(ancestorInfo).id) !== current)
             return;
-        const ancestor = asString(asRecord(ancestorInfo).parentID);
-        if (!ancestor || ancestor === current) {
+        const rawAncestor = asRecord(ancestorInfo).parentID;
+        const ancestor = asString(rawAncestor);
+        if ((rawAncestor != null && typeof rawAncestor !== 'string') ||
+            rawAncestor === current)
+            return;
+        if (!ancestor) {
             resolvedSessionRoots.add(current);
             boundSessionParentCache(resolvedSessionRoots);
             return;

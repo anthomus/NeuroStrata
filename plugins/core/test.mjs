@@ -2649,7 +2649,13 @@ describe("a subagent launch gets only the launching session's own task", () => {
   })
 
   it('a host reply that is not the session asked for is a failed lookup', async () => {
-    for (const reply of [null, {}, { id: 'someone-else' }]) {
+    for (const reply of [
+      null,
+      {},
+      { id: 'someone-else' },
+      { id: 'sub-1', parentID: 'sub-1' },
+      { id: 'sub-1', parentID: 42 }
+    ]) {
       const { prompt } = await launch(listing([row('task-x', 'sub-1')]), {
         event: { sessionID: 'sub-1' },
         viaOpenCode: true,

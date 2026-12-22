@@ -1542,7 +1542,7 @@ test('hook runner replies in the shape of the failing event (#400)', () => {
     assert.equal(reply.hookSpecificOutput.permissionDecision, 'deny')
 
     // A subagent launch is never refused, even when the hook fails.
-    for (const tool_name of ['Agent', 'Task']) {
+    for (const tool_name of ['Agent', 'Task', 'mcp__harness__Task']) {
       const launch = runFailingRunner(
         {
           hook_event_name: 'PreToolUse',
@@ -1559,6 +1559,21 @@ test('hook runner replies in the shape of the failing event (#400)', () => {
         tool_name
       )
     }
+
+    // An unrelated tool whose name ends in a launch name still fails closed.
+    const unrelated = runFailingRunner(
+      {
+        hook_event_name: 'PreToolUse',
+        cwd: repo,
+        tool_name: 'mcp__jira__create_task',
+        tool_input: { prompt: 'file a ticket' }
+      },
+      repo
+    )
+    assert.equal(
+      JSON.parse(unrelated.stdout).hookSpecificOutput.permissionDecision,
+      'deny'
+    )
 
     // An event without a permission decision answers {}, whether the bundle
     // lacks its handler or the hook fails on the broken config (Claude's
