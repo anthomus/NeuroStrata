@@ -204,6 +204,37 @@ describe('a subagent launch is never stopped', () => {
     }
   })
 
+  it('an unrelated MCP tool ending in _task gets no task context', async () => {
+    const { server, url } = await startSubagentDaemon({ taskListMode: 'ok' })
+    const mod = await import('./dist/index.js')
+    mod.resetState()
+    try {
+      await mod.default.setup({
+        config: {
+          namespace: 'oc-sub',
+          endpoint: url,
+          bearerToken: 'tok',
+          strictMode: false,
+          requestTimeoutMs: 500
+        },
+        hooks: { beforeFileOp: () => {}, onTurnEnd: () => {} },
+        conversation: { injectSystemMessage: () => {} },
+        logger: { info() {}, warn() {}, error() {} }
+      })
+      const target = { prompt: 'file a ticket' }
+      await mod.default.handleHookEvent({
+        hook_event_name: 'PreToolUse',
+        session_id: 'ses-oc1',
+        tool_name: 'mcp__jira__create_task',
+        tool_input: target
+      })
+      assert.equal(target.prompt, 'file a ticket')
+    } finally {
+      mod.resetState()
+      server.close()
+    }
+  })
+
   it("a launch from another session does not get this process's claimed task", async () => {
     const { server, url } = await startSubagentDaemon({ taskListMode: 'ok' })
     const mod = await import('./dist/index.js')

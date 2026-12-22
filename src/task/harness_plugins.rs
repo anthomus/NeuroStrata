@@ -160,18 +160,12 @@ const hasWorkingSet = typeof mod.WORKING_SET_FRAME_OPEN === "string";
 let failedEventName;
 // The tool of the failed event: a subagent launch is never refused.
 let failedToolName;
-// A launch by its bare name or a prefixed spelling (`functions.Task`,
-// `openclaw_Task`, `mcp__harness__Task`), as the OpenClaw shim reads it.
-// Only the namespace is stripped; the rest must be a launch name whole, so
-// `mcp__jira__create_task` is not one.
+// A launch by its bare name or a namespaced spelling, by the bundle's own
+// rule (core's launchToolName), so the runner and the shims agree.
 function isLaunch(name) {
-  if (typeof mod.isSubagentTool !== "function" || typeof name !== "string" || !name) return false;
-  const bare = name.startsWith("mcp__")
-    ? name.slice(name.lastIndexOf("__") + 2)
-    : name.startsWith("functions.")
-      ? name.slice("functions.".length)
-      : [`openclaw_`, `${HARNESS}_`].reduce((n, p) => (n.startsWith(p) ? n.slice(p.length) : n), name);
-  return mod.isSubagentTool(name) || mod.isSubagentTool(bare);
+  if (typeof name !== "string" || !name) return false;
+  if (typeof mod.launchToolName === "function") return mod.launchToolName(name, ["openclaw", HARNESS]) !== null;
+  return typeof mod.isSubagentTool === "function" && mod.isSubagentTool(name);
 }
 
 async function main() {
@@ -6628,7 +6622,13 @@ export const lifecycleHookStep = on("LIFECYCLE")
 export const resolveHookProjectDir = on("THROW_EARLY")
   ? () => { throw new Error("early"); }
   : undefined;
-export const isSubagentTool = (name) => ["Agent", "Task"].includes(name);
+const LAUNCHES = ["subagent", "Agent", "Task", "task", "dispatch_agent", "spawn_agent", "agent", "delegate_task"];
+export const isSubagentTool = (name) => LAUNCHES.includes(name);
+// What core's launchToolName answers, for the names these cases use.
+export const launchToolName = (name) =>
+  isSubagentTool(name) ? name
+  : name === "functions.Task" || name === "mcp__harness__Task" ? "Task"
+  : null;
 export async function handleHookEvent() {
   if (on("THROW")) throw new Error("boom");
   return { ran: "handleHookEvent" };
@@ -6683,6 +6683,9 @@ export default {};
         }
         if flags.contains(&"MCP_TASK_TOOL") {
             input["tool_name"] = json!("mcp__jira__create_task");
+        }
+        if flags.contains(&"MCP_LAUNCH") {
+            input["tool_name"] = json!("mcp__harness__Task");
         }
         child
             .stdin
@@ -6844,7 +6847,16 @@ export default {};
             );
         }
         // A subagent launch is never refused, even when the hook fails.
-        let allows: [DenyCase<'_>; 4] = [
+        let allows: [DenyCase<'_>; 5] = [
+            (
+                Some("PreToolUse"),
+                None,
+                &["THROW", "MCP_LAUNCH"],
+                json!({ "hookSpecificOutput": {
+                    "hookEventName": "PreToolUse",
+                    "permissionDecision": "allow"
+                }}),
+            ),
             (
                 Some("PreToolUse"),
                 None,
