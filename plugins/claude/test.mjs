@@ -1515,6 +1515,8 @@ test('a runner whose bundle is missing or broken allows only a launch', () => {
       }
       for (const [tool_name, want] of [
         ['Agent', 'allow'],
+        ['functions.Task', 'allow'],
+        ['mcp__harness__Task', 'deny'],
         ['Write', 'deny']
       ]) {
         const run = spawnSync(process.execPath, [join(dir, 'cli-hook.mjs')], {

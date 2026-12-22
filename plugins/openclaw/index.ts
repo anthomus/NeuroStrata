@@ -388,10 +388,10 @@ function createOpenClawShim() {
   }
   const OPENCLAW_SHELL_TOOLS = ['terminal', 'bash', 'shell', 'command']
 
-  // Harness-prefixed spellings of a subagent tool: `functions.Task` (OpenAI
-  // function namespace), `mcp__<server>__Task` (MCP) and `openclaw_Task`
-  // (runner prefix). Only these namespaces normalize: a plain tool such as
-  // `my_task` must not be mistaken for a subagent launch.
+  // Host spellings of a subagent tool: `functions.Task` (OpenAI function
+  // namespace) and `openclaw_Task` (OpenClaw's prefix). Only these normalize:
+  // a plain tool such as `my_task`, and an MCP tool such as
+  // `mcp__<server>__Task` (another server's), are no launch.
   function normalizeOpenClawToolName(name: string): string {
     return launchToolName(name, ['openclaw']) ?? name
   }

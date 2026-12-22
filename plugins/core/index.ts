@@ -10238,7 +10238,12 @@ async function taskListUntil(
       ?.callTool('neurostrata_task_list', args, deadline)
       .catch((err) => `ERROR: ${String(err)}`)
     const rows = taskListRows(text ?? '')
-    if (rows) return rows.map(asRecord)
+    if (rows) {
+      // A row that is no task is a broken reply, not a task nobody holds.
+      if (rows.some((row) => !asString(asRecord(row).id)))
+        throw new Error('neurostrata_task_list: a row without a task id')
+      return rows.map(asRecord)
+    }
     if (
       !text?.includes('database is busy') ||
       Date.now() + DAEMON_BUSY_RETRY_MS >= deadline
@@ -11950,8 +11955,16 @@ const executeBeforeHandler = async (input: any): Promise<any> => {
   addSessionWorktree(toolName, args, effectiveProjectRoot(config))
   const hostSessionId =
     asString(input?.sessionID) ?? asString(input?.session_id)
+  // A host that names its subagent: the claim and the launch are that
+  // agent's. OpenCode names none; its child session id stands in for it.
+  // Read only from an event that wraps the arguments: in an event that is
+  // the arguments, an agent_id is the agent's own, not the host's.
+  const hostAgentId =
+    args !== input
+      ? (asString(input?.agent_id) ?? asString(input?.agentId))
+      : undefined
   for (const target of new Set([args, altArgs]))
-    stampHarnessSessionId(toolName, target, hostSessionId)
+    stampHarnessSessionId(toolName, target, hostSessionId, hostAgentId)
 
   // Bug 3: OpenCode V2 Code Mode execution inspection.
   if (isCodeExecTool(toolName)) {
@@ -12057,7 +12070,7 @@ const executeBeforeHandler = async (input: any): Promise<any> => {
       config.namespace,
       null,
       hostSessionId,
-      undefined,
+      hostAgentId,
       { deadline, unknownParent }
     )
   }
