@@ -8271,8 +8271,12 @@ async function taskListUntil(args, deadline) {
             ?.callTool('neurostrata_task_list', args, deadline)
             .catch((err) => `ERROR: ${String(err)}`);
         const rows = taskListRows(text ?? '');
-        if (rows)
+        if (rows) {
+            // A row that is no task is a broken reply, not a task nobody holds.
+            if (rows.some((row) => !asString(asRecord(row).id)))
+                throw new Error('neurostrata_task_list: a row without a task id');
             return rows.map(asRecord);
+        }
         if (!text?.includes('database is busy') ||
             Date.now() + DAEMON_BUSY_RETRY_MS >= deadline)
             throw new Error(!text || text.startsWith('ERROR')
@@ -9717,8 +9721,15 @@ const executeBeforeHandler = async (input) => {
     const altArgs = asRecord(input?.args);
     addSessionWorktree(toolName, args, effectiveProjectRoot(config));
     const hostSessionId = asString(input?.sessionID) ?? asString(input?.session_id);
+    // A host that names its subagent: the claim and the launch are that
+    // agent's. OpenCode names none; its child session id stands in for it.
+    // Read only from an event that wraps the arguments: in an event that is
+    // the arguments, an agent_id is the agent's own, not the host's.
+    const hostAgentId = args !== input
+        ? (asString(input?.agent_id) ?? asString(input?.agentId))
+        : undefined;
     for (const target of new Set([args, altArgs]))
-        stampHarnessSessionId(toolName, target, hostSessionId);
+        stampHarnessSessionId(toolName, target, hostSessionId, hostAgentId);
     // Bug 3: OpenCode V2 Code Mode execution inspection.
     if (isCodeExecTool(toolName)) {
         const code = String(input?.input?.code ?? input?.args?.code ?? input?.code ?? '');
@@ -9799,7 +9810,7 @@ const executeBeforeHandler = async (input) => {
             }
         }
         const unknownParent = !!hostSessionId && !sessionOwnsRootSlot(rootSessionOf(hostSessionId));
-        await guardSubagentPromptInjection(collectSubagentPromptTargets(input), config.namespace, null, hostSessionId, undefined, { deadline, unknownParent });
+        await guardSubagentPromptInjection(collectSubagentPromptTargets(input), config.namespace, null, hostSessionId, hostAgentId, { deadline, unknownParent });
     }
     // Bug 5: file-touch recall, for every file the call touches.
     let recalls = [];
@@ -10986,10 +10997,10 @@ function createOpenClawShim() {
         mkdir: 'mkdir'
     };
     const OPENCLAW_SHELL_TOOLS = ['terminal', 'bash', 'shell', 'command'];
-    // Harness-prefixed spellings of a subagent tool: `functions.Task` (OpenAI
-    // function namespace), `mcp__<server>__Task` (MCP) and `openclaw_Task`
-    // (runner prefix). Only these namespaces normalize: a plain tool such as
-    // `my_task` must not be mistaken for a subagent launch.
+    // Host spellings of a subagent tool: `functions.Task` (OpenAI function
+    // namespace) and `openclaw_Task` (OpenClaw's prefix). Only these normalize:
+    // a plain tool such as `my_task`, and an MCP tool such as
+    // `mcp__<server>__Task` (another server's), are no launch.
     function normalizeOpenClawToolName(name) {
         return launchToolName(name, ['openclaw']) ?? name;
     }

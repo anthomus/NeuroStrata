@@ -453,7 +453,7 @@ main().catch(async (err) => {
     typeof failedToolName === 'string' &&
     (typeof mod.launchToolName === 'function'
       ? mod.launchToolName(failedToolName) !== null
-      : BARE_LAUNCH_TOOLS.includes(failedToolName))
+      : BARE_LAUNCH_TOOLS.includes(failedToolName.replace(/^functions\./, '')))
   ) {
     await writeStdout(
       JSON.stringify(

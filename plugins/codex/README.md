@@ -44,16 +44,16 @@ injectReminder = true
 
 ### Config fields
 
-| Field | Default | Description |
-|-------|---------|-------------|
-| `namespace` | `"NeuroStrata"` | Memory namespace |
-| `endpoint` | `"http://127.0.0.1:34343/mcp"` | MCP daemon endpoint |
-| `bearerToken` | `null` | Bearer token (or use `tokenFile`) |
-| `tokenFile` | `null` | Path to daemon token file |
-| `strictMode` | `true` | Enforce Zero-Action Start guard validation |
-| `requestTimeoutMs` | `5000` | MCP round-trip timeout |
-| `intentDetection.enabled` | `true` | Detect task intent markers |
-| `intentDetection.injectReminder` | `true` | Nudge to create tasks |
+| Field                            | Default                        | Description                                |
+| -------------------------------- | ------------------------------ | ------------------------------------------ |
+| `namespace`                      | `"NeuroStrata"`                | Memory namespace                           |
+| `endpoint`                       | `"http://127.0.0.1:34343/mcp"` | MCP daemon endpoint                        |
+| `bearerToken`                    | `null`                         | Bearer token (or use `tokenFile`)          |
+| `tokenFile`                      | `null`                         | Path to daemon token file                  |
+| `strictMode`                     | `true`                         | Enforce Zero-Action Start guard validation |
+| `requestTimeoutMs`               | `5000`                         | MCP round-trip timeout                     |
+| `intentDetection.enabled`        | `true`                         | Detect task intent markers                 |
+| `intentDetection.injectReminder` | `true`                         | Nudge to create tasks                      |
 
 ## Codex CLI `~/.codex/config.toml` MCP + Plugin Setup
 
@@ -96,11 +96,11 @@ When a subagent starts, the `SubagentStart` hook gives it the NeuroStrata subage
 
 ## CLI Commands
 
-| Command | Description |
-|---------|-------------|
-| `codex init` | Initialize plugin in current project |
-| `codex status` | Show plugin adapter status |
-| `codex reset` | Reset plugin state (test hook) |
+| Command        | Description                          |
+| -------------- | ------------------------------------ |
+| `codex init`   | Initialize plugin in current project |
+| `codex status` | Show plugin adapter status           |
+| `codex reset`  | Reset plugin state (test hook)       |
 
 ## Development
 

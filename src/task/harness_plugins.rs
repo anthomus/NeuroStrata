@@ -178,7 +178,7 @@ let failedToolName;
 function isLaunch(name) {
   if (typeof name !== "string" || !name) return false;
   if (typeof mod.launchToolName === "function") return mod.launchToolName(name, ["openclaw"]) !== null;
-  return BARE_LAUNCH_TOOLS.includes(name);
+  return BARE_LAUNCH_TOOLS.includes(name.replace(/^(functions\.|openclaw_)/, ""));
 }
 
 async function main() {
@@ -6717,6 +6717,9 @@ export default {};
         if flags.contains(&"HARNESS_LAUNCH") {
             input["tool_name"] = json!("github-cli_Task");
         }
+        if flags.contains(&"OPENCLAW_LAUNCH") {
+            input["tool_name"] = json!("openclaw_Task");
+        }
         child
             .stdin
             .take()
@@ -6892,9 +6895,15 @@ export default {};
         }
         // A bundle that is missing or does not load is a failed hook: a
         // launch is allowed and any other tool denied.
-        for flags in [&["NO_BUNDLE"][..], &["BROKEN_BUNDLE"]] {
-            for (launch, decision) in [(true, "allow"), (false, "deny")] {
-                let flags = [flags, if launch { &["LAUNCH"][..] } else { &[] }].concat();
+        for bundle in ["NO_BUNDLE", "BROKEN_BUNDLE"] {
+            for (tool, decision) in [
+                (Some("LAUNCH"), "allow"),
+                (Some("PREFIXED_LAUNCH"), "allow"),
+                (Some("OPENCLAW_LAUNCH"), "allow"),
+                (Some("MCP_LAUNCH"), "deny"),
+                (None, "deny"),
+            ] {
+                let flags: Vec<&str> = std::iter::once(bundle).chain(tool).collect();
                 let Some((reply, status)) = run_installed_runner(Some("PreToolUse"), None, &flags)
                 else {
                     return;

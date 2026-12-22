@@ -342,10 +342,12 @@ describe('subagent launch recognizes harness-prefixed tool names', () => {
     })
   }
 
-  it('a plain my_task tool is not a subagent launch', async () => {
-    const { target } = await runSubagentHook({ toolName: 'my_task' })
-    assert.strictEqual(target.prompt, 'do the work')
-  })
+  for (const toolName of ['my_task', 'mcp__harness__Task']) {
+    it(`${toolName} is not a subagent launch`, async () => {
+      const { target } = await runSubagentHook({ toolName })
+      assert.strictEqual(target.prompt, 'do the work')
+    })
+  }
 })
 
 describe('audit W4: openclaw header namespace sanitization (#316)', () => {

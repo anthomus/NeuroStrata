@@ -3038,6 +3038,57 @@ describe("a subagent launch gets only the launching session's own task", () => {
     }
   })
 
+  it("a subagent start gets the session's task, not another subagent's", async () => {
+    // The start hook does not name the launching agent: a subagent's own
+    // claim is never given to the subagent that starts.
+    const { server, url } = await createMockDaemonServer({
+      returnTask: listing([
+        { ...row('task-sub', 'mine'), agent_id: 'a-1' },
+        row('task-mine', 'mine')
+      ])
+    })
+    try {
+      await initialize({
+        config: {
+          namespace: 'ns',
+          endpoint: url,
+          bearerToken: 'tok',
+          requestTimeoutMs: 2000,
+          subagentLookupTimeoutMs: 2000
+        }
+      })
+      const { hookSpecificOutput: out } = await handleHookEvent({
+        hook_event_name: 'SubagentStart',
+        session_id: 'mine',
+        agent_id: 'b-1'
+      })
+      assert.ok(out.additionalContext.includes('### Block of task-mine'))
+      assert.ok(!out.additionalContext.includes('task-sub'))
+    } finally {
+      server.closeAllConnections?.()
+      server.close()
+      resetModuleState()
+    }
+  })
+
+  it("a host's agent id on execute.before picks that subagent's own task", async () => {
+    const rows = [
+      { ...row('task-sub', 'mine'), agent_id: 'a-1' },
+      row('task-mine', 'mine')
+    ]
+    const { prompt } = await launch(listing(rows), {
+      event: { session_id: 'mine', agent_id: 'a-1' },
+      viaOpenCode: true,
+      session: { get: async ({ sessionID }) => ({ id: sessionID }) }
+    })
+    assert.ok(prompt.includes('### Block of task-sub'), prompt)
+  })
+
+  it('a listing row without a task id is a failed lookup', async () => {
+    const { prompt } = await launch(() => JSON.stringify({ tasks: [null] }))
+    assert.match(prompt, LOST)
+  })
+
   it("an ancestor's malformed reply is a failed lookup", async () => {
     for (const midReply of [
       { id: 'mid', parentID: 'mid' },

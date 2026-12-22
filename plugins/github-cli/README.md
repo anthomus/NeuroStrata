@@ -58,11 +58,11 @@ When a subagent starts, the `subagentStart` hook gives it the Graph-First Lookup
 
 ## CLI Commands
 
-| Command | Description |
-|---------|-------------|
-| `gh neurostrata init` | Initialize plugin |
-| `gh neurostrata status` | Adapter status |
-| `gh neurostrata reset` | Reset state (test) |
+| Command                 | Description        |
+| ----------------------- | ------------------ |
+| `gh neurostrata init`   | Initialize plugin  |
+| `gh neurostrata status` | Adapter status     |
+| `gh neurostrata reset`  | Reset state (test) |
 
 ## License
 
