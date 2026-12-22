@@ -2467,8 +2467,8 @@ mod tests {
         (
             "src/task/mod.rs",
             "\"agent_id\"",
-            9,
-            "three tool schemas declare it; three claim paths read it (claim, update's claim, update's takeover); two update paths check the caller is the session itself before a take-back; the task list names the subagent that holds a task",
+            6,
+            "three tool schemas declare it; the claim and the update each read the caller's agent once; the task list names the subagent that holds a task",
         ),
         // The session takes back a task its own subagent holds.
         (

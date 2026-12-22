@@ -10164,6 +10164,9 @@ pub async fn handle_task_update(
         }
     };
     let mut new_claim = false;
+    // A blank agent id is the session itself, as the claim reads it.
+    let caller_agent = arg_str(&args, "agent_id").filter(|a| !a.trim().is_empty());
+    let mut taken_back = false;
     let history_before = task
         .task_field("history")
         .and_then(Value::as_array)
@@ -10219,7 +10222,7 @@ pub async fn handle_task_update(
             // left to the bare move below, which keeps that attribution.
             // The session's own subagent left a claim on it: the session takes
             // it over, as a claim does.
-            let subagents = arg_str(&args, "agent_id").is_none()
+            let subagents = caller_agent.is_none()
                 && task
                     .payload
                     .metadata
@@ -10259,16 +10262,13 @@ pub async fn handle_task_update(
                             task_obj_mut(&mut task.payload),
                             claim::EndReason::Released,
                             &machine::timestamp(),
-                            Some(claim::Holder::of_caller(
-                                session.clone(),
-                                arg_str(&args, "agent_id"),
-                            )),
+                            Some(claim::Holder::of_caller(session.clone(), caller_agent)),
                             false,
                         );
                     }
                 }
                 let scope = judged_scope(&args, &store, &namespace, "task_update");
-                let holder = claim::Holder::of_caller(session.clone(), arg_str(&args, "agent_id"));
+                let holder = claim::Holder::of_caller(session.clone(), caller_agent);
                 let now = chrono::Utc::now().timestamp();
                 match claim_into(
                     &mut task,
@@ -10313,7 +10313,7 @@ pub async fn handle_task_update(
         // read under the claim lock. The note is then history.
         Some(Status::InProgress)
             if from == Status::InProgress
-                && arg_str(&args, "agent_id").is_none()
+                && caller_agent.is_none()
                 && caller_session_id(arg_str(&args, "session_id")).is_some_and(|session| {
                     task.payload
                         .metadata
@@ -10332,7 +10332,10 @@ pub async fn handle_task_update(
             let now = chrono::Utc::now().timestamp();
             match claim_into(&mut task, holder, scope, None, &ctx, now, None).await {
                 Err(e) | Ok(ClaimOutcome::Refused(e)) => return e,
-                Ok(_) => new_claim = true,
+                Ok(_) => {
+                    new_claim = true;
+                    taken_back = true;
+                }
             }
             for reason in [note.clone(), rename_note.clone()].into_iter().flatten() {
                 let mut hist_ctx = ctx.clone();
@@ -10614,6 +10617,11 @@ pub async fn handle_task_update(
             }
         }
     } else if note.is_some() && task.status() == Status::InProgress {
+        refresh_handoff_after_note(&store, &namespace, &task, &session_roots).await;
+    }
+    // The take-back refreshed the caller's root; the note also reaches the
+    // claim's own worktree, as a note does.
+    if taken_back && note.is_some() {
         refresh_handoff_after_note(&store, &namespace, &task, &session_roots).await;
     }
     drop(_claim_guard);
@@ -43038,6 +43046,44 @@ exit 0
         let back = rows().await;
         assert!(back[1].get("agent_id").is_none(), "{}", back[1]);
         assert_eq!(back[1]["status"], "in_progress", "{}", back[1]);
+        // The history names the subagent, handed over, and the note is kept once.
+        let read = read_task(&store, &ids[1]).await;
+        let past = read["claim"]["history"].as_array().unwrap();
+        let last = past.last().unwrap();
+        assert_eq!(last["holder"]["agent_id"], "sub-3", "{read}");
+        assert_eq!(last["ended"]["reason"], "handed_over", "{read}");
+        let full: Value = serde_json::from_str(
+            &handle_task_get(
+                json!({ "id": ids[1], "namespace": "MyProj", "include_history": true }),
+                store.clone(),
+            )
+            .await,
+        )
+        .unwrap();
+        let notes = full["task"]["history"].as_array().unwrap();
+        assert_eq!(
+            notes.iter().filter(|h| h["note"] == "mine").count(),
+            1,
+            "{full}"
+        );
+
+        // A blank agent id is the session itself: it takes the task back too.
+        handle_task_update(
+            in_s2(json!({ "status": "open", "note": "free again" })),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        handle_task_claim(in_s2(json!({ "agent_id": "sub-4" })), store.clone()).await;
+        assert_eq!(rows().await[1]["agent_id"], "sub-4");
+        let reply = handle_task_update(
+            in_s2(json!({ "status": "in_progress", "agent_id": " " })),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        assert!(!reply.starts_with("ERROR"), "{reply}");
+        assert!(rows().await[1].get("agent_id").is_none(), "{reply}");
 
         // Also when the subagent's claim is on a task that was unblocked.
         let of = |more: Value| {
