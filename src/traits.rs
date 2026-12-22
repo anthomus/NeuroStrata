@@ -1074,6 +1074,12 @@ pub trait VectorStore: Send + Sync + AsAny {
     /// List all existing namespaces (tables)
     async fn list_namespaces(&self) -> Result<Vec<String>>;
 
+    /// Whether one keyed read proves that `namespace` exists, spelled exactly
+    /// so. `false` proves nothing: ask `list_namespaces`.
+    async fn is_registered_namespace(&self, _namespace: &str) -> Result<bool> {
+        Ok(false)
+    }
+
     /// Export the entire graph as a JSON object with `nodes` and `links`.
     /// When `include_retired` is false (the default), retired memories and
     /// their incident edges are excluded from the view. When
