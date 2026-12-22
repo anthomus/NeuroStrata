@@ -2306,6 +2306,11 @@ export async function resolveSessionParent(
   try {
     info = await get(sessionId)
   } catch {
+    info = null
+  }
+  // Only a record of this very session answers; anything else is a failed
+  // lookup, never a root.
+  if (asString(asRecord(info).id) !== sessionId) {
     unresolvedSessionLookups.add(sessionId)
     boundSessionParentCache(unresolvedSessionLookups)
     return
@@ -2328,6 +2333,7 @@ export async function resolveSessionParent(
     } catch {
       return
     }
+    if (asString(asRecord(ancestorInfo).id) !== current) return
     const ancestor = asString(asRecord(ancestorInfo).parentID)
     if (!ancestor || ancestor === current) {
       resolvedSessionRoots.add(current)
@@ -10186,34 +10192,31 @@ export async function enrichAndInjectSubagentPrompt(
   ) {
     return false
   }
-  let effectiveTaskId: string | null = taskId ?? null
-  let injection: string | null = null
-  if (!effectiveTaskId) {
-    const resolved = await resolveActiveTaskFromDaemon(namespace, null, true)
-    effectiveTaskId = resolved.taskId
-    injection = resolved.promptInjection
-  } else if (!cachedTaskInjection.has(effectiveTaskId)) {
-    const resolved = await resolveActiveTaskFromDaemon(
-      namespace,
-      effectiveTaskId,
-      true
-    )
-    injection =
-      cachedTaskInjection.get(effectiveTaskId) ??
-      resolved.promptInjection ??
-      null
-  } else {
-    injection = cachedTaskInjection.get(effectiveTaskId) ?? null
-  }
+  // Only the task the caller names, and only while it is in progress: the
+  // same exact-id lookup a launch uses, never whatever else is in progress.
+  const deadline = Date.now() + config.subagentLookupTimeoutMs
+  const launch = await resolveSubagentPromptInjection(
+    namespace,
+    taskId ?? null,
+    null,
+    undefined,
+    deadline
+  )
   const headerOptions: SubagentHeaderOptions = {
     agentId: resolveSubagentAgentId(target),
-    codeMode: detectCodeMode(pluginCtx, config)
+    codeMode: detectCodeMode(pluginCtx, config),
+    taskLookupFailed: launch.failed
   }
   return injectSubagentPrompt(
     target,
     namespace,
-    effectiveTaskId,
-    await collectSubagentExtraContext(target.prompt, namespace, injection),
+    launch.taskId,
+    await collectSubagentExtraContext(
+      target.prompt,
+      namespace,
+      launch.injection,
+      deadline
+    ),
     headerOptions
   )
 }
@@ -10398,11 +10401,13 @@ export async function guardSubagentPromptInjection(
 ): Promise<{ ok: boolean; reason?: string }> {
   const deadline =
     options.deadline ?? Date.now() + config.subagentLookupTimeoutMs
+  // Without the launching session's id no task can be shown to be its own,
+  // so a process-wide guess is never passed on.
   const launch: SubagentPromptInjectionResult = options.unknownParent
     ? launchLookup(null, null, true)
     : await resolveSubagentPromptInjection(
         namespace,
-        taskId,
+        sessionId ? taskId : null,
         sessionId,
         agentId,
         deadline
@@ -10410,6 +10415,9 @@ export async function guardSubagentPromptInjection(
   for (const target of targets) {
     const prompt = target.prompt
     if (typeof prompt !== 'string') continue
+    // A hook that runs twice on one launch adds nothing the second time.
+    const added = launchHeaders.get(target)
+    if (added && prompt.startsWith(added)) continue
     // A marker alone proves nothing (stale, carried over, or spoofed): a
     // marked prompt is left alone only when it has the current block.
     if (launch.injection && prompt.includes(launch.injection)) continue
@@ -10429,11 +10437,16 @@ export async function guardSubagentPromptInjection(
         taskLookupFailed: launch.failed
       }
     )
-    // A hook that runs twice on one launch adds nothing the second time.
-    if (!prompt.startsWith(header)) target.prompt = header + prompt
+    if (prompt.startsWith(header)) continue
+    target.prompt = header + prompt
+    launchHeaders.set(target, header)
   }
   return { ok: true }
 }
+
+/** The header each launch target was given, so a second run of a hook on the
+ *  same object adds none: its recall may name more files than the first. */
+const launchHeaders = new WeakMap<object, string>()
 
 // ──────────────────────────────────────────────────────────────────────
 // Session / task tracking state
@@ -11992,18 +12005,24 @@ const executeBeforeHandler = async (input: any): Promise<any> => {
     // A child session the event stream missed must not pass for a root.
     const deadline = Date.now() + config.subagentLookupTimeoutMs
     const root = effectiveProjectRoot(config)
-    if (hostSessionId && sessionParentLookupNeeded(hostSessionId, root)) {
-      let timer: ReturnType<typeof setTimeout> | undefined
-      await Promise.race([
-        resolveSessionParent(hostSessionId, root),
-        new Promise((done) => {
-          timer = setTimeout(done, deadline - Date.now())
-        })
-      ])
-      clearTimeout(timer)
+    if (hostSessionId && hostSessionGet() !== null) {
+      ensureSessionParentsLoaded(root)
+      // The top of the chain the host has not confirmed as a root: the
+      // launching session, or a parent known from an earlier load of the
+      // plugin. A launch asks again even after a failed lookup.
+      const top = rootSessionOf(hostSessionId)
+      if (!sessionOwnsRootSlot(top)) {
+        unresolvedSessionLookups.delete(top)
+        let timer: ReturnType<typeof setTimeout> | undefined
+        await Promise.race([
+          resolveSessionParent(top, root),
+          new Promise((done) => {
+            timer = setTimeout(done, deadline - Date.now())
+          })
+        ])
+        clearTimeout(timer)
+      }
     }
-    // Asked on every launch: a failed lookup is remembered and not retried,
-    // and the top of the chain may be a parent whose own lookup failed.
     const unknownParent =
       !!hostSessionId && !sessionOwnsRootSlot(rootSessionOf(hostSessionId))
     await guardSubagentPromptInjection(

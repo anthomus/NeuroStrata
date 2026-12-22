@@ -9019,9 +9019,10 @@ pub(crate) async fn claim_into(
                 held.claimed_at = Some(at.clone());
                 held.legacy = false;
             }
-            if revive && held.holder.agent_id != holder.agent_id {
-                // The ended claim was another agent's (the session's subagent,
-                // or the session itself): it goes to the history as it ended.
+            if revive && holder.agent_id.is_none() && held.holder.agent_id.is_some() {
+                // The session resumes what its subagent held: the subagent's
+                // ended claim goes to the history. A subagent's repeat claim
+                // leaves the holder as it was.
                 claim::replace_holder(&mut held, holder, &at, claim::EndReason::SessionEnded);
             } else {
                 claim::revive(&mut held, &at);
@@ -10389,10 +10390,9 @@ pub async fn handle_task_update(
                         .metadata
                         .get("task")
                         .and_then(claim::read_claim)
+                        // Live or ended: the claim decides whether it revives.
                         .is_some_and(|c| {
-                            c.ended.is_none()
-                                && c.holder.agent_id.is_some()
-                                && c.holder.session_id == session
+                            c.holder.agent_id.is_some() && c.holder.session_id == session
                         })
                 }) =>
         {
@@ -28827,6 +28827,57 @@ exit 0
         assert_eq!(history.len(), 1, "{task}");
         assert_eq!(history[0]["holder"]["agent_id"], "sub-1", "{task}");
         assert_eq!(history[0]["ended"]["reason"], "session_ended", "{task}");
+    }
+
+    #[tokio::test]
+    async fn a_subagents_repeat_claim_on_its_sessions_ended_claim_leaves_the_session_holder() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim_as(&store, &id, "ses_a").await;
+        edit_task(&store, &id, |t| {
+            t["claim"]["ended"] = json!({
+                "reason": "session_ended",
+                "at": stamp_secs_ago(300),
+                "by": { "session_id": "ses_a" }
+            });
+            t.as_object_mut().unwrap().remove("session_id");
+        })
+        .await;
+
+        let reply = claim_with(&store, &id, "ses_a", json!({ "agent_id": "sub-1" })).await;
+        let task = stored_task(&store, &id).await;
+        assert!(task["claim"]["ended"].is_null(), "{reply} {task}");
+        assert!(task["claim"]["holder"]["agent_id"].is_null(), "{task}");
+        assert_eq!(task["claim"]["history"], json!([]), "{task}");
+    }
+
+    #[tokio::test]
+    async fn the_session_moving_its_task_to_in_progress_takes_back_its_subagents_ended_claim() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim_with(&store, &id, "ses_a", json!({ "agent_id": "sub-1" })).await;
+        edit_task(&store, &id, |t| {
+            t["claim"]["ended"] = json!({
+                "reason": "session_ended",
+                "at": stamp_secs_ago(300),
+                "by": { "session_id": "ses_a" }
+            });
+            t.as_object_mut().unwrap().remove("session_id");
+        })
+        .await;
+
+        let reply = update_with(
+            &store,
+            &id,
+            json!({ "session_id": "ses_a", "status": "in_progress" }),
+        )
+        .await;
+        let task = stored_task(&store, &id).await;
+        assert!(task["claim"]["ended"].is_null(), "{reply} {task}");
+        assert!(task["claim"]["holder"]["agent_id"].is_null(), "{task}");
+        let history = task["claim"]["history"].as_array().expect("history");
+        assert_eq!(history.len(), 1, "{task}");
+        assert_eq!(history[0]["holder"]["agent_id"], "sub-1", "{task}");
     }
 
     /// Blocking ends the holder's claim exactly as moving the task back to
