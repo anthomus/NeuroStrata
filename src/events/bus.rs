@@ -2543,7 +2543,6 @@ mod tests {
     // ---- durable outbox tests (Wave 3, step 1) ----
 
     use crate::events::outbox::{DurableDelivery, EventClass, EventOutbox};
-    use std::path::PathBuf;
     use tokio::sync::Semaphore;
 
     /// One durable-path observation: which pulse, and the delivery identity
@@ -2629,15 +2628,8 @@ mod tests {
         }
     }
 
-    fn outbox_dir(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "neurostrata-bus-outbox-test-{}-{}-{}",
-            std::process::id(),
-            tag,
-            uuid::Uuid::now_v7()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        dir
+    fn outbox_dir(tag: &str) -> crate::test_support::TempTestDir {
+        crate::test_support::temp_test_path(&format!("neurostrata-bus-outbox-test-{tag}"))
     }
 
     fn seeded_outbox(dir: &std::path::Path) -> EventOutbox {

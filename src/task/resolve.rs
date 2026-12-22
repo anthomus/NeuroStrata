@@ -532,9 +532,9 @@ mod tests {
     async fn renew_store(seen_at: &str, ended: bool) -> (Arc<dyn VectorStore>, &'static str) {
         use crate::traits::Embedder;
         let ns = "RenewNs";
-        let dir = std::env::temp_dir().join(format!("ns-renew-{}", uuid::Uuid::new_v4()));
         let store: Arc<dyn VectorStore> = Arc::new(
-            crate::store::ladybug::LadybugStore::for_testing(&dir, 4).expect("open temp database"),
+            crate::store::ladybug::LadybugStore::for_testing_in_temp("ns-renew", 4)
+                .expect("open temp database"),
         );
         store.init("global").await.unwrap();
         store.init(ns).await.unwrap();

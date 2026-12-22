@@ -3020,19 +3020,14 @@ mod tests {
 
     // ---- fixtures ---------------------------------------------------------
 
-    fn scratch(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "ns-mesh-import-{tag}-{}-{}",
-            std::process::id(),
-            Uuid::new_v4()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
+    fn scratch(tag: &str) -> crate::test_support::TempTestDir {
+        let dir = crate::test_support::temp_test_dir(&format!("ns-mesh-import-{tag}"));
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }
 
     /// A mesh joined on the `probe` namespace, committed so HEAD exists.
-    fn mesh_with_commit(tag: &str) -> (PathBuf, MeshStorage) {
+    fn mesh_with_commit(tag: &str) -> (crate::test_support::TempTestDir, MeshStorage) {
         let base = scratch(tag);
         let mesh = MeshStorage::init(
             &base,
@@ -3221,13 +3216,9 @@ mod tests {
     }
 
     async fn fresh_store(tag: &str) -> std::sync::Arc<dyn VectorStore> {
-        let dir = std::env::temp_dir().join(format!(
-            "ns-mesh-import-db-{tag}-{}-{}",
-            std::process::id(),
-            Uuid::new_v4()
-        ));
         let store: std::sync::Arc<dyn VectorStore> = std::sync::Arc::new(
-            crate::store::LadybugStore::for_testing(&dir, 4).expect("open temp store"),
+            crate::store::LadybugStore::for_testing_in_temp(&format!("ns-mesh-import-db-{tag}"), 4)
+                .expect("open temp store"),
         );
         store
     }
@@ -7578,7 +7569,8 @@ mod tests {
 
     /// Fire (or attempt to fire) an applied row through the real gate.
     async fn perform_outcome(store: &std::sync::Arc<dyn VectorStore>, id: &str) -> Value {
-        let root = std::env::temp_dir().join(format!("ns-task3-perform-{}", Uuid::new_v4()));
+        let root_tmp = crate::test_support::temp_test_dir("ns-task3-perform");
+        let root = root_tmp.path().join("ns-task3-perform");
         std::fs::create_dir_all(&root).unwrap();
         let text = crate::tools::procedure::handle_procedure_perform(
             json!({"id": id, "project_root": root.display().to_string()}),
@@ -7928,11 +7920,8 @@ mod tests {
         let _env = crate::daemon::ENV_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let root = std::env::temp_dir().join(format!(
-            "neurostrata-mesh-import-hang-{}-{}",
-            std::process::id(),
-            Uuid::new_v4()
-        ));
+        let root_tmp = crate::test_support::temp_test_dir("neurostrata-mesh-import-hang");
+        let root = root_tmp.path().join("neurostrata-mesh-import-hang");
         std::fs::create_dir_all(&root).unwrap();
         let pid_file = root.join("git.pid");
         let shim = GitShim::install("import-hang", &pid_file);
@@ -7981,11 +7970,8 @@ mod tests {
         let _env = crate::daemon::ENV_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let root = std::env::temp_dir().join(format!(
-            "neurostrata-mesh-bundle-scan-hang-{}-{}",
-            std::process::id(),
-            Uuid::new_v4()
-        ));
+        let root_tmp = crate::test_support::temp_test_dir("neurostrata-mesh-bundle-scan-hang");
+        let root = root_tmp.path().join("neurostrata-mesh-bundle-scan-hang");
         std::fs::create_dir_all(root.join("bundles")).unwrap();
         std::fs::write(root.join("bundles").join("x.bundle.zst"), b"placeholder").unwrap();
         let pid_file = root.join("git.pid");

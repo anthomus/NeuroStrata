@@ -719,19 +719,12 @@ impl Outbox {
 mod tests {
     use super::*;
 
-    fn scratch(tag: &str) -> PathBuf {
+    fn scratch(tag: &str) -> crate::test_support::TempTestDir {
         // Canonicalise first: the outbox refuses a symlinked ancestor by
         // design, and macOS resolves its default temp root (/var) through a
         // symlink to /private/var, which would panic every fixture here.
-        let base =
-            std::fs::canonicalize(std::env::temp_dir()).unwrap_or_else(|_| std::env::temp_dir());
-        let dir = base.join(format!(
-            "neurostrata-outbox-{}-{}-{}",
-            std::process::id(),
-            tag,
-            Uuid::now_v7()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = crate::test_support::temp_test_dir(&format!("neurostrata-outbox-{tag}"))
+            .canonicalized();
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }

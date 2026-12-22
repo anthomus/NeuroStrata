@@ -1247,7 +1247,7 @@ pub(crate) fn run_ok(root: &Path, args: &[&str]) -> Result<Output> {
 pub(crate) mod git_test_support {
     use std::ffi::{OsStr, OsString};
     use std::os::unix::fs::PermissionsExt;
-    use std::path::{Path, PathBuf};
+    use std::path::Path;
     use std::process::Command;
 
     /// Set/unset one environment variable and restore the previous value when
@@ -1308,7 +1308,7 @@ pub(crate) mod git_test_support {
     ///   kill (sleep + `rm` necessarily lands past it), while 50ms still
     ///   discriminates TERM-then-grace from an immediate SIGKILL.
     pub(crate) struct GitShim {
-        dir: PathBuf,
+        dir: crate::test_support::TempTestDir,
     }
 
     impl GitShim {
@@ -1322,14 +1322,8 @@ pub(crate) mod git_test_support {
                 .map(|path| path.trim().to_string())
                 .filter(|path| !path.is_empty())
                 .expect("git must be on PATH to install the test shim");
-            let dir = std::env::temp_dir().join(format!(
-                "neurostrata-mesh-git-shim-{}-{}-{}",
-                std::process::id(),
-                tag,
-                uuid::Uuid::new_v4()
-            ));
-            let _ = std::fs::remove_dir_all(&dir);
-            std::fs::create_dir_all(&dir).unwrap();
+            let dir =
+                crate::test_support::temp_test_dir(&format!("neurostrata-mesh-git-shim-{tag}"));
             let script = format!(
                 "#!/bin/sh\n\
                  target=.\n\
@@ -1434,14 +1428,8 @@ mod tests {
 
     /// Scratch dir keyed by pid + tag + uuid: parallel tests never collide,
     /// and a leftover from a crashed run is cleared first.
-    fn scratch(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "neurostrata-mesh-storage-{}-{}-{}",
-            std::process::id(),
-            tag,
-            Uuid::new_v4()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
+    fn scratch(tag: &str) -> crate::test_support::TempTestDir {
+        let dir = crate::test_support::temp_test_dir(&format!("neurostrata-mesh-storage-{tag}"));
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }
@@ -2094,7 +2082,7 @@ mod tests {
         std::fs::write(root.join(".grandchild-git"), b"").unwrap();
 
         let (tx, rx) = mpsc::channel();
-        let thread_root = root.clone();
+        let thread_root = root.to_path_buf();
         std::thread::spawn(move || {
             let started = Instant::now();
             let result = run(&thread_root, &["log", "--oneline"]);
@@ -2486,7 +2474,8 @@ mod tests {
         assert!(out.stderr.is_empty(), "a quiet git writes no stderr");
 
         // And a real push to a bare remote still lands its refs.
-        let remote = scratch("git-success-remote").join("team.git");
+        let remote_dir = scratch("git-success-remote");
+        let remote = remote_dir.join("team.git");
         let init = Command::new("git")
             .args(["init", "--bare", "-q", &remote.to_string_lossy()])
             .output()

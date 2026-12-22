@@ -600,13 +600,8 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
 
-    fn scratch(tag: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "neurostrata-buffer-test-{}-{}",
-            std::process::id(),
-            tag
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
+    fn scratch(tag: &str) -> crate::test_support::TempTestDir {
+        let dir = crate::test_support::temp_test_dir(&format!("neurostrata-buffer-test-{tag}"));
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }
@@ -1256,7 +1251,6 @@ mod tests {
                 "{namespace} wrote before validation"
             );
         }
-        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[tokio::test]
@@ -1549,24 +1543,24 @@ mod tests {
         let root = scratch("concurrent-writers");
         let writers = 8usize;
         let per_writer = 20usize;
-        let mut joins = Vec::new();
-        for w in 0..writers {
-            let root = root.clone();
-            joins.push(std::thread::spawn(move || {
-                for i in 0..per_writer {
-                    let marker = format!("ENTRY-{}-{}", w, i);
-                    let outcome =
-                        append_entry(&root, &marker, &[], 500 * 1024, 30).expect("append");
-                    assert!(
-                        !outcome.rolled,
-                        "200-byte entries must not roll a 500KB buffer"
-                    );
-                }
-            }));
-        }
-        for join in joins {
-            join.join().unwrap();
-        }
+        // Scoped threads: every writer finishes before a panic in one of
+        // them reaches this test, so none writes after the folder is gone.
+        let root_path: &Path = &root;
+        std::thread::scope(|scope| {
+            for w in 0..writers {
+                scope.spawn(move || {
+                    for i in 0..per_writer {
+                        let marker = format!("ENTRY-{}-{}", w, i);
+                        let outcome =
+                            append_entry(root_path, &marker, &[], 500 * 1024, 30).expect("append");
+                        assert!(
+                            !outcome.rolled,
+                            "200-byte entries must not roll a 500KB buffer"
+                        );
+                    }
+                });
+            }
+        });
 
         let text = std::fs::read_to_string(
             root.join(".NeuroStrata")

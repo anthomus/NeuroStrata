@@ -1389,7 +1389,8 @@ mod tests {
     /// reading a constant.
     #[tokio::test(flavor = "multi_thread")]
     async fn the_hit_count_is_persisted_in_the_real_store() {
-        let dir = std::env::temp_dir().join(format!("guard-hit-count-{}", uuid::Uuid::new_v4()));
+        let dir_tmp = crate::test_support::temp_test_dir("guard-hit-count");
+        let dir = dir_tmp.path().join("guard-hit-count");
         let store: Arc<dyn VectorStore> =
             Arc::new(crate::store::LadybugStore::for_testing(&dir, 4).expect("open temp database"));
         store.init(NS).await.expect("create the schema");

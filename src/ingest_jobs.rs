@@ -432,14 +432,15 @@ mod tests {
     /// caller can reach the walk through this path (issue #417).
     #[tokio::test]
     async fn reserved_destination_is_rejected_before_directory_or_job_registry_work() {
-        let db = std::env::temp_dir().join(format!("ns-reserved-jobs-db-{}", uuid::Uuid::new_v4()));
+        let db_tmp = crate::test_support::temp_test_dir("ns-reserved-jobs-db");
+        let db = db_tmp.path().join("ns-reserved-jobs-db");
         let store: Arc<dyn VectorStore> =
             Arc::new(crate::store::LadybugStore::for_testing(&db, 4).expect("open temp database"));
         let jobs = Arc::new(IngestJobs::new());
         // The path deliberately does not exist: a reserved namespace must be
         // refused for being reserved, not for being an unreadable directory.
-        let missing =
-            std::env::temp_dir().join(format!("ns-reserved-jobs-missing-{}", uuid::Uuid::new_v4()));
+        let missing_tmp = crate::test_support::temp_test_dir("ns-reserved-jobs-missing");
+        let missing = missing_tmp.path().join("ns-reserved-jobs-missing");
         let schema =
             ParserSchema::load(include_str!("schema.json")).expect("shipped schema parses");
 

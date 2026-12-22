@@ -221,13 +221,12 @@ mod tests {
         fs::canonicalize(marker).unwrap()
     }
 
-    fn temp_root(label: &str) -> PathBuf {
-        let root = std::env::temp_dir().join(format!(
-            "neurostrata-source-context-{label}-{}",
-            uuid::Uuid::new_v4()
-        ));
+    fn temp_root(label: &str) -> crate::test_support::TempTestDir {
+        let root =
+            crate::test_support::temp_test_dir(&format!("neurostrata-source-context-{label}"))
+                .map_path(|path| fs::canonicalize(path).unwrap());
         fs::create_dir_all(&root).unwrap();
-        fs::canonicalize(root).unwrap()
+        root
     }
 
     #[test]

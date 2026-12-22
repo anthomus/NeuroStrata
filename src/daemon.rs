@@ -3428,9 +3428,9 @@ mod tests {
     /// whose emit fails later is replayed without a daemon restart.
     #[tokio::test(flavor = "multi_thread")]
     async fn startup_recovery_loop_stays_armed_after_clean_pass() {
-        let tmp = tempfile::tempdir().unwrap();
+        // The store owns its folder, so the folder outlives the bus's handle.
         let store: std::sync::Arc<dyn crate::traits::VectorStore> = std::sync::Arc::new(
-            crate::store::LadybugStore::for_testing(tmp.path().join("db"), 4).expect("store"),
+            crate::store::LadybugStore::for_testing_in_temp("ns-recovery-loop", 4).expect("store"),
         );
         store.init("MyProj").await.unwrap();
 
@@ -4130,14 +4130,8 @@ mod tests {
     /// A throwaway project root, named like the subscriber tests' scratch
     /// directories so an earlier run's leftover can never be read as this
     /// run's output.
-    fn scratch_root(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "neurostrata-daemon-bus-test-{}-{}",
-            std::process::id(),
-            tag
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        dir
+    fn scratch_root(tag: &str) -> crate::test_support::TempTestDir {
+        crate::test_support::temp_test_path(&format!("neurostrata-daemon-bus-test-{tag}"))
     }
 
     /// What the daemon registers and what its store then sees, one level below
@@ -4151,7 +4145,8 @@ mod tests {
     async fn daemon_builds_a_bus_of_four_subscribers_wired_to_its_store() {
         const DIMENSIONS: usize = 42;
         let store = Arc::new(RecordingStore::default());
-        let bus = build_thalamic_bus(store.clone(), DIMENSIONS, scratch_root("wiring"));
+        let wiring_root = scratch_root("wiring");
+        let bus = build_thalamic_bus(store.clone(), DIMENSIONS, wiring_root.to_path_buf());
 
         // Step 1's subject: exactly the four production subscribers are
         // registered (the v1 trio plus post_ingest_normalize).
@@ -4235,11 +4230,12 @@ mod tests {
         };
 
         let store = Arc::new(RecordingStore::default());
+        let proj_a = scratch_root("durable-proj-a");
         let bus = build_thalamic_bus_at(
             store.clone(),
             DIMENSIONS,
-            scratch_root("durable-proj-a"),
-            outbox_dir.clone(),
+            proj_a.to_path_buf(),
+            outbox_dir.to_path_buf(),
         );
         assert!(
             bus.metrics().outbox_attached,
@@ -4275,11 +4271,12 @@ mod tests {
         drop(crashed);
 
         let restarted_store = Arc::new(RecordingStore::default());
+        let proj_b = scratch_root("durable-proj-b");
         let restarted = build_thalamic_bus_at(
             restarted_store.clone(),
             DIMENSIONS,
-            scratch_root("durable-proj-b"),
-            outbox_dir.clone(),
+            proj_b.to_path_buf(),
+            outbox_dir.to_path_buf(),
         );
         let replayed = restarted.outbox().expect("outbox attached");
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -4398,7 +4395,7 @@ mod tests {
         std::fs::create_dir_all(checkout.join(".git")).unwrap();
         assert_eq!(
             served_root_for(None, &checkout, None),
-            Some(checkout.clone())
+            Some(checkout.to_path_buf())
         );
 
         // A linked worktree's `.git` is a FILE naming its gitdir, not a
@@ -4426,7 +4423,7 @@ mod tests {
         );
         assert_eq!(
             served_root_for(None, &linked, None),
-            Some(linked.clone()),
+            Some(linked.to_path_buf()),
             "a .git file (linked worktree) is a checkout too"
         );
 
@@ -4435,7 +4432,7 @@ mod tests {
         std::fs::write(configured.join(".NeuroStrata").join("config.json"), "{}").unwrap();
         assert_eq!(
             served_root_for(None, &configured, None),
-            Some(configured.clone())
+            Some(configured.to_path_buf())
         );
 
         let workspace = scratch_root("served-workspace");
@@ -4449,7 +4446,7 @@ mod tests {
         std::fs::write(workspace.join(".NeuroStrata").join("config.json"), "{}").unwrap();
         assert_eq!(
             served_root_for(None, &workspace, None),
-            Some(workspace.clone()),
+            Some(workspace.to_path_buf()),
             "a project config counts even above a nested checkout"
         );
 
@@ -4464,8 +4461,8 @@ mod tests {
         );
 
         assert_eq!(
-            served_root_for(Some(checkout.clone()), &plain, None),
-            Some(checkout),
+            served_root_for(Some(checkout.to_path_buf()), &plain, None),
+            Some(checkout.to_path_buf()),
             "the env var names the served project wherever the daemon sits"
         );
     }
@@ -5351,11 +5348,8 @@ mod tests {
     async fn a_session_start_pull_without_a_mesh_is_a_quiet_nothing_to_do() {
         // Fail-soft (spec §Triggers): no pointer, no panic, no hang — the
         // pull answers "no mesh joined" and session start moves on.
-        let project = std::env::temp_dir().join(format!(
-            "ns-dmn-pull-{}-{}",
-            std::process::id(),
-            uuid::Uuid::new_v4()
-        ));
+        let project_tmp = crate::test_support::temp_test_dir("ns-dmn-pull");
+        let project = project_tmp.path().join("ns-dmn-pull");
         std::fs::create_dir_all(&project).unwrap();
         let store: Arc<dyn VectorStore> = Arc::new(RecordingStore::default());
         let embedder: Arc<dyn Embedder> = Arc::new(StubEmbedder { dimensions: 8 });
@@ -5476,7 +5470,7 @@ mod tests {
 
     /// A scratch directory holding one parseable source file, so an ingest
     /// of it has real work to do.
-    fn scratch_tree(tag: &str) -> PathBuf {
+    fn scratch_tree(tag: &str) -> crate::test_support::TempTestDir {
         let dir = scratch_root(tag);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("lib.rs"), "pub fn t2r_marker() {}\n").unwrap();
@@ -5589,12 +5583,12 @@ mod tests {
         let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let root = scratch_root("t2r-dotdot-root");
         std::fs::create_dir_all(&root).unwrap();
-        let outside = scratch_root("t2r-dotdot-outside");
+        // A sibling of the root, so `<root>/../<outside-name>` canonicalizes
+        // onto the outside dir.
+        let outside = root.with_file_name("outside");
         std::fs::create_dir_all(&outside).unwrap();
         let (base, client, daemon, _credential_guard) = spawn_daemon_serving(&root).await;
 
-        // Both scratch dirs sit directly under the temp dir, so
-        // `<root>/../<outside-name>` canonicalizes onto the outside dir.
         let spelling = root
             .join("..")
             .join(outside.file_name().unwrap())
@@ -5926,7 +5920,7 @@ mod tests {
         let external = scratch_root("t2r-unit-allow-external");
         std::fs::create_dir_all(&external).unwrap();
         let dest = external.join("snapshot");
-        let resolved = check_caller_path(&dest, &root, &[external.clone()])
+        let resolved = check_caller_path(&dest, &root, &[external.to_path_buf()])
             .expect("an allowlisted directory permits the destination");
         assert_eq!(
             resolved,
@@ -6044,9 +6038,10 @@ mod tests {
 
         let root = scratch_root("f0012-entry-census");
         std::fs::create_dir_all(&root).unwrap();
-        let db_dir = root.join("db");
+        // The store owns its folder, so the folder outlives the bus's handle.
         let store: Arc<dyn crate::traits::VectorStore> = Arc::new(
-            crate::store::LadybugStore::for_testing(&db_dir, 4).expect("open LadybugStore"),
+            crate::store::LadybugStore::for_testing_in_temp("f0012-entry-census-db", 4)
+                .expect("open LadybugStore"),
         );
         let namespace = "census-ns";
         store.init(namespace).await.unwrap();
@@ -6239,6 +6234,7 @@ mod tests {
         /// applied at all (F0374).
         root: std::path::PathBuf,
         _base: crate::test_support::BasePrincipal,
+        _root: crate::test_support::TempTestDir,
     }
 
     impl LedgerRoutes {
@@ -6246,7 +6242,8 @@ mod tests {
             let root = scratch_root(tag);
             std::fs::create_dir_all(&root).unwrap();
             let store: Arc<dyn crate::traits::VectorStore> = Arc::new(
-                crate::store::LadybugStore::for_testing(root.join("db"), 8)
+                // The store owns its folder, so the folder outlives the bus's handle.
+                crate::store::LadybugStore::for_testing_in_temp(&format!("{tag}-db"), 8)
                     .expect("open the store"),
             );
             store.init("ns").await.expect("init the namespace");
@@ -6266,8 +6263,9 @@ mod tests {
             let state = state_with_store(&root, vec![], store).await;
             Self {
                 state,
-                root,
+                root: root.to_path_buf(),
                 _base: crate::test_support::base_principal("admin"),
+                _root: root,
             }
         }
 
@@ -6449,9 +6447,10 @@ mod tests {
         let root = scratch_root("session-event-body-principal");
         std::fs::create_dir_all(&root).unwrap();
         let root_s = root.to_string_lossy().into_owned();
-        let db_dir = root.join("db");
+        // The store owns its folder, so the folder outlives the bus's handle.
         let store: Arc<dyn crate::traits::VectorStore> = Arc::new(
-            crate::store::LadybugStore::for_testing(&db_dir, 8).expect("open LadybugStore"),
+            crate::store::LadybugStore::for_testing_in_temp("session-event-db", 8)
+                .expect("open LadybugStore"),
         );
         store.init("global").await.unwrap();
         store.init("NS").await.unwrap();
@@ -6680,7 +6679,7 @@ mod tests {
         let external = scratch_root("t2r-allow-export-external");
         std::fs::create_dir_all(&external).unwrap();
         let target = external.join("graph.json");
-        let state = caller_path_state(&root, vec![external.clone()]).await;
+        let state = caller_path_state(&root, vec![external.to_path_buf()]).await;
         let out = handle_export_graph(
             State(state),
             Json(ExportGraphReq {
@@ -6718,7 +6717,7 @@ mod tests {
         let root = scratch_root("t2r-allow-ingest-root");
         std::fs::create_dir_all(&root).unwrap();
         let external_tree = scratch_tree("t2r-allow-ingest-external");
-        let state = caller_path_state(&root, vec![external_tree.clone()]).await;
+        let state = caller_path_state(&root, vec![external_tree.to_path_buf()]).await;
         let out = handle_ingest(
             State(state),
             Json(IngestReq {
@@ -6741,9 +6740,10 @@ mod tests {
         let _credential_guard = credential_file_test_lock();
         let root = scratch_root("daemon-action-parity");
         std::fs::create_dir_all(&root).unwrap();
-        let db_dir = root.join("db");
+        // The store owns its folder, so the folder outlives the daemon's handle.
         let lb_store = Arc::new(
-            crate::store::LadybugStore::for_testing(&db_dir, 8).expect("open LadybugStore"),
+            crate::store::LadybugStore::for_testing_in_temp("daemon-action-parity-db", 8)
+                .expect("open LadybugStore"),
         );
         let mut root_env = crate::rebac::tests::EnvGuard::set(
             PROJECT_ROOT_ENV,
@@ -6899,13 +6899,8 @@ mod tests {
         use axum::Router;
         use tower::ServiceExt;
 
-        fn scratch_root(tag: &str) -> PathBuf {
-            let dir = std::env::temp_dir().join(format!(
-                "neurostrata-watch-test-{}-{}",
-                std::process::id(),
-                tag
-            ));
-            let _ = std::fs::remove_dir_all(&dir);
+        fn scratch_root(tag: &str) -> crate::test_support::TempTestDir {
+            let dir = crate::test_support::temp_test_dir(&format!("neurostrata-watch-test-{tag}"));
             std::fs::create_dir_all(&dir).unwrap();
             dir
         }

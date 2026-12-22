@@ -60,7 +60,8 @@ mod tests {
 
     #[test]
     fn capture_binds_to_worktree_and_detects_drift() {
-        let tmp = std::env::temp_dir().join(format!("receipt-test-{}", std::process::id()));
+        let tmp_tmp = crate::test_support::temp_test_dir("receipt-test");
+        let tmp = tmp_tmp.path().join("receipt-test");
         let repo = tmp.join("repo");
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&repo).unwrap();

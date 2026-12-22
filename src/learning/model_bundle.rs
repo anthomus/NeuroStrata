@@ -107,8 +107,11 @@ mod tests {
     use super::*;
     use std::fs;
 
-    fn temp_bundle_with_manifest(label: &str, manifest: Option<&str>) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("ns-bundle-{label}-{}", uuid::Uuid::new_v4()));
+    fn temp_bundle_with_manifest(
+        label: &str,
+        manifest: Option<&str>,
+    ) -> crate::test_support::TempTestDir {
+        let dir = crate::test_support::temp_test_dir(&format!("ns-bundle-{label}"));
         std::fs::create_dir_all(&dir).unwrap();
         if let Some(manifest) = manifest {
             std::fs::write(dir.join("manifest.json"), manifest).unwrap();
@@ -153,7 +156,6 @@ mod tests {
         .unwrap();
         assert_eq!(bundle.version, provider.model_version());
         assert_eq!(bundle.version, "candidate-7");
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -203,7 +205,6 @@ mod tests {
                 "manifest {manifest} must be refused, but load succeeded with version {:?}",
                 res.map(|b| b.version)
             );
-            let _ = std::fs::remove_dir_all(&dir);
         }
     }
 
@@ -226,9 +227,8 @@ mod tests {
         assert_eq!(bundle.version, "0.3.7-legacy");
     }
 
-    fn temp_bundle(name: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("ns-model-bundle-{}", name));
-        let _ = fs::remove_dir_all(&d);
+    fn temp_bundle(name: &str) -> crate::test_support::TempTestDir {
+        let d = crate::test_support::temp_test_dir(&format!("ns-model-bundle-{name}"));
         fs::create_dir_all(&d).unwrap();
         d
     }
@@ -248,7 +248,6 @@ mod tests {
             crate::judgment::CalibrationTier::Gold
         ));
         assert_eq!(b.embedder_id, "e1");
-        let _ = fs::remove_dir_all(&d);
     }
 
     #[test]
@@ -265,7 +264,6 @@ mod tests {
         assert!(msg.contains("embedder_id"));
         assert!(msg.contains("other"));
         assert!(msg.contains("expected"));
-        let _ = fs::remove_dir_all(&d);
     }
 
     #[test]
@@ -292,7 +290,5 @@ mod tests {
         fs::write(d2.join("model.onnx"), model_content).unwrap();
         fs::write(d2.join("manifest.json"), r#"{"model_version":"v1","model_sha256":"0000000000000000000000000000000000000000000000000000000000000000","embedder_id":"e"}"#).unwrap();
         assert!(ModelBundle::load(&d2, "e").is_err());
-        let _ = fs::remove_dir_all(&d);
-        let _ = fs::remove_dir_all(&d2);
     }
 }

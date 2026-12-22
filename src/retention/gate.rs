@@ -436,11 +436,8 @@ mod tests {
 
         // -- LadybugStore::upsert with related_to metadata (AC3 canonicalization)
         //    over a real store, 20 calls --
-        let dir = std::env::temp_dir().join(format!(
-            "ac5-gate-{}-{}",
-            std::process::id(),
-            chrono::Utc::now().timestamp_millis()
-        ));
+        let dir_tmp = crate::test_support::temp_test_dir("ac5-gate");
+        let dir = dir_tmp.path().join("ac5-gate");
         let store = LadybugStore::for_testing(&dir, 4).expect("test store");
         store.init("ac5-ns").await.expect("init");
         // The target rows' ids name a prefix the namespace does not own, a

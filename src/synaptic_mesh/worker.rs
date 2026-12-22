@@ -1214,30 +1214,26 @@ mod tests {
     use crate::synaptic_mesh::outbox::outbox_dir_for;
     use std::process::Command;
 
-    fn scratch(tag: &str) -> PathBuf {
+    fn scratch(tag: &str) -> crate::test_support::TempTestDir {
         // Canonicalise the base first: the outbox refuses a symlinked ancestor
         // by design, and macOS resolves the default temp root (/var) through a
         // symlink to /private/var, which would panic every fixture here.
-        let base =
-            std::fs::canonicalize(std::env::temp_dir()).unwrap_or_else(|_| std::env::temp_dir());
-        let dir = base.join(format!(
-            "neurostrata-mesh-worker-{}-{}-{}",
-            std::process::id(),
-            tag,
-            Uuid::now_v7()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = crate::test_support::temp_test_dir(&format!("neurostrata-mesh-worker-{tag}"))
+            .canonicalized();
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }
 
     /// A fresh mesh checkout + its outbox, under one scratch base.
-    fn fixture(tag: &str, remote: Option<&str>) -> (MeshStorage, Outbox) {
+    fn fixture(
+        tag: &str,
+        remote: Option<&str>,
+    ) -> (crate::test_support::TempTestDir, MeshStorage, Outbox) {
         let base = scratch(tag);
         let mesh =
             MeshStorage::init(&base, "node-fixture", "team", &["ns".to_string()], remote).unwrap();
         let outbox = Outbox::open(&outbox_dir_for(mesh.root())).unwrap();
-        (mesh, outbox)
+        (base, mesh, outbox)
     }
 
     fn git_count(root: &Path) -> usize {
@@ -1408,7 +1404,7 @@ mod tests {
 
     #[test]
     fn a_created_mutation_writes_a_record_that_round_trips() {
-        let (mesh, outbox) = fixture("roundtrip", None);
+        let (_base, mesh, outbox) = fixture("roundtrip", None);
         let id = Uuid::now_v7();
         let entry = created(&id.to_string(), shareable_metadata());
         outbox.append(&entry).unwrap();
@@ -1442,7 +1438,7 @@ mod tests {
 
     #[test]
     fn a_stale_durable_sequence_cannot_overwrite_a_newer_record() {
-        let (mesh, outbox) = fixture("stale-durable-seq", None);
+        let (_base, mesh, outbox) = fixture("stale-durable-seq", None);
         let id = Uuid::now_v7();
         // The newer operation first: `OP_ARCHIVED` at bus sequence 20, with a
         // deterministic UUIDv5 revision id (as a durable emit produces).
@@ -1481,7 +1477,7 @@ mod tests {
 
     #[test]
     fn a_second_drain_is_a_no_op() {
-        let (mesh, outbox) = fixture("second-drain", None);
+        let (_base, mesh, outbox) = fixture("second-drain", None);
         let id = Uuid::now_v7();
         outbox
             .append(&created(&id.to_string(), shareable_metadata()))
@@ -1497,7 +1493,7 @@ mod tests {
 
     #[test]
     fn a_pending_entry_applies_on_the_next_drain_after_a_crash() {
-        let (mesh, outbox) = fixture("crash-before-drain", None);
+        let (_base, mesh, outbox) = fixture("crash-before-drain", None);
         let id = Uuid::now_v7();
         outbox
             .append(&created(&id.to_string(), shareable_metadata()))
@@ -1521,7 +1517,7 @@ mod tests {
 
     #[test]
     fn a_crash_between_rename_and_mark_committed_retries_idempotently() {
-        let (mesh, outbox) = fixture("crash-rename-commit", None);
+        let (_base, mesh, outbox) = fixture("crash-rename-commit", None);
         let id = Uuid::now_v7();
         let entry = created(&id.to_string(), shareable_metadata());
         outbox.append(&entry).unwrap();
@@ -1548,7 +1544,7 @@ mod tests {
 
     #[test]
     fn a_batch_produces_one_git_commit() {
-        let (mesh, outbox) = fixture("batch", None);
+        let (_base, mesh, outbox) = fixture("batch", None);
         for _ in 0..3 {
             outbox
                 .append(&created(&Uuid::now_v7().to_string(), shareable_metadata()))
@@ -1570,7 +1566,7 @@ mod tests {
 
     #[test]
     fn a_foreign_origin_row_is_skipped_never_re_exported() {
-        let (mesh, outbox) = fixture("foreign", None);
+        let (_base, mesh, outbox) = fixture("foreign", None);
         let id = Uuid::now_v7();
         let mut metadata = shareable_metadata();
         metadata["mesh"] = json!({ "mesh_id": "imported-from-peer" });
@@ -1596,7 +1592,7 @@ mod tests {
 
     #[test]
     fn a_procedure_record_omits_the_runtime_counters() {
-        let (mesh, outbox) = fixture("procedure", None);
+        let (_base, mesh, outbox) = fixture("procedure", None);
         let id = Uuid::now_v7();
         let entry = OutboxEntry {
             stable_op_id: Uuid::now_v7(),
@@ -1662,7 +1658,7 @@ mod tests {
 
     #[test]
     fn an_unreachable_remote_does_not_stop_the_drain() {
-        let (mesh, outbox) = fixture(
+        let (_base, mesh, outbox) = fixture(
             "unreachable",
             Some("https://unreachable.invalid/team/mesh.git"),
         );
@@ -1684,7 +1680,7 @@ mod tests {
 
     #[test]
     fn eligibility_absenting_or_private_is_not_published_shareable_is() {
-        let (mesh, outbox) = fixture("eligibility", None);
+        let (_base, mesh, outbox) = fixture("eligibility", None);
 
         let shareable_id = Uuid::now_v7();
         outbox
@@ -1725,7 +1721,7 @@ mod tests {
     /// Only the last may cross into the mesh checkout.
     #[test]
     fn mesh_drain_egress_does_not_export_receipt_or_nonshareable_rows() {
-        let (mesh, outbox) = fixture("egress-wiring", None);
+        let (_base, mesh, outbox) = fixture("egress-wiring", None);
 
         // (a) receipt-shaped row: `action_receipt` is non-shareable even with
         // eligibility:shareable — the type gate must stop it at drain time.
@@ -1785,7 +1781,7 @@ mod tests {
 
     #[test]
     fn a_superseded_entry_records_the_lifecycle_and_successor() {
-        let (mesh, outbox) = fixture("superseded", None);
+        let (_base, mesh, outbox) = fixture("superseded", None);
         let old_id = Uuid::now_v7();
         let new_id = Uuid::now_v7();
         let entry = OutboxEntry {
@@ -1818,7 +1814,7 @@ mod tests {
 
     #[test]
     fn an_archived_entry_records_the_lifecycle_and_tombstone() {
-        let (mesh, outbox) = fixture("archived", None);
+        let (_base, mesh, outbox) = fixture("archived", None);
         let id = Uuid::now_v7();
         let entry = OutboxEntry {
             stable_op_id: Uuid::now_v7(),
@@ -1850,7 +1846,7 @@ mod tests {
 
     #[test]
     fn a_file_rename_fault_keeps_the_entry_pending_until_the_fault_clears() {
-        let (mesh, outbox) = fixture("rename-fault", None);
+        let (_base, mesh, outbox) = fixture("rename-fault", None);
         let id = Uuid::now_v7();
         let entry = created(&id.to_string(), shareable_metadata());
         outbox.append(&entry).unwrap();
@@ -1913,7 +1909,7 @@ mod tests {
 
     #[test]
     fn a_lifecycle_transition_preserves_the_origin_fields() {
-        let (mesh, outbox) = fixture("origin-preserved", None);
+        let (_base, mesh, outbox) = fixture("origin-preserved", None);
         let id = Uuid::now_v7();
 
         // Create, then archive the same record.
@@ -1972,7 +1968,7 @@ mod tests {
     /// pending for operator inspection (never consumed).
     #[test]
     fn a_stale_epoch_entry_is_quarantined_named_and_stays_pending() {
-        let (mesh, outbox) = fixture("stale-epoch", None);
+        let (_base, mesh, outbox) = fixture("stale-epoch", None);
         let id = Uuid::now_v7();
         let entry = created(&id.to_string(), shareable_metadata()); // epoch 1
         outbox.append(&entry).unwrap();
@@ -2012,7 +2008,7 @@ mod tests {
     /// publish gate only quarantines OLDER epochs, never current ones.
     #[test]
     fn a_current_epoch_entry_drains_after_an_epoch_migration() {
-        let (mesh, outbox) = fixture("current-epoch", None);
+        let (_base, mesh, outbox) = fixture("current-epoch", None);
         let mesh = reopen_with_epoch(&mesh, 2); // migrate FIRST
         let id = Uuid::now_v7();
         let mut entry = created(&id.to_string(), shareable_metadata());
@@ -2041,7 +2037,7 @@ mod tests {
     /// never consume a quarantined entry.
     #[test]
     fn a_mixed_batch_quarantines_stale_and_drains_current() {
-        let (mesh, outbox) = fixture("mixed-epoch", None);
+        let (_base, mesh, outbox) = fixture("mixed-epoch", None);
         let stale_id = Uuid::now_v7();
         let current_id = Uuid::now_v7();
         let stale = created(&stale_id.to_string(), shareable_metadata()); // epoch 1
@@ -2075,7 +2071,7 @@ mod tests {
     /// itself stays node-local: the wire format is unchanged.
     #[test]
     fn a_published_fact_keeps_the_curated_metadata_envelope() {
-        let (mesh, outbox) = fixture("curated-envelope", None);
+        let (_base, mesh, outbox) = fixture("curated-envelope", None);
         let id = Uuid::now_v7();
         let topology = json!({
             "component": "api-gateway",
@@ -2133,7 +2129,7 @@ mod tests {
 
     #[test]
     fn apply_one_signs_record_when_signing_key_exists_and_bundle_roundtrip() {
-        let (mesh, outbox) = fixture("sign-bundle", None);
+        let (_base, mesh, outbox) = fixture("sign-bundle", None);
         let id = Uuid::now_v7();
         // Pre-create a valid Ed25519 signing key inside the mesh.
         let key_dir = mesh.root().join(".neurostrata-mesh");
@@ -2240,7 +2236,7 @@ mod tests {
     /// FAILS on the pre-fix order, passes after.
     #[test]
     fn a_preserved_lifecycle_record_verifies_against_its_stored_signature() {
-        let (mesh, outbox) = fixture("sign-after-preserve-lifecycle", None);
+        let (_base, mesh, outbox) = fixture("sign-after-preserve-lifecycle", None);
         let _key_path = signing_key(&mesh);
         let id = Uuid::now_v7();
 
@@ -2296,7 +2292,7 @@ mod tests {
     /// FAILS on the pre-fix order, passes after.
     #[test]
     fn a_record_with_a_rebuilt_rdf_block_verifies_against_its_stored_signature() {
-        let (mesh, outbox) = fixture("sign-after-rebuild-rdf", None);
+        let (_base, mesh, outbox) = fixture("sign-after-rebuild-rdf", None);
         let _key_path = signing_key(&mesh);
         let id = Uuid::now_v7();
         let successor = Uuid::now_v7();
@@ -2385,7 +2381,7 @@ mod tests {
     /// FAILS on the pre-fix order, passes after.
     #[test]
     fn a_preserved_record_whose_existing_record_has_no_rdf_block_verifies() {
-        let (mesh, outbox) = fixture("sign-after-preserve-no-rdf", None);
+        let (_base, mesh, outbox) = fixture("sign-after-preserve-no-rdf", None);
         let _key_path = signing_key(&mesh);
         let id = Uuid::now_v7();
 
@@ -2481,7 +2477,7 @@ mod tests {
     /// existing-record block) would silently pass the second drain.
     #[test]
     fn a_corrupt_signing_key_still_fails_the_drain_after_the_reorder() {
-        let (mesh, outbox) = fixture("sign-corrupt-key", None);
+        let (_base, mesh, outbox) = fixture("sign-corrupt-key", None);
         let key_path = mesh.root().join(".neurostrata-mesh").join("signing.key");
         std::fs::create_dir_all(key_path.parent().unwrap()).unwrap();
         std::fs::write(&key_path, b"not a PEM private key").unwrap();
@@ -2566,7 +2562,7 @@ mod tests {
     /// already applied (mirroring test (c)'s phases).
     #[test]
     fn a_loadable_but_unsignable_signing_key_still_fails_the_drain_after_the_reorder() {
-        let (mesh, outbox) = fixture("sign-unsignable-key", None);
+        let (_base, mesh, outbox) = fixture("sign-unsignable-key", None);
         let key_path = unsignable_signing_key(&mesh);
 
         let id = Uuid::now_v7();
@@ -2635,7 +2631,7 @@ mod tests {
     /// than on this test alone.
     #[test]
     fn a_fresh_record_with_no_existing_counterpart_signs_exactly_as_before() {
-        let (mesh, outbox) = fixture("sign-fresh-unaffected", None);
+        let (_base, mesh, outbox) = fixture("sign-fresh-unaffected", None);
         let key_path = signing_key(&mesh);
         let id = Uuid::now_v7();
         outbox
@@ -2752,7 +2748,7 @@ mod tests {
     #[test]
     fn drain_with_bundle_opt_in_writes_a_local_bundle_for_exactly_the_committed_records() {
         let _env = BundleEnvGuard::new();
-        let (mesh, outbox) = fixture("bundle-opt-in", None);
+        let (_base, mesh, outbox) = fixture("bundle-opt-in", None);
         let id1 = Uuid::now_v7();
         let id2 = Uuid::now_v7();
         outbox
@@ -2812,7 +2808,7 @@ mod tests {
     #[test]
     fn a_failed_bundle_write_is_reported_and_the_drain_still_publishes() {
         let _env = BundleEnvGuard::new();
-        let (mesh, outbox) = fixture("bundle-write-fails", None);
+        let (_base, mesh, outbox) = fixture("bundle-write-fails", None);
 
         // Fault injection: a regular FILE at `<root>/bundles`, where
         // `write_compressed_bundle` must create a directory — its
@@ -2859,7 +2855,7 @@ mod tests {
     #[test]
     fn a_successful_bundle_write_does_not_dirty_the_checkout() {
         let _env = BundleEnvGuard::new();
-        let (mesh, outbox) = fixture("bundle-clean-status", None);
+        let (_base, mesh, outbox) = fixture("bundle-clean-status", None);
 
         // Pin the documented default explicitly: untracked files are
         // shown normally, so an un-ignored bundle WOULD appear below.
@@ -2901,7 +2897,7 @@ mod tests {
     #[test]
     fn a_failed_drain_commit_writes_no_bundle() {
         let _env = BundleEnvGuard::new();
-        let (mesh, outbox) = fixture("bundle-commit-fails", None);
+        let (_base, mesh, outbox) = fixture("bundle-commit-fails", None);
 
         // Fault injection: a pre-commit hook that always fails, so
         // `commit_all`'s `git commit` is refused.
@@ -2944,7 +2940,7 @@ mod tests {
     /// file untouched.
     #[test]
     fn independent_taxonomy_creation_at_same_derived_uuid_preserves_conflict_without_overwrite() {
-        let (mesh, outbox) = fixture("taxonomy-conflict-249", None);
+        let (_base, mesh, outbox) = fixture("taxonomy-conflict-249", None);
         let raw_id = "concept-ns--graph-rag-v1";
         let derived_uuid =
             parse_or_derive_mesh_uuid("ns", "concept", raw_id).expect("derived taxonomy uuid");
@@ -3029,7 +3025,7 @@ mod tests {
     /// and the record stayed Active.
     #[test]
     fn a_lower_sequence_from_another_outbox_applies_instead_of_being_dropped() {
-        let (mesh, outbox) = fixture("cross-origin-lifecycle", None);
+        let (_base, mesh, outbox) = fixture("cross-origin-lifecycle", None);
         let id = Uuid::now_v7();
 
         let mut create = created(&id.to_string(), shareable_metadata());
@@ -3069,7 +3065,7 @@ mod tests {
     /// reach collision handling instead of being dropped as stale.
     #[test]
     fn a_recreated_outbox_cannot_overwrite_an_existing_definition() {
-        let (mesh, outbox) = fixture("recreated-outbox-definition", None);
+        let (_base, mesh, outbox) = fixture("recreated-outbox-definition", None);
         let id = Uuid::now_v7();
 
         let mut first = created(&id.to_string(), shareable_metadata());
@@ -3100,7 +3096,7 @@ mod tests {
     /// mutation is later.
     #[test]
     fn a_delayed_older_event_cannot_roll_back_newer_state() {
-        let (mesh, outbox) = fixture("cross-origin-delayed", None);
+        let (_base, mesh, outbox) = fixture("cross-origin-delayed", None);
         let id = Uuid::now_v7();
 
         let mut create = created(&id.to_string(), shareable_metadata());
@@ -3147,7 +3143,7 @@ mod tests {
     /// origin's newer event.
     #[test]
     fn a_reused_generation_does_not_let_another_outbox_roll_back_newer_state() {
-        let (mesh, outbox) = fixture("generation-reuse", None);
+        let (_base, mesh, outbox) = fixture("generation-reuse", None);
         let id = Uuid::now_v7();
 
         let mut create = created(&id.to_string(), shareable_metadata());
@@ -3207,7 +3203,7 @@ mod tests {
     /// would be suppressed as a replay.
     #[test]
     fn a_legacy_aggregate_does_not_vouch_for_a_reused_generation_origin() {
-        let (mesh, outbox) = fixture("legacy-aggregate-origin", None);
+        let (_base, mesh, outbox) = fixture("legacy-aggregate-origin", None);
         let id = Uuid::now_v7();
         let mut create = created(&id.to_string(), shareable_metadata());
         create.ts = 1_700_000_500;
@@ -3254,7 +3250,7 @@ mod tests {
     /// verified.
     #[test]
     fn the_signing_payload_covers_the_origin_metadata() {
-        let (mesh, outbox) = fixture("signing-payload-origin", None);
+        let (_base, mesh, outbox) = fixture("signing-payload-origin", None);
         let _key_path = signing_key(&mesh);
         let id = Uuid::now_v7();
         let mut create = created(&id.to_string(), shareable_metadata());
@@ -3583,7 +3579,7 @@ mod tests {
     /// record never recorded.
     #[test]
     fn a_supersession_keeps_its_applied_time_across_origin_changes() {
-        let (mesh, outbox) = fixture("cross-origin-supersession-time", None);
+        let (_base, mesh, outbox) = fixture("cross-origin-supersession-time", None);
         let id = Uuid::now_v7();
         let newer_target = Uuid::now_v7();
         let delayed_target = Uuid::now_v7();
@@ -3638,7 +3634,7 @@ mod tests {
     /// per-origin watermark must.
     #[test]
     fn a_crash_replayed_supersession_cannot_overwrite_an_intervening_archive() {
-        let (mesh, _outbox) = fixture("intervened-replay", None);
+        let (_base, mesh, _outbox) = fixture("intervened-replay", None);
         let id = Uuid::now_v7();
         let policy = mesh.manifest().policy.clone();
         let epoch = mesh.manifest().epoch;
@@ -3700,7 +3696,7 @@ mod tests {
     #[test]
     fn equal_second_independent_events_converge_on_one_winner() {
         fn run(high_first: bool) -> (Option<Uuid>, ApplyOutcome) {
-            let (mesh, _outbox) = fixture("equal-second-order", None);
+            let (_base, mesh, _outbox) = fixture("equal-second-order", None);
             let id = Uuid::now_v7();
             let policy = mesh.manifest().policy.clone();
             let epoch = mesh.manifest().epoch;
@@ -3771,7 +3767,7 @@ mod tests {
     /// one instead of preserving both.
     #[test]
     fn a_recreated_outbox_cannot_overwrite_structured_metadata() {
-        let (mesh, outbox) = fixture("recreated-outbox-metadata", None);
+        let (_base, mesh, outbox) = fixture("recreated-outbox-metadata", None);
         let raw_id = "concept-agent-memory-v1";
         let derived = super::parse_or_derive_mesh_uuid("ns", "concept", raw_id).unwrap();
 

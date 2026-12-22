@@ -1395,9 +1395,8 @@ mod tests {
     }
 
     /// A fresh temp cache root for the verifier fixtures.
-    fn fresh_cache_dir(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("ns-checksum-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+    fn fresh_cache_dir(tag: &str) -> crate::test_support::TempTestDir {
+        let dir = crate::test_support::temp_test_dir(&format!("ns-checksum-{tag}"));
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }
@@ -1437,7 +1436,6 @@ mod tests {
         let err = verify_model_checksum(&dir, &EmbeddingModel::NomicEmbedTextV15, "deadbeef")
             .unwrap_err();
         assert!(err.to_string().contains("checksum mismatch"), "{err}");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1446,7 +1444,6 @@ mod tests {
         let err = verify_model_checksum(&dir, &EmbeddingModel::NomicEmbedTextV15, "deadbeef")
             .unwrap_err();
         assert!(err.to_string().contains("model file not found"), "{err}");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1463,7 +1460,6 @@ mod tests {
         );
         verify_model_checksum(&dir, &EmbeddingModel::NomicEmbedTextV15, &sha256_hex(bytes))
             .expect("the default model verifies against the file fastembed loads");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1525,7 +1521,6 @@ mod tests {
             verify_model_checksum(&dir, &EmbeddingModel::BGESmallENV15Q, &sha256_hex(b"decoy"))
                 .unwrap_err();
         assert!(err.to_string().contains("checksum mismatch"), "{err}");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1552,7 +1547,6 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("refs/main"), "{err}");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1572,7 +1566,6 @@ mod tests {
         std::fs::write(model_dir.join("refs").join("main"), "testrev").unwrap();
         verify_model_checksum(&dir, &EmbeddingModel::NomicEmbedTextV15, &sha256_hex(bytes))
             .expect("a valid refs/main selects its snapshot");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1608,7 +1601,8 @@ mod tests {
         let previous = std::env::var("NEUROSTRATA_MODEL").ok();
         std::env::set_var("NEUROSTRATA_MODEL", "");
 
-        let root = std::env::temp_dir().join(format!("ns-pin-proxy-{}", std::process::id()));
+        let root_tmp = crate::test_support::temp_test_dir("ns-pin-proxy");
+        let root = root_tmp.path().join("ns-pin-proxy");
         let _ = std::fs::remove_dir_all(&root);
         let config_dir = root.join("config");
         std::fs::create_dir_all(&config_dir).unwrap();

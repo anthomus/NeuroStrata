@@ -299,7 +299,6 @@ mod tests {
     use super::*;
     use crate::events::{RecursionToken, ThalamicBus, ThalamicPulse};
     use crate::store::LadybugStore;
-    use std::path::PathBuf;
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
@@ -322,13 +321,9 @@ mod tests {
 
     /// A fresh store per test, in a directory named after the test, so a
     /// leftover from an earlier run can never be read back as this run's output.
-    fn scratch(tag: &str) -> (PathBuf, LadybugStore) {
-        let dir = std::env::temp_dir().join(format!(
-            "neurostrata-freshness-dirty-test-{}-{}",
-            std::process::id(),
-            tag
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
+    fn scratch(tag: &str) -> (crate::test_support::TempTestDir, LadybugStore) {
+        let dir =
+            crate::test_support::temp_test_dir(&format!("neurostrata-freshness-dirty-test-{tag}"));
         std::fs::create_dir_all(&dir).unwrap();
         let store = LadybugStore::for_testing(
             dir.join("freshness.lbug").to_string_lossy().to_string(),
@@ -345,8 +340,14 @@ mod tests {
     /// so a namespace that has just seen a mutation always has the `Memory`
     /// table. A fixture that skipped it would fail with `Table Memory does not
     /// exist` and prove nothing about the subscriber.
-    async fn wired(tag: &str, namespaces: &[&str]) -> (PathBuf, ThalamicBus, Arc<LadybugStore>) {
-        let (dir, store) = scratch(tag);
+    async fn wired(tag: &str, namespaces: &[&str]) -> (ThalamicBus, Arc<LadybugStore>) {
+        // The bus dispatcher keeps its own handle to the store, so the folder
+        // guard lives inside the store and goes only when the last handle does.
+        let store = LadybugStore::for_testing_in_temp(
+            &format!("neurostrata-freshness-dirty-test-{tag}"),
+            TEST_DIMENSIONS,
+        )
+        .expect("a throwaway store opens");
         for namespace in namespaces {
             store
                 .init(namespace)
@@ -357,7 +358,7 @@ mod tests {
         let bus = ThalamicBus::new(16);
         bus.attach_store(store.clone());
         bus.register(Box::new(ExportFreshnessDirty::new(TEST_DIMENSIONS)));
-        (dir, bus, store)
+        (bus, store)
     }
 
     async fn flag_of(store: &LadybugStore, namespace: &str) -> Option<MemoryPayload> {
@@ -412,7 +413,7 @@ mod tests {
 
     #[tokio::test]
     async fn every_storage_mutation_marks_its_namespace_dirty() {
-        let (_dir, bus, store) = wired("mutations", &["made", "revised", "retired"]).await;
+        let (bus, store) = wired("mutations", &["made", "revised", "retired"]).await;
 
         bus.emit(created("made"), &RecursionToken::root());
         bus.emit(superseded("revised"), &RecursionToken::root());
@@ -484,7 +485,7 @@ mod tests {
     /// another.
     #[tokio::test]
     async fn the_flag_is_scoped_to_one_namespace_and_one_flip_stays_one_row() {
-        let (_dir, bus, store) = wired("drill", &["a", "b"]).await;
+        let (bus, store) = wired("drill", &["a", "b"]).await;
 
         // The drill: `a` is dirtied by a Created, `b` by an Archived, and
         // neither pulse may say anything about the other namespace.
@@ -613,7 +614,7 @@ mod tests {
     /// write -- the flag would silently never land.
     #[tokio::test]
     async fn the_flag_row_round_trips_at_the_store_width() {
-        let (_dir, bus, store) = wired("width", &["sized"]).await;
+        let (bus, store) = wired("width", &["sized"]).await;
 
         bus.emit(created("sized"), &RecursionToken::root());
         tokio::time::sleep(DISPATCH_WAIT).await;
@@ -643,7 +644,7 @@ mod tests {
     /// the quiet namespace where a guard is called rarely.
     #[tokio::test]
     async fn a_guard_verdict_also_marks_the_namespace_dirty() {
-        let (_dir, bus, store) = wired("guarded", &["audited"]).await;
+        let (bus, store) = wired("guarded", &["audited"]).await;
 
         bus.emit(
             ThalamicPulse::GuardedActionFired {

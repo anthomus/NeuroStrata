@@ -4603,7 +4603,8 @@ mod tests {
 
     #[tokio::test]
     async fn valid_definition_compiles_only_in_its_namespace() {
-        let tmp = std::env::temp_dir().join(format!("ns-action-compile-{}", std::process::id()));
+        let tmp_tmp = crate::test_support::temp_test_dir("ns-action-compile");
+        let tmp = tmp_tmp.path().join("ns-action-compile");
         let _ = std::fs::remove_dir_all(&tmp);
         let store = crate::store::ladybug::LadybugStore::for_testing(&tmp, 4).expect("store");
         store.init("ns-a").await.unwrap();
@@ -4655,7 +4656,8 @@ mod tests {
 
     #[tokio::test]
     async fn malformed_raw_definition_warns_but_does_not_compile_or_block_write() {
-        let tmp = std::env::temp_dir().join(format!("ns-action-malformed-{}", std::process::id()));
+        let tmp_tmp = crate::test_support::temp_test_dir("ns-action-malformed");
+        let tmp = tmp_tmp.path().join("ns-action-malformed");
         let _ = std::fs::remove_dir_all(&tmp);
         let store = crate::store::ladybug::LadybugStore::for_testing(&tmp, 4).expect("store");
         store.init("ns-warn").await.unwrap();
@@ -4706,7 +4708,8 @@ mod tests {
 
     #[tokio::test]
     async fn submission_rejects_unknown_missing_wrong_type_nonfinite_and_bounds() {
-        let tmp = std::env::temp_dir().join(format!("ns-action-params-{}", std::process::id()));
+        let tmp_tmp = crate::test_support::temp_test_dir("ns-action-params");
+        let tmp = tmp_tmp.path().join("ns-action-params");
         let _ = std::fs::remove_dir_all(&tmp);
         let store = crate::store::ladybug::LadybugStore::for_testing(&tmp, 4).expect("store");
         store.init("ns-params").await.unwrap();
@@ -4850,7 +4853,8 @@ mod tests {
     /// metadata or on an untyped parameter bag being re-read.
     #[tokio::test]
     async fn apply_stamps_connector_target_binding_in_nested_receipt() {
-        let tmp = std::env::temp_dir().join(format!("ns-action-binding-{}", std::process::id()));
+        let tmp_tmp = crate::test_support::temp_test_dir("ns-action-binding");
+        let tmp = tmp_tmp.path().join("ns-action-binding");
         let _ = std::fs::remove_dir_all(&tmp);
         let store = crate::store::ladybug::LadybugStore::for_testing(&tmp, 4).expect("store");
         let ns = "ns-bind";
@@ -4945,7 +4949,8 @@ mod tests {
 
     #[tokio::test]
     async fn targets_are_typed_namespace_local_and_rebac_checked_for_every_effect() {
-        let tmp = std::env::temp_dir().join(format!("ns-action-targets-{}", std::process::id()));
+        let tmp_tmp = crate::test_support::temp_test_dir("ns-action-targets");
+        let tmp = tmp_tmp.path().join("ns-action-targets");
         let _ = std::fs::remove_dir_all(&tmp);
         let store = crate::store::ladybug::LadybugStore::for_testing(&tmp, 4).expect("store");
         store.init("ns-a").await.unwrap();
@@ -5130,7 +5135,8 @@ mod tests {
 
     #[tokio::test]
     async fn non_admin_cannot_impersonate_admin_and_viewer_cannot_apply() {
-        let tmp = std::env::temp_dir().join(format!("ns-action-rebac-{}", std::process::id()));
+        let tmp_tmp = crate::test_support::temp_test_dir("ns-action-rebac");
+        let tmp = tmp_tmp.path().join("ns-action-rebac");
         let _ = std::fs::remove_dir_all(&tmp);
         let store = crate::store::ladybug::LadybugStore::for_testing(&tmp, 4).expect("store");
         store.init("ns-sec").await.unwrap();
@@ -5284,7 +5290,8 @@ mod tests {
 
     #[tokio::test]
     async fn ask_binds_hostile_text_without_changing_query_structure() {
-        let tmp = std::env::temp_dir().join(format!("ns-action-inject-{}", std::process::id()));
+        let tmp_tmp = crate::test_support::temp_test_dir("ns-action-inject");
+        let tmp = tmp_tmp.path().join("ns-action-inject");
         let _ = std::fs::remove_dir_all(&tmp);
         let store = crate::store::ladybug::LadybugStore::for_testing(&tmp, 4).expect("store");
         store.init("ns-inj").await.unwrap();
@@ -5351,7 +5358,8 @@ mod tests {
 
     #[tokio::test]
     async fn malformed_select_service_update_timeout_and_large_algebra_fail_without_writes() {
-        let tmp = std::env::temp_dir().join(format!("ns-action-ask-fail-{}", std::process::id()));
+        let tmp_tmp = crate::test_support::temp_test_dir("ns-action-ask-fail");
+        let tmp = tmp_tmp.path().join("ns-action-ask-fail");
         let _ = std::fs::remove_dir_all(&tmp);
         let store = crate::store::ladybug::LadybugStore::for_testing(&tmp, 4).expect("store");
         store.init("ns-ask").await.unwrap();
@@ -5453,7 +5461,8 @@ mod tests {
 
     #[tokio::test]
     async fn twin_precondition_requires_finite_value_in_range() {
-        let tmp = std::env::temp_dir().join(format!("ns-action-twin-pre-{}", std::process::id()));
+        let tmp_tmp = crate::test_support::temp_test_dir("ns-action-twin-pre");
+        let tmp = tmp_tmp.path().join("ns-action-twin-pre");
         let _ = std::fs::remove_dir_all(&tmp);
         let store = crate::store::ladybug::LadybugStore::for_testing(&tmp, 4).expect("store");
         store.init("ns-twin").await.unwrap();
@@ -5582,7 +5591,8 @@ mod tests {
 
     #[tokio::test]
     async fn set_twin_state_stages_version_and_complete_delta() {
-        let tmp = std::env::temp_dir().join(format!("ns-action-stage-twin-{}", std::process::id()));
+        let tmp_tmp = crate::test_support::temp_test_dir("ns-action-stage-twin");
+        let tmp = tmp_tmp.path().join("ns-action-stage-twin");
         let _ = std::fs::remove_dir_all(&tmp);
         let store = crate::store::ladybug::LadybugStore::for_testing(&tmp, 4).expect("store");
         store.init("ns-stage-twin").await.unwrap();
@@ -5728,7 +5738,8 @@ mod tests {
 
     #[tokio::test]
     async fn twin_id_with_a_space_stages_and_reverts_dr2_valid_physical_ids() {
-        let tmp = std::env::temp_dir().join(format!("ns-action-twin-space-{}", std::process::id()));
+        let tmp_tmp = crate::test_support::temp_test_dir("ns-action-twin-space");
+        let tmp = tmp_tmp.path().join("ns-action-twin-space");
         let _ = std::fs::remove_dir_all(&tmp);
         let store = crate::store::ladybug::LadybugStore::for_testing(&tmp, 4).expect("store");
         let ns = "ns-twin-space";
@@ -5889,7 +5900,8 @@ mod tests {
 
     #[tokio::test]
     async fn supersede_and_upsert_capture_full_before_images_and_created_ids() {
-        let tmp = std::env::temp_dir().join(format!("ns-action-stage-sup-{}", std::process::id()));
+        let tmp_tmp = crate::test_support::temp_test_dir("ns-action-stage-sup");
+        let tmp = tmp_tmp.path().join("ns-action-stage-sup");
         let _ = std::fs::remove_dir_all(&tmp);
         let store = crate::store::ladybug::LadybugStore::for_testing(&tmp, 4).expect("store");
         store.init("ns-stage-sup").await.unwrap();
@@ -6081,7 +6093,8 @@ mod tests {
 
     #[tokio::test]
     async fn link_edge_records_existed_before_and_task_transition_captures_history() {
-        let tmp = std::env::temp_dir().join(format!("ns-action-stage-edge-{}", std::process::id()));
+        let tmp_tmp = crate::test_support::temp_test_dir("ns-action-stage-edge");
+        let tmp = tmp_tmp.path().join("ns-action-stage-edge");
         let _ = std::fs::remove_dir_all(&tmp);
         let store = crate::store::ladybug::LadybugStore::for_testing(&tmp, 4).expect("store");
         store.init("ns-stage-edge").await.unwrap();
@@ -6314,8 +6327,8 @@ mod tests {
 
     #[tokio::test]
     async fn link_edge_applies_to_a_legacy_bare_path_row_without_minting_a_new_one() {
-        let tmp =
-            std::env::temp_dir().join(format!("ns-action-legacy-edge-{}", std::process::id()));
+        let tmp_tmp = crate::test_support::temp_test_dir("ns-action-legacy-edge");
+        let tmp = tmp_tmp.path().join("ns-action-legacy-edge");
         let _ = std::fs::remove_dir_all(&tmp);
         let store = crate::store::ladybug::LadybugStore::for_testing(&tmp, 4).expect("store");
         let ns = "ns-legacy-edge";
@@ -6467,7 +6480,8 @@ mod tests {
 
     #[tokio::test]
     async fn supersede_memory_applies_to_a_legacy_file_path_row() {
-        let tmp = std::env::temp_dir().join(format!("ns-action-legacy-sup-{}", std::process::id()));
+        let tmp_tmp = crate::test_support::temp_test_dir("ns-action-legacy-sup");
+        let tmp = tmp_tmp.path().join("ns-action-legacy-sup");
         let _ = std::fs::remove_dir_all(&tmp);
         let store = crate::store::ladybug::LadybugStore::for_testing(&tmp, 4).expect("store");
         let ns = "ns-legacy-supersede";
@@ -6589,8 +6603,8 @@ mod tests {
 
     #[tokio::test]
     async fn transition_task_applies_to_a_legacy_id_task_row() {
-        let tmp =
-            std::env::temp_dir().join(format!("ns-action-legacy-task-{}", std::process::id()));
+        let tmp_tmp = crate::test_support::temp_test_dir("ns-action-legacy-task");
+        let tmp = tmp_tmp.path().join("ns-action-legacy-task");
         let _ = std::fs::remove_dir_all(&tmp);
         let store = crate::store::ladybug::LadybugStore::for_testing(&tmp, 4).expect("store");
         let ns = "ns-legacy-transition";
@@ -6760,8 +6774,8 @@ mod tests {
 
     #[tokio::test]
     async fn any_staged_shacl_violation_rejects_all_rows_and_receipt_before_write() {
-        let tmp =
-            std::env::temp_dir().join(format!("ns-action-stage-shacl-{}", std::process::id()));
+        let tmp_tmp = crate::test_support::temp_test_dir("ns-action-stage-shacl");
+        let tmp = tmp_tmp.path().join("ns-action-stage-shacl");
         let _ = std::fs::remove_dir_all(&tmp);
         let store = crate::store::ladybug::LadybugStore::for_testing(&tmp, 4).expect("store");
         store.init("ns-stage-shacl").await.unwrap();
@@ -6848,8 +6862,8 @@ mod tests {
 
     #[tokio::test]
     async fn action_batch_commits_every_row_edge_and_receipt_together() {
-        let tmp =
-            std::env::temp_dir().join(format!("ns-action-batch-commit-{}", std::process::id()));
+        let tmp_tmp = crate::test_support::temp_test_dir("ns-action-batch-commit");
+        let tmp = tmp_tmp.path().join("ns-action-batch-commit");
         let _ = std::fs::remove_dir_all(&tmp);
         let store = crate::store::ladybug::LadybugStore::for_testing(&tmp, 4).expect("store");
         store.init("ns-batch-commit").await.unwrap();
@@ -7032,8 +7046,8 @@ mod tests {
 
     #[tokio::test]
     async fn fault_after_first_write_rolls_back_effects_receipt_edges_and_indexes() {
-        let tmp =
-            std::env::temp_dir().join(format!("ns-action-batch-rollback-{}", std::process::id()));
+        let tmp_tmp = crate::test_support::temp_test_dir("ns-action-batch-rollback");
+        let tmp = tmp_tmp.path().join("ns-action-batch-rollback");
         let _ = std::fs::remove_dir_all(&tmp);
         let store = crate::store::ladybug::LadybugStore::for_testing(&tmp, 4).expect("store");
         store.init("ns-batch-rb").await.unwrap();
@@ -7180,7 +7194,8 @@ mod tests {
 
     #[tokio::test]
     async fn stale_expected_head_conflicts_before_any_write() {
-        let tmp = std::env::temp_dir().join(format!("ns-action-batch-cas-{}", std::process::id()));
+        let tmp_tmp = crate::test_support::temp_test_dir("ns-action-batch-cas");
+        let tmp = tmp_tmp.path().join("ns-action-batch-cas");
         let _ = std::fs::remove_dir_all(&tmp);
         let store = crate::store::ladybug::LadybugStore::for_testing(&tmp, 4).expect("store");
         store.init("ns-batch-cas").await.unwrap();
@@ -7318,7 +7333,8 @@ mod tests {
 
     #[tokio::test]
     async fn derived_indexes_refresh_only_after_successful_commit() {
-        let tmp = std::env::temp_dir().join(format!("ns-action-batch-idx-{}", std::process::id()));
+        let tmp_tmp = crate::test_support::temp_test_dir("ns-action-batch-idx");
+        let tmp = tmp_tmp.path().join("ns-action-batch-idx");
         let _ = std::fs::remove_dir_all(&tmp);
         let store = crate::store::ladybug::LadybugStore::for_testing(&tmp, 4).expect("store");
         store.init("ns-batch-idx").await.unwrap();
@@ -7436,10 +7452,8 @@ mod tests {
         // an undo leaves tasks as they are. Without it, every other effect
         // is undone.
         for with_task in [true, false] {
-            let tmp = std::env::temp_dir().join(format!(
-                "ns-action-apply-revert-{}-{with_task}",
-                std::process::id()
-            ));
+            let tmp_tmp = crate::test_support::temp_test_dir("ns-action-apply-revert");
+            let tmp = tmp_tmp.path().join("ns-action-apply-revert");
             let _ = std::fs::remove_dir_all(&tmp);
             let store = crate::store::ladybug::LadybugStore::for_testing(&tmp, 4).expect("store");
             store.init("ns-all-five").await.unwrap();
@@ -7989,7 +8003,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_valid_task_receipt_undo_requires_required_role_and_writes_nothing() {
-        let tmp = std::env::temp_dir().join(format!("ns-action-undo-auth-{}", std::process::id()));
+        let tmp_tmp = crate::test_support::temp_test_dir("ns-action-undo-auth");
+        let tmp = tmp_tmp.path().join("ns-action-undo-auth");
         let _ = std::fs::remove_dir_all(&tmp);
         let store = crate::store::ladybug::LadybugStore::for_testing(&tmp, 4).expect("store");
         let ns = "ns-undo-auth";
@@ -8048,8 +8063,8 @@ mod tests {
     /// A task-step undo must not commit while a handler holds the row's lock.
     #[tokio::test]
     async fn action_revert_transition_shares_the_task_lock_with_handlers() {
-        let tmp =
-            std::env::temp_dir().join(format!("ns-action-revert-lock-{}", std::process::id()));
+        let tmp_tmp = crate::test_support::temp_test_dir("ns-action-revert-lock");
+        let tmp = tmp_tmp.path().join("ns-action-revert-lock");
         let _ = std::fs::remove_dir_all(&tmp);
         let store = crate::store::ladybug::LadybugStore::for_testing(&tmp, 4).expect("store");
         let ns = "ns-action-revert-lock";
@@ -8121,8 +8136,8 @@ mod tests {
 
     #[tokio::test]
     async fn revert_refuses_stale_and_double_revert_without_writes() {
-        let tmp =
-            std::env::temp_dir().join(format!("ns-action-revert-stale-{}", std::process::id()));
+        let tmp_tmp = crate::test_support::temp_test_dir("ns-action-revert-stale");
+        let tmp = tmp_tmp.path().join("ns-action-revert-stale");
         let _ = std::fs::remove_dir_all(&tmp);
         let store = crate::store::ladybug::LadybugStore::for_testing(&tmp, 4).expect("store");
         store.init("ns-rev-stale").await.unwrap();
@@ -8312,7 +8327,8 @@ mod tests {
 
     #[tokio::test]
     async fn force_requires_admin_or_owner_and_is_audited() {
-        let tmp = std::env::temp_dir().join(format!("ns-action-force-{}", std::process::id()));
+        let tmp_tmp = crate::test_support::temp_test_dir("ns-action-force");
+        let tmp = tmp_tmp.path().join("ns-action-force");
         let _ = std::fs::remove_dir_all(&tmp);
         let store = crate::store::ladybug::LadybugStore::for_testing(&tmp, 4).expect("store");
         store.init("ns-force").await.unwrap();
@@ -8504,7 +8520,8 @@ mod tests {
 
     #[tokio::test]
     async fn receipt_versions_are_immutable_and_log_is_bounded_newest_first_and_redacted() {
-        let tmp = std::env::temp_dir().join(format!("ns-action-log-{}", std::process::id()));
+        let tmp_tmp = crate::test_support::temp_test_dir("ns-action-log");
+        let tmp = tmp_tmp.path().join("ns-action-log");
         let _ = std::fs::remove_dir_all(&tmp);
         let store = crate::store::ladybug::LadybugStore::for_testing(&tmp, 4).expect("store");
         store.init("ns-log").await.unwrap();
@@ -8667,7 +8684,8 @@ mod tests {
 
     #[tokio::test]
     async fn rejected_apply_has_no_receipt_and_validate_never_writes() {
-        let tmp = std::env::temp_dir().join(format!("ns-action-reject-val-{}", std::process::id()));
+        let tmp_tmp = crate::test_support::temp_test_dir("ns-action-reject-val");
+        let tmp = tmp_tmp.path().join("ns-action-reject-val");
         let _ = std::fs::remove_dir_all(&tmp);
         let store = crate::store::ladybug::LadybugStore::for_testing(&tmp, 4).expect("store");
         store.init("ns-rej-val").await.unwrap();
@@ -8812,8 +8830,8 @@ mod tests {
 
     #[tokio::test]
     async fn concurrent_define_action_same_slug_rejects_duplicate_atomically() {
-        let tmp =
-            std::env::temp_dir().join(format!("ns-action-concurrent-slug-{}", std::process::id()));
+        let tmp_tmp = crate::test_support::temp_test_dir("ns-action-concurrent-slug");
+        let tmp = tmp_tmp.path().join("ns-action-concurrent-slug");
         let _ = std::fs::remove_dir_all(&tmp);
         let store = std::sync::Arc::new(
             crate::store::ladybug::LadybugStore::for_testing(&tmp, 4).expect("store"),
@@ -8879,8 +8897,8 @@ mod tests {
 
     #[tokio::test]
     async fn define_action_bounds_the_stored_id_for_an_eighty_character_slug() {
-        let tmp =
-            std::env::temp_dir().join(format!("ns-action-bounded-slug-{}", std::process::id()));
+        let tmp_tmp = crate::test_support::temp_test_dir("ns-action-bounded-slug");
+        let tmp = tmp_tmp.path().join("ns-action-bounded-slug");
         let _ = std::fs::remove_dir_all(&tmp);
         let store = crate::store::ladybug::LadybugStore::for_testing(&tmp, 4).expect("store");
         store.init("ns-bounded-slug").await.unwrap();
@@ -8959,10 +8977,8 @@ mod tests {
 
     #[tokio::test]
     async fn revert_multi_effect_set_twin_state_on_same_twin_chains_through_staged_state() {
-        let tmp = std::env::temp_dir().join(format!(
-            "ns-action-multi-twin-revert-{}",
-            std::process::id()
-        ));
+        let tmp_tmp = crate::test_support::temp_test_dir("ns-action-multi-twin-revert");
+        let tmp = tmp_tmp.path().join("ns-action-multi-twin-revert");
         let _ = std::fs::remove_dir_all(&tmp);
         let store = crate::store::ladybug::LadybugStore::for_testing(&tmp, 4).expect("store");
         let ns = "ns-multi-twin-rev";
@@ -9115,7 +9131,8 @@ mod tests {
     /// it: another effect that changed the row after the step is refused.
     #[tokio::test]
     async fn a_task_steps_row_passes_only_as_the_step_wrote_it() {
-        let tmp = std::env::temp_dir().join(format!("ns-action-step-row-{}", std::process::id()));
+        let tmp_tmp = crate::test_support::temp_test_dir("ns-action-step-row");
+        let tmp = tmp_tmp.path().join("ns-action-step-row");
         let _ = std::fs::remove_dir_all(&tmp);
         let store = crate::store::ladybug::LadybugStore::for_testing(&tmp, 4).expect("store");
         let ns = "ns-step-row";
@@ -9165,7 +9182,8 @@ mod tests {
     /// check refuses it, and the task and the facts stay as they were.
     #[tokio::test]
     async fn a_forced_undo_that_reaches_a_task_through_a_supersede_chain_is_refused() {
-        let tmp = std::env::temp_dir().join(format!("ns-action-undo-chain-{}", std::process::id()));
+        let tmp_tmp = crate::test_support::temp_test_dir("ns-action-undo-chain");
+        let tmp = tmp_tmp.path().join("ns-action-undo-chain");
         let _ = std::fs::remove_dir_all(&tmp);
         let store = crate::store::ladybug::LadybugStore::for_testing(&tmp, 4).expect("store");
         let ns = "ns-undo-chain";
@@ -9260,7 +9278,8 @@ mod tests {
     /// refused with no writes; valid task receipts undo as a new step.
     #[tokio::test]
     async fn an_undo_refuses_every_receipt_that_records_a_task_change() {
-        let tmp = std::env::temp_dir().join(format!("ns-action-undo-task-{}", std::process::id()));
+        let tmp_tmp = crate::test_support::temp_test_dir("ns-action-undo-task");
+        let tmp = tmp_tmp.path().join("ns-action-undo-task");
         let _ = std::fs::remove_dir_all(&tmp);
         let store = crate::store::ladybug::LadybugStore::for_testing(&tmp, 4).expect("store");
         let ns = "ns-undo-task";
@@ -9452,8 +9471,8 @@ mod tests {
 
     #[tokio::test]
     async fn revert_first_of_two_identical_upserts_is_refused_without_retiring_newer_payload() {
-        let tmp =
-            std::env::temp_dir().join(format!("ns-action-upsert-rev-guard-{}", std::process::id()));
+        let tmp_tmp = crate::test_support::temp_test_dir("ns-action-upsert-rev-guard");
+        let tmp = tmp_tmp.path().join("ns-action-upsert-rev-guard");
         let _ = std::fs::remove_dir_all(&tmp);
         let store = crate::store::ladybug::LadybugStore::for_testing(&tmp, 4).expect("store");
         let ns = "ns-upsert-rev-guard";
@@ -9668,10 +9687,8 @@ mod tests {
 
     #[tokio::test]
     async fn legacy_receipt_with_raw_topology_reverts_without_force() {
-        let tmp = std::env::temp_dir().join(format!(
-            "ns-action-legacy-topology-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let tmp_tmp = crate::test_support::temp_test_dir("ns-action-legacy-topology");
+        let tmp = tmp_tmp.path().join("ns-action-legacy-topology");
         let _ = std::fs::remove_dir_all(&tmp);
         let store = crate::store::ladybug::LadybugStore::for_testing(&tmp, 4).expect("store");
         let ns = "ns-legacy-topology-revert";
@@ -9805,10 +9822,8 @@ mod tests {
     /// raw alias. The comparison canonicalizes both sides.
     #[tokio::test]
     async fn legacy_raw_row_and_receipt_revert_without_force() {
-        let tmp = std::env::temp_dir().join(format!(
-            "ns-action-legacy-raw-both-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let tmp_tmp = crate::test_support::temp_test_dir("ns-action-legacy-raw-both");
+        let tmp = tmp_tmp.path().join("ns-action-legacy-raw-both");
         let _ = std::fs::remove_dir_all(&tmp);
         let store = crate::store::ladybug::LadybugStore::for_testing(&tmp, 4).expect("store");
         let ns = "ns-legacy-raw-both-revert";
@@ -9948,10 +9963,9 @@ mod tests {
     /// marker into provenance-gated resolution/AC4 classification.
     #[tokio::test]
     async fn action_metadata_template_cannot_mint_vault_provenance() {
-        let tmp =
-            std::env::temp_dir().join(format!("ns-action-vault-forge-{}", uuid::Uuid::new_v4()));
-        let _ = std::fs::remove_dir_all(&tmp);
-        let store = crate::store::ladybug::LadybugStore::for_testing(&tmp, 4).expect("store");
+        let store =
+            crate::store::ladybug::LadybugStore::for_testing_in_temp("ns-action-vault-forge", 4)
+                .expect("store");
         let ns = "ns-action-vault-forge";
         store.init(ns).await.unwrap();
 
@@ -10032,8 +10046,6 @@ mod tests {
             "action row must not gain exact-target provenance: {:?}",
             persisted.metadata
         );
-
-        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     /// A TransitionTask must not commit while a task handler holds the row's
@@ -10041,7 +10053,8 @@ mod tests {
     /// status and history. Both sides now take the same per-task lock.
     #[tokio::test]
     async fn action_transition_shares_the_task_lock_with_handlers() {
-        let tmp = std::env::temp_dir().join(format!("ns-action-lock-{}", std::process::id()));
+        let tmp_tmp = crate::test_support::temp_test_dir("ns-action-lock");
+        let tmp = tmp_tmp.path().join("ns-action-lock");
         let _ = std::fs::remove_dir_all(&tmp);
         let store = crate::store::ladybug::LadybugStore::for_testing(&tmp, 4).expect("store");
         let ns = "ns-action-lock";

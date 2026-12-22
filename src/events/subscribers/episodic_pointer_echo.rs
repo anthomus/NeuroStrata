@@ -361,13 +361,9 @@ mod tests {
 
     /// A fresh project root per test, named after the test so a leftover from
     /// an earlier run can never be read back as this run's output.
-    fn scratch(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "neurostrata-pointer-echo-test-{}-{}",
-            std::process::id(),
-            tag
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
+    fn scratch(tag: &str) -> crate::test_support::TempTestDir {
+        let dir =
+            crate::test_support::temp_test_dir(&format!("neurostrata-pointer-echo-test-{tag}"));
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }
@@ -542,7 +538,7 @@ mod tests {
         let root = scratch("disabled");
         let bus = ThalamicBus::new(16);
         bus.register(Box::new(EpisodicPointerEcho::with_config(
-            root.clone(),
+            root.to_path_buf(),
             buffer_off,
         )));
 
@@ -604,10 +600,6 @@ mod tests {
             !current.contains("mem-1\ttask"),
             "the rolled pointer must not be echoed again into the new current.md: {current:?}"
         );
-
-        // The scratch dir is pid-scoped, so nothing later would ever reclaim the
-        // 500KB filler.
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// An agent-authored line that happens to carry the same tab pair. Matching
@@ -653,10 +645,10 @@ mod tests {
         let primary = scratch("anchors-primary");
         let secondary = scratch("anchors-secondary");
         let mut anchors = std::collections::HashMap::new();
-        anchors.insert("AnchoredSecondProject".to_string(), secondary.clone());
+        anchors.insert("AnchoredSecondProject".to_string(), secondary.to_path_buf());
         let bus = ThalamicBus::new(16);
         bus.register(Box::new(EpisodicPointerEcho::with_anchors(
-            primary.clone(),
+            primary.to_path_buf(),
             anchors,
         )));
 
@@ -691,9 +683,6 @@ mod tests {
             !primary_text.contains("AnchoredSecondProject"),
             "the primary buffer never saw the anchored namespace: {primary_text:?}"
         );
-
-        let _ = std::fs::remove_dir_all(&primary);
-        let _ = std::fs::remove_dir_all(&secondary);
     }
 
     /// Without an explicit anchor map, a sibling checkout whose directory
@@ -731,8 +720,6 @@ mod tests {
             primary_text.contains("NowhereElseToGo"),
             "the unresolvable namespace stays on the construction root: {primary_text:?}"
         );
-
-        let _ = std::fs::remove_dir_all(&workspace);
     }
 
     /// A namespace that is not a usable directory name never anchors anywhere:
@@ -769,7 +756,7 @@ mod tests {
         let anchored = scratch("no-root-anchored");
         let rootless = EpisodicPointerEcho {
             project_root: None,
-            anchors: [("Anchored".to_string(), anchored.clone())].into(),
+            anchors: [("Anchored".to_string(), anchored.to_path_buf())].into(),
             load_config: buffer_on,
         };
         assert_eq!(rootless.root_for("NeuroStrata"), None);
@@ -822,7 +809,7 @@ mod tests {
     async fn the_production_constructor_follows_the_operator_config() {
         let root = scratch("production-config");
         let bus = ThalamicBus::new(16);
-        bus.register(Box::new(EpisodicPointerEcho::new(root.clone())));
+        bus.register(Box::new(EpisodicPointerEcho::new(root.to_path_buf())));
 
         bus.emit(created("mem-1", "task"), &RecursionToken::root());
         tokio::time::sleep(DISPATCH_WAIT).await;

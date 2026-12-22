@@ -749,7 +749,7 @@ impl Drop for CallGuard {
             if let Err(e) = append(
                 &log_path,
                 &line(
-                    &self.tool.as_deref().unwrap_or(""),
+                    self.tool.as_deref().unwrap_or(""),
                     self.namespace.as_deref(),
                     self.before,
                     after,
@@ -829,14 +829,8 @@ mod tests {
     /// A log the process cannot write is reported, not silently dropped.
     #[test]
     fn growth_log_write_failure_is_surfaced() {
-        let dir = std::env::temp_dir().join(format!(
-            "procmem-fail-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let dir_tmp = crate::test_support::temp_test_dir("procmem-fail");
+        let dir = dir_tmp.path().join("procmem-fail");
         std::fs::create_dir_all(&dir).unwrap();
         // Opening a directory as the append target fails on every platform.
         assert!(append(&dir, "{\"n\":1}").is_err());
@@ -845,24 +839,17 @@ mod tests {
 
     #[test]
     fn concurrent_appends_do_not_lose_or_interleave_lines() {
-        let path = std::env::temp_dir().join(format!(
-            "procmem-concurrent-{}-{}.log",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let mut handles = Vec::new();
-        for i in 0..16 {
-            let path = path.clone();
-            handles.push(std::thread::spawn(move || {
-                append(&path, &format!("{{\"n\":{i}}}")).expect("append");
-            }));
-        }
-        for h in handles {
-            h.join().unwrap();
-        }
+        let path_tmp = crate::test_support::temp_test_dir("procmem-concurrent");
+        let path = path_tmp.path().join("procmem-concurrent");
+        // Scoped threads all finish before the guard drops, even when one fails.
+        std::thread::scope(|scope| {
+            for i in 0..16 {
+                let path = &path;
+                scope.spawn(move || {
+                    append(path, &format!("{{\"n\":{i}}}")).expect("append");
+                });
+            }
+        });
         let text = std::fs::read_to_string(&path).unwrap();
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines.len(), 16, "no line lost: {text}");
@@ -971,7 +958,8 @@ mod tests {
 
     #[test]
     fn the_log_rolls_over_instead_of_growing_without_bound() {
-        let dir = std::env::temp_dir().join(format!("procmem-test-{}", std::process::id()));
+        let dir_tmp = crate::test_support::temp_test_dir("procmem-test");
+        let dir = dir_tmp.path().join("procmem-test");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("memory-growth.log");
         std::fs::write(&path, vec![b'x'; (MAX_LOG_BYTES + 1) as usize]).unwrap();
@@ -1002,14 +990,8 @@ mod tests {
 
     #[test]
     fn the_sampler_seam_emits_a_row_on_synthetic_growth() {
-        let dir = std::env::temp_dir().join(format!(
-            "procmem-sample-once-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let dir_tmp = crate::test_support::temp_test_dir("procmem-sample-once");
+        let dir = dir_tmp.path().join("procmem-sample-once");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("memory-growth.log");
         let mut prev: Option<u64> = None;
@@ -1065,7 +1047,8 @@ mod tests {
 
     #[tokio::test]
     async fn the_sampler_writes_rows_on_a_timer_and_stops_when_told() {
-        let dir = std::env::temp_dir().join(format!("procmem-sampler-{}", std::process::id()));
+        let dir_tmp = crate::test_support::temp_test_dir("procmem-sampler");
+        let dir = dir_tmp.path().join("procmem-sampler");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("memory-growth.log");
         let _ = std::fs::remove_file(&path);
@@ -1149,14 +1132,8 @@ mod tests {
             "delta_mb must equal rss_after_mb - rss_before_mb"
         );
 
-        let dir = std::env::temp_dir().join(format!(
-            "procmem-delta-floor-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let dir_tmp = crate::test_support::temp_test_dir("procmem-delta-floor");
+        let dir = dir_tmp.path().join("procmem-delta-floor");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("memory-growth.log");
         let mut prev = Some(100 * MB + 900 * 1024);
@@ -1212,14 +1189,8 @@ mod tests {
     #[test]
     fn append_sets_0600_permissions_on_new_and_existing_logs() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = std::env::temp_dir().join(format!(
-            "procmem-perms-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let dir_tmp = crate::test_support::temp_test_dir("procmem-perms");
+        let dir = dir_tmp.path().join("procmem-perms");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("memory-growth.log");
         std::fs::write(&path, vec![b'x'; (MAX_LOG_BYTES + 1) as usize]).unwrap();
@@ -1240,14 +1211,8 @@ mod tests {
     #[test]
     fn append_tightens_a_pre_existing_log_without_rotating() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = std::env::temp_dir().join(format!(
-            "procmem-perms-existing-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let dir_tmp = crate::test_support::temp_test_dir("procmem-perms-existing");
+        let dir = dir_tmp.path().join("procmem-perms-existing");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("memory-growth.log");
         std::fs::write(&path, "{\"old\":true}\n").unwrap();
@@ -1271,14 +1236,8 @@ mod tests {
     #[test]
     fn append_tightens_a_pre_existing_rolled_log_without_rotating() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = std::env::temp_dir().join(format!(
-            "procmem-perms-rolled-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let dir_tmp = crate::test_support::temp_test_dir("procmem-perms-rolled");
+        let dir = dir_tmp.path().join("procmem-perms-rolled");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("memory-growth.log");
         std::fs::write(&path, "{\"old\":true}\n").unwrap();

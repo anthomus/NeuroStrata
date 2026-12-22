@@ -1643,16 +1643,10 @@ mod tests {
     use super::*;
     use crate::events::ThalamicPulse;
     use std::io::Write;
-    use std::path::PathBuf;
 
-    fn scratch(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "neurostrata-event-outbox-test-{}-{}-{}",
-            std::process::id(),
-            tag,
-            uuid::Uuid::now_v7()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
+    fn scratch(tag: &str) -> crate::test_support::TempTestDir {
+        let dir =
+            crate::test_support::temp_test_dir(&format!("neurostrata-event-outbox-test-{tag}"));
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }

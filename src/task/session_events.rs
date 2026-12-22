@@ -2007,9 +2007,9 @@ mod tests {
     #[allow(clippy::await_holding_lock)]
     async fn fixture() -> Fixture {
         let guard = crate::daemon::project_root_env_test_lock();
-        let dir = std::env::temp_dir().join(format!("ns-lifecycle-{}", uuid::Uuid::new_v4()));
         let store: Arc<dyn VectorStore> = Arc::new(
-            crate::store::ladybug::LadybugStore::for_testing(&dir, 4).expect("open temp database"),
+            crate::store::ladybug::LadybugStore::for_testing_in_temp("ns-lifecycle", 4)
+                .expect("open temp database"),
         );
         store.init("global").await.unwrap();
         store.init(NS).await.unwrap();
@@ -2783,10 +2783,8 @@ mod tests {
     #[tokio::test]
     async fn a_sweep_folder_without_marker_or_registry_is_not_refreshed() {
         let guard = crate::daemon::project_root_env_test_lock();
-        let dir = std::env::temp_dir().join(format!(
-            "ns-lifecycle-unregistered-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let dir_tmp = crate::test_support::temp_test_dir("ns-lifecycle-unregistered");
+        let dir = dir_tmp.path().join("ns-lifecycle-unregistered");
         let store: Arc<dyn VectorStore> = Arc::new(
             crate::store::ladybug::LadybugStore::for_testing(&dir, 4).expect("open temp database"),
         );
@@ -5855,7 +5853,8 @@ mod tests {
     #[tokio::test]
     async fn handover_sweep_refuses_stored_folder_outside_namespace() {
         let f = fixture().await;
-        let outside = std::env::temp_dir().join(format!("ns-outside-{}", uuid::Uuid::new_v4()));
+        let outside_tmp = crate::test_support::temp_test_dir("ns-outside");
+        let outside = outside_tmp.path().join("ns-outside");
         std::fs::create_dir_all(outside.join(".NeuroStrata")).unwrap();
         let outside_session = outside.join(".NeuroStrata").join("active_session.json");
         let outside_bytes =
@@ -5874,6 +5873,5 @@ mod tests {
         assert_eq!(claim_of(&f.store, "t-out").await.holder.session_id, "ses-b");
         // Stored folder outside namespace: session file must not be refreshed.
         assert_eq!(std::fs::read(&outside_session).unwrap(), outside_bytes);
-        let _ = std::fs::remove_dir_all(&outside);
     }
 }

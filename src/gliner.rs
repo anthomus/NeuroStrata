@@ -652,9 +652,8 @@ mod tests {
     use super::*;
     use std::fs;
 
-    fn make_temp_dir(name: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("ns-gliner-{}", name));
-        let _ = std::fs::remove_dir_all(&dir);
+    fn make_temp_dir(name: &str) -> crate::test_support::TempTestDir {
+        let dir = crate::test_support::temp_test_dir(&format!("ns-gliner-{name}"));
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }
@@ -807,7 +806,6 @@ mod tests {
 
         let result = verify_bundle_sha256(&dir, &expected).unwrap();
         assert!(result);
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -820,7 +818,6 @@ mod tests {
 
         let result = verify_bundle_sha256(&dir, wrong_hash).unwrap();
         assert!(!result);
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -836,7 +833,6 @@ mod tests {
         assert!(cands.iter().all(|c| c.extractor == "heuristic-capitalized"));
         let texts: Vec<String> = cands.iter().map(|c| c.text.clone()).collect();
         assert!(texts.iter().any(|t| t == "New York City"));
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -854,7 +850,6 @@ mod tests {
         }
         // No fake sigmoid cycling: every heuristic candidate keeps score 1.0.
         assert!(cands.iter().all(|c| c.score == 1.0));
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -871,7 +866,6 @@ mod tests {
             "empty labels must default to ENTITY"
         );
         assert!(cands.iter().all(|c| c.review_only));
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -890,7 +884,6 @@ mod tests {
 
         assert!(!cands.is_empty());
         assert!(cands.iter().all(|c| c.review_only));
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1281,7 +1274,6 @@ mod tests {
         assert_eq!(&text[cands[0].start_offset..cands[0].end_offset], "Bob");
         assert!(cands[0].review_only);
         assert!(cands[0].score > 0.7 && cands[0].score < 0.75);
-        let _ = fs::remove_dir_all(&dir);
     }
 
     /// The span arm's row count must equal the triangular window count of the
@@ -1353,6 +1345,5 @@ mod tests {
             );
             assert_eq!(a.text, b.text);
         }
-        let _ = fs::remove_dir_all(&dir);
     }
 }

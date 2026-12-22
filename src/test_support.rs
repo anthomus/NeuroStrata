@@ -55,3 +55,143 @@ pub(crate) fn base_principal(base: &str) -> BasePrincipal {
         _env: env,
     }
 }
+
+/// A new, empty folder under the system temp dir, removed with everything in
+/// it when this guard drops. It reads as the folder's path (`dir.join(..)`,
+/// `&dir` where a `&Path` is wanted), so a test keeps the guard in a local
+/// for as long as it uses the folder. A helper that returns a store uses
+/// `LadybugStore::for_testing_in_temp`, which keeps the guard inside the
+/// store. Without this, every test run left its stores behind in the temp dir.
+pub(crate) struct TempTestDir {
+    /// One level inside `_dir`, so what the code under test writes beside the
+    /// path (`<path>.wal`, `<path>.outbox`) is removed too.
+    path: std::path::PathBuf,
+    _dir: tempfile::TempDir,
+}
+
+impl TempTestDir {
+    pub(crate) fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+
+    /// The same folder, named by its canonical path. For code that refuses a
+    /// symlinked ancestor: on macOS the temp root `/var` is a symlink to
+    /// `/private/var`.
+    pub(crate) fn canonicalized(self) -> Self {
+        self.map_path(|path| crate::paths::canonical(path).unwrap_or_else(|| path.to_path_buf()))
+    }
+
+    /// The same folder under another spelling of its path, for a test whose
+    /// expected values must be spelled the way the code under test does.
+    pub(crate) fn map_path(
+        mut self,
+        spell: impl FnOnce(&std::path::Path) -> std::path::PathBuf,
+    ) -> Self {
+        self.path = spell(&self.path);
+        self
+    }
+}
+
+impl std::ops::Deref for TempTestDir {
+    type Target = std::path::Path;
+    fn deref(&self) -> &std::path::Path {
+        &self.path
+    }
+}
+
+impl AsRef<std::path::Path> for TempTestDir {
+    fn as_ref(&self) -> &std::path::Path {
+        &self.path
+    }
+}
+
+/// A [`TempTestDir`] that exists and is empty. `prefix` starts its name.
+pub(crate) fn temp_test_dir(prefix: &str) -> TempTestDir {
+    let dir = temp_test_path(prefix);
+    std::fs::create_dir(&dir).expect("create a temp folder for the test");
+    dir
+}
+
+/// Like [`temp_test_dir`], but nothing exists at the path yet: for a test that
+/// opens a database there or checks that the code creates the folder.
+pub(crate) fn temp_test_path(prefix: &str) -> TempTestDir {
+    let dir = tempfile::Builder::new()
+        .prefix("ns-test-")
+        .tempdir()
+        .expect("create a temp folder for the test");
+    // The random part keeps the names of two folders with one prefix distinct.
+    let outer = dir.path().file_name().unwrap().to_string_lossy();
+    let unique = outer.trim_start_matches("ns-test-");
+    let path = dir.path().join(format!("{prefix}-{unique}"));
+    TempTestDir { path, _dir: dir }
+}
+
+impl AsRef<std::ffi::OsStr> for TempTestDir {
+    fn as_ref(&self) -> &std::ffi::OsStr {
+        self.path.as_os_str()
+    }
+}
+
+impl std::fmt::Debug for TempTestDir {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.path.fmt(f)
+    }
+}
+
+impl PartialEq<TempTestDir> for std::path::PathBuf {
+    fn eq(&self, other: &TempTestDir) -> bool {
+        *self == other.path
+    }
+}
+
+impl PartialEq<std::path::PathBuf> for TempTestDir {
+    fn eq(&self, other: &std::path::PathBuf) -> bool {
+        self.path == *other
+    }
+}
+
+impl serde::Serialize for TempTestDir {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.path.serialize(serializer)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_test_folder_goes_with_its_guard_and_so_do_files_beside_the_path() {
+        let dir = temp_test_dir("ns-guard");
+        let outer = dir.parent().unwrap().to_path_buf();
+        std::fs::write(dir.join("inside"), "x").unwrap();
+        std::fs::write(dir.with_extension("wal"), "x").unwrap();
+        drop(dir);
+        assert!(!outer.exists(), "left behind: {}", outer.display());
+    }
+
+    #[test]
+    fn a_test_folder_goes_when_the_test_panics() {
+        let outer = std::sync::Mutex::new(None);
+        let unwound = std::panic::catch_unwind(|| {
+            let dir = temp_test_dir("ns-guard-panic");
+            *outer.lock().unwrap() = Some(dir.parent().unwrap().to_path_buf());
+            std::fs::write(dir.join("inside"), "x").unwrap();
+            panic!("test failure");
+        });
+        assert!(unwound.is_err());
+        let outer = outer.into_inner().unwrap().unwrap();
+        assert!(!outer.exists(), "left behind: {}", outer.display());
+    }
+
+    #[tokio::test]
+    async fn a_store_in_temp_removes_its_folder_when_it_drops() {
+        use crate::traits::VectorStore;
+        let store = crate::store::LadybugStore::for_testing_in_temp("ns-guard-store", 4).unwrap();
+        store.init("probe").await.unwrap();
+        let outer = store.test_dir().unwrap().parent().unwrap().to_path_buf();
+        assert!(outer.exists());
+        drop(store);
+        assert!(!outer.exists(), "left behind: {}", outer.display());
+    }
+}

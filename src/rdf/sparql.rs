@@ -1199,7 +1199,8 @@ mod tests {
     #[tokio::test]
     async fn test_execute_sparql_query_live_projection() {
         use crate::traits::{MemoryPayload, VectorStore};
-        let tmp = std::env::temp_dir().join(format!("ns-sparql-proj-{}", std::process::id()));
+        let tmp_tmp = crate::test_support::temp_test_dir("ns-sparql-proj");
+        let tmp = tmp_tmp.path().join("ns-sparql-proj");
         let _ = std::fs::remove_dir_all(&tmp);
         let store = crate::store::ladybug::LadybugStore::for_testing(&tmp, 4).expect("store");
         store.init("test-sparql").await.unwrap();
@@ -1240,7 +1241,8 @@ mod tests {
     #[tokio::test]
     async fn sparql_leaves_out_a_superseded_memory_without_valid_to() {
         use crate::traits::{MemoryPayload, VectorStore};
-        let tmp = std::env::temp_dir().join(format!("ns-sparql-sup-{}", uuid::Uuid::new_v4()));
+        let tmp_tmp = crate::test_support::temp_test_dir("ns-sparql-sup");
+        let tmp = tmp_tmp.path().join("ns-sparql-sup");
         let store = crate::store::ladybug::LadybugStore::for_testing(&tmp, 4).expect("store");
         store.init("sup").await.unwrap();
         for (id, metadata) in [
@@ -1388,7 +1390,8 @@ mod tests {
     async fn test_project_sparql_dataset_filters_inactive_generations_and_dedupes() {
         use crate::traits::{MemoryPayload, VectorStore};
 
-        let tmp = std::env::temp_dir().join(format!("ns-sparql-dedup-{}", std::process::id()));
+        let tmp_tmp = crate::test_support::temp_test_dir("ns-sparql-dedup");
+        let tmp = tmp_tmp.path().join("ns-sparql-dedup");
         let _ = std::fs::remove_dir_all(&tmp);
         let store = crate::store::ladybug::LadybugStore::for_testing(&tmp, 4).expect("store");
         store.init("probe").await.unwrap();
@@ -1507,7 +1510,8 @@ mod tests {
     #[tokio::test]
     async fn test_execute_sparql_query_with_config_blocking_pool() {
         use crate::traits::{MemoryPayload, VectorStore};
-        let tmp = std::env::temp_dir().join(format!("ns-sparql-cfg-{}", std::process::id()));
+        let tmp_tmp = crate::test_support::temp_test_dir("ns-sparql-cfg");
+        let tmp = tmp_tmp.path().join("ns-sparql-cfg");
         let _ = std::fs::remove_dir_all(&tmp);
         let store = crate::store::ladybug::LadybugStore::for_testing(&tmp, 4).expect("store");
         store.init("test-sparql-cfg").await.unwrap();
@@ -1552,7 +1556,8 @@ mod tests {
     #[tokio::test]
     async fn test_sparql_polymorphic_interface_and_derived_reducer_projection() {
         use crate::traits::{MemoryPayload, VectorStore};
-        let tmp = std::env::temp_dir().join(format!("ns-sparql-twin-iface-{}", std::process::id()));
+        let tmp_tmp = crate::test_support::temp_test_dir("ns-sparql-twin-iface");
+        let tmp = tmp_tmp.path().join("ns-sparql-twin-iface");
         let _ = std::fs::remove_dir_all(&tmp);
         let store = crate::store::ladybug::LadybugStore::for_testing(&tmp, 4).expect("store");
         store.init("twin-iface").await.unwrap();

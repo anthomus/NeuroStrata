@@ -295,7 +295,8 @@ mod tests {
         assert_eq!(cfg_def.mode, "annotate");
 
         // Write temporary vocabulary file
-        let tmp = std::env::temp_dir().join("neurostrata_vocab_f21.json");
+        let tmp_dir = crate::test_support::temp_test_dir("ns-vocab-f21");
+        let tmp = tmp_dir.join("neurostrata_vocab_f21.json");
         {
             let mut f = std::fs::File::create(&tmp).unwrap();
             let vocab = serde_json::json!([
@@ -317,9 +318,6 @@ mod tests {
         // Missing vocabulary file returns Err
         let missing = load_vocabulary("/tmp/nonexistent_neurostrata_vocab_12345.json");
         assert!(missing.is_err());
-
-        // Cleanup
-        let _ = std::fs::remove_file(&tmp);
     }
 
     #[test]

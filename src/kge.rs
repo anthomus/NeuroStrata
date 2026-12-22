@@ -229,16 +229,20 @@ impl KgeModel {
         let mut entity_bytes = vec![0u8; entity_embedding_count * 4];
         model_file.read_exact(&mut entity_bytes)?;
         let entity_embeddings: Vec<f32> = entity_bytes
-            .chunks_exact(4)
-            .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| f32::from_le_bytes(*b))
             .collect();
 
         let relation_embedding_count = relation_count_stored * model_dim;
         let mut relation_bytes = vec![0u8; relation_embedding_count * 4];
         model_file.read_exact(&mut relation_bytes)?;
         let relation_embeddings: Vec<f32> = relation_bytes
-            .chunks_exact(4)
-            .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| f32::from_le_bytes(*b))
             .collect();
 
         let entity_index: Vec<usize> = (0..entity_ids.len()).collect();
@@ -607,7 +611,7 @@ pub fn cli_train(
                 if all {
                     collected.insert(id_str.clone());
                 } else {
-                    let in_scope = ns_val.map_or(true, |ns| ns == scope || ns.is_empty())
+                    let in_scope = ns_val.is_none_or(|ns| ns == scope || ns.is_empty())
                         || id_str.starts_with(&format!("{}::", scope));
                     if in_scope {
                         collected.insert(id_str.clone());
@@ -835,7 +839,8 @@ mod tests {
 
     #[test]
     fn kge_save_and_load_roundtrip() {
-        let dir = std::env::temp_dir().join(format!("neurostrata-kge-test-{}", std::process::id()));
+        let dir_tmp = crate::test_support::temp_test_dir("neurostrata-kge-test");
+        let dir = dir_tmp.path().join("neurostrata-kge-test");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let model_path = dir.join("model.bin");
@@ -861,7 +866,8 @@ mod tests {
 
     #[test]
     fn kge_load_bails_on_header_meta_version_mismatch() {
-        let dir = std::env::temp_dir().join(format!("neurostrata-kge-ver-{}", std::process::id()));
+        let dir_tmp = crate::test_support::temp_test_dir("neurostrata-kge-ver");
+        let dir = dir_tmp.path().join("neurostrata-kge-ver");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let model_path = dir.join("model.bin");

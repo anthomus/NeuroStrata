@@ -344,6 +344,7 @@ impl MeshOutbox {
     /// Build one outbox entry from a captured payload. Non-shareable types
     /// collapse to `None` (a no-op, not an error); the worker still re-checks
     /// the type as a second line of defence.
+    #[allow(clippy::too_many_arguments)]
     fn entry(
         &self,
         op: &str,
@@ -525,14 +526,8 @@ mod tests {
     /// Long enough for the dispatcher to pop the queue and run the subscriber.
     const DISPATCH_WAIT: Duration = Duration::from_millis(100);
 
-    fn scratch(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "neurostrata-mesh-outbox-sub-{}-{}-{}",
-            std::process::id(),
-            tag,
-            uuid::Uuid::now_v7()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
+    fn scratch(tag: &str) -> crate::test_support::TempTestDir {
+        let dir = crate::test_support::temp_test_dir(&format!("neurostrata-mesh-outbox-sub-{tag}"));
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }
@@ -588,9 +583,8 @@ mod tests {
         outbox_dir: PathBuf,
         wake: Arc<Notify>,
     ) -> (ThalamicBus, Arc<LadybugStore>) {
-        let dir = scratch(tag);
-        let store = LadybugStore::for_testing(dir.join("db.lbug"), TEST_DIMENSIONS)
-            .expect("open temp store");
+        let store =
+            LadybugStore::for_testing_in_temp(tag, TEST_DIMENSIONS).expect("open temp store");
         store.init("ns").await.expect("ns table");
         let store = Arc::new(store);
         let bus = ThalamicBus::new(16);
@@ -1347,7 +1341,7 @@ impl MeshOutbox {
                     bus_seq: None,
                     bus_key: None,
                 };
-                outbox.append(&entry).map_err(|e| format!("{}", e))?;
+                outbox.append(&entry).map_err(|e| e.to_string())?;
                 re_emitted += 1;
             }
         }

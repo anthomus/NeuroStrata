@@ -213,6 +213,7 @@ pub struct IngestOutcome {
     pub id: String,
     pub turtle: String,
     pub triple_count: usize,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub memory_payload: MemoryPayload,
 }
 
@@ -305,7 +306,7 @@ fn valid_double(s: &str) -> bool {
         return true;
     }
     let body = strip_sign(s);
-    let exp_at = body.find(|c| c == 'e' || c == 'E');
+    let exp_at = body.find(['e', 'E']);
     let (mantissa, exponent) = match exp_at {
         Some(i) => (&body[..i], Some(&body[i + 1..])),
         None => (body, None),
@@ -1178,10 +1179,6 @@ mod tests {
         }
     }
 
-    fn temp_store_dir() -> std::path::PathBuf {
-        std::env::temp_dir().join(format!("ns-ingest-{}", uuid::Uuid::new_v4()))
-    }
-
     #[test]
     fn classify_emits_deterministic_rdf_payload() {
         let index = make_index();
@@ -1585,8 +1582,7 @@ mod tests {
     #[tokio::test]
     async fn mixed_batch_writes_nothing() {
         let index = make_index();
-        let dir = temp_store_dir();
-        let store = LadybugStore::for_testing(&dir, 4).expect("open temp db");
+        let store = LadybugStore::for_testing_in_temp("ns-ingest", 4).expect("open temp db");
         store.init("test-ns").await.expect("init schema");
 
         let mut bad = valid_candidate();
@@ -1609,14 +1605,12 @@ mod tests {
             .await
             .expect("search");
         assert_eq!(hits.len(), 0, "a rejected batch must not write anything");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
     async fn valid_batch_writes_exactly_once_to_real_store() {
         let index = make_index();
-        let dir = temp_store_dir();
-        let store = LadybugStore::for_testing(&dir, 4).expect("open temp db");
+        let store = LadybugStore::for_testing_in_temp("ns-ingest", 4).expect("open temp db");
         store.init("test-ns").await.expect("init schema");
 
         let outcome = ingest_bounded_classification(
@@ -1649,14 +1643,12 @@ mod tests {
             Some("bounded-classifier")
         );
         assert!(payload.metadata.get("verified_by").is_none());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
     async fn shacl_rejected_batch_writes_nothing() {
         let index = strict_index();
-        let dir = temp_store_dir();
-        let store = LadybugStore::for_testing(&dir, 4).expect("open temp db");
+        let store = LadybugStore::for_testing_in_temp("ns-ingest", 4).expect("open temp db");
         store.init("test-ns").await.expect("init schema");
 
         let err = ingest_bounded_classification(
@@ -1676,13 +1668,12 @@ mod tests {
             .await
             .expect("search");
         assert_eq!(hits.len(), 0, "SHACL rejection must precede any write");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
     async fn namespace_must_be_non_empty() {
         let index = make_index();
-        let store = LadybugStore::for_testing(&temp_store_dir(), 4).expect("open temp db");
+        let store = LadybugStore::for_testing_in_temp("ns-ingest", 4).expect("open temp db");
         store.init("test-ns").await.expect("init schema");
         let err = ingest_bounded_classification(
             &store,
@@ -1701,8 +1692,7 @@ mod tests {
 
     #[tokio::test]
     async fn invented_class_absolute_iri_is_rejected_with_zero_writes() {
-        let dir = temp_store_dir();
-        let store = LadybugStore::for_testing(&dir, 4).expect("open temp db");
+        let store = LadybugStore::for_testing_in_temp("ns-ingest", 4).expect("open temp db");
         store.init("test-ns").await.expect("init schema");
         let mut candidate = valid_candidate();
         // `memory:` normalizes to the governed slug `memory`, but it is an
@@ -1724,13 +1714,11 @@ mod tests {
             .await
             .expect("search");
         assert!(hits.is_empty(), "a rejected class must write nothing");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
     async fn preallocation_caps_reject_oversized_batches_iris_and_literals() {
-        let dir = temp_store_dir();
-        let store = LadybugStore::for_testing(&dir, 4).expect("open temp db");
+        let store = LadybugStore::for_testing_in_temp("ns-ingest", 4).expect("open temp db");
         store.init("test-ns").await.expect("init schema");
         let index = make_index();
 
@@ -1763,7 +1751,6 @@ mod tests {
             .await
             .expect("search");
         assert!(hits.is_empty(), "cap violations must write nothing");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1786,8 +1773,7 @@ mod tests {
     #[tokio::test]
     async fn same_bounded_classification_ingests_into_two_namespaces_with_distinct_ids() {
         let index = make_index();
-        let dir = temp_store_dir();
-        let store = LadybugStore::for_testing(&dir, 4).expect("open temp db");
+        let store = LadybugStore::for_testing_in_temp("ns-ingest", 4).expect("open temp db");
         store.init("test-ns").await.expect("init schema");
         store.init("other-ns").await.expect("init schema");
 
@@ -1848,14 +1834,12 @@ mod tests {
             reingested.id, outcome_a.id,
             "re-ingesting the same request in the same namespace is idempotent"
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
     async fn reingest_reuses_legacy_content_only_id_in_same_namespace_without_duplicating() {
         let index = make_index();
-        let dir = temp_store_dir();
-        let store = LadybugStore::for_testing(&dir, 4).expect("open temp db");
+        let store = LadybugStore::for_testing_in_temp("ns-ingest", 4).expect("open temp db");
         store.init("test-ns").await.expect("init schema");
         store.init("other-ns").await.expect("init schema");
 
@@ -1916,15 +1900,12 @@ mod tests {
             other_outcome.id, legacy_id,
             "other-ns has no legacy row, so it must use the namespace-scoped id"
         );
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
     async fn cross_user_ingest_does_not_transfer_row_ownership() {
         let index = make_index();
-        let dir = temp_store_dir();
-        let store = LadybugStore::for_testing(&dir, 4).expect("open temp db");
+        let store = LadybugStore::for_testing_in_temp("ns-ingest", 4).expect("open temp db");
         store.init("test-ns").await.expect("init schema");
 
         let mut alice_req = request(vec![valid_candidate()]);
@@ -2004,15 +1985,12 @@ mod tests {
             .expect("get padded alice row")
             .expect("padded alice row exists");
         assert_eq!(padded_row.user_id, " alice ");
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
     async fn foreign_owned_trimmed_legacy_id_is_not_overwritten() {
         let index = make_index();
-        let dir = temp_store_dir();
-        let store = LadybugStore::for_testing(&dir, 4).expect("open temp db");
+        let store = LadybugStore::for_testing_in_temp("ns-ingest", 4).expect("open temp db");
         store.init("test-ns").await.expect("init schema");
 
         let mut padded_req = request(vec![valid_candidate()]);
@@ -2064,15 +2042,12 @@ mod tests {
             .expect("get alice row")
             .expect("alice row exists");
         assert_eq!(alice_row.user_id, "alice");
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
     async fn downgrade_and_restore_retires_legacy_sibling_rows() {
         let index = make_index();
-        let dir = temp_store_dir();
-        let store = LadybugStore::for_testing(&dir, 4).expect("open temp db");
+        let store = LadybugStore::for_testing_in_temp("ns-ingest", 4).expect("open temp db");
         store.init("test-ns").await.expect("init schema");
 
         let req = request(vec![valid_candidate()]);
@@ -2176,7 +2151,5 @@ mod tests {
             2,
             "search must return only the canonical batch row and the referrer row"
         );
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

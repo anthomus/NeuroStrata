@@ -265,6 +265,7 @@ pub fn list_wal_recovery_artifacts(
 
 /// Prune WAL recovery artifacts beside `store_path` beyond `keep` (clamped to
 /// at least 1), returning the removed paths (#195).
+#[cfg(test)]
 pub fn prune_wal_recovery_artifacts(store_path: &Path, keep: usize) -> Vec<PathBuf> {
     prune_wal_recovery_artifacts_except(store_path, keep, &[])
 }
@@ -273,7 +274,7 @@ pub fn prune_wal_recovery_artifacts(store_path: &Path, keep: usize) -> Vec<PathB
 /// `keep_paths`**, returning the removed paths (#207).
 ///
 /// The retained set is the newest `keep` artifacts (as
-/// [`prune_wal_recovery_artifacts`] does) **plus** every protected path, so a
+/// `prune_wal_recovery_artifacts` does) **plus** every protected path, so a
 /// caller that has just recorded copies of the current WAL pair cannot have one
 /// of them deleted by a retention budget of 1. Protected paths that already fall
 /// inside the newest `keep` are not double-counted; ones outside it simply
@@ -668,7 +669,7 @@ pub fn sha256_file(path: &Path) -> Result<String, SnapshotError> {
             })
             .filter(|e| e.path().is_file() || e.file_type().map(|ft| ft.is_file()).unwrap_or(false))
             .collect();
-        entries.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
+        entries.sort_by_key(|a| a.file_name());
         for entry in entries {
             let p = entry.path();
             let mut file = File::open(&p)?;
@@ -1265,8 +1266,6 @@ mod tests {
             "a protected path survives beyond the budget"
         );
         assert!(!middle.exists());
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     /// `#212`: the status reports the age of the newest active/frozen WAL, and
@@ -1441,12 +1440,8 @@ mod tests {
         }
     }
 
-    fn temp_dir(name: &str) -> PathBuf {
-        let base = std::env::temp_dir().join("neurostrata-snapshot-tests");
-        let d = base.join(name);
-        let _ = fs::remove_dir_all(&d);
-        fs::create_dir_all(&d).unwrap();
-        d
+    fn temp_dir(name: &str) -> crate::test_support::TempTestDir {
+        crate::test_support::temp_test_dir(&format!("neurostrata-snapshot-{name}"))
     }
 
     fn make_snapshot_dir(parent: &Path, snap_name: &str, created_at: &str) -> PathBuf {
@@ -1490,7 +1485,7 @@ mod tests {
         assert!(checksums.manifest_sha256.len() == 64);
         let report = verify_snapshot(&d).unwrap();
         assert!(report.valid);
-        assert_eq!(report.dir, d);
+        assert_eq!(report.dir, d.path());
         assert!(report.error.is_none());
     }
 

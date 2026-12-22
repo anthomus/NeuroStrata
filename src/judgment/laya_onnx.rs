@@ -2116,8 +2116,7 @@ mod tests {
         // load may fail on missing bundle; if it succeeds, judge must not fake 0.75
         let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
         // Create a minimal bundle dir with manifest
-        let dir = std::env::temp_dir().join("ns-laya-bundle");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = crate::test_support::temp_test_dir("ns-laya-bundle");
         std::fs::create_dir_all(&dir).unwrap();
         let manifest = serde_json::json!({"embedder_id": "laya", "model_version": "v1"});
         std::fs::write(
@@ -2153,15 +2152,13 @@ mod tests {
             let res2 = p.judge_duplicates(&mem, &[]).await;
             assert!(res2.unwrap().is_empty());
         }
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
     async fn laya_health_check_reflects_session() {
         {
             let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
-            let dir = std::env::temp_dir().join("ns-laya-health-check");
-            let _ = std::fs::remove_dir_all(&dir);
+            let dir = crate::test_support::temp_test_dir("ns-laya-health-check");
             std::fs::create_dir_all(&dir).unwrap();
             write_minimal_tokenizer(&dir);
             let manifest = serde_json::json!({"embedder_id": "laya", "model_version": "v1"});
@@ -2176,7 +2173,6 @@ mod tests {
             let p = LayaOnnxProvider::load(&dir, sem, &fixture_anchor(&dir))
                 .expect("bundle with manifest and model loads");
             assert!(!p.health_check().await.unwrap());
-            let _ = std::fs::remove_dir_all(&dir);
         }
     }
 
@@ -2184,8 +2180,7 @@ mod tests {
     async fn laya_provider_state_unavailable_with_fake_model() {
         {
             let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
-            let dir = std::env::temp_dir().join("ns-laya-ready");
-            let _ = std::fs::remove_dir_all(&dir);
+            let dir = crate::test_support::temp_test_dir("ns-laya-ready");
             std::fs::create_dir_all(&dir).unwrap();
             write_minimal_tokenizer(&dir);
             let manifest = serde_json::json!({"embedder_id": "laya", "model_version": "v1"});
@@ -2201,7 +2196,6 @@ mod tests {
                                                               // Manifest fields must be stored, not discarded.
             assert_eq!(p.model_version(), "v1");
             assert_eq!(p.embedder_id(), "laya");
-            let _ = std::fs::remove_dir_all(&dir);
         }
     }
 
@@ -2215,8 +2209,8 @@ mod tests {
             ),
         ] {
             let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
-            let dir =
-                std::env::temp_dir().join(format!("ns-laya-{label}-{}", uuid::Uuid::new_v4()));
+            let dir_tmp = crate::test_support::temp_test_dir(&format!("ns-laya-{label}"));
+            let dir = dir_tmp.path().join("ns-laya");
             std::fs::create_dir_all(&dir).unwrap();
             std::fs::write(
                 dir.join("manifest.json"),
@@ -2236,7 +2230,8 @@ mod tests {
     #[tokio::test]
     async fn laya_load_uses_declared_bundle_version() {
         let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
-        let dir = std::env::temp_dir().join(format!("ns-laya-bundlever-{}", uuid::Uuid::new_v4()));
+        let dir_tmp = crate::test_support::temp_test_dir("ns-laya-bundlever");
+        let dir = dir_tmp.path().join("ns-laya-bundlever");
         std::fs::create_dir_all(&dir).unwrap();
         let manifest =
             serde_json::json!({"embedder_id": "laya", "bundle_version": "0.4.14-bridge"});
@@ -2265,7 +2260,8 @@ mod tests {
     #[tokio::test]
     async fn laya_load_rejects_real_width3_artifact() {
         let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
-        let dir = std::env::temp_dir().join(format!("ns-laya-width3-{}", uuid::Uuid::new_v4()));
+        let dir_tmp = crate::test_support::temp_test_dir("ns-laya-width3");
+        let dir = dir_tmp.path().join("ns-laya-width3");
         std::fs::create_dir_all(&dir).unwrap();
         write_minimal_tokenizer(&dir);
         let manifest = serde_json::json!({"embedder_id": "laya", "model_version": "v-width3"});
@@ -2296,7 +2292,8 @@ mod tests {
     #[tokio::test]
     async fn laya_reports_promoted_candidate_identity() {
         let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
-        let dir = std::env::temp_dir().join(format!("ns-laya-promoted-{}", uuid::Uuid::new_v4()));
+        let dir_tmp = crate::test_support::temp_test_dir("ns-laya-promoted");
+        let dir = dir_tmp.path().join("ns-laya-promoted");
         std::fs::create_dir_all(&dir).unwrap();
         write_minimal_tokenizer(&dir);
         // Promotion records `model_version` as active; a different declared
@@ -2325,7 +2322,8 @@ mod tests {
 
     #[test]
     fn fetch_validation_refuses_unversioned_bundle() {
-        let dir = std::env::temp_dir().join(format!("ns-laya-fetch-{}", uuid::Uuid::new_v4()));
+        let dir_tmp = crate::test_support::temp_test_dir("ns-laya-fetch");
+        let dir = dir_tmp.path().join("ns-laya-fetch");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("model.onnx"), b"fake").unwrap();
         std::fs::write(
@@ -2345,7 +2343,8 @@ mod tests {
 
     #[test]
     fn fetch_validation_accepts_versioned_bundle() {
-        let dir = std::env::temp_dir().join(format!("ns-laya-fetch-{}", uuid::Uuid::new_v4()));
+        let dir_tmp = crate::test_support::temp_test_dir("ns-laya-fetch");
+        let dir = dir_tmp.path().join("ns-laya-fetch");
         std::fs::create_dir_all(&dir).unwrap();
         write_minimal_tokenizer(&dir);
         std::fs::write(
@@ -2367,7 +2366,8 @@ mod tests {
         // validate_fetched_bundle is load-equivalent: a bundle load() refuses
         // must not be fetchable, and the same bundle with the missing identity
         // restored must be. This pins the fetchable set to the loadable set.
-        let dir = std::env::temp_dir().join(format!("ns-laya-fetch-{}", uuid::Uuid::new_v4()));
+        let dir_tmp = crate::test_support::temp_test_dir("ns-laya-fetch");
+        let dir = dir_tmp.path().join("ns-laya-fetch");
         std::fs::create_dir_all(&dir).unwrap();
         write_minimal_tokenizer(&dir);
         std::fs::write(
@@ -2399,7 +2399,8 @@ mod tests {
         // A model that is not stub-sized but is not a loadable ONNX graph must
         // be rejected by load-equivalent validation (S4): parsing/constructing
         // the provider happens before any swap/destructive step.
-        let dir = std::env::temp_dir().join(format!("ns-laya-fetch-fake-{}", uuid::Uuid::new_v4()));
+        let dir_tmp = crate::test_support::temp_test_dir("ns-laya-fetch-fake");
+        let dir = dir_tmp.path().join("ns-laya-fetch-fake");
         std::fs::create_dir_all(&dir).unwrap();
         write_minimal_tokenizer(&dir);
         // >256 bytes, no stub marker => treated as a real (non-stub) model.
@@ -2421,8 +2422,8 @@ mod tests {
 
     #[test]
     fn install_validated_bundle_rejects_fake_model_without_touching_target() {
-        let root =
-            std::env::temp_dir().join(format!("ns-laya-install-fake-{}", uuid::Uuid::new_v4()));
+        let root_tmp = crate::test_support::temp_test_dir("ns-laya-install-fake");
+        let root = root_tmp.path().join("ns-laya-install-fake");
         let target = root.join("bundle");
         let staging = root.join("staging");
         let backup = root.join("bundle-backup");
@@ -2468,10 +2469,8 @@ mod tests {
 
     #[test]
     fn fetch_validation_rejects_non_string_calibration_sha_when_file_missing() {
-        let dir = std::env::temp_dir().join(format!(
-            "ns-laya-validate-cal-nonstr-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let dir_tmp = crate::test_support::temp_test_dir("ns-laya-validate-cal-nonstr");
+        let dir = dir_tmp.path().join("ns-laya-validate-cal-nonstr");
         std::fs::create_dir_all(&dir).unwrap();
         write_minimal_tokenizer(&dir);
         std::fs::write(dir.join("model.onnx"), b"fake").unwrap();
@@ -2498,10 +2497,8 @@ mod tests {
 
     #[test]
     fn fetch_validation_rejects_non_string_model_sha256() {
-        let dir = std::env::temp_dir().join(format!(
-            "ns-laya-validate-modelsha-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let dir_tmp = crate::test_support::temp_test_dir("ns-laya-validate-modelsha");
+        let dir = dir_tmp.path().join("ns-laya-validate-modelsha");
         std::fs::create_dir_all(&dir).unwrap();
         write_minimal_tokenizer(&dir);
         std::fs::write(
@@ -2527,10 +2524,8 @@ mod tests {
 
     #[test]
     fn fetch_validation_rejects_invalid_manifest_temperature_before_install() {
-        let dir = std::env::temp_dir().join(format!(
-            "ns-laya-validate-bad-temp-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let dir_tmp = crate::test_support::temp_test_dir("ns-laya-validate-bad-temp");
+        let dir = dir_tmp.path().join("ns-laya-validate-bad-temp");
         std::fs::create_dir_all(&dir).unwrap();
         write_minimal_tokenizer(&dir);
         std::fs::write(dir.join("model.onnx"), b"fake").unwrap();
@@ -2558,7 +2553,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn finish_swap_cleanup_preserves_journal_and_records_orphan_on_remove_failure() {
-        let root = std::env::temp_dir().join(format!("ns-laya-s8-{}", uuid::Uuid::new_v4()));
+        let root_tmp = crate::test_support::temp_test_dir("ns-laya-s8");
+        let root = root_tmp.path().join("ns-laya-s8");
         let parent = root.join("bundles");
         let name = "bundle";
         let target = parent.join(name);
@@ -2608,7 +2604,8 @@ mod tests {
 
     #[test]
     fn drain_orphans_ignores_malformed_sidecar_and_preserves_live_target() {
-        let root = std::env::temp_dir().join(format!("ns-laya-orphan-{}", uuid::Uuid::new_v4()));
+        let root_tmp = crate::test_support::temp_test_dir("ns-laya-orphan");
+        let root = root_tmp.path().join("ns-laya-orphan");
         let parent = root.join("bundles");
         let target = parent.join("bundle");
         let sibling = parent.join("sibling");
@@ -2657,7 +2654,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn drain_orphans_refuses_entries_escaping_the_bundle_parent() {
-        let root = std::env::temp_dir().join(format!("ns-laya-orphan-{}", uuid::Uuid::new_v4()));
+        let root_tmp = crate::test_support::temp_test_dir("ns-laya-orphan");
+        let root = root_tmp.path().join("ns-laya-orphan");
         let parent = root.join("bundles");
         let target = parent.join("bundle");
         let outside = root.join("outside");
@@ -2686,7 +2684,8 @@ mod tests {
 
     #[test]
     fn record_orphan_quarantines_corrupt_sidecar_and_keeps_new_entry() {
-        let root = std::env::temp_dir().join(format!("ns-laya-orphan-{}", uuid::Uuid::new_v4()));
+        let root_tmp = crate::test_support::temp_test_dir("ns-laya-orphan");
+        let root = root_tmp.path().join("ns-laya-orphan");
         let parent = root.join("bundles");
         std::fs::create_dir_all(&parent).unwrap();
         let sidecar = LayaOnnxProvider::orphan_list_path(&parent, "bundle");
@@ -2706,7 +2705,8 @@ mod tests {
 
     #[test]
     fn finish_swap_cleanup_refuses_old_content_it_does_not_own() {
-        let root = std::env::temp_dir().join(format!("ns-laya-s8-{}", uuid::Uuid::new_v4()));
+        let root_tmp = crate::test_support::temp_test_dir("ns-laya-s8");
+        let root = root_tmp.path().join("ns-laya-s8");
         let parent = root.join("bundles");
         let name = "bundle";
         let target = parent.join(name);
@@ -2825,7 +2825,8 @@ mod tests {
 
     #[tokio::test]
     async fn invalid_fetch_preserves_installed_bundle() {
-        let root = std::env::temp_dir().join(format!("ns-fetch-safe-{}", uuid::Uuid::new_v4()));
+        let root_tmp = crate::test_support::temp_test_dir("ns-fetch-safe");
+        let root = root_tmp.path().join("ns-fetch-safe");
         std::fs::create_dir_all(&root).unwrap();
         // Download declares no usable version: staging validation must fail.
         local_registry_with_bundle(&root, r#"{"embedder_id":"laya","version":"   "}"#);
@@ -2861,7 +2862,8 @@ mod tests {
 
     #[tokio::test]
     async fn valid_fetch_replaces_installed_bundle() {
-        let root = std::env::temp_dir().join(format!("ns-fetch-swap-{}", uuid::Uuid::new_v4()));
+        let root_tmp = crate::test_support::temp_test_dir("ns-fetch-swap");
+        let root = root_tmp.path().join("ns-fetch-swap");
         std::fs::create_dir_all(&root).unwrap();
         local_registry_with_bundle(
             &root,
@@ -2910,7 +2912,8 @@ mod tests {
 
     #[tokio::test]
     async fn invalid_fetch_missing_embedder_preserves_installed_bundle() {
-        let root = std::env::temp_dir().join(format!("ns-fetch-embedder-{}", uuid::Uuid::new_v4()));
+        let root_tmp = crate::test_support::temp_test_dir("ns-fetch-embedder");
+        let root = root_tmp.path().join("ns-fetch-embedder");
         std::fs::create_dir_all(&root).unwrap();
         local_registry_with_bundle(&root, r#"{"model_version":"new-v2"}"#);
         let target = root.join("bundle");
@@ -2942,8 +2945,8 @@ mod tests {
 
     #[test]
     fn recover_interrupted_swap_quarantines_corrupt_journal() {
-        let root =
-            std::env::temp_dir().join(format!("ns-laya-corrupt-journal-{}", uuid::Uuid::new_v4()));
+        let root_tmp = crate::test_support::temp_test_dir("ns-laya-corrupt-journal");
+        let root = root_tmp.path().join("ns-laya-corrupt-journal");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let target = root.join("bundle");
@@ -2977,7 +2980,8 @@ mod tests {
 
     #[test]
     fn interrupted_legacy_swap_recovers_installed_bundle() {
-        let root = std::env::temp_dir().join(format!("ns-swap-recovery-{}", uuid::Uuid::new_v4()));
+        let root_tmp = crate::test_support::temp_test_dir("ns-swap-recovery");
+        let root = root_tmp.path().join("ns-swap-recovery");
         std::fs::create_dir_all(&root).unwrap();
         let target = root.join("bundle");
         // Simulate a crash after the legacy target was set aside but before
@@ -3025,8 +3029,8 @@ mod tests {
         // the old content and journal were cleaned up. Recovery must find the
         // complete bundle through the target (not a sibling manifest path) and
         // remove the replaced content.
-        let root =
-            std::env::temp_dir().join(format!("ns-swap-link-recovery-{}", uuid::Uuid::new_v4()));
+        let root_tmp = crate::test_support::temp_test_dir("ns-swap-link-recovery");
+        let root = root_tmp.path().join("ns-swap-link-recovery");
         std::fs::create_dir_all(&root).unwrap();
         let target = root.join("bundle");
         let old = root.join(".bundle.content-old");
@@ -3068,7 +3072,8 @@ mod tests {
 
     #[test]
     fn recover_interrupted_swap_rejects_traversing_old_content() {
-        let root = std::env::temp_dir().join(format!("ns-swap-traversal-{}", uuid::Uuid::new_v4()));
+        let root_tmp = crate::test_support::temp_test_dir("ns-swap-traversal");
+        let root = root_tmp.path().join("ns-swap-traversal");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let parent = root.join("bundles");
@@ -3110,7 +3115,8 @@ mod tests {
 
     #[test]
     fn recover_interrupted_swap_rejects_absolute_old_content() {
-        let root = std::env::temp_dir().join(format!("ns-swap-abs-{}", uuid::Uuid::new_v4()));
+        let root_tmp = crate::test_support::temp_test_dir("ns-swap-abs");
+        let root = root_tmp.path().join("ns-swap-abs");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let parent = root.join("bundles");
@@ -3174,8 +3180,32 @@ mod tests {
         // name before rename; on cleanup failure the journal/orphan must point at
         // that real backup, not a fixed ".bundle.legacy" name.
         let enforced = chmod_injection_is_enforced();
-        let root =
-            std::env::temp_dir().join(format!("ns-swap-legacy-uuid-{}", uuid::Uuid::new_v4()));
+        let root_tmp = crate::test_support::temp_test_dir("ns-swap-legacy-uuid");
+        let root = root_tmp.path().join("ns-swap-legacy-uuid");
+        // Restores write permission on every folder under the root when the
+        // test ends, also when an assertion fails, so the guard can remove it.
+        struct Writable<'a>(&'a std::path::Path);
+        impl Drop for Writable<'_> {
+            fn drop(&mut self) {
+                fn walk(dir: &std::path::Path) {
+                    let Ok(entries) = std::fs::read_dir(dir) else {
+                        return;
+                    };
+                    for entry in entries.flatten() {
+                        let path = entry.path();
+                        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                            let _ = std::fs::set_permissions(
+                                &path,
+                                std::fs::Permissions::from_mode(0o755),
+                            );
+                            walk(&path);
+                        }
+                    }
+                }
+                walk(self.0);
+            }
+        }
+        let _writable = Writable(&root);
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let target = root.join("bundle");
@@ -3271,7 +3301,8 @@ mod tests {
 
     #[test]
     fn missing_staging_never_removes_installed_bundle() {
-        let root = std::env::temp_dir().join(format!("ns-swap-safe-{}", uuid::Uuid::new_v4()));
+        let root_tmp = crate::test_support::temp_test_dir("ns-swap-safe");
+        let root = root_tmp.path().join("ns-swap-safe");
         std::fs::create_dir_all(&root).unwrap();
         let target = root.join("bundle");
         std::fs::create_dir_all(&target).unwrap();
@@ -3303,7 +3334,8 @@ mod tests {
 
     #[tokio::test]
     async fn concurrent_fetches_to_one_target_do_not_interleave() {
-        let root = std::env::temp_dir().join(format!("ns-fetch-parallel-{}", uuid::Uuid::new_v4()));
+        let root_tmp = crate::test_support::temp_test_dir("ns-fetch-parallel");
+        let root = root_tmp.path().join("ns-fetch-parallel");
         std::fs::create_dir_all(&root).unwrap();
         local_registry_with_bundle(
             &root,
@@ -3329,8 +3361,7 @@ mod tests {
     #[tokio::test]
     async fn laya_may_block_follows_policy() {
         let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
-        let dir = std::env::temp_dir().join("ns-laya-may-block");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = crate::test_support::temp_test_dir("ns-laya-may-block");
         std::fs::create_dir_all(&dir).unwrap();
         write_minimal_tokenizer(&dir);
         let model = crate::laya::build_calibrated_linear_onnx(&[1.0; 6], 0.0);
@@ -3354,7 +3385,6 @@ mod tests {
         assert!(!p.may_block(Some("v0"), true));
         // Inline task extraction -> never model-blocks.
         assert!(!p.may_block(Some("v1"), false));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn sha256_hex(bytes: &[u8]) -> String {
@@ -3669,7 +3699,8 @@ mod tests {
         // that read must not change what is parsed. The nested `linear` weights
         // are the embedded ones and must win over the competing flat file the
         // seam writes.
-        let dir = std::env::temp_dir().join(format!("ns-laya-cal-swap-{}", uuid::Uuid::new_v4()));
+        let dir_tmp = crate::test_support::temp_test_dir("ns-laya-cal-swap");
+        let dir = dir_tmp.path().join("ns-laya-cal-swap");
         let embedded = serde_json::json!({
             "linear": {
                 "weights": [1.0, 0.5, 0.25, 0.25, 0.1, 0.1],
@@ -3716,7 +3747,8 @@ mod tests {
     async fn load_parses_verified_calibration_after_disk_deletion() {
         // F-P2-2 silent-downgrade half: deleting the file after the verified
         // read must neither re-read nor downgrade the bundle to uncalibrated.
-        let dir = std::env::temp_dir().join(format!("ns-laya-cal-delete-{}", uuid::Uuid::new_v4()));
+        let dir_tmp = crate::test_support::temp_test_dir("ns-laya-cal-delete");
+        let dir = dir_tmp.path().join("ns-laya-cal-delete");
         let embedded = serde_json::json!({
             "weights": [1.0, 0.5, 0.25, 0.25, 0.1, 0.1],
             "bias": -0.2,
@@ -3751,7 +3783,8 @@ mod tests {
 
     #[tokio::test]
     async fn load_marks_stub_bundle_unavailable_without_calibration() {
-        let dir = std::env::temp_dir().join(format!("ns-laya-stub-{}", uuid::Uuid::new_v4()));
+        let dir_tmp = crate::test_support::temp_test_dir("ns-laya-stub");
+        let dir = dir_tmp.path().join("ns-laya-stub");
         test_bundle(
             &dir,
             serde_json::json!({
@@ -3777,7 +3810,8 @@ mod tests {
 
     #[tokio::test]
     async fn load_uses_calibration_when_stub_model_present() {
-        let dir = std::env::temp_dir().join(format!("ns-laya-cal-{}", uuid::Uuid::new_v4()));
+        let dir_tmp = crate::test_support::temp_test_dir("ns-laya-cal");
+        let dir = dir_tmp.path().join("ns-laya-cal");
         let calibration = serde_json::json!({
             "weights": [1.0, 0.5, 0.25, 0.25, 0.1, 0.1],
             "bias": -0.2,
@@ -3813,7 +3847,8 @@ mod tests {
     /// but must never gate a write: there is no validity-probed session.
     #[tokio::test]
     async fn calibration_only_bundle_scores_but_never_gates() {
-        let dir = std::env::temp_dir().join(format!("ns-laya-cal-only-{}", uuid::Uuid::new_v4()));
+        let dir_tmp = crate::test_support::temp_test_dir("ns-laya-cal-only");
+        let dir = dir_tmp.path().join("ns-laya-cal-only");
         let calibration = serde_json::json!({
             "weights": [1.0, 0.5, 0.25, 0.25, 0.1, 0.1],
             "bias": -0.2,
@@ -3856,7 +3891,8 @@ mod tests {
     /// is active.
     #[tokio::test]
     async fn calibrated_stub_bundle_remains_shadow_and_never_blocks_writes() {
-        let dir = std::env::temp_dir().join(format!("ns-laya-stub-gold-{}", uuid::Uuid::new_v4()));
+        let dir_tmp = crate::test_support::temp_test_dir("ns-laya-stub-gold");
+        let dir = dir_tmp.path().join("ns-laya-stub-gold");
         let calibration = serde_json::json!({
             "weights": [1.0, 0.5, 0.25, 0.25, 0.1, 0.1],
             "bias": -0.2,
@@ -3947,7 +3983,8 @@ mod tests {
     /// whitespace words.
     #[test]
     fn bundle_tokenizer_is_authoritative_over_whitespace() {
-        let dir = std::env::temp_dir().join(format!("ns-laya-tok-auth-{}", uuid::Uuid::new_v4()));
+        let dir_tmp = crate::test_support::temp_test_dir("ns-laya-tok-auth");
+        let dir = dir_tmp.path().join("ns-laya-tok-auth");
         std::fs::create_dir_all(&dir).unwrap();
         write_wordlevel_tokenizer(&dir);
         let tok = Tokenizer::from_bytes(std::fs::read(dir.join("tokenizer.json")).unwrap())
@@ -4001,8 +4038,8 @@ mod tests {
     /// distinguishable (the failure mode this fixes: every word -> unk -> jaccard 1).
     #[test]
     fn generated_minimal_tokenizer_keeps_unrelated_unigrams_distinct() {
-        let dir =
-            std::env::temp_dir().join(format!("ns-laya-minimal-tok-{}", uuid::Uuid::new_v4()));
+        let dir_tmp = crate::test_support::temp_test_dir("ns-laya-minimal-tok");
+        let dir = dir_tmp.path().join("ns-laya-minimal-tok");
         std::fs::create_dir_all(&dir).unwrap();
         write_minimal_tokenizer(&dir);
         let loaded = load_bundle_tokenizer(&dir).expect("generated tokenizer loads");
@@ -4091,7 +4128,8 @@ mod tests {
     /// features correspond to the scoring path, and differ from fallback.
     #[tokio::test]
     async fn recorded_and_scored_pair_features_share_the_bundle_tokenizer() {
-        let dir = std::env::temp_dir().join(format!("ns-laya-tokenizer-{}", uuid::Uuid::new_v4()));
+        let dir_tmp = crate::test_support::temp_test_dir("ns-laya-tokenizer");
+        let dir = dir_tmp.path().join("ns-laya-tokenizer");
         let calibration = serde_json::json!({
             "weights": [0.0, 2.0, 0.0, 0.0, 0.0, 0.0],
             "bias": 0.0,
@@ -4172,7 +4210,8 @@ mod tests {
     /// degenerate tokenizer.
     #[tokio::test]
     async fn shipped_stub_bundle_loads_without_tokenizer_on_fresh_checkout() {
-        let dir = std::env::temp_dir().join(format!("ns-laya-shipped-{}", uuid::Uuid::new_v4()));
+        let dir_tmp = crate::test_support::temp_test_dir("ns-laya-shipped");
+        let dir = dir_tmp.path().join("ns-laya-shipped");
         std::fs::create_dir_all(&dir).unwrap();
         let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("artifacts/laya-bundle");
         for name in ["manifest.json", "model.onnx", "registry.json"] {
@@ -4195,7 +4234,8 @@ mod tests {
 
     #[tokio::test]
     async fn load_rejects_corrupt_tokenizer_json() {
-        let dir = std::env::temp_dir().join(format!("ns-laya-bad-tok-{}", uuid::Uuid::new_v4()));
+        let dir_tmp = crate::test_support::temp_test_dir("ns-laya-bad-tok");
+        let dir = dir_tmp.path().join("ns-laya-bad-tok");
         test_bundle(
             &dir,
             serde_json::json!({"embedder_id": "laya", "model_version": "v1"}),
@@ -4220,7 +4260,8 @@ mod tests {
 
     #[tokio::test]
     async fn load_rejects_unreadable_tokenizer_json() {
-        let dir = std::env::temp_dir().join(format!("ns-laya-unread-tok-{}", uuid::Uuid::new_v4()));
+        let dir_tmp = crate::test_support::temp_test_dir("ns-laya-unread-tok");
+        let dir = dir_tmp.path().join("ns-laya-unread-tok");
         test_bundle(
             &dir,
             serde_json::json!({"embedder_id": "laya", "model_version": "v1"}),
@@ -4246,7 +4287,8 @@ mod tests {
 
     #[tokio::test]
     async fn stub_bundle_loads_without_tokenizer_json() {
-        let dir = std::env::temp_dir().join(format!("ns-laya-no-tok-{}", uuid::Uuid::new_v4()));
+        let dir_tmp = crate::test_support::temp_test_dir("ns-laya-no-tok");
+        let dir = dir_tmp.path().join("ns-laya-no-tok");
         test_bundle(
             &dir,
             serde_json::json!({"embedder_id": "laya", "model_version": "v1"}),
@@ -4270,8 +4312,8 @@ mod tests {
 
     #[tokio::test]
     async fn nonstub_bundle_rejects_absent_tokenizer_json() {
-        let dir =
-            std::env::temp_dir().join(format!("ns-laya-no-tok-real-{}", uuid::Uuid::new_v4()));
+        let dir_tmp = crate::test_support::temp_test_dir("ns-laya-no-tok-real");
+        let dir = dir_tmp.path().join("ns-laya-no-tok-real");
         let model = crate::laya::build_calibrated_linear_onnx(&[1.0; 6], 0.0);
         test_bundle(
             &dir,
@@ -4324,7 +4366,8 @@ mod tests {
 
     #[tokio::test]
     async fn judge_duplicates_uses_linear_calibration_for_stub_bundle() {
-        let dir = std::env::temp_dir().join(format!("ns-laya-judge-cal-{}", uuid::Uuid::new_v4()));
+        let dir_tmp = crate::test_support::temp_test_dir("ns-laya-judge-cal");
+        let dir = dir_tmp.path().join("ns-laya-judge-cal");
         let calibration = serde_json::json!({
             "weights": [2.0, 2.0, 1.0, 1.0, 0.5, 0.5],
             "bias": -1.0,
@@ -4370,8 +4413,8 @@ mod tests {
 
     #[tokio::test]
     async fn judge_duplicates_supports_legacy_2_feature_onnx_input() {
-        let dir =
-            std::env::temp_dir().join(format!("ns-laya-judge-legacy-{}", uuid::Uuid::new_v4()));
+        let dir_tmp = crate::test_support::temp_test_dir("ns-laya-judge-legacy");
+        let dir = dir_tmp.path().join("ns-laya-judge-legacy");
         // Weight the SECOND slot so a wrong feature order cannot pass: the
         // legacy graph must receive [unigram_jaccard, vector_similarity].
         let model = crate::laya::build_legacy_two_feature_onnx([0.0, 1.0], 0.0);
@@ -4410,8 +4453,8 @@ mod tests {
     /// exercise the judge-level defense-in-depth guard.
     #[tokio::test]
     async fn judge_duplicates_refuses_an_unsupported_model_width() {
-        let dir =
-            std::env::temp_dir().join(format!("ns-laya-judge-width-{}", uuid::Uuid::new_v4()));
+        let dir_tmp = crate::test_support::temp_test_dir("ns-laya-judge-width");
+        let dir = dir_tmp.path().join("ns-laya-judge-width");
         let model = crate::laya::build_calibrated_linear_onnx(&[1.0, 0.0, 0.0, 0.0, 0.0, 0.0], 0.0);
         test_bundle(
             &dir,
@@ -4443,7 +4486,8 @@ mod tests {
 
     #[tokio::test]
     async fn judge_duplicates_supports_6_feature_onnx_input() {
-        let dir = std::env::temp_dir().join(format!("ns-laya-judge-six-{}", uuid::Uuid::new_v4()));
+        let dir_tmp = crate::test_support::temp_test_dir("ns-laya-judge-six");
+        let dir = dir_tmp.path().join("ns-laya-judge-six");
         let model = crate::laya::build_calibrated_linear_onnx(&[1.0, 0.0, 0.0, 0.0, 0.0, 0.0], 0.0);
         test_bundle(
             &dir,
@@ -5482,7 +5526,8 @@ mod ensure_ready_tests {
 
     #[test]
     fn load_calibration_rejects_out_of_range_weight() {
-        let dir = std::env::temp_dir().join(format!("ns-laya-cal-w-{}", uuid::Uuid::new_v4()));
+        let dir_tmp = crate::test_support::temp_test_dir("ns-laya-cal-w");
+        let dir = dir_tmp.path().join("ns-laya-cal-w");
         let model = b"fake";
         let cal = r#"{"weights":[1001.0,0,0,0,0,0],"bias":0.0,"temperature":1.0,"feature_schema":"laya_pair_v1","feature_names":["vector_similarity","unigram_jaccard","char_trigram_jaccard","token_containment","length_ratio","structural_match"]}"#;
         let mut manifest = base_manifest(model);
@@ -5501,7 +5546,8 @@ mod ensure_ready_tests {
 
     #[test]
     fn load_calibration_rejects_out_of_range_bias() {
-        let dir = std::env::temp_dir().join(format!("ns-laya-cal-b-{}", uuid::Uuid::new_v4()));
+        let dir_tmp = crate::test_support::temp_test_dir("ns-laya-cal-b");
+        let dir = dir_tmp.path().join("ns-laya-cal-b");
         let model = b"fake";
         let cal = r#"{"weights":[0,0,0,0,0,0],"bias":-1001.0,"temperature":1.0,"feature_schema":"laya_pair_v1","feature_names":["vector_similarity","unigram_jaccard","char_trigram_jaccard","token_containment","length_ratio","structural_match"]}"#;
         let mut manifest = base_manifest(model);
@@ -5520,7 +5566,8 @@ mod ensure_ready_tests {
 
     #[test]
     fn load_calibration_rejects_out_of_range_temperature() {
-        let dir = std::env::temp_dir().join(format!("ns-laya-cal-t-{}", uuid::Uuid::new_v4()));
+        let dir_tmp = crate::test_support::temp_test_dir("ns-laya-cal-t");
+        let dir = dir_tmp.path().join("ns-laya-cal-t");
         let model = b"fake";
         let cal = r#"{"weights":[0,0,0,0,0,0],"bias":0.0,"temperature":101.0,"feature_schema":"laya_pair_v1","feature_names":["vector_similarity","unigram_jaccard","char_trigram_jaccard","token_containment","length_ratio","structural_match"]}"#;
         let mut manifest = base_manifest(model);
@@ -5542,7 +5589,8 @@ mod ensure_ready_tests {
 
     #[test]
     fn load_rejects_calibration_without_manifest_hash() {
-        let dir = std::env::temp_dir().join(format!("ns-laya-cal-nohash-{}", uuid::Uuid::new_v4()));
+        let dir_tmp = crate::test_support::temp_test_dir("ns-laya-cal-nohash");
+        let dir = dir_tmp.path().join("ns-laya-cal-nohash");
         let model = b"fake";
         let cal = r#"{"weights":[0,0,0,0,0,0],"bias":0.0,"temperature":1.0,"feature_schema":"laya_pair_v1","feature_names":["vector_similarity","unigram_jaccard","char_trigram_jaccard","token_containment","length_ratio","structural_match"]}"#;
         let manifest = base_manifest(model); // no calibration_sha256
@@ -5564,8 +5612,8 @@ mod ensure_ready_tests {
 
     #[test]
     fn load_rejects_calibration_hash_mismatch() {
-        let dir =
-            std::env::temp_dir().join(format!("ns-laya-cal-badhash-{}", uuid::Uuid::new_v4()));
+        let dir_tmp = crate::test_support::temp_test_dir("ns-laya-cal-badhash");
+        let dir = dir_tmp.path().join("ns-laya-cal-badhash");
         let model = b"fake";
         let cal = r#"{"weights":[0,0,0,0,0,0],"bias":0.0,"temperature":1.0,"feature_schema":"laya_pair_v1","feature_names":["vector_similarity","unigram_jaccard","char_trigram_jaccard","token_containment","length_ratio","structural_match"]}"#;
         let mut manifest = base_manifest(model);
@@ -5590,10 +5638,8 @@ mod ensure_ready_tests {
         // F-P3-5: a manifest declaring calibration_sha256 with no
         // calibration.json on disk must fail closed, never silently
         // downgrade to an uncalibrated bundle.
-        let dir = std::env::temp_dir().join(format!(
-            "ns-laya-cal-declared-missing-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let dir_tmp = crate::test_support::temp_test_dir("ns-laya-cal-declared-missing");
+        let dir = dir_tmp.path().join("ns-laya-cal-declared-missing");
         let model = b"fake";
         let cal = r#"{"weights":[0,0,0,0,0,0],"bias":0.0,"temperature":1.0,"feature_schema":"laya_pair_v1","feature_names":["vector_similarity","unigram_jaccard","char_trigram_jaccard","token_containment","length_ratio","structural_match"]}"#;
         let mut manifest = base_manifest(model);
@@ -5617,10 +5663,8 @@ mod ensure_ready_tests {
     fn load_rejects_declared_calibration_missing_from_disk_when_sha_key_is_non_string() {
         // Sourcery #823: a non-string calibration_sha256 key is still a
         // declaration; missing calibration.json must fail closed.
-        let dir = std::env::temp_dir().join(format!(
-            "ns-laya-cal-declared-missing-nonstr-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let dir_tmp = crate::test_support::temp_test_dir("ns-laya-cal-declared-missing-nonstr");
+        let dir = dir_tmp.path().join("ns-laya-cal-declared-missing-nonstr");
         let model = b"fake";
         let mut manifest = base_manifest(model);
         manifest["calibration_sha256"] = serde_json::json!(true);
@@ -5643,8 +5687,8 @@ mod ensure_ready_tests {
 
     #[test]
     fn load_rejects_manifest_calibration_temperature_mismatch() {
-        let dir =
-            std::env::temp_dir().join(format!("ns-laya-cal-mismatch-{}", uuid::Uuid::new_v4()));
+        let dir_tmp = crate::test_support::temp_test_dir("ns-laya-cal-mismatch");
+        let dir = dir_tmp.path().join("ns-laya-cal-mismatch");
         let model = b"fake";
         let cal = r#"{"weights":[0,0,0,0,0,0],"bias":0.0,"temperature":2.0,"feature_schema":"laya_pair_v1","feature_names":["vector_similarity","unigram_jaccard","char_trigram_jaccard","token_containment","length_ratio","structural_match"]}"#;
         let mut manifest = base_manifest(model);
@@ -5667,7 +5711,8 @@ mod ensure_ready_tests {
 
     #[test]
     fn load_accepts_consistent_manifest_and_calibration_temperature() {
-        let dir = std::env::temp_dir().join(format!("ns-laya-cal-ok-{}", uuid::Uuid::new_v4()));
+        let dir_tmp = crate::test_support::temp_test_dir("ns-laya-cal-ok");
+        let dir = dir_tmp.path().join("ns-laya-cal-ok");
         let model = b"fake";
         let cal = r#"{"weights":[0,0,0,0,0,0],"bias":0.0,"temperature":1.5,"feature_schema":"laya_pair_v1","feature_names":["vector_similarity","unigram_jaccard","char_trigram_jaccard","token_containment","length_ratio","structural_match"]}"#;
         let mut manifest = base_manifest(model);
@@ -5688,8 +5733,8 @@ mod ensure_ready_tests {
     fn load_accepts_round_tripped_temperature_and_rejects_genuinely_different() {
         // 50.0 has ULP 2^-18 (~3.81e-6), which exceeds f32::EPSILON (~1.19e-7).
         // A lossy decimal round-trip can land one ULP away; that must validate.
-        let dir =
-            std::env::temp_dir().join(format!("ns-laya-temp-roundtrip-{}", uuid::Uuid::new_v4()));
+        let dir_tmp = crate::test_support::temp_test_dir("ns-laya-temp-roundtrip");
+        let dir = dir_tmp.path().join("ns-laya-temp-roundtrip");
         let model = b"fake";
         let mut manifest = base_manifest(model);
         let anchor = LayaTrustAnchor {
@@ -5716,7 +5761,8 @@ mod ensure_ready_tests {
         assert!((p.temperature() - 50.0).abs() < 1e-4);
 
         // Genuinely different temperature must still fail closed.
-        let dir2 = std::env::temp_dir().join(format!("ns-laya-temp-diff-{}", uuid::Uuid::new_v4()));
+        let dir2_tmp = crate::test_support::temp_test_dir("ns-laya-temp-diff");
+        let dir2 = dir2_tmp.path().join("ns-laya-temp-diff");
         manifest["temperature"] = serde_json::json!(51.0);
         write_laya_bundle(&dir2, manifest, model, None);
         let err = LayaOnnxProvider::load(
@@ -5731,12 +5777,12 @@ mod ensure_ready_tests {
             "{err}"
         );
         let _ = std::fs::remove_dir_all(&dir);
-        let _ = std::fs::remove_dir_all(&dir2);
     }
 
     #[test]
     fn load_rejects_tampered_manifest_model_sha() {
-        let dir = std::env::temp_dir().join(format!("ns-laya-anchor-sha-{}", uuid::Uuid::new_v4()));
+        let dir_tmp = crate::test_support::temp_test_dir("ns-laya-anchor-sha");
+        let dir = dir_tmp.path().join("ns-laya-anchor-sha");
         let model = b"fake";
         let mut manifest = base_manifest(model);
         let anchor = LayaTrustAnchor {
@@ -5764,8 +5810,8 @@ mod ensure_ready_tests {
 
     #[test]
     fn load_rejects_tampered_manifest_temperature() {
-        let dir =
-            std::env::temp_dir().join(format!("ns-laya-anchor-temp-{}", uuid::Uuid::new_v4()));
+        let dir_tmp = crate::test_support::temp_test_dir("ns-laya-anchor-temp");
+        let dir = dir_tmp.path().join("ns-laya-anchor-temp");
         let model = b"fake";
         let mut manifest = base_manifest(model);
         let anchor = LayaTrustAnchor {
@@ -5793,8 +5839,8 @@ mod ensure_ready_tests {
 
     #[test]
     fn load_rejects_tampered_manifest_calibration_tier() {
-        let dir =
-            std::env::temp_dir().join(format!("ns-laya-anchor-tier-{}", uuid::Uuid::new_v4()));
+        let dir_tmp = crate::test_support::temp_test_dir("ns-laya-anchor-tier");
+        let dir = dir_tmp.path().join("ns-laya-anchor-tier");
         let model = b"fake";
         let mut manifest = base_manifest(model);
         manifest["calibration_tier"] = serde_json::json!("GoldShipped");
@@ -5823,7 +5869,8 @@ mod ensure_ready_tests {
 
     #[test]
     fn load_rejects_tampered_manifest_model_version() {
-        let dir = std::env::temp_dir().join(format!("ns-laya-anchor-ver-{}", uuid::Uuid::new_v4()));
+        let dir_tmp = crate::test_support::temp_test_dir("ns-laya-anchor-ver");
+        let dir = dir_tmp.path().join("ns-laya-anchor-ver");
         let model = b"fake";
         let mut manifest = base_manifest(model);
         manifest["model_version"] = serde_json::json!("candidate-7");
@@ -5852,8 +5899,8 @@ mod ensure_ready_tests {
 
     #[test]
     fn anchored_policy_metadata_cannot_flip_may_block() {
-        let dir =
-            std::env::temp_dir().join(format!("ns-laya-anchor-block-{}", uuid::Uuid::new_v4()));
+        let dir_tmp = crate::test_support::temp_test_dir("ns-laya-anchor-block");
+        let dir = dir_tmp.path().join("ns-laya-anchor-block");
         let model = crate::laya::build_calibrated_linear_onnx(&[1.0; 6], 0.0);
         let anchor = LayaTrustAnchor {
             model_sha256: sha256_hex(&model),
@@ -5909,8 +5956,8 @@ mod ensure_ready_tests {
 
     #[test]
     fn load_rejects_model_bytes_tamper_even_when_manifest_matches_model() {
-        let dir =
-            std::env::temp_dir().join(format!("ns-laya-anchor-model-{}", uuid::Uuid::new_v4()));
+        let dir_tmp = crate::test_support::temp_test_dir("ns-laya-anchor-model");
+        let dir = dir_tmp.path().join("ns-laya-anchor-model");
         let original = b"fake";
         let tampered = b"evil";
         let anchor = LayaTrustAnchor {
@@ -5938,7 +5985,8 @@ mod ensure_ready_tests {
 
     #[test]
     fn load_rejects_unanchored_calibration_self_consistent_with_manifest() {
-        let dir = std::env::temp_dir().join(format!("ns-laya-anchor-cal-{}", uuid::Uuid::new_v4()));
+        let dir_tmp = crate::test_support::temp_test_dir("ns-laya-anchor-cal");
+        let dir = dir_tmp.path().join("ns-laya-anchor-cal");
         let model = b"fake";
         let cal = r#"{"weights":[0,0,0,0,0,0],"bias":0.0,"temperature":1.0,"feature_schema":"laya_pair_v1","feature_names":["vector_similarity","unigram_jaccard","char_trigram_jaccard","token_containment","length_ratio","structural_match"]}"#;
         let mut manifest = base_manifest(model);
@@ -5967,7 +6015,8 @@ mod ensure_ready_tests {
 
     #[test]
     fn load_rejects_gold_tier_manifest_missing_model_sha256() {
-        let dir = std::env::temp_dir().join(format!("ns-laya-gold-nosha-{}", uuid::Uuid::new_v4()));
+        let dir_tmp = crate::test_support::temp_test_dir("ns-laya-gold-nosha");
+        let dir = dir_tmp.path().join("ns-laya-gold-nosha");
         let model = b"fake";
         let manifest = serde_json::json!({
             "embedder_id": "laya",

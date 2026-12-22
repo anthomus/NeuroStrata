@@ -949,17 +949,8 @@ mod tests {
     use async_trait::async_trait;
     use serde_json::json as j;
 
-    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-    fn tmp_dir(tag: &str) -> PathBuf {
-        let p = std::env::temp_dir().join(format!(
-            "cap-e-hooks-{}-{}-{}",
-            tag,
-            std::process::id(),
-            SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-        ));
-        let _ = std::fs::remove_dir_all(&p);
-        p
+    fn tmp_dir(tag: &str) -> crate::test_support::TempTestDir {
+        crate::test_support::temp_test_path(&format!("cap-e-hooks-{tag}"))
     }
 
     struct NoDup;

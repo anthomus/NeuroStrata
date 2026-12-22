@@ -2230,7 +2230,9 @@ pub struct LadybugStore {
     #[cfg(test)]
     read_attempts: Arc<std::sync::atomic::AtomicUsize>,
     #[cfg(test)]
-    test_cleanup_dir: Option<TestCleanupDir>,
+    /// Test-only: the folder the store lives in, removed after the store's
+    /// other fields have closed it (fields drop in declaration order).
+    test_cleanup_dir: Option<crate::test_support::TempTestDir>,
 }
 
 #[cfg(test)]
@@ -2296,16 +2298,6 @@ impl LadybugStore {
     #[cfg(test)]
     pub fn census_reads(&self) -> u64 {
         self.census_reads.load(std::sync::atomic::Ordering::Relaxed)
-    }
-}
-
-#[cfg(test)]
-struct TestCleanupDir(PathBuf);
-
-#[cfg(test)]
-impl Drop for TestCleanupDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 
@@ -7588,6 +7580,24 @@ impl LadybugStore {
                 max_db_bytes: 0,
             },
         )
+    }
+
+    /// Test-only: a store in a new folder of its own under the temp dir.
+    /// The folder, with every file the store writes beside its database
+    /// (WAL, lexical index, store-state sidecar), is removed when the store
+    /// drops, so a helper can return the store without leaking the folder.
+    #[cfg(test)]
+    pub(crate) fn for_testing_in_temp(prefix: &str, dimensions: usize) -> Result<Self> {
+        let dir = crate::test_support::temp_test_dir(prefix);
+        let mut store = Self::for_testing(dir.path().join("db"), dimensions)?;
+        store.test_cleanup_dir = Some(dir);
+        Ok(store)
+    }
+
+    /// Test-only: the folder [`Self::for_testing_in_temp`] opened the store in.
+    #[cfg(test)]
+    pub(crate) fn test_dir(&self) -> Option<&std::path::Path> {
+        self.test_cleanup_dir.as_deref()
     }
 
     /// Test-only: replace a row's metadata exactly as given, bypassing the
@@ -30769,7 +30779,8 @@ mod tests {
     /// not just on one damaged by an incident. A crash here is the diagnosis.
     #[tokio::test]
     async fn export_database_survives_a_fresh_store() {
-        let root = std::env::temp_dir().join(format!("lbug-export-fresh-{}", std::process::id()));
+        let root_tmp = crate::test_support::temp_test_dir("lbug-export-fresh");
+        let root = root_tmp.path().join("lbug-export-fresh");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let db = root.join("fresh.lbug");
@@ -30847,8 +30858,8 @@ mod tests {
         std::env::set_var("NEUROSTRATA_SNAPSHOT_RETENTION_COUNT", "2");
         std::env::set_var("NEUROSTRATA_PRUNE_SNAPSHOTS", "1");
 
-        let root =
-            std::env::temp_dir().join(format!("lbug-export-retention-{}", std::process::id()));
+        let root_tmp = crate::test_support::temp_test_dir("lbug-export-retention");
+        let root = root_tmp.path().join("lbug-export-retention");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let db = root.join("store.db");
@@ -31276,10 +31287,7 @@ eurostrata\src\daemon.rs",
     }
 
     async fn retired_test_store() -> LadybugStore {
-        let dir = std::env::temp_dir().join(format!("ns-retired-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).expect("create temp test dir");
-        let mut store = LadybugStore::for_testing(dir.join("db"), 4).expect("open temp database");
-        store.test_cleanup_dir = Some(TestCleanupDir(dir));
+        let store = LadybugStore::for_testing_in_temp("ns-retired", 4).expect("open temp database");
         store.init("probe").await.expect("create the schema");
         store
     }
@@ -32039,7 +32047,8 @@ eurostrata\src\daemon.rs",
     async fn memories_for_file_forms_preserves_global_best_hit_across_form_cutoff_boundary() {
         let form_a = "src/lib.rs";
         let form_b = "/tmp/ns-v1190-project/src/lib.rs";
-        let dir = std::env::temp_dir().join(format!("ns-v1190-forms-{}", uuid::Uuid::new_v4()));
+        let dir_tmp = crate::test_support::temp_test_dir("ns-v1190-forms");
+        let dir = dir_tmp.path().join("ns-v1190-forms");
         std::fs::create_dir_all(&dir).expect("create temp test dir");
         let store = LadybugStore::for_testing(dir.join("db"), 4).expect("open temp database");
         store.init("ns").await.expect("init namespace");
@@ -32114,7 +32123,8 @@ eurostrata\src\daemon.rs",
         let form_a = "src/lib.rs";
         let form_b = "/tmp/ns-v1190-project/src/lib.rs";
         let forms = vec![form_a.to_string(), form_b.to_string()];
-        let dir = std::env::temp_dir().join(format!("ns-v1190-bridges-{}", uuid::Uuid::new_v4()));
+        let dir_tmp = crate::test_support::temp_test_dir("ns-v1190-bridges");
+        let dir = dir_tmp.path().join("ns-v1190-bridges");
         std::fs::create_dir_all(&dir).expect("create temp test dir");
         let store = LadybugStore::for_testing(dir.join("db"), 4).expect("open temp database");
         store.init("ns").await.expect("init namespace");
@@ -32737,7 +32747,8 @@ eurostrata\src\daemon.rs",
     /// dimensions or model) follows with an Err, a compatible one with Ok.
     #[test]
     fn embedding_descriptor_registry_accepts_compatible_rejects_mismatch() {
-        let dir = std::env::temp_dir().join(format!("ns-embed-desc-{}", uuid::Uuid::new_v4()));
+        let dir_tmp = crate::test_support::temp_test_dir("ns-embed-desc");
+        let dir = dir_tmp.path().join("ns-embed-desc");
         let store = LadybugStore::for_testing(&dir, 4).expect("open temp database");
         let desc = crate::traits::EmbeddingDescriptor {
             provider: "store-registered".into(),
@@ -35693,7 +35704,8 @@ eurostrata\src\daemon.rs",
     #[tokio::test]
     async fn export_graph_resolves_each_node_by_its_source_identity() {
         let store = retired_test_store().await;
-        let root = std::env::temp_dir().join(format!("ns-export-context-{}", uuid::Uuid::new_v4()));
+        let root_tmp = crate::test_support::temp_test_dir("ns-export-context");
+        let root = root_tmp.path().join("ns-export-context");
         let root_a = root.join("project-a");
         let root_b = root.join("project-b");
         let marker_a = root_a.join(".NeuroStrata");
@@ -38488,7 +38500,8 @@ eurostrata\src\daemon.rs",
     /// most of a minute on a real project. It still brings a newer row.
     #[tokio::test]
     async fn a_second_load_replaces_only_the_rows_that_changed() {
-        let dir = std::env::temp_dir().join(format!("ns-second-load-{}", uuid::Uuid::new_v4()));
+        let dir_tmp = crate::test_support::temp_test_dir("ns-second-load");
+        let dir = dir_tmp.path().join("ns-second-load");
         let store = LadybugStore::for_testing(&dir, 4).expect("open temp database");
         store.init("probe").await.expect("create the schema");
         let save = |id: &'static str, content: &str| {
@@ -38546,7 +38559,8 @@ eurostrata\src\daemon.rs",
     /// apart, so it must not index them and count the namespace as loaded.
     #[tokio::test]
     async fn a_load_that_cannot_read_the_generations_does_not_count() {
-        let dir = std::env::temp_dir().join(format!("ns-no-pointers-{}", uuid::Uuid::new_v4()));
+        let dir_tmp = crate::test_support::temp_test_dir("ns-no-pointers");
+        let dir = dir_tmp.path().join("ns-no-pointers");
         let store = LadybugStore::for_testing(&dir, 4).expect("open temp database");
         store.init("probe").await.expect("create the schema");
         store
@@ -40570,10 +40584,7 @@ eurostrata\src\daemon.rs",
     /// second rule that declares the same file the way ingestion used to write
     /// it -- absolute -- and the file itself.
     async fn store_with_two_declarations() -> LadybugStore {
-        let dir = std::env::temp_dir().join(format!("ns-relink-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).expect("create temp test dir");
-        let mut store = LadybugStore::for_testing(dir.join("db"), 4).expect("open temp database");
-        store.test_cleanup_dir = Some(TestCleanupDir(dir));
+        let store = LadybugStore::for_testing_in_temp("ns-relink", 4).expect("open temp database");
         store.init("probe").await.expect("create the schema");
 
         let seed = |id: &str, metadata: &str| {
@@ -40642,11 +40653,8 @@ eurostrata\src\daemon.rs",
     /// (`probe::2::src/a.rs`) instead of stranding on the stale id (#556).
     #[tokio::test]
     async fn relink_remaps_a_superseded_scoped_declaration_onto_the_active_generation() {
-        let dir =
-            std::env::temp_dir().join(format!("ns-relink-superseded-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).expect("create temp test dir");
-        let mut store = LadybugStore::for_testing(dir.join("db"), 4).expect("open temp database");
-        store.test_cleanup_dir = Some(TestCleanupDir(dir));
+        let store = LadybugStore::for_testing_in_temp("ns-relink-superseded", 4)
+            .expect("open temp database");
         store.init("probe").await.expect("create the schema");
 
         let seed = |id: &str, metadata: &str| {
@@ -41404,11 +41412,8 @@ eurostrata\src\daemon.rs",
         for i in 0..N {
             let b = std::sync::Arc::clone(&barrier);
             handles.push(std::thread::spawn(move || {
-                let dir = std::env::temp_dir().join(format!(
-                    "ns-mmap-parallel-{}-{}",
-                    std::process::id(),
-                    i
-                ));
+                let dir_tmp = crate::test_support::temp_test_dir("ns-mmap-parallel");
+                let dir = dir_tmp.path().join("ns-mmap-parallel");
                 let _ = std::fs::create_dir_all(&dir);
                 b.wait();
                 let res = LadybugStore::for_testing(dir.join("db"), 4)
@@ -41454,7 +41459,8 @@ eurostrata\src\daemon.rs",
     /// and is not counted as though it had.
     #[tokio::test]
     async fn a_declaration_with_no_node_behind_it_links_nothing() {
-        let dir = std::env::temp_dir().join(format!("ns-relink-{}", uuid::Uuid::new_v4()));
+        let dir_tmp = crate::test_support::temp_test_dir("ns-relink");
+        let dir = dir_tmp.path().join("ns-relink");
         let store = LadybugStore::for_testing(&dir, 4).expect("open temp database");
         store.init("probe").await.expect("create the schema");
 
@@ -41779,7 +41785,8 @@ eurostrata\src\daemon.rs",
     /// empty vector straight back.
     #[tokio::test]
     async fn get_reads_back_the_embedding_it_stored() {
-        let dir = std::env::temp_dir().join(format!("ns-embed-{}", uuid::Uuid::new_v4()));
+        let dir_tmp = crate::test_support::temp_test_dir("ns-embed");
+        let dir = dir_tmp.path().join("ns-embed");
         let store = LadybugStore::for_testing(&dir, 4).expect("open temp database");
         store.init("probe").await.expect("create the schema");
 
@@ -43108,8 +43115,8 @@ eurostrata\src\daemon.rs",
 
     /// Build a probe namespace with symbol contained_by file, rule governs file.
     async fn evidence_test_store() -> LadybugStore {
-        let dir = std::env::temp_dir().join(format!("ns-evidence-{}", uuid::Uuid::new_v4()));
-        let store = LadybugStore::for_testing(&dir, 4).expect("open temp database");
+        let store =
+            LadybugStore::for_testing_in_temp("ns-evidence", 4).expect("open temp database");
         store.init("probe").await.expect("create the schema");
 
         // File node (structural, zero vector)
@@ -43204,9 +43211,8 @@ eurostrata\src\daemon.rs",
     /// governs it, two hops from the primary. The expansion has to report the
     /// graph's own direction on both paths.
     async fn outgoing_evidence_test_store() -> LadybugStore {
-        let dir =
-            std::env::temp_dir().join(format!("ns-outgoing-evidence-{}", uuid::Uuid::new_v4()));
-        let store = LadybugStore::for_testing(&dir, 4).expect("open temp database");
+        let store = LadybugStore::for_testing_in_temp("ns-outgoing-evidence", 4)
+            .expect("open temp database");
         store.init("probe").await.expect("create the schema");
 
         // The one-hop neighbour: the target of the primary's RELATES_TO edge.
@@ -43300,7 +43306,8 @@ eurostrata\src\daemon.rs",
 
     #[tokio::test]
     async fn relates_to_evidence_is_undirected_and_canonical() {
-        let dir = std::env::temp_dir().join(format!("ns-relates-{}", uuid::Uuid::new_v4()));
+        let dir_tmp = crate::test_support::temp_test_dir("ns-relates");
+        let dir = dir_tmp.path().join("ns-relates");
         let store = LadybugStore::for_testing(&dir, 4).expect("open temp database");
         store.init("probe").await.unwrap();
 
@@ -43648,8 +43655,7 @@ eurostrata\src\daemon.rs",
 
     /// Build a test store with task, archived, and mesh-conflicting rows
     async fn filter_test_store() -> LadybugStore {
-        let dir = std::env::temp_dir().join(format!("ns-filter-{}", uuid::Uuid::new_v4()));
-        let store = LadybugStore::for_testing(&dir, 4).expect("open temp database");
+        let store = LadybugStore::for_testing_in_temp("ns-filter", 4).expect("open temp database");
         store.init("probe").await.expect("create the schema");
 
         let _zero = [0.0f32; 4];
@@ -43924,7 +43930,8 @@ eurostrata\src\daemon.rs",
 
     #[tokio::test]
     async fn co_occurrence_ranking_deterministic_and_respects_caps() {
-        let dir = std::env::temp_dir().join(format!("ns-cooccur-{}", uuid::Uuid::new_v4()));
+        let dir_tmp = crate::test_support::temp_test_dir("ns-cooccur");
+        let dir = dir_tmp.path().join("ns-cooccur");
         let store = LadybugStore::for_testing(&dir, 4).expect("open temp database");
         store.init("probe").await.expect("create the schema");
 
@@ -44126,8 +44133,7 @@ eurostrata\src\daemon.rs",
 
     /// Build a test store with a task and multiple lessons extracted from it.
     async fn episode_sibling_test_store() -> LadybugStore {
-        let dir = std::env::temp_dir().join(format!("ns-episode-{}", uuid::Uuid::new_v4()));
-        let store = LadybugStore::for_testing(&dir, 4).expect("open temp database");
+        let store = LadybugStore::for_testing_in_temp("ns-episode", 4).expect("open temp database");
         store.init("probe").await.expect("create the schema");
 
         let query_vec = vec![1.1, 0.0, 0.0, 0.0];
@@ -44375,8 +44381,8 @@ eurostrata\src\daemon.rs",
 
     #[tokio::test]
     async fn archived_sibling_is_excluded() {
-        let dir =
-            std::env::temp_dir().join(format!("ns-episode-archived-{}", uuid::Uuid::new_v4()));
+        let dir_tmp = crate::test_support::temp_test_dir("ns-episode-archived");
+        let dir = dir_tmp.path().join("ns-episode-archived");
         let store = LadybugStore::for_testing(&dir, 4).expect("open temp database");
         store.init("probe").await.expect("create the schema");
 
@@ -44436,8 +44442,8 @@ eurostrata\src\daemon.rs",
 
     #[tokio::test]
     async fn mesh_conflicting_sibling_is_excluded() {
-        let dir =
-            std::env::temp_dir().join(format!("ns-episode-conflict-{}", uuid::Uuid::new_v4()));
+        let dir_tmp = crate::test_support::temp_test_dir("ns-episode-conflict");
+        let dir = dir_tmp.path().join("ns-episode-conflict");
         let store = LadybugStore::for_testing(&dir, 4).expect("open temp database");
         store.init("probe").await.expect("create the schema");
 
@@ -44487,7 +44493,8 @@ eurostrata\src\daemon.rs",
 
     #[tokio::test]
     async fn task_typed_sibling_is_excluded() {
-        let dir = std::env::temp_dir().join(format!("ns-episode-task-{}", uuid::Uuid::new_v4()));
+        let dir_tmp = crate::test_support::temp_test_dir("ns-episode-task");
+        let dir = dir_tmp.path().join("ns-episode-task");
         let store = LadybugStore::for_testing(&dir, 4).expect("open temp database");
         store.init("probe").await.expect("create the schema");
 
@@ -44542,7 +44549,8 @@ eurostrata\src\daemon.rs",
 
     #[tokio::test]
     async fn retired_intermediate_task_invalidates_path() {
-        let dir = std::env::temp_dir().join(format!("ns-episode-retired-{}", uuid::Uuid::new_v4()));
+        let dir_tmp = crate::test_support::temp_test_dir("ns-episode-retired");
+        let dir = dir_tmp.path().join("ns-episode-retired");
         let store = LadybugStore::for_testing(&dir, 4).expect("open temp database");
         store.init("probe").await.expect("create the schema");
 
@@ -44589,7 +44597,8 @@ eurostrata\src\daemon.rs",
 
     #[tokio::test]
     async fn co_occurrence_sibling_from_two_primaries_counts_two() {
-        let dir = std::env::temp_dir().join(format!("ns-episode-cooccur-{}", uuid::Uuid::new_v4()));
+        let dir_tmp = crate::test_support::temp_test_dir("ns-episode-cooccur");
+        let dir = dir_tmp.path().join("ns-episode-cooccur");
         let store = LadybugStore::for_testing(&dir, 4).expect("open temp database");
         store.init("probe").await.expect("create the schema");
 
@@ -44688,8 +44697,8 @@ eurostrata\src\daemon.rs",
 
     #[tokio::test]
     async fn existing_invariants_hold_expansions_not_seeded_from_excluded_rows() {
-        let dir =
-            std::env::temp_dir().join(format!("ns-episode-invariant-{}", uuid::Uuid::new_v4()));
+        let dir_tmp = crate::test_support::temp_test_dir("ns-episode-invariant");
+        let dir = dir_tmp.path().join("ns-episode-invariant");
         let store = LadybugStore::for_testing(&dir, 4).expect("open temp database");
         store.init("probe").await.expect("create the schema");
 
@@ -44793,7 +44802,8 @@ eurostrata\src\daemon.rs",
 
     #[tokio::test]
     async fn a_domain_filter_narrows_the_candidates_to_the_matching_domain() {
-        let dir = std::env::temp_dir().join(format!("ns-domain-filter-{}", uuid::Uuid::new_v4()));
+        let dir_tmp = crate::test_support::temp_test_dir("ns-domain-filter");
+        let dir = dir_tmp.path().join("ns-domain-filter");
         let store = LadybugStore::for_testing(&dir, 4).expect("open temp database");
         store.init("probe").await.expect("create the schema");
 
@@ -44848,7 +44858,8 @@ eurostrata\src\daemon.rs",
 
     #[tokio::test]
     async fn a_domain_filter_that_would_empty_the_candidates_falls_back_to_the_unfiltered_rows() {
-        let dir = std::env::temp_dir().join(format!("ns-domain-fallback-{}", uuid::Uuid::new_v4()));
+        let dir_tmp = crate::test_support::temp_test_dir("ns-domain-fallback");
+        let dir = dir_tmp.path().join("ns-domain-fallback");
         let store = LadybugStore::for_testing(&dir, 4).expect("open temp database");
         store.init("probe").await.expect("create the schema");
 
@@ -44890,7 +44901,8 @@ eurostrata\src\daemon.rs",
 
     #[tokio::test]
     async fn a_legacy_free_text_domain_matches_the_slug_at_comparison_time() {
-        let dir = std::env::temp_dir().join(format!("ns-domain-legacy-{}", uuid::Uuid::new_v4()));
+        let dir_tmp = crate::test_support::temp_test_dir("ns-domain-legacy");
+        let dir = dir_tmp.path().join("ns-domain-legacy");
         let store = LadybugStore::for_testing(&dir, 4).expect("open temp database");
         store.init("probe").await.expect("create the schema");
 
@@ -44943,8 +44955,8 @@ eurostrata\src\daemon.rs",
 
     #[tokio::test]
     async fn a_filtered_search_with_limit_below_unfiltered_count_returns_only_matching_rows() {
-        let dir =
-            std::env::temp_dir().join(format!("ns-domain-filter-limit-{}", uuid::Uuid::new_v4()));
+        let dir_tmp = crate::test_support::temp_test_dir("ns-domain-filter-limit");
+        let dir = dir_tmp.path().join("ns-domain-filter-limit");
         let store = LadybugStore::for_testing(&dir, 4).expect("open temp database");
         store.init("probe").await.expect("create the schema");
 
@@ -45527,9 +45539,8 @@ eurostrata\src\daemon.rs",
     /// `probe::ruler` is two hops from the primary: the primary is reached
     /// through the intermediate, and the ruler governs the intermediate.
     async fn incoming_evidence_test_store() -> LadybugStore {
-        let dir =
-            std::env::temp_dir().join(format!("ns-incoming-evidence-{}", uuid::Uuid::new_v4()));
-        let store = LadybugStore::for_testing(&dir, 4).expect("open temp database");
+        let store = LadybugStore::for_testing_in_temp("ns-incoming-evidence", 4)
+            .expect("open temp database");
         store.init("probe").await.expect("create the schema");
 
         // The direct match: the target of the intermediate's RELATES_TO edge.
@@ -45601,7 +45612,8 @@ eurostrata\src\daemon.rs",
 
     #[tokio::test]
     async fn the_registry_row_never_appears_in_search_results() {
-        let dir = std::env::temp_dir().join(format!("ns-registry-row-{}", uuid::Uuid::new_v4()));
+        let dir_tmp = crate::test_support::temp_test_dir("ns-registry-row");
+        let dir = dir_tmp.path().join("ns-registry-row");
         let store = LadybugStore::for_testing(&dir, 4).expect("open temp database");
         store.init("probe").await.expect("create the schema");
 
@@ -45644,8 +45656,8 @@ eurostrata\src\daemon.rs",
 
     #[tokio::test]
     async fn refresh_ontology_loads_v2_entries() {
-        let dir =
-            std::env::temp_dir().join(format!("ns-ontology-refresh-{}", uuid::Uuid::new_v4()));
+        let dir_tmp = crate::test_support::temp_test_dir("ns-ontology-refresh");
+        let dir = dir_tmp.path().join("ns-ontology-refresh");
         let store = LadybugStore::for_testing(&dir, 4).expect("open temp database");
         store.init("probe").await.expect("create the schema");
 
@@ -45681,7 +45693,8 @@ eurostrata\src\daemon.rs",
     #[tokio::test]
     async fn refresh_ontology_keeps_the_cached_index_when_the_store_is_busy() {
         let _busy_count = READ_TURNS_BUSY_TEST_LOCK.lock().await;
-        let dir = std::env::temp_dir().join(format!("ns-ontology-busy-{}", uuid::Uuid::new_v4()));
+        let dir_tmp = crate::test_support::temp_test_dir("ns-ontology-busy");
+        let dir = dir_tmp.path().join("ns-ontology-busy");
         let store = LadybugStore::for_testing(&dir, 4).expect("open temp database");
         store.init("probe").await.expect("create the schema");
 
@@ -45728,7 +45741,8 @@ eurostrata\src\daemon.rs",
 
     #[tokio::test]
     async fn refresh_ontology_keeps_cached_index_on_ambiguous_registry_rows() {
-        let dir = std::env::temp_dir().join(format!("ns-ontology-ambig-{}", uuid::Uuid::new_v4()));
+        let dir_tmp = crate::test_support::temp_test_dir("ns-ontology-ambig");
+        let dir = dir_tmp.path().join("ns-ontology-ambig");
         let store = LadybugStore::for_testing(&dir, 4).expect("open temp database");
         store.init("probe").await.expect("create the schema");
 
@@ -45791,7 +45805,8 @@ eurostrata\src\daemon.rs",
 
     #[tokio::test]
     async fn test_f1_exact_name_recall_five_identifier_classes() {
-        let dir = std::env::temp_dir().join(format!("ns-f1-exact-{}", uuid::Uuid::new_v4()));
+        let dir_tmp = crate::test_support::temp_test_dir("ns-f1-exact");
+        let dir = dir_tmp.path().join("ns-f1-exact");
         let store = LadybugStore::for_testing(&dir, 4).expect("open temp database");
         store.init("probe").await.expect("init");
         let zero = vec![0.1, 0.2, 0.3, 0.4];
@@ -45923,7 +45938,8 @@ eurostrata\src\daemon.rs",
 
     #[tokio::test]
     async fn test_f6_edge_sources_provenance_round_trip() {
-        let dir = std::env::temp_dir().join(format!("ns-f6-edge-prov-{}", uuid::Uuid::new_v4()));
+        let dir_tmp = crate::test_support::temp_test_dir("ns-f6-edge-prov");
+        let dir = dir_tmp.path().join("ns-f6-edge-prov");
         let store = LadybugStore::for_testing(&dir, 4).expect("open temp database");
         store.init("probe").await.expect("init");
         let v = vec![0.1, 0.2, 0.3, 0.4];
@@ -45995,7 +46011,8 @@ eurostrata\src\daemon.rs",
     /// touching another relation's entry or an ordinary row.
     #[tokio::test]
     async fn reconcile_retires_edge_sources_with_the_edge() {
-        let dir = std::env::temp_dir().join(format!("ns-reconcile-prov-{}", uuid::Uuid::new_v4()));
+        let dir_tmp = crate::test_support::temp_test_dir("ns-reconcile-prov");
+        let dir = dir_tmp.path().join("ns-reconcile-prov");
         let store = LadybugStore::for_testing(&dir, 4).expect("open temp database");
         store.init("probe").await.expect("init");
         let v = vec![0.1, 0.2, 0.3, 0.4];
@@ -46159,7 +46176,8 @@ eurostrata\src\daemon.rs",
 
     #[tokio::test]
     async fn test_f13_dangling_edges_and_f18_shape_warnings() {
-        let dir = std::env::temp_dir().join(format!("ns-f13-f18-{}", uuid::Uuid::new_v4()));
+        let dir_tmp = crate::test_support::temp_test_dir("ns-f13-f18");
+        let dir = dir_tmp.path().join("ns-f13-f18");
         let store = LadybugStore::for_testing(&dir, 4).expect("open temp database");
         store.init("probe").await.expect("init");
         let v = vec![0.1, 0.2, 0.3, 0.4];
@@ -46228,7 +46246,8 @@ eurostrata\src\daemon.rs",
     /// predicate for "this names its origin", so the repair asks it too.
     #[tokio::test]
     async fn repair_hygiene_keeps_an_object_valued_rule_source() {
-        let dir = std::env::temp_dir().join(format!("ns-repair-src-{}", uuid::Uuid::new_v4()));
+        let dir_tmp = crate::test_support::temp_test_dir("ns-repair-src");
+        let dir = dir_tmp.path().join("ns-repair-src");
         let store = LadybugStore::for_testing(&dir, 4).expect("open temp database");
         store.init("probe").await.expect("init");
         let v = vec![0.1, 0.2, 0.3, 0.4];
@@ -46269,7 +46288,8 @@ eurostrata\src\daemon.rs",
     /// absolute one names the author's machine (Windows or POSIX).
     #[tokio::test]
     async fn repair_hygiene_never_copies_an_absolute_location_into_source() {
-        let dir = std::env::temp_dir().join(format!("ns-repair-abs-{}", uuid::Uuid::new_v4()));
+        let dir_tmp = crate::test_support::temp_test_dir("ns-repair-abs");
+        let dir = dir_tmp.path().join("ns-repair-abs");
         let store = LadybugStore::for_testing(&dir, 4).expect("open temp database");
         store.init("probe").await.expect("init");
         let v = vec![0.1, 0.2, 0.3, 0.4];
@@ -46315,7 +46335,8 @@ eurostrata\src\daemon.rs",
     /// find nothing left to do.
     #[tokio::test]
     async fn repair_hygiene_archives_dangling_refs_makes_edges_and_settles() {
-        let dir = std::env::temp_dir().join(format!("ns-repair-dangling-{}", uuid::Uuid::new_v4()));
+        let dir_tmp = crate::test_support::temp_test_dir("ns-repair-dangling");
+        let dir = dir_tmp.path().join("ns-repair-dangling");
         let store = LadybugStore::for_testing(&dir, 4).expect("open temp database");
         store.init("probe").await.expect("init");
         let v = vec![0.1, 0.2, 0.3, 0.4];
@@ -46377,7 +46398,8 @@ eurostrata\src\daemon.rs",
     /// after someone else changed it.
     #[tokio::test]
     async fn repair_hygiene_write_is_skipped_when_the_row_changed_since_the_read() {
-        let dir = std::env::temp_dir().join(format!("ns-repair-cas-{}", uuid::Uuid::new_v4()));
+        let dir_tmp = crate::test_support::temp_test_dir("ns-repair-cas");
+        let dir = dir_tmp.path().join("ns-repair-cas");
         let store = LadybugStore::for_testing(&dir, 4).expect("open temp database");
         store.init("probe").await.expect("init");
         let rule = retired_test_payload("rule", "agent", json!({ "source": "N/A" }));
@@ -46419,8 +46441,8 @@ eurostrata\src\daemon.rs",
     /// content someone saved after the read, even when metadata is unchanged.
     #[tokio::test]
     async fn repair_hygiene_content_backfill_is_skipped_when_the_content_was_edited() {
-        let dir =
-            std::env::temp_dir().join(format!("ns-repair-content-cas-{}", uuid::Uuid::new_v4()));
+        let dir_tmp = crate::test_support::temp_test_dir("ns-repair-content-cas");
+        let dir = dir_tmp.path().join("ns-repair-content-cas");
         let store = LadybugStore::for_testing(&dir, 4).expect("open temp database");
         store.init("probe").await.expect("init");
         let payload = |content: &str| MemoryPayload {
@@ -46498,8 +46520,8 @@ eurostrata\src\daemon.rs",
     #[tokio::test]
     async fn repair_hygiene_chunk_keeps_a_declaration_whose_target_appeared_after_the_candidate_pass(
     ) {
-        let dir =
-            std::env::temp_dir().join(format!("ns-repair-chunk-target-{}", uuid::Uuid::new_v4()));
+        let dir_tmp = crate::test_support::temp_test_dir("ns-repair-chunk-target");
+        let dir = dir_tmp.path().join("ns-repair-chunk-target");
         let store = LadybugStore::for_testing(&dir, 4).expect("open temp database");
         store.init("probe").await.expect("init");
         let v = vec![0.1, 0.2, 0.3, 0.4];
@@ -46553,8 +46575,8 @@ eurostrata\src\daemon.rs",
     /// that is still blank in the same chunk is backfilled.
     #[tokio::test]
     async fn repair_hygiene_chunk_leaves_content_edited_after_the_candidate_pass() {
-        let dir =
-            std::env::temp_dir().join(format!("ns-repair-chunk-content-{}", uuid::Uuid::new_v4()));
+        let dir_tmp = crate::test_support::temp_test_dir("ns-repair-chunk-content");
+        let dir = dir_tmp.path().join("ns-repair-chunk-content");
         let store = LadybugStore::for_testing(&dir, 4).expect("open temp database");
         store.init("probe").await.expect("init");
         let payload = |content: &str| MemoryPayload {
@@ -46608,8 +46630,8 @@ eurostrata\src\daemon.rs",
     /// it reproduces that rule: one match keeps the ref, two archive it.
     #[tokio::test]
     async fn repair_hygiene_chunk_applies_the_unique_prefix_rule() {
-        let dir =
-            std::env::temp_dir().join(format!("ns-repair-chunk-prefix-{}", uuid::Uuid::new_v4()));
+        let dir_tmp = crate::test_support::temp_test_dir("ns-repair-chunk-prefix");
+        let dir = dir_tmp.path().join("ns-repair-chunk-prefix");
         let store = LadybugStore::for_testing(&dir, 4).expect("open temp database");
         store.init("probe").await.expect("init");
         let v = vec![0.1, 0.2, 0.3, 0.4];
@@ -46664,7 +46686,8 @@ eurostrata\src\daemon.rs",
     /// committed, and the run must keep going.
     #[tokio::test]
     async fn chunk_failure_keeps_prior_counts() {
-        let dir = std::env::temp_dir().join(format!("ns-chunk-fail-{}", uuid::Uuid::new_v4()));
+        let dir_tmp = crate::test_support::temp_test_dir("ns-chunk-fail");
+        let dir = dir_tmp.path().join("ns-chunk-fail");
         let store = LadybugStore::for_testing(&dir, 4).expect("open temp database");
         store.init("probe").await.expect("init");
         let ids: Vec<String> = (0..60).map(|i| format!("row-{i:02}")).collect();
@@ -46707,7 +46730,8 @@ eurostrata\src\daemon.rs",
     /// than the namespace and a row that needs repair after the first page.
     #[tokio::test]
     async fn hygiene_paging_pin() {
-        let dir = std::env::temp_dir().join(format!("ns-page-pin-{}", uuid::Uuid::new_v4()));
+        let dir_tmp = crate::test_support::temp_test_dir("ns-page-pin");
+        let dir = dir_tmp.path().join("ns-page-pin");
         let store = LadybugStore::for_testing(&dir, 4).expect("open temp database");
         store.init("probe").await.expect("init");
         let v = vec![0.1, 0.2, 0.3, 0.4];
@@ -46753,7 +46777,8 @@ eurostrata\src\daemon.rs",
 
     #[tokio::test]
     async fn test_f20_concept_iri_stamping_on_write() {
-        let dir = std::env::temp_dir().join(format!("ns-f20-concept-iri-{}", uuid::Uuid::new_v4()));
+        let dir_tmp = crate::test_support::temp_test_dir("ns-f20-concept-iri");
+        let dir = dir_tmp.path().join("ns-f20-concept-iri");
         let store = LadybugStore::for_testing(&dir, 4).expect("open temp database");
         store.init("probe").await.expect("init");
         let v = vec![0.1, 0.2, 0.3, 0.4];
@@ -46852,7 +46877,8 @@ eurostrata\src\daemon.rs",
     /// into `ast_summary` (Enhancement 4).
     #[tokio::test]
     async fn ast_neighborhood_for_file_bundles_related_and_ast_summary() {
-        let dir = std::env::temp_dir().join(format!("ast-nb-{}", std::process::id()));
+        let dir_tmp = crate::test_support::temp_test_dir("ast-nb");
+        let dir = dir_tmp.path().join("ast-nb");
         let _ = std::fs::remove_dir_all(&dir);
         let store = LadybugStore::for_testing(&dir, 4).expect("open temp database");
         store.init("probe").await.expect("create the schema");
@@ -47127,7 +47153,7 @@ eurostrata\src\daemon.rs",
     // `upsert` flips it to data-bearing, and the flip is monotonic.
 
     struct StoreStateFixture {
-        root: std::path::PathBuf,
+        root: crate::test_support::TempTestDir,
         db: std::path::PathBuf,
         config_dir: std::path::PathBuf,
     }
@@ -47161,8 +47187,7 @@ eurostrata\src\daemon.rs",
     /// embedders.json names `model` — the configured model the store
     /// resolves through the `embed::configured_model_in` seam.
     fn store_state_fixture(tag: &str, model: &str) -> StoreStateFixture {
-        let root =
-            std::env::temp_dir().join(format!("ns-storestate-{tag}-{}", uuid::Uuid::new_v4()));
+        let root = crate::test_support::temp_test_dir(&format!("ns-storestate-{tag}"));
         std::fs::create_dir_all(&root).expect("create fixture root");
         let config_dir = root.join("config");
         std::fs::create_dir_all(&config_dir).expect("create fixture config dir");
@@ -48764,15 +48789,9 @@ eurostrata\src\daemon.rs",
     /// path, with no NeuroStrata schema created unless the body
     /// creates it.
     fn with_attestation_conn(name: &str, body: impl FnOnce(&Connection)) {
-        // #88: a UUID suffix, not just the pid, so concurrent test
-        // processes/iterations never share a fixture directory.
-        let root = std::env::temp_dir().join(format!(
-            "{name}-{}-{}",
-            std::process::id(),
-            uuid::Uuid::new_v4()
-        ));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).expect("create the fixture root");
+        // #88: a folder of its own, so concurrent test processes/iterations
+        // never share a fixture directory.
+        let root = crate::test_support::temp_test_dir(name);
         let db_path = root.join("attestation.db");
         let cfg = SystemConfig::default()
             .max_db_size(512 * 1024 * 1024)
@@ -48782,7 +48801,6 @@ eurostrata\src\daemon.rs",
         body(&conn);
         drop(conn);
         drop(raw);
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     fn attestation_node_ddl(width: usize) -> String {
@@ -49852,14 +49870,8 @@ eurostrata\src\daemon.rs",
     #[tokio::test]
     async fn enable_checksums_mismatch_with_wal_refuses_under_strict_wal() {
         let _env_guard = WAL_ENV_LOCK.lock().await;
-        let root = std::env::temp_dir().join(format!(
-            "lbug-wal-mismatch-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
+        let root_tmp = crate::test_support::temp_test_dir("lbug-wal-mismatch");
+        let root = root_tmp.path().join("lbug-wal-mismatch");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let db = root.join("mismatch.lbug");
@@ -50031,14 +50043,8 @@ eurostrata\src\daemon.rs",
     /// live status and on a path-only query alike.
     #[tokio::test]
     async fn verified_reopen_reports_live_state_while_path_only_status_keeps_history() {
-        let root = std::env::temp_dir().join(format!(
-            "lbug-prov-live-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
+        let root_tmp = crate::test_support::temp_test_dir("lbug-prov-live");
+        let root = root_tmp.path().join("lbug-prov-live");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let db = root.join("live.lbug");
@@ -50142,14 +50148,8 @@ eurostrata\src\daemon.rs",
     /// fields the sidecar already held are untouched.
     #[tokio::test]
     async fn recovery_provenance_is_persisted_for_a_fresh_path_only_status() {
-        let root = std::env::temp_dir().join(format!(
-            "lbug-prov-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
+        let root_tmp = crate::test_support::temp_test_dir("lbug-prov");
+        let root = root_tmp.path().join("lbug-prov");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let db = root.join("prov.lbug");
@@ -50263,14 +50263,8 @@ eurostrata\src\daemon.rs",
     /// pre-replay WAL stays preserved at `.wal.unclean.<ts>`.
     #[tokio::test]
     async fn unverified_wal_recovery_reopens_with_verifying_config_after_checkpoint() {
-        let root = std::env::temp_dir().join(format!(
-            "lbug-wal-reopen-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
+        let root_tmp = crate::test_support::temp_test_dir("lbug-wal-reopen");
+        let root = root_tmp.path().join("lbug-wal-reopen");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let db = root.join("reopen.lbug");
@@ -50416,14 +50410,8 @@ eurostrata\src\daemon.rs",
     /// `.wal.unclean.<ts>` intact, and must report its real path.
     #[tokio::test]
     async fn zero_record_wal_replay_on_preexisting_store_refuses_and_preserves_wal() {
-        let root = std::env::temp_dir().join(format!(
-            "lbug-wal-zero-record-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
+        let root_tmp = crate::test_support::temp_test_dir("lbug-wal-zero-record");
+        let root = root_tmp.path().join("lbug-wal-zero-record");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let db = root.join("zero.lbug");
@@ -50531,14 +50519,8 @@ eurostrata\src\daemon.rs",
     #[tokio::test]
     async fn strict_wal_refuses_frozen_checkpoint_wal_mismatch_and_reopens_verified_on_opt_out() {
         let _env_guard = WAL_ENV_LOCK.lock().await;
-        let root = std::env::temp_dir().join(format!(
-            "lbug-wal-frozen-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
+        let root_tmp = crate::test_support::temp_test_dir("lbug-wal-frozen");
+        let root = root_tmp.path().join("lbug-wal-frozen");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let db = root.join("frozen.lbug");
@@ -50633,14 +50615,8 @@ eurostrata\src\daemon.rs",
     #[tokio::test]
     async fn corrupted_wal_arm_moves_unreadable_wal_and_records_provenance() {
         let _env_guard = WAL_ENV_LOCK.lock().await;
-        let root = std::env::temp_dir().join(format!(
-            "lbug-wal-corrupted-arm-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
+        let root_tmp = crate::test_support::temp_test_dir("lbug-wal-corrupted-arm");
+        let root = root_tmp.path().join("lbug-wal-corrupted-arm");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let db1 = root.join("target.lbug");
@@ -50762,14 +50738,8 @@ eurostrata\src\daemon.rs",
     /// which replayed it as checksums-on and discarded every record.
     #[test]
     fn unverified_replay_selects_checksums_off_for_a_seventeen_byte_wal() {
-        let root = std::env::temp_dir().join(format!(
-            "lbug-wal-header-17-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
+        let root_tmp = crate::test_support::temp_test_dir("lbug-wal-header-17");
+        let root = root_tmp.path().join("lbug-wal-header-17");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let db = root.join("h17.lbug");
@@ -50795,14 +50765,8 @@ eurostrata\src\daemon.rs",
     /// unreadable or mixed pair stays fail-closed (checksums on).
     #[test]
     fn unverified_replay_header_selection_handles_hidden_and_mixed_pairs() {
-        let root = std::env::temp_dir().join(format!(
-            "lbug-wal-header-pair-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
+        let root_tmp = crate::test_support::temp_test_dir("lbug-wal-header-pair");
+        let root = root_tmp.path().join("lbug-wal-header-pair");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let db = root.join("hpair.lbug");
@@ -50962,14 +50926,8 @@ eurostrata\src\daemon.rs",
             .lock()
             .unwrap_or_else(|e| e.into_inner());
 
-        let root = std::env::temp_dir().join(format!(
-            "lbug-release-leak-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
+        let root_tmp = crate::test_support::temp_test_dir("lbug-release-leak");
+        let root = root_tmp.path().join("lbug-release-leak");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let db = root.join("leak.lbug");
@@ -51002,14 +50960,8 @@ eurostrata\src\daemon.rs",
             .lock()
             .unwrap_or_else(|e| e.into_inner());
 
-        let root = std::env::temp_dir().join(format!(
-            "lbug-release-ok-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
+        let root_tmp = crate::test_support::temp_test_dir("lbug-release-ok");
+        let root = root_tmp.path().join("lbug-release-ok");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let db = root.join("ok.lbug");
@@ -51044,14 +50996,8 @@ eurostrata\src\daemon.rs",
             .lock()
             .unwrap_or_else(|e| e.into_inner());
 
-        let root = std::env::temp_dir().join(format!(
-            "lbug-ckpt-fail-leak-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
+        let root_tmp = crate::test_support::temp_test_dir("lbug-ckpt-fail-leak");
+        let root = root_tmp.path().join("lbug-ckpt-fail-leak");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let db = root.join("ckpt-fail-leak.lbug");
@@ -51094,14 +51040,8 @@ eurostrata\src\daemon.rs",
             .lock()
             .unwrap_or_else(|e| e.into_inner());
 
-        let root = std::env::temp_dir().join(format!(
-            "lbug-ckpt-fail-drop-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
+        let root_tmp = crate::test_support::temp_test_dir("lbug-ckpt-fail-drop");
+        let root = root_tmp.path().join("lbug-ckpt-fail-drop");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let db = root.join("ckpt-fail-drop.lbug");
@@ -51137,14 +51077,8 @@ eurostrata\src\daemon.rs",
             .lock()
             .unwrap_or_else(|e| e.into_inner());
 
-        let root = std::env::temp_dir().join(format!(
-            "lbug-ckpt-ok-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
+        let root_tmp = crate::test_support::temp_test_dir("lbug-ckpt-ok");
+        let root = root_tmp.path().join("lbug-ckpt-ok");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let db = root.join("ckpt-ok.lbug");
@@ -51230,14 +51164,8 @@ eurostrata\src\daemon.rs",
     /// symlink WALs, and prunes old artifacts to the retention budget.
     #[test]
     fn preserve_unclean_wal_hardening_symlinks_permissions_dedup_and_retention() {
-        let root = std::env::temp_dir().join(format!(
-            "lbug-wal-preserve-hardening-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
+        let root_tmp = crate::test_support::temp_test_dir("lbug-wal-preserve-hardening");
+        let root = root_tmp.path().join("lbug-wal-preserve-hardening");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let db = root.join("hardened.lbug");
@@ -51310,14 +51238,8 @@ eurostrata\src\daemon.rs",
     #[tokio::test]
     async fn storage_status_and_no_open_backup_succeed_on_strict_wal_refused_store() {
         let _env_guard = WAL_ENV_LOCK.lock().await;
-        let root = std::env::temp_dir().join(format!(
-            "lbug-wal-refused-backup-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
+        let root_tmp = crate::test_support::temp_test_dir("lbug-wal-refused-backup");
+        let root = root_tmp.path().join("lbug-wal-refused-backup");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let db = root.join("refused.lbug");
@@ -51452,14 +51374,8 @@ eurostrata\src\daemon.rs",
     /// that checkpoint, and records that it was taken uncoordinated.
     #[test]
     fn no_open_export_preserves_the_frozen_wal_role_and_the_checkpoint_shadow() {
-        let root = std::env::temp_dir().join(format!(
-            "lbug-no-open-export-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
+        let root_tmp = crate::test_support::temp_test_dir("lbug-no-open-export");
+        let root = root_tmp.path().join("lbug-no-open-export");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let db = root.join("crashed.lbug");
@@ -51517,14 +51433,8 @@ eurostrata\src\daemon.rs",
     /// records `wal_kind: both`.
     #[test]
     fn a_mixed_wal_pair_exports_both_sides() {
-        let root = std::env::temp_dir().join(format!(
-            "lbug-mixed-wal-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
+        let root_tmp = crate::test_support::temp_test_dir("lbug-mixed-wal");
+        let root = root_tmp.path().join("lbug-mixed-wal");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let db = root.join("mixed.lbug");
@@ -51580,14 +51490,8 @@ eurostrata\src\daemon.rs",
     #[cfg(unix)]
     #[test]
     fn a_symlinked_wal_side_is_refused_rather_than_copied() {
-        let root = std::env::temp_dir().join(format!(
-            "lbug-symlinked-wal-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
+        let root_tmp = crate::test_support::temp_test_dir("lbug-symlinked-wal");
+        let root = root_tmp.path().join("lbug-symlinked-wal");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let db = root.join("linked.lbug");
@@ -51619,14 +51523,8 @@ eurostrata\src\daemon.rs",
     #[cfg(unix)]
     #[test]
     fn a_broken_symlinked_wal_side_is_refused() {
-        let root = std::env::temp_dir().join(format!(
-            "lbug-broken-symlinked-wal-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
+        let root_tmp = crate::test_support::temp_test_dir("lbug-broken-symlinked-wal");
+        let root = root_tmp.path().join("lbug-broken-symlinked-wal");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let db = root.join("broken.lbug");
@@ -51649,14 +51547,8 @@ eurostrata\src\daemon.rs",
     /// refused, not copied and not reported as absent.
     #[test]
     fn a_wal_side_that_is_a_directory_is_refused() {
-        let root = std::env::temp_dir().join(format!(
-            "lbug-dir-wal-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
+        let root_tmp = crate::test_support::temp_test_dir("lbug-dir-wal");
+        let root = root_tmp.path().join("lbug-dir-wal");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let db = root.join("dirish.lbug");
@@ -51682,14 +51574,8 @@ eurostrata\src\daemon.rs",
     fn a_wal_that_keeps_changing_aborts_the_export() {
         use std::io::Write as _;
 
-        let root = std::env::temp_dir().join(format!(
-            "lbug-wal-bracket-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
+        let root_tmp = crate::test_support::temp_test_dir("lbug-wal-bracket");
+        let root = root_tmp.path().join("lbug-wal-bracket");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let db = root.join("live.lbug");
@@ -51745,14 +51631,8 @@ eurostrata\src\daemon.rs",
     /// observed change is retried; a second change aborts the snapshot.
     #[test]
     fn copy_file_bracketed_retries_once_and_aborts_on_a_second_change() {
-        let root = std::env::temp_dir().join(format!(
-            "lbug-bracket-helper-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
+        let root_tmp = crate::test_support::temp_test_dir("lbug-bracket-helper");
+        let root = root_tmp.path().join("lbug-bracket-helper");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let source = root.join("source");
@@ -51841,11 +51721,8 @@ eurostrata\src\daemon.rs",
         //    arm has its own opener — two rows sharing one function would
         //    report the first arm's id for the second arm's probe.
         for arm in RECOVERY_ARMS.iter() {
-            let root = std::env::temp_dir().join(format!(
-                "lbug-arm-probe-{}-{}",
-                arm.name,
-                std::process::id()
-            ));
+            let root_tmp = crate::test_support::temp_test_dir("lbug-arm-probe");
+            let root = root_tmp.path().join("lbug-arm-probe");
             let _ = std::fs::remove_dir_all(&root);
             std::fs::create_dir_all(&root).expect("create the probe directory");
             let db_path = root.join("probe.lbug");
@@ -53790,7 +53667,8 @@ eurostrata\src\daemon.rs",
     #[cfg(unix)]
     #[test]
     fn database_path_aliases_share_writer_and_stage_sidecars() {
-        let root = std::env::temp_dir().join(format!("ns-db-alias-{}", uuid::Uuid::new_v4()));
+        let root_tmp = crate::test_support::temp_test_dir("ns-db-alias");
+        let root = root_tmp.path().join("ns-db-alias");
         std::fs::create_dir_all(&root).unwrap();
         let database = root.join("database.store");
         // Open a real store through the canonical spelling first. The engine
@@ -54028,7 +53906,8 @@ eurostrata\src\daemon.rs",
     #[cfg(unix)]
     #[test]
     fn alias_side_store_state_sidecar_is_still_consulted() {
-        let root = std::env::temp_dir().join(format!("ns-alias-sidecar-{}", uuid::Uuid::new_v4()));
+        let root_tmp = crate::test_support::temp_test_dir("ns-alias-sidecar");
+        let root = root_tmp.path().join("ns-alias-sidecar");
         std::fs::create_dir_all(&root).unwrap();
         let database = root.join("database.lbug");
         std::fs::write(&database, b"fixture").unwrap();
@@ -67606,10 +67485,7 @@ mod turn_holder_tests {
     }
 
     async fn holder_test_store() -> LadybugStore {
-        let dir = std::env::temp_dir().join(format!("ns-holder-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).expect("create temp test dir");
-        let mut store = LadybugStore::for_testing(dir.join("db"), 4).expect("open temp database");
-        store.test_cleanup_dir = Some(TestCleanupDir(dir));
+        let store = LadybugStore::for_testing_in_temp("ns-holder", 4).expect("open temp database");
         store.init("probe").await.expect("create the schema");
         store
     }
@@ -69076,14 +68952,8 @@ mod wal_zero_record {
     /// the byte-layout assumption honest against bytes the pinned engine wrote.
     #[tokio::test]
     async fn scanner_reads_a_real_wal_written_by_the_pinned_engine() {
-        let root = std::env::temp_dir().join(format!(
-            "lbug-wal-scan-real-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
+        let root_tmp = crate::test_support::temp_test_dir("lbug-wal-scan-real");
+        let root = root_tmp.path().join("lbug-wal-scan-real");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let db = root.join("scan.lbug");
@@ -69228,14 +69098,8 @@ mod wal_zero_record {
     /// report `Replayed` and invite an arm to "account" for a healthy open.
     #[tokio::test]
     async fn valid_wal_opens_verified_with_its_committed_row() {
-        let root = std::env::temp_dir().join(format!(
-            "lbug-wal-valid-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
+        let root_tmp = crate::test_support::temp_test_dir("lbug-wal-valid");
+        let root = root_tmp.path().join("lbug-wal-valid");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let db = root.join("valid.lbug");
@@ -69285,14 +69149,8 @@ mod wal_zero_record {
     /// a WAL that belongs to another database is not this store's data).
     #[tokio::test]
     async fn clean_foreign_wal_is_quarantined_and_the_store_opens() {
-        let root = std::env::temp_dir().join(format!(
-            "lbug-wal-clean-foreign-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
+        let root_tmp = crate::test_support::temp_test_dir("lbug-wal-clean-foreign");
+        let root = root_tmp.path().join("lbug-wal-clean-foreign");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let previous_model = without_model_env();
@@ -69361,14 +69219,8 @@ mod wal_zero_record {
     /// `pre_replay_active_wal_bytes == 0` and `has_memory_table` is true.
     #[tokio::test]
     async fn frozen_only_zero_record_replay_refuses_and_preserves_the_frozen_wal() {
-        let root = std::env::temp_dir().join(format!(
-            "lbug-wal-frozen-zero-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
+        let root_tmp = crate::test_support::temp_test_dir("lbug-wal-frozen-zero");
+        let root = root_tmp.path().join("lbug-wal-frozen-zero");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let db = root.join("frozen-zero.lbug");
@@ -69462,14 +69314,8 @@ mod wal_zero_record {
     /// replays under the WAL's own flag and classifies before any checkpoint.
     #[tokio::test]
     async fn checksum_mismatch_arm_refuses_unreadable_records_before_checkpointing() {
-        let root = std::env::temp_dir().join(format!(
-            "lbug-wal-checksum-arm-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
+        let root_tmp = crate::test_support::temp_test_dir("lbug-wal-checksum-arm");
+        let root = root_tmp.path().join("lbug-wal-checksum-arm");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let db = root.join("checksum-arm.lbug");
@@ -69590,14 +69436,8 @@ mod wal_zero_record {
     /// truncates to 0 and the active-WAL guard refuses it as `DATA LOSS`.
     #[tokio::test]
     async fn torn_only_commit_wal_opens_without_a_data_loss_refusal() {
-        let root = std::env::temp_dir().join(format!(
-            "lbug-wal-torn-commit-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
+        let root_tmp = crate::test_support::temp_test_dir("lbug-wal-torn-commit");
+        let root = root_tmp.path().join("lbug-wal-torn-commit");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let db = root.join("torn-commit.lbug");
@@ -69632,14 +69472,8 @@ mod wal_zero_record {
     /// would route unrelated failures into WAL recovery (#207 B9).
     #[tokio::test]
     async fn torn_commit_checksum_tail_opens_instead_of_an_unclassified_error() {
-        let root = std::env::temp_dir().join(format!(
-            "lbug-wal-torn-checksum-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
+        let root_tmp = crate::test_support::temp_test_dir("lbug-wal-torn-checksum");
+        let root = root_tmp.path().join("lbug-wal-torn-checksum");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let db = root.join("torn-checksum.lbug");
@@ -69686,14 +69520,8 @@ mod wal_zero_record {
     /// the over-refusal guard for Phase B.
     #[tokio::test]
     async fn delete_only_wal_still_opens() {
-        let root = std::env::temp_dir().join(format!(
-            "lbug-wal-delete-only-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
+        let root_tmp = crate::test_support::temp_test_dir("lbug-wal-delete-only");
+        let root = root_tmp.path().join("lbug-wal-delete-only");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let db = root.join("delete-only.lbug");
@@ -69726,14 +69554,8 @@ mod wal_zero_record {
     /// `NoWal`. Green at baseline; over-refusal guard for Phase B.
     #[tokio::test]
     async fn no_wal_store_still_opens_verified() {
-        let root = std::env::temp_dir().join(format!(
-            "lbug-wal-none-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
+        let root_tmp = crate::test_support::temp_test_dir("lbug-wal-none");
+        let root = root_tmp.path().join("lbug-wal-none");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let db = root.join("no-wal.lbug");
@@ -69759,14 +69581,8 @@ mod wal_zero_record {
     /// is silently deleted.
     #[tokio::test]
     async fn mixed_header_pair_is_refused_and_both_wals_survive() {
-        let root = std::env::temp_dir().join(format!(
-            "lbug-wal-mixed-header-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
+        let root_tmp = crate::test_support::temp_test_dir("lbug-wal-mixed-header");
+        let root = root_tmp.path().join("lbug-wal-mixed-header");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let db = root.join("mixed-header.lbug");
@@ -69839,14 +69655,8 @@ mod wal_zero_record {
     /// hedged message) instead of ever claiming "nothing was discarded".
     #[tokio::test]
     async fn a_flipped_database_id_is_quarantined_with_the_bytes_kept() {
-        let root = std::env::temp_dir().join(format!(
-            "lbug-wal-flipped-id-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
+        let root_tmp = crate::test_support::temp_test_dir("lbug-wal-flipped-id");
+        let root = root_tmp.path().join("lbug-wal-flipped-id");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let db = root.join("flipped-id.lbug");
@@ -69918,14 +69728,8 @@ mod wal_zero_record {
     /// there the records are still attributable, evidence `Some`.)
     #[tokio::test]
     async fn a_checksummed_flipped_database_id_is_refused_not_quarantined() {
-        let root = std::env::temp_dir().join(format!(
-            "lbug-wal-checksummed-flipped-id-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
+        let root_tmp = crate::test_support::temp_test_dir("lbug-wal-checksummed-flipped-id");
+        let root = root_tmp.path().join("lbug-wal-checksummed-flipped-id");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let db = root.join("checksummed-flipped.lbug");
@@ -70029,14 +69833,8 @@ mod wal_zero_record {
     /// RED log.)
     #[tokio::test]
     async fn a_foreign_frozen_wal_with_an_unknown_active_peer_is_refused_not_quarantined() {
-        let root = std::env::temp_dir().join(format!(
-            "lbug-wal-foreign-plus-unknown-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
+        let root_tmp = crate::test_support::temp_test_dir("lbug-wal-foreign-plus-unknown");
+        let root = root_tmp.path().join("lbug-wal-foreign-plus-unknown");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let previous_model = without_model_env();
@@ -70155,14 +69953,8 @@ mod wal_zero_record {
     /// refusal, with the accounting slug attached and the bytes untouched.
     #[tokio::test]
     async fn strict_clean_foreign_wal_is_still_refused() {
-        let root = std::env::temp_dir().join(format!(
-            "lbug-wal-strict-foreign-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
+        let root_tmp = crate::test_support::temp_test_dir("lbug-wal-strict-foreign");
+        let root = root_tmp.path().join("lbug-wal-strict-foreign");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let previous_model = without_model_env();
@@ -70223,14 +70015,8 @@ mod wal_zero_record {
     /// the active one foreign too, quarantine it, and open.
     #[tokio::test]
     async fn foreign_active_and_frozen_are_both_quarantined() {
-        let root = std::env::temp_dir().join(format!(
-            "lbug-wal-foreign-pair-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
+        let root_tmp = crate::test_support::temp_test_dir("lbug-wal-foreign-pair");
+        let root = root_tmp.path().join("lbug-wal-foreign-pair");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let previous_model = without_model_env();
@@ -70298,14 +70084,8 @@ mod wal_zero_record {
     /// lenient replay checkpoint it.
     #[tokio::test]
     async fn oversized_wal_refuses_after_a_failed_verified_open() {
-        let root = std::env::temp_dir().join(format!(
-            "lbug-wal-oversized-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
+        let root_tmp = crate::test_support::temp_test_dir("lbug-wal-oversized");
+        let root = root_tmp.path().join("lbug-wal-oversized");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let db = root.join("oversized.lbug");
@@ -70383,14 +70163,8 @@ mod wal_zero_record {
     /// removes `<db>.wal`, and this assertion fails.
     #[tokio::test]
     async fn refusal_keeps_the_active_wal_when_it_still_has_bytes() {
-        let root = std::env::temp_dir().join(format!(
-            "lbug-wal-refusal-residual-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
+        let root_tmp = crate::test_support::temp_test_dir("lbug-wal-refusal-residual");
+        let root = root_tmp.path().join("lbug-wal-refusal-residual");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let db = root.join("residual.lbug");
@@ -70524,14 +70298,8 @@ mod wal_semantic_loss {
 
     #[tokio::test]
     async fn a_semantic_early_failure_is_a_committed_loss_and_never_a_replay() {
-        let root = std::env::temp_dir().join(format!(
-            "lbug-wal-semantic-loss-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
+        let root_tmp = crate::test_support::temp_test_dir("lbug-wal-semantic-loss");
+        let root = root_tmp.path().join("lbug-wal-semantic-loss");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let db = root.join("semantic-loss.lbug");
@@ -70627,14 +70395,11 @@ mod wal_semantic_loss {
 
     #[tokio::test]
     async fn a_checksum_mismatch_does_not_mask_a_semantic_early_failure_on_frozen_wal() {
-        let root = std::env::temp_dir().join(format!(
-            "lbug-wal-checksum-mismatch-semantic-loss-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
+        let root_tmp =
+            crate::test_support::temp_test_dir("lbug-wal-checksum-mismatch-semantic-loss");
+        let root = root_tmp
+            .path()
+            .join("lbug-wal-checksum-mismatch-semantic-loss");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let db = root.join("checksum-semantic-loss.lbug");
@@ -70743,14 +70508,8 @@ mod wal_semantic_loss {
     /// the verdict and the engine's own error.
     #[test]
     fn an_unrecognized_engine_failure_is_accounted_restored_and_never_replayed() {
-        let root = std::env::temp_dir().join(format!(
-            "lbug-wal-unrecognized-failure-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
+        let root_tmp = crate::test_support::temp_test_dir("lbug-wal-unrecognized-failure");
+        let root = root_tmp.path().join("lbug-wal-unrecognized-failure");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let db = root.join("unrecognized-failure.lbug");
@@ -70847,18 +70606,8 @@ mod wal_semantic_loss {
 mod wal_preservation {
     use super::*;
 
-    fn fixture(tag: &str) -> std::path::PathBuf {
-        let root = std::env::temp_dir().join(format!(
-            "lbug-wal-preserve-pair-{tag}-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).unwrap();
-        root
+    fn fixture(tag: &str) -> crate::test_support::TempTestDir {
+        crate::test_support::temp_test_dir(&format!("lbug-wal-preserve-pair-{tag}"))
     }
 
     fn artifacts(db: &std::path::Path) -> Vec<std::path::PathBuf> {
@@ -70912,8 +70661,6 @@ mod wal_preservation {
             2,
             "one artifact per side, no duplicates"
         );
-
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// `#212`: the refusal restore must never write through a symlink planted
@@ -70968,7 +70715,6 @@ mod wal_preservation {
                 .is_symlink(),
             "the planted link is left in place for the operator"
         );
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// `#212`: the refusal restore recreates its target `0600`. The mode on
@@ -70995,7 +70741,6 @@ mod wal_preservation {
             0o600,
             "the restored WAL is 0600 even when the target already existed (#212)"
         );
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -71050,8 +70795,6 @@ mod wal_preservation {
             "{}",
             foreign.message
         );
-
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -71129,7 +70872,6 @@ mod wal_preservation {
             Some(value) => std::env::set_var("NEUROSTRATA_SNAPSHOT_RETENTION_COUNT", value),
             None => std::env::remove_var("NEUROSTRATA_SNAPSHOT_RETENTION_COUNT"),
         }
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// `#207` P2: when the active copy succeeds and the frozen copy fails, the
@@ -71197,8 +70939,6 @@ mod wal_preservation {
                 .any(|p| p.to_string_lossy().contains(".corrupted.")),
             "nothing was quarantined"
         );
-
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -71208,7 +70948,6 @@ mod wal_preservation {
         std::fs::write(&db, b"db").unwrap();
         let preserved = preserve_wal_pair(&db).expect("nothing to preserve is not an error");
         assert_eq!(preserved, PreservedPair::default());
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[cfg(unix)]
@@ -71232,7 +70971,6 @@ mod wal_preservation {
             text.contains(".wal"),
             "the error must name the side: {text}"
         );
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -71259,7 +70997,6 @@ mod wal_preservation {
             remaining <= keep,
             "stale artifacts must still be pruned with no WAL: {remaining} > {keep}"
         );
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// Delta 3 of the preservation refactor: dedupe must return the
@@ -71299,8 +71036,6 @@ mod wal_preservation {
             Some(newer.as_path()),
             "dedupe must reuse the newest identical artifact, not the oldest"
         );
-
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -71315,7 +71050,6 @@ mod wal_preservation {
             copy_regular_file_create_new_0600(&src, &dst).is_err(),
             "an occupied destination must fail rather than overwrite"
         );
-        let _ = std::fs::remove_dir_all(&root);
     }
 }
 
@@ -83954,34 +83688,13 @@ mod store_identity {
     use serde_json::json;
 
     struct Fixture {
-        root: PathBuf,
+        _root: crate::test_support::TempTestDir,
         db: PathBuf,
         config_dir: PathBuf,
     }
 
-    impl Drop for Fixture {
-        fn drop(&mut self) {
-            // The root holds ladybug.db: never remove that directory. Only
-            // the fixture's own config directory is cleaned up; the DB
-            // directory is left intact (#457 re-review).
-            let temp_root = std::env::temp_dir();
-            let name = self
-                .root
-                .file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or("");
-            if self.root.parent() == Some(temp_root.as_path())
-                && name.starts_with("ns-store-identity-")
-                && self.root != temp_root
-            {
-                let _ = std::fs::remove_dir_all(&self.config_dir);
-            }
-        }
-    }
-
     fn fixture(tag: &str) -> Fixture {
-        let root =
-            std::env::temp_dir().join(format!("ns-store-identity-{tag}-{}", uuid::Uuid::new_v4()));
+        let root = crate::test_support::temp_test_dir(&format!("ns-store-identity-{tag}"));
         let config_dir = root.join("config");
         std::fs::create_dir_all(&config_dir).expect("create fixture config dir");
         std::fs::write(
@@ -83991,7 +83704,7 @@ mod store_identity {
         .expect("write fixture embedders.json");
         Fixture {
             db: root.join("ladybug.db"),
-            root,
+            _root: root,
             config_dir,
         }
     }

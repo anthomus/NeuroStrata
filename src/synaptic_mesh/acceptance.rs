@@ -80,13 +80,8 @@ mod tests {
         Arc::new(StubEmbedder)
     }
 
-    fn scratch(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "ns-mesh-acc-{tag}-{}-{}",
-            std::process::id(),
-            Uuid::now_v7()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
+    fn scratch(tag: &str) -> crate::test_support::TempTestDir {
+        let dir = crate::test_support::temp_test_dir(&format!("ns-mesh-acc-{tag}"));
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }
@@ -113,12 +108,10 @@ mod tests {
     }
 
     async fn fresh_store(label: &str) -> Arc<dyn VectorStore> {
-        let db = std::env::temp_dir().join(format!(
-            "ns-mesh-acc-db-{label}-{}-{}",
-            std::process::id(),
-            Uuid::now_v7()
-        ));
-        Arc::new(LadybugStore::for_testing(&db, 4).expect("open temp store"))
+        Arc::new(
+            LadybugStore::for_testing_in_temp(&format!("ns-mesh-acc-db-{label}"), 4)
+                .expect("open temp store"),
+        )
     }
 
     /// One bare remote, ready to be pushed to. Callers mirror its HEAD onto

@@ -1979,8 +1979,8 @@ mod tests {
     async fn structural_actions_stay_out_of_default_vector_and_lexical_recall() {
         use crate::traits::VectorStore;
 
-        let tmp =
-            std::env::temp_dir().join(format!("ns-struct-action-recall-{}", std::process::id()));
+        let tmp_tmp = crate::test_support::temp_test_dir("ns-struct-action-recall");
+        let tmp = tmp_tmp.path().join("ns-struct-action-recall");
         let _ = std::fs::remove_dir_all(&tmp);
         let store = crate::store::ladybug::LadybugStore::for_testing(&tmp, 4).expect("store");
         store.init("ns-recall").await.unwrap();
@@ -2145,11 +2145,8 @@ mod tests {
             "action_receipt must never be shareable"
         );
 
-        let base = std::env::temp_dir().join(format!(
-            "ns-mesh-action-share-{}-{}",
-            std::process::id(),
-            Uuid::now_v7()
-        ));
+        let base_tmp = crate::test_support::temp_test_dir("ns-mesh-action-share");
+        let base = base_tmp.path().join("ns-mesh-action-share");
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&base).unwrap();
         let mesh = MeshStorage::init(&base, "node-a", "team", &["ns".to_string()], None).unwrap();

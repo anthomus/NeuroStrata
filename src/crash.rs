@@ -629,11 +629,8 @@ mod tests {
     ///
     /// Returns the child's wait status and the breadcrumbs it wrote.
     fn run_child(test_name: &str) -> (std::process::ExitStatus, Vec<(PathBuf, String)>) {
-        let dir = std::env::temp_dir().join(format!(
-            "ns-crash-breadcrumb-{}-{}",
-            std::process::id(),
-            uuid::Uuid::new_v4()
-        ));
+        let dir_tmp = crate::test_support::temp_test_dir("ns-crash-breadcrumb");
+        let dir = dir_tmp.path().join("ns-crash-breadcrumb");
         std::fs::create_dir_all(&dir).expect("the crash directory exists");
 
         let exe = std::env::current_exe().expect("the test binary");
