@@ -859,9 +859,15 @@ test('a namespaced launch is a launch on both routes; an MCP tool is not', async
 test("the edit guard sends the host's subagent", async () => {
   const { server, url, counters } = await createMockDaemonServer()
   const mod = await import('./dist/index.js')
+  const hooks = {}
   try {
     mod.resetState()
     await mod.default.setup({
+      hooks: {
+        beforeToolCall: (fn) => {
+          hooks.beforeToolCall = fn
+        }
+      },
       config: {
         namespace: 'hermes-guard-agent',
         endpoint: url,
@@ -882,6 +888,18 @@ test("the edit guard sends the host's subagent", async () => {
       .catch(() => {})
     assert.ok(counters.guardArgs.length > 0, 'guard_validate was called')
     assert.equal(counters.guardArgs.at(-1).session_id, 'ses-h1')
+    assert.equal(counters.guardArgs.at(-1).agent_id, 'agent-9')
+    // The execute.before route sends it too.
+    counters.guardArgs.length = 0
+    await hooks
+      .beforeToolCall?.({
+        tool: 'write_file',
+        session_id: 'ses-h1',
+        agent_id: 'agent-9',
+        input: { path: 'src/a.rs', content: 'x' }
+      })
+      .catch(() => {})
+    assert.ok(counters.guardArgs.length > 0, 'execute.before called the guard')
     assert.equal(counters.guardArgs.at(-1).agent_id, 'agent-9')
   } finally {
     mod.resetState()

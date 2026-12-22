@@ -3159,11 +3159,22 @@ describe("a subagent launch gets only the launching session's own task", () => {
     }
   })
 
-  it('a row whose claim could not be read is not taken', async () => {
-    const { prompt } = await launch(
+  it('a task whose holder record is unreadable is never given', async () => {
+    // The only task: the lookup failed, so the brief names the task.
+    const only = await launch(
       listing([{ ...row('task-x', 'mine'), corrupt_downgraded: true }])
     )
-    assert.ok(!prompt.includes('### Block of task-x'), prompt)
+    assert.ok(!only.prompt.includes('### Block of task-x'), only.prompt)
+    assert.match(only.prompt, LOST)
+    // With another task of the session, that one is given.
+    const other = await launch(
+      listing([
+        { ...row('task-x', 'mine'), corrupt_downgraded: true },
+        row('task-mine', 'mine')
+      ])
+    )
+    assert.ok(other.prompt.includes('### Block of task-mine'), other.prompt)
+    assert.ok(!other.prompt.includes('task-x'), other.prompt)
   })
 
   it("a raw patch on execute.before keeps the host's agent id", async () => {
@@ -3226,6 +3237,16 @@ describe("a subagent launch gets only the launching session's own task", () => {
       })
       assert.equal(counters.guardArgs.at(-1)?.agent_id, 'a-1')
       assert.equal(counters.guardArgs.at(-1)?.session_id, 'mine')
+      // A session id in the tool's input never overrides the host's.
+      await handleHookEvent({
+        hook_event_name: 'PreToolUse',
+        session_id: 'mine',
+        agent_id: 'a-1',
+        tool_name: 'Write',
+        tool_input: { file_path: 'src/b.rs', content: 'x', session_id: 'other' }
+      })
+      assert.equal(counters.guardArgs.at(-1)?.session_id, 'mine')
+      assert.equal(counters.guardArgs.at(-1)?.agent_id, 'a-1')
     } finally {
       server.closeAllConnections?.()
       server.close()
@@ -5277,14 +5298,20 @@ describe('prefetchMemoriesForFile whole-or-pointer recall', () => {
         input: { path: 'src/camel.ts' }
       })
       delete body.error
-      await handlers['execute.after']({
-        name: 'read',
-        callID: 'call-camel',
-        sessionId: 'ses-camel',
-        args: { path: 'src/camel.ts' },
-        status: 'completed',
-        result: { content: 'file text', output: 'file text' }
-      })
+      // The (input, output) form: the host names its subagent on the input.
+      await handlers['execute.after'](
+        {
+          tool: 'read',
+          callID: 'call-camel',
+          sessionId: 'ses-camel',
+          agent_id: 'a-1'
+        },
+        {
+          args: { path: 'src/camel.ts' },
+          status: 'completed',
+          output: 'file text'
+        }
+      )
       const lookups = calls.filter((a) => (a.files ?? []).length > 0)
       assert.equal(lookups.length, 2)
       assert.equal(
@@ -5292,6 +5319,7 @@ describe('prefetchMemoriesForFile whole-or-pointer recall', () => {
         'ses-camel',
         JSON.stringify(lookups[1])
       )
+      assert.equal(lookups[1].agent_id, 'a-1', JSON.stringify(lookups[1]))
     } finally {
       server.close()
       resetModuleState()

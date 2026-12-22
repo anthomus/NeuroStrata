@@ -1673,14 +1673,20 @@ pub fn task_summary(id: &str, payload: &MemoryPayload, with_history: bool) -> Va
         "created_at": field("created_at"),
         "updated_at": field("updated_at"),
     });
+    let held = task.and_then(claim::read_claim);
     // Only for a claim a subagent took: its session holds the task, but a
     // launch must not hand it to another subagent.
-    if let Some(agent) = task
-        .and_then(claim::read_claim)
+    if let Some(agent) = held
+        .as_ref()
         .filter(|c| c.ended.is_none())
-        .and_then(|c| c.holder.agent_id)
+        .and_then(|c| c.holder.agent_id.clone())
     {
         summary["agent_id"] = json!(agent);
+    }
+    // An unreadable claim lost its holder's agent: a launch must not take it
+    // for the session's own.
+    if task.is_some_and(claim::corrupt_claim_object) {
+        summary["corrupt_downgraded"] = json!(true);
     }
     let history = field("history");
     if with_history {
@@ -24216,6 +24222,29 @@ exit 0
         assert_eq!(summary["worktree"], json!("/wt/scope"));
     }
 
+    /// A row whose claim object cannot be read says so: its holder is then
+    /// known only by session, so a launch must not take it for the session's.
+    #[test]
+    fn task_summary_marks_an_unreadable_claim() {
+        let payload = |claim: Value| MemoryPayload {
+            content: "work".to_string(),
+            user_id: "kenton".to_string(),
+            memory_type: "task".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({ "task": {
+                "status": "in_progress", "assignee": "me", "session_id": "S1",
+                "claim": claim,
+            }}),
+        };
+        let corrupt = task_summary("t", &payload(json!({ "holder": 7 })), false);
+        assert_eq!(corrupt["corrupt_downgraded"], json!(true), "{corrupt}");
+        assert!(corrupt.get("agent_id").is_none(), "{corrupt}");
+        let sound = task_summary("t", &payload(Value::Null), false);
+        assert!(sound.get("corrupt_downgraded").is_none(), "{sound}");
+    }
+
     /// With the history asked for, a task that has none gets `[]`, not null.
     #[test]
     fn task_summary_gives_an_empty_history_when_the_task_has_none() {
@@ -43407,6 +43436,26 @@ exit 0
         let before = rows().await;
         assert!(before[0].get("agent_id").is_none(), "{}", before[0]);
         assert_eq!(before[1]["agent_id"], "sub-1", "{}", before[1]);
+        assert!(
+            before[1].get("corrupt_downgraded").is_none(),
+            "{}",
+            before[1]
+        );
+
+        // A stored claim that no longer reads: the row says so, since its
+        // holder is then known only by session and may be a subagent's.
+        let (vec, mut payload) = store.get("MyProj", &ids[1]).await.unwrap().unwrap();
+        let saved = payload.metadata["task"]["claim"].clone();
+        payload.metadata["task"]["claim"] = json!({ "holder": 7 });
+        store
+            .upsert("MyProj", &ids[1], vec.clone(), payload.clone())
+            .await
+            .unwrap();
+        let damaged = rows().await;
+        assert_eq!(damaged[1]["corrupt_downgraded"], true, "{}", damaged[1]);
+        assert!(damaged[1].get("agent_id").is_none(), "{}", damaged[1]);
+        payload.metadata["task"]["claim"] = saved;
+        store.upsert("MyProj", &ids[1], vec, payload).await.unwrap();
 
         // The session claims it itself: the task is its own again.
         let args = json!({
