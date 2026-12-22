@@ -18188,8 +18188,9 @@ exit 0
     /// Review fix round 2: one graph-tool dispatch must not double-count the
     /// task counters. `record_tool_receipt` attributes the receipt to the active
     /// in-progress task but must leave `graph_queries_count`, `graph_queried`,
-    /// `recent_queries` and legacy `queries[]` untouched — those belong solely
-    /// to the handler-internal ledger recorders.
+    /// `recent_queries` and legacy `queries[]` untouched when it carries no
+    /// `lookup_paths` — only a file lookup's receipt stamps them, in its claim
+    /// renewal.
     #[tokio::test]
     async fn tool_receipt_never_double_stamps_task_counters() {
         use crate::guard::testkit::MockStore;

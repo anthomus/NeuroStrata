@@ -5050,8 +5050,9 @@ async fn handle_memories_for_file(arguments: Value, store: Arc<dyn VectorStore>)
     };
     let original_path = path;
     // The post-dispatch receipt recorder writes `events[]` only (digests, no
-    // path string). The legacy `queries[]` row and task counter belong to this
-    // lookup, so keep the trait object before the downcast shadows `store`.
+    // path string). The legacy `queries[]` row belongs to this lookup (the
+    // task counter is stamped by the receipt's claim renewal), so keep the
+    // trait object before the downcast shadows `store`.
     let ledger_store = store.clone();
 
     // The graph-read capability is optional per backend: only LadybugStore
@@ -20684,6 +20685,16 @@ mod tests {
         serde_json::json!({ "task": task })
     }
 
+    /// Task metadata whose due claim `session` holds, recorded in `folder`.
+    pub(super) fn task_claimed_in(session: &str, folder: &std::path::Path) -> Value {
+        let mut v = task_claimed_by(session);
+        let task = v["task"].as_object_mut().unwrap();
+        let mut claim = crate::task::claim::read_claim(&Value::Object(task.clone())).unwrap();
+        claim.worktree = Some(folder.to_string_lossy().into_owned());
+        crate::task::claim::write_claim(task, &claim, Some(session));
+        v
+    }
+
     /// Task metadata whose claim `session` holds and is due for renewal: a
     /// lookup counts only in the renewal's `seen_at` refresh.
     pub(super) fn task_claimed_by(session: &str) -> Value {
@@ -22400,6 +22411,51 @@ mod tests {
         let task = active_task(&store, ns).await;
         assert_eq!(task["graph_queries_count"], serde_json::json!(1), "{reply}");
         assert_ne!(task["claim"]["seen_at"], before, "{reply}");
+    }
+
+    /// A lookup from a folder other than the claim's renews and counts nothing
+    /// there (its own ledger row is still written); from the claim's folder it
+    /// counts once. Both routes.
+    #[tokio::test]
+    async fn a_lookup_counts_only_from_the_claims_folder() {
+        for (n, name) in ["neurostrata_memories_for_file", "neurostrata_context_plan"]
+            .into_iter()
+            .enumerate()
+        {
+            let ns = format!("ProbeFolder{n}");
+            let claim_dir = tempfile::tempdir().unwrap();
+            let (other, store) =
+                store_with_task(&ns, task_claimed_in("ses-a", claim_dir.path())).await;
+            let before = active_task(&store, &ns).await;
+            let reply = dispatch_tool(
+                &store,
+                name,
+                lookup_arguments(&ns, name, &["src/lib.rs"], other.path()),
+            )
+            .await;
+            assert_eq!(active_task(&store, &ns).await, before, "{name}: {reply}");
+            let ledger =
+                std::fs::read_to_string(other.path().join(".NeuroStrata/session_queries.json"))
+                    .unwrap_or_default();
+            assert!(
+                ledger.contains("src/lib.rs"),
+                "{name}: ledger row: {ledger}"
+            );
+
+            std::fs::create_dir_all(claim_dir.path().join(".NeuroStrata")).unwrap();
+            let reply = dispatch_tool(
+                &store,
+                name,
+                lookup_arguments(&ns, name, &["src/lib.rs"], claim_dir.path()),
+            )
+            .await;
+            let task = active_task(&store, &ns).await;
+            assert_eq!(
+                task["graph_queries_count"],
+                serde_json::json!(1),
+                "{name}: {reply}"
+            );
+        }
     }
 
     /// The sample records the tool's `path`, not another argument that the
