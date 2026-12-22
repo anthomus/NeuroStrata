@@ -946,6 +946,12 @@ export interface CodeModeInspection {
     taskCompleted?: boolean;
     memoryMutated?: boolean;
     queriedFiles: string[];
+    /** Every task claim, update and completion, in the order the code calls them. */
+    taskCalls: {
+        tool: string;
+        id?: string;
+        status?: string;
+    }[];
 }
 /**
  * Inspect JS code strings passed to OpenCode V2 `execute` (Code Mode).
@@ -1157,7 +1163,8 @@ export declare function resolveActiveTaskFromDaemon(namespace: string, preferred
  */
 export declare function enrichAndInjectSubagentPrompt(target: Record<string, unknown>, namespace: string, taskId?: string | null): Promise<boolean>;
 /** A launch's task and its prompt block; `failed`: either could not be loaded.
- *  `ok` and `reason` keep the earlier shape for callers that read them. */
+ *  `ok` and `reason` keep the earlier shape for callers that read them: `ok`
+ *  only when there is a block to inject. */
 export type SubagentPromptInjectionResult = {
     ok: boolean;
     reason?: string;
@@ -1195,6 +1202,11 @@ export declare function guardSubagentPromptInjection(targets: Record<string, unk
  * blocking that task clears it. A note says nothing about who holds a task.
  */
 export declare function launchTaskAfter(toolName: string, args: Record<string, unknown>, current: string | null): string | null;
+/**
+ * [launchTaskAfter] over a Code Mode script's task calls, in order. A
+ * completion whose id is a variable still ends the launch task, as before.
+ */
+export declare function launchTaskAfterCodeMode(calls: CodeModeInspection['taskCalls'], current: string | null): string | null;
 export declare let activeSessionId: string | null;
 export declare let activeTaskId: string | null;
 export declare let mutationsSinceNote: number;

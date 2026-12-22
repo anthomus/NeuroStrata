@@ -309,7 +309,9 @@ function createHermesShim() {
     const targets: Record<string, unknown>[] = []
     for (const key of ['input', 'args']) {
       const target = asRecord(input?.[key])
-      if (Object.keys(target).length > 0) targets.push(target)
+      // `input` and `args` may be one object: it gets one header.
+      if (Object.keys(target).length > 0 && !targets.includes(target))
+        targets.push(target)
     }
     if (targets.length === 0) targets.push(asRecord(input))
     // Hermes claims do not carry the host session id yet (#790): the launch

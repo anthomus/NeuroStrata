@@ -602,6 +602,39 @@ test('subagent launch goes ahead when task_list errors (beforeToolCall)', async 
   }
 })
 
+test('a launch whose input and args are one object, run twice, gets one header', async () => {
+  const { server, url } = await createMockDaemonServer()
+  const mod = await import('./dist/index.js')
+  try {
+    mod.resetState()
+    const hooks = {}
+    await mod.default.setup({
+      config: {
+        namespace: 'hermes-once',
+        endpoint: url,
+        bearerToken: 'tok',
+        requestTimeoutMs: 500,
+        strictMode: false
+      },
+      hooks: {
+        beforeToolCall: (fn) => {
+          hooks.beforeToolCall = fn
+        }
+      },
+      logger: { info() {}, warn() {}, error() {} }
+    })
+    const target = { prompt: 'do the work' }
+    const call = { tool: 'subagent', input: target, args: target }
+    await hooks.beforeToolCall(call)
+    await hooks.beforeToolCall(call)
+    const headers = target.prompt.split('### NeuroStrata Task & Graph Context')
+    assert.equal(headers.length, 2, target.prompt)
+  } finally {
+    mod.resetState()
+    server.close()
+  }
+})
+
 test('subagent hook allows the launch with and without the daemon block', async () => {
   for (const [taskListMode, says] of [
     ['error', 'Task context could not be loaded'],
