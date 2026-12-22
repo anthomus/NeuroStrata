@@ -3668,6 +3668,33 @@ pub(super) fn verify_session_attestation_at(
     constant_time_eq(expected.as_bytes(), presented.trim().as_bytes())
 }
 
+/// Whether `presented` is a MAC this daemon minted for the namespace, session
+/// and root, at any age (a far-future stamp still fails). Authentic is not
+/// fresh: only [`verify_session_attestation`] authorizes a report. A refresh
+/// uses this to renew the daemon's own taskless proof past its TTL while the
+/// session holds a claim, as it renews an entry that names a held task.
+pub(super) fn session_attestation_authentic(
+    namespace: &str,
+    session: &str,
+    canonical_root: &str,
+    presented: &str,
+) -> bool {
+    let Some((issued_at, _)) = presented.trim().split_once('.') else {
+        return false;
+    };
+    let Ok(issued_at) = issued_at.parse::<i64>() else {
+        return false;
+    };
+    if issued_at > chrono::Utc::now().timestamp().saturating_add(60) {
+        return false;
+    }
+    let Some(key) = session_attestation_key_verify() else {
+        return false;
+    };
+    let expected = session_attestation_tag(&key, namespace, session, canonical_root, issued_at);
+    constant_time_eq(expected.as_bytes(), presented.trim().as_bytes())
+}
+
 pub(super) fn verify_session_attestation(
     namespace: &str,
     session: &str,
@@ -3717,15 +3744,10 @@ fn persist_session_file_dropping_stale(
         active_task,
         &scan,
         stale_observed_at,
-        None,
         homes,
     );
 }
 
-/// `proof` is a session the caller verified as a live holder of a claim in
-/// another worktree: it gets an entry here that names no task, so a report
-/// from this folder can prove the session (see [`write_session_proof`]).
-#[allow(clippy::too_many_arguments)]
 fn persist_session_file_classified(
     project_root: &std::path::Path,
     namespace: &str,
@@ -3733,9 +3755,9 @@ fn persist_session_file_classified(
     active_task: Option<(&str, &MemoryPayload)>,
     scan: &SessionClaimScan,
     stale_observed_at: Option<i64>,
-    proof: Option<&str>,
     homes: &[std::path::PathBuf],
 ) {
+    let proof = scan.proof.as_ref();
     if let Some(reason) = session_root_denied(project_root, namespace, None, homes) {
         tracing::warn!(
             operation = "persist_active_session",
@@ -3768,6 +3790,22 @@ fn persist_session_file_classified(
             return;
         }
     };
+    // A proof is extra: it never replaces a session file it cannot read,
+    // which may hold state a person or a plugin can still recover.
+    if proof.is_some() {
+        let unusable = match std::fs::read_to_string(&session_path) {
+            Ok(text) => !serde_json::from_str::<Value>(&text).is_ok_and(|v| v.is_object()),
+            Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+        };
+        if unusable {
+            tracing::warn!(
+                operation = "persist_active_session",
+                path = %session_path.display(),
+                "the session file is unreadable or malformed; leaving it as it is and writing no session proof"
+            );
+            return;
+        }
+    }
     let mut active: Map<String, Value> = read_session_object(&session_path).unwrap_or_default();
 
     active.insert("namespace".to_string(), json!(namespace));
@@ -3789,7 +3827,12 @@ fn persist_session_file_classified(
         // shelters a genuinely stale one. An entry without a readable stamp
         // cannot be proven older than the scan, so it is sheltered too:
         // dropping it could erase a claim that just landed.
-        if let Some(observed) = stale_observed_at {
+        // Every write the daemon makes stamps the entry, so an entry that
+        // names no task and carries no readable stamp was not written by a
+        // claim during the scan: it is not sheltered.
+        let unstamped_taskless = session_updated_at(entry.get("updated_at")).is_none()
+            && session_entry_task_ids(&entry).is_empty();
+        if let Some(observed) = stale_observed_at.filter(|_| !unstamped_taskless) {
             match session_updated_at(entry.get("updated_at")) {
                 Some(ts) if ts < observed => {}
                 _ => {
@@ -3971,7 +4014,7 @@ fn persist_session_file_classified(
     // The proof entry adds no task: an entry the session already has keeps
     // its tasks, and a new one names none, so the folder shows only its own
     // work. Its stamp shelters it from a cleanup that scanned before it.
-    if let Some(session) = proof {
+    if let Some(session) = proof.map(|p| p.session.as_str()) {
         let mut entry = claims
             .get(session)
             .and_then(Value::as_object)
@@ -4082,7 +4125,9 @@ fn persist_session_file_classified(
             active.remove("handoff_note");
         }
     }
-    active.insert("golden_rules".to_string(), json!(golden_strings));
+    if !proof.is_some_and(|p| p.keep_rules) {
+        active.insert("golden_rules".to_string(), json!(golden_strings));
+    }
 
     // Daemon-issued attestation: binds this session file to namespace/session/root
     // so a planted file cannot authorize End/Compact (#746). It carries an
@@ -5606,7 +5651,6 @@ async fn persist_active_session_file_async(
     active_task: Option<(String, MemoryPayload)>,
     scan: SessionClaimScan,
     stale_observed_at: Option<i64>,
-    proof: Option<String>,
 ) {
     let root = project_root.to_path_buf();
     let namespace = namespace.to_string();
@@ -5621,7 +5665,6 @@ async fn persist_active_session_file_async(
                 .map(|(id, payload)| (id.as_str(), payload)),
             &scan,
             stale_observed_at,
-            proof.as_deref(),
             &session_home_dirs(),
         );
     })
@@ -5671,16 +5714,22 @@ pub(crate) async fn refresh_active_session_file(
 /// with the same attestation as every other entry. The entry gives no
 /// authority by itself: the gate still requires the claim to be held, and a
 /// refresh drops the entry once the session holds no claim.
+///
+/// `task_ids` are claims `session` holds for other worktrees; the first that
+/// is still its claim under the file lock is the one the proof stands for (a
+/// handover may move several, and one may finish meanwhile). A write that
+/// does not land is tried once more, then logged: the claim reply has no
+/// field for it. Returns whether the folder now holds a fresh proof.
 async fn write_session_proof(
     store: &Arc<dyn VectorStore>,
     root: &std::path::Path,
     namespace: &str,
-    task_id: &str,
+    task_ids: &[&str],
     session: &str,
-) {
+) -> bool {
     let registry_root = match registry_project_root(store, namespace).await {
         Ok(r) => r,
-        Err(_) => return,
+        Err(_) => return false,
     };
     // The same folder proof a lifecycle report from `root` must pass: no
     // entry where the report would be refused anyway.
@@ -5693,19 +5742,55 @@ async fn write_session_proof(
     .is_some()
         || !session_root_authorized(root, namespace, registry_root.as_deref(), true)
     {
-        return;
+        return false;
     }
-    let golden = collect_golden_rules(store, namespace, None).await;
-    refresh_session_file_with_proof(
-        store,
-        root,
-        namespace,
-        &golden,
-        None,
-        None,
-        Some((task_id, session)),
-    )
-    .await;
+    // Rules that cannot be read are left as the file has them: the proof
+    // is still written, and this folder's rules are not emptied.
+    let (golden, keep_rules) = match try_collect_golden_rules(store, namespace).await {
+        Ok(rules) => (rules, false),
+        Err(e) => {
+            tracing::warn!(namespace = %namespace, error = %e, "could not read the Golden Rules; the session proof keeps the folder's rules");
+            (Vec::new(), true)
+        }
+    };
+    let write = ProofWrite {
+        session: session.to_string(),
+        keep_rules,
+    };
+    for _attempt in 0..2 {
+        for task_id in task_ids {
+            refresh_session_file_with_proof(
+                store,
+                root,
+                namespace,
+                &golden,
+                None,
+                None,
+                Some((task_id, &write)),
+            )
+            .await;
+            if session_proof_present(root, namespace, session) {
+                return true;
+            }
+        }
+    }
+    tracing::warn!(
+        namespace = %namespace,
+        path = %root.display(),
+        session = %session,
+        "could not write the session's proof into the folder it runs in; its end and compaction reports from there will be refused"
+    );
+    false
+}
+
+/// Whether the session file at `root` names `session` with a fresh
+/// attestation, as the end/compact identity gate would accept it.
+fn session_proof_present(root: &std::path::Path, namespace: &str, session: &str) -> bool {
+    let canonical_root = session_attestation_canonical_root(root);
+    read_session_object(&session_events::active_session_path(root))
+        .and_then(|file| file.get(SESSION_CLAIMS_KEY)?.get(session).cloned())
+        .and_then(|entry| entry.get("attestation")?.as_str().map(str::to_string))
+        .is_some_and(|att| verify_session_attestation(namespace, session, &canonical_root, &att))
 }
 
 /// The folder the claim came from (its `cwd`, which the stdio proxy stamps
@@ -5725,7 +5810,6 @@ fn claim_caller_root(
     differs.then_some(caller)
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn refresh_session_file_with_proof(
     store: &Arc<dyn VectorStore>,
     project_root: &std::path::Path,
@@ -5733,7 +5817,7 @@ async fn refresh_session_file_with_proof(
     golden_rules: &[SearchResult],
     claimed: Option<(&str, &MemoryPayload)>,
     candidate: Option<&str>,
-    proof: Option<(&str, &str)>,
+    proof: Option<(&str, &ProofWrite)>,
 ) {
     // Read the registry root before taking the file lock: a slow store must
     // not extend the lock's hold, and the root is needed for the cross-checkout
@@ -5766,6 +5850,8 @@ async fn refresh_session_file_with_proof(
     // could not be read are carried too, so persist neither drops their claim
     // nor strips their evidence on uncertain evidence.
     let mut scan = scan_session_claims(store, namespace, project_root).await;
+    #[cfg(test)]
+    run_stale_read_hook("after-scan");
     let _session_guard = SESSION_FILE_LOCK.lock().await;
     // The file is only ever this namespace's: a root that carries another
     // project's marker or session state -- including a different git checkout
@@ -5784,6 +5870,21 @@ async fn refresh_session_file_with_proof(
         );
         return;
     }
+    // An entry another write added between the scan and this lock (a claim
+    // in this folder, or a session's proof) is classified now, under the
+    // lock: unclassified, the persist would strip its attestation.
+    let scanned: std::collections::HashSet<String> = scan
+        .stale
+        .iter()
+        .map(|(s, _)| s.clone())
+        .chain(scan.verified_live.iter().cloned())
+        .chain(scan.unverified.iter().cloned())
+        .collect();
+    let late =
+        scan_session_claims_where(store, namespace, project_root, |s| !scanned.contains(s)).await;
+    scan.stale.extend(late.stale);
+    scan.verified_live.extend(late.verified_live);
+    scan.unverified.extend(late.unverified);
     if let Some((claimed_id, claimed_payload)) = claimed {
         // A completion may land between the claim's save and this lock. Re-read
         // under the lock and persist only while the row is still the in-progress
@@ -5815,7 +5916,6 @@ async fn refresh_session_file_with_proof(
                 Some((claimed_id.to_string(), payload)),
                 scan.clone(),
                 stale_observed_at,
-                None,
             )
             .await;
         }
@@ -5823,16 +5923,15 @@ async fn refresh_session_file_with_proof(
     }
     // A proof is written only while the session still holds the claim it
     // stands for, read under the lock as the claimed path above does.
-    let proof = match proof {
-        Some((task_id, session)) => match in_progress_task(store, namespace, task_id).await {
-            Ok(Some(task)) if file_names_current_claim(Some(session), &task) => {
-                scan.verified_live.insert(session.to_string());
-                Some(session.to_string())
+    if let Some((task_id, write)) = proof {
+        match in_progress_task(store, namespace, task_id).await {
+            Ok(Some(task)) if file_names_current_claim(Some(&write.session), &task) => {
+                scan.verified_live.insert(write.session.clone());
+                scan.proof = Some(write.clone());
             }
             _ => return,
-        },
-        None => None,
-    };
+        }
+    }
     enum SnapshotOwnership {
         /// The task the file already names, with the session id it names.
         File(Option<String>),
@@ -5919,7 +6018,6 @@ async fn refresh_session_file_with_proof(
         fresh,
         scan,
         stale_observed_at,
-        proof,
     )
     .await;
 }
@@ -5992,6 +6090,18 @@ struct SessionClaimScan {
     /// claims and attestations are left untouched -- a read error proves
     /// nothing, and stripping evidence on uncertainty is a false deny (#746).
     unverified: std::collections::HashSet<String>,
+    /// A proof to write with this persist (see [`write_session_proof`]).
+    proof: Option<ProofWrite>,
+}
+
+/// A session the caller verified as a live holder of a claim in another
+/// worktree: the persist gives it an entry here that names no task, so a
+/// report from this folder can prove the session. `keep_rules` leaves the
+/// file's Golden Rules as they are, when they could not be read.
+#[derive(Default, Clone)]
+struct ProofWrite {
+    session: String,
+    keep_rules: bool,
 }
 
 /// The per-session entries of the session file at `project_root` classified
@@ -6003,18 +6113,30 @@ async fn scan_session_claims(
     namespace: &str,
     project_root: &std::path::Path,
 ) -> SessionClaimScan {
+    scan_session_claims_where(store, namespace, project_root, |_| true).await
+}
+
+/// [`scan_session_claims`] for the entries whose session `wanted` accepts.
+async fn scan_session_claims_where(
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+    project_root: &std::path::Path,
+    wanted: impl Fn(&str) -> bool,
+) -> SessionClaimScan {
     let Some(mut active) = read_session_object(&session_events::active_session_path(project_root))
     else {
         return SessionClaimScan {
             stale: Vec::new(),
             verified_live: std::collections::HashSet::new(),
             unverified: std::collections::HashSet::new(),
+            proof: None,
         };
     };
     let claims = take_session_claims(&mut active);
     let canonical_root = session_attestation_canonical_root(project_root);
     let entries = claims
         .iter()
+        .filter(|(session, _)| wanted(session))
         .map(|(session, entry)| {
             let task = session_claim_task(&claims, session).unwrap_or("");
             let signed = entry_signed(namespace, session, &canonical_root, entry);
@@ -6024,15 +6146,16 @@ async fn scan_session_claims(
     classify_session_claims(store, namespace, entries).await
 }
 
-/// Whether a session entry carries a valid daemon attestation for this
-/// namespace, session and folder. Only such an entry may stay as the
-/// session's proof without a task: a refresh never signs an entry whose
-/// shape alone a folder writer could have planted.
+/// Whether a session entry carries an attestation this daemon minted for this
+/// namespace, session and folder, at any age. Only such an entry may stay as
+/// the session's proof without a task: a refresh never signs an entry whose
+/// shape alone a folder writer could have planted, and renews an expired one
+/// it wrote itself.
 fn entry_signed(namespace: &str, session: &str, canonical_root: &str, entry: &Value) -> bool {
     entry
         .get("attestation")
         .and_then(Value::as_str)
-        .is_some_and(|att| verify_session_attestation(namespace, session, canonical_root, att))
+        .is_some_and(|att| session_attestation_authentic(namespace, session, canonical_root, att))
 }
 
 /// Classify `(session, task, signed)` entries as stale or verified-live. An
@@ -6093,6 +6216,7 @@ async fn classify_session_claims(
         stale,
         verified_live,
         unverified,
+        proof: None,
     }
 }
 
@@ -9841,7 +9965,8 @@ pub async fn task_claim_with_delivery(
             // A repeat claim signs the session's proof in its own folder
             // again, as it re-signs the worktree's entry below.
             if let Some(caller_root) = claim_caller_root(&args, session_root.as_deref()) {
-                write_session_proof(&store, &caller_root, &namespace, &id, &session).await;
+                write_session_proof(&store, &caller_root, &namespace, &[id.as_str()], &session)
+                    .await;
             }
             if let Some(root) = session_root {
                 if session_root_denied(
@@ -9964,7 +10089,7 @@ pub async fn task_claim_with_delivery(
     // session's signed proof too, so its compaction and end reports pass the
     // #746 identity gate there.
     if let Some(caller_root) = claim_caller_root(&args, session_root.as_deref()) {
-        write_session_proof(&store, &caller_root, &namespace, &id, &session).await;
+        write_session_proof(&store, &caller_root, &namespace, &[id.as_str()], &session).await;
     }
     if let Some(root) = session_root {
         // The negative guards only: an explicit non-registry cwd keeps its
@@ -10853,7 +10978,7 @@ pub async fn handle_task_update(
         // the folder the session runs in gets its proof, as in task_claim.
         if let (true, Some(holder)) = (caller_matches_holder, effective_session.as_deref()) {
             if let Some(caller_root) = claim_caller_root(&args, session_root.as_deref()) {
-                write_session_proof(&store, &caller_root, &namespace, &id, holder).await;
+                write_session_proof(&store, &caller_root, &namespace, &[id.as_str()], holder).await;
             }
         }
         if let Some(root) = session_root {
@@ -34950,6 +35075,7 @@ exit 0
                 stale: Vec::new(),
                 verified_live: live.clone(),
                 unverified: std::collections::HashSet::new(),
+                proof: None,
             },
             None,
             &session_home_dirs(),
@@ -34984,6 +35110,7 @@ exit 0
                 stale: Vec::new(),
                 verified_live: live.clone(),
                 unverified: std::collections::HashSet::new(),
+                proof: None,
             },
             None,
             &session_home_dirs(),
@@ -35039,6 +35166,7 @@ exit 0
                 stale: Vec::new(),
                 verified_live: live.clone(),
                 unverified: std::collections::HashSet::new(),
+                proof: None,
             },
             None,
             &session_home_dirs(),
@@ -35093,6 +35221,7 @@ exit 0
                 stale: vec![("ses-b".to_string(), "neurostrata-b".to_string())],
                 verified_live: std::collections::HashSet::new(),
                 unverified: std::collections::HashSet::new(),
+                proof: None,
             },
             Some(observed_at),
             // not verified live (scan said stale)
@@ -35172,6 +35301,7 @@ exit 0
                     stale: vec![("ses-b".to_string(), "neurostrata-b".to_string())],
                     verified_live: std::collections::HashSet::new(),
                     unverified: std::collections::HashSet::new(),
+                    proof: None,
                 },
                 Some(observed_at),
                 &session_home_dirs(),
@@ -35249,8 +35379,8 @@ exit 0
                 stale: Vec::new(),
                 verified_live: std::collections::HashSet::new(),
                 unverified: unverified.clone(),
+                proof: None,
             },
-            None,
             None,
             &session_home_dirs(),
         );
@@ -35311,6 +35441,46 @@ exit 0
             scan.stale,
             vec![("ses-empty".to_string(), String::new())],
             "an entry with no task id is stale"
+        );
+    }
+
+    /// A proof write whose Golden Rules read fails keeps the folder's rules
+    /// as they are and still writes the proof.
+    #[tokio::test]
+    async fn a_proof_write_keeps_the_folder_rules_when_they_cannot_be_read() {
+        ensure_test_credential_tokens();
+        let inner = store_with_namespace("MyProj").await;
+        let caller = git_checkout();
+        let work = git_checkout();
+        let id = create_task(&inner, "MyProj", "work elsewhere", 2).await;
+        let reply = handle_task_claim(
+            json!({
+                "namespace": "MyProj", "id": id, "session_id": "ses-a",
+                "cwd": work.path().to_string_lossy()
+            }),
+            inner.clone(),
+        )
+        .await;
+        assert!(!reply.starts_with("ERROR"), "{reply}");
+        let path = test_session_path(caller.path());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            json!({ "namespace": "MyProj", "golden_rules": ["keep me"] }).to_string(),
+        )
+        .unwrap();
+        let faulty: Arc<dyn VectorStore> = Arc::new(FaultStore {
+            fail_list_namespace: Some("global".to_string()),
+            ..FaultStore::new(inner)
+        });
+        assert!(
+            write_session_proof(&faulty, caller.path(), "MyProj", &[id.as_str()], "ses-a").await
+        );
+        let file = stored_session(caller.path());
+        assert_eq!(file["golden_rules"], json!(["keep me"]), "{file}");
+        assert!(
+            file["sessions"]["ses-a"]["attestation"].is_string(),
+            "{file}"
         );
     }
 
@@ -35405,6 +35575,7 @@ exit 0
                 stale: vec![("ses-stale".to_string(), "neurostrata-old".to_string())],
                 verified_live: live.clone(),
                 unverified: std::collections::HashSet::new(),
+                proof: None,
             },
             Some(2_000),
             &session_home_dirs(),
@@ -35484,6 +35655,7 @@ exit 0
                 stale: Vec::new(),
                 verified_live: std::collections::HashSet::new(),
                 unverified: std::collections::HashSet::new(),
+                proof: None,
             },
             Some(2_000),
             &session_home_dirs(),
@@ -35515,6 +35687,7 @@ exit 0
                 stale: Vec::new(),
                 verified_live: live.clone(),
                 unverified: std::collections::HashSet::new(),
+                proof: None,
             },
             Some(2_000),
             &session_home_dirs(),
@@ -35633,6 +35806,7 @@ exit 0
                     stale: Vec::new(),
                     verified_live: live.clone(),
                     unverified: std::collections::HashSet::new(),
+                    proof: None,
                 },
                 None,
                 &session_home_dirs(),
@@ -35704,6 +35878,7 @@ exit 0
                 stale: Vec::new(),
                 verified_live: live.clone(),
                 unverified: std::collections::HashSet::new(),
+                proof: None,
             },
             None,
             &session_home_dirs(),
@@ -46571,6 +46746,9 @@ exit 0
         /// Fail every delete, to reach the outbox row's retained-on-error leg.
         fail_delete: std::sync::atomic::AtomicBool,
         fail_list: bool,
+        /// Fail only the lists of this namespace (e.g. `global`, where the
+        /// Golden Rules are read).
+        fail_list_namespace: Option<String>,
         /// Fail the bounded task-row lookup instead (F0342): the related-rulings
         /// stage no longer reads the full list, so its error path is injected here.
         fail_task_rows: bool,
@@ -46600,6 +46778,7 @@ exit 0
                 hide_extracted_on_call: None,
                 fail_delete: std::sync::atomic::AtomicBool::new(false),
                 fail_list: false,
+                fail_list_namespace: None,
                 fail_task_rows: false,
                 fail_reconcile_contains_parents_once: std::sync::atomic::AtomicBool::new(false),
                 fail_get_id: None,
@@ -46682,7 +46861,10 @@ exit 0
             user_id: Option<&str>,
             memory_type: Option<&str>,
         ) -> anyhow::Result<Vec<SearchResult>> {
-            if self.fail_list || self.list_armed.load(std::sync::atomic::Ordering::SeqCst) {
+            if self.fail_list
+                || self.list_armed.load(std::sync::atomic::Ordering::SeqCst)
+                || self.fail_list_namespace.as_deref() == Some(namespace)
+            {
                 anyhow::bail!("{}", self.list_failure_message);
             }
             let after_commit = self
