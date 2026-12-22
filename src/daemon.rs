@@ -3428,9 +3428,9 @@ mod tests {
     /// whose emit fails later is replayed without a daemon restart.
     #[tokio::test(flavor = "multi_thread")]
     async fn startup_recovery_loop_stays_armed_after_clean_pass() {
-        let tmp = tempfile::tempdir().unwrap();
+        // The store owns its folder, so the folder outlives the bus's handle.
         let store: std::sync::Arc<dyn crate::traits::VectorStore> = std::sync::Arc::new(
-            crate::store::LadybugStore::for_testing(tmp.path().join("db"), 4).expect("store"),
+            crate::store::LadybugStore::for_testing_in_temp("ns-recovery-loop", 4).expect("store"),
         );
         store.init("MyProj").await.unwrap();
 
@@ -6038,9 +6038,10 @@ mod tests {
 
         let root = scratch_root("f0012-entry-census");
         std::fs::create_dir_all(&root).unwrap();
-        let db_dir = root.join("db");
+        // The store owns its folder, so the folder outlives the bus's handle.
         let store: Arc<dyn crate::traits::VectorStore> = Arc::new(
-            crate::store::LadybugStore::for_testing(&db_dir, 4).expect("open LadybugStore"),
+            crate::store::LadybugStore::for_testing_in_temp("f0012-entry-census-db", 4)
+                .expect("open LadybugStore"),
         );
         let namespace = "census-ns";
         store.init(namespace).await.unwrap();
@@ -6241,7 +6242,8 @@ mod tests {
             let root = scratch_root(tag);
             std::fs::create_dir_all(&root).unwrap();
             let store: Arc<dyn crate::traits::VectorStore> = Arc::new(
-                crate::store::LadybugStore::for_testing(root.join("db"), 8)
+                // The store owns its folder, so the folder outlives the bus's handle.
+                crate::store::LadybugStore::for_testing_in_temp(&format!("{tag}-db"), 8)
                     .expect("open the store"),
             );
             store.init("ns").await.expect("init the namespace");
@@ -6445,9 +6447,10 @@ mod tests {
         let root = scratch_root("session-event-body-principal");
         std::fs::create_dir_all(&root).unwrap();
         let root_s = root.to_string_lossy().into_owned();
-        let db_dir = root.join("db");
+        // The store owns its folder, so the folder outlives the bus's handle.
         let store: Arc<dyn crate::traits::VectorStore> = Arc::new(
-            crate::store::LadybugStore::for_testing(&db_dir, 8).expect("open LadybugStore"),
+            crate::store::LadybugStore::for_testing_in_temp("session-event-db", 8)
+                .expect("open LadybugStore"),
         );
         store.init("global").await.unwrap();
         store.init("NS").await.unwrap();
@@ -6737,9 +6740,10 @@ mod tests {
         let _credential_guard = credential_file_test_lock();
         let root = scratch_root("daemon-action-parity");
         std::fs::create_dir_all(&root).unwrap();
-        let db_dir = root.join("db");
+        // The store owns its folder, so the folder outlives the daemon's handle.
         let lb_store = Arc::new(
-            crate::store::LadybugStore::for_testing(&db_dir, 8).expect("open LadybugStore"),
+            crate::store::LadybugStore::for_testing_in_temp("daemon-action-parity-db", 8)
+                .expect("open LadybugStore"),
         );
         let mut root_env = crate::rebac::tests::EnvGuard::set(
             PROJECT_ROOT_ENV,
