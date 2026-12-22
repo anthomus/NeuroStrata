@@ -10184,7 +10184,9 @@ async function collectSubagentExtraContext(
 export async function enrichAndInjectSubagentPrompt(
   target: Record<string, unknown>,
   namespace: string,
-  taskId?: string | null
+  taskId?: string | null,
+  sessionId?: string | null,
+  agentId?: string
 ): Promise<boolean> {
   if (
     typeof target.prompt !== 'string' ||
@@ -10192,14 +10194,14 @@ export async function enrichAndInjectSubagentPrompt(
   ) {
     return false
   }
-  // Only the task the caller names, and only while it is in progress: the
-  // same exact-id lookup a launch uses, never whatever else is in progress.
+  // The launch lookup: only a task the caller's session holds, preferring
+  // `taskId`; without a session id, none.
   const deadline = Date.now() + config.subagentLookupTimeoutMs
   const launch = await resolveSubagentPromptInjection(
     namespace,
     taskId ?? null,
-    null,
-    undefined,
+    sessionId,
+    agentId,
     deadline
   )
   const headerOptions: SubagentHeaderOptions = {
@@ -10287,7 +10289,7 @@ function launchLookup(
  * id it is a task that caller holds, never another session's or another
  * subagent's: a subagent's own claim first, then the session's own; of several,
  * `knownTaskId` (what this process saw the session take), else the one the
- * session file names. Without one, `knownTaskId` while it is in progress. The
+ * session file names. Without a session id, no task. The
  * rows are listed without blocks first, then the one block is asked for: the daemon
  * runs a search per block. `deadline` (epoch ms) bounds both calls. `failed`:
  * the task, or its block, could not be loaded.
@@ -10316,19 +10318,19 @@ export async function resolveSubagentPromptInjection(
     const named = id === knownTaskId ? 4 : id === fileTaskId ? 2 : 0
     return rank + (id ? named : 0) + (holder ? 10 : 0)
   }
-  let taskId = session ? null : (knownTaskId ?? null)
+  // Without the caller's session no task can be shown to be its own.
+  if (!session) return launchLookup(null, null, false)
+  let taskId: string | null = null
   try {
-    if (session) {
-      let best = 0
-      for (const rec of await taskListUntil(
-        { ...listing, include_prompt_injection: false },
-        deadline
-      )) {
-        const rank = ownRank(rec)
-        if (rank <= best) continue
-        best = rank
-        taskId = asString(rec.id) ?? null
-      }
+    let best = 0
+    for (const rec of await taskListUntil(
+      { ...listing, include_prompt_injection: false },
+      deadline
+    )) {
+      const rank = ownRank(rec)
+      if (rank <= best) continue
+      best = rank
+      taskId = asString(rec.id) ?? null
     }
     if (taskId) {
       const rows = await taskListUntil(
@@ -10338,7 +10340,7 @@ export async function resolveSubagentPromptInjection(
       // The filter also finds tasks that only mention the id.
       const own = rows.find((rec) => asString(rec.id) === taskId)
       // The holder can change between the two requests.
-      if (!own || (session && !ownRank(own))) taskId = null
+      if (!own || !ownRank(own)) taskId = null
       else {
         const injection = asString(own.subagent_prompt_injection)
         if (injection?.trim()) return launchLookup(taskId, injection, false)
@@ -10401,13 +10403,11 @@ export async function guardSubagentPromptInjection(
 ): Promise<{ ok: boolean; reason?: string }> {
   const deadline =
     options.deadline ?? Date.now() + config.subagentLookupTimeoutMs
-  // Without the launching session's id no task can be shown to be its own,
-  // so a process-wide guess is never passed on.
   const launch: SubagentPromptInjectionResult = options.unknownParent
     ? launchLookup(null, null, true)
     : await resolveSubagentPromptInjection(
         namespace,
-        sessionId ? taskId : null,
+        taskId,
         sessionId,
         agentId,
         deadline
@@ -10418,13 +10418,26 @@ export async function guardSubagentPromptInjection(
     // A hook that runs twice on one launch replaces the header it added the
     // first time, so the prompt keeps one header.
     const added = launchHeaders.get(target)
-    // A failed lookup never replaces the header an earlier one gave.
-    if (added && launch.failed && prompt.startsWith(added)) continue
+    // A failed lookup never replaces the header an earlier one gave, and
+    // neither does one that brings the same block: the earlier header may
+    // hold file memories this run could not load.
+    if (
+      added &&
+      prompt.startsWith(added) &&
+      (launch.failed ||
+        (launch.injection !== null && added.includes(launch.injection)))
+    )
+      continue
     const body =
       added && prompt.startsWith(added) ? prompt.slice(added.length) : prompt
     // A marker alone proves nothing (stale, carried over, or spoofed): a
     // marked prompt is left alone only when it has the current block.
-    if (launch.injection && body.includes(launch.injection)) continue
+    if (launch.injection && body.includes(launch.injection)) {
+      // The prompt already had the block: drop a header an earlier run added.
+      if (body !== prompt) target.prompt = body
+      launchHeaders.delete(target)
+      continue
+    }
     const context = await collectSubagentExtraContext(
       body,
       namespace,
@@ -10536,8 +10549,12 @@ function trackNativeTaskToolCall(
     }
     activeTaskId = taskId
   }
-  updateLaunchTask(resetSessionId, (current) =>
-    launchTaskAfter(toolName, payloadArgs, current)
+  updateLaunchTask(
+    sessionId,
+    asString(payloadArgs.agent_id) ??
+      asString(outerInput?.agent_id) ??
+      asString(outerInput?.agentId),
+    (current) => launchTaskAfter(toolName, payloadArgs, current)
   )
 }
 
@@ -10582,24 +10599,38 @@ export function launchTaskAfterCodeMode(
 
 export let activeSessionId: string | null = null
 export let activeTaskId: string | null = null
-/** The task this process saw each session claim (see [launchTaskAfter]),
- *  by the session id the call carried. */
+/** The task this process saw each caller claim (see [launchTaskAfter]), by
+ *  the caller as the daemon reads it: the top-level session and, for a
+ *  subagent, its id. Claims and launches find it through [launchKey]. */
 const launchTasks = new Map<string, string>()
+
+function launchKey(
+  session: string | null | undefined,
+  agent: string | null | undefined
+): string | null {
+  if (!session) return null
+  const caller = callerSession(session, agent ?? undefined)
+  return `${caller.sessionId}\u0000${caller.agentId ?? ''}`
+}
 
 export function updateLaunchTask(
   session: string | null | undefined,
+  agent: string | null | undefined,
   next: (current: string | null) => string | null
 ): void {
-  if (!session) return
-  const id = next(launchTasks.get(session) ?? null)
-  if (id) launchTasks.set(session, id)
-  else launchTasks.delete(session)
+  const key = launchKey(session, agent)
+  if (!key) return
+  const id = next(launchTasks.get(key) ?? null)
+  if (id) launchTasks.set(key, id)
+  else launchTasks.delete(key)
 }
 
 export function launchTaskOf(
-  session: string | null | undefined
+  session: string | null | undefined,
+  agent: string | null | undefined
 ): string | null {
-  return session ? (launchTasks.get(session) ?? null) : null
+  const key = launchKey(session, agent)
+  return key ? (launchTasks.get(key) ?? null) : null
 }
 export let mutationsSinceNote = 0
 
@@ -11961,8 +11992,10 @@ const executeBeforeHandler = async (input: any): Promise<any> => {
       input?.input?.code ?? input?.args?.code ?? input?.code ?? ''
     )
     const inspection = inspectCodeModeExecution(code)
-    updateLaunchTask(inspection.sessionId ?? hostSessionId, (current) =>
-      launchTaskAfterCodeMode(inspection.taskCalls, current)
+    updateLaunchTask(
+      hostSessionId ?? inspection.sessionId,
+      undefined,
+      (current) => launchTaskAfterCodeMode(inspection.taskCalls, current)
     )
     if (inspection.id) {
       cachedTaskInjection.delete(inspection.id)
@@ -12060,7 +12093,7 @@ const executeBeforeHandler = async (input: any): Promise<any> => {
     await guardSubagentPromptInjection(
       collectSubagentPromptTargets(input),
       config.namespace,
-      launchTaskOf(hostSessionId),
+      launchTaskOf(hostSessionId, undefined),
       hostSessionId,
       undefined,
       { deadline, unknownParent }
@@ -12458,8 +12491,10 @@ export async function handleHookEvent(
         toolInput.code ?? asRecord(toolInput.input)?.code ?? ''
       )
       const inspection = inspectCodeModeExecution(code)
-      updateLaunchTask(inspection.sessionId ?? eventSessionId, (current) =>
-        launchTaskAfterCodeMode(inspection.taskCalls, current)
+      updateLaunchTask(
+        eventSessionId ?? inspection.sessionId,
+        touchSession.agentId,
+        (current) => launchTaskAfterCodeMode(inspection.taskCalls, current)
       )
       if (inspection.id) {
         cachedTaskInjection.delete(inspection.id)
@@ -12499,7 +12534,7 @@ export async function handleHookEvent(
       await guardSubagentPromptInjection(
         collectSubagentPromptTargets(toolInput),
         config.namespace,
-        launchTaskOf(eventSessionId),
+        launchTaskOf(eventSessionId, touchSession.agentId),
         eventSessionId,
         touchSession.agentId
       )

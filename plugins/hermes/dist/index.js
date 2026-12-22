@@ -8229,15 +8229,15 @@ async function collectSubagentExtraContext(prompt, namespace, injection, deadlin
  * inject the daemon's subagent_prompt_injection plus any recalled snippets into the
  * target prompt. Idempotent.
  */
-export async function enrichAndInjectSubagentPrompt(target, namespace, taskId) {
+export async function enrichAndInjectSubagentPrompt(target, namespace, taskId, sessionId, agentId) {
     if (typeof target.prompt !== 'string' ||
         target.prompt.includes(SUBAGENT_CONTEXT_MARKER)) {
         return false;
     }
-    // Only the task the caller names, and only while it is in progress: the
-    // same exact-id lookup a launch uses, never whatever else is in progress.
+    // The launch lookup: only a task the caller's session holds, preferring
+    // `taskId`; without a session id, none.
     const deadline = Date.now() + config.subagentLookupTimeoutMs;
-    const launch = await resolveSubagentPromptInjection(namespace, taskId ?? null, null, undefined, deadline);
+    const launch = await resolveSubagentPromptInjection(namespace, taskId ?? null, sessionId, agentId, deadline);
     const headerOptions = {
         agentId: resolveSubagentAgentId(target),
         codeMode: detectCodeMode(pluginCtx, config),
@@ -8287,7 +8287,7 @@ function launchLookup(taskId, injection, failed) {
  * id it is a task that caller holds, never another session's or another
  * subagent's: a subagent's own claim first, then the session's own; of several,
  * `knownTaskId` (what this process saw the session take), else the one the
- * session file names. Without one, `knownTaskId` while it is in progress. The
+ * session file names. Without a session id, no task. The
  * rows are listed without blocks first, then the one block is asked for: the daemon
  * runs a search per block. `deadline` (epoch ms) bounds both calls. `failed`:
  * the task, or its block, could not be loaded.
@@ -8312,24 +8312,25 @@ export async function resolveSubagentPromptInjection(namespace, knownTaskId, ses
         const named = id === knownTaskId ? 4 : id === fileTaskId ? 2 : 0;
         return rank + (id ? named : 0) + (holder ? 10 : 0);
     };
-    let taskId = session ? null : (knownTaskId ?? null);
+    // Without the caller's session no task can be shown to be its own.
+    if (!session)
+        return launchLookup(null, null, false);
+    let taskId = null;
     try {
-        if (session) {
-            let best = 0;
-            for (const rec of await taskListUntil({ ...listing, include_prompt_injection: false }, deadline)) {
-                const rank = ownRank(rec);
-                if (rank <= best)
-                    continue;
-                best = rank;
-                taskId = asString(rec.id) ?? null;
-            }
+        let best = 0;
+        for (const rec of await taskListUntil({ ...listing, include_prompt_injection: false }, deadline)) {
+            const rank = ownRank(rec);
+            if (rank <= best)
+                continue;
+            best = rank;
+            taskId = asString(rec.id) ?? null;
         }
         if (taskId) {
             const rows = await taskListUntil({ ...listing, query: taskId, include_prompt_injection: true }, deadline);
             // The filter also finds tasks that only mention the id.
             const own = rows.find((rec) => asString(rec.id) === taskId);
             // The holder can change between the two requests.
-            if (!own || (session && !ownRank(own)))
+            if (!own || !ownRank(own))
                 taskId = null;
             else {
                 const injection = asString(own.subagent_prompt_injection);
@@ -8383,11 +8384,9 @@ options = {}
 // read `ok`.
 ) {
     const deadline = options.deadline ?? Date.now() + config.subagentLookupTimeoutMs;
-    // Without the launching session's id no task can be shown to be its own,
-    // so a process-wide guess is never passed on.
     const launch = options.unknownParent
         ? launchLookup(null, null, true)
-        : await resolveSubagentPromptInjection(namespace, sessionId ? taskId : null, sessionId, agentId, deadline);
+        : await resolveSubagentPromptInjection(namespace, taskId, sessionId, agentId, deadline);
     for (const target of targets) {
         const prompt = target.prompt;
         if (typeof prompt !== 'string')
@@ -8395,14 +8394,24 @@ options = {}
         // A hook that runs twice on one launch replaces the header it added the
         // first time, so the prompt keeps one header.
         const added = launchHeaders.get(target);
-        // A failed lookup never replaces the header an earlier one gave.
-        if (added && launch.failed && prompt.startsWith(added))
+        // A failed lookup never replaces the header an earlier one gave, and
+        // neither does one that brings the same block: the earlier header may
+        // hold file memories this run could not load.
+        if (added &&
+            prompt.startsWith(added) &&
+            (launch.failed ||
+                (launch.injection !== null && added.includes(launch.injection))))
             continue;
         const body = added && prompt.startsWith(added) ? prompt.slice(added.length) : prompt;
         // A marker alone proves nothing (stale, carried over, or spoofed): a
         // marked prompt is left alone only when it has the current block.
-        if (launch.injection && body.includes(launch.injection))
+        if (launch.injection && body.includes(launch.injection)) {
+            // The prompt already had the block: drop a header an earlier run added.
+            if (body !== prompt)
+                target.prompt = body;
+            launchHeaders.delete(target);
             continue;
+        }
         const context = await collectSubagentExtraContext(body, namespace, launch.injection, deadline);
         const header = buildSubagentContextHeader(namespace, launch.taskId, context, {
             agentId: resolveSubagentAgentId(target),
@@ -8492,7 +8501,9 @@ function trackNativeTaskToolCall(toolName, payloadArgs, outerInput, worktreeHint
         }
         activeTaskId = taskId;
     }
-    updateLaunchTask(resetSessionId, (current) => launchTaskAfter(toolName, payloadArgs, current));
+    updateLaunchTask(sessionId, asString(payloadArgs.agent_id) ??
+        asString(outerInput?.agent_id) ??
+        asString(outerInput?.agentId), (current) => launchTaskAfter(toolName, payloadArgs, current));
 }
 /**
  * The task a later subagent launch may name as the caller's own, after a task
@@ -8526,20 +8537,29 @@ export function launchTaskAfterCodeMode(calls, current) {
 }
 export let activeSessionId = null;
 export let activeTaskId = null;
-/** The task this process saw each session claim (see [launchTaskAfter]),
- *  by the session id the call carried. */
+/** The task this process saw each caller claim (see [launchTaskAfter]), by
+ *  the caller as the daemon reads it: the top-level session and, for a
+ *  subagent, its id. Claims and launches find it through [launchKey]. */
 const launchTasks = new Map();
-export function updateLaunchTask(session, next) {
+function launchKey(session, agent) {
     if (!session)
-        return;
-    const id = next(launchTasks.get(session) ?? null);
-    if (id)
-        launchTasks.set(session, id);
-    else
-        launchTasks.delete(session);
+        return null;
+    const caller = callerSession(session, agent ?? undefined);
+    return `${caller.sessionId}\u0000${caller.agentId ?? ''}`;
 }
-export function launchTaskOf(session) {
-    return session ? (launchTasks.get(session) ?? null) : null;
+export function updateLaunchTask(session, agent, next) {
+    const key = launchKey(session, agent);
+    if (!key)
+        return;
+    const id = next(launchTasks.get(key) ?? null);
+    if (id)
+        launchTasks.set(key, id);
+    else
+        launchTasks.delete(key);
+}
+export function launchTaskOf(session, agent) {
+    const key = launchKey(session, agent);
+    return key ? (launchTasks.get(key) ?? null) : null;
 }
 export let mutationsSinceNote = 0;
 /**
@@ -9707,7 +9727,7 @@ const executeBeforeHandler = async (input) => {
     if (isCodeExecTool(toolName)) {
         const code = String(input?.input?.code ?? input?.args?.code ?? input?.code ?? '');
         const inspection = inspectCodeModeExecution(code);
-        updateLaunchTask(inspection.sessionId ?? hostSessionId, (current) => launchTaskAfterCodeMode(inspection.taskCalls, current));
+        updateLaunchTask(hostSessionId ?? inspection.sessionId, undefined, (current) => launchTaskAfterCodeMode(inspection.taskCalls, current));
         if (inspection.id) {
             cachedTaskInjection.delete(inspection.id);
             activeTaskId = inspection.id;
@@ -9784,7 +9804,7 @@ const executeBeforeHandler = async (input) => {
             }
         }
         const unknownParent = !!hostSessionId && !sessionOwnsRootSlot(rootSessionOf(hostSessionId));
-        await guardSubagentPromptInjection(collectSubagentPromptTargets(input), config.namespace, launchTaskOf(hostSessionId), hostSessionId, undefined, { deadline, unknownParent });
+        await guardSubagentPromptInjection(collectSubagentPromptTargets(input), config.namespace, launchTaskOf(hostSessionId, undefined), hostSessionId, undefined, { deadline, unknownParent });
     }
     // Bug 5: file-touch recall, for every file the call touches.
     let recalls = [];
@@ -10092,7 +10112,7 @@ export async function handleHookEvent(event) {
         if (isCodeExecTool(toolNameRaw)) {
             const code = String(toolInput.code ?? asRecord(toolInput.input)?.code ?? '');
             const inspection = inspectCodeModeExecution(code);
-            updateLaunchTask(inspection.sessionId ?? eventSessionId, (current) => launchTaskAfterCodeMode(inspection.taskCalls, current));
+            updateLaunchTask(eventSessionId ?? inspection.sessionId, touchSession.agentId, (current) => launchTaskAfterCodeMode(inspection.taskCalls, current));
             if (inspection.id) {
                 cachedTaskInjection.delete(inspection.id);
                 activeTaskId = inspection.id;
@@ -10123,7 +10143,7 @@ export async function handleHookEvent(event) {
         }
         // Subagent tools: inject the task context; a launch is never stopped.
         if (isSubagentTool(toolNameRaw)) {
-            await guardSubagentPromptInjection(collectSubagentPromptTargets(toolInput), config.namespace, launchTaskOf(eventSessionId), eventSessionId, touchSession.agentId);
+            await guardSubagentPromptInjection(collectSubagentPromptTargets(toolInput), config.namespace, launchTaskOf(eventSessionId, touchSession.agentId), eventSessionId, touchSession.agentId);
             // Codex rejects `continue` on PreToolUse replies; the allow decision
             // alone is the contract. `continue` stays on Stop replies below.
             return {
@@ -10919,7 +10939,7 @@ function createHermesShim() {
             asString(input?.sessionId) ??
             asString(input?.sessionID);
         const hostAgentId = asString(input?.agent_id) ?? asString(input?.agentId);
-        await guardSubagentPromptInjection(targets, config.namespace, launchTaskOf(hostSession), hostSession, hostAgentId);
+        await guardSubagentPromptInjection(targets, config.namespace, launchTaskOf(hostSession, hostAgentId), hostSession, hostAgentId);
     }
     async function hermesInitialize(ctx) {
         resetHermesState();
@@ -11105,7 +11125,7 @@ function createHermesShim() {
                 activeTaskId = null;
             else if (taskId)
                 activeTaskId = taskId;
-            updateLaunchTask(hostSession, (current) => launchTaskAfter(name, args, current));
+            updateLaunchTask(hostSession, hostAgentId, (current) => launchTaskAfter(name, args, current));
         }
         if (HERMES_MUTATING_TOOLS.includes(name)) {
             const guard = await runMutatingToolGuard({
@@ -11179,7 +11199,7 @@ function createHermesShim() {
             session_id: hostSession,
             tool_use_id: event.tool_use_id
         });
-        updateLaunchTask(hostSession, (current) => launchTaskAfter(name, toolInput, current));
+        updateLaunchTask(hostSession, hostAgentId, (current) => launchTaskAfter(name, toolInput, current));
         if (isSubagentTool(name)) {
             await injectSubagent({
                 tool: name,

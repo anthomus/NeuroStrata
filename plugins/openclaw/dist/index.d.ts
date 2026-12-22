@@ -1161,7 +1161,7 @@ export declare function resolveActiveTaskFromDaemon(namespace: string, preferred
  * inject the daemon's subagent_prompt_injection plus any recalled snippets into the
  * target prompt. Idempotent.
  */
-export declare function enrichAndInjectSubagentPrompt(target: Record<string, unknown>, namespace: string, taskId?: string | null): Promise<boolean>;
+export declare function enrichAndInjectSubagentPrompt(target: Record<string, unknown>, namespace: string, taskId?: string | null, sessionId?: string | null, agentId?: string): Promise<boolean>;
 /** A launch's task and its prompt block; `failed`: either could not be loaded.
  *  `ok` and `reason` keep the earlier shape for callers that read them: `ok`
  *  only when there is a block to inject. */
@@ -1177,7 +1177,7 @@ export type SubagentPromptInjectionResult = {
  * id it is a task that caller holds, never another session's or another
  * subagent's: a subagent's own claim first, then the session's own; of several,
  * `knownTaskId` (what this process saw the session take), else the one the
- * session file names. Without one, `knownTaskId` while it is in progress. The
+ * session file names. Without a session id, no task. The
  * rows are listed without blocks first, then the one block is asked for: the daemon
  * runs a search per block. `deadline` (epoch ms) bounds both calls. `failed`:
  * the task, or its block, could not be loaded.
@@ -1209,8 +1209,8 @@ export declare function launchTaskAfter(toolName: string, args: Record<string, u
 export declare function launchTaskAfterCodeMode(calls: CodeModeInspection['taskCalls'], current: string | null): string | null;
 export declare let activeSessionId: string | null;
 export declare let activeTaskId: string | null;
-export declare function updateLaunchTask(session: string | null | undefined, next: (current: string | null) => string | null): void;
-export declare function launchTaskOf(session: string | null | undefined): string | null;
+export declare function updateLaunchTask(session: string | null | undefined, agent: string | null | undefined, next: (current: string | null) => string | null): void;
+export declare function launchTaskOf(session: string | null | undefined, agent: string | null | undefined): string | null;
 export declare let mutationsSinceNote: number;
 /**
  * Per-(session, task, worktree) Breath mutation counters (#572) so mutations

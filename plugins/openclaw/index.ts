@@ -475,7 +475,7 @@ function createOpenClawShim() {
       await guardSubagentPromptInjection(
         targets,
         config.namespace,
-        launchTaskOf(hostSession),
+        launchTaskOf(hostSession, hostAgentId),
         hostSession,
         hostAgentId
       )
@@ -555,7 +555,7 @@ function createOpenClawShim() {
       }
       if (toolName.includes('neurostrata_task_complete')) activeTaskId = null
       else if (taskId) activeTaskId = taskId
-      updateLaunchTask(hostSession, (current) =>
+      updateLaunchTask(hostSession, hostAgentId, (current) =>
         launchTaskAfter(
           toolName.slice(toolName.indexOf('neurostrata_')),
           toolInput,
