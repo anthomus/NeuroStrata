@@ -206,7 +206,47 @@ of memory; the file's header covers that and the named-volume setup.
 | `release.yml` | `v*` tags      | all four targets → that tag (linux amd64 + linux arm64, darwin arm64, windows amd64)                                                                                                                                                  |
 
 Both publishing workflows attach `SHA256SUMS`, and they target separate tags;
-the nightly archives also carry `nightly` in their filenames.
+the nightly archives also carry `nightly` in their filenames. Each archive and
+`SHA256SUMS` also carries a GitHub build-provenance attestation (ns-750).
+
+Verify a downloaded release archive (and the checksum file) against the workflow
+identity that built it (ns-750):
+
+```sh
+# Verify release archive provenance
+gh attestation verify neurostrata-mcp-linux-amd64.tar.gz \
+  --repo Cognilogical/NeuroStrata \
+  --signer-workflow Cognilogical/NeuroStrata/.github/workflows/release.yml
+
+# Verify SHA256SUMS provenance
+gh attestation verify SHA256SUMS \
+  --repo Cognilogical/NeuroStrata \
+  --signer-workflow Cognilogical/NeuroStrata/.github/workflows/release.yml
+
+# Verify archive checksums (Linux)
+sha256sum -c SHA256SUMS
+# Verify archive checksums (macOS; stock macOS ships shasum, not sha256sum)
+shasum -a 256 -c SHA256SUMS
+```
+
+For nightly assets, use the nightly signer workflow for both the archive and
+`SHA256SUMS` (ns-750):
+
+```sh
+gh attestation verify neurostrata-mcp-nightly-linux-amd64.tar.gz \
+  --repo Cognilogical/NeuroStrata \
+  --signer-workflow Cognilogical/NeuroStrata/.github/workflows/nightly.yml
+
+gh attestation verify SHA256SUMS \
+  --repo Cognilogical/NeuroStrata \
+  --signer-workflow Cognilogical/NeuroStrata/.github/workflows/nightly.yml
+```
+
+Expected signing identity: GitHub Actions build provenance for
+`Cognilogical/NeuroStrata`, signed by
+`Cognilogical/NeuroStrata/.github/workflows/release.yml` (versioned `v*` releases) or
+`Cognilogical/NeuroStrata/.github/workflows/nightly.yml` (the rolling `nightly` prerelease) (ns-750).
+A release whose attestation step fails does not publish (ns-750).
 
 Cross-compilation is impractical for releases — vendored OpenSSL, `cxx-build`,
 and ONNX via `fastembed` — so each target builds on its own native runner.
@@ -226,38 +266,6 @@ Observed cold-run timings on GitHub-hosted runners (no cache hit): macOS arm64
 ~20 min, linux ~18-24 min, windows ~61 min. The four run concurrently, so a full
 CI cycle is bounded by Windows. Warm-cache runs should be materially faster, but
 cold timings remain the reference for cache misses and eviction.
-
----
-
-## Building the desktop app
-
-`scripts/build.ps1` builds `neurostrata-mcp`, the daemon and CLI. The visualizer
-in `src-tauri/` is a separate build, and it has one trap.
-
-```
-cd web-ui && npm run build          # the frontend, into web-ui/dist
-cd ..
-cargo build --release --features custom-protocol --manifest-path src-tauri/Cargo.toml
-```
-
-**`--features custom-protocol` is not optional.** The tauri crate's build script
-sets `dev = !custom_protocol`, so a plain `cargo build` produces a DEV build: the
-webview loads `tauri.conf.json`'s `devUrl`, `http://localhost:5173`, instead of
-the bundled `web-ui/dist`. The window then shows whatever happens to be serving
-that port on the machine — a frontend dev server, another project, or nothing.
-
-It fails silently. The app launches, the window opens, and only the contents are
-wrong, so it looks like a data or daemon problem rather than a build one.
-
-`cargo tauri build` passes the feature itself and also runs the frontend build,
-so it is the safer command where the tauri CLI is installed. Everything above is
-for the case where it is not.
-
-To confirm a build is right, check the frontend is actually inside the binary:
-
-```
-grep -c index- src-tauri/target/release/neurostrata.exe    # 0 = dev build
-```
 
 ---
 

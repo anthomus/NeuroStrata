@@ -47,7 +47,7 @@ TOOL_PATTERN='neurostrata_[a-z0-9_]+'
 ROUTE_PATTERN='(POST|GET) /[a-z0-9][a-z0-9/_-]*'
 CLI_PATTERN='neurostrata-mcp [a-z][a-z0-9-]*'
 # A token names a tree path only when it starts with one of these prefixes.
-PATH_DIR_PATTERN='^(src|proofs|docs|tests|scripts|plugins|eval|web-ui|src-tauri|\.github)/'
+PATH_DIR_PATTERN='^(src|proofs|docs|tests|scripts|plugins|eval|\.github)/'
 # Root-level manifests the narrative may name; each is checked at the root.
 ROOT_MANIFESTS='Cargo.toml Cargo.lock'
 
@@ -161,7 +161,7 @@ report() {
 
 in_list() {
   # in_list <needle> <newline-separated haystack>
-  printf '%s\n' "$2" | grep -qxF -- "$1"
+  grep -qxF -- "$1" <<<"$2"
 }
 
 # path_tokens <line> -- the candidate tree paths a narrative line names.
@@ -207,7 +207,7 @@ check_line() {
       path="${path%?}"
     done
     [ -n "$path" ] || continue
-    if printf '%s' "$path" | grep -qE "$PATH_DIR_PATTERN"; then
+    if grep -qE "$PATH_DIR_PATTERN" <<<"$path"; then
       if [ ! -e "$path" ]; then
         report "$doc" "$lineno" "path" "$ref" "not present in the tree"
       fi
