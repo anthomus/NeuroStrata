@@ -8435,9 +8435,6 @@ export async function resolveSubagentPromptInjection(namespace, knownTaskId, ses
         // claim it is: the row is not this caller's.
         if (rec.agent_id != null && !holder?.trim())
             return 0;
-        // An unreadable claim lost its holder's agent: it may be a subagent's.
-        if (rec.corrupt_downgraded === true)
-            return 0;
         // An OpenCode child's claim made before its parent was known carries the
         // child's own session id: it is the child's own, as a subagent claim is.
         const childOwn = !!sessionId &&
@@ -8466,10 +8463,19 @@ export async function resolveSubagentPromptInjection(namespace, knownTaskId, ses
     if (!session)
         return launchLookup(null, null, false);
     let taskId = null;
+    // A task of this session whose holder record could not be read: it may be
+    // another subagent's, so it is never given. With no other task, the lookup
+    // failed (the subagent's brief names its task), not "no task".
+    let damaged = false;
+    const unreadable = (rec) => rec.corrupt_downgraded === true;
     try {
         let best = 0;
         for (const rec of await taskListUntil({ ...listing, include_prompt_injection: false }, deadline)) {
             const rank = ownRank(rec);
+            if (rank && unreadable(rec)) {
+                damaged = true;
+                continue;
+            }
             if (rank <= best)
                 continue;
             best = rank;
@@ -8480,7 +8486,9 @@ export async function resolveSubagentPromptInjection(namespace, knownTaskId, ses
             // The filter also finds tasks that only mention the id.
             const own = rows.find((rec) => asString(rec.id) === taskId);
             // The holder can change between the two requests.
-            if (!own || !ownRank(own))
+            if (own && unreadable(own))
+                damaged = true;
+            if (!own || !ownRank(own) || unreadable(own))
                 taskId = null;
             else {
                 const injection = asString(own.subagent_prompt_injection);
@@ -8492,7 +8500,7 @@ export async function resolveSubagentPromptInjection(namespace, knownTaskId, ses
     catch {
         return launchLookup(taskId, null, true);
     }
-    return launchLookup(taskId, null, taskId !== null);
+    return launchLookup(taskId, null, taskId !== null || damaged);
 }
 /**
  * Every prompt-carrying object a subagent call may hand us: the call itself
@@ -9697,6 +9705,8 @@ const executeAfterHandler = async (output, secondArg) => {
             const resolved = {};
             const agentId = asString(event?.agent_id) ??
                 asString(event?.agentId) ??
+                asString(meta?.agent_id) ??
+                asString(meta?.agentId) ??
                 (sessionId ? callerSession(sessionId).agentId : undefined);
             // The daemon scopes a subagent's context by (top-level session,
             // agent): a parent lifecycle reset must clear its child's ledger, and
@@ -10355,8 +10365,9 @@ export async function handleHookEvent(event) {
                 asString(event.directory) ??
                 asString(event.worktree) ??
                 projectRoot;
-            const session_id = asString(callArgs.session_id) ??
-                eventSessionId ??
+            // The host's session wins over one in the tool's input (#790).
+            const session_id = eventSessionId ??
+                asString(callArgs.session_id) ??
                 activeSessionId ??
                 undefined;
             const active_task_id = asString(callArgs.active_task_id) ?? activeTaskId;
