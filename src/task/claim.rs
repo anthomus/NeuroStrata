@@ -2234,11 +2234,6 @@ mod tests {
         ),
         (
             "src/task/mod.rs",
-            r#"claim_args.insert("assignee")"#,
-            "the arguments of the claim a take-back runs, not a task row",
-        ),
-        (
-            "src/task/mod.rs",
             r#"payload.insert("session_id")"#,
             "secret scan of task_update's arguments",
         ),
