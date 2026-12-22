@@ -2312,6 +2312,16 @@ const startReportsInFlight = new Map();
 /** OpenCode top-level sessions whose start has been reported (from the
  *  event stream or from their first context). */
 const startsReported = new Set();
+/** OpenCode: the session reports, from the event stream and from a first
+ *  context, sent one after another, so a start is answered before a later
+ *  compaction or end of the same session is sent. */
+let openCodeReports = Promise.resolve();
+function queueOpenCodeReport(send, failure) {
+    openCodeReports = openCodeReports.then(send).catch((err) => {
+        console.error(`neurostrata: ${failure}:`, err);
+    });
+    return openCodeReports;
+}
 /**
  * OpenCode: reports a top-level session's start from its first context when
  * the event stream has not. OpenCode 2.6 sends no `session.created`, so
@@ -2325,10 +2335,16 @@ function reportOpenCodeStartOnce(sessionId, cfg) {
         return;
     if (startsReported.has(sessionId) || startReportsInFlight.has(sessionId))
         return;
+    if (endedSessions.has(sessionId))
+        return;
     // A subagent's child session counts as its top session; it starts nothing.
-    if (rootSessionOf(sessionId) !== sessionId)
+    // With a host lookup, only a session the host confirmed as a root reports.
+    if (!sessionOwnsRootSlot(sessionId))
         return;
     startsReported.add(sessionId);
+    // Seen here before the report goes out, as a stream start is: a later
+    // location-less compaction or end of the session is then reported too.
+    openCodeSessionsHere.add(sessionId);
     const folder = effectiveProjectRoot(cfg);
     const body = {
         namespace: cfg.namespace,
@@ -2336,15 +2352,9 @@ function reportOpenCodeStartOnce(sessionId, cfg) {
         folder,
         kind: 'start'
     };
-    const sent = client
-        .sendSessionEvent(body, folder)
-        .then((result) => {
-        openCodeSessionsHere.add(sessionId);
-        rememberStartHandoffs(body, result);
-    })
-        .catch((err) => {
-        console.error('neurostrata: session start report failed:', err);
-    });
+    const sent = queueOpenCodeReport(async () => {
+        rememberStartHandoffs(body, await client.sendSessionEvent(body, folder));
+    }, 'session start report failed');
     startReportsInFlight.set(sessionId, sent);
     void sent.finally(() => {
         if (startReportsInFlight.get(sessionId) === sent)
@@ -8512,6 +8522,7 @@ export function resetClientForTesting() {
     startReportsInFlight.clear();
     startsReported.clear();
     openCodeSessionsHere.clear();
+    openCodeReports = Promise.resolve();
     pluginCtx = null;
     resetState();
 }
@@ -8795,14 +8806,16 @@ export function resetAllSessionEpochs() {
  */
 export async function sessionContextHandler(event, config) {
     const sessionId = asString(event?.sessionID ?? event?.session_id);
+    // The parent lookup comes first: a subagent's child session must be known
+    // as one before its first context could report a start for it.
+    if (sessionId &&
+        sessionParentLookupNeeded(sessionId, effectiveProjectRoot(config)))
+        await resolveSessionParent(sessionId, effectiveProjectRoot(config));
     reportOpenCodeStartOnce(sessionId, config);
     // Only a report still in flight costs a wait (no extra await otherwise).
     if (sessionId && startReportsInFlight.has(sessionId))
         await awaitStartReport(sessionId);
     injectStartHandoffs(event, sessionId);
-    if (sessionId &&
-        sessionParentLookupNeeded(sessionId, effectiveProjectRoot(config)))
-        await resolveSessionParent(sessionId, effectiveProjectRoot(config));
     const scope = workingSetHookScope(config, sessionId);
     if (!scope || !event || typeof event !== 'object')
         return;
@@ -10530,10 +10543,10 @@ export async function watchOpenCodeSessions(stream, folder) {
         return;
     loadSessionParents(folder);
     const notOurs = new Set();
-    // Reports go out in order, but the loop never waits on one: a subagent's
-    // session.created must be mapped before its first task call, also while
-    // the daemon is slow to take an earlier report.
-    let sending = Promise.resolve();
+    // Reports go out in order (with any start a first context sent), but the
+    // loop never waits on one: a subagent's session.created must be mapped
+    // before its first task call, also while the daemon is slow to take an
+    // earlier report.
     try {
         for await (const event of events) {
             const body = openCodeSessionReport(event, folder, notOurs);
@@ -10546,19 +10559,15 @@ export async function watchOpenCodeSessions(stream, folder) {
                     continue;
                 startsReported.add(body.session_id);
             }
-            sending = sending
-                .then(async () => {
+            const sent = queueOpenCodeReport(async () => {
                 const result = await client.sendSessionEvent(body, folder);
                 // After a compaction or an end the handoffs are history.
                 if (body.kind !== 'start')
                     startHandoffsToShow.delete(body.session_id);
                 rememberStartHandoffs(body, result);
-            })
-                .catch((err) => {
-                console.error('neurostrata: session event report failed:', err);
-            });
+            }, 'session event report failed');
             if (body.kind === 'start') {
-                const started = sending;
+                const started = sent;
                 startReportsInFlight.set(body.session_id, started);
                 // A session that never asks for context leaves no entry behind.
                 void started.finally(() => {
@@ -10572,7 +10581,7 @@ export async function watchOpenCodeSessions(stream, folder) {
         // The stream is a convenience: without it OpenCode claims age out.
     }
     // A caller that awaits the watcher sees every report answered.
-    await sending;
+    await openCodeReports;
 }
 /**
  * A hook runner's lifecycle step, the same on every runner: SessionEnd and

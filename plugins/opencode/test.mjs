@@ -1462,6 +1462,11 @@ test('opencode: the first context of a session waits for its start report', asyn
     })
     await new Promise((r) => setTimeout(r, 20))
     assert.equal(typeof hooks.context, 'function')
+    assert.deepEqual(
+      starts.map((r) => [r.kind, r.session_id]),
+      [['start', 'ses_w']],
+      'the stream sent the start before the first context'
+    )
     assert.equal(answered, false, 'the report is still in flight')
     await hooks.context({ sessionID: 'ses_w', system: [], messages: [] })
     assert.equal(answered, true, 'the context waited for the start report')
@@ -1470,7 +1475,10 @@ test('opencode: the first context of a session waits for its start report', asyn
     await hooks.context({ sessionID: 'ses_w', system: [], messages: [] })
     assert.ok(Date.now() - t0 < 250)
     // The stream's start is the only one: the context does not send another.
-    assert.deepEqual(starts.map((r) => [r.kind, r.session_id]), [['start', 'ses_w']])
+    assert.deepEqual(
+      starts.map((r) => [r.kind, r.session_id]),
+      [['start', 'ses_w']]
+    )
   } finally {
     server.close()
     resetModuleState()
@@ -1528,6 +1536,187 @@ test('opencode: without session.created, the first context reports the start', a
     assert.equal(starts.length, 1, 'a later context sends no second start')
   } finally {
     server.close()
+    resetModuleState()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+/** A daemon that records each session report and answers it after
+ *  `delayMs` (a number, or a function of the report's kind); a start's reply
+ *  names one handoff note. */
+async function recordingDaemon(delayMs) {
+  const delayFor = (kind) =>
+    typeof delayMs === 'function' ? delayMs(kind) : delayMs
+  const reports = []
+  const server = http.createServer((req, res) => {
+    let body = ''
+    req.on('data', (c) => (body += c))
+    req.on('end', () => {
+      if (req.url !== '/session/event') {
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(
+          JSON.stringify({ jsonrpc: '2.0', id: 1, result: { tools: [] } })
+        )
+        return
+      }
+      const report = JSON.parse(body)
+      reports.push(report)
+      setTimeout(() => {
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(
+          JSON.stringify({
+            ok: true,
+            did: [],
+            skipped: null,
+            handoffs:
+              report.kind === 'start'
+                ? [{ task_id: 'task-h', note: 'stale start note' }]
+                : []
+          })
+        )
+      }, delayFor(report.kind))
+    })
+  })
+  await new Promise((done) => server.listen(0, '127.0.0.1', done))
+  return {
+    reports,
+    endpoint: `http://127.0.0.1:${server.address().port}/mcp`,
+    close: () => server.close()
+  }
+}
+
+test('opencode: a subagent session found by the host lookup reports no start', async () => {
+  // OpenCode 2.6 sends no session.created, so a child's parent is known only
+  // from the host's session lookup; it must answer before any start goes out.
+  const daemon = await recordingDaemon(10)
+  const root = canonicalTempDir('ns-opencode-child-lookup-')
+  mkdirSync(join(root, '.git'))
+  mkdirSync(join(root, '.NeuroStrata'))
+  try {
+    const hooks = {}
+    await plugin.setup({
+      directory: root,
+      config: {
+        endpoint: daemon.endpoint,
+        namespace: 'LifecycleNs',
+        bearerToken: 't'
+      },
+      session: {
+        hook: (name, fn) => (hooks[name] = fn),
+        get: async ({ sessionID }) =>
+          sessionID === 'ses_kid'
+            ? { id: sessionID, parentID: 'ses_top' }
+            : { id: sessionID }
+      },
+      event: { subscribe: () => stream([]) }
+    })
+    await hooks.context({ sessionID: 'ses_kid', system: [], messages: [] })
+    await new Promise((r) => setTimeout(r, 50))
+    assert.deepEqual(daemon.reports, [], 'the child reported no start')
+    await hooks.context({ sessionID: 'ses_top', system: [], messages: [] })
+    assert.deepEqual(
+      daemon.reports.map((r) => [r.kind, r.session_id]),
+      [['start', 'ses_top']]
+    )
+  } finally {
+    daemon.close()
+    resetModuleState()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('opencode: a subagent session with a recorded parent reports no start', async () => {
+  // No host lookup and no session.created: the parent an earlier load kept
+  // in the session file still marks the session as a child.
+  const daemon = await recordingDaemon(10)
+  const root = canonicalTempDir('ns-opencode-child-kept-')
+  mkdirSync(join(root, '.git'))
+  mkdirSync(join(root, '.NeuroStrata'))
+  writeFileSync(
+    join(root, '.NeuroStrata', 'active_session.json'),
+    JSON.stringify({ session_parents: { ses_kid: 'ses_top' } })
+  )
+  try {
+    const hooks = {}
+    await plugin.setup({
+      directory: root,
+      config: {
+        endpoint: daemon.endpoint,
+        namespace: 'LifecycleNs',
+        bearerToken: 't'
+      },
+      session: { hook: (name, fn) => (hooks[name] = fn) },
+      event: { subscribe: () => stream([]) }
+    })
+    await hooks.context({ sessionID: 'ses_kid', system: [], messages: [] })
+    await new Promise((r) => setTimeout(r, 50))
+    assert.deepEqual(daemon.reports, [], 'the child reported no start')
+  } finally {
+    daemon.close()
+    resetModuleState()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('opencode: a compaction that comes while the first context start is out is sent after it', async () => {
+  // The first context's start and the stream's reports share one order, so
+  // the start's late answer cannot bring back handoffs the end cleared.
+  // The start is answered slowly and the compaction at once, so sent side by
+  // side the compaction would be answered first.
+  const daemon = await recordingDaemon((kind) => (kind === 'start' ? 300 : 5))
+  const root = canonicalTempDir('ns-opencode-start-then-end-')
+  mkdirSync(join(root, '.git'))
+  mkdirSync(join(root, '.NeuroStrata'))
+  let release
+  const released = new Promise((r) => (release = r))
+  try {
+    const here = { directory: root }
+    const hooks = {}
+    await plugin.setup({
+      directory: root,
+      config: {
+        endpoint: daemon.endpoint,
+        namespace: 'LifecycleNs',
+        bearerToken: 't'
+      },
+      session: { hook: (name, fn) => (hooks[name] = fn) },
+      event: {
+        subscribe: () => ({
+          async *[Symbol.asyncIterator]() {
+            await released
+            yield {
+              type: 'session.compaction.ended',
+              data: { sessionID: 'ses_n', location: here }
+            }
+          }
+        })
+      }
+    })
+    const first = hooks.context({
+      sessionID: 'ses_n',
+      system: [],
+      messages: []
+    })
+    await new Promise((r) => setTimeout(r, 30))
+    release()
+    await first
+    await settle(daemon.reports, 2)
+    await new Promise((r) => setTimeout(r, 300))
+    assert.deepEqual(
+      daemon.reports.map((r) => [r.kind, r.session_id]),
+      [
+        ['start', 'ses_n'],
+        ['compact', 'ses_n']
+      ]
+    )
+    const later = { sessionID: 'ses_n', system: [], messages: [] }
+    await hooks.context(later)
+    assert.ok(
+      !JSON.stringify(later.system).includes('stale start note'),
+      'the compaction cleared the start handoffs'
+    )
+  } finally {
+    daemon.close()
     resetModuleState()
     rmSync(root, { recursive: true, force: true })
   }
