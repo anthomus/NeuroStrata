@@ -157,8 +157,6 @@ import {
   injectSubagentPrompt,
   extractRepoFilePaths,
   enrichAndInjectSubagentPrompt,
-  launchTaskAfter,
-  launchTaskAfterCodeMode,
   resolveSessionParent,
   guardSubagentPromptInjection,
   resolveSubagentPromptInjection,
@@ -2479,21 +2477,6 @@ describe("a subagent launch gets only the launching session's own task", () => {
     const event = viaOpenCode ? { sessionID: 'mine' } : { session_id: 'mine' }
     const rows = [row('task-a', 'mine', process.cwd()), row('task-b', 'mine')]
 
-    it(`${via}: among several own tasks, the one claimed last wins`, async () => {
-      const { prompt } = await launch(listing(rows), {
-        event,
-        viaOpenCode,
-        before: () =>
-          handleHookEvent({
-            hook_event_name: 'PreToolUse',
-            tool_name: 'neurostrata_task_claim',
-            tool_input: { id: 'task-b', namespace: 'ns' },
-            session_id: 'mine'
-          })
-      })
-      assert.ok(prompt.includes('### Block of task-b'), prompt)
-    })
-
     it(`${via}: a fresh process reads the claimed task from the session file`, async () => {
       const root = canonicalTempDir('ns-core-launch-own-')
       try {
@@ -2511,69 +2494,6 @@ describe("a subagent launch gets only the launching session's own task", () => {
         const { prompt } = await launch(
           listing([row('task-other', 'other', root), ...rows]),
           { event, viaOpenCode, projectDir: root }
-        )
-        assert.ok(prompt.includes('### Block of task-b'), prompt)
-      } finally {
-        rmSync(root, { recursive: true, force: true })
-      }
-    })
-
-    it(`${via}: a task this process saw the session take wins over the session file`, async () => {
-      const root = canonicalTempDir('ns-core-launch-seen-')
-      try {
-        mkdirSync(join(root, '.NeuroStrata'), { recursive: true })
-        writeFileSync(
-          join(root, '.NeuroStrata', 'active_session.json'),
-          JSON.stringify({
-            sessions: { mine: { task_id: 'task-a', status: 'in_progress' } }
-          })
-        )
-        const { prompt } = await launch(listing(rows), {
-          event,
-          viaOpenCode,
-          projectDir: root,
-          before: () =>
-            handleHookEvent({
-              hook_event_name: 'PreToolUse',
-              tool_name: 'neurostrata_task_update',
-              tool_input: {
-                id: 'task-b',
-                namespace: 'ns',
-                status: 'in_progress'
-              },
-              session_id: 'mine'
-            })
-        })
-        assert.ok(prompt.includes('### Block of task-b'), prompt)
-      } finally {
-        rmSync(root, { recursive: true, force: true })
-      }
-    })
-
-    it(`${via}: the session file still counts when the task seen taken is another's`, async () => {
-      const root = canonicalTempDir('ns-core-launch-lost-')
-      try {
-        mkdirSync(join(root, '.NeuroStrata'), { recursive: true })
-        writeFileSync(
-          join(root, '.NeuroStrata', 'active_session.json'),
-          JSON.stringify({
-            sessions: { mine: { task_id: 'task-b', status: 'in_progress' } }
-          })
-        )
-        const { prompt } = await launch(
-          listing([...rows, row('task-c', 'other')]),
-          {
-            event,
-            viaOpenCode,
-            projectDir: root,
-            before: () =>
-              handleHookEvent({
-                hook_event_name: 'PreToolUse',
-                tool_name: 'neurostrata_task_claim',
-                tool_input: { id: 'task-c', namespace: 'ns' },
-                session_id: 'mine'
-              })
-          }
         )
         assert.ok(prompt.includes('### Block of task-b'), prompt)
       } finally {
@@ -2645,62 +2565,6 @@ describe("a subagent launch gets only the launching session's own task", () => {
     assert.equal(none.ok, false)
     assert.equal(none.failed, false)
     assert.equal(typeof none.reason, 'string')
-  })
-
-  it('a note on a task never makes it the launch task', () => {
-    assert.equal(
-      launchTaskAfter('neurostrata_task_update', { id: 'b', note: 'hi' }, 'a'),
-      'a'
-    )
-    assert.equal(
-      launchTaskAfter('neurostrata_task_claim', { id: 'b' }, 'a'),
-      'b'
-    )
-    assert.equal(
-      launchTaskAfter(
-        'neurostrata_task_update',
-        { id: 'b', status: 'in_progress' },
-        null
-      ),
-      'b'
-    )
-    assert.equal(
-      launchTaskAfter(
-        'neurostrata_task_update',
-        { id: 'b', status: 'open' },
-        'b'
-      ),
-      null
-    )
-    assert.equal(
-      launchTaskAfter(
-        'neurostrata_task_update',
-        { id: 'c', status: 'open' },
-        'b'
-      ),
-      'b'
-    )
-    assert.equal(
-      launchTaskAfter('neurostrata_task_complete', { id: 'b' }, 'b'),
-      null
-    )
-  })
-
-  it('a Code Mode script that claims one task and notes another keeps the claim', () => {
-    const { taskCalls } = inspectCodeModeExecution(
-      `await tools.neurostrata.neurostrata_task_claim({ id: 'a', session_id: 's' })
-       await tools.neurostrata.neurostrata_task_update({ id: 'b', note: 'hi' })`
-    )
-    assert.equal(launchTaskAfterCodeMode(taskCalls, null), 'a')
-    const blocked = inspectCodeModeExecution(
-      `neurostrata_task_claim({ id: 'a', session_id: 's' })
-       neurostrata_task_update({ id: 'a', status: 'blocked' })`
-    )
-    assert.equal(launchTaskAfterCodeMode(blocked.taskCalls, null), null)
-    const finished = inspectCodeModeExecution(
-      'neurostrata_task_complete({ id: taskId })'
-    )
-    assert.equal(launchTaskAfterCodeMode(finished.taskCalls, 'a'), null)
   })
 
   it('an OpenCode child whose parent the host cannot name is a failed lookup', async () => {
@@ -2842,28 +2706,6 @@ describe("a subagent launch gets only the launching session's own task", () => {
     assert.equal(target.prompt.split(HEADER).length, 2, target.prompt)
   })
 
-  it('a second run whose lookup recovers replaces the failed header', async () => {
-    let target
-    await launch(listing([row('task-mine', 'mine')]), {
-      before: async () => {
-        target = { prompt: 'do the work' }
-        await guardSubagentPromptInjection(
-          [target],
-          'ns',
-          null,
-          'mine',
-          undefined,
-          {
-            deadline: Date.now() - 1
-          }
-        )
-        await guardSubagentPromptInjection([target], 'ns', null, 'mine')
-      }
-    })
-    assert.equal(target.prompt.split(HEADER).length, 2, target.prompt)
-    assert.ok(target.prompt.includes('### Block of task-mine'), target.prompt)
-  })
-
   it('a nested OpenCode child that joins a chain known from a reload gets its task', async () => {
     const root = canonicalTempDir('ns-core-launch-nested-')
     try {
@@ -2889,30 +2731,6 @@ describe("a subagent launch gets only the launching session's own task", () => {
     }
   })
 
-  it("another session's claim does not change which own task a session's launch gets", async () => {
-    const claim = (id, session_id) =>
-      handleHookEvent({
-        hook_event_name: 'PreToolUse',
-        tool_name: 'neurostrata_task_claim',
-        tool_input: { id, namespace: 'ns' },
-        session_id
-      })
-    const { prompt } = await launch(
-      listing([
-        row('task-x', 'mine'),
-        row('task-y', 'mine'),
-        row('task-z', 'other')
-      ]),
-      {
-        before: async () => {
-          await claim('task-y', 'mine')
-          await claim('task-z', 'other')
-        }
-      }
-    )
-    assert.ok(prompt.includes('### Block of task-y'), prompt)
-  })
-
   it("the exported enrichment never injects another session's task named by id", async () => {
     const bare = { prompt: 'do the work' }
     const scoped = { prompt: 'do the work' }
@@ -2924,119 +2742,6 @@ describe("a subagent launch gets only the launching session's own task", () => {
     })
     for (const target of [bare, scoped])
       assert.ok(!target.prompt.includes('task-b'), target.prompt)
-  })
-
-  it('an OpenCode child launch gets the task the child claimed last, not its parent', async () => {
-    const claim = (id, sessionID) =>
-      handleHookEvent({
-        hook_event_name: 'PreToolUse',
-        tool_name: 'neurostrata_task_claim',
-        tool_input: { id, namespace: 'ns' },
-        session_id: sessionID
-      })
-    const childRow = (id) => ({ ...row(id, 'mine'), agent_id: 'sub-1' })
-    const { prompt } = await launch(
-      listing([childRow('task-a'), childRow('task-b'), row('task-y', 'mine')]),
-      {
-        event: { sessionID: 'sub-1' },
-        viaOpenCode: true,
-        session: {
-          get: async ({ sessionID }) =>
-            sessionID === 'sub-1'
-              ? { id: sessionID, parentID: 'mine' }
-              : { id: sessionID }
-        },
-        before: async () => {
-          await resolveSessionParent('sub-1')
-          await claim('task-a', 'sub-1')
-          await claim('task-b', 'sub-1')
-          await claim('task-y', 'mine')
-        }
-      }
-    )
-    assert.ok(prompt.includes('### Block of task-b'), prompt)
-  })
-
-  it("a subagent's claim does not change which task the main agent's launch gets", async () => {
-    const { prompt } = await launch(
-      listing([
-        row('task-x', 'mine'),
-        row('task-y', 'mine'),
-        { ...row('task-z', 'mine'), agent_id: 'sub-1' }
-      ]),
-      {
-        before: async () => {
-          await handleHookEvent({
-            hook_event_name: 'PreToolUse',
-            tool_name: 'neurostrata_task_claim',
-            tool_input: { id: 'task-y', namespace: 'ns' },
-            session_id: 'mine'
-          })
-          await handleHookEvent({
-            hook_event_name: 'PreToolUse',
-            tool_name: 'neurostrata_task_claim',
-            tool_input: { id: 'task-z', namespace: 'ns' },
-            session_id: 'mine',
-            agent_id: 'sub-1'
-          })
-        }
-      }
-    )
-    assert.ok(prompt.includes('### Block of task-y'), prompt)
-  })
-
-  it('a subagent with no claim of its own gets the task its session claimed last', async () => {
-    const claim = (id, agent_id) =>
-      handleHookEvent({
-        hook_event_name: 'PreToolUse',
-        tool_name: 'neurostrata_task_claim',
-        tool_input: { id, namespace: 'ns' },
-        session_id: 'mine',
-        ...(agent_id ? { agent_id } : {})
-      })
-    const { prompt } = await launch(
-      listing([
-        row('task-x', 'mine'),
-        row('task-y', 'mine'),
-        { ...row('task-z', 'mine'), agent_id: 'sub-1' }
-      ]),
-      {
-        event: { session_id: 'mine', agent_id: 'sub-2' },
-        before: async () => {
-          await claim('task-x')
-          await claim('task-y')
-          await claim('task-z', 'sub-1')
-        }
-      }
-    )
-    assert.ok(prompt.includes('### Block of task-y'), prompt)
-  })
-
-  it("an OpenCode child's first claim, before its parent is known, is its own", async () => {
-    const childRow = (id) => ({ ...row(id, 'mine'), agent_id: 'sub-1' })
-    const { prompt } = await launch(
-      listing([childRow('task-a'), childRow('task-b')]),
-      {
-        event: { sessionID: 'sub-1' },
-        viaOpenCode: true,
-        session: {
-          get: async ({ sessionID }) =>
-            sessionID === 'sub-1'
-              ? { id: sessionID, parentID: 'mine' }
-              : { id: sessionID }
-        },
-        before: async (_counters, beforeExec) => {
-          const claim = (id) =>
-            beforeExec({
-              tool: 'neurostrata_task_claim',
-              sessionID: 'sub-1',
-              input: { id, namespace: 'ns' }
-            })
-          await claim('task-b')
-        }
-      }
-    )
-    assert.ok(prompt.includes('### Block of task-b'), prompt)
   })
 
   it('the exported enrichment replaces an old header from another task', async () => {
@@ -3053,25 +2758,18 @@ describe("a subagent launch gets only the launching session's own task", () => {
     assert.ok(target.prompt.includes('### Block of task-mine'), target.prompt)
   })
 
-  it('a prompt that already has the block loses a failed header on recovery', async () => {
-    let target
-    await launch(listing([row('task-mine', 'mine')]), {
-      before: async () => {
-        target = { prompt: '### Block of task-mine\ndo the work' }
-        await guardSubagentPromptInjection(
-          [target],
-          'ns',
-          null,
-          'mine',
-          undefined,
-          {
-            deadline: Date.now() - 1
-          }
-        )
-        await guardSubagentPromptInjection([target], 'ns', null, 'mine')
+  it("an OpenCode child's claim stamped before its parent was known is still its own", async () => {
+    const { prompt } = await launch(listing([row('task-b', 'sub-1')]), {
+      event: { sessionID: 'sub-1' },
+      viaOpenCode: true,
+      session: {
+        get: async ({ sessionID }) =>
+          sessionID === 'sub-1'
+            ? { id: sessionID, parentID: 'mine' }
+            : { id: sessionID }
       }
     })
-    assert.equal(target.prompt, '### Block of task-mine\ndo the work')
+    assert.ok(prompt.includes('### Block of task-b'), prompt)
   })
 
   it('a row that only matches the query is not taken', async () => {

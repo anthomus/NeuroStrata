@@ -946,12 +946,6 @@ export interface CodeModeInspection {
     taskCompleted?: boolean;
     memoryMutated?: boolean;
     queriedFiles: string[];
-    /** Every task claim, update and completion, in the order the code calls them. */
-    taskCalls: {
-        tool: string;
-        id?: string;
-        status?: string;
-    }[];
 }
 /**
  * Inspect JS code strings passed to OpenCode V2 `execute` (Code Mode).
@@ -1196,21 +1190,8 @@ export declare function guardSubagentPromptInjection(targets: Record<string, unk
     ok: boolean;
     reason?: string;
 }>;
-/**
- * The task a later subagent launch may name as the caller's own, after a task
- * tool call: a claim or a move to in progress sets it; finishing, releasing or
- * blocking that task clears it. A note says nothing about who holds a task.
- */
-export declare function launchTaskAfter(toolName: string, args: Record<string, unknown>, current: string | null): string | null;
-/**
- * [launchTaskAfter] over a Code Mode script's task calls, in order. A
- * completion whose id is a variable still ends the launch task, as before.
- */
-export declare function launchTaskAfterCodeMode(calls: CodeModeInspection['taskCalls'], current: string | null): string | null;
 export declare let activeSessionId: string | null;
 export declare let activeTaskId: string | null;
-export declare function updateLaunchTask(session: string | null | undefined, agent: string | null | undefined, next: (current: string | null) => string | null): void;
-export declare function launchTaskOf(session: string | null | undefined, agent: string | null | undefined): string | null;
 export declare let mutationsSinceNote: number;
 /**
  * Per-(session, task, worktree) Breath mutation counters (#572) so mutations

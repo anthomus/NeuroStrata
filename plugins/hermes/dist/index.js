@@ -6814,7 +6814,7 @@ function extractBalancedCallArgs(code, startAfterOpenParen) {
  * each matched call's own argument slice.
  */
 export function inspectCodeModeExecution(code) {
-    const result = { queriedFiles: [], taskCalls: [] };
+    const result = { queriedFiles: [] };
     const callRe = /\b(neurostrata_(?:task_claim|task_update|task_complete|memories_for_file|locate|archive_memory|add_memory|supersede_memory|update_memory))\b(?:\s*["']\s*\])?\s*\(/g;
     let match;
     while ((match = callRe.exec(code)) !== null) {
@@ -6834,15 +6834,6 @@ export function inspectCodeModeExecution(code) {
         const hasIdKey = /(?:^|[^\w$])["']?id["']?\s*:\s*(?!undefined\b|null\b)\S/.test(argSlice);
         const hasSessionKey = /(?:^|[^\w$])["']?session_id["']?\s*:\s*(?!undefined\b|null\b)\S/.test(argSlice);
         const hasNoteKey = /(?:^|[^\w$])["']?note["']?\s*:\s*(?!undefined\b|null\b)\S/.test(argSlice);
-        const statusMatch = argSlice.match(/(?:^|[^\w$])["']?status["']?\s*:\s*["']([^"']+)["']/);
-        if (tool === 'neurostrata_task_claim' ||
-            tool === 'neurostrata_task_update' ||
-            tool === 'neurostrata_task_complete')
-            result.taskCalls.push({
-                tool,
-                id: idMatch?.[1],
-                status: statusMatch?.[1]
-            });
         if (tool === 'neurostrata_task_claim') {
             if (idMatch)
                 result.id = idMatch[1];
@@ -8297,7 +8288,11 @@ export async function resolveSubagentPromptInjection(namespace, knownTaskId, ses
     /** 0 for a task this caller does not hold in progress. */
     const ownRank = (rec) => {
         const holder = asString(rec.agent_id);
-        const rank = taskRank(rec, null, session, projectRoot);
+        // An OpenCode child's claim made before its parent was known carries the
+        // child's own session id; it is still this caller's.
+        const rank = Math.max(taskRank(rec, null, session, projectRoot), sessionId && sessionId !== session
+            ? taskRank(rec, null, sessionId, projectRoot)
+            : 0);
         if (rank < OWN_TASK_RANK || asString(rec.status) !== 'in_progress')
             return 0;
         if (holder && holder !== caller?.agentId)
@@ -8385,46 +8380,28 @@ options = {}
         const prompt = target.prompt;
         if (typeof prompt !== 'string')
             continue;
-        // A hook that runs twice on one launch replaces the header it added the
-        // first time, so the prompt keeps one header.
-        const added = launchHeaders.get(target);
-        // A failed lookup never replaces the header an earlier one gave.
-        if (added && launch.failed && prompt.startsWith(added))
+        // A hook that runs twice on one launch (Hermes registers two) handles
+        // each prompt object once.
+        if (handledTargets.has(target))
             continue;
-        const body = added && prompt.startsWith(added) ? prompt.slice(added.length) : prompt;
         // A marker alone proves nothing (stale, carried over, or spoofed): a
         // marked prompt is left alone only when it has the current block.
-        if (launch.injection && body.includes(launch.injection)) {
-            // The prompt already had the block: drop a header an earlier run added.
-            if (body !== prompt)
-                target.prompt = body;
-            launchHeaders.delete(target);
+        if (launch.injection && prompt.includes(launch.injection))
             continue;
-        }
-        const context = await collectSubagentExtraContext(body, namespace, launch.injection, deadline);
+        const context = await collectSubagentExtraContext(prompt, namespace, launch.injection, deadline);
         const header = buildSubagentContextHeader(namespace, launch.taskId, context, {
             agentId: resolveSubagentAgentId(target),
             codeMode: detectCodeMode(pluginCtx, config),
             taskLookupFailed: launch.failed
         });
-        if (body.startsWith(header))
-            continue;
-        // Of two headers with the same block, the one with more file memories
-        // stays: either run's file lookups may have failed.
-        if (body !== prompt &&
-            added &&
-            launch.injection &&
-            added.includes(launch.injection) &&
-            added.length >= header.length)
-            continue;
-        target.prompt = header + body;
-        launchHeaders.set(target, header);
+        handledTargets.add(target);
+        if (!prompt.startsWith(header))
+            target.prompt = header + prompt;
     }
     return { ok: true };
 }
-/** The header each launch target was given, so a second run of a hook on the
- *  same object replaces it: its lookup or recall may differ from the first. */
-const launchHeaders = new WeakMap();
+/** Prompt objects the guard already gave a header in this process. */
+const handledTargets = new WeakSet();
 // ──────────────────────────────────────────────────────────────────────
 // Session / task tracking state
 // ──────────────────────────────────────────────────────────────────────
@@ -8498,73 +8475,9 @@ function trackNativeTaskToolCall(toolName, payloadArgs, outerInput, worktreeHint
         }
         activeTaskId = taskId;
     }
-    updateLaunchTask(sessionId, asString(payloadArgs.agent_id) ??
-        asString(outerInput?.agent_id) ??
-        asString(outerInput?.agentId), (current) => launchTaskAfter(toolName, payloadArgs, current));
-}
-/**
- * The task a later subagent launch may name as the caller's own, after a task
- * tool call: a claim or a move to in progress sets it; finishing, releasing or
- * blocking that task clears it. A note says nothing about who holds a task.
- */
-export function launchTaskAfter(toolName, args, current) {
-    const id = asString(args.id);
-    const status = asString(args.status);
-    if (!id)
-        return current;
-    if (toolName === 'neurostrata_task_claim' ||
-        (toolName === 'neurostrata_task_update' && status === 'in_progress'))
-        return id;
-    const ended = toolName === 'neurostrata_task_complete' ||
-        (toolName === 'neurostrata_task_update' && status !== undefined);
-    return ended && id === current ? null : current;
-}
-/**
- * [launchTaskAfter] over a Code Mode script's task calls, in order. A
- * completion whose id is a variable still ends the launch task, as before.
- */
-export function launchTaskAfterCodeMode(calls, current) {
-    for (const call of calls) {
-        if (call.tool === 'neurostrata_task_complete' && !call.id)
-            current = null;
-        else
-            current = launchTaskAfter(call.tool, call, current);
-    }
-    return current;
 }
 export let activeSessionId = null;
 export let activeTaskId = null;
-/** The task this process saw each caller claim (see [launchTaskAfter]), by
- *  the caller as the daemon reads it: the top-level session and, for a
- *  subagent, its id. Claims and launches find it through [launchKey]. */
-const launchTasks = new Map();
-function launchKey(session, agent) {
-    if (!session)
-        return null;
-    const caller = callerSession(session, agent ?? undefined);
-    return `${caller.sessionId}\u0000${caller.agentId ?? ''}`;
-}
-export function updateLaunchTask(session, agent, next) {
-    const key = launchKey(session, agent);
-    if (!key)
-        return;
-    const id = next(launchTasks.get(key) ?? null);
-    if (id)
-        launchTasks.set(key, id);
-    else
-        launchTasks.delete(key);
-}
-export function launchTaskOf(session, agent) {
-    const key = launchKey(session, agent);
-    if (!key)
-        return null;
-    // A subagent with no claim of its own inherits its session's.
-    const own = launchTasks.get(key);
-    if (own)
-        return own;
-    const root = key.slice(0, key.indexOf('\u0000'));
-    return launchTasks.get(`${root}\u0000`) ?? null;
-}
 export let mutationsSinceNote = 0;
 /**
  * Per-(session, task, worktree) Breath mutation counters (#572) so mutations
@@ -8621,7 +8534,6 @@ function resetMutationsSinceNote(sessionId, taskId, worktree) {
 export function resetState() {
     activeSessionId = null;
     activeTaskId = null;
-    launchTasks.clear();
     mutationsSinceNote = 0;
     mutationsByScope.clear();
     cachedTaskInjection.clear();
@@ -9725,27 +9637,12 @@ const executeBeforeHandler = async (input) => {
     const altArgs = asRecord(input?.args);
     addSessionWorktree(toolName, args, effectiveProjectRoot(config));
     const hostSessionId = asString(input?.sessionID) ?? asString(input?.session_id);
-    // A stamped call names the caller as the daemon reads it, so a child the
-    // event stream missed is asked about first: its claim must not be a root's.
-    if (hostSessionId &&
-        SESSION_STAMPED_TOOLS.includes(toolName) &&
-        sessionParentLookupNeeded(hostSessionId, effectiveProjectRoot(config))) {
-        let timer;
-        await Promise.race([
-            resolveSessionParent(hostSessionId, effectiveProjectRoot(config)),
-            new Promise((done) => {
-                timer = setTimeout(done, config.subagentLookupTimeoutMs);
-            })
-        ]);
-        clearTimeout(timer);
-    }
     for (const target of new Set([args, altArgs]))
         stampHarnessSessionId(toolName, target, hostSessionId);
     // Bug 3: OpenCode V2 Code Mode execution inspection.
     if (isCodeExecTool(toolName)) {
         const code = String(input?.input?.code ?? input?.args?.code ?? input?.code ?? '');
         const inspection = inspectCodeModeExecution(code);
-        updateLaunchTask(hostSessionId ?? inspection.sessionId, undefined, (current) => launchTaskAfterCodeMode(inspection.taskCalls, current));
         if (inspection.id) {
             cachedTaskInjection.delete(inspection.id);
             activeTaskId = inspection.id;
@@ -9822,7 +9719,7 @@ const executeBeforeHandler = async (input) => {
             }
         }
         const unknownParent = !!hostSessionId && !sessionOwnsRootSlot(rootSessionOf(hostSessionId));
-        await guardSubagentPromptInjection(collectSubagentPromptTargets(input), config.namespace, launchTaskOf(hostSessionId, undefined), hostSessionId, undefined, { deadline, unknownParent });
+        await guardSubagentPromptInjection(collectSubagentPromptTargets(input), config.namespace, null, hostSessionId, undefined, { deadline, unknownParent });
     }
     // Bug 5: file-touch recall, for every file the call touches.
     let recalls = [];
@@ -10130,7 +10027,6 @@ export async function handleHookEvent(event) {
         if (isCodeExecTool(toolNameRaw)) {
             const code = String(toolInput.code ?? asRecord(toolInput.input)?.code ?? '');
             const inspection = inspectCodeModeExecution(code);
-            updateLaunchTask(eventSessionId ?? inspection.sessionId, touchSession.agentId, (current) => launchTaskAfterCodeMode(inspection.taskCalls, current));
             if (inspection.id) {
                 cachedTaskInjection.delete(inspection.id);
                 activeTaskId = inspection.id;
@@ -10161,7 +10057,7 @@ export async function handleHookEvent(event) {
         }
         // Subagent tools: inject the task context; a launch is never stopped.
         if (isSubagentTool(toolNameRaw)) {
-            await guardSubagentPromptInjection(collectSubagentPromptTargets(toolInput), config.namespace, launchTaskOf(eventSessionId, touchSession.agentId), eventSessionId, touchSession.agentId);
+            await guardSubagentPromptInjection(collectSubagentPromptTargets(toolInput), config.namespace, null, eventSessionId, touchSession.agentId);
             // Codex rejects `continue` on PreToolUse replies; the allow decision
             // alone is the contract. `continue` stays on Stop replies below.
             return {
@@ -10957,7 +10853,7 @@ function createHermesShim() {
             asString(input?.sessionId) ??
             asString(input?.sessionID);
         const hostAgentId = asString(input?.agent_id) ?? asString(input?.agentId);
-        await guardSubagentPromptInjection(targets, config.namespace, launchTaskOf(hostSession, hostAgentId), hostSession, hostAgentId);
+        await guardSubagentPromptInjection(targets, config.namespace, null, hostSession, hostAgentId);
     }
     async function hermesInitialize(ctx) {
         resetHermesState();
@@ -11143,7 +11039,6 @@ function createHermesShim() {
                 activeTaskId = null;
             else if (taskId)
                 activeTaskId = taskId;
-            updateLaunchTask(hostSession, hostAgentId, (current) => launchTaskAfter(name, args, current));
         }
         if (HERMES_MUTATING_TOOLS.includes(name)) {
             const guard = await runMutatingToolGuard({
@@ -11217,7 +11112,6 @@ function createHermesShim() {
             session_id: hostSession,
             tool_use_id: event.tool_use_id
         });
-        updateLaunchTask(hostSession, hostAgentId, (current) => launchTaskAfter(name, toolInput, current));
         if (isSubagentTool(name)) {
             await injectSubagent({
                 tool: name,
