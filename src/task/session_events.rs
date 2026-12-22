@@ -3639,6 +3639,7 @@ mod tests {
             "ses-a",
             "ses-c",
             "clear",
+            "admin",
             now,
             &mut did,
         )
@@ -5799,7 +5800,9 @@ mod tests {
             inner: f.store.clone(),
             fail_writes: AtomicBool::new(false),
             fail_list: AtomicBool::new(false),
+            fail_pinned: AtomicBool::new(false),
             fail_write_id: std::sync::Mutex::new(Some("t-2".to_string())),
+            registry_reads_left: Default::default(),
         });
         let store: Arc<dyn VectorStore> = flaky.clone();
         let end = SessionEvent::from_json(&event("end", "ses-a", &f.root()));
