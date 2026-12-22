@@ -1308,22 +1308,34 @@ pub(super) async fn session_holds_claim(
     namespace: &str,
     session: &str,
 ) -> Result<bool, String> {
+    Ok(claim_holders(store, namespace).await?.contains(session))
+}
+
+/// The sessions [`session_holds_claim`] answers yes for, from one listing,
+/// so a refresh with several proofs reads the namespace's tasks once.
+pub(super) async fn claim_holders(
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+) -> Result<std::collections::HashSet<String>, String> {
     let now = chrono::Utc::now().timestamp();
     // An archived row is no claim a snapshot would show (`in_progress_task`
-    // reads it as finished), so it keeps no proof alive either.
-    // A claim its own session's end closed counts while it may still be
-    // revived (`claim::revive_due`): a resumed session revives it with a
-    // working call, and its proof must still be here then.
+    // reads it as finished), so it keeps no proof alive either. A claim its
+    // own session's end closed counts while it may still be revived
+    // (`claim::revive_due`): a resumed session revives it with a working
+    // call, and its proof must still be here then.
     Ok(in_progress_tasks(store, namespace, now)
         .await?
         .iter()
         .filter(|row| !crate::handlers::archive_memory::is_archived(&row.payload))
-        .any(|row| {
+        .filter_map(|row| {
             let task = row_task(row);
-            held_claim(&task, session).is_some()
-                || claim::read_claim(&task_value(&task))
-                    .is_some_and(|c| c.holder.session_id == session && claim::revive_due(&c, now))
-        }))
+            claim::read_claim(&task_value(&task)).and_then(|c| {
+                (task.status() == Status::InProgress
+                    && (c.ended.is_none() || claim::revive_due(&c, now)))
+                .then_some(c.holder.session_id)
+            })
+        })
+        .collect())
 }
 
 fn row_task(row: &SearchResult) -> Task {
@@ -1805,6 +1817,9 @@ async fn hand_over_session(
         claim::hand_over(&mut c, to, &at, note.clone());
         let mut noted = annotate(&task, &note_ctx(&task, new, note));
         claim::write_claim(task_obj_mut(&mut noted.payload), &c, None);
+        // The claim now runs under the start report's principal.
+        task_obj_mut(&mut noted.payload)
+            .insert(super::CLAIM_PRINCIPAL_KEY.to_string(), json!(principal));
         keep_legacy_lease(&task, &mut noted);
         let task = noted;
         if let Err(e) = save_task(store, namespace, &task.id, vector, task.payload.clone()).await {
@@ -4919,6 +4934,7 @@ mod tests {
             json!({ "updated_at": 0 }),
             json!({}),
             json!({ "updated_at": "not a time" }),
+            json!({ "updated_at": 4_102_444_800_000_i64 }),
         ] {
             let mut file = session_file(f.repo.path());
             file["sessions"]["ses-a"] = planted.clone();
@@ -5097,13 +5113,130 @@ mod tests {
         let wt = side_worktree(&f);
         let dir = f.repo.path().join(".NeuroStrata");
         std::fs::create_dir_all(&dir).unwrap();
-        let bytes = b"{ \"namespace\": \"LifecycleNs\", not json".to_vec();
-        std::fs::write(dir.join("active_session.json"), &bytes).unwrap();
-        claim_for_worktree(&f, "ses-a", &wt).await;
-        assert_eq!(
-            std::fs::read(dir.join("active_session.json")).unwrap(),
-            bytes
+        let variants: [(&str, &[u8]); 2] = [
+            ("ses-a", b"{ \"namespace\": \"LifecycleNs\", not json"),
+            (
+                "ses-b",
+                b"{\"namespace\":\"LifecycleNs\",\"sessions\":[{\"session_id\":\"x\"}]}",
+            ),
+        ];
+        for (session, bytes) in variants {
+            std::fs::write(dir.join("active_session.json"), bytes).unwrap();
+            claim_for_worktree(&f, session, &wt).await;
+            assert_eq!(
+                std::fs::read(dir.join("active_session.json")).unwrap(),
+                bytes
+            );
+        }
+    }
+
+    /// A session id is no credential: another principal that repeats a live
+    /// holder's claim with another folder as `cwd` gets no proof signed
+    /// there, and an anonymous end from there stays refused.
+    #[tokio::test]
+    async fn a_repeat_claim_by_another_principal_signs_no_new_folder() {
+        ensure_test_credential_tokens();
+        let f = fixture().await;
+        let wt = side_worktree(&f);
+        let other = f.repo.path().join("other-worktree");
+        git(
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "other",
+                &other.to_string_lossy(),
+            ],
+            f.repo.path(),
         );
+        let emb: Arc<dyn Embedder> = Arc::new(StubEmbedder);
+        let created = super::super::handle_task_create(
+            json!({ "namespace": NS, "title": "alice's work" }),
+            emb,
+            f.store.clone(),
+        )
+        .await;
+        let id = serde_json::from_str::<Value>(&created).expect("create reply")["id"]
+            .as_str()
+            .expect("id")
+            .to_string();
+        let claim = |cwd: String| json!({ "namespace": NS, "id": id, "session_id": "ses-a", "worktree": wt, "cwd": cwd });
+        let first = crate::server::with_authenticated_principal(
+            "alice",
+            super::super::handle_task_claim(claim(f.root()), f.store.clone()),
+        )
+        .await;
+        assert!(!first.starts_with("ERROR"), "{first}");
+        let repeat = crate::server::with_authenticated_principal(
+            "mallory",
+            super::super::handle_task_claim(
+                claim(other.to_string_lossy().into_owned()),
+                f.store.clone(),
+            ),
+        )
+        .await;
+        assert!(!repeat.starts_with("ERROR"), "{repeat}");
+        let signed = std::fs::read_to_string(active_session_path(&other))
+            .ok()
+            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+            .is_some_and(|v| v["sessions"]["ses-a"]["attestation"].is_string());
+        assert!(
+            !signed,
+            "another principal got ses-a signed into another folder"
+        );
+        let now = chrono::Utc::now().timestamp();
+        let folder = other.to_string_lossy().into_owned();
+        let reply = send(&f, "anonymous", event("end", "ses-a", &folder), now).await;
+        assert_eq!(
+            reply["skipped"],
+            json!("caller is not authorized for this session event"),
+            "{reply}"
+        );
+    }
+
+    /// A repeat claim that names only its `cwd` keeps the task in the
+    /// worktree the claim is recorded in; the cwd folder stays taskless.
+    #[tokio::test]
+    async fn a_repeat_claim_without_a_worktree_keeps_the_task_in_its_worktree() {
+        let f = fixture().await;
+        let wt = side_worktree(&f);
+        let id = claim_for_worktree(&f, "ses-a", &wt).await;
+        let reply = super::super::handle_task_claim(
+            json!({ "namespace": NS, "id": id, "session_id": "ses-a", "cwd": f.root() }),
+            f.store.clone(),
+        )
+        .await;
+        assert!(!reply.starts_with("ERROR"), "{reply}");
+        let here = session_file(f.repo.path());
+        let entry = &here["sessions"]["ses-a"];
+        assert!(
+            here.get("task_id").is_none()
+                && entry.get("task_id").is_none()
+                && entry["attestation"].is_string(),
+            "{here}"
+        );
+        assert_eq!(session_file(Path::new(&wt))["task_id"], json!(id));
+    }
+
+    /// An unreadable verify key is no evidence: a refresh keeps the proof as
+    /// it is, and once the key is back the session's compaction passes.
+    #[tokio::test]
+    async fn an_unreadable_verify_key_keeps_the_proof() {
+        let f = fixture().await;
+        let wt = side_worktree(&f);
+        claim_for_worktree(&f, "ses-a", &wt).await;
+        let before = session_file(f.repo.path())["sessions"]["ses-a"]["attestation"].clone();
+        assert!(before.is_string());
+        let root = std::path::PathBuf::from(f.root());
+        super::super::VERIFY_KEY_UNREADABLE.with(|c| c.set(true));
+        super::super::refresh_active_session_file(&f.store, &root, NS, &[], None, None).await;
+        super::super::VERIFY_KEY_UNREADABLE.with(|c| c.set(false));
+        let file = session_file(f.repo.path());
+        assert_eq!(file["sessions"]["ses-a"]["attestation"], before, "{file}");
+        let now = chrono::Utc::now().timestamp();
+        let reply = send(&f, "local-user", event("compact", "ses-a", &f.root()), now).await;
+        assert_eq!(reply["skipped"], Value::Null, "{reply}");
     }
 
     /// A repeat claim writes the proof again when it is gone.

@@ -3519,7 +3519,19 @@ fn session_attestation_key_from_disk(created: &str, on_disk: Option<String>) -> 
 /// The key a VERIFY uses. Read-only and fail-closed: a missing, empty, or
 /// unreadable `operator.token` yields `None` and never creates a replacement.
 fn session_attestation_key_verify() -> Option<[u8; 32]> {
+    #[cfg(test)]
+    if VERIFY_KEY_UNREADABLE.with(std::cell::Cell::get) {
+        return None;
+    }
     session_attestation_subkey(&crate::daemon::read_operator_token()?)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Makes the verify key unreadable on this thread, as an unreadable
+    /// `operator.token` would.
+    pub(super) static VERIFY_KEY_UNREADABLE: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
 }
 
 /// How long a daemon-minted attestation stays usable. It bounds replay of
@@ -3794,7 +3806,13 @@ fn persist_session_file_classified(
     // which may hold state a person or a plugin can still recover.
     if proof.is_some() {
         let unusable = match std::fs::read_to_string(&session_path) {
-            Ok(text) => !serde_json::from_str::<Value>(&text).is_ok_and(|v| v.is_object()),
+            // The `sessions` map too: a value of another shape would be
+            // replaced by an empty map.
+            Ok(text) => !serde_json::from_str::<Value>(&text).is_ok_and(|v| {
+                v.is_object()
+                    && v.get(SESSION_CLAIMS_KEY)
+                        .is_none_or(|m| m.is_object() || m.is_null())
+            }),
             Err(e) => e.kind() != std::io::ErrorKind::NotFound,
         };
         if unusable {
@@ -3827,12 +3845,17 @@ fn persist_session_file_classified(
         // shelters a genuinely stale one. An entry without a readable stamp
         // cannot be proven older than the scan, so it is sheltered too:
         // dropping it could erase a claim that just landed.
-        // Every write the daemon makes stamps the entry, so an entry that
-        // names no task and carries no readable stamp was not written by a
-        // claim during the scan: it is not sheltered.
-        let unstamped_taskless = session_updated_at(entry.get("updated_at")).is_none()
-            && session_entry_task_ids(&entry).is_empty();
-        if let Some(observed) = stale_observed_at.filter(|_| !unstamped_taskless) {
+        // An entry that names no task is sheltered only when the daemon
+        // signed it (a proof written during the scan): an unsigned one, with
+        // any stamp, was not written by the daemon and is dropped.
+        let unsigned_taskless = session_entry_task_ids(&entry).is_empty()
+            && entry_signed(
+                namespace,
+                session,
+                &session_attestation_canonical_root(project_root),
+                &entry,
+            ) == Some(false);
+        if let Some(observed) = stale_observed_at.filter(|_| !unsigned_taskless) {
             match session_updated_at(entry.get("updated_at")) {
                 Some(ts) if ts < observed => {}
                 _ => {
@@ -4020,10 +4043,14 @@ fn persist_session_file_classified(
             .and_then(Value::as_object)
             .cloned()
             .unwrap_or_default();
-        entry.insert(
-            "updated_at".to_string(),
-            json!(chrono::Utc::now().timestamp_millis()),
-        );
+        // An entry that names tasks keeps its stamp: the cleanup reads a
+        // newer one as a reclaim of those tasks and would skip a finished one.
+        if session_entry_task_ids(&Value::Object(entry.clone())).is_empty() {
+            entry.insert(
+                "updated_at".to_string(),
+                json!(chrono::Utc::now().timestamp_millis()),
+            );
+        }
         claims.insert(session.to_string(), Value::Object(entry));
     }
     put_session_claims(&mut active, claims);
@@ -5729,7 +5756,10 @@ async fn write_session_proof(
 ) -> bool {
     let registry_root = match registry_project_root(store, namespace).await {
         Ok(r) => r,
-        Err(_) => return false,
+        Err(e) => {
+            tracing::warn!(namespace = %namespace, path = %root.display(), error = %e, "no session proof written: the registry root is ambiguous or unreadable");
+            return false;
+        }
     };
     // The same folder proof a lifecycle report from `root` must pass: no
     // entry where the report would be refused anyway.
@@ -5742,6 +5772,7 @@ async fn write_session_proof(
     .is_some()
         || !session_root_authorized(root, namespace, registry_root.as_deref(), true)
     {
+        tracing::warn!(namespace = %namespace, path = %root.display(), "no session proof written: the folder does not belong to this namespace");
         return false;
     }
     // Rules that cannot be read are left as the file has them: the proof
@@ -5791,6 +5822,18 @@ fn session_proof_present(root: &std::path::Path, namespace: &str, session: &str)
         .and_then(|file| file.get(SESSION_CLAIMS_KEY)?.get(session).cloned())
         .and_then(|entry| entry.get("attestation")?.as_str().map(str::to_string))
         .is_some_and(|att| verify_session_attestation(namespace, session, &canonical_root, &att))
+}
+
+/// The task field that records the principal a claim was taken under.
+pub(super) const CLAIM_PRINCIPAL_KEY: &str = "claim_principal";
+
+/// The principal the task's current claim was taken under, when recorded.
+fn claim_principal(payload: &MemoryPayload) -> Option<&str> {
+    payload
+        .metadata
+        .get("task")?
+        .get(CLAIM_PRINCIPAL_KEY)?
+        .as_str()
 }
 
 /// The folder the claim came from (its `cwd`, which the stdio proxy stamps
@@ -6151,11 +6194,26 @@ async fn scan_session_claims_where(
 /// the session's proof without a task: a refresh never signs an entry whose
 /// shape alone a folder writer could have planted, and renews an expired one
 /// it wrote itself.
-fn entry_signed(namespace: &str, session: &str, canonical_root: &str, entry: &Value) -> bool {
-    entry
-        .get("attestation")
-        .and_then(Value::as_str)
-        .is_some_and(|att| session_attestation_authentic(namespace, session, canonical_root, att))
+///
+/// `None` when the entry carries an attestation that cannot be checked now
+/// (the verify key is unreadable): that is no evidence either way, so the
+/// entry is kept as it is, not renewed and not dropped.
+fn entry_signed(
+    namespace: &str,
+    session: &str,
+    canonical_root: &str,
+    entry: &Value,
+) -> Option<bool> {
+    let Some(att) = entry.get("attestation").and_then(Value::as_str) else {
+        return Some(false);
+    };
+    session_attestation_key_verify()?;
+    Some(session_attestation_authentic(
+        namespace,
+        session,
+        canonical_root,
+        att,
+    ))
 }
 
 /// Classify `(session, task, signed)` entries as stale or verified-live. An
@@ -6171,11 +6229,13 @@ fn entry_signed(namespace: &str, session: &str, canonical_root: &str, entry: &Va
 async fn classify_session_claims(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
-    entries: Vec<(String, String, bool)>,
+    entries: Vec<(String, String, Option<bool>)>,
 ) -> SessionClaimScan {
     let mut stale = Vec::new();
     let mut verified_live = std::collections::HashSet::new();
     let mut unverified = std::collections::HashSet::new();
+    // Read once per scan, and only when an entry needs it.
+    let mut holders: Option<Result<std::collections::HashSet<String>, String>> = None;
     for (session, task_id, signed) in entries {
         #[cfg(test)]
         run_stale_read_hook("scan");
@@ -6192,8 +6252,18 @@ async fn classify_session_claims(
             Ok(true) => {
                 verified_live.insert(session);
             }
-            Ok(false) if signed => {
-                match session_events::session_holds_claim(store, namespace, &session).await {
+            Ok(false) if signed.is_none() => {
+                unverified.insert(session);
+            }
+            Ok(false) if signed == Some(true) => {
+                if holders.is_none() {
+                    holders = Some(session_events::claim_holders(store, namespace).await);
+                }
+                match holders
+                    .as_ref()
+                    .map(|h| h.as_ref().map(|set| set.contains(&session)))
+                    .unwrap_or(Ok(false))
+                {
                     Ok(true) => {
                         verified_live.insert(session.clone());
                         if !task_id.is_empty() {
@@ -6407,7 +6477,9 @@ pub(crate) async fn clear_finished_task_from_session_file(
                 .filter_map(|(session, entry)| {
                     let ids = session_entry_task_ids(entry);
                     ids.iter().any(|id| id == read_task.as_str()).then(|| {
-                        let signed = entry_signed(&read_namespace, session, &read_root, entry);
+                        // An entry that cannot be checked now is kept.
+                        let signed = entry_signed(&read_namespace, session, &read_root, entry)
+                            .unwrap_or(true);
                         (session.clone(), ids, signed)
                     })
                 })
@@ -9953,20 +10025,43 @@ pub async fn task_claim_with_delivery(
                     );
                 }
             };
-            let session_root = if let Some(ref exp) = explicit_root {
-                scope
+            // A repeat that names no worktree or project root keeps the claim
+            // where it is recorded: its `cwd` (the proxy's folder) is where
+            // the session runs, not where the task belongs.
+            let names_root = ["worktree", "project_root"]
+                .iter()
+                .any(|key| arg_str(&args, key).is_some_and(|v| !v.trim().is_empty()));
+            let retained = task
+                .claim_fields()
+                .worktree
+                .filter(|w| !w.trim().is_empty())
+                .map(std::path::PathBuf::from);
+            let session_root = match (&explicit_root, retained) {
+                (Some(_), Some(retained)) if !names_root => Some(retained),
+                (Some(exp), _) => scope
                     .worktree
                     .as_deref()
                     .map(std::path::PathBuf::from)
-                    .or_else(|| Some(resolve_session_root_dir(exp)))
-            } else {
-                registry_root.clone()
+                    .or_else(|| Some(resolve_session_root_dir(exp))),
+                (None, _) => registry_root.clone(),
             };
             // A repeat claim signs the session's proof in its own folder
-            // again, as it re-signs the worktree's entry below.
+            // again, as it re-signs the worktree's entry below. A session id
+            // is no credential: only the principal the claim was taken under
+            // (or an admin/owner) may have a new folder signed for it.
+            let principal = crate::server::current_authenticated_principal();
+            let may_sign = is_admin_or_owner(&principal)
+                || claim_principal(&task.payload) == Some(principal.as_str());
             if let Some(caller_root) = claim_caller_root(&args, session_root.as_deref()) {
-                write_session_proof(&store, &caller_root, &namespace, &[id.as_str()], &session)
-                    .await;
+                if may_sign {
+                    write_session_proof(&store, &caller_root, &namespace, &[id.as_str()], &session)
+                        .await;
+                } else {
+                    tracing::warn!(
+                        task_id = %id,
+                        "repeat claim by another principal than the claim's: no session proof written"
+                    );
+                }
             }
             if let Some(root) = session_root {
                 if session_root_denied(
@@ -10049,6 +10144,12 @@ pub async fn task_claim_with_delivery(
         obj.insert(
             "subagent_prompt_injection".to_string(),
             json!(subagent_prompt),
+        );
+        // The principal the claim is taken under: a later repeat of the
+        // claim may sign a new folder for its session only as this principal.
+        obj.insert(
+            CLAIM_PRINCIPAL_KEY.to_string(),
+            json!(crate::server::current_authenticated_principal()),
         );
     }
     if let Err(e) = save_task(
@@ -35418,9 +35519,9 @@ exit 0
                 (
                     "ses-unreadable".to_string(),
                     "t-unreadable".to_string(),
-                    false,
+                    Some(false),
                 ),
-                ("ses-empty".to_string(), String::new(), false),
+                ("ses-empty".to_string(), String::new(), Some(false)),
             ],
         )
         .await;
