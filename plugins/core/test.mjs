@@ -3084,6 +3084,81 @@ describe("a subagent launch gets only the launching session's own task", () => {
     assert.ok(prompt.includes('### Block of task-sub'), prompt)
   })
 
+  it("execute.before carries a wrapping event's ids on every call", async () => {
+    const { server, url, counters } = await createMockDaemonServer({
+      returnTask: listing([])
+    })
+    try {
+      let beforeExec = null
+      await initialize({
+        config: {
+          namespace: 'ns',
+          endpoint: url,
+          bearerToken: 'tok',
+          requestTimeoutMs: 2000,
+          strictMode: true
+        },
+        session: { get: async ({ sessionID }) => ({ id: sessionID }) },
+        hooks: {
+          beforeToolExec: async (fn) => {
+            beforeExec = fn
+          }
+        }
+      })
+      const claim = { id: 't-1' }
+      await beforeExec({
+        tool: 'neurostrata_task_claim',
+        input: claim,
+        sessionId: 'mine',
+        agent_id: 'a-1'
+      })
+      assert.equal(claim.session_id, 'mine')
+      assert.equal(claim.agent_id, 'a-1')
+      // An event that is the arguments: its agent_id is the agent's own.
+      const flat = {
+        tool: 'neurostrata_task_claim',
+        id: 't-1',
+        session_id: 'mine',
+        agent_id: 'forged'
+      }
+      await beforeExec(flat)
+      assert.ok(!('agent_id' in flat), JSON.stringify(flat))
+      await beforeExec({
+        tool: 'write',
+        input: { filePath: 'src/a.rs', content: 'x' },
+        session_id: 'mine',
+        agent_id: 'a-1'
+      }).catch(() => {})
+      assert.equal(counters.contextPlanArgs.at(-1)?.agent_id, 'a-1')
+      assert.equal(counters.guardArgs.at(-1)?.agent_id, 'a-1')
+    } finally {
+      server.closeAllConnections?.()
+      server.close()
+      resetModuleState()
+    }
+  })
+
+  it('a camelCase sessionId on execute.before finds the session task', async () => {
+    const { prompt } = await launch(listing([row('task-mine', 'mine')]), {
+      event: { sessionId: 'mine' },
+      viaOpenCode: true,
+      session: { get: async ({ sessionID }) => ({ id: sessionID }) }
+    })
+    assert.ok(prompt.includes('### Block of task-mine'), prompt)
+  })
+
+  it("a row whose agent_id is not a name is nobody's task here", async () => {
+    for (const agent_id of [42, { id: 'a-1' }, ' ']) {
+      const { prompt } = await launch(
+        listing([{ ...row('task-x', 'mine'), agent_id }])
+      )
+      assert.ok(
+        !prompt.includes('### Block of task-x'),
+        JSON.stringify(agent_id)
+      )
+    }
+  })
+
   it('a listing row without a task id is a failed lookup', async () => {
     const { prompt } = await launch(() => JSON.stringify({ tasks: [null] }))
     assert.match(prompt, LOST)

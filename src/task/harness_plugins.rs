@@ -177,8 +177,13 @@ let failedToolName;
 // failed hook never refuses a launch.
 function isLaunch(name) {
   if (typeof name !== "string" || !name) return false;
-  if (typeof mod.launchToolName === "function") return mod.launchToolName(name, ["openclaw"]) !== null;
-  return BARE_LAUNCH_TOOLS.includes(name.replace(/^(functions\.|openclaw_)/, ""));
+  // `openclaw_X` is OpenClaw's own spelling, a launch only there.
+  const prefixes = HARNESS === "openclaw" ? ["openclaw"] : [];
+  if (typeof mod.launchToolName === "function") return mod.launchToolName(name, prefixes) !== null;
+  const bare = name.replace(/^functions\./, "");
+  return BARE_LAUNCH_TOOLS.includes(
+    HARNESS === "openclaw" ? bare.replace(/^openclaw_/, "") : bare
+  );
 }
 
 async function main() {
@@ -6618,7 +6623,13 @@ export default {};
     ) -> Option<(Value, i32)> {
         use std::io::Write as _;
         let tmp = tempfile::tempdir().expect("tempdir");
-        let dir = tmp.path().join("github-cli");
+        // AS_OPENCLAW installs the runner as OpenClaw's.
+        let harness = if flags.contains(&"AS_OPENCLAW") {
+            "openclaw"
+        } else {
+            "github-cli"
+        };
+        let dir = tmp.path().join(harness);
         std::fs::create_dir_all(dir.join("dist")).unwrap();
         std::fs::write(dir.join("cli-hook.mjs"), CLI_HOOK_RUNNER_MJS).unwrap();
         std::fs::write(dir.join("package.json"), r#"{"type": "module"}"#).unwrap();
@@ -6899,7 +6910,7 @@ export default {};
             for (tool, decision) in [
                 (Some("LAUNCH"), "allow"),
                 (Some("PREFIXED_LAUNCH"), "allow"),
-                (Some("OPENCLAW_LAUNCH"), "allow"),
+                (Some("OPENCLAW_LAUNCH"), "deny"),
                 (Some("MCP_LAUNCH"), "deny"),
                 (None, "deny"),
             ] {
@@ -6915,6 +6926,20 @@ export default {};
                     "{flags:?} {reply}"
                 );
             }
+        }
+        // `openclaw_Task` is a launch only for OpenClaw's own runner.
+        for bundle in ["NO_BUNDLE", "BROKEN_BUNDLE", "THROW"] {
+            let flags = [bundle, "AS_OPENCLAW", "OPENCLAW_LAUNCH"];
+            let Some((reply, status)) = run_installed_runner(Some("PreToolUse"), None, &flags)
+            else {
+                return;
+            };
+            assert_eq!(status, 0, "{flags:?}");
+            assert_eq!(
+                reply["hookSpecificOutput"]["permissionDecision"],
+                json!("allow"),
+                "{flags:?} {reply}"
+            );
         }
         // A subagent launch is never refused, even when the hook fails.
         let allows: [DenyCase<'_>; 4] = [

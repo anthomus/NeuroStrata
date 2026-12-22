@@ -31,6 +31,11 @@ export const REQUIRED_TOOLS = [
     'neurostrata_guard_validate',
     'neurostrata_task_create'
 ];
+const SUBAGENT_LOOKUP_TIMEOUT_MS = 15000;
+/** The launch lookup's time limit: a caller's config may predate the field. */
+function subagentLookupTimeoutMs() {
+    return config.subagentLookupTimeoutMs ?? SUBAGENT_LOOKUP_TIMEOUT_MS;
+}
 const DEFAULT_CONFIG = {
     namespace: 'NeuroStrata',
     endpoint: DEFAULT_ENDPOINT,
@@ -39,7 +44,7 @@ const DEFAULT_CONFIG = {
     strictMode: true,
     requestTimeoutMs: 5000,
     // One task's prompt block can take 10 s on a busy daemon.
-    subagentLookupTimeoutMs: 15000,
+    subagentLookupTimeoutMs: SUBAGENT_LOOKUP_TIMEOUT_MS,
     intentDetection: { enabled: true, injectReminder: true }
 };
 function asRecord(value) {
@@ -109,8 +114,7 @@ export function resolveConfig(pluginConfig = {}, cwd = process.cwd()) {
         tokenFile: asString(input.tokenFile) ?? null,
         strictMode: asBoolean(input.strictMode) ?? DEFAULT_CONFIG.strictMode,
         requestTimeoutMs: asNumber(input.requestTimeoutMs) ?? DEFAULT_CONFIG.requestTimeoutMs,
-        subagentLookupTimeoutMs: asNumber(input.subagentLookupTimeoutMs) ??
-            DEFAULT_CONFIG.subagentLookupTimeoutMs,
+        subagentLookupTimeoutMs: asNumber(input.subagentLookupTimeoutMs) ?? SUBAGENT_LOOKUP_TIMEOUT_MS,
         intentDetection: {
             enabled: asBoolean(intent.enabled) ?? DEFAULT_CONFIG.intentDetection.enabled,
             injectReminder: asBoolean(intent.injectReminder) ??
@@ -8228,7 +8232,7 @@ withPromptInjection) {
  * paths named in the prompt. Shared by the fail-soft enrichment and the
  * launch paths so both carry the same context.
  */
-async function collectSubagentExtraContext(prompt, namespace, injection, deadline = Date.now() + config.subagentLookupTimeoutMs) {
+async function collectSubagentExtraContext(prompt, namespace, injection, deadline = Date.now() + subagentLookupTimeoutMs()) {
     const extraLines = [];
     if (injection)
         extraLines.push(injection);
@@ -8315,7 +8319,7 @@ function launchLookup(taskId, injection, failed) {
  * runs a search per block. `deadline` (epoch ms) bounds both calls. `failed`:
  * the task, or its block, could not be loaded.
  */
-export async function resolveSubagentPromptInjection(namespace, knownTaskId, sessionId, agentId, deadline = Date.now() + config.subagentLookupTimeoutMs) {
+export async function resolveSubagentPromptInjection(namespace, knownTaskId, sessionId, agentId, deadline = Date.now() + subagentLookupTimeoutMs()) {
     const listing = { namespace, status: 'in_progress' };
     const caller = sessionId ? callerSession(sessionId, agentId) : null;
     const session = caller?.sessionId ?? null;
@@ -8334,6 +8338,10 @@ export async function resolveSubagentPromptInjection(namespace, knownTaskId, ses
     /** 0 for a task this caller does not hold in progress. */
     const ownRank = (rec) => {
         const holder = asString(rec.agent_id);
+        // An agent_id that is neither absent nor a name is no proof of whose
+        // claim it is: the row is not this caller's.
+        if (rec.agent_id != null && !holder?.trim())
+            return 0;
         // An OpenCode child's claim made before its parent was known carries the
         // child's own session id: it is the child's own, as a subagent claim is.
         const childOwn = !!sessionId &&
@@ -8437,7 +8445,7 @@ options = {}
         return { ok: true };
     for (const target of pending)
         handledTargets.add(target);
-    const deadline = options.deadline ?? Date.now() + config.subagentLookupTimeoutMs;
+    const deadline = options.deadline ?? Date.now() + subagentLookupTimeoutMs();
     const launch = options.unknownParent
         ? launchLookup(null, null, true)
         : await resolveSubagentPromptInjection(namespace, taskId, sessionId, agentId, deadline);
@@ -9720,7 +9728,9 @@ const executeBeforeHandler = async (input) => {
     const args = firstRecord(input?.input, input?.args, input);
     const altArgs = asRecord(input?.args);
     addSessionWorktree(toolName, args, effectiveProjectRoot(config));
-    const hostSessionId = asString(input?.sessionID) ?? asString(input?.session_id);
+    const hostSessionId = asString(input?.sessionID) ??
+        asString(input?.session_id) ??
+        asString(input?.sessionId);
     // A host that names its subagent: the claim and the launch are that
     // agent's. OpenCode names none; its child session id stands in for it.
     // Read only from an event that wraps the arguments: in an event that is
@@ -9786,7 +9796,7 @@ const executeBeforeHandler = async (input) => {
     // Enhancement 2 & 3: subagent tool prompt enrichment.
     if (launchToolName(toolName) !== null) {
         // A child session the event stream missed must not pass for a root.
-        const deadline = Date.now() + config.subagentLookupTimeoutMs;
+        const deadline = Date.now() + subagentLookupTimeoutMs();
         const root = effectiveProjectRoot(config);
         if (hostSessionId && hostSessionGet() !== null) {
             ensureSessionParentsLoaded(root);
@@ -9823,11 +9833,15 @@ const executeBeforeHandler = async (input) => {
         if (sessionId &&
             sessionParentLookupNeeded(sessionId, effectiveProjectRoot(config)))
             await resolveSessionParent(sessionId, effectiveProjectRoot(config));
-        const agentId = sessionId ? callerSession(sessionId).agentId : undefined;
+        // A host's own agent counts only with the host's own session.
+        const recallAgent = hostSessionId ? hostAgentId : undefined;
+        const agentId = sessionId
+            ? callerSession(sessionId, recallAgent).agentId
+            : undefined;
         // The daemon scopes a subagent's context by (top-level session, agent): a
         // parent lifecycle reset must clear its child's ledger.
         const prefetchSessionId = sessionId
-            ? callerSession(sessionId).sessionId
+            ? callerSession(sessionId, recallAgent).sessionId
             : sessionId;
         recallPairSession = prefetchSessionId ?? undefined;
         recalls = await prefetchMemoriesForFiles(config.namespace, files, {
@@ -9895,7 +9909,9 @@ const executeBeforeHandler = async (input) => {
         if (guardSessionId &&
             sessionParentLookupNeeded(guardSessionId, projectRoot))
             await resolveSessionParent(guardSessionId, projectRoot);
-        const caller = guardSessionId ? callerSession(guardSessionId) : undefined;
+        const caller = guardSessionId
+            ? callerSession(guardSessionId, hostSessionId ? hostAgentId : undefined)
+            : undefined;
         const session_id = caller?.sessionId;
         const active_task_id = asString(args.active_task_id) ?? activeTaskId;
         const targetFilePath = extractFilePaths(args, altArgs, input?.input)[0];

@@ -26,7 +26,7 @@ export interface PluginConfig {
     strictMode: boolean;
     requestTimeoutMs: number;
     /** Total time a subagent launch may wait for its task lookup. */
-    subagentLookupTimeoutMs: number;
+    subagentLookupTimeoutMs?: number;
     intentDetection: {
         enabled: boolean;
         injectReminder: boolean;

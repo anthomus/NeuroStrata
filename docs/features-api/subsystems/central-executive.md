@@ -1,6 +1,6 @@
 # Central Executive — Goal Lifecycle, State Machine & The 3 Soft Locks
 
-> **Why you care:** Work is not closed until the agent learns from it — experience is forced into long-term memory before a goal can transition to `done`. The Central Executive enforces that single non-negotiable rule through a four-state machine guarded by three soft locks, plus an auto-retrieved context block injected into every spawned subagent.
+> **Why you care:** Work is not closed until the agent learns from it — experience is forced into long-term memory before a goal can transition to `done`. The Central Executive enforces that single non-negotiable rule through a four-state machine guarded by three soft locks, plus an auto-retrieved context block given to the subagents of the session that holds the task.
 
 ## 4-State Task Machine
 
