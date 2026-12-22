@@ -8,7 +8,7 @@ The Codex plugin provides the same capabilities as the OpenCode plugin but adapt
 
 - Enforce Zero-Action Start guards before `apply_patch`/`write_file`/`write`/`edit`/`shell`/`local_shell`/`exec_command`/`bash` operations
 - Prefetch governing memories when files are touched (file-touch recall)
-- Auto-inject subagent context prompts for `subagent`/`Task`/`spawn_agent` operations
+- Give each subagent its session's task context when it starts (`SubagentStart` hook)
 - Detect task intents and nudge task creation
 
 ## Installation
@@ -89,7 +89,7 @@ When `read_file`/`read`/`write_file`/`write`/`edit`/`apply_patch` touches a file
 
 ## Subagent Prompt Auto-Injection
 
-When `subagent`/`Task`/`spawn_agent` operations are performed, the plugin auto-injects the NeuroStrata subagent context header, including:
+When a subagent starts, the `SubagentStart` hook gives it the NeuroStrata subagent context header as context (Codex encrypts the launch brief, so the brief itself is never changed). The header includes:
 
 - Namespace and active task ID
 - Mandatory Graph-First Lookup Rule (before blind `grep`/`glob` or editing files, query `neurostrata_memories_for_file`, `neurostrata_related`, `neurostrata_search_memory` (`include_related: true`), or `neurostrata_sparql_query` to inspect governing rules and AST call/import edges)

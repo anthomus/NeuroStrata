@@ -923,9 +923,10 @@ export declare function persistInjectionMarks(scope: WorkingSetScope, golden: st
 export declare function isReadOnlyInspectionTool(name: string): boolean;
 export declare function isSubagentTool(name: string): boolean;
 /**
- * The launch tool a namespaced spelling names, or null: `mcp__<server>__X`,
- * `functions.X` or `<prefix>_X`, where X must be a launch name whole. Only
- * the namespace is stripped, so `mcp__jira__create_task` is no launch.
+ * The launch tool a host's own spelling names, or null: `functions.X` or
+ * `<prefix>_X` (the host's own prefix), where X must be a launch name whole.
+ * An MCP tool (`mcp__<server>__X`) is never a launch: another server's
+ * `task` tool would otherwise be sent the session's task context.
  */
 export declare function launchToolName(name: string, prefixes?: readonly string[]): string | null;
 /**

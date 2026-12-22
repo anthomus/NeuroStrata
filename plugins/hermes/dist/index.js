@@ -6554,19 +6554,16 @@ export function isSubagentTool(name) {
     return SUBAGENT_TOOLS.has(name);
 }
 /**
- * The launch tool a namespaced spelling names, or null: `mcp__<server>__X`,
- * `functions.X` or `<prefix>_X`, where X must be a launch name whole. Only
- * the namespace is stripped, so `mcp__jira__create_task` is no launch.
+ * The launch tool a host's own spelling names, or null: `functions.X` or
+ * `<prefix>_X` (the host's own prefix), where X must be a launch name whole.
+ * An MCP tool (`mcp__<server>__X`) is never a launch: another server's
+ * `task` tool would otherwise be sent the session's task context.
  */
 export function launchToolName(name, prefixes = []) {
     if (isSubagentTool(name))
         return name;
     let rest = null;
-    if (name.startsWith('mcp__')) {
-        const parts = name.split('__');
-        rest = parts.length === 3 ? parts[2] : null;
-    }
-    else if (name.startsWith('functions.')) {
+    if (name.startsWith('functions.')) {
         rest = name.slice('functions.'.length);
     }
     else {
@@ -10090,6 +10087,25 @@ export async function handleHookEvent(event) {
     if (eventSessionId &&
         sessionParentLookupNeeded(eventSessionId, effectiveProjectRoot(config)))
         await resolveSessionParent(eventSessionId, effectiveProjectRoot(config));
+    // A subagent's start (Codex, Copilot): the header a launch prompt gets goes
+    // in as the subagent's context instead. Codex encrypts the launch brief,
+    // so the brief itself cannot carry it.
+    if (hookEventName === 'SubagentStart') {
+        const target = {
+            prompt: '',
+            agent: asString(event.agent_type) ?? asString(event.agentName)
+        };
+        await guardSubagentPromptInjection([target], config.namespace, null, eventSessionId);
+        const header = asString(target.prompt);
+        return header
+            ? {
+                hookSpecificOutput: {
+                    hookEventName: 'SubagentStart',
+                    additionalContext: header
+                }
+            }
+            : {};
+    }
     if (hookEventName === 'PreToolUse') {
         // The agent's own NeuroStrata call goes straight to the daemon, so a
         // pending lifecycle report (a handover first of all) is sent before it.
@@ -10919,7 +10935,7 @@ function createHermesShim() {
     }
     async function injectSubagent(input) {
         const name = toolName(input);
-        if (!isSubagentTool(name))
+        if (launchToolName(name) === null)
             return;
         const targets = [];
         for (const key of ['input', 'args']) {
@@ -11195,7 +11211,7 @@ function createHermesShim() {
             session_id: hostSession,
             tool_use_id: event.tool_use_id
         });
-        if (isSubagentTool(name)) {
+        if (launchToolName(name) !== null) {
             await injectSubagent({
                 tool: name,
                 input: toolInput,
@@ -11234,7 +11250,7 @@ function createHermesShim() {
             hookSpecificOutput: {
                 hookEventName: 'PreToolUse',
                 permissionDecision: 'allow',
-                ...(scoped || stamped || isSubagentTool(name)
+                ...(scoped || stamped || launchToolName(name) !== null
                     ? { updatedInput: toolInput }
                     : {})
             }
