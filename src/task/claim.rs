@@ -2602,44 +2602,26 @@ mod tests {
         (
             "src/task/mod.rs",
             "c.holder.agent_id",
-            4,
-            "the task list names the holding subagent; claim_into and two update paths find a claim the caller's own subagent holds",
+            5,
+            "the task list names the holding subagent; claim_into and two update paths find a claim the caller's own subagent holds; repeat-claim tracking compares the existing holder's agent with the caller's",
         ),
         (
             "src/task/mod.rs",
             "holder.agent_id",
-            2,
-            "claim_into takes back only for a caller with no agent, and an ended subagent claim is archived for any other agent",
+            4,
+            "claim_into takes back only for a caller with no agent, and an ended subagent claim is archived for any other agent; repeat-claim tracking compares the caller's agent on the idempotent and open-task claim paths",
         ),
         (
             "src/task/mod.rs",
             "held.holder.agent_id",
-            2,
-            "a subagent's ended claim taken by its session or a sibling is archived",
+            3,
+            "a subagent's ended claim taken by its session or a sibling is archived; repeat-claim tracking ignores a subagent's call on the session's claim",
         ),
         (
             "src/task/mod.rs",
             "agent_id:",
             1,
             "a resolver Caller with no agent: the row is attributed by session alone",
-        ),
-        (
-            "src/task/mod.rs",
-            "c.holder.agent_id",
-            1,
-            "repeat-claim tracking compares the existing holder's agent with the caller's",
-        ),
-        (
-            "src/task/mod.rs",
-            "held.holder.agent_id",
-            1,
-            "repeat-claim tracking ignores a subagent's call on the session's claim",
-        ),
-        (
-            "src/task/mod.rs",
-            "holder.agent_id",
-            2,
-            "repeat-claim tracking compares the caller's agent on the idempotent and open-task claim paths",
         ),
         // Handover carries the fragment to the new session's holder.
         (
