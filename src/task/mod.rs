@@ -3717,10 +3717,15 @@ fn persist_session_file_dropping_stale(
         active_task,
         &scan,
         stale_observed_at,
+        None,
         homes,
     );
 }
 
+/// `proof` is a session the caller verified as a live holder of a claim in
+/// another worktree: it gets an entry here that names no task, so a report
+/// from this folder can prove the session (see [`write_session_proof`]).
+#[allow(clippy::too_many_arguments)]
 fn persist_session_file_classified(
     project_root: &std::path::Path,
     namespace: &str,
@@ -3728,6 +3733,7 @@ fn persist_session_file_classified(
     active_task: Option<(&str, &MemoryPayload)>,
     scan: &SessionClaimScan,
     stale_observed_at: Option<i64>,
+    proof: Option<&str>,
     homes: &[std::path::PathBuf],
 ) {
     if let Some(reason) = session_root_denied(project_root, namespace, None, homes) {
@@ -3951,6 +3957,21 @@ fn persist_session_file_classified(
             next.insert("task_ids".to_string(), json!(task_ids));
             claims.insert(holder.to_string(), Value::Object(next));
         }
+    }
+    // The proof entry adds no task: an entry the session already has keeps
+    // its tasks, and a new one names none, so the folder shows only its own
+    // work. Its stamp shelters it from a cleanup that scanned before it.
+    if let Some(session) = proof {
+        let mut entry = claims
+            .get(session)
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        entry.insert(
+            "updated_at".to_string(),
+            json!(chrono::Utc::now().timestamp_millis()),
+        );
+        claims.insert(session.to_string(), Value::Object(entry));
     }
     put_session_claims(&mut active, claims);
 
@@ -5575,6 +5596,7 @@ async fn persist_active_session_file_async(
     active_task: Option<(String, MemoryPayload)>,
     scan: SessionClaimScan,
     stale_observed_at: Option<i64>,
+    proof: Option<String>,
 ) {
     let root = project_root.to_path_buf();
     let namespace = namespace.to_string();
@@ -5589,6 +5611,7 @@ async fn persist_active_session_file_async(
                 .map(|(id, payload)| (id.as_str(), payload)),
             &scan,
             stale_observed_at,
+            proof.as_deref(),
             &session_home_dirs(),
         );
     })
@@ -5617,6 +5640,90 @@ pub(crate) async fn refresh_active_session_file(
     golden_rules: &[SearchResult],
     claimed: Option<(&str, &MemoryPayload)>,
     candidate: Option<&str>,
+) {
+    refresh_session_file_with_proof(
+        store,
+        project_root,
+        namespace,
+        golden_rules,
+        claimed,
+        candidate,
+        None,
+    )
+    .await;
+}
+
+/// A claim for another worktree writes its signed session entry only into
+/// that worktree's session file, so a lifecycle report from the folder the
+/// session runs in had no proof of the session and the end/compact identity
+/// gate (#746 D-P2-4) refused it. This refreshes the session file of that
+/// folder (`root`) with an entry for `session` that names no task, signed
+/// with the same attestation as every other entry. The entry gives no
+/// authority by itself: the gate still requires the claim to be held, and a
+/// refresh drops the entry once the session holds no claim.
+async fn write_session_proof(
+    store: &Arc<dyn VectorStore>,
+    root: &std::path::Path,
+    namespace: &str,
+    task_id: &str,
+    session: &str,
+) {
+    let registry_root = match registry_project_root(store, namespace).await {
+        Ok(r) => r,
+        Err(_) => return,
+    };
+    // The same folder proof a lifecycle report from `root` must pass: no
+    // entry where the report would be refused anyway.
+    if session_root_denied(
+        root,
+        namespace,
+        registry_root.as_deref(),
+        &session_home_dirs(),
+    )
+    .is_some()
+        || !session_root_authorized(root, namespace, registry_root.as_deref(), true)
+    {
+        return;
+    }
+    let golden = collect_golden_rules(store, namespace, None).await;
+    refresh_session_file_with_proof(
+        store,
+        root,
+        namespace,
+        &golden,
+        None,
+        None,
+        Some((task_id, session)),
+    )
+    .await;
+}
+
+/// The folder the claim came from (its `cwd`, which the stdio proxy stamps
+/// with the harness's folder) when the claim names another root for its
+/// session file; `None` when they are the same folder or no `cwd` is given.
+fn claim_caller_root(
+    args: &Value,
+    session_root: Option<&std::path::Path>,
+) -> Option<std::path::PathBuf> {
+    let cwd = arg_str(args, "cwd")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let caller = resolve_session_root_dir(std::path::Path::new(cwd));
+    let differs = session_root.is_none_or(|root| {
+        !crate::paths::same_location(&root.to_string_lossy(), &caller.to_string_lossy())
+    });
+    differs.then_some(caller)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn refresh_session_file_with_proof(
+    store: &Arc<dyn VectorStore>,
+    project_root: &std::path::Path,
+    namespace: &str,
+    golden_rules: &[SearchResult],
+    claimed: Option<(&str, &MemoryPayload)>,
+    candidate: Option<&str>,
+    proof: Option<(&str, &str)>,
 ) {
     // Read the registry root before taking the file lock: a slow store must
     // not extend the lock's hold, and the root is needed for the cross-checkout
@@ -5698,11 +5805,24 @@ pub(crate) async fn refresh_active_session_file(
                 Some((claimed_id.to_string(), payload)),
                 scan.clone(),
                 stale_observed_at,
+                None,
             )
             .await;
         }
         return;
     }
+    // A proof is written only while the session still holds the claim it
+    // stands for, read under the lock as the claimed path above does.
+    let proof = match proof {
+        Some((task_id, session)) => match in_progress_task(store, namespace, task_id).await {
+            Ok(Some(task)) if file_names_current_claim(Some(session), &task) => {
+                scan.verified_live.insert(session.to_string());
+                Some(session.to_string())
+            }
+            _ => return,
+        },
+        None => None,
+    };
     enum SnapshotOwnership {
         /// The task the file already names, with the session id it names.
         File(Option<String>),
@@ -5789,6 +5909,7 @@ pub(crate) async fn refresh_active_session_file(
         fresh,
         scan,
         stale_observed_at,
+        proof,
     )
     .await;
 }
@@ -5906,7 +6027,13 @@ async fn classify_session_claims(
         #[cfg(test)]
         run_stale_read_hook("scan");
         let held = if task_id.is_empty() {
-            Ok(false)
+            // An entry that names no task is the session's proof in this
+            // folder for a claim it holds in another worktree: it stays
+            // (and is signed again) while that claim is held, and goes as
+            // stale once the session holds nothing.
+            session_events::session_holds_claim(store, namespace, &session)
+                .await
+                .map_err(|_| ())
         } else {
             in_progress_task(store, namespace, &task_id)
                 .await
@@ -6069,7 +6196,7 @@ pub(crate) async fn clear_finished_task_from_session_file(
         session_path: std::path::PathBuf,
         ns_dir: std::path::PathBuf,
         clear_top: Option<Option<String>>,
-        drop_plans: Vec<(String, Vec<String>)>,
+        drop_plans: Vec<(String, Vec<String>, bool)>,
         observed_at: i64,
     }
     let mut plans: Vec<CleanupPlan> = Vec::new();
@@ -6171,16 +6298,14 @@ pub(crate) async fn clear_finished_task_from_session_file(
         // again. When the finished task is removed, a sibling is promoted only
         // if it is still in progress: a finished task must never be
         // resurrected as the session's active claim (#517).
-        let mut drop_plans: Vec<(String, Vec<String>)> = Vec::new();
+        // The flag keeps an entry left with no task as the session's proof in
+        // this folder while it still holds a claim in another worktree.
+        let mut drop_plans: Vec<(String, Vec<String>, bool)> = Vec::new();
         for (session, held_ids) in named_sessions {
             if still_held(Some(session.as_str())) {
                 continue;
             }
             let remaining: Vec<String> = held_ids.into_iter().filter(|id| id != task_id).collect();
-            if remaining.is_empty() {
-                drop_plans.push((session, Vec::new()));
-                continue;
-            }
             let mut kept = Vec::with_capacity(remaining.len());
             for sibling in remaining {
                 #[cfg(test)]
@@ -6195,7 +6320,11 @@ pub(crate) async fn clear_finished_task_from_session_file(
                     Ok(None) => {}
                 }
             }
-            drop_plans.push((session, kept));
+            let proof = kept.is_empty()
+                && session_events::session_holds_claim(store, namespace, &session)
+                    .await
+                    .unwrap_or(false);
+            drop_plans.push((session, kept, proof));
         }
         plans.push(CleanupPlan {
             session_path,
@@ -6282,7 +6411,7 @@ pub(crate) async fn clear_finished_task_from_session_file(
                 }
             }
             let mut claims = take_session_claims(&mut active);
-            for (session, kept) in drop_plans {
+            for (session, kept, proof) in drop_plans {
                 let Some(entry) = claims.get(session.as_str()).cloned() else {
                     continue;
                 };
@@ -6300,7 +6429,15 @@ pub(crate) async fn clear_finished_task_from_session_file(
                 // `kept` was validated in the async phase: only the finished
                 // task is removed, and a sibling is promoted only if it is
                 // still in progress.
-                if kept.is_empty() {
+                if kept.is_empty() && proof {
+                    // Still the session's proof for its claim elsewhere: the
+                    // tasks go, the entry and its attestation stay.
+                    let mut next = entry.as_object().cloned().unwrap_or_default();
+                    for key in ["task_id", "task_ids", "status", "task_updated_at"] {
+                        next.remove(key);
+                    }
+                    claims.insert(session, Value::Object(next));
+                } else if kept.is_empty() {
                     claims.remove(session.as_str());
                 } else {
                     let mut next = entry.as_object().cloned().unwrap_or_default();
@@ -9656,6 +9793,11 @@ pub async fn task_claim_with_delivery(
             } else {
                 registry_root.clone()
             };
+            // A repeat claim signs the session's proof in its own folder
+            // again, as it re-signs the worktree's entry below.
+            if let Some(caller_root) = claim_caller_root(&args, session_root.as_deref()) {
+                write_session_proof(&store, &caller_root, &namespace, &id, &session).await;
+            }
             if let Some(root) = session_root {
                 if session_root_denied(
                     &root,
@@ -9773,6 +9915,12 @@ pub async fn task_claim_with_delivery(
         registry_root.clone()
     };
     let hint_root = explicit_root.clone().or_else(|| session_root.clone());
+    // A claim for another worktree: the folder the session runs in gets the
+    // session's signed proof too, so its compaction and end reports pass the
+    // #746 identity gate there.
+    if let Some(caller_root) = claim_caller_root(&args, session_root.as_deref()) {
+        write_session_proof(&store, &caller_root, &namespace, &id, &session).await;
+    }
     if let Some(root) = session_root {
         // The negative guards only: an explicit non-registry cwd keeps its
         // established behavior, but a root that provably belongs to another
@@ -35050,6 +35198,7 @@ exit 0
                 verified_live: std::collections::HashSet::new(),
                 unverified: unverified.clone(),
             },
+            None,
             None,
             &session_home_dirs(),
         );

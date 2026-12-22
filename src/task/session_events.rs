@@ -1288,6 +1288,22 @@ fn held_claim(task: &Task, session: &str) -> Option<claim::Claim> {
         .filter(|c| c.ended.is_none() && c.holder.session_id == session)
 }
 
+/// Whether `session` holds a live in-progress claim anywhere in `namespace`:
+/// the same held-claim test the end/compact gate runs. A session entry that
+/// names no task is only a proof of the session in a folder, so it is kept
+/// and re-signed while this holds, and dropped once it does not.
+pub(super) async fn session_holds_claim(
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+    session: &str,
+) -> Result<bool, String> {
+    let now = chrono::Utc::now().timestamp();
+    Ok(in_progress_tasks(store, namespace, now)
+        .await?
+        .iter()
+        .any(|row| held_claim(&row_task(row), session).is_some()))
+}
+
 fn row_task(row: &SearchResult) -> Task {
     Task {
         id: row.id.clone(),
@@ -4751,6 +4767,192 @@ mod tests {
             !notes(&task).iter().any(|n| n.starts_with("handoff")),
             "a refused compact writes no handoff note: {task}"
         );
+    }
+
+    /// A linked worktree of the fixture's checkout, as a session claims a
+    /// task for: its session file is the worktree's, not the checkout's.
+    fn side_worktree(f: &Fixture) -> String {
+        let worktree = f.repo.path().join("side-worktree");
+        git(
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "side",
+                &worktree.to_string_lossy(),
+            ],
+            f.repo.path(),
+        );
+        worktree.to_string_lossy().into_owned()
+    }
+
+    /// `session` claims a new task for `worktree` from the folder it runs
+    /// in (`cwd`, as the stdio proxy stamps it). Returns the task id.
+    async fn claim_for_worktree(f: &Fixture, session: &str, worktree: &str) -> String {
+        ensure_test_credential_tokens();
+        let emb: Arc<dyn Embedder> = Arc::new(StubEmbedder);
+        let created = super::super::handle_task_create(
+            json!({ "namespace": NS, "title": format!("work of {session}") }),
+            emb,
+            f.store.clone(),
+        )
+        .await;
+        let id = serde_json::from_str::<Value>(&created).expect("create reply")["id"]
+            .as_str()
+            .expect("id")
+            .to_string();
+        let reply = super::super::handle_task_claim(
+            json!({
+                "namespace": NS, "id": id, "session_id": session,
+                "worktree": worktree, "cwd": f.root(),
+            }),
+            f.store.clone(),
+        )
+        .await;
+        assert!(!reply.starts_with("ERROR"), "{reply}");
+        id
+    }
+
+    /// A session that claimed its task for another worktree keeps its
+    /// handoff note when it compacts in the folder it runs in: the claim
+    /// signed the session there too. Both rows of the #847 probe: no session
+    /// file in that folder, and one that does not name the session.
+    #[tokio::test]
+    async fn a_compaction_keeps_its_note_when_the_claim_is_for_another_worktree() {
+        for with_file in [false, true] {
+            let f = fixture().await;
+            let wt = side_worktree(&f);
+            if with_file {
+                let dir = f.repo.path().join(".NeuroStrata");
+                std::fs::create_dir_all(&dir).unwrap();
+                let body = json!({ "namespace": NS, "sessions": {} }).to_string();
+                std::fs::write(dir.join("active_session.json"), body).unwrap();
+            }
+            let id = claim_for_worktree(&f, "ses-a", &wt).await;
+            let now = chrono::Utc::now().timestamp();
+            let reply = send(&f, "local-user", event("compact", "ses-a", &f.root()), now).await;
+            assert_eq!(reply["skipped"], Value::Null, "file={with_file}: {reply}");
+            assert!(
+                notes(&task_of(&f.store, &id).await)
+                    .iter()
+                    .any(|n| n.starts_with("handoff (compact")),
+                "file={with_file}: the compaction note is kept"
+            );
+        }
+    }
+
+    /// Its end report from that folder ends the claim, so the session that
+    /// replaces it at `/clear` takes it over. The ended session's proof
+    /// goes at the folder's next refresh (the new session's snapshot).
+    #[tokio::test]
+    async fn an_end_ends_a_claim_for_another_worktree_for_the_clear_handover() {
+        let f = fixture().await;
+        let wt = side_worktree(&f);
+        let id = claim_for_worktree(&f, "ses-a", &wt).await;
+        let now = chrono::Utc::now().timestamp();
+        let ended = send(&f, "local-user", event("end", "ses-a", &f.root()), now).await;
+        assert_eq!(ended["skipped"], Value::Null, "{ended}");
+        assert!(claim_of(&f.store, &id).await.ended.is_some(), "{ended}");
+        let mut start = event("start", "ses-b", &f.root());
+        start["replaces"] = json!("ses-a");
+        start["replaced_ended"] = json!(true);
+        send(&f, "local-user", start, now + 1).await;
+        assert_eq!(claim_of(&f.store, &id).await.holder.session_id, "ses-b");
+        let root = std::path::PathBuf::from(f.root());
+        super::super::refresh_active_session_file(&f.store, &root, NS, &[], None, None).await;
+        let file = session_file(f.repo.path());
+        assert!(file["sessions"].get("ses-a").is_none(), "{file}");
+    }
+
+    /// The proof names no task, so the folder the claim came from shows
+    /// none of the other worktree's work, also after a refresh there; the
+    /// refresh signs the proof again while the claim is held and drops it
+    /// once the session holds nothing.
+    #[tokio::test]
+    async fn the_folder_a_claim_came_from_shows_none_of_its_task() {
+        let f = fixture().await;
+        let wt = side_worktree(&f);
+        let id = claim_for_worktree(&f, "ses-a", &wt).await;
+        let shows_none = |file: &Value| {
+            let entry = &file["sessions"]["ses-a"];
+            file.get("task_id").is_none()
+                && file.get("session_id").is_none()
+                && entry.get("task_id").is_none()
+                && entry.get("task_ids").is_none()
+        };
+        let file = session_file(f.repo.path());
+        assert!(shows_none(&file), "{file}");
+        assert!(
+            file["sessions"]["ses-a"]["attestation"].is_string(),
+            "{file}"
+        );
+        assert_eq!(session_file(Path::new(&wt))["task_id"], json!(id));
+        // A refresh of the folder (a snapshot there) keeps it as it is.
+        let root = std::path::PathBuf::from(f.root());
+        super::super::refresh_active_session_file(&f.store, &root, NS, &[], None, None).await;
+        let file = session_file(f.repo.path());
+        assert!(shows_none(&file), "{file}");
+        assert!(
+            file["sessions"]["ses-a"]["attestation"].is_string(),
+            "{file}"
+        );
+        // Released, the claim no longer stands behind the proof.
+        let released = super::super::handle_task_update(
+            json!({ "namespace": NS, "id": id, "status": "open", "session_id": "ses-a" }),
+            Arc::new(StubEmbedder),
+            f.store.clone(),
+        )
+        .await;
+        assert!(!released.starts_with("ERROR"), "{released}");
+        super::super::refresh_active_session_file(&f.store, &root, NS, &[], None, None).await;
+        let file = session_file(f.repo.path());
+        assert!(file["sessions"].get("ses-a").is_none(), "{file}");
+    }
+
+    /// A subtask the session claimed in its own folder adds its task to the
+    /// proof entry there; releasing it keeps the entry (and its signature)
+    /// while the parent's claim in the other worktree is still held.
+    #[tokio::test]
+    async fn releasing_a_subtask_keeps_the_proof_for_the_claim_elsewhere() {
+        let f = fixture().await;
+        let wt = side_worktree(&f);
+        let parent = claim_for_worktree(&f, "ses-a", &wt).await;
+        let emb: Arc<dyn Embedder> = Arc::new(StubEmbedder);
+        let created = super::super::handle_task_create(
+            json!({ "namespace": NS, "title": "a subtask", "parent_id": parent }),
+            emb.clone(),
+            f.store.clone(),
+        )
+        .await;
+        let sub = serde_json::from_str::<Value>(&created).expect("create reply")["id"]
+            .as_str()
+            .expect("id")
+            .to_string();
+        let claimed = super::super::handle_task_claim(
+            json!({ "namespace": NS, "id": sub, "session_id": "ses-a", "cwd": f.root() }),
+            f.store.clone(),
+        )
+        .await;
+        assert!(!claimed.starts_with("ERROR"), "{claimed}");
+        assert_eq!(
+            session_file(f.repo.path())["sessions"]["ses-a"]["task_id"],
+            json!(sub)
+        );
+        let released = super::super::handle_task_update(
+            json!({ "namespace": NS, "id": sub, "status": "open", "session_id": "ses-a" }),
+            emb,
+            f.store.clone(),
+        )
+        .await;
+        assert!(!released.starts_with("ERROR"), "{released}");
+        let file = session_file(f.repo.path());
+        let entry = &file["sessions"]["ses-a"];
+        assert!(entry.get("task_id").is_none(), "{file}");
+        assert!(entry["attestation"].is_string(), "{file}");
+        let now = chrono::Utc::now().timestamp();
+        let reply = send(&f, "local-user", event("compact", "ses-a", &f.root()), now).await;
+        assert_eq!(reply["skipped"], Value::Null, "{reply}");
     }
 
     /// F0103 (#746): cross-worktree end has no session file in the reporting
