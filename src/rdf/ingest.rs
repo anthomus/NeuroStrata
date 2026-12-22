@@ -213,6 +213,7 @@ pub struct IngestOutcome {
     pub id: String,
     pub turtle: String,
     pub triple_count: usize,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub memory_payload: MemoryPayload,
 }
 
@@ -305,7 +306,7 @@ fn valid_double(s: &str) -> bool {
         return true;
     }
     let body = strip_sign(s);
-    let exp_at = body.find(|c| c == 'e' || c == 'E');
+    let exp_at = body.find(['e', 'E']);
     let (mantissa, exponent) = match exp_at {
         Some(i) => (&body[..i], Some(&body[i + 1..])),
         None => (body, None),
