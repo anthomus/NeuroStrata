@@ -8164,6 +8164,7 @@ export default {};
                     "SessionEnd",
                     "SessionStart",
                     "Stop",
+                    "SubagentStart",
                     "UserPromptSubmit",
                 ]
                 .into_iter()
@@ -8278,16 +8279,16 @@ export default {};
             assert_eq!(doc["version"], json!(1));
             assert_eq!(doc["other"], json!(true));
             // The shipped bundle gates preToolUse/postToolUse on its own
-            // exports; sessionStart/sessionEnd/preCompact are always wired.
+            // exports; the session events and subagentStart are always wired.
             assert_eq!(
                 event_keys(&doc),
-                ["preCompact", "sessionEnd", "sessionStart"]
+                ["preCompact", "sessionEnd", "sessionStart", "subagentStart"]
                     .into_iter()
                     .map(str::to_string)
                     .collect()
             );
             assert_eq!(doc["hooks"]["sessionStart"][0], foreign);
-            for event in ["preCompact", "sessionEnd", "sessionStart"] {
+            for event in ["preCompact", "sessionEnd", "sessionStart", "subagentStart"] {
                 let entries = doc["hooks"][event].as_array().unwrap();
                 let owned = entries
                     .iter()
