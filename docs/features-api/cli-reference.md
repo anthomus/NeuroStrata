@@ -188,7 +188,7 @@ On success it prints one summary line: `Imported {created} new task(s) into '{na
 
 ### `hooks install`
 
-Installs `.git/hooks/pre-push` (strict task gate) and `.git/hooks/pre-commit` (graph-query ledger) plus detected agent harness plugins.
+Installs `.git/hooks/pre-push` (strict task gate) and `.git/hooks/pre-commit` (graph-query ledger) plus detected agent harness plugins. The pre-commit hook reads `.NeuroStrata/session_queries.json` and warns about staged files that have no recorded lookup; it writes no lookup rows and stamps nothing on a task.
 
 ```bash
 neurostrata-mcp hooks install [--force] [--namespace <ns>]
