@@ -554,6 +554,10 @@ pub(crate) async fn handle_session_event_at(
     }
     match kind {
         SessionEventKind::Start => {
+            // One read of the Golden Rules serves every session-file write of
+            // this start: a second read could succeed where the first failed
+            // and rewrite a file the handover chose to leave alone.
+            let golden = super::try_collect_golden_rules(&store, &namespace).await;
             if let Some(old) = ev
                 .replaces
                 .as_deref()
@@ -585,7 +589,16 @@ pub(crate) async fn handle_session_event_at(
                     }
                 }
                 replace_session(
-                    &store, &namespace, &root, old, session, &reason, principal, &ev, now, &mut did,
+                    &store,
+                    &namespace,
+                    &root,
+                    old,
+                    session,
+                    &reason,
+                    principal,
+                    golden.as_deref().ok(),
+                    now,
+                    &mut did,
                 )
                 .await;
             }
@@ -593,10 +606,10 @@ pub(crate) async fn handle_session_event_at(
             // nothing else rewrites when a rule is pinned or corrected: write the
             // current Golden Rules into it before replying. A failed read leaves
             // the file as it is rather than emptying its rules.
-            match super::try_collect_golden_rules(&store, &namespace).await {
+            match &golden {
                 Ok(golden) => {
                     super::refresh_active_session_file(
-                        &store, &root, &namespace, &golden, None, None,
+                        &store, &root, &namespace, golden, None, None,
                     )
                     .await
                 }
@@ -675,7 +688,7 @@ async fn replace_session(
     new: &str,
     reason: &str,
     principal: &str,
-    _ev: &SessionEvent,
+    golden: Option<&[SearchResult]>,
     now: i64,
     did: &mut Outcome,
 ) {
@@ -689,17 +702,13 @@ async fn replace_session(
     // The session files' rules are replaced with these, so a failed read must
     // not pass for an empty list. The claims moved in the store either way;
     // the next claim or snapshot in each folder writes them to its file.
-    let golden = match super::try_collect_golden_rules(store, namespace).await {
-        Ok(golden) => golden,
-        Err(e) => {
-            tracing::warn!(
-                operation = "session_handover_rules",
-                namespace = %namespace,
-                error = %e,
-                "could not read the Golden Rules; leaving the session files as they are"
-            );
-            return;
-        }
+    let Some(golden) = golden else {
+        tracing::warn!(
+            operation = "session_handover_rules",
+            namespace = %namespace,
+            "could not read the Golden Rules; leaving the session files as they are"
+        );
+        return;
     };
     // Another folder's session file may still map `old` to a claim that
     // moved: a refresh there drops that stale entry. It adds none for `new`,
@@ -736,7 +745,7 @@ async fn replace_session(
             );
             continue;
         }
-        super::refresh_active_session_file(store, &other, namespace, &golden, None, None).await;
+        super::refresh_active_session_file(store, &other, namespace, golden, None, None).await;
     }
     if moved.is_empty() {
         return;
@@ -758,7 +767,7 @@ async fn replace_session(
             store,
             root,
             namespace,
-            &golden,
+            golden,
             Some((&row.id, &row.payload)),
             None,
         )
@@ -2206,6 +2215,8 @@ mod tests {
         fail_write_id: std::sync::Mutex<Option<String>>,
         /// With a namespace set, only listings of that namespace fail.
         fail_list_in: std::sync::Mutex<Option<String>>,
+        /// With `fail_list_in`, only its first listing fails.
+        fail_list_once: AtomicBool,
     }
 
     impl crate::traits::AsAny for FlakyStore {
@@ -2335,6 +2346,11 @@ mod tests {
                 .lock()
                 .map(|held| held.as_deref() == Some(namespace))
                 .unwrap_or(false);
+            if this_namespace && self.fail_list_once.load(Ordering::SeqCst) {
+                if let Ok(mut held) = self.fail_list_in.lock() {
+                    *held = None;
+                }
+            }
             if self.fail_list.load(Ordering::SeqCst) || this_namespace {
                 anyhow::bail!("injected list failure");
             }
@@ -2531,6 +2547,7 @@ mod tests {
             fail_list: AtomicBool::new(false),
             fail_write_id: std::sync::Mutex::new(None),
             fail_list_in: std::sync::Mutex::new(Some("global".to_string())),
+            fail_list_once: AtomicBool::new(false),
         });
         let store: Arc<dyn VectorStore> = flaky;
         let start = SessionEvent::from_json(&event("start", "ses-2", &f.root()));
@@ -2578,6 +2595,7 @@ mod tests {
             fail_list: AtomicBool::new(false),
             fail_write_id: std::sync::Mutex::new(None),
             fail_list_in: std::sync::Mutex::new(Some("global".to_string())),
+            fail_list_once: AtomicBool::new(false),
         });
         let store: Arc<dyn VectorStore> = flaky;
         let mut start = event("start", "ses-c", &f.root());
@@ -2587,6 +2605,36 @@ mod tests {
         assert_eq!(reply["ok"], json!(true), "{reply}");
         assert_eq!(claim_of(&f.store, "t-1").await.holder.session_id, "ses-c");
         assert_eq!(session_file(f.repo.path())["golden_rules"], before);
+    }
+
+    /// A handover whose rules read fails leaves the session file alone, even
+    /// when a later read in the same start would succeed.
+    #[tokio::test]
+    async fn a_handover_whose_one_rules_read_fails_leaves_the_file_untouched() {
+        let f = fixture().await;
+        seed_global_rule(&f.store).await;
+        send(&f, "admin", event("start", "ses-0", &f.root()), NOW).await;
+        seed(&f.store, "t-1", ("ses-a", None), &f.root(), NOW).await;
+        send(&f, "admin", event("end", "ses-a", &f.root()), NOW + 5).await;
+        let path = active_session_path(f.repo.path());
+        let before = std::fs::read(&path).unwrap();
+
+        let flaky = Arc::new(FlakyStore {
+            inner: f.store.clone(),
+            fail_writes: AtomicBool::new(false),
+            fail_list: AtomicBool::new(false),
+            fail_write_id: std::sync::Mutex::new(None),
+            fail_list_in: std::sync::Mutex::new(Some("global".to_string())),
+            fail_list_once: AtomicBool::new(true),
+        });
+        let store: Arc<dyn VectorStore> = flaky;
+        let mut start = event("start", "ses-c", &f.root());
+        start["replaces"] = json!("ses-a");
+        let reply =
+            handle_session_event_at(SessionEvent::from_json(&start), store, "admin", NOW + 7).await;
+        assert_eq!(reply["ok"], json!(true), "{reply}");
+        assert_eq!(claim_of(&f.store, "t-1").await.holder.session_id, "ses-c");
+        assert_eq!(std::fs::read(&path).unwrap(), before);
     }
 
     /// A start's word that it replaces a session is no proof: without the
@@ -2647,6 +2695,7 @@ mod tests {
             fail_list: AtomicBool::new(false),
             fail_write_id: std::sync::Mutex::new(None),
             fail_list_in: std::sync::Mutex::new(None),
+            fail_list_once: AtomicBool::new(false),
         });
         let store: Arc<dyn VectorStore> = flaky.clone();
         let end = SessionEvent::from_json(&event("end", "ses-a", &f.root()));
@@ -5557,6 +5606,7 @@ mod tests {
             fail_list: AtomicBool::new(false),
             fail_write_id: std::sync::Mutex::new(Some("t-2".to_string())),
             fail_list_in: std::sync::Mutex::new(None),
+            fail_list_once: AtomicBool::new(false),
         });
         let store: Arc<dyn VectorStore> = flaky.clone();
         let end = SessionEvent::from_json(&event("end", "ses-a", &f.root()));
@@ -5598,6 +5648,7 @@ mod tests {
             fail_list: AtomicBool::new(false),
             fail_write_id: std::sync::Mutex::new(Some("t-2".to_string())),
             fail_list_in: std::sync::Mutex::new(None),
+            fail_list_once: AtomicBool::new(false),
         });
         let store: Arc<dyn VectorStore> = flaky.clone();
         let end = SessionEvent::from_json(&event("end", "ses-a", &f.root()));

@@ -2272,6 +2272,24 @@ function ensureSessionParentsLoaded(folder: string): void {
 }
 
 /**
+ * The session record in a host lookup answer, top level or under `data`, only
+ * when it carries no error and its `id` is `expectedId`; otherwise null.
+ */
+function hostSessionAnswer(
+  info: unknown,
+  expectedId: string
+): Record<string, unknown> | null {
+  if (info === null || typeof info !== 'object') return null
+  const answer = asRecord(info)
+  if (answer.error !== undefined) return null
+  const session =
+    answer.data && typeof answer.data === 'object'
+      ? asRecord(answer.data)
+      : answer
+  return asString(session.id) === expectedId ? session : null
+}
+
+/**
  * Learn `sessionId`'s ancestors from the host when the event stream has not
  * recorded them. Fail-soft: a failed lookup marks the session unresolved, and
  * the working-set writers treat that as not a root, so a stale child can
@@ -2303,21 +2321,10 @@ export async function resolveSessionParent(
     boundSessionParentCache(unresolvedSessionLookups)
     return
   }
-  // Only an answer that is this session (an object, or one under `data`,
-  // with no error and no other id) places it; anything else leaves it
-  // unknown, never a root.
-  const answer = asRecord(info)
-  const session =
-    answer.data && typeof answer.data === 'object'
-      ? asRecord(answer.data)
-      : answer
-  const answeredId = asString(session.id)
-  if (
-    info === null ||
-    typeof info !== 'object' ||
-    answer.error !== undefined ||
-    (answeredId !== undefined && answeredId !== sessionId)
-  ) {
+  // Only an answer that names this session (top level or under `data`) places
+  // it; anything else leaves it unknown, never a root.
+  const session = hostSessionAnswer(info, sessionId)
+  if (session === null) {
     unresolvedSessionLookups.add(sessionId)
     boundSessionParentCache(unresolvedSessionLookups)
     return
@@ -2340,13 +2347,10 @@ export async function resolveSessionParent(
     } catch {
       return
     }
-    const ancestorAnswer = asRecord(ancestorInfo)
-    const ancestor = asString(
-      (ancestorAnswer.data && typeof ancestorAnswer.data === 'object'
-        ? asRecord(ancestorAnswer.data)
-        : ancestorAnswer
-      ).parentID
-    )
+    // An ancestor answer that does not name it stops the walk unmarked.
+    const ancestorSession = hostSessionAnswer(ancestorInfo, current)
+    if (ancestorSession === null) return
+    const ancestor = asString(ancestorSession.parentID)
     if (!ancestor || ancestor === current) {
       resolvedSessionRoots.add(current)
       boundSessionParentCache(resolvedSessionRoots)
@@ -13123,6 +13127,16 @@ export function openCodeSessionReport(
   switch (asString(e.type)) {
     case 'session.created': {
       const parent = asString(data.parentID)
+      // A session its first context already started here keeps that place,
+      // and what the host lookup confirmed, when a later event says nothing
+      // about where it is.
+      if (
+        !where &&
+        !parent &&
+        startsReported.has(session) &&
+        openCodeSessionsHere.has(session)
+      )
+        return undefined
       // A session id the stream saw end may come back: a created event is the
       // stream speaking about it again, so its earlier end no longer holds.
       endedSessions.delete(session)
@@ -13139,15 +13153,6 @@ export function openCodeSessionReport(
         openCodeSessionsElsewhere.add(session)
         boundSessionParentCache(openCodeSessionsElsewhere)
       } else openCodeSessionsElsewhere.delete(session)
-      // A session its first context already started here keeps that place
-      // when a later event says nothing about where it is.
-      if (
-        !where &&
-        !parent &&
-        startsReported.has(session) &&
-        openCodeSessionsHere.has(session)
-      )
-        return undefined
       // A session already known as a child (host lookup, kept map) starts
       // nothing, even when this event names no parent.
       if (!where || elsewhere || parent || rootSessionOf(session) !== session) {
@@ -13186,6 +13191,10 @@ export function openCodeSessionReport(
       startLookupRetries.delete(session)
       resolvedSessionRoots.delete(session)
       unresolvedSessionLookups.delete(session)
+      // A lookup still pending or overdue must not stand in for the fresh
+      // one a re-created session needs.
+      parentLookupsInFlight.delete(session)
+      parentLookupsOverdue.delete(session)
       if (!elsewhere && sessionParents.delete(session))
         keepSessionParent(folder, session, null)
       if (elsewhere || notOurs.delete(session)) {

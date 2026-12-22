@@ -1948,7 +1948,9 @@ test('opencode: a first context places a session the stream had not, so its end 
 for (const [label, answer] of [
   ['no answer', null],
   ['an error', { error: { message: 'not found' } }],
-  ['another session', { id: 'ses_other' }]
+  ['another session', { id: 'ses_other' }],
+  ['an empty object', {}],
+  ['a null data field', { data: null }]
 ]) {
   test(`opencode: a host lookup that returns ${label} starts nothing`, async () => {
     const daemon = await recordingDaemon(5)
@@ -1971,6 +1973,138 @@ for (const [label, answer] of [
     }
   })
 }
+
+test('opencode: a parent whose lookup fails is not taken as a root', async () => {
+  const daemon = await recordingDaemon(5)
+  const { root, hooks } = await setupOpenCode(
+    daemon,
+    'ns-opencode-bad-parent-',
+    {
+      session: {
+        get: async ({ sessionID }) =>
+          sessionID === 'ses_kid2'
+            ? { id: sessionID, parentID: 'ses_par2' }
+            : { error: { message: 'not found' } }
+      },
+      event: { subscribe: () => stream([]) }
+    }
+  )
+  try {
+    await hooks.context(ctxFor('ses_kid2'))
+    await hooks.context(ctxFor('ses_par2'))
+    await new Promise((r) => setTimeout(r, 30))
+    assert.deepEqual(daemon.reports, [], 'neither the child nor the parent')
+  } finally {
+    daemon.close()
+    resetModuleState()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('opencode: a location-less creation keeps the root the host confirmed', async () => {
+  const daemon = await recordingDaemon(5)
+  let release
+  const released = new Promise((r) => (release = r))
+  let delivered
+  const deliveredP = new Promise((r) => (delivered = r))
+  let hostDown = false
+  const { root, hooks } = await setupOpenCode(
+    daemon,
+    'ns-opencode-keep-root-',
+    {
+      session: {
+        get: async ({ sessionID }) => {
+          if (hostDown) throw new Error('host gone')
+          return { id: sessionID }
+        }
+      },
+      event: {
+        subscribe: () => ({
+          async *[Symbol.asyncIterator]() {
+            await released
+            yield { type: 'session.created', data: { sessionID: 'ses_kr' } }
+            delivered()
+            await new Promise(() => {})
+          }
+        })
+      }
+    }
+  )
+  try {
+    const path = join(root, '.NeuroStrata', 'active_session.json')
+    writeFileSync(
+      path,
+      JSON.stringify({
+        namespace: 'LifecycleNs',
+        golden_rules: ['[rule] r1: Run the parser tests before a push.']
+      })
+    )
+    await hooks.context(ctxFor('ses_kr'))
+    assert.deepEqual(
+      daemon.reports.map((r) => [r.kind, r.session_id]),
+      [['start', 'ses_kr']]
+    )
+    release()
+    await deliveredP
+    await new Promise((r) => setTimeout(r, 30))
+    hostDown = true
+    await hooks.context({
+      sessionID: 'ses_kr',
+      system: [],
+      messages: [{ role: 'user', content: 'next turn' }]
+    })
+    const saved = JSON.parse(readFileSync(path, 'utf8'))
+    assert.equal(saved.working_set?.session_id, 'ses_kr')
+    assert.equal(saved.child_working_sets?.ses_kr, undefined)
+  } finally {
+    daemon.close()
+    resetModuleState()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('opencode: a deleted session that is created again gets a fresh host lookup', async () => {
+  const daemon = await recordingDaemon(5)
+  let release
+  const released = new Promise((r) => (release = r))
+  let delivered
+  const deliveredP = new Promise((r) => (delivered = r))
+  let asked = 0
+  const { root, hooks } = await setupOpenCode(daemon, 'ns-opencode-relookup-', {
+    session: {
+      get: ({ sessionID }) => {
+        asked++
+        return asked === 1
+          ? new Promise(() => {})
+          : Promise.resolve({ id: sessionID })
+      }
+    },
+    event: {
+      subscribe: () => ({
+        async *[Symbol.asyncIterator]() {
+          await released
+          yield { type: 'session.deleted', data: { sessionID: 'ses_rl' } }
+          yield { type: 'session.created', data: { sessionID: 'ses_rl' } }
+          delivered()
+          await new Promise(() => {})
+        }
+      })
+    }
+  })
+  try {
+    await hooks.context(ctxFor('ses_rl'))
+    assert.equal(asked, 1)
+    release()
+    await deliveredP
+    await new Promise((r) => setTimeout(r, 30))
+    await hooks.context(ctxFor('ses_rl'))
+    assert.equal(asked, 2, 'the re-created session is asked about again')
+  } finally {
+    daemon.close()
+    resetModuleState()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
 
 test('opencode: a host lookup that answers under data places the session', async () => {
   const daemon = await recordingDaemon(5)
