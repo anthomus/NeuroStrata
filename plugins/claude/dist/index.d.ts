@@ -1170,8 +1170,9 @@ export type SubagentPromptInjectionResult = {
  * The task a subagent launch belongs to, and its prompt block. With a session
  * id it is a task that caller holds, never another session's or another
  * subagent's: a subagent's own claim first, then the session's own; of several,
- * `knownTaskId` (what this process saw the session take), else the one the
- * session file names. Without a session id, no task. The
+ * `knownTaskId` when a caller of this export names one, else the newest the
+ * session file lists that the caller holds (hooks pass none). Without a
+ * session id, no task. The
  * rows are listed without blocks first, then the one block is asked for: the daemon
  * runs a search per block. `deadline` (epoch ms) bounds both calls. `failed`:
  * the task, or its block, could not be loaded.
@@ -1277,14 +1278,6 @@ export declare function extractFilePaths(args: Record<string, unknown>, altArgs?
  * `event.toolName` is checked first.
  */
 export declare function extractToolName(event: any): string;
-/**
- * Read this session's active task_id from `.NeuroStrata/active_session.json`
- * so the plugin can forward it as parent_task_id on candidate submission,
- * reaching the server-side auto-commit gate (task_id.is_some()) from the live
- * hook. The session's own entry counts first; without one, a file carrying the
- * per-session map yields nothing (#517), and a file an older daemon wrote
- * without the map keeps the top-level task.
- */
 export declare function readActiveTaskId(projectRoot: string, sessionId?: string | null): string | null;
 export declare function initialize(ctx: any): Promise<void>;
 export declare function handleHookEvent(event: Record<string, unknown>): Promise<Record<string, unknown>>;

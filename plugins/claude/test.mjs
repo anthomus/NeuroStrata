@@ -1541,6 +1541,25 @@ test('hook runner replies in the shape of the failing event (#400)', () => {
     assert.equal(reply.hookSpecificOutput.hookEventName, 'PreToolUse')
     assert.equal(reply.hookSpecificOutput.permissionDecision, 'deny')
 
+    // A subagent launch is never refused, even when the hook fails.
+    for (const tool_name of ['Agent', 'Task']) {
+      const launch = runFailingRunner(
+        {
+          hook_event_name: 'PreToolUse',
+          cwd: repo,
+          tool_name,
+          tool_input: { prompt: 'do the work' }
+        },
+        repo
+      )
+      assert.equal(launch.status, 0, tool_name)
+      assert.equal(
+        JSON.parse(launch.stdout).hookSpecificOutput.permissionDecision,
+        'allow',
+        tool_name
+      )
+    }
+
     // An event without a permission decision answers {}, whether the bundle
     // lacks its handler or the hook fails on the broken config (Claude's
     // SessionStart always goes to the plugin).

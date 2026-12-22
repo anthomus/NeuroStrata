@@ -10252,8 +10252,9 @@ function launchLookup(
  * The task a subagent launch belongs to, and its prompt block. With a session
  * id it is a task that caller holds, never another session's or another
  * subagent's: a subagent's own claim first, then the session's own; of several,
- * `knownTaskId` (what this process saw the session take), else the one the
- * session file names. Without a session id, no task. The
+ * `knownTaskId` when a caller of this export names one, else the newest the
+ * session file lists that the caller holds (hooks pass none). Without a
+ * session id, no task. The
  * rows are listed without blocks first, then the one block is asked for: the daemon
  * runs a search per block. `deadline` (epoch ms) bounds both calls. `failed`:
  * the task, or its block, could not be loaded.
@@ -10269,25 +10270,36 @@ export async function resolveSubagentPromptInjection(
   const caller = sessionId ? callerSession(sessionId, agentId) : null
   const session = caller?.sessionId ?? null
   const projectRoot = effectiveProjectRoot(config)
-  // What this process saw the session take is newer than the session file;
-  // the file still counts when that task is not one the caller holds.
-  const fileTaskId = session ? readActiveTaskId(projectRoot, session) : null
+  // The session file lists each session's claims newest first, a subagent's
+  // too, so the newest one this caller holds wins. A child's own entry
+  // (claims made before its parent was known) comes first.
+  const fileOrder = session
+    ? [
+        ...(sessionId !== session
+          ? sessionTaskIds(projectRoot, sessionId ?? null)
+          : []),
+        ...sessionTaskIds(projectRoot, session)
+      ]
+    : []
   /** 0 for a task this caller does not hold in progress. */
   const ownRank = (rec: Record<string, unknown>) => {
     const holder = asString(rec.agent_id)
     // An OpenCode child's claim made before its parent was known carries the
-    // child's own session id; it is still this caller's.
-    const rank = Math.max(
-      taskRank(rec, null, session, projectRoot),
-      sessionId && sessionId !== session
-        ? taskRank(rec, null, sessionId, projectRoot)
-        : 0
-    )
+    // child's own session id: it is the child's own, as a subagent claim is.
+    const childOwn =
+      !!sessionId &&
+      sessionId !== session &&
+      taskRank(rec, null, sessionId, projectRoot) >= OWN_TASK_RANK
+    const rank = childOwn
+      ? taskRank(rec, null, sessionId, projectRoot)
+      : taskRank(rec, null, session, projectRoot)
     if (rank < OWN_TASK_RANK || asString(rec.status) !== 'in_progress') return 0
     if (holder && holder !== caller?.agentId) return 0
     const id = asString(rec.id)
-    const named = id === knownTaskId ? 4 : id === fileTaskId ? 2 : 0
-    return rank + (id ? named : 0) + (holder ? 10 : 0)
+    const at = id ? fileOrder.indexOf(id) : -1
+    const named =
+      id && id === knownTaskId ? 4 : at >= 0 ? 3 - at / fileOrder.length : 0
+    return rank + named + (holder || childOwn ? 10 : 0)
   }
   // Without the caller's session no task can be shown to be its own.
   if (!session) return launchLookup(null, null, false)
@@ -10372,6 +10384,14 @@ export async function guardSubagentPromptInjection(
   // Always ok: a launch is never refused. The shape stays for callers that
   // read `ok`.
 ): Promise<{ ok: boolean; reason?: string }> {
+  // A hook that runs twice on one launch (Hermes registers two) handles each
+  // prompt object once: it is taken before the first wait, so a second run,
+  // even a concurrent one, neither looks up again nor adds a header.
+  const pending = targets.filter(
+    (target) => typeof target.prompt === 'string' && !handledTargets.has(target)
+  )
+  if (pending.length === 0) return { ok: true }
+  for (const target of pending) handledTargets.add(target)
   const deadline =
     options.deadline ?? Date.now() + config.subagentLookupTimeoutMs
   const launch: SubagentPromptInjectionResult = options.unknownParent
@@ -10383,12 +10403,8 @@ export async function guardSubagentPromptInjection(
         agentId,
         deadline
       )
-  for (const target of targets) {
-    const prompt = target.prompt
-    if (typeof prompt !== 'string') continue
-    // A hook that runs twice on one launch (Hermes registers two) handles
-    // each prompt object once.
-    if (handledTargets.has(target)) continue
+  for (const target of pending) {
+    const prompt = target.prompt as string
     // A marker alone proves nothing (stale, carried over, or spoofed): a
     // marked prompt is left alone only when it has the current block.
     if (launch.injection && prompt.includes(launch.injection)) continue
@@ -10408,7 +10424,6 @@ export async function guardSubagentPromptInjection(
         taskLookupFailed: launch.failed
       }
     )
-    handledTargets.add(target)
     if (!prompt.startsWith(header)) target.prompt = header + prompt
   }
   return { ok: true }
@@ -11522,6 +11537,41 @@ const NEUROSTRATA_NATIVE_TOOLS = new Set([
  * per-session map yields nothing (#517), and a file an older daemon wrote
  * without the map keeps the top-level task.
  */
+/** The tasks the session file lists for `sessionId`, newest first. */
+function sessionTaskIds(
+  projectRoot: string,
+  sessionId: string | null
+): string[] {
+  if (!sessionId) return []
+  try {
+    const active = asRecord(
+      JSON.parse(
+        readFileSync(
+          join(projectRoot, '.NeuroStrata', 'active_session.json'),
+          'utf8'
+        )
+      )
+    )
+    // A file an older daemon wrote has no per-session map: its top-level
+    // task is the only one named.
+    if (!hasSessionsMap(active)) {
+      const top = asString(active.task_id ?? active.active_task_id)
+      return top ? [top] : []
+    }
+    const sessions = asRecord(active.sessions)
+    if (Array.isArray(sessions) || !Object.hasOwn(sessions, sessionId))
+      return []
+    const entry = asRecord(sessions[sessionId])
+    const ids = Array.isArray(entry.task_ids)
+      ? entry.task_ids.map(asString).filter((v): v is string => !!v)
+      : []
+    const first = asString(entry.task_id)
+    return first && !ids.includes(first) ? [first, ...ids] : ids
+  } catch {
+    return []
+  }
+}
+
 export function readActiveTaskId(
   projectRoot: string,
   sessionId?: string | null
