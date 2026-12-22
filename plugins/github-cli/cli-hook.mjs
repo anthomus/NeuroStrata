@@ -456,8 +456,10 @@ main().catch(async (err) => {
   // A subagent launch is never refused: it goes ahead without the task
   // context the failed hook could not add.
   if (
-    typeof mod.isSubagentTool === 'function' &&
-    mod.isSubagentTool(failedToolName ?? '')
+    typeof failedToolName === 'string' &&
+    (typeof mod.launchToolName === 'function'
+      ? mod.launchToolName(failedToolName, [HARNESS]) !== null
+      : mod.isSubagentTool?.(failedToolName))
   ) {
     await writeStdout(
       JSON.stringify(
