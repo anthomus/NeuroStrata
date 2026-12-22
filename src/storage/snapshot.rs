@@ -1439,12 +1439,8 @@ mod tests {
         }
     }
 
-    fn temp_dir(name: &str) -> PathBuf {
-        let base = std::env::temp_dir().join("neurostrata-snapshot-tests");
-        let d = base.join(name);
-        let _ = fs::remove_dir_all(&d);
-        fs::create_dir_all(&d).unwrap();
-        d
+    fn temp_dir(name: &str) -> crate::test_support::TempTestDir {
+        crate::test_support::temp_test_dir(&format!("neurostrata-snapshot-{name}"))
     }
 
     fn make_snapshot_dir(parent: &Path, snap_name: &str, created_at: &str) -> PathBuf {
@@ -1488,7 +1484,7 @@ mod tests {
         assert!(checksums.manifest_sha256.len() == 64);
         let report = verify_snapshot(&d).unwrap();
         assert!(report.valid);
-        assert_eq!(report.dir, d);
+        assert_eq!(report.dir, d.path());
         assert!(report.error.is_none());
     }
 

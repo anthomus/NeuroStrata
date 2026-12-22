@@ -2116,8 +2116,7 @@ mod tests {
         // load may fail on missing bundle; if it succeeds, judge must not fake 0.75
         let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
         // Create a minimal bundle dir with manifest
-        let dir = std::env::temp_dir().join("ns-laya-bundle");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = crate::test_support::temp_test_dir("ns-laya-bundle");
         std::fs::create_dir_all(&dir).unwrap();
         let manifest = serde_json::json!({"embedder_id": "laya", "model_version": "v1"});
         std::fs::write(
@@ -2159,8 +2158,7 @@ mod tests {
     async fn laya_health_check_reflects_session() {
         {
             let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
-            let dir = std::env::temp_dir().join("ns-laya-health-check");
-            let _ = std::fs::remove_dir_all(&dir);
+            let dir = crate::test_support::temp_test_dir("ns-laya-health-check");
             std::fs::create_dir_all(&dir).unwrap();
             write_minimal_tokenizer(&dir);
             let manifest = serde_json::json!({"embedder_id": "laya", "model_version": "v1"});
@@ -2182,8 +2180,7 @@ mod tests {
     async fn laya_provider_state_unavailable_with_fake_model() {
         {
             let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
-            let dir = std::env::temp_dir().join("ns-laya-ready");
-            let _ = std::fs::remove_dir_all(&dir);
+            let dir = crate::test_support::temp_test_dir("ns-laya-ready");
             std::fs::create_dir_all(&dir).unwrap();
             write_minimal_tokenizer(&dir);
             let manifest = serde_json::json!({"embedder_id": "laya", "model_version": "v1"});
@@ -3364,8 +3361,7 @@ mod tests {
     #[tokio::test]
     async fn laya_may_block_follows_policy() {
         let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
-        let dir = std::env::temp_dir().join("ns-laya-may-block");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = crate::test_support::temp_test_dir("ns-laya-may-block");
         std::fs::create_dir_all(&dir).unwrap();
         write_minimal_tokenizer(&dir);
         let model = crate::laya::build_calibrated_linear_onnx(&[1.0; 6], 0.0);

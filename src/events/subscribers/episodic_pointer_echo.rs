@@ -600,9 +600,6 @@ mod tests {
             !current.contains("mem-1\ttask"),
             "the rolled pointer must not be echoed again into the new current.md: {current:?}"
         );
-
-        // The scratch dir is pid-scoped, so nothing later would ever reclaim the
-        // 500KB filler.
     }
 
     /// An agent-authored line that happens to carry the same tab pair. Matching

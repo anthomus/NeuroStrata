@@ -841,16 +841,15 @@ mod tests {
     fn concurrent_appends_do_not_lose_or_interleave_lines() {
         let path_tmp = crate::test_support::temp_test_dir("procmem-concurrent");
         let path = path_tmp.path().join("procmem-concurrent");
-        let mut handles = Vec::new();
-        for i in 0..16 {
-            let path = path.clone();
-            handles.push(std::thread::spawn(move || {
-                append(&path, &format!("{{\"n\":{i}}}")).expect("append");
-            }));
-        }
-        for h in handles {
-            h.join().unwrap();
-        }
+        // Scoped threads all finish before the guard drops, even when one fails.
+        std::thread::scope(|scope| {
+            for i in 0..16 {
+                let path = &path;
+                scope.spawn(move || {
+                    append(path, &format!("{{\"n\":{i}}}")).expect("append");
+                });
+            }
+        });
         let text = std::fs::read_to_string(&path).unwrap();
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines.len(), 16, "no line lost: {text}");

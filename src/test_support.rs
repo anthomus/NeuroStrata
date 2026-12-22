@@ -170,6 +170,20 @@ mod tests {
         assert!(!outer.exists(), "left behind: {}", outer.display());
     }
 
+    #[test]
+    fn a_test_folder_goes_when_the_test_panics() {
+        let outer = std::sync::Mutex::new(None);
+        let unwound = std::panic::catch_unwind(|| {
+            let dir = temp_test_dir("ns-guard-panic");
+            *outer.lock().unwrap() = Some(dir.parent().unwrap().to_path_buf());
+            std::fs::write(dir.join("inside"), "x").unwrap();
+            panic!("test failure");
+        });
+        assert!(unwound.is_err());
+        let outer = outer.into_inner().unwrap().unwrap();
+        assert!(!outer.exists(), "left behind: {}", outer.display());
+    }
+
     #[tokio::test]
     async fn a_store_in_temp_removes_its_folder_when_it_drops() {
         use crate::traits::VectorStore;

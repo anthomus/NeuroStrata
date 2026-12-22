@@ -323,8 +323,7 @@ mod tests {
     #[test]
     fn fetch_model_verifies_sha256() {
         use sha2::{Digest, Sha256};
-        let tmp = std::env::temp_dir().join("ns-fetch-sha");
-        let _ = std::fs::remove_dir_all(&tmp);
+        let tmp = crate::test_support::temp_test_dir("ns-fetch-sha");
         std::fs::create_dir_all(&tmp).unwrap();
         let src = tmp.join("source.bin");
         let data = b"model-bytes";
@@ -339,8 +338,7 @@ mod tests {
 
     #[test]
     fn fetch_model_rejects_sha_mismatch() {
-        let tmp = std::env::temp_dir().join("ns-fetch-mismatch");
-        let _ = std::fs::remove_dir_all(&tmp);
+        let tmp = crate::test_support::temp_test_dir("ns-fetch-mismatch");
         std::fs::create_dir_all(&tmp).unwrap();
         let src = tmp.join("source.bin");
         std::fs::write(&src, b"model-bytes").unwrap();
@@ -356,8 +354,7 @@ mod tests {
 
     #[test]
     fn fetch_model_rejects_empty_pin() {
-        let tmp = std::env::temp_dir().join("ns-fetch-empty");
-        let _ = std::fs::remove_dir_all(&tmp);
+        let tmp = crate::test_support::temp_test_dir("ns-fetch-empty");
         std::fs::create_dir_all(&tmp).unwrap();
         let src = tmp.join("source.bin");
         std::fs::write(&src, b"model-bytes").unwrap();
@@ -373,8 +370,7 @@ mod tests {
         use sha2::{Digest, Sha256};
         use tar::Builder;
 
-        let tmp = std::env::temp_dir().join("ns-registry-e2e");
-        let _ = std::fs::remove_dir_all(&tmp);
+        let tmp = crate::test_support::temp_test_dir("ns-registry-e2e");
         std::fs::create_dir_all(&tmp).unwrap();
 
         // Build a local tar.gz containing model.onnx.
@@ -422,8 +418,7 @@ mod tests {
 
         use tar::Builder;
 
-        let tmp = std::env::temp_dir().join("ns-tar-test");
-        let _ = std::fs::remove_dir_all(&tmp);
+        let tmp = crate::test_support::temp_test_dir("ns-tar-test");
         std::fs::create_dir_all(&tmp).unwrap();
 
         let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
@@ -451,8 +446,7 @@ mod tests {
         use flate2::Compression;
         use tar::Builder;
 
-        let tmp = std::env::temp_dir().join("ns-tar-symlink");
-        let _ = std::fs::remove_dir_all(&tmp);
+        let tmp = crate::test_support::temp_test_dir("ns-tar-symlink");
         std::fs::create_dir_all(&tmp).unwrap();
 
         let mut encoder = GzEncoder::new(Vec::new(), Compression::default());

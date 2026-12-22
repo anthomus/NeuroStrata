@@ -376,9 +376,8 @@ mod tests {
 
     #[test]
     fn load_or_generate_and_pem_roundtrip() {
-        use std::env;
-        let tmp = env::temp_dir().join("neurostrata_did_test.key");
-        let _ = fs::remove_file(&tmp);
+        let tmp_dir = crate::test_support::temp_test_dir("ns-did-test");
+        let tmp = tmp_dir.join("neurostrata_did_test.key");
         let (pkey, did, pubkey) = load_or_generate_keypair(&tmp).unwrap();
         assert!(!did.is_empty());
         assert_eq!(pubkey.len(), 32);
@@ -391,6 +390,5 @@ mod tests {
         let (_pkey3, did3, pubkey3) = keypair_from_private_pem(&pem).unwrap();
         assert_eq!(did, did3);
         assert_eq!(pubkey, pubkey3);
-        // Clean up
     }
 }
