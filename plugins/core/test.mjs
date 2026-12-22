@@ -2794,6 +2794,64 @@ describe("a subagent launch gets only the launching session's own task", () => {
     }
   })
 
+  it('the newest task in the session file beats an older one in this worktree', async () => {
+    const root = canonicalTempDir('ns-core-launch-wt-')
+    try {
+      mkdirSync(join(root, '.NeuroStrata'), { recursive: true })
+      writeFileSync(
+        join(root, '.NeuroStrata', 'active_session.json'),
+        JSON.stringify({
+          sessions: {
+            mine: { task_id: 'task-y', task_ids: ['task-y', 'task-x'] }
+          }
+        })
+      )
+      const { prompt } = await launch(
+        listing([row('task-x', 'mine', root), row('task-y', 'mine')]),
+        { projectDir: root }
+      )
+      assert.ok(prompt.includes('### Block of task-y'), prompt)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it("an OpenCode child's newer claim as a subagent beats its early claim", async () => {
+    const root = canonicalTempDir('ns-core-launch-child2-')
+    try {
+      mkdirSync(join(root, '.NeuroStrata'), { recursive: true })
+      writeFileSync(
+        join(root, '.NeuroStrata', 'active_session.json'),
+        JSON.stringify({
+          sessions: {
+            'sub-1': { task_id: 'task-a' },
+            mine: { task_id: 'task-b' }
+          }
+        })
+      )
+      const { prompt } = await launch(
+        listing([
+          row('task-a', 'sub-1', root),
+          { ...row('task-b', 'mine', root), agent_id: 'sub-1' }
+        ]),
+        {
+          event: { sessionID: 'sub-1' },
+          viaOpenCode: true,
+          projectDir: root,
+          session: {
+            get: async ({ sessionID }) =>
+              sessionID === 'sub-1'
+                ? { id: sessionID, parentID: 'mine' }
+                : { id: sessionID }
+          }
+        }
+      )
+      assert.ok(prompt.includes('### Block of task-b'), prompt)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
   it("an OpenCode child's own early claim beats its parent's task", async () => {
     const root = canonicalTempDir('ns-core-launch-child-')
     try {

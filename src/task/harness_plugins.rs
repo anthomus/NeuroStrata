@@ -158,6 +158,8 @@ const NO_DECISION_EVENTS = {
 const hasWorkingSet = typeof mod.WORKING_SET_FRAME_OPEN === "string";
 // The name of the event being handled, so the catch can reply in its shape.
 let failedEventName;
+// The tool of the failed event: a subagent launch is never refused.
+let failedToolName;
 
 async function main() {
   // Redirect all diagnostic logging to stderr so stdout carries only the
@@ -187,6 +189,7 @@ async function main() {
     event.failedEventName,
     process.env.NEUROSTRATA_HOOK_EVENT
   ].find((name) => typeof name === "string" && name);
+  failedToolName = [event.tool_name, event.toolName].find((name) => typeof name === "string" && name);
   const noDecisionEvent = failedEventName ? NO_DECISION_EVENTS[failedEventName.toLowerCase()] : undefined;
   const handled = {
     SessionStart: HARNESS === "claude" || typeof mod.handleSessionStartEvent === "function" || hasWorkingSet,
@@ -311,6 +314,14 @@ main().catch(async (err) => {
   // `{}`, so the session and the tool result go on.
   if (failed !== "pretooluse") {
     await writeStdout("{}");
+    return;
+  }
+  // A subagent launch is never refused: it goes ahead without the task
+  // context the failed hook could not add.
+  if (typeof mod.isSubagentTool === "function" && mod.isSubagentTool(failedToolName ?? "")) {
+    await writeStdout(JSON.stringify(process.env.NEUROSTRATA_HOOK_EVENT
+      ? { permissionDecision: "allow" }
+      : { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "allow" } }));
     return;
   }
   // Copilot CLI (its hooks file sets NEUROSTRATA_HOOK_EVENT) reads a
@@ -6604,6 +6615,7 @@ export const lifecycleHookStep = on("LIFECYCLE")
 export const resolveHookProjectDir = on("THROW_EARLY")
   ? () => { throw new Error("early"); }
   : undefined;
+export const isSubagentTool = (name) => ["Agent", "Task"].includes(name);
 export async function handleHookEvent() {
   if (on("THROW")) throw new Error("boom");
   return { ran: "handleHookEvent" };
@@ -6646,6 +6658,12 @@ export default {};
         });
         if let Some(event) = named {
             input["hook_event_name"] = json!(event);
+        }
+        // LAUNCH makes the event a subagent launch (no env var: the runner
+        // reads the tool from the event).
+        if flags.contains(&"LAUNCH") {
+            input["toolName"] = json!("Agent");
+            input["tool_name"] = json!("Task");
         }
         child
             .stdin
@@ -6790,6 +6808,43 @@ export default {};
             (None, None, &["THROW"], deny),
         ];
         for (named, copilot, flags, expected) in denies {
+            let Some((reply, status)) = run_installed_runner(named, copilot, flags) else {
+                return;
+            };
+            assert_eq!(
+                (&reply, status),
+                (&expected, 0),
+                "{named:?} {copilot:?} {flags:?}"
+            );
+        }
+        // A subagent launch is never refused, even when the hook fails.
+        let allows: [DenyCase<'_>; 3] = [
+            (
+                None,
+                Some("preToolUse"),
+                &["THROW", "LAUNCH"],
+                json!({ "permissionDecision": "allow" }),
+            ),
+            (
+                Some("PreToolUse"),
+                None,
+                &["THROW", "LAUNCH"],
+                json!({ "hookSpecificOutput": {
+                    "hookEventName": "PreToolUse",
+                    "permissionDecision": "allow"
+                }}),
+            ),
+            (
+                Some("PreToolUse"),
+                None,
+                &["THROW_EARLY", "LAUNCH"],
+                json!({ "hookSpecificOutput": {
+                    "hookEventName": "PreToolUse",
+                    "permissionDecision": "allow"
+                }}),
+            ),
+        ];
+        for (named, copilot, flags, expected) in allows {
             let Some((reply, status)) = run_installed_runner(named, copilot, flags) else {
                 return;
             };

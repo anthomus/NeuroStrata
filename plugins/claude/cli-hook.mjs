@@ -30,17 +30,6 @@ const hasWorkingSet = typeof mod.WORKING_SET_FRAME_OPEN === 'string'
 let failedEventName
 // The tool of the failed event: a subagent launch is never refused.
 let failedToolName
-// core's SUBAGENT_TOOLS, here because the bundle may be what failed to load.
-const LAUNCH_TOOLS = new Set([
-  'subagent',
-  'Agent',
-  'Task',
-  'task',
-  'dispatch_agent',
-  'spawn_agent',
-  'agent',
-  'delegate_task'
-])
 // The event being handled, so the catch can reply in the right hook shape.
 let currentEvent = null
 
@@ -439,7 +428,10 @@ main().catch(async (err) => {
   }
   // A subagent launch is never refused: it goes ahead without the task
   // context the failed hook could not add.
-  if (LAUNCH_TOOLS.has(failedToolName)) {
+  if (
+    typeof mod.isSubagentTool === 'function' &&
+    mod.isSubagentTool(failedToolName ?? '')
+  ) {
     await writeStdout(
       JSON.stringify(
         process.env.NEUROSTRATA_HOOK_EVENT

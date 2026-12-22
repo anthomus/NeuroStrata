@@ -10295,11 +10295,16 @@ export async function resolveSubagentPromptInjection(
       : taskRank(rec, null, session, projectRoot)
     if (rank < OWN_TASK_RANK || asString(rec.status) !== 'in_progress') return 0
     if (holder && holder !== caller?.agentId) return 0
+    // Compared in strict order: whose claim it is (the subagent's own, then
+    // a child's early one, then the session's), a task the caller names,
+    // the newest in the session file, then the current worktree.
     const id = asString(rec.id)
     const at = id ? fileOrder.indexOf(id) : -1
-    const named =
-      id && id === knownTaskId ? 4 : at >= 0 ? 3 - at / fileOrder.length : 0
-    return rank + named + (holder || childOwn ? 10 : 0)
+    const whose = holder ? 2 : childOwn ? 1 : 0
+    const named = id && id === knownTaskId ? 1 : 0
+    const listed = at >= 0 ? 1000 - Math.min(at, 999) : 0
+    const here = rank > OWN_TASK_RANK ? 1 : 0
+    return 1 + here + 2 * listed + 2000 * named + 4000 * whose
   }
   // Without the caller's session no task can be shown to be its own.
   if (!session) return launchLookup(null, null, false)
@@ -11529,14 +11534,6 @@ const NEUROSTRATA_NATIVE_TOOLS = new Set([
   'neurostrata_task_get'
 ])
 
-/**
- * Read this session's active task_id from `.NeuroStrata/active_session.json`
- * so the plugin can forward it as parent_task_id on candidate submission,
- * reaching the server-side auto-commit gate (task_id.is_some()) from the live
- * hook. The session's own entry counts first; without one, a file carrying the
- * per-session map yields nothing (#517), and a file an older daemon wrote
- * without the map keeps the top-level task.
- */
 /** The tasks the session file lists for `sessionId`, newest first. */
 function sessionTaskIds(
   projectRoot: string,
@@ -11572,6 +11569,14 @@ function sessionTaskIds(
   }
 }
 
+/**
+ * Read this session's active task_id from `.NeuroStrata/active_session.json`
+ * so the plugin can forward it as parent_task_id on candidate submission,
+ * reaching the server-side auto-commit gate (task_id.is_some()) from the live
+ * hook. The session's own entry counts first; without one, a file carrying the
+ * per-session map yields nothing (#517), and a file an older daemon wrote
+ * without the map keeps the top-level task.
+ */
 export function readActiveTaskId(
   projectRoot: string,
   sessionId?: string | null
