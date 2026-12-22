@@ -9211,6 +9211,8 @@ function recordBeforeHandled(
     } else {
       key = beforeHandledPathKey(namespace, entry.path)
     }
+    // A sibling's record for the same memory is its own entry.
+    if (agent) key += `\u0000${agent}`
     // Re-record at the newest position so the bound evicts the stalest.
     beforeHandledTouches.delete(key)
     beforeHandledTouches.set(key, {
@@ -9248,7 +9250,9 @@ function consumeBeforeHandled(
       continue
     }
     if (entry.epoch !== epoch) continue
-    if ((entry.agent ?? '') !== (agent ?? '')) continue
+    // Only two named, different subagents never pair: a host may name the
+    // agent on one event of the pair only.
+    if (entry.agent && agent && entry.agent !== agent) continue
     if (
       entry.session !== undefined &&
       session !== undefined &&
@@ -12282,6 +12286,8 @@ const executeBeforeHandler = async (input: any): Promise<any> => {
   // handler pairs with (F0372).
   let recallPairSession: string | undefined
   let recallPairAgent: string | undefined
+  // The epoch the lookup ran in: a compaction during it makes the pair stale.
+  let recallPairEpoch = 0
   if (isFileTouchTool(toolName)) {
     const files = extractFilePaths(args, altArgs, input?.input).map((f) =>
       absoluteToolPath(f, agentDirFromCtx(pluginCtx))
@@ -12304,6 +12310,7 @@ const executeBeforeHandler = async (input: any): Promise<any> => {
       : sessionId
     recallPairSession = prefetchSessionId ?? undefined
     recallPairAgent = agentId
+    recallPairEpoch = currentSessionEpoch(recallPairSession)
     recalls = await prefetchMemoriesForFiles(config.namespace, files, {
       recordLedgerDir: config.projectRoot,
       projectRoot: config.projectRoot,
@@ -12334,7 +12341,7 @@ const executeBeforeHandler = async (input: any): Promise<any> => {
         return r.memoryIds.map((memoryKey) => ({ memoryKey, path: r.path }))
       }),
       recallPairSession,
-      currentSessionEpoch(recallPairSession),
+      recallPairEpoch,
       recallPairAgent
     )
   }

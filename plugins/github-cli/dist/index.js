@@ -7385,6 +7385,9 @@ function recordBeforeHandled(namespace, entries, session, epoch = 0, agent) {
         else {
             key = beforeHandledPathKey(namespace, entry.path);
         }
+        // A sibling's record for the same memory is its own entry.
+        if (agent)
+            key += `\u0000${agent}`;
         // Re-record at the newest position so the bound evicts the stalest.
         beforeHandledTouches.delete(key);
         beforeHandledTouches.set(key, {
@@ -7418,7 +7421,9 @@ function consumeBeforeHandled(namespace, path, session, epoch = 0, agent) {
         }
         if (entry.epoch !== epoch)
             continue;
-        if ((entry.agent ?? '') !== (agent ?? ''))
+        // Only two named, different subagents never pair: a host may name the
+        // agent on one event of the pair only.
+        if (entry.agent && agent && entry.agent !== agent)
             continue;
         if (entry.session !== undefined &&
             session !== undefined &&
@@ -9941,6 +9946,8 @@ const executeBeforeHandler = async (input) => {
     // handler pairs with (F0372).
     let recallPairSession;
     let recallPairAgent;
+    // The epoch the lookup ran in: a compaction during it makes the pair stale.
+    let recallPairEpoch = 0;
     if (isFileTouchTool(toolName)) {
         const files = extractFilePaths(args, altArgs, input?.input).map((f) => absoluteToolPath(f, agentDirFromCtx(pluginCtx)));
         const sessionId = hostSessionId ?? activeSessionId;
@@ -9959,6 +9966,7 @@ const executeBeforeHandler = async (input) => {
             : sessionId;
         recallPairSession = prefetchSessionId ?? undefined;
         recallPairAgent = agentId;
+        recallPairEpoch = currentSessionEpoch(recallPairSession);
         recalls = await prefetchMemoriesForFiles(config.namespace, files, {
             recordLedgerDir: config.projectRoot,
             projectRoot: config.projectRoot,
@@ -9986,7 +9994,7 @@ const executeBeforeHandler = async (input) => {
             if (r.memoryIds.length === 0)
                 return r.hasPointer ? [{ path: r.path }] : [];
             return r.memoryIds.map((memoryKey) => ({ memoryKey, path: r.path }));
-        }), recallPairSession, currentSessionEpoch(recallPairSession), recallPairAgent);
+        }), recallPairSession, recallPairEpoch, recallPairAgent);
     };
     if (block) {
         input.additionalContext = block;

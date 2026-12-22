@@ -9115,7 +9115,7 @@ pub(crate) async fn claim_into(
                 // goes to the history. A subagent resuming the session's own
                 // claim leaves the session the holder.
                 claim::replace_holder(&mut held, holder, &at, claim::EndReason::SessionEnded);
-            } else if revive || due || backfilled || taken_back {
+            } else if revive || due || backfilled || taken_back || repaired {
                 claim::revive(&mut held, &at);
             }
             held.branch = branch;
@@ -10401,7 +10401,9 @@ pub async fn handle_task_update(
                     .and_then(claim::read_claim)
                     .is_some_and(|c| {
                         c.ended.is_none()
-                            && c.holder.agent_id.is_some()
+                            && (c.holder.agent_id.is_some()
+                                || c.corrupt_downgraded
+                                || c.holder_unknown)
                             && Some(&c.holder.session_id) == caller_session.as_ref()
                     });
             if claiming && caller_session.is_some() && (from_blocked || unclaimed || subagents) {
@@ -43461,6 +43463,8 @@ exit 0
         let (vec, mut payload) = store.get("MyProj", &ids[1]).await.unwrap().unwrap();
         let saved = payload.metadata["task"]["claim"].clone();
         payload.metadata["task"]["claim"] = json!({ "holder": 7 });
+        // Without a branch, the sibling's claim stores the claim again.
+        let kept_branch = payload.metadata["task"]["branch"].take();
         store
             .upsert("MyProj", &ids[1], vec.clone(), payload.clone())
             .await
@@ -43483,6 +43487,8 @@ exit 0
         claim(Some("sub-2")).await;
         let sibling = rows().await;
         assert_eq!(sibling[1]["corrupt_downgraded"], true, "{}", sibling[1]);
+        let (_, stored) = store.get("MyProj", &ids[1]).await.unwrap().unwrap();
+        assert_eq!(stored.metadata["task"]["claim"]["holder_unknown"], true);
         claim(None).await;
         let repaired = rows().await;
         assert!(
@@ -43491,6 +43497,7 @@ exit 0
             repaired[1]
         );
         payload.metadata["task"]["claim"] = saved;
+        payload.metadata["task"]["branch"] = kept_branch;
         store.upsert("MyProj", &ids[1], vec, payload).await.unwrap();
 
         // The session claims it itself: the task is its own again.

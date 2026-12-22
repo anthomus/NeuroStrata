@@ -1061,6 +1061,9 @@ pub fn replace_holder(claim: &mut Claim, new: Holder, at: &str, reason: EndReaso
     });
     archive(claim, ended);
     install(claim, new, at);
+    // A new holder named by the caller is known.
+    claim.corrupt_downgraded = false;
+    claim.holder_unknown = false;
 }
 
 fn install(claim: &mut Claim, holder: Holder, at: &str) {
@@ -1266,7 +1269,7 @@ pub fn claim_view(c: &Claim, state: KernelClaimState) -> Value {
         "history": redacted_history_view(&c.history),
         // True when the stored object was unreadable and this view is the
         // old fields' downgrade: the caller can tell it lost the history.
-        "corrupt_downgraded": c.corrupt_downgraded,
+        "corrupt_downgraded": c.corrupt_downgraded || c.holder_unknown,
     })
 }
 
