@@ -2578,7 +2578,7 @@ test("a subagent's guard and task calls wait for a slow parent lookup", async ()
         namespace: 'SlowParentNs',
         bearerToken: 't',
         strictMode: true,
-        requestTimeoutMs: 2000
+        requestTimeoutMs: 5000
       },
       session: {
         hook: (name, fn) => (hooks[name] = fn),
@@ -2629,6 +2629,255 @@ test("a subagent's guard and task calls wait for a slow parent lookup", async ()
     assert.equal(args.agent_id, 'ses_kid2')
   } finally {
     server.close()
+    resetModuleState()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+/** A daemon that allows every guard call and records each tools/call. */
+async function allowingDaemon() {
+  const calls = []
+  const server = http.createServer((req, res) => {
+    let body = ''
+    req.on('data', (c) => (body += c))
+    req.on('end', () => {
+      const rpc = body ? JSON.parse(body) : {}
+      if (rpc.method === 'tools/call') calls.push(rpc.params)
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(
+        req.url === '/session/event'
+          ? JSON.stringify({ ok: true, did: [], skipped: null })
+          : JSON.stringify({
+              jsonrpc: '2.0',
+              id: rpc.id ?? 1,
+              result: {
+                tools: [
+                  { name: 'neurostrata_guard_validate' },
+                  { name: 'neurostrata_task_update' }
+                ],
+                content: [{ type: 'text', text: '{"verdict":"allow"}' }]
+              }
+            })
+      )
+    })
+  })
+  await new Promise((done) => server.listen(0, '127.0.0.1', done))
+  return {
+    calls,
+    endpoint: `http://127.0.0.1:${server.address().port}/mcp`,
+    close: () => server.close()
+  }
+}
+
+/** The plugin set up in strict mode with a short per-call limit, its
+ *  execute.before handler and its session hooks. */
+async function setupIdentityPlugin(daemon, prefix, session, event) {
+  const root = canonicalTempDir(prefix)
+  mkdirSync(join(root, '.git'))
+  mkdirSync(join(root, '.NeuroStrata'))
+  let before
+  const hooks = {}
+  await plugin.setup({
+    directory: root,
+    config: {
+      endpoint: daemon.endpoint,
+      namespace: 'IdentityNs',
+      bearerToken: 't',
+      strictMode: true,
+      requestTimeoutMs: 300
+    },
+    session: { hook: (name, fn) => (hooks[name] = fn), ...session },
+    tool: {
+      hook: async (name, cb) => {
+        if (name === 'execute.before') before = cb
+      }
+    },
+    event: event ?? { subscribe: () => stream([]) }
+  })
+  return { root, hooks, before: (input) => before(input) }
+}
+
+test('a task call or guard whose host never places the session is refused, not sent as a root', async () => {
+  const daemon = await allowingDaemon()
+  let asked = 0
+  const { root, before } = await setupIdentityPlugin(
+    daemon,
+    'ns-opencode-unplaced-',
+    {
+      get: () => {
+        asked++
+        return new Promise(() => {})
+      }
+    }
+  )
+  try {
+    const args = { id: 'task-x', namespace: 'IdentityNs', status: 'blocked' }
+    const t0 = Date.now()
+    await assert.rejects(
+      before({ tool: 'neurostrata_task_update', args, sessionID: 'ses_hung' }),
+      /did not say within 300 ms whether session ses_hung is a subagent/
+    )
+    assert.ok(Date.now() - t0 < 1500, 'the call is refused at the limit')
+    assert.equal(args.session_id, undefined, 'no guessed session is stamped')
+    const firstAsks = asked
+    await assert.rejects(
+      before({
+        tool: 'bash',
+        args: { command: 'cargo build' },
+        sessionID: 'ses_hung'
+      }),
+      /did not say within 300 ms/
+    )
+    assert.ok(asked > firstAsks, 'the next identity call asks the host again')
+    assert.equal(
+      daemon.calls.filter((c) => c.name === 'neurostrata_guard_validate')
+        .length,
+      0,
+      'the guard is never asked under a guessed session'
+    )
+  } finally {
+    daemon.close()
+    resetModuleState()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test("a subagent's task call waits for its known parent's own lookup", async () => {
+  const daemon = await allowingDaemon()
+  const events = drainedStream([
+    {
+      type: 'session.created',
+      data: {
+        sessionID: 'ses_c3',
+        parentID: 'ses_p3'
+      }
+    }
+  ])
+  const { root, before } = await setupIdentityPlugin(
+    daemon,
+    'ns-opencode-nested-',
+    {
+      get: ({ sessionID }) =>
+        new Promise((r) =>
+          setTimeout(
+            () =>
+              r(
+                sessionID === 'ses_p3'
+                  ? { id: sessionID, parentID: 'ses_r3' }
+                  : { id: sessionID }
+              ),
+            60
+          )
+        )
+    },
+    { subscribe: () => events }
+  )
+  try {
+    await events.drained
+    await new Promise((r) => setTimeout(r, 20))
+    const args = { id: 'task-n', namespace: 'IdentityNs', status: 'blocked' }
+    await before({ tool: 'neurostrata_task_update', args, sessionID: 'ses_c3' })
+    assert.equal(
+      args.session_id,
+      'ses_r3',
+      'the top of the chain, not the parent'
+    )
+    assert.equal(args.agent_id, 'ses_c3')
+  } finally {
+    daemon.close()
+    resetModuleState()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('a late host answer about a deleted session does not place its new life', async () => {
+  const daemon = await allowingDaemon()
+  let releaseOld
+  let asked = 0
+  let streamGo
+  const go = new Promise((r) => (streamGo = r))
+  let streamDone
+  const streamed = new Promise((r) => (streamDone = r))
+  const { root, before } = await setupIdentityPlugin(
+    daemon,
+    'ns-opencode-late-answer-',
+    {
+      get: ({ sessionID }) => {
+        asked++
+        if (asked === 1)
+          return new Promise(
+            (r) =>
+              (releaseOld = () => r({ id: sessionID, parentID: 'ses_old' }))
+          )
+        return Promise.resolve({ id: sessionID })
+      }
+    },
+    {
+      subscribe: () => ({
+        async *[Symbol.asyncIterator]() {
+          await go
+          yield { type: 'session.deleted', data: { sessionID: 'ses_lf' } }
+          yield { type: 'session.created', data: { sessionID: 'ses_lf' } }
+          streamDone()
+          await new Promise(() => {})
+        }
+      })
+    }
+  )
+  try {
+    const call = () => {
+      const args = { id: 'task-l', namespace: 'IdentityNs', status: 'blocked' }
+      return before({
+        tool: 'neurostrata_task_update',
+        args,
+        sessionID: 'ses_lf'
+      }).then(() => args)
+    }
+    await assert.rejects(call(), /did not say within/)
+    streamGo()
+    await streamed
+    await new Promise((r) => setTimeout(r, 20))
+    assert.equal((await call()).session_id, 'ses_lf')
+    releaseOld()
+    await new Promise((r) => setTimeout(r, 20))
+    const later = await call()
+    assert.equal(later.session_id, 'ses_lf', 'the old answer wrote nothing')
+    assert.equal(later.agent_id, undefined)
+  } finally {
+    daemon.close()
+    resetModuleState()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('opencode: a malformed or self parent field places no session, also for an ancestor', async () => {
+  const daemon = await recordingDaemon(5)
+  const { root, hooks } = await setupOpenCode(
+    daemon,
+    'ns-opencode-bad-parent-field-',
+    {
+      session: {
+        get: async ({ sessionID }) => {
+          if (sessionID === 'ses_num') return { id: sessionID, parentID: 42 }
+          if (sessionID === 'ses_self')
+            return { id: sessionID, parentID: sessionID }
+          if (sessionID === 'ses_kidm')
+            return { id: sessionID, parentID: 'ses_anc' }
+          return { id: sessionID, parentID: 7 }
+        }
+      },
+      event: { subscribe: () => stream([]) }
+    }
+  )
+  try {
+    await hooks.context(ctxFor('ses_num'))
+    await hooks.context(ctxFor('ses_self'))
+    await hooks.context(ctxFor('ses_kidm'))
+    await hooks.context(ctxFor('ses_anc'))
+    await new Promise((r) => setTimeout(r, 30))
+    assert.deepEqual(daemon.reports, [], 'none of them counts as a root')
+  } finally {
+    daemon.close()
     resetModuleState()
     rmSync(root, { recursive: true, force: true })
   }
