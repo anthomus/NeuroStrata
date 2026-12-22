@@ -3803,28 +3803,33 @@ fn persist_session_file_classified(
         }
     };
     // A proof is extra: it never replaces a session file it cannot read,
-    // which may hold state a person or a plugin can still recover.
-    if proof.is_some() {
-        let unusable = match std::fs::read_to_string(&session_path) {
-            // The `sessions` map too: a value of another shape would be
-            // replaced by an empty map.
-            Ok(text) => !serde_json::from_str::<Value>(&text).is_ok_and(|v| {
-                v.is_object()
-                    && v.get(SESSION_CLAIMS_KEY)
+    // which may hold state a person or a plugin can still recover. The one
+    // validated read is the state it writes from; only a missing file starts
+    // empty.
+    let mut active: Map<String, Value> = if proof.is_some() {
+        let parsed = match std::fs::read_to_string(&session_path) {
+            Ok(text) => serde_json::from_str::<Value>(&text)
+                .ok()
+                .and_then(|v| v.as_object().cloned())
+                .filter(|o| {
+                    o.get(SESSION_CLAIMS_KEY)
                         .is_none_or(|m| m.is_object() || m.is_null())
-            }),
-            Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+                }),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(Map::new()),
+            Err(_) => None,
         };
-        if unusable {
+        let Some(parsed) = parsed else {
             tracing::warn!(
                 operation = "persist_active_session",
                 path = %session_path.display(),
                 "the session file is unreadable or malformed; leaving it as it is and writing no session proof"
             );
             return;
-        }
-    }
-    let mut active: Map<String, Value> = read_session_object(&session_path).unwrap_or_default();
+        };
+        parsed
+    } else {
+        read_session_object(&session_path).unwrap_or_default()
+    };
 
     active.insert("namespace".to_string(), json!(namespace));
     let mut claims = take_session_claims(&mut active);
@@ -4210,6 +4215,18 @@ fn persist_session_file_classified(
             let uncertain =
                 sheltered.contains(sid.as_str()) || scan.unverified.contains(sid.as_str());
             if let Some(entry) = sessions.get_mut(&sid).and_then(Value::as_object_mut) {
+                // A taskless entry is signed again only as it stands now, under
+                // the lock: one replaced since the scan by an unsigned copy is
+                // not renewed (the proof this write adds is checked already).
+                let replaced = proof.is_none_or(|p| p.session != sid)
+                    && session_entry_task_ids(&Value::Object(entry.clone())).is_empty()
+                    && entry_signed(
+                        namespace,
+                        &sid,
+                        &canonical_root,
+                        &Value::Object(entry.clone()),
+                    ) == Some(false);
+                let live = live && !replaced;
                 if live {
                     if let Some(att) = session_attestation(namespace, &sid, &canonical_root) {
                         entry.insert("attestation".to_string(), json!(att));
@@ -5827,13 +5844,32 @@ fn session_proof_present(root: &std::path::Path, namespace: &str, session: &str)
 /// The task field that records the principal a claim was taken under.
 pub(super) const CLAIM_PRINCIPAL_KEY: &str = "claim_principal";
 
-/// The principal the task's current claim was taken under, when recorded.
+/// The record of the principal a claim was taken under: `{principal,
+/// claimed_at}`. The claim's own `claimed_at` binds it to that claim cycle, so
+/// a later claim of the task (through `task_update`, after a release) that did
+/// not write it again finds a record of another cycle and is not matched.
+pub(super) fn claim_principal_record(principal: &str, task: &Value) -> Value {
+    let claim = claim::read_claim(task);
+    json!({
+        "principal": principal,
+        "session": claim.as_ref().map(|c| c.holder.session_id.clone()),
+        "claimed_at": claim.and_then(|c| c.claimed_at),
+    })
+}
+
+/// The principal the task's current claim was taken under, when recorded for
+/// this claim cycle.
 fn claim_principal(payload: &MemoryPayload) -> Option<&str> {
-    payload
-        .metadata
-        .get("task")?
-        .get(CLAIM_PRINCIPAL_KEY)?
-        .as_str()
+    let task = payload.metadata.get("task")?;
+    let record = task.get(CLAIM_PRINCIPAL_KEY)?;
+    let current = claim::read_claim(task)?;
+    let same_cycle = current.claimed_at.is_some()
+        && record.get("claimed_at").and_then(Value::as_str) == current.claimed_at.as_deref()
+        && record.get("session").and_then(Value::as_str)
+            == Some(current.holder.session_id.as_str());
+    same_cycle
+        .then(|| record.get("principal")?.as_str())
+        .flatten()
 }
 
 /// The folder the claim came from (its `cwd`, which the stdio proxy stamps
@@ -10147,10 +10183,11 @@ pub async fn task_claim_with_delivery(
         );
         // The principal the claim is taken under: a later repeat of the
         // claim may sign a new folder for its session only as this principal.
-        obj.insert(
-            CLAIM_PRINCIPAL_KEY.to_string(),
-            json!(crate::server::current_authenticated_principal()),
+        let record = claim_principal_record(
+            &crate::server::current_authenticated_principal(),
+            &Value::Object(obj.clone()),
         );
+        obj.insert(CLAIM_PRINCIPAL_KEY.to_string(), record);
     }
     if let Err(e) = save_task(
         &store,

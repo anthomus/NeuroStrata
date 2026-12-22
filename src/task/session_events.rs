@@ -1818,8 +1818,8 @@ async fn hand_over_session(
         let mut noted = annotate(&task, &note_ctx(&task, new, note));
         claim::write_claim(task_obj_mut(&mut noted.payload), &c, None);
         // The claim now runs under the start report's principal.
-        task_obj_mut(&mut noted.payload)
-            .insert(super::CLAIM_PRINCIPAL_KEY.to_string(), json!(principal));
+        let record = super::claim_principal_record(principal, &task_value(&noted));
+        task_obj_mut(&mut noted.payload).insert(super::CLAIM_PRINCIPAL_KEY.to_string(), record);
         keep_legacy_lease(&task, &mut noted);
         let task = noted;
         if let Err(e) = save_task(store, namespace, &task.id, vector, task.payload.clone()).await {
@@ -5192,6 +5192,66 @@ mod tests {
             reply["skipped"],
             json!("caller is not authorized for this session event"),
             "{reply}"
+        );
+    }
+
+    /// A claim taken through `task_update` after another principal's claim
+    /// was released does not inherit that principal: the earlier principal
+    /// repeating the new holder's claim gets no folder signed.
+    #[tokio::test]
+    async fn a_released_claims_principal_does_not_carry_to_the_next_claim() {
+        ensure_test_credential_tokens();
+        let f = fixture().await;
+        let wt = side_worktree(&f);
+        let other = f.repo.path().join("other-worktree");
+        git(
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "other",
+                &other.to_string_lossy(),
+            ],
+            f.repo.path(),
+        );
+        let id = crate::server::with_authenticated_principal(
+            "alice",
+            claim_for_worktree(&f, "ses-a", &wt),
+        )
+        .await;
+        let emb: Arc<dyn Embedder> = Arc::new(StubEmbedder);
+        let update = |session: &str, status: &str| json!({ "namespace": NS, "id": id, "session_id": session, "status": status, "worktree": wt });
+        let released =
+            super::super::handle_task_update(update("ses-a", "open"), emb.clone(), f.store.clone())
+                .await;
+        assert!(!released.starts_with("ERROR"), "{released}");
+        let taken = crate::server::with_authenticated_principal(
+            "bob",
+            super::super::handle_task_update(update("ses-b", "in_progress"), emb, f.store.clone()),
+        )
+        .await;
+        assert!(!taken.starts_with("ERROR"), "{taken}");
+        assert_eq!(claim_of(&f.store, &id).await.holder.session_id, "ses-b");
+        let repeat = crate::server::with_authenticated_principal(
+            "alice",
+            super::super::handle_task_claim(
+                json!({
+                    "namespace": NS, "id": id, "session_id": "ses-b",
+                    "worktree": wt, "cwd": other.to_string_lossy(),
+                }),
+                f.store.clone(),
+            ),
+        )
+        .await;
+        assert!(!repeat.starts_with("ERROR"), "{repeat}");
+        let signed = std::fs::read_to_string(active_session_path(&other))
+            .ok()
+            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+            .is_some_and(|v| v["sessions"]["ses-b"]["attestation"].is_string());
+        assert!(
+            !signed,
+            "the released claim's principal signed ses-b into another folder"
         );
     }
 
