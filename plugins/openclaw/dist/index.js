@@ -10975,6 +10975,10 @@ function createOpenClawShim() {
         const toolName = normalizeOpenClawToolName(asString(event.tool_name) ?? asString(event.toolName) ?? '');
         const rawInput = event.tool_input ?? event.input ?? event.args ?? {};
         const toolInput = asRecord(rawInput);
+        const hostSession = asString(event.session_id) ??
+            asString(event.sessionID) ??
+            asString(event.sessionId);
+        const hostAgentId = asString(event.agent_id) ?? asString(event.agentId);
         if (hookEventName !== 'PreToolUse') {
             if (hookEventName === 'Stop' && typeof event.transcript === 'string') {
                 try {
@@ -10990,13 +10994,13 @@ function createOpenClawShim() {
             const targets = [toolInput];
             for (const key of ['input', 'args']) {
                 const nested = asRecord(toolInput[key]);
-                if (Object.keys(nested).length > 0)
+                if (Object.keys(nested).length > 0 && !targets.includes(nested))
                     targets.push(nested);
             }
-            await guardSubagentPromptInjection(targets, config.namespace, 
-            // OpenClaw claims do not carry the host session id yet (#790): the
-            // launch uses only the task this process saw claimed.
-            launchTaskId);
+            // Claims carry the host session id (#919), so the launch gets only a
+            // task that session holds. A host that sends no id keeps the task this
+            // process saw claimed.
+            await guardSubagentPromptInjection(targets, config.namespace, launchTaskId, hostSession, hostAgentId);
             return {
                 hookSpecificOutput: {
                     hookEventName: 'PreToolUse',
@@ -11007,9 +11011,7 @@ function createOpenClawShim() {
         }
         const fileOpType = OPENCLAW_FILE_OP_TOOLS[toolName];
         const hookOpts = {
-            sessionId: asString(toolInput.session_id) ??
-                asString(event.session_id) ??
-                activeSessionId,
+            sessionId: hostSession ?? activeSessionId,
             taskId: asString(toolInput.active_task_id) ?? activeTaskId,
             worktree: asString(toolInput.worktree) ??
                 asString(toolInput.cwd) ??
@@ -11017,6 +11019,8 @@ function createOpenClawShim() {
                 sessionProjectDir ??
                 process.cwd()
         };
+        const scoped = addSessionWorktree(toolName, toolInput, sessionProjectDir ?? asString(event.cwd) ?? process.cwd());
+        const stamped = stampHarnessSessionId(toolName, toolInput, hostSession, hostAgentId);
         if (fileOpType) {
             const path = asString(toolInput.path) ?? asString(toolInput.filePath) ?? '';
             await markFile(path, event.tool_use_id ?? event.toolUseId);
@@ -11031,14 +11035,12 @@ function createOpenClawShim() {
         if (OPENCLAW_SHELL_TOOLS.includes(toolName)) {
             return guardToHookResponse(await runActionGuard(toolName, JSON.stringify(toolInput), hookOpts));
         }
-        const scoped = addSessionWorktree(toolName, toolInput, sessionProjectDir ?? asString(event.cwd) ?? process.cwd());
         if (toolName.includes('neurostrata_task_claim') ||
             toolName.includes('neurostrata_task_update') ||
             toolName.includes('neurostrata_task_complete')) {
             // Only the host event's session id names this session: the tool's
             // caller-supplied session_id argument must never repoint the
             // working-set scope (#517).
-            const hostSession = asString(event.session_id);
             if (hostSession)
                 activeSessionId = hostSession;
             const taskId = asString(toolInput.id) ?? activeTaskId;
@@ -11060,7 +11062,7 @@ function createOpenClawShim() {
             hookSpecificOutput: {
                 hookEventName: 'PreToolUse',
                 permissionDecision: 'allow',
-                ...(scoped ? { updatedInput: toolInput } : {})
+                ...(scoped || stamped ? { updatedInput: toolInput } : {})
             }
         };
     }
