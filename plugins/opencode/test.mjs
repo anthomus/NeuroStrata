@@ -1931,55 +1931,6 @@ test('opencode: a first context places a session the stream had not, so its end 
   }
 })
 
-test('opencode: a slow report of one session does not hold another session start', async () => {
-  // Reports are ordered per session: one session's slow start does not use
-  // up another session's wait before its own start is even sent.
-  const daemon = await recordingDaemon((kind, report) =>
-    report.session_id === 'ses_slow' ? 1200 : 5
-  )
-  let release
-  const released = new Promise((r) => (release = r))
-  const { root, hooks } = await setupOpenCode(
-    daemon,
-    'ns-opencode-independent-',
-    {
-      event: {
-        subscribe: () => ({
-          async *[Symbol.asyncIterator]() {
-            await released
-            yield {
-              type: 'session.created',
-              location: { directory: root },
-              data: { sessionID: 'ses_slow', location: { directory: root } }
-            }
-          }
-        })
-      }
-    }
-  )
-  try {
-    release()
-    await settle(daemon.reports, 1)
-    const t0 = Date.now()
-    await hooks.context(ctxFor('ses_fast'))
-    assert.ok(
-      Date.now() - t0 < 600,
-      'the fast session did not wait on the slow one'
-    )
-    assert.deepEqual(
-      daemon.reports.map((r) => [r.kind, r.session_id]),
-      [
-        ['start', 'ses_slow'],
-        ['start', 'ses_fast']
-      ]
-    )
-  } finally {
-    daemon.close()
-    resetModuleState()
-    rmSync(root, { recursive: true, force: true })
-  }
-})
-
 test('opencode /new reports a start that replaces nothing', async () => {
   const daemon = await lifecycleDaemon()
   const root = canonicalTempDir('ns-opencode-new-')
