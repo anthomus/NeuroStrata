@@ -2551,13 +2551,9 @@ async fn _with_watch_inner(call: McpCall) -> Value {
                                 // handler's outcome decides, not the receipt
                                 // status: that scans the memories' text too.
                                 let lookup_paths: Vec<String> = if file_touch_text.is_some() {
-                                    crate::task::tool_receipts::file_touch_looked_up_paths(
-                                        &result_text,
-                                    )
+                                    file_touch_looked_up_paths(&result_text)
                                 } else if name == "neurostrata_memories_for_file"
-                                    && crate::task::tool_receipts::memories_for_file_lookup_ran(
-                                        &result_text,
-                                    )
+                                    && memories_for_file_lookup_ran(&result_text)
                                 {
                                     args_ref
                                         .and_then(|a| a.get("path"))
@@ -3439,6 +3435,31 @@ fn file_touch_path_key(path: &str) -> String {
     } else {
         joined
     }
+}
+
+/// Whether a direct `memories_for_file` reply is a lookup that ran: its
+/// top-level `status` is `success` or `empty` (nothing governs the file).
+/// Judged from the handler's own outcome field, never from the memories'
+/// text, so a returned rule that mentions an error still counts.
+fn memories_for_file_lookup_ran(reply: &str) -> bool {
+    serde_json::from_str::<Value>(reply)
+        .ok()
+        .and_then(|v| v.get("status").and_then(Value::as_str).map(String::from))
+        .is_some_and(|s| s == "success" || s == "empty")
+}
+
+/// The files a `file_touch` reply looked up without error, in reply order.
+fn file_touch_looked_up_paths(reply: &str) -> Vec<String> {
+    let Ok(v) = serde_json::from_str::<Value>(reply) else {
+        return Vec::new();
+    };
+    v.get("files")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|f| f.get("error").is_none())
+        .filter_map(|f| f.get("path").and_then(Value::as_str).map(String::from))
+        .collect()
 }
 
 /// `neurostrata_context_plan` with `trigger: "file_touch"`: the governing

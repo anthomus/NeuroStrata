@@ -735,31 +735,6 @@ pub fn file_touch_receipt_text(reply: &str) -> Option<String> {
     Some(json!({ "memories": memories }).to_string())
 }
 
-/// Whether a direct `memories_for_file` reply is a lookup that ran: its
-/// top-level `status` is `success` or `empty` (nothing governs the file).
-/// Judged from the handler's own outcome field, never from the memories'
-/// text, so a returned rule that mentions an error still counts.
-pub fn memories_for_file_lookup_ran(reply: &str) -> bool {
-    serde_json::from_str::<Value>(reply)
-        .ok()
-        .and_then(|v| v.get("status").and_then(Value::as_str).map(String::from))
-        .is_some_and(|s| s == "success" || s == "empty")
-}
-
-/// The files a `file_touch` reply looked up without error, in reply order.
-pub fn file_touch_looked_up_paths(reply: &str) -> Vec<String> {
-    let Ok(v) = serde_json::from_str::<Value>(reply) else {
-        return Vec::new();
-    };
-    v.get("files")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter(|f| f.get("error").is_none())
-        .filter_map(|f| f.get("path").and_then(Value::as_str).map(String::from))
-        .collect()
-}
-
 /// For `neurostrata_taxonomy` dispatch only: recover the requested operation
 /// from call args when the handler response carried no top-level `operation`
 /// (e.g. an error path). Never stores raw args — only the bounded op string.
