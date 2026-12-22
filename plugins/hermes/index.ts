@@ -404,6 +404,7 @@ function createHermesShim() {
     name: string
     args: Record<string, unknown>
     session_id?: string
+    agent_id?: string
   }): Promise<HermesGuard> {
     const { session_id, active_task_id, worktree } = callState(call)
     const scopedMutations = getMutationsSinceNote(
@@ -423,6 +424,8 @@ function createHermesShim() {
       const text = await mcpClient.callTool('neurostrata_guard_validate', {
         namespace: config.namespace,
         session_id,
+        // The host's subagent: its own claim is the task the edit is for.
+        ...(call.agent_id ? { agent_id: call.agent_id } : {}),
         active_task_id,
         worktree,
         action_type: actionType,
@@ -558,7 +561,8 @@ function createHermesShim() {
       const guard = await runMutatingToolGuard({
         name,
         args,
-        session_id: hostSession ?? activeSessionId ?? undefined
+        session_id: hostSession ?? activeSessionId ?? undefined,
+        agent_id: hostSession ? hostAgentId : undefined
       })
       if (guard.verdict === 'reject') {
         console.warn('[NeuroStrata] Guard rejected mutating tool', guard.log)
@@ -667,7 +671,8 @@ function createHermesShim() {
       const guard = await runMutatingToolGuard({
         name,
         args: toolInput,
-        session_id: hostSession ?? activeSessionId ?? undefined
+        session_id: hostSession ?? activeSessionId ?? undefined,
+        agent_id: hostSession ? hostAgentId : undefined
       })
       if (guard.verdict === 'reject') {
         return {

@@ -2152,6 +2152,15 @@ export function addSessionWorktree(
   return true
 }
 
+/** The host's session id, in each spelling a host uses for it. */
+function hostSessionOf(event: any): string | undefined {
+  return (
+    asString(event?.sessionID) ??
+    asString(event?.session_id) ??
+    asString(event?.sessionId)
+  )
+}
+
 /**
  * Stamp the harness's own session id on every task-scoped call and graph-first
  * lookup (#433 point 2). A claim records the id, an update carries it even when
@@ -10499,6 +10508,8 @@ export async function resolveSubagentPromptInjection(
     // An agent_id that is neither absent nor a name is no proof of whose
     // claim it is: the row is not this caller's.
     if (rec.agent_id != null && !holder?.trim()) return 0
+    // An unreadable claim lost its holder's agent: it may be a subagent's.
+    if (rec.corrupt_downgraded === true) return 0
     // An OpenCode child's claim made before its parent was known carries the
     // child's own session id: it is the child's own, as a subagent claim is.
     const childOwn =
@@ -10688,9 +10699,7 @@ function trackNativeTaskToolCall(
   )
     return
   const sessionId =
-    asString(payloadArgs.session_id) ??
-    asString(outerInput?.session_id) ??
-    asString(outerInput?.sessionID)
+    asString(payloadArgs.session_id) ?? hostSessionOf(outerInput)
   if (sessionId) activeSessionId = sessionId
   const taskId = asString(payloadArgs.id)
   const resetSessionId = sessionId ?? activeSessionId
@@ -11868,9 +11877,7 @@ const executeAfterHandler = async (
                   ? event.content
                   : ''
 
-  const sessionId = asString(
-    event?.sessionID ?? event?.session_id ?? meta?.sessionID ?? meta?.session_id
-  )
+  const sessionId = hostSessionOf(event) ?? hostSessionOf(meta)
   if (
     sessionId &&
     sessionParentLookupNeeded(sessionId, effectiveProjectRoot(config))
@@ -12123,18 +12130,19 @@ const executeBeforeHandler = async (input: any): Promise<any> => {
   const args = firstRecord(input?.input, input?.args, input)
   const altArgs = asRecord(input?.args)
   addSessionWorktree(toolName, args, effectiveProjectRoot(config))
-  const hostSessionId =
-    asString(input?.sessionID) ??
-    asString(input?.session_id) ??
-    asString(input?.sessionId)
+  const hostSessionId = hostSessionOf(input)
   // A host that names its subagent: the claim and the launch are that
   // agent's. OpenCode names none; its child session id stands in for it.
-  // Read only from an event that wraps the arguments: in an event that is
-  // the arguments, an agent_id is the agent's own, not the host's.
-  const hostAgentId =
-    args !== input
-      ? (asString(input?.agent_id) ?? asString(input?.agentId))
-      : undefined
+  // Read only from an event that wraps the arguments (an object, or a raw
+  // patch string): in an event that is the arguments, an agent_id is the
+  // agent's own, not the host's.
+  const wraps =
+    args !== input ||
+    typeof input?.input === 'string' ||
+    typeof input?.args === 'string'
+  const hostAgentId = wraps
+    ? (asString(input?.agent_id) ?? asString(input?.agentId))
+    : undefined
   for (const target of new Set([args, altArgs]))
     stampHarnessSessionId(toolName, target, hostSessionId, hostAgentId)
 
@@ -12828,6 +12836,10 @@ export async function handleHookEvent(
           const text = await mcpClient.callTool('neurostrata_guard_validate', {
             namespace: config.namespace,
             session_id,
+            // The host's subagent: its own claim is the task the edit is for.
+            ...(touchSession.agentId && session_id === eventSessionId
+              ? { agent_id: touchSession.agentId }
+              : {}),
             active_task_id,
             worktree,
             action_type: toolNameRaw,

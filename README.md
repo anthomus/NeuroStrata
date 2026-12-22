@@ -12,7 +12,7 @@ Most AI coding tools force an impossible trade-off: either settle for flat markd
 
 Through **one unified MCP interface**, NeuroStrata gives your coding agents **six distinct ways to think, remember, plan, and verify work**—combining an embedded vector & property graph database, a six-language Tree-sitter AST software graph, a W3C RDF/SPARQL/SHACL semantic layer with RDFS/OWL closure, three alternative deterministic retrieval surfaces, digital-twin state versioning, and binary-enforced task gates.
 
-And here is the best part: **100% of it is automated.** Your agent installs the plugins, wires the hooks, builds the knowledge graph, propagates context to every subagent, enforces its own completion gates, and upgrades itself across versions—**with zero manual configuration from you.**
+And here is the best part: **100% of it is automated.** Your agent installs the plugins, wires the hooks, builds the knowledge graph, gives a task's context to the subagents its session spawns, enforces its own completion gates, and upgrades itself across versions—**with zero manual configuration from you.**
 
 👉 **[Explore the Complete Feature & Benefit Catalog (`docs/features-api/feature-catalog.md`)](docs/features-api/feature-catalog.md)**
 
