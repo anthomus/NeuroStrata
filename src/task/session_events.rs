@@ -1803,7 +1803,8 @@ async fn hand_over_session(
     }
     rows.retain(|row| {
         let task = row_task(row);
-        already_handed_over(&task, old, new) || handover_candidate(&task, old, principal, now).is_some()
+        already_handed_over(&task, old, new)
+            || handover_candidate(&task, old, principal, now).is_some()
     });
     rows.sort_by_key(|row| {
         claim::read_claim(&task_value(&row_task(row))).is_some_and(|c| c.holder.agent_id.is_none())
