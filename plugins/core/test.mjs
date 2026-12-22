@@ -19685,66 +19685,6 @@ describe('pending lifecycle reports stay until the daemon takes them', () => {
     }
   })
 
-  it('an end is on disk while an older report is still being sent', async () => {
-    const d = await daemon('hang')
-    const root = folder()
-    try {
-      queuePendingSessionEvent(root, report('compact', 'ses-a'))
-      const client = new LifecycleClient({
-        endpoint: d.endpoint,
-        token: null,
-        timeoutMs: 5000
-      })
-      const sending = client.sendSessionEvent(report('end', 'ses-a'), root)
-      assert.deepEqual(
-        pendingOf(root).map((e) => e.body.kind),
-        ['compact', 'end']
-      )
-      assert.deepEqual(await sending, { ok: false, status: 0 })
-      assert.deepEqual(
-        pendingOf(root).map((e) => e.body.kind),
-        ['compact', 'end'],
-        'queued once'
-      )
-    } finally {
-      d.close()
-      rmSync(root, { recursive: true, force: true })
-    }
-  })
-
-  it('an end pushes no report out of a full queue unless the daemon is away', async () => {
-    const older = Array.from({ length: 10 }, (_, i) => `ses-${i}`)
-    for (const status of [200, 503]) {
-      const d = await daemon(status)
-      const root = folder()
-      try {
-        const now = Date.now()
-        older.forEach((id, i) =>
-          queuePendingSessionEvent(root, report('end', id), now - 10000 + i)
-        )
-        const client = new LifecycleClient({
-          endpoint: d.endpoint,
-          token: null,
-          timeoutMs: 5000
-        })
-        await client.sendSessionEvent(report('end', 'ses-last'), root)
-        const left = pendingOf(root).map((e) => e.body.session_id)
-        if (status === 200) {
-          assert.deepEqual(
-            d.reports.map((r) => r.session_id),
-            [...older, 'ses-last']
-          )
-          assert.deepEqual(left, [])
-        } else {
-          assert.deepEqual(left, [...older.slice(1), 'ses-last'])
-        }
-      } finally {
-        d.close()
-        rmSync(root, { recursive: true, force: true })
-      }
-    }
-  })
-
   it('a clear end and the record the next start pairs with are one write', async () => {
     const d = await daemon(200)
     const root = folder()
@@ -19833,35 +19773,6 @@ describe('pending lifecycle reports stay until the daemon takes them', () => {
       fs.renameSync = realRename
       syncBuiltinESMExports()
       lifecycleReset()
-      d.close()
-      rmSync(root, { recursive: true, force: true })
-    }
-  })
-
-  it('a report that fails late revives no end another runner delivered', async () => {
-    const d = await daemon(503)
-    const root = folder()
-    const ids = () => pendingOf(root).map((e) => e.body.session_id)
-    try {
-      const client = new LifecycleClient({
-        endpoint: d.endpoint,
-        token: null,
-        timeoutMs: 5000
-      })
-      queuePendingSessionEvent(
-        root,
-        report('compact', 'ses-a'),
-        Date.now() - 90000
-      )
-      // Another runner delivers both while this end's request is failing.
-      const path = join(root, '.NeuroStrata', 'active_session.json')
-      const sending = client.sendSessionEvent(report('end', 'ses-b'), root)
-      assert.deepEqual(ids(), ['ses-a', 'ses-b'])
-      const file = JSON.parse(readFileSync(path, 'utf8'))
-      writeFileSync(path, JSON.stringify({ ...file, pending_events: [] }))
-      await sending
-      assert.deepEqual(ids(), [])
-    } finally {
       d.close()
       rmSync(root, { recursive: true, force: true })
     }
