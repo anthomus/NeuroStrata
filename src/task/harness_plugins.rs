@@ -747,10 +747,12 @@ fn widen_legacy_session_scope(
 /// already runs the installer's runner. A user's own entries stay; an event
 /// value that is not a list is left alone.
 ///
-/// When `timeout_secs` is given, the installer's own hook command object
+/// When `timeout` is given, the installer's own hook command object
 /// carries `"timeout"` (seconds) so Claude Code does not kill a slow
 /// SessionEnd report before the daemon answers (neurostrata-a6q2 / #767).
-/// On refresh, a missing timeout is added to our own hook only; an existing
+/// On refresh, a missing timeout is added only to a hook whose command the
+/// given predicate accepts as the installer's exact one: a user's command
+/// that runs the runner and then more keeps its own limits. An existing
 /// timeout (including a user-set value) is left untouched.
 fn ensure_claude_hook(
     hooks: &mut serde_json::Map<String, Value>,
@@ -759,7 +761,7 @@ fn ensure_claude_hook(
     matcher_counts: impl Fn(Option<&str>) -> bool,
     cmd: &str,
     runs: &impl Fn(&str) -> bool,
-    timeout_secs: Option<u64>,
+    timeout: Option<(u64, &dyn Fn(&str) -> bool)>,
 ) {
     let Some(entries) = hooks
         .entry(event)
@@ -779,7 +781,7 @@ fn ensure_claude_hook(
                 .any(runs)
     });
     if present {
-        if let Some(timeout) = timeout_secs {
+        if let Some((timeout, exact)) = timeout {
             for entry in entries.iter_mut() {
                 if !matcher_counts(entry.get("matcher").and_then(Value::as_str)) {
                     continue;
@@ -791,7 +793,7 @@ fn ensure_claude_hook(
                     let owned = hook
                         .get("command")
                         .and_then(Value::as_str)
-                        .is_some_and(runs);
+                        .is_some_and(exact);
                     if owned && hook.get("timeout").is_none() {
                         hook["timeout"] = json!(timeout);
                     }
@@ -801,7 +803,7 @@ fn ensure_claude_hook(
         return;
     }
     let mut hook = json!({ "type": "command", "command": cmd });
-    if let Some(timeout) = timeout_secs {
+    if let Some((timeout, _)) = timeout {
         hook["timeout"] = json!(timeout);
     }
     let mut entry = json!({ "hooks": [hook] });
@@ -3263,6 +3265,12 @@ fn wire_harness_config(
                                 installer_hook_parts(command, abs_runner, project_root).is_some()
                             };
                             widen_legacy_session_scope(h_obj, runs);
+                            // The SessionEnd timeout goes only on the installer's
+                            // exact command, never on a user's that wraps it.
+                            let exact = |command: &str| {
+                                installer_hook_parts(command, abs_runner, project_root)
+                                    .is_some_and(|(_, repaired)| repaired == cmd)
+                            };
                             if may_add {
                                 // Each event gets the runner unless an entry
                                 // already runs it, beside the user's own hooks.
@@ -3339,7 +3347,7 @@ fn wire_harness_config(
                                     |_| true,
                                     &cmd,
                                     &runs,
-                                    Some(CLAUDE_SESSION_END_TIMEOUT_SECS),
+                                    Some((CLAUDE_SESSION_END_TIMEOUT_SECS, &exact)),
                                 );
                                 ensure_claude_hook(
                                     h_obj,
@@ -5477,6 +5485,44 @@ mod tests {
             json!(60),
             "user-set timeout preserved: {refreshed}"
         );
+    }
+
+    /// The timeout goes on the installer's exact command only: a user's
+    /// command that runs our runner and then more keeps its own limits.
+    #[test]
+    fn claude_session_end_timeout_skips_a_user_command_that_wraps_ours() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path();
+        std::fs::create_dir_all(root.join(".claude")).unwrap();
+        let cfg = root.join(".claude/settings.local.json");
+        let install = || {
+            auto_install_detected_plugins(
+                root,
+                ConfigNamespace::Set("example-project"),
+                Some("claude"),
+            )
+        };
+        install();
+        let mut doc: Value = serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
+        let list = doc["hooks"]["SessionEnd"][0]["hooks"]
+            .as_array_mut()
+            .unwrap();
+        list[0].as_object_mut().unwrap().remove("timeout");
+        let ours = list[0]["command"].as_str().unwrap().to_string();
+        let extended =
+            json!({ "type": "command", "command": format!("{ours} && project-policy-check") });
+        list.push(extended.clone());
+        std::fs::write(&cfg, serde_json::to_string_pretty(&doc).unwrap()).unwrap();
+        install();
+        let refreshed: Value =
+            serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
+        let list = &refreshed["hooks"]["SessionEnd"][0]["hooks"];
+        assert_eq!(
+            list[0]["timeout"],
+            json!(CLAUDE_SESSION_END_TIMEOUT_SECS),
+            "{list}"
+        );
+        assert_eq!(list[1], extended, "a user's command that extends ours");
     }
 
     #[test]
