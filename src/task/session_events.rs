@@ -55,11 +55,18 @@ const OCCURRED_AT_SKEW_SECS: i64 = 300;
 /// Coarse sanity ceiling for start/handover event stamps (grace is measured
 /// from event time); end/compact stamping uses the tighter skew bound above.
 const OCCURRED_AT_MAX_CEILING_SECS: i64 = 86_400;
+
+/// How long a start waits for another folder's session file to clean it.
+const CLEANUP_LOCK_WAIT: std::time::Duration = std::time::Duration::from_millis(50);
 /// A reason is a short opaque label; a longer one is cut, not refused.
 const REASON_MAX_CHARS: usize = 64;
 /// The `skipped` reason of a report whose folder the namespace does not own;
 /// the route answers it with HTTP 403.
 pub const FOLDER_NOT_AUTHORIZED: &str = "folder not authorized";
+/// The `skipped` reason when the project's registered root could not be
+/// read or is ambiguous: a store failure, so the report is answered `503`
+/// and sent again rather than dropped.
+pub const REGISTRY_UNREADABLE: &str = "registry root ambiguous/unreadable";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionEventKind {
@@ -204,7 +211,7 @@ pub(crate) async fn report_namespace_checked(
         Err(e) => {
             let msg = crate::registry::registry_error_message(&namespace, &e);
             tracing::warn!(namespace = %namespace, error = %msg, "session event refused: registry root ambiguous/unreadable");
-            return Err("registry root ambiguous/unreadable");
+            return Err(REGISTRY_UNREADABLE);
         }
     };
     let homes = super::session_home_dirs();
@@ -253,7 +260,9 @@ pub fn begin_recall_epoch(
 
 /// The HTTP status for a reply of [`handle_session_event`]: 403 for a folder
 /// the namespace does not own; 503 when the store failed a read or a write,
-/// so the plugin keeps the report and sends it again (a replay of what did
+/// the registry root is ambiguous (an operator may repair it), or a start could
+/// not name its session in the folder's session file, so the plugin keeps the
+/// report and sends it again (a replay of what did
 /// land is a no-op); else 200 (a skipped report is still accepted, so the
 /// plugin does not retry what can never succeed).
 pub fn http_status(reply: &Value) -> u16 {
@@ -471,6 +480,11 @@ pub(crate) async fn handle_session_event_at(
 ) -> Value {
     let namespace = match report_namespace_checked(&ev, &store).await {
         Ok(namespace) => namespace,
+        Err(REGISTRY_UNREADABLE) => {
+            let mut did = Outcome::default();
+            did.failed.push(REGISTRY_UNREADABLE.to_string());
+            return did.into_reply();
+        }
         Err(reason) => return reply(vec![], Some(reason)),
     };
     // The checks above proved these are present.
@@ -666,25 +680,72 @@ async fn replace_session(
     if moved.is_empty() && elsewhere.is_empty() {
         return;
     }
-    let golden = super::collect_golden_rules(store, namespace, None).await;
-    // Another folder's session file may still map `old` to a claim that
-    // moved: a refresh there drops that stale entry. It adds none for `new`,
-    // whose session file is the start folder's. A folder with no session
-    // file gets none. Only refresh folders the namespace owns (#680).
+    // The files' rules are replaced with these, so a failed read must not pass
+    // for an empty list: the start fails, and its replay writes the files.
+    let golden = match super::try_collect_golden_rules(store, namespace).await {
+        Ok(golden) => golden,
+        Err(e) => {
+            did.failed
+                .push(format!("could not read the Golden Rules: {e}"));
+            return;
+        }
+    };
     let registry_root = match super::registry_project_root(store, namespace).await {
         Ok(r) => r,
         Err(e) => {
             let msg = crate::registry::registry_error_message(namespace, &e);
             tracing::warn!(namespace = %namespace, error = %msg, "handover sweep refused: registry root ambiguous/unreadable");
+            did.failed.push(msg);
             return;
         }
     };
+    if !moved.is_empty() {
+        // The session file names every moved task under `new`; the one the
+        // resolver gives the session's own calls is written last, so it is the
+        // entry's primary task.
+        let root_str = root.to_string_lossy();
+        let caller = super::resolve::Caller {
+            session_id: new,
+            folder: Some(&root_str),
+            agent_id: None,
+        };
+        let primary =
+            super::resolve::active_task_for(&moved, &caller, |_| true).map(|r| r.id.clone());
+        let (first, last): (Vec<_>, Vec<_>) =
+            moved.iter().partition(|r| Some(&r.id) != primary.as_ref());
+        for row in first.into_iter().chain(last) {
+            super::refresh_active_session_file(
+                store,
+                root,
+                namespace,
+                &golden,
+                Some((&row.id, &row.payload)),
+                None,
+            )
+            .await;
+        }
+        // Without this entry the end of `new` is refused later, so a write that
+        // did not land (a busy file lock) fails the start, and its replay writes it.
+        let named = primary.or_else(|| moved.last().map(|row| row.id.clone()));
+        if !named.is_some_and(|id| session_file_names(root, new, &id)) {
+            did.failed
+                .push(format!("the session file does not name {new} yet"));
+        }
+    }
+    // Another folder's session file may still map `old` to a claim that
+    // moved: a refresh there drops that stale entry. It adds none for `new`,
+    // whose session file is the start folder's. A folder with no session
+    // file gets none. Only refresh folders the namespace owns (#680).
+    // After this folder's own write, and best effort: an entry left behind
+    // gives `old` no claim back (a report still needs one it holds), and a
+    // later refresh there can drop it.
     let homes = super::session_home_dirs();
     for folder in &elsewhere {
         // The folder comes from a stored claim field (untrusted): canonicalize
         // and validate against the namespace before sweeping (F0479).
         let other = super::resolve_session_root_dir(Path::new(folder));
-        if !active_session_path(&other).is_file() {
+        let file = active_session_path(&other);
+        if !file.is_file() {
             continue;
         }
         let denied =
@@ -702,34 +763,31 @@ async fn replace_session(
             );
             continue;
         }
+        // A busy file is skipped: the refresh would wait for it longer than the
+        // client waits for this reply. The try also clears an abandoned lock.
+        let free = tokio::task::spawn_blocking(move || {
+            super::SessionFileLock::acquire_blocking_within(&file, CLEANUP_LOCK_WAIT).is_ok()
+        });
+        if !free.await.unwrap_or(false) {
+            tracing::debug!(folder = %folder, "handover sweep skipped a busy session file");
+            continue;
+        }
         super::refresh_active_session_file(store, &other, namespace, &golden, None, None).await;
     }
-    if moved.is_empty() {
-        return;
-    }
-    // The session file names every moved task under `new`; the one the
-    // resolver gives the session's own calls is written last, so it is the
-    // entry's primary task.
-    let root_str = root.to_string_lossy();
-    let caller = super::resolve::Caller {
-        session_id: new,
-        folder: Some(&root_str),
-        agent_id: None,
-    };
-    let primary = super::resolve::active_task_for(&moved, &caller, |_| true).map(|r| r.id.clone());
-    let (first, last): (Vec<_>, Vec<_>) =
-        moved.iter().partition(|r| Some(&r.id) != primary.as_ref());
-    for row in first.into_iter().chain(last) {
-        super::refresh_active_session_file(
-            store,
-            root,
-            namespace,
-            &golden,
-            Some((&row.id, &row.payload)),
-            None,
-        )
-        .await;
-    }
+}
+
+/// Whether the session file in `root` names `task` under `session`.
+fn session_file_names(root: &Path, session: &str, task: &str) -> bool {
+    let path = root.join(".NeuroStrata").join("active_session.json");
+    super::read_session_object(&path).is_some_and(|mut file| {
+        super::take_session_claims(&mut file)
+            .get(session)
+            .is_some_and(|entry| {
+                super::session_entry_task_ids(entry)
+                    .iter()
+                    .any(|id| id == task)
+            })
+    })
 }
 
 struct Handoff<'a> {
@@ -1616,6 +1674,34 @@ async fn compact_session(
     note_session_tasks(w, session, handoff, false, event_at).await;
 }
 
+/// The folder `task`'s claim recorded, by the one derivation (`scope_of`,
+/// P3-11), when it is not `root`. None for a claim in `root` or with no folder.
+fn claim_folder_outside(task: &Task, root: &str) -> Option<String> {
+    claim::scope_of(Some(&task_value(task)))
+        .1
+        .filter(|w| !w.is_empty() && !crate::paths::same_location(w, root))
+}
+
+/// Adds `folder` unless the list already names that location.
+fn push_folder(folders: &mut Vec<String>, folder: String) {
+    if !folders
+        .iter()
+        .any(|f| crate::paths::same_location(f, &folder))
+    {
+        folders.push(folder);
+    }
+}
+
+/// Whether an earlier start already moved `task`'s claim from `old` to `new`,
+/// and `new` still holds it.
+fn already_handed_over(task: &Task, old: &str, new: &str) -> bool {
+    held_claim(task, new).is_some_and(|c| {
+        c.history.last().is_some_and(|past| {
+            past.holder.session_id == old && past.ended.reason == claim::EndReason::HandedOver
+        })
+    })
+}
+
 /// The claim `old` held on `task` until its own end, when the kernel lets
 /// it be handed over now: the daemon recorded that end within the grace. A
 /// claim `old` still holds never moves; the start's word that it replaces
@@ -1662,12 +1748,12 @@ fn live_claim_wedges_start(task: &Task, root_str: &str) -> bool {
 /// Start replacing `old`: every claim, in any folder of the namespace, that
 /// `old`'s own end closed within the grace moves to `new` (the same agent
 /// id) with one write per task. Returns the moved tasks in `root` (or with
-/// no folder recorded), for the session-file refresh: a claim in another
-/// folder belongs in that folder's file, not this one. Also returns those
-/// other folders, once each, whose session files may still name `old`.
-/// The folder is the moved claim's own. Subagents'
-/// claims move first, so the session's own claims carry the latest update,
-/// the order the session file and the resolver both rank by.
+/// no folder recorded), also those an earlier start of `new` moved, for the
+/// session-file refresh: a claim in another folder belongs in that folder's
+/// file, not this one. Also returns those other folders, once each, whose
+/// session files may still name `old`. The folder is the moved claim's own.
+/// Subagents' claims move first, so the session's own claims carry the latest
+/// update, the order the session file and the resolver both rank by.
 #[allow(clippy::too_many_arguments)]
 async fn hand_over_session(
     store: &Arc<dyn VectorStore>,
@@ -1715,7 +1801,11 @@ async fn hand_over_session(
             ));
         }
     }
-    rows.retain(|row| handover_candidate(&row_task(row), old, principal, now).is_some());
+    rows.retain(|row| {
+        let task = row_task(row);
+        already_handed_over(&task, old, new)
+            || handover_candidate(&task, old, principal, now).is_some()
+    });
     rows.sort_by_key(|row| {
         claim::read_claim(&task_value(&row_task(row))).is_some_and(|c| c.holder.agent_id.is_none())
     });
@@ -1729,6 +1819,21 @@ async fn hand_over_session(
                 continue;
             }
         };
+        // A start whose client hung up may have moved the claim without
+        // writing the session file. Its replay returns the task for that
+        // write and does not save it again.
+        if already_handed_over(&task, old, new) {
+            match claim_folder_outside(&task, &root_str) {
+                Some(w) => push_folder(&mut elsewhere, w),
+                None => moved.push(SearchResult {
+                    id: task.id,
+                    score: 0.0,
+                    payload: task.payload,
+                    evidence: None,
+                }),
+            }
+            continue;
+        }
         let Some(mut c) = handover_candidate(&task, old, principal, now) else {
             // Raced between listing and the lock (P3-15): the holder is
             // live again in this folder — report the start as not applied
@@ -1758,11 +1863,7 @@ async fn hand_over_session(
             agent_id: c.holder.agent_id.clone(),
         };
         c.legacy = false;
-        // The claim's folder by the one derivation (`scope_of`, P3-11), not
-        // a re-derivation beside `claim.rs`.
-        let folder = claim::scope_of(Some(&task_value(&task)))
-            .1
-            .filter(|w| !w.is_empty());
+        let folder = claim_folder_outside(&task, &root_str);
         claim::hand_over(&mut c, to, &at, note.clone());
         let mut noted = annotate(&task, &note_ctx(&task, new, note));
         claim::write_claim(task_obj_mut(&mut noted.payload), &c, None);
@@ -1778,10 +1879,8 @@ async fn hand_over_session(
         }
         did.did
             .push(json!({ "task_id": task.id, "action": "handed_over", "from": old }));
-        if let Some(w) = folder.filter(|w| !crate::paths::same_location(w, &root_str)) {
-            if !elsewhere.iter().any(|e| crate::paths::same_location(e, &w)) {
-                elsewhere.push(w);
-            }
+        if let Some(w) = folder {
+            push_folder(&mut elsewhere, w);
             continue;
         }
         moved.push(SearchResult {
@@ -2169,7 +2268,10 @@ mod tests {
         inner: Arc<dyn VectorStore>,
         fail_writes: AtomicBool,
         fail_list: AtomicBool,
+        fail_pinned: AtomicBool,
         fail_write_id: std::sync::Mutex<Option<String>>,
+        /// Reads of the registry row that still succeed; `None` fails none.
+        registry_reads_left: std::sync::Mutex<Option<usize>>,
     }
 
     impl crate::traits::AsAny for FlakyStore {
@@ -2300,6 +2402,16 @@ mod tests {
             self.inner.list(namespace, user_id, memory_type).await
         }
 
+        async fn list_pinned(
+            &self,
+            namespace: &str,
+        ) -> anyhow::Result<Vec<crate::traits::SearchResult>> {
+            if self.fail_pinned.load(Ordering::SeqCst) {
+                anyhow::bail!("injected list failure");
+            }
+            self.inner.list_pinned(namespace).await
+        }
+
         async fn generation_summary(
             &self,
             namespace: &str,
@@ -2313,6 +2425,14 @@ mod tests {
             namespace: &str,
             id: &str,
         ) -> anyhow::Result<Option<(Vec<f32>, crate::traits::MemoryPayload)>> {
+            if id == crate::registry::registry_row_id(namespace) {
+                if let Some(left) = self.registry_reads_left.lock().unwrap().as_mut() {
+                    if *left == 0 {
+                        anyhow::bail!("registry read failed");
+                    }
+                    *left -= 1;
+                }
+            }
             self.inner.get(namespace, id).await
         }
 
@@ -2415,7 +2535,9 @@ mod tests {
             inner: f.store.clone(),
             fail_writes: AtomicBool::new(true),
             fail_list: AtomicBool::new(false),
+            fail_pinned: AtomicBool::new(false),
             fail_write_id: std::sync::Mutex::new(None),
+            registry_reads_left: Default::default(),
         });
         let store: Arc<dyn VectorStore> = flaky.clone();
         let end = SessionEvent::from_json(&event("end", "ses-a", &f.root()));
@@ -3514,6 +3636,328 @@ mod tests {
             ids.contains(&"t-1-own") && ids.contains(&"t-2-sub"),
             "{file}"
         );
+    }
+
+    /// A start of `ses-c` replacing `ses-a` that stops right after the claims
+    /// moved, before any session file is written.
+    async fn interrupted_start(f: &Fixture, now: i64) {
+        let mut did = Outcome::default();
+        hand_over_session(
+            &f.store,
+            NS,
+            f.repo.path(),
+            "ses-a",
+            "ses-c",
+            "clear",
+            "admin",
+            now,
+            &mut did,
+        )
+        .await;
+    }
+
+    /// The plugin gives a start 1.5 s; when it hangs up, the daemon may have
+    /// moved the claims but not yet written the session file. The replayed
+    /// start writes it, so the new session's own end is accepted later.
+    #[tokio::test]
+    async fn a_replayed_start_writes_the_session_file_the_first_one_did_not() {
+        let f = fixture().await;
+        seed(&f.store, "t-1", ("ses-a", None), &f.root(), NOW).await;
+        send(&f, "admin", event("end", "ses-a", &f.root()), NOW + 1).await;
+        // The first start stops right after the claims moved.
+        interrupted_start(&f, NOW + 2).await;
+        assert_eq!(claim_of(&f.store, "t-1").await.holder.session_id, "ses-c");
+        assert!(!session_evidenced_in_root(f.repo.path(), NS, "ses-c"));
+        let moved = task_of(&f.store, "t-1").await;
+
+        let mut start = event("start", "ses-c", &f.root());
+        start["replaces"] = json!("ses-a");
+        let reply = send(&f, "admin", start, NOW + 4).await;
+        assert_eq!(reply["did"], json!([]), "{reply}");
+        assert_eq!(
+            task_of(&f.store, "t-1").await,
+            moved,
+            "the task is not written again"
+        );
+        assert!(session_evidenced_in_root(f.repo.path(), NS, "ses-c"));
+
+        let end = SessionEvent::from_json(&event("end", "ses-c", &f.root()));
+        let reply = handle_session_event_at(end, f.store.clone(), "anonymous", NOW + 9).await;
+        assert_eq!(reply["skipped"], json!(null), "{reply}");
+        assert!(claim_of(&f.store, "t-1").await.ended.is_some());
+    }
+
+    /// The session file's lock is held, so the start cannot write the file: it
+    /// answers retryably, and its replay writes the file once the lock is free.
+    #[tokio::test]
+    async fn a_start_that_could_not_write_the_session_file_is_sent_again() {
+        let f = fixture().await;
+        seed(&f.store, "t-1", ("ses-a", None), &f.root(), NOW).await;
+        send(&f, "admin", event("end", "ses-a", &f.root()), NOW + 1).await;
+        let mut start = event("start", "ses-c", &f.root());
+        start["replaces"] = json!("ses-a");
+
+        let path = f.repo.path().join(".NeuroStrata/active_session.json");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let lock = super::super::SessionFileLock::acquire_blocking(&path).expect("lock");
+        let reply = send(&f, "admin", start.clone(), NOW + 2).await;
+        assert_eq!(http_status(&reply), 503, "{reply}");
+        assert_eq!(claim_of(&f.store, "t-1").await.holder.session_id, "ses-c");
+        assert!(!session_evidenced_in_root(f.repo.path(), NS, "ses-c"));
+        drop(lock);
+
+        let reply = send(&f, "admin", start, NOW + 4).await;
+        assert_eq!(http_status(&reply), 200, "{reply}");
+        assert!(session_evidenced_in_root(f.repo.path(), NS, "ses-c"));
+    }
+
+    /// Whichever read of the registry fails, a start answers ok only when the
+    /// session file names the new session; otherwise it is sent again.
+    #[tokio::test]
+    async fn a_start_that_could_not_read_the_registry_is_sent_again() {
+        let mut refused = 0;
+        for reads in 0..6 {
+            let f = fixture().await;
+            seed(&f.store, "t-1", ("ses-a", None), &f.root(), NOW).await;
+            send(&f, "admin", event("end", "ses-a", &f.root()), NOW + 1).await;
+            let flaky = Arc::new(FlakyStore {
+                inner: f.store.clone(),
+                fail_writes: AtomicBool::new(false),
+                fail_list: AtomicBool::new(false),
+                fail_pinned: AtomicBool::new(false),
+                fail_write_id: Default::default(),
+                registry_reads_left: std::sync::Mutex::new(Some(reads)),
+            });
+            let mut start = event("start", "ses-c", &f.root());
+            start["replaces"] = json!("ses-a");
+            let ev = SessionEvent::from_json(&start);
+            let reply = handle_session_event_at(ev, flaky, "admin", NOW + 2).await;
+            let named = session_evidenced_in_root(f.repo.path(), NS, "ses-c");
+            let status = if named { 200 } else { 503 };
+            assert_eq!(http_status(&reply), status, "{reads}: {reply}");
+            refused += usize::from(!named);
+
+            send(&f, "admin", start, NOW + 4).await;
+            assert!(session_evidenced_in_root(f.repo.path(), NS, "ses-c"));
+        }
+        assert!(refused >= 2, "only {refused} reads were made to fail");
+    }
+
+    /// The same holds for the other reports: nothing is done, and the plugin
+    /// keeps the report.
+    #[tokio::test]
+    async fn an_end_that_could_not_read_the_registry_is_sent_again() {
+        for kind in ["end", "compact"] {
+            let f = fixture().await;
+            seed(&f.store, "t-1", ("ses-a", None), &f.root(), NOW).await;
+            let before = task_of(&f.store, "t-1").await;
+            let flaky = Arc::new(FlakyStore {
+                inner: f.store.clone(),
+                fail_writes: AtomicBool::new(false),
+                fail_list: AtomicBool::new(false),
+                fail_pinned: AtomicBool::new(false),
+                fail_write_id: Default::default(),
+                registry_reads_left: std::sync::Mutex::new(Some(0)),
+            });
+            let ev = SessionEvent::from_json(&event(kind, "ses-a", &f.root()));
+            let reply = handle_session_event_at(ev, flaky, "admin", NOW + 1).await;
+            assert_eq!(http_status(&reply), 503, "{kind}: {reply}");
+            assert_eq!(reply["ok"], json!(false), "{kind}: {reply}");
+            assert_eq!(task_of(&f.store, "t-1").await, before, "{kind}");
+
+            let reply = send(&f, "admin", event(kind, "ses-a", &f.root()), NOW + 2).await;
+            assert_eq!(http_status(&reply), 200, "{kind}: {reply}");
+            assert_ne!(task_of(&f.store, "t-1").await, before, "{kind}");
+        }
+    }
+
+    /// The file already names a subagent's task for the new session. A replay
+    /// that moves the session's own task but cannot write it is sent again.
+    #[tokio::test]
+    async fn a_start_is_sent_again_until_the_file_names_the_main_task() {
+        let f = fixture().await;
+        let sub = ("ses-a", Some("agent-1"));
+        seed(&f.store, "t-sub", sub, &f.root(), NOW).await;
+        send(&f, "admin", event("end", "ses-a", &f.root()), NOW + 1).await;
+        let mut start = event("start", "ses-c", &f.root());
+        start["replaces"] = json!("ses-a");
+        let reply = send(&f, "admin", start.clone(), NOW + 2).await;
+        assert_eq!(http_status(&reply), 200, "{reply}");
+        let entry = session_entry(f.repo.path(), "ses-c").expect("entry");
+        assert_eq!(entry["task_ids"], json!(["t-sub"]), "{entry}");
+        seed(&f.store, "t-own", ("ses-a", None), &f.root(), NOW).await;
+        send(&f, "admin", event("end", "ses-a", &f.root()), NOW + 3).await;
+
+        let path = f.repo.path().join(".NeuroStrata/active_session.json");
+        let lock = super::super::SessionFileLock::acquire_blocking(&path).expect("lock");
+        let reply = send(&f, "admin", start.clone(), NOW + 4).await;
+        assert_eq!(http_status(&reply), 503, "{reply}");
+        drop(lock);
+        let reply = send(&f, "admin", start, NOW + 5).await;
+        assert_eq!(http_status(&reply), 200, "{reply}");
+        assert!(session_file_ids(f.repo.path(), "ses-c").contains(&"t-own".to_string()));
+    }
+
+    /// A late replay changes nothing once the claim it moved belongs to a
+    /// third session or has ended.
+    #[tokio::test]
+    async fn a_late_replay_leaves_a_claim_that_moved_on_or_ended() {
+        for moved_on in [true, false] {
+            let f = fixture().await;
+            seed(&f.store, "t-1", ("ses-a", None), &f.root(), NOW).await;
+            send(&f, "admin", event("end", "ses-a", &f.root()), NOW + 1).await;
+            let mut first = event("start", "ses-c", &f.root());
+            first["replaces"] = json!("ses-a");
+            send(&f, "admin", first.clone(), NOW + 2).await;
+            send(&f, "admin", event("end", "ses-c", &f.root()), NOW + 3).await;
+            if moved_on {
+                let mut next = event("start", "ses-d", &f.root());
+                next["replaces"] = json!("ses-c");
+                send(&f, "admin", next, NOW + 4).await;
+                assert_eq!(claim_of(&f.store, "t-1").await.holder.session_id, "ses-d");
+            }
+            let task = task_of(&f.store, "t-1").await;
+            let file = session_file(f.repo.path());
+
+            let reply = send(&f, "admin", first, NOW + 5).await;
+            assert_eq!(http_status(&reply), 200, "{moved_on}: {reply}");
+            assert_eq!(reply["did"], json!([]), "{moved_on}: {reply}");
+            assert_eq!(task_of(&f.store, "t-1").await, task, "{moved_on}");
+            assert_eq!(session_file(f.repo.path()), file, "{moved_on}");
+        }
+    }
+
+    /// A subagent's claim moved in an earlier start, and the session's own
+    /// claim only ended afterwards (a late second end). The replayed start
+    /// moves the own claim, and the session file names both tasks, the
+    /// session's own first.
+    #[tokio::test]
+    async fn a_replayed_start_finishes_a_partial_handover() {
+        let f = fixture().await;
+        let sub = ("ses-a", Some("agent-1"));
+        seed(&f.store, "t-1-sub", sub, &f.root(), NOW).await;
+        send(&f, "admin", event("end", "ses-a", &f.root()), NOW + 1).await;
+        interrupted_start(&f, NOW + 2).await;
+        seed(&f.store, "t-2-own", ("ses-a", None), &f.root(), NOW).await;
+        send(&f, "admin", event("end", "ses-a", &f.root()), NOW + 3).await;
+
+        let mut start = event("start", "ses-c", &f.root());
+        start["replaces"] = json!("ses-a");
+        let reply = send(&f, "admin", start, NOW + 4).await;
+        let did = reply["did"].as_array().unwrap();
+        assert_eq!(did.len(), 1, "{reply}");
+        assert_eq!(did[0]["task_id"], json!("t-2-own"), "{reply}");
+        let entry = session_entry(f.repo.path(), "ses-c").expect("entry");
+        assert_eq!(entry["task_id"], json!("t-2-own"), "{entry}");
+        assert_eq!(entry["task_ids"], json!(["t-2-own", "t-1-sub"]), "{entry}");
+    }
+
+    /// `t-sub`, claimed by a subagent of `ses-a` in another folder of the
+    /// project, whose session file names it.
+    async fn claim_in_another_folder(f: &Fixture) -> tempfile::TempDir {
+        let other = git_repo();
+        crate::root_marker::write_new_marker(
+            other.path(),
+            &crate::root_marker::RootConfig::new(NS),
+        )
+        .expect("write the root marker");
+        std::fs::write(
+            other.path().join(".NeuroStrata").join("active_session.json"),
+            json!({
+                "namespace": NS,
+                "sessions": { "ses-a": { "task_id": "t-sub", "task_ids": ["t-sub"], "updated_at": 1 } }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let folder = other.path().to_string_lossy().into_owned();
+        seed(&f.store, "t-sub", ("ses-a", Some("agent-1")), &folder, NOW).await;
+        other
+    }
+
+    /// A claim of another folder that the first start moved: the replay drops
+    /// the old session's entry from that folder's file, and the start folder's
+    /// file does not name the task.
+    #[tokio::test]
+    async fn a_replayed_start_refreshes_another_folders_session_file() {
+        let f = fixture().await;
+        let other = claim_in_another_folder(&f).await;
+        send(&f, "admin", event("end", "ses-a", &f.root()), NOW + 1).await;
+        interrupted_start(&f, NOW + 2).await;
+        assert!(session_entry(other.path(), "ses-a").is_some());
+
+        let mut start = event("start", "ses-c", &f.root());
+        start["replaces"] = json!("ses-a");
+        send(&f, "admin", start, NOW + 4).await;
+        assert!(session_entry(other.path(), "ses-a").is_none());
+        assert!(!session_evidenced_in_root(f.repo.path(), NS, "ses-c"));
+    }
+
+    /// A start does not wait for another folder's busy file. That file's lock
+    /// is freed a second after the start wrote its own file, well within the
+    /// refresh's own wait, so a start that waited would drop the old entry.
+    /// A later refresh there does.
+    #[tokio::test]
+    async fn a_busy_file_in_another_folder_does_not_hold_up_the_start() {
+        let f = fixture().await;
+        let other = claim_in_another_folder(&f).await;
+        seed(&f.store, "t-own", ("ses-a", None), &f.root(), NOW).await;
+        send(&f, "admin", event("end", "ses-a", &f.root()), NOW + 1).await;
+        let path = other.path().join(".NeuroStrata/active_session.json");
+        let lock = super::super::SessionFileLock::acquire_blocking(&path).expect("lock");
+        let own = f.repo.path().to_path_buf();
+        let holder = std::thread::spawn(move || {
+            for _ in 0..1200 {
+                if session_evidenced_in_root(&own, NS, "ses-c") {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            drop(lock);
+        });
+        let mut start = event("start", "ses-c", &f.root());
+        start["replaces"] = json!("ses-a");
+        let reply = send(&f, "admin", start, NOW + 2).await;
+        assert_eq!(http_status(&reply), 200, "{reply}");
+        assert!(session_evidenced_in_root(f.repo.path(), NS, "ses-c"));
+        holder.join().unwrap();
+        assert!(session_entry(other.path(), "ses-a").is_some());
+
+        super::super::refresh_active_session_file(&f.store, other.path(), NS, &[], None, None)
+            .await;
+        assert!(session_entry(other.path(), "ses-a").is_none());
+    }
+
+    /// A failed read of the Golden Rules does not empty the file's rules: the
+    /// file stays as it is, and the start is sent again.
+    #[tokio::test]
+    async fn a_start_that_could_not_read_the_golden_rules_is_sent_again() {
+        let f = fixture().await;
+        seed(&f.store, "t-1", ("ses-a", None), &f.root(), NOW).await;
+        send(&f, "admin", event("end", "ses-a", &f.root()), NOW + 1).await;
+        let path = f.repo.path().join(".NeuroStrata/active_session.json");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let file = json!({ "namespace": NS, "golden_rules": ["keep me"] }).to_string();
+        std::fs::write(&path, &file).unwrap();
+        let flaky = Arc::new(FlakyStore {
+            inner: f.store.clone(),
+            fail_writes: AtomicBool::new(false),
+            fail_list: AtomicBool::new(false),
+            fail_pinned: AtomicBool::new(true),
+            fail_write_id: Default::default(),
+            registry_reads_left: Default::default(),
+        });
+        let mut start = event("start", "ses-c", &f.root());
+        start["replaces"] = json!("ses-a");
+        let ev = SessionEvent::from_json(&start);
+        let reply = handle_session_event_at(ev, flaky, "admin", NOW + 2).await;
+        assert_eq!(http_status(&reply), 503, "{reply}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), file);
+
+        let reply = send(&f, "admin", start, NOW + 4).await;
+        assert_eq!(http_status(&reply), 200, "{reply}");
+        assert!(session_evidenced_in_root(f.repo.path(), NS, "ses-c"));
     }
 
     /// An in-progress task with a legacy claim (the old fields only) that
@@ -5324,7 +5768,9 @@ mod tests {
             inner: f.store.clone(),
             fail_writes: AtomicBool::new(false),
             fail_list: AtomicBool::new(false),
+            fail_pinned: AtomicBool::new(false),
             fail_write_id: std::sync::Mutex::new(Some("t-2".to_string())),
+            registry_reads_left: Default::default(),
         });
         let store: Arc<dyn VectorStore> = flaky.clone();
         let end = SessionEvent::from_json(&event("end", "ses-a", &f.root()));
@@ -5364,7 +5810,9 @@ mod tests {
             inner: f.store.clone(),
             fail_writes: AtomicBool::new(false),
             fail_list: AtomicBool::new(false),
+            fail_pinned: AtomicBool::new(false),
             fail_write_id: std::sync::Mutex::new(Some("t-2".to_string())),
+            registry_reads_left: Default::default(),
         });
         let store: Arc<dyn VectorStore> = flaky.clone();
         let end = SessionEvent::from_json(&event("end", "ses-a", &f.root()));

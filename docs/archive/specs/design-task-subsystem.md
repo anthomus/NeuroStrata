@@ -643,7 +643,8 @@ are whitespace-free and path-shaped only: a spaced path is omitted on purpose
 so the single-line label cannot carry planted prose, and stays available in
 the originating tool result and the raw session record. A start that names
 the session it replaces (`replaces`; on `/clear` the plugin can tell) moves
-that session's claims in the folder to the new session, keeping the agent id.
+that session's claims to the new session, whichever folder they recorded,
+keeping the agent id.
 A claim the old session's own end closed moves only within
 `HANDOVER_GRACE_SECS` (60 s) of that end (`handover_allowed` in
 `src/formal_kernel.rs`, with its Lean theorems); a claim another session has
