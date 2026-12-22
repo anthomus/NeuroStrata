@@ -675,7 +675,7 @@ async fn _with_watch_inner(call: McpCall) -> Value {
                                 "content": { "type": "string", "description": "The corrected text, written in full. It replaces the old wording rather than being appended to it. As in neurostrata_add_memory: one topic, with its conditions, exceptions and reason; leave out status, next steps, ids, dates and history, unless they are part of the fact." },
                                 "governs": { "type": "array", "items": { "type": "string" }, "description": "Replacement structural pointers. Passed = replaces the inherited value wholesale; absent = the old value carries over and the reply names it." },
                                 "related_to": { "type": "array", "items": { "type": "string" }, "description": "Replacement related_to ids. Passed = replaces; absent = carries over and is reported." },
-                                "contained_by": { "type": "array", "items": { "type": "string" }, "description": "Replacement contained_by ids. Passed = replaces; absent = carries over and is reported." },
+                                "contained_by": { "type": "array", "items": { "type": "string" }, "description": "Replacement contained_by ids. Passed = replaces; absent = carries over and is reported. A task's parent cannot be changed here: use neurostrata_task_update with parent_id, which checks the parent and the task tree." },
                                 "locations": { "type": "array", "items": { "type": "object" }, "description": "Replacement anchors: [{path, lines?, symbol?, source_context?}]. source_context is opaque provenance from a configured provider; Core does not assume Git. Replaces refs wholesale and re-derives governs from the paths, exactly like add_memory." },
                                 "reason": { "type": "string", "description": "WHY this memory is being corrected, in one clause. Recorded as superseded_reason on the retired memory, so the history says what was wrong, not merely that something changed. Omit it and the reply says the history will not carry a why." },
                                 "source": { "type": ["string", "object"], "description": "Provenance of the CORRECTED text, with the same semantics add_memory's metadata.source accepts: a dated string, or {kind: owner-quote|doc|transcript|commit|derived, ref, captured_at}. Written to metadata.source on the replacement. Passed = replaces the old provenance; absent = the old one carries over and the reply names it." },
@@ -769,7 +769,7 @@ async fn _with_watch_inner(call: McpCall) -> Value {
                     },
                     {
                         "name": "neurostrata_task_update",
-                        "description": "Update a task: title (the rename surface: rewrites the task's content and re-embeds it, with the old and new wording appended to history), status (open/in_progress/blocked; while another session holds a live claim on the task, only that session may change it; moving to blocked, or from in_progress to open, releases the claim, and an assignee supplied on the same call is set afterward on the unheld task), a note appended to history (the Breath prompt lands here; open to every session), priority, assignee, labels, or blockers. The reply's task leaves out the description; neurostrata_task_get returns it. 'done' is rejected here on purpose: finish with neurostrata_task_complete. Notes are not searched: when a note records a decision or ruling, also save it with neurostrata_add_memory as a rule or fact (metadata.waits_on names the task it waits on). When a note reads as a ruling, the reply's ruling_nudge also names up to three stored rules or facts the ruling may change, found by searching the note: supersede the one it changes, with the exception and the owner's reason.",
+                        "description": "Update a task: title (the rename surface: rewrites the task's content and re-embeds it, with the old and new wording appended to history), status (open/in_progress/blocked; while another session holds a live claim on the task, only that session may change it; moving to blocked, or from in_progress to open, releases the claim, and an assignee supplied on the same call is set afterward on the unheld task), a note appended to history (the Breath prompt lands here; open to every session), priority, assignee, labels, blockers, or the parent. parent_id sets, changes or clears (empty string) the parent: it must be an existing task (a replaced parent is stored as its live replacement), and a parent that is this task or one of its subtasks is refused; a move deletes only the old parent's CONTAINS edge and is recorded in history, as a blocker change is. The reply's task leaves out the description; neurostrata_task_get returns it. 'done' is rejected here on purpose: finish with neurostrata_task_complete. Notes are not searched: when a note records a decision or ruling, also save it with neurostrata_add_memory as a rule or fact (metadata.waits_on names the task it waits on). When a note reads as a ruling, the reply's ruling_nudge also names up to three stored rules or facts the ruling may change, found by searching the note: supersede the one it changes, with the exception and the owner's reason.",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
@@ -782,6 +782,7 @@ async fn _with_watch_inner(call: McpCall) -> Value {
                                 "assignee": { "type": "string", "description": "Who is working this task." },
                                 "add_labels": { "type": "array", "items": { "type": "string" }, "description": "Labels to add without replacing the existing ones." },
                                 "blocked_by": { "type": "array", "items": { "type": "string" }, "description": "Replaces the blocker list outright (an empty array clears it)." },
+                                "parent_id": { "type": "string", "description": "Set, change or clear (empty string) the task's parent. It must be an existing task; a replaced parent is stored as its live replacement, and a parent that is this task or one of its subtasks is refused. A move deletes only the old parent's CONTAINS edge to this task and is recorded in history." },
                                 "session_id": { "type": "string", "description": "Caller session ID to verify claim ownership." },
                                 "agent_id": { "type": "string", "description": "Optional id of the subagent making the call, beside its session's session_id. Recorded as the holder's agent only when the update claims a task no one holds (open -> in_progress)." },
                                 "event_id": { "type": "string", "description": "Optional idempotency event ID for the update receipt." },
@@ -13147,6 +13148,20 @@ async fn handle_supersede_memory(
         );
     }
 
+    // A task's parent is task structure, not editable text: copying a caller's
+    // `contained_by` here would accept a missing parent, a non-task or a loop,
+    // and give the task a new id besides. The checked path is task_update.
+    if old_payload.memory_type == "task"
+        && arguments
+            .get("contained_by")
+            .is_some_and(|value| !value.is_null())
+    {
+        return format!(
+            "ERROR: neurostrata_supersede_memory cannot change a task's parent: call neurostrata_task_update on {} with parent_id instead.",
+            id
+        );
+    }
+
     // Refuse a row that is already retired: an expiry at or before now, or a
     // replacement already named in `superseded_by`. A still-live future
     // expiry means the row is active and supersede should proceed; the
@@ -14593,13 +14608,10 @@ async fn handle_search_memory(
             &[],
         );
     }
-    // No authenticated principal context exists on this local MCP surface yet;
-    // "admin" preserves the pre-ReBAC read contract. The parameter is accepted
-    // so a daemon with auth can pass the resolved principal through unchanged.
-    let principal = arguments
-        .get("principal")
-        .and_then(|v| v.as_str())
-        .unwrap_or("admin");
+    // Resolve the effective principal from the request-scoped authenticated
+    // identity and any explicit client request. Delegation rules apply
+    // (admin may delegate; non-admin callers cannot escalate). ns-748.
+    let principal = resolve_request_principal(arguments.get("principal").and_then(|v| v.as_str()));
     let fuzzy_max_distance = crate::config::Config::from_default_path()
         .map(|config| config.lexical_fuzzy_max_distance.min(2))
         .unwrap_or(2);
@@ -14799,7 +14811,7 @@ async fn handle_search_memory(
                             },
                             CallerScope {
                                 domains: &slugs,
-                                principal,
+                                principal: &principal,
                             },
                             search_filters.include_code_ast,
                         )
@@ -14813,7 +14825,7 @@ async fn handle_search_memory(
                                 include_tasks,
                                 include_archived,
                                 domains: &slugs,
-                                principal,
+                                principal: &principal,
                                 fuzzy_max_distance,
                             })
                             .await
@@ -14830,7 +14842,7 @@ async fn handle_search_memory(
                         include_tasks,
                         include_archived,
                         &slugs,
-                        principal,
+                        &principal,
                         fuzzy_max_distance,
                     )
                     .await
@@ -14843,7 +14855,7 @@ async fn handle_search_memory(
                             include_tasks,
                             include_archived,
                             domains: &slugs,
-                            principal,
+                            principal: &principal,
                             fuzzy_max_distance,
                         })
                         .await
@@ -14930,7 +14942,7 @@ async fn handle_search_memory(
                     ls,
                     namespace,
                     results,
-                    principal,
+                    &principal,
                     include_tasks,
                     include_archived,
                     search_filters.include_code_ast,
@@ -14943,7 +14955,7 @@ async fn handle_search_memory(
                     store.as_ref(),
                     namespace,
                     results,
-                    principal,
+                    &principal,
                     include_tasks,
                     include_archived,
                     search_filters.include_code_ast,
@@ -15219,7 +15231,7 @@ async fn handle_search_memory(
                     include_tasks,
                     include_archived,
                     domains: &slugs,
-                    principal,
+                    principal: &principal,
                     fuzzy_max_distance,
                 })
                 .await;
@@ -20540,6 +20552,96 @@ mod tests {
         (store, auth_id, data_id)
     }
 
+    /// P0 (ns-748): search_memory must resolve the request principal through
+    /// request-scope + delegation rules, not a caller-supplied "admin" default.
+    /// A viewer must not read a visible_to-restricted row through the
+    /// search_memory lexical revalidation filter, and explicit principal
+    /// delegation semantics are enforced (non-admin cannot escalate; admin can
+    /// delegate down).
+    #[tokio::test]
+    async fn search_memory_enforces_request_principal_and_delegation() {
+        let store: Arc<dyn VectorStore> = Arc::new(crate::guard::testkit::MockStore::new());
+        store.init("probe").await.expect("init");
+        let mut restricted = payload("secret auth rule");
+        restricted.user_id = "alice".to_string();
+        restricted.metadata = serde_json::json!({"user_id":"alice","visible_to":["alice"]});
+        let mut public = payload("public auth rule");
+        public.user_id = "alice".to_string();
+        public.metadata = serde_json::json!({"user_id":"alice"});
+        store
+            .upsert(
+                "probe",
+                "restricted",
+                vec![0.1, 0.2, 0.3, 0.4],
+                restricted.clone(),
+            )
+            .await
+            .expect("seed restricted");
+        store
+            .upsert("probe", "public", vec![0.1, 0.2, 0.3, 0.4], public.clone())
+            .await
+            .expect("seed public");
+
+        // The lexical continuation/revalidation path (named by ns-748) must not
+        // serve visible_to-restricted rows to a viewer principal.
+        let results = vec![
+            crate::traits::SearchResult {
+                id: "restricted".to_string(),
+                score: 0.0,
+                payload: restricted,
+                evidence: None,
+            },
+            crate::traits::SearchResult {
+                id: "public".to_string(),
+                score: 0.0,
+                payload: public,
+                evidence: None,
+            },
+        ];
+        let kept = revalidate_generic_lexical_snapshot_page(
+            store.as_ref(),
+            "probe",
+            results,
+            "viewer",
+            false,
+            false,
+            true,
+            &[],
+            false,
+        )
+        .await
+        .expect("revalidate");
+        assert!(
+            kept.iter().any(|r| r.id == "public"),
+            "viewer sees public row"
+        );
+        assert!(
+            !kept.iter().any(|r| r.id == "restricted"),
+            "viewer must not see restricted row through search_memory filter path"
+        );
+
+        // Explicit delegation semantics used by search_memory:
+        // non-admin cannot escalate by passing principal="admin".
+        let escalated = with_authenticated_principal("viewer", async {
+            resolve_request_principal(Some("admin"))
+        })
+        .await;
+        assert_eq!(
+            escalated, "viewer",
+            "viewer must not escalate via principal arg"
+        );
+
+        // Admin may delegate down to viewer.
+        let delegated_down = with_authenticated_principal("admin", async {
+            resolve_request_principal(Some("viewer"))
+        })
+        .await;
+        assert_eq!(
+            delegated_down, "viewer",
+            "admin may delegate down to viewer"
+        );
+    }
+
     /// A search with no domain reads exactly as it did before the filter
     /// existed: the same rows, and no mode line, because no substitution
     /// happened.
@@ -24307,6 +24409,53 @@ mod tests {
         assert!(reply.contains("already superseded"), "got {reply}");
         let (_, kept) = store.get("probe", &old_id).await.unwrap().unwrap();
         assert_eq!(kept.metadata["superseded_by"], "rule-newer");
+    }
+
+    /// A task's parent is task structure, not editable text: a caller's
+    /// `contained_by` is refused before any write, because only task_update
+    /// checks the parent, the tree and the loop. The row stays as it was.
+    #[tokio::test]
+    async fn superseding_a_task_with_contained_by_is_refused_before_any_write() {
+        let (store, old_id) = store_with_one_rule("probe").await;
+        let (vector, mut row) = store.get("probe", &old_id).await.unwrap().unwrap();
+        row.memory_type = "task".to_string();
+        row.metadata = serde_json::json!({
+            "contained_by": ["probe::parent-1"],
+            "task": { "status": "open" },
+        });
+        store.upsert("probe", &old_id, vector, row).await.unwrap();
+
+        let reply = handle_supersede_memory(
+            serde_json::json!({
+                "id": old_id,
+                "namespace": "probe",
+                "content": "moved under another parent",
+                "contained_by": ["probe::parent-2"],
+            }),
+            Arc::new(StubEmbedder),
+            store.clone(),
+            quiet_bus(),
+        )
+        .await;
+
+        assert!(
+            reply.contains("cannot change a task's parent"),
+            "got {reply}"
+        );
+        assert!(reply.contains("neurostrata_task_update"), "got {reply}");
+        let (_, kept) = store.get("probe", &old_id).await.unwrap().unwrap();
+        assert_eq!(
+            kept.content, "always use podman",
+            "the row must not be rewritten"
+        );
+        assert_eq!(
+            kept.metadata["contained_by"],
+            serde_json::json!(["probe::parent-1"])
+        );
+        assert!(
+            kept.metadata.get("superseded_by").is_none(),
+            "no lineage stamp may land: {kept:?}"
+        );
     }
 
     /// The snapshot drops a replaced row the same way search does, even
@@ -37214,8 +37363,12 @@ mod context_plan_tests {
                 worktree: Some(root.to_string_lossy().into_owned()),
                 branch: None,
                 claimed_at: Some(now.clone()),
+                last_claimed_at: None,
+                earlier_claims: vec![],
                 seen_at: Some(now.clone()),
                 ended: None,
+                revived_at: None,
+                end_event_ids: vec![],
                 history: vec![],
                 legacy: false,
                 corrupt_downgraded: false,

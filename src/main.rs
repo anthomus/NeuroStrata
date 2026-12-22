@@ -3935,6 +3935,121 @@ fn pinned_generations_from_daemon_list(
 }
 
 #[cfg(test)]
+mod runtime_tests {
+    use lbug::{Connection, Database, PreparedStatement, SystemConfig};
+    use std::cell::RefCell;
+    use std::collections::{HashMap, HashSet};
+    use std::sync::{Arc, Barrier};
+
+    const THREADS: usize = 4;
+
+    thread_local! {
+        // One connection per thread and database, with each query prepared
+        // once. Reusing the same prepared statement keeps the engine's
+        // per-thread result-set allocation (keyed by statement descriptor)
+        // stable instead of swapping in a fresh one for every query.
+        static PER_THREAD: RefCell<HashMap<usize, ThreadDb>> = RefCell::new(HashMap::new());
+    }
+
+    struct ThreadDb {
+        // Drop the prepared statements before the connection that owns them.
+        statements: HashMap<String, PreparedStatement>,
+        conn: Connection<'static>,
+    }
+
+    fn run(db: &Database, query: &str) -> Vec<Vec<lbug::Value>> {
+        let conn = Connection::new(db).unwrap();
+        let rows = conn.query(query).unwrap();
+        rows.map(|row| row.unwrap()).collect()
+    }
+
+    fn run_prepared(db: &Arc<Database>, query: &str) -> Vec<Vec<lbug::Value>> {
+        let key = Arc::as_ptr(db) as usize;
+        PER_THREAD.with(|cell| {
+            let mut dbs = cell.borrow_mut();
+            let entry = dbs.entry(key).or_insert_with(|| {
+                // The test database outlives every thread that reads it, so a
+                // leaked strong reference gives its connection a 'static
+                // lifetime for the thread-local.
+                let leaked: &'static Arc<Database> = Box::leak(Box::new(Arc::clone(db)));
+                let leaked: &'static Database = leaked;
+                ThreadDb {
+                    statements: HashMap::new(),
+                    conn: Connection::new(leaked).unwrap(),
+                }
+            });
+            if !entry.statements.contains_key(query) {
+                let statement = entry.conn.prepare(query).unwrap();
+                entry.statements.insert(query.to_string(), statement);
+            }
+            let statement = entry.statements.get_mut(query).unwrap();
+            let rows = entry.conn.execute(statement, vec![]).unwrap();
+            rows.map(|row| row.unwrap()).collect()
+        })
+    }
+
+    fn pool_bytes(db: &Arc<Database>) -> u64 {
+        let rows = run_prepared(db, "CALL bm_info() RETURN mem_usage");
+        rows[0][0].to_string().parse().unwrap()
+    }
+
+    /// Reads every row, sorted, on `THREADS` blocking threads at once. The
+    /// barrier keeps one thread from serving two of the reads.
+    async fn read_on_all_threads(db: &Arc<Database>) -> HashSet<std::thread::ThreadId> {
+        let barrier = Arc::new(Barrier::new(THREADS));
+        let mut reads = tokio::task::JoinSet::new();
+        for _ in 0..THREADS {
+            let (db, barrier) = (db.clone(), barrier.clone());
+            reads.spawn_blocking(move || {
+                barrier.wait();
+                let rows = run_prepared(&db, "MATCH (n:N) RETURN n.id, n.text ORDER BY n.id");
+                assert_eq!(rows.len(), 1000);
+                std::thread::current().id()
+            });
+        }
+        reads.join_all().await.into_iter().collect()
+    }
+
+    /// The engine never drops the memory of a thread that has ended, so the
+    /// runtime must reuse its blocking threads. The wait is longer than
+    /// Tokio's default of ten seconds, after which it would start new ones.
+    #[test]
+    fn reads_after_an_idle_pause_reuse_threads_and_their_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = SystemConfig::default()
+            .buffer_pool_size(64 * 1024 * 1024)
+            .max_db_size(512 * 1024 * 1024);
+        let db = Arc::new(Database::new(dir.path().join("db"), config).unwrap());
+        run(
+            &db,
+            "CREATE NODE TABLE N(id INT64 PRIMARY KEY, text STRING)",
+        );
+        run(
+            &db,
+            "UNWIND range(1, 1000) AS i CREATE (:N {id: i, text: repeat('x', 1000)})",
+        );
+        run(&db, "CHECKPOINT");
+
+        let runtime = super::runtime().unwrap();
+        runtime.block_on(async {
+            let threads = read_on_all_threads(&db).await;
+            assert_eq!(threads.len(), THREADS);
+            // Each thread reuses its prepared statement and result set, so a
+            // live thread adds no pool memory across the pause; an expired
+            // thread would allocate fresh result sets after the pause.
+            let before = pool_bytes(&db);
+            tokio::time::sleep(std::time::Duration::from_secs(12)).await;
+            assert_eq!(read_on_all_threads(&db).await, threads);
+            let after = pool_bytes(&db);
+            assert!(
+                after < before + 1024 * 1024,
+                "the pool grew from {before} to {after} bytes"
+            );
+        });
+    }
+}
+
+#[cfg(test)]
 mod daemon_list_generation_tests {
     use super::pinned_generations_from_daemon_list;
 
@@ -10741,9 +10856,16 @@ async fn run_bus_metrics(
 /// handler's backtrace capture, which would then fault inside the handler
 /// and lose the breadcrumb. `on_thread_start` is the only hook tokio offers
 /// for a per-thread setup, and it covers the worker threads.
+///
+/// Blocking threads never expire. The engine keeps one result buffer per
+/// thread that has run a query and drops it only when the database closes, so
+/// a thread that ends leaves its buffer in the pool for good. Tokio's default
+/// ends a blocking thread after ten idle seconds, which fills the pool over
+/// hours of ordinary use.
 fn runtime() -> anyhow::Result<tokio::runtime::Runtime> {
     Ok(tokio::runtime::Builder::new_multi_thread()
         .enable_all()
+        .thread_keep_alive(std::time::Duration::MAX)
         .on_thread_start(|| {
             if let Err(e) = crash::install_alt_stack() {
                 tracing::warn!("install_alt_stack failed: {e}");
