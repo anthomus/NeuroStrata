@@ -6841,7 +6841,8 @@ export async function handleHookEvent() {
   if (on("THROW")) throw new Error("boom");
   return { ran: "handleHookEvent" };
 }
-export default {};
+// DEFAULT_HOOK gives the default export the handler, as a real bundle has.
+export default on("DEFAULT_HOOK") ? { handleHookEvent } : {};
 "#,
         )
         .unwrap();
@@ -6864,7 +6865,13 @@ export default {};
         if let Some(event) = copilot {
             command.env("NEUROSTRATA_HOOK_EVENT", event);
         }
-        for name in ["HANDLERS", "THROW", "THROW_EARLY", "LIFECYCLE"] {
+        for name in [
+            "HANDLERS",
+            "THROW",
+            "THROW_EARLY",
+            "LIFECYCLE",
+            "DEFAULT_HOOK",
+        ] {
             command.env_remove(name);
         }
         for flag in flags {
@@ -7126,36 +7133,39 @@ export default {};
         }
         // A subagent's start cannot be stopped: a failed hook tells the
         // subagent its context is missing, in the event's shape.
-        for failure in ["NO_BUNDLE", "BROKEN_BUNDLE", "THROW"] {
+        let failures: [&[&str]; 3] = [
+            &["NO_BUNDLE"],
+            &["BROKEN_BUNDLE"],
+            &["THROW", "DEFAULT_HOOK"],
+        ];
+        for failure in failures {
             let unavailable = |context: &Value| {
                 context.as_str().is_some_and(|c| {
                     c.starts_with("NeuroStrata: task context unavailable for subagent (the hook runner failed: ")
                 })
             };
-            let Some((reply, status)) =
-                run_installed_runner(Some("SubagentStart"), None, &[failure])
+            let Some((reply, status)) = run_installed_runner(Some("SubagentStart"), None, failure)
             else {
                 return;
             };
-            assert_eq!(status, 0, "{failure}");
+            assert_eq!(status, 0, "{failure:?}");
             assert_eq!(
                 reply["hookSpecificOutput"]["hookEventName"],
                 json!("SubagentStart"),
-                "{failure} {reply}"
+                "{failure:?} {reply}"
             );
             assert!(
                 unavailable(&reply["hookSpecificOutput"]["additionalContext"]),
-                "{failure} {reply}"
+                "{failure:?} {reply}"
             );
-            let Some((reply, status)) =
-                run_installed_runner(None, Some("subagentStart"), &[failure])
+            let Some((reply, status)) = run_installed_runner(None, Some("subagentStart"), failure)
             else {
                 return;
             };
-            assert_eq!(status, 0, "{failure}");
+            assert_eq!(status, 0, "{failure:?}");
             assert!(
                 unavailable(&reply["additionalContext"]),
-                "{failure} {reply}"
+                "{failure:?} {reply}"
             );
         }
     }
