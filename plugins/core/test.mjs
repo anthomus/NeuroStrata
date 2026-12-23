@@ -3612,6 +3612,58 @@ describe("a subagent launch gets only the launching session's own task", () => {
     assert.ok(!target.prompt.includes('Block of task-b'), target.prompt)
   })
 
+  it('runs with different parent states never share a verdict', async () => {
+    let verdicts
+    const target = { prompt: 'do the work' }
+    await launch(listing([row('task-mine', 'mine')]), {
+      before: async () => {
+        verdicts = await Promise.all([
+          guardSubagentPromptInjection([target], 'ns', null, 'mine'),
+          guardSubagentPromptInjection(
+            [target],
+            'ns',
+            null,
+            'mine',
+            undefined,
+            {
+              unknownParent: true
+            }
+          )
+        ])
+      }
+    })
+    assert.deepEqual(
+      verdicts.map((v) => v.ok),
+      [true, false]
+    )
+  })
+
+  it('a caller whose time is up is refused while another run is under way', async () => {
+    let verdicts
+    const target = { prompt: 'do the work' }
+    await launch(listing([row('task-mine', 'mine')]), {
+      before: async () => {
+        verdicts = await Promise.all([
+          guardSubagentPromptInjection([target], 'ns', null, 'mine'),
+          guardSubagentPromptInjection(
+            [target],
+            'ns',
+            null,
+            'mine',
+            undefined,
+            {
+              deadline: Date.now() - 1
+            }
+          )
+        ])
+      }
+    })
+    assert.deepEqual(
+      verdicts.map((v) => v.ok),
+      [true, false]
+    )
+  })
+
   it('a null damage mark keeps the task from the launch', async () => {
     const { prompt } = await launch(
       listing([{ ...row('task-mine', 'mine'), corrupt_downgraded: null }])
