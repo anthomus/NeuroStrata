@@ -6692,8 +6692,9 @@ pub(crate) async fn clear_finished_task_from_session_file(
         session_path: std::path::PathBuf,
         ns_dir: std::path::PathBuf,
         clear_top: Option<Option<String>>,
-        drop_plans: Vec<(String, Vec<String>, bool)>,
+        drop_plans: Vec<(String, Vec<String>, bool, bool)>,
         observed_at: i64,
+        attest_root: String,
     }
     let mut plans: Vec<CleanupPlan> = Vec::new();
 
@@ -6801,7 +6802,7 @@ pub(crate) async fn clear_finished_task_from_session_file(
         // resurrected as the session's active claim (#517).
         // The flag keeps an entry left with no task as the session's proof in
         // this folder while it still holds a claim in another worktree.
-        let mut drop_plans: Vec<(String, Vec<String>, bool)> = Vec::new();
+        let mut drop_plans: Vec<(String, Vec<String>, bool, bool)> = Vec::new();
         for (session, held_ids, signed) in named_sessions {
             if still_held(Some(session.as_str())) {
                 continue;
@@ -6829,7 +6830,7 @@ pub(crate) async fn clear_finished_task_from_session_file(
                 && session_events::session_holds_claim(store, namespace, &session)
                     .await
                     .unwrap_or(true);
-            drop_plans.push((session, kept, proof));
+            drop_plans.push((session, kept, proof, signed));
         }
         plans.push(CleanupPlan {
             session_path,
@@ -6837,6 +6838,7 @@ pub(crate) async fn clear_finished_task_from_session_file(
             clear_top,
             drop_plans,
             observed_at,
+            attest_root: session_attestation_canonical_root(root),
         });
     }
     // Phase 2, under the lock: only file re-reads and writes. The guards
@@ -6849,6 +6851,7 @@ pub(crate) async fn clear_finished_task_from_session_file(
         clear_top,
         drop_plans,
         observed_at,
+        attest_root,
     } in plans
     {
         // Tests swap the state between the two phases here; production builds
@@ -6861,6 +6864,7 @@ pub(crate) async fn clear_finished_task_from_session_file(
         let write_path = session_path.clone();
         let write_ns_dir = ns_dir.clone();
         let write_task = task_id.to_string();
+        let write_namespace = namespace.to_string();
         match tokio::task::spawn_blocking(move || -> std::io::Result<()> {
             // The file may have been removed or replaced since the read
             // phase: nothing to clear, and never recreate state to look. A
@@ -6916,7 +6920,7 @@ pub(crate) async fn clear_finished_task_from_session_file(
                 }
             }
             let mut claims = take_session_claims(&mut active);
-            for (session, kept, proof) in drop_plans {
+            for (session, kept, proof, signed_at_read) in drop_plans {
                 let Some(entry) = claims.get(session.as_str()).cloned() else {
                     continue;
                 };
@@ -6934,6 +6938,14 @@ pub(crate) async fn clear_finished_task_from_session_file(
                 // `kept` was validated in the async phase: only the finished
                 // task is removed, and a sibling is promoted only if it is
                 // still in progress.
+                // A proof a claim elsewhere signed into this entry after the
+                // read (the entry was not a proof then) stays too: that write
+                // checked its claim under the lock, and the entry as it is now
+                // needs no store read to judge (#517).
+                let proof = proof
+                    || (!signed_at_read
+                        && entry_signed(&write_namespace, &session, &attest_root, &entry)
+                            == Some(true));
                 if kept.is_empty() && proof {
                     // Still the session's proof for its claim elsewhere: the
                     // tasks go, the entry and its attestation stay.
@@ -33093,6 +33105,57 @@ exit 0
             None,
             "whitespace-only latest note must not keep a stale handoff_note"
         );
+    }
+
+    /// A proof a claim for another worktree signs into the entry between the
+    /// cleanup's read and its write survives the cleanup of the entry's
+    /// local task: the task goes, the signed proof stays.
+    #[tokio::test]
+    async fn a_proof_signed_during_cleanup_survives_it() {
+        ensure_test_credential_tokens();
+        let store = store_with_namespace("MyProj").await;
+        let root = git_checkout();
+        let session_path = test_session_path(root.path());
+        std::fs::create_dir_all(session_path.parent().unwrap()).unwrap();
+        let entry = json!({
+            "task_id": "t-local", "task_ids": ["t-local"], "status": "in_progress",
+            "updated_at": 1
+        });
+        std::fs::write(
+            &session_path,
+            json!({ "namespace": "MyProj", "sessions": { "ses-a": entry } }).to_string(),
+        )
+        .unwrap();
+        let canonical = session_attestation_canonical_root(root.path());
+        let att = session_attestation("MyProj", "ses-a", &canonical).unwrap();
+        // Between the phases the proof write signs the entry and keeps its
+        // stamp, as it does for an entry that names tasks.
+        let (hook_path, hook_att) = (session_path.clone(), att.clone());
+        set_clear_phase_hook(Some(Box::new(move |path: &std::path::Path| {
+            if path != hook_path.as_path() {
+                return;
+            }
+            let mut signed = entry.clone();
+            signed["attestation"] = json!(hook_att);
+            signed["proof"] = json!(true);
+            std::fs::write(
+                path,
+                json!({ "namespace": "MyProj", "sessions": { "ses-a": signed } }).to_string(),
+            )
+            .unwrap();
+        })));
+        let _guard = ClearPhaseHookGuard;
+        clear_finished_task_from_session_file(
+            &store,
+            "MyProj",
+            "t-local",
+            &[root.path().to_path_buf()],
+        )
+        .await;
+        let stored = stored_session(root.path());
+        let kept = &stored["sessions"]["ses-a"];
+        assert!(kept.get("task_id").is_none(), "{stored}");
+        assert_eq!(kept["attestation"], json!(att), "{stored}");
     }
 
     /// A same-session reclaim that lands between the cleanup's row read and
