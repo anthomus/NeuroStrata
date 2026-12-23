@@ -3522,7 +3522,7 @@ describe("a subagent launch gets only the launching session's own task", () => {
       event: { session_id: 'mine', tool_input: { prompt: '  \n ' } },
       denied: true
     })
-    assert.match(reason, /carries no prompt/)
+    assert.match(reason, /blank prompt/)
   })
 
   it('a damage mark that is not false keeps the task from the launch', async () => {
@@ -3539,6 +3539,44 @@ describe("a subagent launch gets only the launching session's own task", () => {
     )
     assert.match(prompt, NO_OWN_TASK)
     assert.ok(!prompt.includes('task-x'), prompt)
+  })
+
+  it('a blank prompt beside a filled one refuses the launch', async () => {
+    const { reason } = await launch(listing([row('task-mine', 'mine')]), {
+      event: {
+        session_id: 'mine',
+        tool_input: { prompt: 'do the work', args: { prompt: ' ' } }
+      },
+      denied: true
+    })
+    assert.match(reason, /blank prompt/)
+  })
+
+  it('a prompt object another caller hands over is looked up afresh', async () => {
+    let first, second
+    const target = { prompt: 'do the work' }
+    await launch(listing([row('task-mine', 'mine'), row('task-b', 'other')]), {
+      before: async () => {
+        first = await guardSubagentPromptInjection([target], 'ns', null, 'mine')
+        second = await guardSubagentPromptInjection(
+          [target],
+          'ns',
+          null,
+          'other'
+        )
+      }
+    })
+    assert.equal(first.ok, true)
+    // The object now carries mine's block, not other's: refused.
+    assert.equal(second.ok, false)
+    assert.ok(!target.prompt.includes('Block of task-b'), target.prompt)
+  })
+
+  it('a null damage mark keeps the task from the launch', async () => {
+    const { prompt } = await launch(
+      listing([{ ...row('task-mine', 'mine'), corrupt_downgraded: null }])
+    )
+    assert.match(prompt, LOST)
   })
 
   it('a listing row without a task id refuses the launch', async () => {

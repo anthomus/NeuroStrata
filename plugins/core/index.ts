@@ -10657,7 +10657,7 @@ export async function resolveSubagentPromptInjection(
   let undetermined = unknownParent
   // Anything but an absent or false mark is no proof the record was read.
   const unreadable = (rec: Record<string, unknown>) =>
-    rec.corrupt_downgraded != null && rec.corrupt_downgraded !== false
+    'corrupt_downgraded' in rec && rec.corrupt_downgraded !== false
   try {
     // This caller's tasks, best first.
     const ranked: { id: string; rank: number }[] = []
@@ -10780,9 +10780,7 @@ export async function guardSubagentPromptInjection(
   } = {}
 ): Promise<GuardVerdict> {
   const promptTargets = targets.filter(
-    (target) =>
-      typeof target.prompt === 'string' &&
-      (options.startHook === true || target.prompt.trim() !== '')
+    (target) => typeof target.prompt === 'string'
   )
   if (promptTargets.length === 0) {
     return {
@@ -10791,16 +10789,30 @@ export async function guardSubagentPromptInjection(
         'the subagent call carries no prompt; the Golden Rules cannot be injected'
     }
   }
+  // Any blank prompt the launch carries refuses it, beside a filled one too.
+  if (
+    options.startHook !== true &&
+    promptTargets.some((target) => (target.prompt as string).trim() === '')
+  ) {
+    return {
+      ok: false,
+      reason:
+        'the subagent call carries a blank prompt; the Golden Rules cannot be injected'
+    }
+  }
   // A hook that runs twice on one launch (Hermes registers two) handles each
   // prompt object once: the first run's verdict is kept on the object before
-  // it waits, so a second run, even a concurrent one, gets the same verdict
-  // and neither looks up again nor adds a header.
-  const earlier = promptTargets
-    .map((target) => handledTargets.get(target))
-    .filter(
-      (verdict): verdict is Promise<GuardVerdict> => verdict !== undefined
-    )
-  const pending = promptTargets.filter((target) => !handledTargets.has(target))
+  // it waits, so a second run by the same caller, even a concurrent one, gets
+  // the same verdict and neither looks up again nor adds a header. Another
+  // caller that hands over the same object is looked up afresh.
+  const caller = JSON.stringify([sessionId ?? null, agentId ?? null])
+  const earlier: Promise<GuardVerdict>[] = []
+  const pending: Record<string, unknown>[] = []
+  for (const target of promptTargets) {
+    const kept = handledTargets.get(target)
+    if (kept && kept.caller === caller) earlier.push(kept.run)
+    else pending.push(target)
+  }
   if (pending.length > 0) {
     const run = guardPromptTargets(
       pending,
@@ -10810,12 +10822,13 @@ export async function guardSubagentPromptInjection(
       agentId,
       options
     )
-    for (const target of pending) handledTargets.set(target, run)
+    const kept = { caller, run }
+    for (const target of pending) handledTargets.set(target, kept)
     // A refused launch may be retried with a fixed prompt.
     void run.then((verdict) => {
       if (verdict.ok) return
       for (const target of pending)
-        if (handledTargets.get(target) === run) handledTargets.delete(target)
+        if (handledTargets.get(target) === kept) handledTargets.delete(target)
     })
     earlier.push(run)
   }
@@ -10913,7 +10926,10 @@ function headersNameOnly(
 }
 
 /** The guard's verdict for each prompt object it took, in this process. */
-const handledTargets = new WeakMap<object, Promise<GuardVerdict>>()
+const handledTargets = new WeakMap<
+  object,
+  { caller: string; run: Promise<GuardVerdict> }
+>()
 
 // ──────────────────────────────────────────────────────────────────────
 // Session / task tracking state
