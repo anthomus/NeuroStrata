@@ -579,7 +579,8 @@ test('buildSubagentContextHeader includes required fields', () => {
   // With null taskId
   const headerNull = buildSubagentContextHeader('other-ns', null)
   assert.ok(
-    headerNull.includes('Active Task ID: \`unclaimed (claim a task first)\`')
+    headerNull.includes('Active Task ID: \`none\`') &&
+      headerNull.includes('(No task: claim or create your own')
   )
 })
 
@@ -740,7 +741,7 @@ test('working-set GC sessionStart preToolUse and agentStop preserve native shape
   }
 })
 
-test("a subagent start gets the task header as context in Copilot's shape", () => {
+test("a subagent start without a daemon says its context is unavailable, in Copilot's shape", () => {
   const root = canonicalTempDir('ns-github-subagent-start-')
   try {
     writeGithubWorkingSetParent(root)
@@ -750,8 +751,10 @@ test("a subagent start gets the task header as context in Copilot's shape", () =
       root
     ).reply
     assert.deepEqual(Object.keys(camel), ['additionalContext'])
+    // No daemon answers here: the start hook cannot stop the subagent, so
+    // its context says the task context is unavailable.
     assert.ok(
-      camel.additionalContext.includes(SUBAGENT_CONTEXT_MARKER),
+      camel.additionalContext.includes('task context unavailable for subagent'),
       camel.additionalContext
     )
     const pascal = runGithubReply(
@@ -762,7 +765,7 @@ test("a subagent start gets the task header as context in Copilot's shape", () =
     assert.equal(pascal.hookSpecificOutput.hookEventName, 'SubagentStart')
     assert.ok(
       pascal.hookSpecificOutput.additionalContext.includes(
-        SUBAGENT_CONTEXT_MARKER
+        'task context unavailable for subagent'
       )
     )
   } finally {
@@ -1029,6 +1032,7 @@ test('hook runner replies in the shape of the failing event (#400)', async () =>
     for (const name of [
       'sessionStart',
       'postToolUse',
+      'subagentStart',
       'sessionEnd',
       'preCompact'
     ]) {
@@ -1056,6 +1060,26 @@ test('hook runner replies in the shape of the failing event (#400)', async () =>
     assert.equal(copilotLaunch.hookSpecificOutput, undefined)
   } finally {
     rmSync(base, { recursive: true, force: true })
+  }
+})
+
+test('subagentStart reaches the launch context instead of a no-op', () => {
+  const root = canonicalTempDir('ns-github-subagent-start-')
+  try {
+    writeGithubWorkingSetParent(root)
+    const { reply } = runGithubReply(
+      { cwd: root, sessionId: 'ses-github-gc' },
+      'subagentStart',
+      root
+    )
+    // The daemon is unreachable: the fail-closed advisory still proves the
+    // event reached the plugin handler rather than the no-op reply.
+    assert.match(
+      reply.additionalContext ?? '',
+      /task context unavailable for subagent/
+    )
+  } finally {
+    rmSync(root, { recursive: true, force: true })
   }
 })
 

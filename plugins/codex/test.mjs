@@ -588,7 +588,8 @@ test('buildSubagentContextHeader includes required fields', () => {
   // With null taskId
   const headerNull = buildSubagentContextHeader('other-ns', null)
   assert.ok(
-    headerNull.includes('Active Task ID: \`unclaimed (claim a task first)\`')
+    headerNull.includes('Active Task ID: \`none\`') &&
+      headerNull.includes('(No task: claim or create your own')
   )
 })
 
@@ -734,7 +735,7 @@ test('a Codex subagent gets a changed rule and the main agent still gets it', ()
   }
 })
 
-test('a Codex subagent start gets the task header as context', () => {
+test('a Codex subagent start without a daemon says its context is unavailable', () => {
   const root = canonicalTempDir('ns-codex-subagent-start-')
   try {
     writeCodexWorkingSetParent(root)
@@ -750,8 +751,10 @@ test('a Codex subagent start gets the task header as context', () => {
     assert.deepEqual(rest, {})
     assert.equal(out.hookEventName, 'SubagentStart')
     assert.ok(!('permissionDecision' in out), JSON.stringify(out))
+    // No daemon answers here: the start hook cannot stop the subagent, so
+    // its context says the task context is unavailable.
     assert.ok(
-      out.additionalContext.includes(SUBAGENT_CONTEXT_MARKER),
+      out.additionalContext.includes('task context unavailable for subagent'),
       out.additionalContext
     )
   } finally {
@@ -1012,6 +1015,7 @@ test('working-set GC failures and unknown events return neutral success', () => 
       'PostToolUse',
       'SessionStart',
       'UserPromptSubmit',
+      'SubagentStart',
       'UnknownEvent'
     ]) {
       assert.deepEqual(
@@ -1114,6 +1118,29 @@ test('hook runner replies in the shape of the failing event (#400)', async () =>
     }
   } finally {
     rmSync(base, { recursive: true, force: true })
+  }
+})
+
+test('SubagentStart reaches the launch context instead of a no-op', () => {
+  const root = canonicalTempDir('ns-codex-subagent-start-')
+  try {
+    writeCodexWorkingSetParent(root)
+    const { reply } = runCodexReply(
+      {
+        hook_event_name: 'SubagentStart',
+        session_id: 'ses-codex-gc',
+        cwd: root
+      },
+      root
+    )
+    // The daemon is unreachable: the fail-closed advisory still proves the
+    // event reached the plugin handler rather than the no-op reply.
+    assert.match(
+      reply.hookSpecificOutput?.additionalContext ?? '',
+      /task context unavailable for subagent/
+    )
+  } finally {
+    rmSync(root, { recursive: true, force: true })
   }
 })
 

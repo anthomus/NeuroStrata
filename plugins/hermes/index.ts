@@ -301,9 +301,11 @@ function createHermesShim() {
     mutationsByScope.clear()
   }
 
-  async function injectSubagent(input: any): Promise<void> {
+  async function injectSubagent(
+    input: any
+  ): Promise<{ ok: boolean; reason?: string }> {
     const name = toolName(input)
-    if (launchToolName(name) === null) return
+    if (launchToolName(name) === null) return { ok: true }
     const targets: Record<string, unknown>[] = []
     for (const key of ['input', 'args']) {
       const target = asRecord(input?.[key])
@@ -319,7 +321,7 @@ function createHermesShim() {
       asString(input?.sessionId) ??
       asString(input?.sessionID)
     const hostAgentId = asString(input?.agent_id) ?? asString(input?.agentId)
-    await guardSubagentPromptInjection(
+    return guardSubagentPromptInjection(
       targets,
       config.namespace,
       null,
@@ -357,7 +359,10 @@ function createHermesShim() {
     await ctx?.hooks?.beforeToolCall?.(async (input: any) => {
       if (executeRegistered) {
         await markTool(input)
-        await injectSubagent(input)
+        const injection = await injectSubagent(input)
+        if (!injection.ok) {
+          throw new Error(`Subagent launch blocked: ${injection.reason}`)
+        }
         return
       }
       await beforeTool(input)
@@ -495,7 +500,10 @@ function createHermesShim() {
     const hostAgentId = asString(input?.agent_id) ?? asString(input?.agentId)
     stampHarnessSessionId(name, args, hostSession, hostAgentId)
     await markTool(input)
-    await injectSubagent(input)
+    const injection = await injectSubagent(input)
+    if (!injection.ok) {
+      throw new Error(`Subagent launch blocked: ${injection.reason}`)
+    }
 
     if (HERMES_FILE_TOOLS.includes(name)) {
       const filePath =
@@ -648,13 +656,24 @@ function createHermesShim() {
       session_id: hostSession,
       tool_use_id: event.tool_use_id
     })
+    let injected = false
     if (launchToolName(name) !== null) {
-      await injectSubagent({
+      const injection = await injectSubagent({
         tool: name,
         input: toolInput,
         session_id: hostSession,
         agent_id: hostAgentId
       })
+      if (!injection.ok) {
+        return {
+          hookSpecificOutput: {
+            hookEventName: 'PreToolUse',
+            permissionDecision: 'deny',
+            permissionDecisionReason: `Subagent launch blocked: ${injection.reason}`
+          }
+        }
+      }
+      injected = true
     }
     const scoped = addSessionWorktree(
       name,
@@ -697,9 +716,7 @@ function createHermesShim() {
       hookSpecificOutput: {
         hookEventName: 'PreToolUse',
         permissionDecision: 'allow',
-        ...(scoped || stamped || launchToolName(name) !== null
-          ? { updatedInput: toolInput }
-          : {})
+        ...(scoped || stamped || injected ? { updatedInput: toolInput } : {})
       }
     }
   }
