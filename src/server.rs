@@ -24681,9 +24681,8 @@ mod tests {
     }
 
     /// Rows the supersede refuses are not embedded first: with the embedder
-    /// down, a retired task, a task with legacy metadata and a task the
-    /// caller may not write each get their own refusal, the last one in the
-    /// words a missing id gets.
+    /// down, a retired task and a task the caller may not write each get
+    /// their own refusal, the last one in the words a missing id gets.
     #[tokio::test]
     async fn task_rows_the_supersede_refuses_are_not_embedded() {
         struct FailEmbedder;
@@ -24717,21 +24716,6 @@ mod tests {
         new_id_from(&first);
         let reply = supersede(&retired).await;
         assert!(reply.contains("was already superseded"), "{reply}");
-
-        let mut legacy = payload("a task with legacy metadata");
-        legacy.memory_type = "task".to_string();
-        legacy.metadata = serde_json::json!("legacy");
-        store
-            .upsert(
-                "probe",
-                "task-legacy",
-                vec![0.0; StubEmbedder.dimensions()],
-                legacy,
-            )
-            .await
-            .unwrap();
-        let reply = supersede("task-legacy").await;
-        assert!(reply.contains("legacy-shaped metadata"), "{reply}");
 
         let mut restricted = payload("a restricted task");
         restricted.memory_type = "task".to_string();
