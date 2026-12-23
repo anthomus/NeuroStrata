@@ -10832,6 +10832,7 @@ export async function guardSubagentPromptInjection(
           'the subagent prompt is already being prepared for another launch'
       }
   }
+  let own: Promise<GuardVerdict> | undefined
   if (pending.length > 0) {
     const run = guardPromptTargets(
       pending,
@@ -10841,6 +10842,7 @@ export async function guardSubagentPromptInjection(
       agentId,
       options
     )
+    own = run
     const kept = { caller, run }
     for (const target of pending) handledTargets.set(target, kept)
     const forget = () => {
@@ -10848,9 +10850,28 @@ export async function guardSubagentPromptInjection(
         if (handledTargets.get(target) === kept) handledTargets.delete(target)
     }
     void run.then(forget, forget)
-    earlier.push(run)
   }
-  const verdicts = await Promise.all(earlier)
+  // A caller waits on another run no longer than its own time limit; its
+  // own run keeps that limit itself.
+  const limit = options.deadline
+  const joined =
+    limit === undefined
+      ? earlier
+      : earlier.map((run) => {
+          let timer: ReturnType<typeof setTimeout> | undefined
+          const late = new Promise<GuardVerdict>((done) => {
+            timer = setTimeout(
+              () =>
+                done({
+                  ok: false,
+                  reason: 'the subagent lookup ran out of time'
+                }),
+              Math.max(0, limit - Date.now())
+            )
+          })
+          return Promise.race([run, late]).finally(() => clearTimeout(timer))
+        })
+  const verdicts = await Promise.all(own ? [...joined, own] : joined)
   return verdicts.find((verdict) => !verdict.ok) ?? { ok: true }
 }
 
@@ -12971,12 +12992,15 @@ export async function handleHookEvent(
     sessionId: eventSessionId,
     agentId: asString(event.agent_id) ?? asString(event.agentId)
   }
-  // A launch asks the host within its own time limit, below.
+  // A launch asks the host within its own time limit, below; it still reads
+  // the parents recorded on disk.
   const launchEvent =
     hookEventName === 'PreToolUse' &&
-    launchToolName(asString(event.tool_name) ?? '') !== null
-  if (
-    !launchEvent &&
+    launchToolName(
+      asString(event.tool_name) ?? asString(event.toolName) ?? ''
+    ) !== null
+  if (launchEvent) ensureSessionParentsLoaded(effectiveProjectRoot(config))
+  else if (
     eventSessionId &&
     sessionParentLookupNeeded(eventSessionId, effectiveProjectRoot(config))
   )

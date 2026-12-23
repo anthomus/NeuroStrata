@@ -8713,8 +8713,10 @@ export async function guardSubagentPromptInjection(targets, namespace, taskId, s
                 reason: 'the subagent prompt is already being prepared for another launch'
             };
     }
+    let own;
     if (pending.length > 0) {
         const run = guardPromptTargets(pending, namespace, taskId, sessionId, agentId, options);
+        own = run;
         const kept = { caller, run };
         for (const target of pending)
             handledTargets.set(target, kept);
@@ -8724,9 +8726,23 @@ export async function guardSubagentPromptInjection(targets, namespace, taskId, s
                     handledTargets.delete(target);
         };
         void run.then(forget, forget);
-        earlier.push(run);
     }
-    const verdicts = await Promise.all(earlier);
+    // A caller waits on another run no longer than its own time limit; its
+    // own run keeps that limit itself.
+    const limit = options.deadline;
+    const joined = limit === undefined
+        ? earlier
+        : earlier.map((run) => {
+            let timer;
+            const late = new Promise((done) => {
+                timer = setTimeout(() => done({
+                    ok: false,
+                    reason: 'the subagent lookup ran out of time'
+                }), Math.max(0, limit - Date.now()));
+            });
+            return Promise.race([run, late]).finally(() => clearTimeout(timer));
+        });
+    const verdicts = await Promise.all(own ? [...joined, own] : joined);
     return verdicts.find((verdict) => !verdict.ok) ?? { ok: true };
 }
 async function guardPromptTargets(pending, namespace, taskId, sessionId, agentId, options) {
@@ -10492,11 +10508,13 @@ export async function handleHookEvent(event) {
         sessionId: eventSessionId,
         agentId: asString(event.agent_id) ?? asString(event.agentId)
     };
-    // A launch asks the host within its own time limit, below.
+    // A launch asks the host within its own time limit, below; it still reads
+    // the parents recorded on disk.
     const launchEvent = hookEventName === 'PreToolUse' &&
-        launchToolName(asString(event.tool_name) ?? '') !== null;
-    if (!launchEvent &&
-        eventSessionId &&
+        launchToolName(asString(event.tool_name) ?? asString(event.toolName) ?? '') !== null;
+    if (launchEvent)
+        ensureSessionParentsLoaded(effectiveProjectRoot(config));
+    else if (eventSessionId &&
         sessionParentLookupNeeded(eventSessionId, effectiveProjectRoot(config)))
         await resolveSessionParent(eventSessionId, effectiveProjectRoot(config));
     // A subagent's start (Claude Code, Codex, Copilot): the header a launch
