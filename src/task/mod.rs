@@ -4083,7 +4083,19 @@ fn persist_session_file_classified(
                     .unwrap_or_default()
             });
         task_ids.retain(|id| id != stale_task.as_str());
-        if task_ids.is_empty() && scan.verified_live.contains(session.as_str()) {
+        // A proof signed into the entry since the scan is kept as it stands:
+        // its attestation too, like a sheltered entry's.
+        let became = became_proof(
+            namespace,
+            session,
+            &session_attestation_canonical_root(project_root),
+            &entry,
+            !scan.unsigned_at_scan.contains(session.as_str()),
+        );
+        if became {
+            sheltered.insert(session.clone());
+        }
+        if task_ids.is_empty() && (became || scan.verified_live.contains(session.as_str())) {
             // A signed entry of a session that still holds a claim in
             // another worktree: its task goes, the proof stays.
             let mut next = entry.as_object().cloned().unwrap_or_default();
@@ -6401,6 +6413,9 @@ struct SessionClaimScan {
     unverified: std::collections::HashSet<String>,
     /// A proof to write with this persist (see [`write_session_proof`]).
     proof: Option<ProofWrite>,
+    /// Sessions whose entry was not a proof the daemon wrote when the scan
+    /// read it (see [`became_proof`]).
+    unsigned_at_scan: std::collections::HashSet<String>,
 }
 
 /// A session the caller verified as a live holder of a claim in another
@@ -6429,11 +6444,12 @@ async fn scan_session_claims(
             verified_live: std::collections::HashSet::new(),
             unverified: std::collections::HashSet::new(),
             proof: None,
+            unsigned_at_scan: std::collections::HashSet::new(),
         };
     };
     let claims = take_session_claims(&mut active);
     let canonical_root = session_attestation_canonical_root(project_root);
-    let entries = claims
+    let entries: Vec<(String, String, Option<bool>)> = claims
         .iter()
         .map(|(session, entry)| {
             let task = session_claim_task(&claims, session).unwrap_or("");
@@ -6441,7 +6457,31 @@ async fn scan_session_claims(
             (session.clone(), task.to_string(), signed)
         })
         .collect();
-    classify_session_claims(store, namespace, entries).await
+    let unsigned_at_scan = entries
+        .iter()
+        .filter(|(_, _, signed)| *signed == Some(false))
+        .map(|(session, _, _)| session.clone())
+        .collect();
+    SessionClaimScan {
+        unsigned_at_scan,
+        ..classify_session_claims(store, namespace, entries).await
+    }
+}
+
+/// Under the session-file lock: whether `entry` became the session's proof
+/// since it was read without the lock -- it was not one then
+/// (`proof_at_read` false) and is now marked and verifies. Only a proof write
+/// marks an entry, and it checked its claim under this lock, so the entry is
+/// kept as the session's proof without a store read (#517). The one rule for
+/// every write that planned from an earlier read.
+fn became_proof(
+    namespace: &str,
+    session: &str,
+    canonical_root: &str,
+    entry: &Value,
+    proof_at_read: bool,
+) -> bool {
+    !proof_at_read && entry_signed(namespace, session, canonical_root, entry) == Some(true)
 }
 
 /// The key a proof write sets on the entry it writes (see
@@ -6545,6 +6585,7 @@ async fn classify_session_claims(
         verified_live,
         unverified,
         proof: None,
+        unsigned_at_scan: std::collections::HashSet::new(),
     }
 }
 
@@ -6582,6 +6623,12 @@ type ClearPhaseHook = Box<dyn Fn(&std::path::Path) + Send + Sync>;
 
 #[cfg(test)]
 static CLEAR_PHASE_HOOK: std::sync::Mutex<Option<ClearPhaseHook>> = std::sync::Mutex::new(None);
+
+/// Held by every test that installs [`CLEAR_PHASE_HOOK`]: there is one hook
+/// for the whole test binary, so two such tests running at once would
+/// replace or clear each other's.
+#[cfg(test)]
+static CLEAR_PHASE_HOOK_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[cfg(test)]
 fn set_clear_phase_hook(hook: Option<ClearPhaseHook>) {
@@ -6943,9 +6990,13 @@ pub(crate) async fn clear_finished_task_from_session_file(
                 // checked its claim under the lock, and the entry as it is now
                 // needs no store read to judge (#517).
                 let proof = proof
-                    || (!signed_at_read
-                        && entry_signed(&write_namespace, &session, &attest_root, &entry)
-                            == Some(true));
+                    || became_proof(
+                        &write_namespace,
+                        &session,
+                        &attest_root,
+                        &entry,
+                        signed_at_read,
+                    );
                 if kept.is_empty() && proof {
                     // Still the session's proof for its claim elsewhere: the
                     // tasks go, the entry and its attestation stay.
@@ -33112,6 +33163,7 @@ exit 0
     /// local task: the task goes, the signed proof stays.
     #[tokio::test]
     async fn a_proof_signed_during_cleanup_survives_it() {
+        let _hook_tests = CLEAR_PHASE_HOOK_TESTS.lock().await;
         ensure_test_credential_tokens();
         let store = store_with_namespace("MyProj").await;
         let root = git_checkout();
@@ -33164,6 +33216,7 @@ exit 0
     /// observation (#517).
     #[tokio::test]
     async fn a_same_second_reclaim_survives_cleanup() {
+        let _hook_tests = CLEAR_PHASE_HOOK_TESTS.lock().await;
         let store = store_with_namespace("MyProj").await;
         let id = create_task(&store, "MyProj", "the work", 2).await;
         let root = git_checkout();
@@ -34357,6 +34410,7 @@ exit 0
     #[cfg(unix)]
     #[tokio::test]
     async fn session_file_cleanup_surfaces_a_write_phase_lock_error() {
+        let _hook_tests = CLEAR_PHASE_HOOK_TESTS.lock().await;
         let store = store_with_namespace("MyProj").await;
         let id = create_task(&store, "MyProj", "the work", 2).await;
         let dir = tempfile::tempdir().unwrap();
@@ -34411,6 +34465,7 @@ exit 0
     #[cfg(unix)]
     #[tokio::test]
     async fn session_file_cleanup_ignores_a_file_swapped_to_a_symlink_between_phases() {
+        let _hook_tests = CLEAR_PHASE_HOOK_TESTS.lock().await;
         let store = store_with_namespace("MyProj").await;
         let id = create_task(&store, "MyProj", "the work", 2).await;
         let dir = tempfile::tempdir().unwrap();
@@ -34456,6 +34511,7 @@ exit 0
     /// error and never a reason to recreate it.
     #[tokio::test]
     async fn session_file_cleanup_tolerates_a_file_removed_between_phases() {
+        let _hook_tests = CLEAR_PHASE_HOOK_TESTS.lock().await;
         let store = store_with_namespace("MyProj").await;
         let id = create_task(&store, "MyProj", "the work", 2).await;
         let dir = tempfile::tempdir().unwrap();
@@ -35927,6 +35983,7 @@ exit 0
                 verified_live: live.clone(),
                 unverified: std::collections::HashSet::new(),
                 proof: None,
+                unsigned_at_scan: std::collections::HashSet::new(),
             },
             None,
             &session_home_dirs(),
@@ -35962,6 +36019,7 @@ exit 0
                 verified_live: live.clone(),
                 unverified: std::collections::HashSet::new(),
                 proof: None,
+                unsigned_at_scan: std::collections::HashSet::new(),
             },
             None,
             &session_home_dirs(),
@@ -36018,6 +36076,7 @@ exit 0
                 verified_live: live.clone(),
                 unverified: std::collections::HashSet::new(),
                 proof: None,
+                unsigned_at_scan: std::collections::HashSet::new(),
             },
             None,
             &session_home_dirs(),
@@ -36073,6 +36132,7 @@ exit 0
                 verified_live: std::collections::HashSet::new(),
                 unverified: std::collections::HashSet::new(),
                 proof: None,
+                unsigned_at_scan: std::collections::HashSet::new(),
             },
             Some(observed_at),
             // not verified live (scan said stale)
@@ -36153,6 +36213,7 @@ exit 0
                     verified_live: std::collections::HashSet::new(),
                     unverified: std::collections::HashSet::new(),
                     proof: None,
+                    unsigned_at_scan: std::collections::HashSet::new(),
                 },
                 Some(observed_at),
                 &session_home_dirs(),
@@ -36231,6 +36292,7 @@ exit 0
                 verified_live: std::collections::HashSet::new(),
                 unverified: unverified.clone(),
                 proof: None,
+                unsigned_at_scan: std::collections::HashSet::new(),
             },
             None,
             &session_home_dirs(),
@@ -36424,6 +36486,7 @@ exit 0
                 verified_live: std::collections::HashSet::new(),
                 unverified,
                 proof: None,
+                unsigned_at_scan: std::collections::HashSet::new(),
             },
             None,
             &session_home_dirs(),
@@ -36468,6 +36531,7 @@ exit 0
                 verified_live: live,
                 unverified: std::collections::HashSet::new(),
                 proof: None,
+                unsigned_at_scan: std::collections::HashSet::new(),
             },
             None,
             &session_home_dirs(),
@@ -36528,6 +36592,7 @@ exit 0
                 verified_live: live.clone(),
                 unverified: std::collections::HashSet::new(),
                 proof: None,
+                unsigned_at_scan: std::collections::HashSet::new(),
             },
             Some(2_000),
             &session_home_dirs(),
@@ -36608,6 +36673,7 @@ exit 0
                 verified_live: std::collections::HashSet::new(),
                 unverified: std::collections::HashSet::new(),
                 proof: None,
+                unsigned_at_scan: std::collections::HashSet::new(),
             },
             Some(2_000),
             &session_home_dirs(),
@@ -36640,6 +36706,7 @@ exit 0
                 verified_live: live.clone(),
                 unverified: std::collections::HashSet::new(),
                 proof: None,
+                unsigned_at_scan: std::collections::HashSet::new(),
             },
             Some(2_000),
             &session_home_dirs(),
@@ -36759,6 +36826,7 @@ exit 0
                     verified_live: live.clone(),
                     unverified: std::collections::HashSet::new(),
                     proof: None,
+                    unsigned_at_scan: std::collections::HashSet::new(),
                 },
                 None,
                 &session_home_dirs(),
@@ -36831,6 +36899,7 @@ exit 0
                 verified_live: live.clone(),
                 unverified: std::collections::HashSet::new(),
                 proof: None,
+                unsigned_at_scan: std::collections::HashSet::new(),
             },
             None,
             &session_home_dirs(),
