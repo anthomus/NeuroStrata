@@ -557,7 +557,7 @@ pub(crate) async fn handle_session_event_at(
             // One read of the Golden Rules serves every session-file write of
             // this start: a second read could succeed where the first failed
             // and rewrite a file the handover chose to leave alone.
-            let golden = super::try_collect_golden_rules(&store, &namespace).await;
+            let golden = super::try_collect_golden_rules_public(&store, &namespace).await;
             if let Some(old) = ev
                 .replaces
                 .as_deref()
