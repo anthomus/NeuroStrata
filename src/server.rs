@@ -24358,9 +24358,15 @@ mod tests {
     #[tokio::test]
     async fn a_failed_first_read_stops_a_task_supersede() {
         let (inner, _) = store_with_one_rule("probe").await;
-        let (store, _, _) = GateStore::around(inner);
+        let gate = Arc::new(GateStore {
+            inner,
+            armed: std::sync::atomic::AtomicBool::new(false),
+            started: Arc::new(tokio::sync::Notify::new()),
+            release: Arc::new(tokio::sync::Notify::new()),
+            fail_next_get: std::sync::atomic::AtomicBool::new(false),
+        });
+        let store: Arc<dyn VectorStore> = gate.clone();
         let id = task_titled(&store, "the task").await;
-        let gate = store.as_any().downcast_ref::<GateStore>().unwrap();
         gate.fail_next_get
             .store(true, std::sync::atomic::Ordering::SeqCst);
         let reply = handle_supersede_memory(
