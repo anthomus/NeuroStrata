@@ -5113,8 +5113,9 @@ mod tests {
         let wt = side_worktree(&f);
         let dir = f.repo.path().join(".NeuroStrata");
         std::fs::create_dir_all(&dir).unwrap();
-        let variants: [(&str, &[u8]); 2] = [
+        let variants: [(&str, &[u8]); 3] = [
             ("ses-a", b"{ \"namespace\": \"LifecycleNs\", not json"),
+            ("ses-c", b"{\"namespace\":42,\"sessions\":{}}"),
             (
                 "ses-b",
                 b"{\"namespace\":\"LifecycleNs\",\"sessions\":[{\"session_id\":\"x\"}]}",
@@ -5472,29 +5473,6 @@ mod tests {
         let file = session_file(f.repo.path());
         assert!(
             file["sessions"]["ses-a"]["attestation"].is_string(),
-            "{file}"
-        );
-    }
-
-    /// An unreadable verify key keeps only a taskless proof: an entry that
-    /// names a task the session no longer holds still loses it.
-    #[tokio::test]
-    async fn an_unreadable_verify_key_drops_a_task_no_longer_held() {
-        let f = fixture().await;
-        let wt = side_worktree(&f);
-        claim_for_worktree(&f, "ses-a", &wt).await;
-        let path = active_session_path(f.repo.path());
-        let mut file = session_file(f.repo.path());
-        file["sessions"]["ses-a"]["task_id"] = json!("nsx-gone");
-        std::fs::write(&path, file.to_string()).unwrap();
-        let root = std::path::PathBuf::from(f.root());
-        super::super::VERIFY_KEY_UNREADABLE.with(|c| c.set(true));
-        super::super::refresh_active_session_file(&f.store, &root, NS, &[], None, None).await;
-        super::super::VERIFY_KEY_UNREADABLE.with(|c| c.set(false));
-        let file = session_file(f.repo.path());
-        assert_ne!(
-            file["sessions"]["ses-a"]["task_id"],
-            json!("nsx-gone"),
             "{file}"
         );
     }

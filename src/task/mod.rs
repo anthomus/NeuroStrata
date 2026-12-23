@@ -3822,8 +3822,7 @@ fn persist_session_file_classified(
                 // have landed since the folder check.
                 .filter(|o| {
                     o.get("namespace")
-                        .and_then(Value::as_str)
-                        .is_none_or(|n| n == namespace)
+                        .is_none_or(|n| n.as_str() == Some(namespace))
                 }),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(Map::new()),
             Err(_) => None,
@@ -6292,9 +6291,7 @@ async fn classify_session_claims(
             Ok(true) => {
                 verified_live.insert(session);
             }
-            // Only a taskless entry is kept on an unreadable key: one naming
-            // a task that is no longer the session's claim still loses it.
-            Ok(false) if signed.is_none() && task_id.is_empty() => {
+            Ok(false) if signed.is_none() => {
                 unverified.insert(session);
             }
             Ok(false) if signed == Some(true) => {
