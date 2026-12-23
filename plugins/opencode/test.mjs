@@ -2634,15 +2634,19 @@ test("a subagent's guard and task calls wait for a slow parent lookup", async ()
   }
 })
 
-/** A daemon that allows every guard call and records each tools/call. */
-async function allowingDaemon() {
+/** A daemon that allows every guard call and records each tools/call;
+ *  `hold(name)` may return a promise the reply to that tool waits for. */
+async function allowingDaemon({ hold } = {}) {
   const calls = []
   const server = http.createServer((req, res) => {
     let body = ''
     req.on('data', (c) => (body += c))
-    req.on('end', () => {
+    req.on('end', async () => {
       const rpc = body ? JSON.parse(body) : {}
-      if (rpc.method === 'tools/call') calls.push(rpc.params)
+      if (rpc.method === 'tools/call') {
+        calls.push(rpc.params)
+        await hold?.(rpc.params?.name)
+      }
       res.writeHead(200, { 'Content-Type': 'application/json' })
       res.end(
         req.url === '/session/event'
@@ -2672,7 +2676,14 @@ async function allowingDaemon() {
 /** The plugin set up in strict mode with a short per-call limit, its
  *  execute.before and execute.after handlers and its session hooks; `state`
  *  seeds the folder's active_session.json. */
-async function setupIdentityPlugin(daemon, prefix, session, event, state) {
+async function setupIdentityPlugin(
+  daemon,
+  prefix,
+  session,
+  event,
+  state,
+  ctxHooks
+) {
   const root = canonicalTempDir(prefix)
   mkdirSync(join(root, '.git'))
   mkdirSync(join(root, '.NeuroStrata'))
@@ -2693,6 +2704,7 @@ async function setupIdentityPlugin(daemon, prefix, session, event, state) {
       strictMode: true,
       requestTimeoutMs: 300
     },
+    ...(ctxHooks ? { hooks: ctxHooks } : {}),
     session: { hook: (name, fn) => (hooks[name] = fn), ...session },
     tool: {
       hook: async (name, cb) => {
@@ -3139,6 +3151,308 @@ test('opencode: a malformed or self parent field places no session, also for an 
 })
 
 /** Like [stream]; `drained` resolves once the watcher has taken every event. */
+/** A controllable event stream: `first` is yielded at once, `later` once
+ *  `go()` is called; `firstDone` and `laterDone` resolve after each part. */
+function stagedStream(first, later = []) {
+  let go
+  const started = new Promise((r) => (go = r))
+  let firstDone
+  const firstDrained = new Promise((r) => (firstDone = r))
+  let laterDone
+  const laterDrained = new Promise((r) => (laterDone = r))
+  return {
+    go: () => go(),
+    firstDrained,
+    laterDrained,
+    event: {
+      subscribe: () => ({
+        async *[Symbol.asyncIterator]() {
+          for (const e of first) yield e
+          firstDone()
+          await started
+          for (const e of later) yield e
+          laterDone()
+          await new Promise(() => {})
+        }
+      })
+    }
+  }
+}
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+const taskArgs = () => ({
+  id: 'task-i',
+  namespace: 'IdentityNs',
+  status: 'blocked'
+})
+
+// The identity invariants, one row each: a session's identity is sent only
+// when its whole chain up to a host-confirmed root was placed within the
+// current life of every session on it; each lookup has one deadline; a
+// deletion of X voids only waits that depend on X; kept parents are checked
+// up the chain as host answers are; read-only lookups of an unplaced
+// session go out with no session, identity calls are refused.
+const identityInvariants = [
+  {
+    name: 'a kept parent is checked up to a confirmed root',
+    host: {
+      ses_kc: { parentID: 'ses_kp' },
+      ses_kp: { parentID: 'ses_kr' },
+      ses_kr: {}
+    },
+    state: { session_parents: { ses_kc: 'ses_kp' } },
+    // No event stream: the kept map is read lazily by the first call.
+    event: () => ({ event: {} }),
+    async run({ before }) {
+      const args = taskArgs()
+      await before({
+        tool: 'neurostrata_task_update',
+        args,
+        sessionID: 'ses_kc'
+      })
+      assert.equal(
+        args.session_id,
+        'ses_kr',
+        'the confirmed root, not the kept parent'
+      )
+      assert.equal(args.agent_id, 'ses_kc')
+    }
+  },
+  {
+    name: 'deleting unrelated sessions leaves a live lookup valid',
+    host: { ses_live: { hold: true } },
+    event: () =>
+      stagedStream(
+        [],
+        Array.from({ length: 600 }, (_, i) => ({
+          type: 'session.deleted',
+          data: { sessionID: `ses_u${i}` }
+        }))
+      ),
+    async run({ before, staged, release }) {
+      const args = taskArgs()
+      const call = before({
+        tool: 'neurostrata_task_update',
+        args,
+        sessionID: 'ses_live'
+      })
+      await sleep(20)
+      staged.go()
+      await staged.laterDrained
+      release('ses_live')
+      await call
+      assert.equal(args.session_id, 'ses_live')
+      assert.equal(args.agent_id, undefined)
+    }
+  },
+  {
+    name: 'a session deleted and re-created during recall is not guarded as its new life',
+    host: { ses_dp: {}, ses_dq: {} },
+    holdRecall: true,
+    event: () =>
+      stagedStream(
+        [
+          {
+            type: 'session.created',
+            data: { sessionID: 'ses_dc', parentID: 'ses_dp' }
+          }
+        ],
+        [
+          { type: 'session.deleted', data: { sessionID: 'ses_dc' } },
+          {
+            type: 'session.created',
+            data: { sessionID: 'ses_dc', parentID: 'ses_dq' }
+          }
+        ]
+      ),
+    async run({ root, before, staged, daemon, recallHeld, releaseRecall }) {
+      await staged.firstDrained
+      await sleep(20)
+      const filePath = join(root, 'd.txt')
+      writeFileSync(filePath, 'old\n')
+      const call = before({
+        tool: 'edit',
+        args: { filePath, oldString: 'old', newString: 'new' },
+        sessionID: 'ses_dc'
+      })
+      await recallHeld
+      staged.go()
+      await staged.laterDrained
+      await sleep(20)
+      releaseRecall()
+      await assert.rejects(
+        call,
+        /ses_dc, or its parent, ended while this call waited/
+      )
+      assert.equal(
+        daemon.calls.filter((c) => c.name === 'neurostrata_guard_validate')
+          .length,
+        0,
+        'no guard under the new life'
+      )
+    }
+  },
+  {
+    name: "an ancestor's hung lookup costs one wait per tool call",
+    host: { ses_ac: { parentID: 'ses_ap' }, ses_ap: { hang: true } },
+    async run({ root, before, after, asked, daemon }) {
+      const filePath = join(root, 'a.txt')
+      writeFileSync(filePath, 'text\n')
+      const call = {
+        tool: 'read',
+        args: { filePath },
+        sessionID: 'ses_ac',
+        callID: 'c1'
+      }
+      let t0 = Date.now()
+      await before(call)
+      assert.ok(Date.now() - t0 < 600, 'before waits one limit')
+      t0 = Date.now()
+      await after({ ...call, output: 'text', result: { output: 'text' } })
+      const afterMs = Date.now() - t0
+      assert.ok(
+        afterMs < 150,
+        `after does not wait a second limit: ${afterMs} ms`
+      )
+      assert.equal(asked.ses_ap, 1, 'the ancestor is asked once')
+      const recalls = daemon.calls.filter(
+        (c) => c.name === 'neurostrata_context_plan'
+      )
+      assert.ok(recalls.length > 0, 'the file is still recalled')
+      for (const r of recalls) {
+        assert.equal(r.arguments.session_id, undefined, 'stateless recall')
+        assert.equal(r.arguments.agent_id, undefined)
+      }
+    }
+  },
+  {
+    name: 'a stream link that would close a cycle is not kept',
+    host: {},
+    state: { session_parents: { ses_ya: 'ses_yb' } },
+    event: () =>
+      stagedStream([
+        {
+          type: 'session.created',
+          data: { sessionID: 'ses_yb', parentID: 'ses_ya' }
+        }
+      ]),
+    async run({ root, staged }) {
+      await staged.firstDrained
+      await sleep(30)
+      const kept = JSON.parse(
+        readFileSync(join(root, '.NeuroStrata', 'active_session.json'), 'utf8')
+      ).session_parents
+      assert.deepEqual(kept, { ses_ya: 'ses_yb' })
+    }
+  },
+  {
+    name: 'an unplaced session reads with no session; its task calls are refused',
+    host: { ses_ro: { hang: true } },
+    async run({ before, daemon }) {
+      const args = {
+        query: 'rules',
+        namespace: 'IdentityNs',
+        session_id: 'ses_ro'
+      }
+      await before({
+        tool: 'neurostrata_search_memory',
+        args,
+        sessionID: 'ses_ro'
+      })
+      assert.equal(args.session_id, undefined, 'sent with no session')
+      assert.equal(args.agent_id, undefined)
+      const write = taskArgs()
+      await assert.rejects(
+        before({
+          tool: 'neurostrata_task_update',
+          args: write,
+          sessionID: 'ses_ro'
+        }),
+        /was not sent under a guessed session/
+      )
+      assert.equal(write.session_id, undefined)
+    }
+  },
+  {
+    name: "the PreToolUse hook denies an unplaced session's call",
+    host: { ses_hh: { hang: true } },
+    preToolUse: true,
+    async run({ preToolUse }) {
+      const reply = await preToolUse({
+        hook_event_name: 'PreToolUse',
+        tool_name: 'neurostrata_task_update',
+        tool_input: taskArgs(),
+        session_id: 'ses_hh'
+      })
+      assert.equal(reply.hookSpecificOutput?.permissionDecision, 'deny')
+      assert.match(
+        reply.hookSpecificOutput.permissionDecisionReason,
+        /did not say within 300 ms whether session ses_hh/
+      )
+    }
+  }
+]
+
+for (const row of identityInvariants) {
+  test(`identity invariant: ${row.name}`, async () => {
+    let recallGate
+    const recallOpen = new Promise((r) => (recallGate = r))
+    let recallSeen
+    const recallHeld = new Promise((r) => (recallSeen = r))
+    const daemon = await allowingDaemon({
+      hold: (name) => {
+        if (!row.holdRecall || name !== 'neurostrata_context_plan') return
+        recallSeen()
+        return recallOpen
+      }
+    })
+    const asked = {}
+    const releases = {}
+    const get = ({ sessionID }) => {
+      asked[sessionID] = (asked[sessionID] ?? 0) + 1
+      const known = row.host[sessionID]
+      if (!known) return Promise.resolve({ id: sessionID })
+      if (known.hang) return new Promise(() => {})
+      const answer = { id: sessionID }
+      if (known.parentID) answer.parentID = known.parentID
+      if (known.hold)
+        return new Promise((r) => (releases[sessionID] = () => r(answer)))
+      return Promise.resolve(answer)
+    }
+    const staged = row.event?.()
+    let preToolUse
+    const { root, before, after } = await setupIdentityPlugin(
+      daemon,
+      'ns-opencode-invariant-',
+      { get },
+      staged?.event,
+      row.state,
+      row.preToolUse
+        ? { PreToolUse: async (fn) => (preToolUse = fn) }
+        : undefined
+    )
+    try {
+      await row.run({
+        root,
+        before,
+        after,
+        daemon,
+        asked,
+        staged,
+        recallHeld,
+        releaseRecall: () => recallGate(),
+        release: (id) => releases[id](),
+        preToolUse: (e) => preToolUse(e)
+      })
+    } finally {
+      recallGate()
+      daemon.close()
+      resetModuleState()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+}
+
 function drainedStream(events) {
   let done
   const drained = new Promise((r) => (done = r))

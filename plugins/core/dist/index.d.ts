@@ -243,13 +243,16 @@ export declare function recordSessionParent(child: string, parent: string): bool
 export declare function loadSessionParents(folder: string): void;
 /**
  * Learn `sessionId`'s ancestors from the host when the event stream has not
- * recorded them. Fail-soft: a failed lookup marks the session unresolved, and
- * the working-set writers treat that as not a root, so a stale child can
- * never replace its parent's record on a guess. Nested children resolve too,
- * bounded and cycle-safe. A harness without a session lookup keeps the old
- * behavior: an unknown session is a root.
+ * recorded them. Fail-soft: a failed lookup (an error, an answer that does
+ * not name the session, a malformed or cyclic parent) marks the session
+ * asked about unresolved, and the working-set writers treat that as not a
+ * root, so a stale child can never replace its parent's record on a guess.
+ * Nested children resolve too, bounded; `onAncestor` hears each ancestor
+ * before it is asked. A deletion of any session on the walk voids the rest
+ * of it. A harness without a session lookup keeps the old behavior: an
+ * unknown session is a root.
  */
-export declare function resolveSessionParent(sessionId: string | undefined, folder?: string): Promise<void>;
+export declare function resolveSessionParent(sessionId: string | undefined, folder?: string, onAncestor?: (ancestor: string) => void): Promise<void>;
 /** The top-level session of `id`: itself unless it is a known subagent's. */
 export declare function rootSessionOf(id: string): string;
 /**
