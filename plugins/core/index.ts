@@ -11487,27 +11487,37 @@ export const pendingRecallBlocks: string[] = []
 /** The oldest pending block of each key in `pendingRecallQueues`, kept for
  *  readers of the earlier single-block map. */
 export const pendingRecallByCall = new Map<string, string>()
+/** One queued block: an object, so two deliveries of the same text stay two. */
+type PendingRecall = { block: string }
 /** Each caller's pending blocks, oldest first, by caller key or by call key
  *  (a call id scoped to its caller). */
-const pendingRecallQueues = new Map<string, string[]>()
+const pendingRecallQueues = new Map<string, PendingRecall[]>()
+/** Blocks queued by a before event that named no caller, oldest first. */
+const anonymousRecall: PendingRecall[] = []
+/** Every pending block, oldest first: the cap drops from the front, since a
+ *  call whose after event never comes would otherwise stay queued. */
+const pendingRecallOrder: PendingRecall[] = []
+const PENDING_RECALL_MAX = 256
 
 function clearPendingRecallKeys(): void {
   pendingRecallQueues.clear()
   pendingRecallByCall.clear()
+  anonymousRecall.length = 0
+  pendingRecallOrder.length = 0
 }
 
 /** The caller an event speaks for, as a tuple so no id can pose as another:
- *  its session, and its agent when it names one. A subagent's block is its
- *  own, never its parent's or a sibling's. */
+ *  its session and its agent, either of which may be missing. A subagent's
+ *  block is its own, never its parent's or a sibling's. */
 function recallCaller(
   primary?: Record<string, unknown>,
   secondary?: Record<string, unknown>
-): [string, string | null] | undefined {
+): [string | null, string | null] | undefined {
   for (const src of [primary, secondary]) {
     if (!src) continue
-    const sid = hostSessionOf(src)
+    const sid = hostSessionOf(src) ?? null
     const agent = asString(src.agent_id) ?? asString(src.agentId) ?? null
-    if (sid) return [sid, agent]
+    if (sid || agent) return [sid, agent]
   }
   return undefined
 }
@@ -11533,10 +11543,31 @@ function extractRecallCallKey(
       asString(src.call_id) ??
       asString(src.toolCallId) ??
       asString(src.tool_call_id) ??
+      asString(src.tool_use_id) ??
       asString(src.id)
     if (id) return JSON.stringify(['call', ...caller, id])
   }
   return undefined
+}
+
+/** Drops `entry` from the order and its text from `pendingRecallBlocks`. */
+function forgetPendingRecall(entry: PendingRecall): void {
+  const at = pendingRecallOrder.indexOf(entry)
+  if (at !== -1) pendingRecallOrder.splice(at, 1)
+  const idx = pendingRecallBlocks.indexOf(entry.block)
+  if (idx !== -1) pendingRecallBlocks.splice(idx, 1)
+}
+
+/** Takes the oldest entry of the queue under `key`. */
+function shiftPendingQueue(key: string): PendingRecall | undefined {
+  const queue = pendingRecallQueues.get(key)
+  const entry = queue?.shift()
+  if (queue && queue.length > 0) pendingRecallByCall.set(key, queue[0].block)
+  else {
+    pendingRecallQueues.delete(key)
+    pendingRecallByCall.delete(key)
+  }
+  return entry
 }
 
 function enqueuePendingRecall(
@@ -11545,34 +11576,32 @@ function enqueuePendingRecall(
   innerArgs?: Record<string, unknown>
 ): void {
   if (pendingRecallBlocks.length === 0) clearPendingRecallKeys()
+  const entry: PendingRecall = { block }
   pendingRecallBlocks.push(block)
+  pendingRecallOrder.push(entry)
   const key =
     extractRecallCallKey(outerInput, innerArgs) ??
     extractRecallSessionKey(outerInput, innerArgs)
   if (key) {
     const queue = pendingRecallQueues.get(key)
-    if (queue) queue.push(block)
+    if (queue) queue.push(entry)
     else {
-      pendingRecallQueues.set(key, [block])
+      pendingRecallQueues.set(key, [entry])
       pendingRecallByCall.set(key, block)
     }
+  } else anonymousRecall.push(entry)
+  while (pendingRecallOrder.length > PENDING_RECALL_MAX) {
+    const oldest = pendingRecallOrder[0]
+    const anon = anonymousRecall.indexOf(oldest)
+    if (anon !== -1) anonymousRecall.splice(anon, 1)
+    for (const [k, queue] of pendingRecallQueues) {
+      if (queue[0] === oldest) {
+        shiftPendingQueue(k)
+        break
+      }
+    }
+    forgetPendingRecall(oldest)
   }
-}
-
-/** Takes the oldest block queued under `key`. */
-function takePendingRecall(key: string): string | undefined {
-  const queue = pendingRecallQueues.get(key)
-  const block = queue?.shift()
-  if (queue && queue.length > 0) pendingRecallByCall.set(key, queue[0])
-  else {
-    pendingRecallQueues.delete(key)
-    pendingRecallByCall.delete(key)
-  }
-  if (block !== undefined) {
-    const idx = pendingRecallBlocks.indexOf(block)
-    if (idx !== -1) pendingRecallBlocks.splice(idx, 1)
-  }
-  return block
 }
 
 function consumePendingRecall(
@@ -11590,21 +11619,14 @@ function consumePendingRecall(
     return undefined
   }
 
-  const callKey = extractRecallCallKey(meta, target)
-  if (callKey) return takePendingRecall(callKey)
-
-  // A caller takes only its own blocks, oldest first.
-  const sessionKey = extractRecallSessionKey(meta, target)
-  if (sessionKey) return takePendingRecall(sessionKey)
-
-  // An after event that names no caller takes only a block no caller queued:
-  // a caller's block is never handed to someone unnamed.
-  const owned = new Set<string>()
-  for (const queue of pendingRecallQueues.values())
-    for (const block of queue) owned.add(block)
-  const idx = pendingRecallBlocks.findIndex((block) => !owned.has(block))
-  if (idx === -1) return undefined
-  return pendingRecallBlocks.splice(idx, 1)[0]
+  // A caller takes only its own blocks, oldest first; an after event that
+  // names no caller takes only a block no caller queued.
+  const key =
+    extractRecallCallKey(meta, target) ?? extractRecallSessionKey(meta, target)
+  const entry = key ? shiftPendingQueue(key) : anonymousRecall.shift()
+  if (!entry) return undefined
+  forgetPendingRecall(entry)
+  return entry.block
 }
 
 /** Test handle: queue a block as a before event would. */
