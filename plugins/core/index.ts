@@ -3261,6 +3261,14 @@ export class NeuroStrataMCPClient {
         readPendingSessionEvents(projectRoot, now).length >=
         SESSION_EVENT_PENDING_MAX
       if (pendingAtCap) {
+        // The flush may outlast the hook: the pairing goes on disk first.
+        if (ending)
+          writeLifecycleEntry(
+            projectRoot,
+            'ending_sessions',
+            ending.key,
+            ending.entry
+          )
         if (!(await this.flushSessionEvents(projectRoot))) {
           const queued = enqueuePendingSessionEvent(
             projectRoot,

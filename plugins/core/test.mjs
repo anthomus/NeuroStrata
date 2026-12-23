@@ -19778,6 +19778,73 @@ describe('pending lifecycle reports stay until the daemon takes them', () => {
     }
   })
 
+  it('a /clear end at a full queue has its pairing on disk before the flush', async () => {
+    const d = await daemon(200)
+    const root = folder()
+    const realFetch = globalThis.fetch
+    try {
+      const now = Date.now()
+      for (let i = 0; i < 10; i++)
+        queuePendingSessionEvent(root, report('compact', `ses-${i}`), now + i)
+      const client = new LifecycleClient({
+        endpoint: d.endpoint,
+        token: null,
+        timeoutMs: 5000
+      })
+      const path = join(root, '.NeuroStrata', 'active_session.json')
+      let atFirstRequest
+      globalThis.fetch = async (url, init) => {
+        if (atFirstRequest === undefined)
+          atFirstRequest =
+            JSON.parse(readFileSync(path, 'utf8')).ending_sessions?.['4242']
+              ?.session_id ?? null
+        return realFetch(url, init)
+      }
+      await client.sendSessionEvent(report('end', 'ses-a'), root, undefined, {
+        ending: {
+          key: '4242',
+          entry: { session_id: 'ses-a', folder: root, at: Date.now() }
+        }
+      })
+      assert.equal(atFirstRequest, 'ses-a')
+    } finally {
+      globalThis.fetch = realFetch
+      d.close()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it("an end saved before its turn is left by the client's other flushes", async () => {
+    const d = await daemon(200)
+    const root = folder()
+    try {
+      const client = new LifecycleClient({
+        endpoint: d.endpoint,
+        token: null,
+        timeoutMs: 5000
+      })
+      const id = client.queueEnd(report('end', 'ses-a'), root)
+      assert.ok(id)
+      assert.equal(await client.flushSessionEvents(root), true)
+      assert.deepEqual(d.reports, [])
+      assert.deepEqual(
+        pendingOf(root).map((e) => e.body.kind),
+        ['end']
+      )
+      await client.sendSessionEvent(report('end', 'ses-a'), root, undefined, {
+        queuedId: id
+      })
+      assert.deepEqual(
+        d.reports.map((r) => r.kind),
+        ['end']
+      )
+      assert.deepEqual(pendingOf(root), [])
+    } finally {
+      d.close()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
   it('an end saved during a long flush is still there after it', async () => {
     const d = await daemon(200)
     const root = folder()
