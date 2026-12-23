@@ -2255,6 +2255,9 @@ const resolvedSessionRoots = new Set<string>()
  *  answer still counts as a root on the other paths, as on main, but is
  *  not proof enough to report a start for what may be a subagent. */
 const hostConfirmedRoots = new Set<string>()
+/** How many times the stream reported each session deleted: a host answer
+ *  that set out in an earlier life of the session confirms no root. */
+const hostConfirmedRootLives = new Map<string, number>()
 const unresolvedSessionLookups = new Set<string>()
 const sessionParentFolders = new Set<string>()
 /** Sessions the event stream reported deleted: their late calls are stale. */
@@ -2301,6 +2304,10 @@ export async function resolveSessionParent(
   if (sessionParents.has(sessionId)) return
   const get = hostSessionGet()
   if (get === null) return
+  const life = hostConfirmedRootLives.get(sessionId) ?? 0
+  const sameLife = (id: string, at: number): boolean =>
+    (hostConfirmedRootLives.get(id) ?? 0) === at
+  const ancestorLives = new Map<string, number>()
   let info: unknown
   try {
     info = await get(sessionId)
@@ -2313,7 +2320,7 @@ export async function resolveSessionParent(
   if (!parent || parent === sessionId) {
     resolvedSessionRoots.add(sessionId)
     boundSessionParentCache(resolvedSessionRoots)
-    if (hostNamesItselfAsRoot(info, sessionId)) {
+    if (hostNamesItselfAsRoot(info, sessionId) && sameLife(sessionId, life)) {
       hostConfirmedRoots.add(sessionId)
       boundSessionParentCache(hostConfirmedRoots)
     }
@@ -2326,6 +2333,7 @@ export async function resolveSessionParent(
   for (let depth = 1; depth < SESSION_PARENT_MAX_DEPTH; depth++) {
     if (sessionParents.has(current) || resolvedSessionRoots.has(current)) return
     let ancestorInfo: unknown
+    ancestorLives.set(current, hostConfirmedRootLives.get(current) ?? 0)
     try {
       ancestorInfo = await get(current)
     } catch {
@@ -2335,7 +2343,10 @@ export async function resolveSessionParent(
     if (!ancestor || ancestor === current) {
       resolvedSessionRoots.add(current)
       boundSessionParentCache(resolvedSessionRoots)
-      if (hostNamesItselfAsRoot(ancestorInfo, current)) {
+      if (
+        hostNamesItselfAsRoot(ancestorInfo, current) &&
+        sameLife(current, ancestorLives.get(current) ?? 0)
+      ) {
         hostConfirmedRoots.add(current)
         boundSessionParentCache(hostConfirmedRoots)
       }
@@ -2727,6 +2738,17 @@ const SESSION_HANDOFFS_OPEN = '[NeuroStrata Handoffs]'
  *  the pending queue is answered after its frame went out. */
 const startHandoffsToShow = new Map<string, string>()
 
+/** Sessions whose start handoffs are history: a compaction or end was seen
+ *  (or sent) for them. A start reply that lands later shows none; a new
+ *  start report for the session lifts the mark. */
+const startHandoffsRetired = new Set<string>()
+
+function retireStartHandoffs(sessionId: string): void {
+  startHandoffsToShow.delete(sessionId)
+  startHandoffsRetired.add(sessionId)
+  boundSessionParentCache(startHandoffsRetired)
+}
+
 /** OpenCode: start reports sent from the event stream and not answered yet,
  *  by session id. The daemon rewrites the folder's session file (its Golden
  *  Rules) while it takes a start, so a session's first context waits for its
@@ -2855,6 +2877,7 @@ function reportOpenCodeStartOnce(
   if (!sessionOwnsRootSlot(sessionId)) return
   if (hostSessionGet() !== null && !hostConfirmedRoots.has(sessionId)) return
   startsReported.add(sessionId)
+  startHandoffsRetired.delete(sessionId)
   // Seen here before the report goes out, as a stream start is: a later
   // location-less compaction or end of the session is then reported too.
   openCodeNotOurs.delete(sessionId)
@@ -2901,10 +2924,11 @@ function applyReportHandoffs(
   result: SessionEventResult
 ): void {
   if (body.kind !== 'start') {
-    startHandoffsToShow.delete(body.session_id)
+    retireStartHandoffs(body.session_id)
     return
   }
   if (!result.ok) return
+  if (startHandoffsRetired.has(body.session_id)) return
   const text = renderHandoffs(result.handoffs)
   if (text) startHandoffsToShow.set(body.session_id, text)
 }
@@ -3269,7 +3293,7 @@ export class NeuroStrataMCPClient {
 
   async callTool(name: string, args: unknown): Promise<string> {
     if (this.pendingRoot !== null)
-      await this.flushSessionEvents(this.pendingRoot)
+      await this.flushInReportOrder(this.pendingRoot)
     const id = ++this.requestId
     const response = await this.post(buildToolCallRequest(id, name, args))
     // Compute the tool text once: it is the same payload the error path
@@ -3328,7 +3352,7 @@ export class NeuroStrataMCPClient {
    */
   async recallEpochUnsure(): Promise<boolean> {
     if (this.pendingRoot !== null)
-      await this.flushSessionEvents(this.pendingRoot)
+      await this.flushInReportOrder(this.pendingRoot)
     return this.pendingRoot !== null || this.reportsInFlight > 0
   }
 
@@ -3532,6 +3556,15 @@ export class NeuroStrataMCPClient {
       applyReportHandoffs(e.body, result)
     }
     return true
+  }
+
+  /** A flush from outside the lifecycle reports (a tool call, a file
+   *  touch) takes its turn in their order, so a retried start cannot land
+   *  after a compaction or end that already cleared its handoffs. */
+  private async flushInReportOrder(projectRoot: string): Promise<void> {
+    await queueOpenCodeReport(async () => {
+      await this.flushSessionEvents(projectRoot)
+    }, 'pending session report flush failed')
   }
 
   /** Bind the folder whose pending reports go out before the next call. */
@@ -10852,6 +10885,8 @@ export function resetState(): void {
 export function resetClientForTesting(): void {
   mcpClient = undefined
   startHandoffsToShow.clear()
+  startHandoffsRetired.clear()
+  hostConfirmedRootLives.clear()
   startReportsInFlight.clear()
   startsReported.clear()
   openCodeSessionsHere.clear()
@@ -11387,7 +11422,9 @@ export async function sessionCompactionHandler(
       folder,
       kind: 'compact'
     }
-    // After the session's start, in its order; the handoffs are history.
+    // After the session's start, in its order; the handoffs are history
+    // from now on, not only once the daemon answers.
+    retireStartHandoffs(sessionId)
     await queueOpenCodeReport(async () => {
       applyReportHandoffs(body, await client.sendSessionEvent(body, folder))
     }, 'session compaction report failed')
@@ -13224,7 +13261,7 @@ export function openCodeSessionReport(
       if (elsewhere) {
         openCodeSessionsElsewhere.add(session)
         boundSessionParentCache(openCodeSessionsElsewhere)
-      } else openCodeSessionsElsewhere.delete(session)
+      } else if (where !== undefined) openCodeSessionsElsewhere.delete(session)
       // A session already known as a child (host lookup, kept map) starts
       // nothing, even when this event names no parent.
       if (!where || elsewhere || parent || rootSessionOf(session) !== session) {
@@ -13256,6 +13293,14 @@ export function openCodeSessionReport(
       return report
     }
     case 'session.deleted':
+      hostConfirmedRootLives.set(
+        session,
+        (hostConfirmedRootLives.get(session) ?? 0) + 1
+      )
+      if (hostConfirmedRootLives.size > SESSION_PARENT_CACHE_MAX) {
+        const oldest = hostConfirmedRootLives.keys().next().value
+        if (oldest !== undefined) hostConfirmedRootLives.delete(oldest)
+      }
       endedSessions.add(session)
       boundSessionParentCache(endedSessions)
       // A session created again later reports its start again.
@@ -13314,6 +13359,11 @@ export async function watchOpenCodeSessions(
       if (body.kind === 'start') {
         if (startsReported.has(body.session_id)) continue
         startsReported.add(body.session_id)
+        startHandoffsRetired.delete(body.session_id)
+      } else {
+        // Seen, so the start's handoffs are history now, not once the
+        // daemon answers: a context in between must not show them.
+        retireStartHandoffs(body.session_id)
       }
       const sent = queueOpenCodeReport(async () => {
         applyReportHandoffs(body, await client.sendSessionEvent(body, folder))
