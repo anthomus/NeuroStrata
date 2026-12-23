@@ -6011,10 +6011,24 @@ async fn rewrite_session_file_rules_async(
 
 fn rewrite_session_file_rules(project_root: &std::path::Path, golden_rules: &[SearchResult]) {
     let session_path = session_events::active_session_path(project_root);
-    let Ok(text) = std::fs::read_to_string(&session_path) else {
+    if !session_path.exists() {
         return;
+    }
+    // The hooks write this file too (queued reports, ending sessions), under
+    // the same file lock: read and write inside it, or their write is lost.
+    let _file_lock = match SessionFileLock::acquire_blocking(&session_path) {
+        Ok(lock) => lock,
+        Err(err) => {
+            tracing::warn!(
+                operation = "session_file_rules",
+                path = %session_path.display(),
+                error = %err,
+                "could not lock the session file; skipping this write"
+            );
+            return;
+        }
     };
-    let Ok(Value::Object(mut active)) = serde_json::from_str::<Value>(&text) else {
+    let Some(mut active) = read_session_object(&session_path) else {
         return;
     };
     let handoff = active

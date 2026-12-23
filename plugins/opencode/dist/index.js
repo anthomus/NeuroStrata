@@ -2019,15 +2019,21 @@ export async function resolveSessionParent(sessionId, folder) {
         info = await get(sessionId);
     }
     catch {
+        if (!sameLife(sessionId, life))
+            return;
         unresolvedSessionLookups.add(sessionId);
         boundSessionParentCache(unresolvedSessionLookups);
         return;
     }
+    // The session was deleted while the host answered: the answer is about
+    // its earlier life, and the session created again needs its own lookup.
+    if (!sameLife(sessionId, life))
+        return;
     const parent = asString(asRecord(info).parentID);
     if (!parent || parent === sessionId) {
         resolvedSessionRoots.add(sessionId);
         boundSessionParentCache(resolvedSessionRoots);
-        if (hostNamesItselfAsRoot(info, sessionId) && sameLife(sessionId, life)) {
+        if (hostNamesItselfAsRoot(info, sessionId)) {
             hostConfirmedRoots.add(sessionId);
             boundSessionParentCache(hostConfirmedRoots);
         }
@@ -2965,6 +2971,10 @@ export class NeuroStrataMCPClient {
                 continue;
             if (!sessionEventOwned(e, binding, !this.token))
                 continue;
+            // A compaction or end makes the start's handoffs history now, not once
+            // the daemon answers it.
+            if (e.body.kind !== 'start')
+                retireStartHandoffs(e.body.session_id);
             const result = await this.postSessionEvent(pendingBody(e));
             if (!result.ok && sessionEventRetriable(result.status)) {
                 this.pendingRoot = projectRoot;
@@ -10837,7 +10847,9 @@ export function openCodeSessionReport(event, folder, notOurs) {
             }
             endedSessions.add(session);
             boundSessionParentCache(endedSessions);
-            // A session created again later reports its start again.
+            // A session created again later reports its start again, wherever it
+            // is created.
+            openCodeSessionsElsewhere.delete(session);
             startsReported.delete(session);
             startLookupRetries.delete(session);
             resolvedSessionRoots.delete(session);

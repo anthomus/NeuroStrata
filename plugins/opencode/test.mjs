@@ -2391,6 +2391,174 @@ test('opencode: a lookup answer from before a deletion confirms no root after th
   }
 })
 
+test('opencode: a session placed in another folder and deleted reports a start when created again here', async () => {
+  const daemon = await recordingDaemon(5)
+  let release
+  const released = new Promise((r) => (release = r))
+  const { root, hooks } = await setupOpenCode(
+    daemon,
+    'ns-opencode-elsewhere-deleted-',
+    {
+      session: { get: async ({ sessionID }) => ({ id: sessionID }) },
+      event: {
+        subscribe: () => ({
+          async *[Symbol.asyncIterator]() {
+            yield {
+              type: 'session.created',
+              data: {
+                sessionID: 'ses_ed',
+                location: { directory: '/other/folder' }
+              }
+            }
+            yield {
+              type: 'session.deleted',
+              data: {
+                sessionID: 'ses_ed',
+                location: { directory: '/other/folder' }
+              }
+            }
+            yield { type: 'session.created', data: { sessionID: 'ses_ed' } }
+            release()
+            await new Promise(() => {})
+          }
+        })
+      }
+    }
+  )
+  try {
+    await released
+    await new Promise((r) => setTimeout(r, 30))
+    await hooks.context(ctxFor('ses_ed'))
+    assert.deepEqual(
+      daemon.reports.map((r) => [r.kind, r.session_id]),
+      [['start', 'ses_ed']]
+    )
+  } finally {
+    daemon.close()
+    resetModuleState()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('opencode: a child answer from before a deletion does not hold back the start of the session created again', async () => {
+  const daemon = await recordingDaemon(5)
+  let answerOld
+  const oldAnswer = new Promise((r) => (answerOld = r))
+  let asked = 0
+  let release
+  const released = new Promise((r) => (release = r))
+  let delivered
+  const deliveredP = new Promise((r) => (delivered = r))
+  const { root, hooks } = await setupOpenCode(
+    daemon,
+    'ns-opencode-old-child-',
+    {
+      session: {
+        get: ({ sessionID }) => {
+          asked++
+          // The first lookup belongs to the deleted session, a subagent's;
+          // the session created again is a top-level one.
+          return asked === 1
+            ? oldAnswer.then(() => ({ id: sessionID, parentID: 'ses_parent' }))
+            : Promise.resolve({ id: sessionID })
+        }
+      },
+      event: {
+        subscribe: () => ({
+          async *[Symbol.asyncIterator]() {
+            await released
+            yield { type: 'session.deleted', data: { sessionID: 'ses_oc' } }
+            yield { type: 'session.created', data: { sessionID: 'ses_oc' } }
+            delivered()
+            await new Promise(() => {})
+          }
+        })
+      }
+    }
+  )
+  try {
+    await hooks.context(ctxFor('ses_oc'))
+    release()
+    await deliveredP
+    answerOld()
+    await new Promise((r) => setTimeout(r, 30))
+    await hooks.context(ctxFor('ses_oc'))
+    assert.deepEqual(
+      daemon.reports.map((r) => [r.kind, r.session_id]),
+      [['start', 'ses_oc']]
+    )
+  } finally {
+    daemon.close()
+    resetModuleState()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('opencode: a queued compaction sent again hides the start handoffs before its answer', async () => {
+  // A start and its compaction stay queued from an earlier process. When
+  // they go out again, the start's answer names a handoff and the
+  // compaction's answer does not come in time: the handoff is history
+  // already, so the context does not show it.
+  let phase = 1
+  const daemon = await scriptedDaemon((r) =>
+    phase === 1
+      ? { status: 503, delayMs: 5 }
+      : r.kind === 'compact'
+        ? { delayMs: 3000 }
+        : { delayMs: 5 }
+  )
+  const root = canonicalTempDir('ns-opencode-replayed-compact-')
+  mkdirSync(join(root, '.git'))
+  mkdirSync(join(root, '.NeuroStrata'))
+  const setupIn = async (extra = {}) => {
+    const hooks = {}
+    const { session = {}, ...rest } = extra
+    await plugin.setup({
+      directory: root,
+      config: {
+        endpoint: daemon.endpoint,
+        namespace: 'LifecycleNs',
+        bearerToken: 't'
+      },
+      session: { hook: (name, fn) => (hooks[name] = fn), ...session },
+      ...rest
+    })
+    return hooks
+  }
+  try {
+    const here = { directory: root }
+    await setupIn({
+      event: {
+        subscribe: () =>
+          stream([
+            {
+              type: 'session.created',
+              data: { sessionID: 'ses_rc', location: here }
+            },
+            {
+              type: 'session.compaction.ended',
+              data: { sessionID: 'ses_rc', location: here }
+            }
+          ])
+      }
+    })
+    await new Promise((r) => setTimeout(r, 300))
+    resetModuleState()
+    phase = 2
+    const hooks = await setupIn()
+    const later = ctxFor('ses_rc')
+    await hooks.context(later)
+    assert.ok(
+      !JSON.stringify(later.system).includes('stale start note'),
+      'the queued compaction made the handoffs history'
+    )
+  } finally {
+    daemon.close()
+    resetModuleState()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
 test('opencode: a host lookup that answers under data starts only the top session', async () => {
   const daemon = await recordingDaemon(5)
   const { root, hooks } = await setupOpenCode(

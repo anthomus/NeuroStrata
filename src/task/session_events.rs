@@ -21,18 +21,46 @@ use serde_json::{json, Map, Value};
 use std::path::Path;
 use std::sync::Arc;
 
-/// The lock a session start holds, per folder, from reading the Golden Rules
-/// until the session file is written.
-fn start_rules_turn(root: &Path) -> Arc<tokio::sync::Mutex<()>> {
-    static TURNS: std::sync::LazyLock<
-        std::sync::Mutex<
-            std::collections::HashMap<std::path::PathBuf, Arc<tokio::sync::Mutex<()>>>,
-        >,
-    > = std::sync::LazyLock::new(Default::default);
-    let mut turns = TURNS
+type StartTurns =
+    std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, Arc<tokio::sync::Mutex<()>>>>;
+
+/// One lock per folder, held by a session start from reading the Golden
+/// Rules until the session file is written.
+static START_TURNS: std::sync::LazyLock<StartTurns> = std::sync::LazyLock::new(Default::default);
+
+/// A start's turn in its folder. Dropping it lets the next start in, and
+/// forgets the folder's lock once no start holds it or waits for it.
+struct StartTurn {
+    root: std::path::PathBuf,
+    guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+impl Drop for StartTurn {
+    fn drop(&mut self) {
+        self.guard.take();
+        let mut turns = START_TURNS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if turns
+            .get(&self.root)
+            .is_some_and(|lock| Arc::strong_count(lock) == 1)
+        {
+            turns.remove(&self.root);
+        }
+    }
+}
+
+async fn take_start_turn(root: &Path) -> StartTurn {
+    let lock = START_TURNS
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    turns.entry(root.to_path_buf()).or_default().clone()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .entry(root.to_path_buf())
+        .or_default()
+        .clone();
+    StartTurn {
+        root: root.to_path_buf(),
+        guard: Some(lock.lock_owned().await),
+    }
 }
 
 /// How long after a session's own end its claim may still be handed over:
@@ -571,8 +599,7 @@ pub(crate) async fn handle_session_event_at(
             // One start at a time per folder reads the rules and writes them:
             // a start that read them earlier must not overwrite the newer
             // rules a later start already wrote.
-            let folder_turn = start_rules_turn(&root);
-            let _turn = folder_turn.lock().await;
+            let _turn = take_start_turn(&root).await;
             // One read of the Golden Rules serves every session-file write of
             // this start: a second read could succeed where the first failed
             // and rewrite a file the handover chose to leave alone.
@@ -2734,6 +2761,92 @@ mod tests {
         assert!(rules.contains(new) && !rules.contains(old), "{rules}");
         assert_eq!(after["task_id"], json!("task-unreadable"), "{after}");
         assert_eq!(after["session_id"], json!("ses-1"), "{after}");
+    }
+
+    /// The rules-only write takes the session file's lock: a hook that holds
+    /// it and writes a queued report keeps that report, and the start's rules
+    /// still land.
+    #[tokio::test]
+    async fn the_rules_only_write_waits_for_a_hook_holding_the_file_lock() {
+        let f = fixture().await;
+        let old = "Run the parser tests before a push.";
+        let new = "Run the parser and store tests before a push.";
+        let vector = StubEmbedder.embed(old).await.unwrap();
+        let old_id = uuid::Uuid::new_v4().to_string();
+        f.store
+            .upsert(
+                NS,
+                &old_id,
+                vector.clone(),
+                pinned_rule(old, json!({ "pinned": true })),
+            )
+            .await
+            .unwrap();
+        send(&f, "admin", event("start", "ses-1", &f.root()), NOW).await;
+        let path = active_session_path(f.repo.path());
+        let mut file = session_file(f.repo.path());
+        file["task_id"] = json!("task-unreadable");
+        file["session_id"] = json!("ses-1");
+        file["status"] = json!("in_progress");
+        std::fs::write(&path, serde_json::to_string_pretty(&file).unwrap()).unwrap();
+        let new_id = uuid::Uuid::new_v4().to_string();
+        f.store
+            .upsert(
+                NS,
+                &new_id,
+                vector.clone(),
+                pinned_rule(new, json!({ "pinned": true })),
+            )
+            .await
+            .unwrap();
+        f.store
+            .upsert(
+                NS,
+                &old_id,
+                vector,
+                pinned_rule(
+                    old,
+                    json!({ "pinned": true, "superseded_by": new_id, "valid_to": 1 }),
+                ),
+            )
+            .await
+            .unwrap();
+
+        // A hook takes the file lock, reads the file, and writes it back with
+        // a queued report a little later.
+        let (locked_tx, locked_rx) = tokio::sync::oneshot::channel();
+        let hook_path = path.clone();
+        let hook = std::thread::spawn(move || {
+            let lock = super::super::SessionFileLock::acquire_blocking(&hook_path).unwrap();
+            let mut seen: Value =
+                serde_json::from_str(&std::fs::read_to_string(&hook_path).unwrap()).unwrap();
+            locked_tx.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            seen["pending_events"] = json!([{ "id": "queued-by-hook" }]);
+            std::fs::write(&hook_path, serde_json::to_string_pretty(&seen).unwrap()).unwrap();
+            drop(lock);
+        });
+        locked_rx.await.unwrap();
+        let flaky = flaky_over(f.store.clone());
+        *flaky.fail_get_id.lock().unwrap() = Some("task-unreadable".to_string());
+        let store: Arc<dyn VectorStore> = Arc::new(flaky);
+        let reply = handle_session_event_at(
+            SessionEvent::from_json(&event("start", "ses-2", &f.root())),
+            store,
+            "admin",
+            NOW + 60,
+        )
+        .await;
+        hook.join().unwrap();
+        assert_eq!(reply["ok"], json!(true), "{reply}");
+        let after = session_file(f.repo.path());
+        let rules = after["golden_rules"].to_string();
+        assert!(rules.contains(new), "the start's rules landed: {rules}");
+        assert_eq!(
+            after["pending_events"][0]["id"],
+            json!("queued-by-hook"),
+            "{after}"
+        );
     }
 
     /// A start whose Golden Rules cannot be read leaves the session file's
