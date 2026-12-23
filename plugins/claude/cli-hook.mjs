@@ -266,6 +266,18 @@ async function postToolUseReply(projectDir, event) {
   return output
 }
 
+// The bundle's event handler: the default export's, else a named export,
+// else the default export itself. Checked and called from the same list.
+function hookHandler() {
+  return (
+    plugin?.handleHookEvent ??
+    plugin?.handleClaudeHookEvent ??
+    mod.handleHookEvent ??
+    mod.handleClaudeHookEvent ??
+    plugin
+  )
+}
+
 async function main() {
   // Redirect all diagnostic logging to stderr so stdout carries only the
   // JSON hook response (critical when this runner is invoked by a CLI hook
@@ -309,12 +321,7 @@ async function main() {
     PreCompact: typeof mod.writeSessionHandoff === 'function' || hasWorkingSet,
     PostToolUse:
       typeof mod.handlePostToolUseEvent === 'function' || hasWorkingSet,
-    SubagentStart: [
-      mod.handleHookEvent,
-      plugin?.handleHookEvent,
-      mod.handleClaudeHookEvent,
-      plugin?.handleClaudeHookEvent
-    ].some((handler) => typeof handler === 'function')
+    SubagentStart: typeof hookHandler() === 'function'
   }[noDecisionEvent]
   // A subagent's start without a handler is a failed hook: its context says
   // the task context is missing.
@@ -340,8 +347,7 @@ async function main() {
     },
     projectDir
   })
-  const handler =
-    plugin.handleHookEvent ?? plugin.handleClaudeHookEvent ?? plugin
+  const handler = hookHandler()
   const name = eventName(event)
   // A bundle without working-set helpers keeps the plugin's own handling of
   // the session events and PostToolUse, but Stop/SubagentStop reply shape is

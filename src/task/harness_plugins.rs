@@ -6841,12 +6841,14 @@ export const launchToolName = (name, prefixes = []) =>
   : name === "functions.Task" ? "Task"
   : prefixes.some((p) => name === `${p}_Task`) ? "Task"
   : null;
-export async function handleHookEvent() {
+async function hookEvent() {
   if (on("THROW")) throw new Error("boom");
   return { ran: "handleHookEvent" };
 }
+// NO_HANDLER leaves the bundle without a handler.
+export const handleHookEvent = on("NO_HANDLER") ? undefined : hookEvent;
 // DEFAULT_HOOK gives the default export the handler, as a real bundle has.
-export default on("DEFAULT_HOOK") ? { handleHookEvent } : {};
+export default on("DEFAULT_HOOK") ? { handleHookEvent: hookEvent } : {};
 "#,
         )
         .unwrap();
@@ -6875,6 +6877,7 @@ export default on("DEFAULT_HOOK") ? { handleHookEvent } : {};
             "THROW_EARLY",
             "LIFECYCLE",
             "DEFAULT_HOOK",
+            "NO_HANDLER",
         ] {
             command.env_remove(name);
         }
@@ -7137,11 +7140,12 @@ export default on("DEFAULT_HOOK") ? { handleHookEvent } : {};
         }
         // A subagent's start cannot be stopped: a failed hook tells the
         // subagent its context is missing, in the event's shape.
-        let failures: [&[&str]; 4] = [
+        let failures: [&[&str]; 5] = [
             &["NO_BUNDLE"],
             &["BROKEN_BUNDLE"],
             &["THROW", "DEFAULT_HOOK"],
             &["THROW"],
+            &["NO_HANDLER"],
         ];
         for failure in failures {
             let unavailable = |context: &Value| {
@@ -7163,6 +7167,14 @@ export default on("DEFAULT_HOOK") ? { handleHookEvent } : {};
                 unavailable(&reply["hookSpecificOutput"]["additionalContext"]),
                 "{failure:?} {reply}"
             );
+            if failure == ["NO_HANDLER"] {
+                assert!(
+                    reply["hookSpecificOutput"]["additionalContext"]
+                        .as_str()
+                        .is_some_and(|c| c.contains("no subagent start handler")),
+                    "{reply}"
+                );
+            }
             let Some((reply, status)) = run_installed_runner(None, Some("subagentStart"), failure)
             else {
                 return;

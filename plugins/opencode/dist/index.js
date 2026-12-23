@@ -8686,7 +8686,12 @@ export async function guardSubagentPromptInjection(targets, namespace, taskId, s
     // looking up again. A run that starts after it checks the prompt afresh,
     // and a prompt that already has the current block is left as it is. Another
     // caller's launch on an object still under way is refused.
-    const caller = JSON.stringify([namespace, sessionId ?? null, agentId ?? null]);
+    const caller = JSON.stringify([
+        namespace,
+        sessionId ?? null,
+        agentId ?? null,
+        options.unknownParent === true
+    ]);
     const earlier = [];
     const pending = [];
     for (const target of promptTargets) {
@@ -8706,11 +8711,12 @@ export async function guardSubagentPromptInjection(targets, namespace, taskId, s
         const kept = { caller, run };
         for (const target of pending)
             handledTargets.set(target, kept);
-        void run.finally(() => {
+        const forget = () => {
             for (const target of pending)
                 if (handledTargets.get(target) === kept)
                     handledTargets.delete(target);
-        });
+        };
+        void run.then(forget, forget);
         earlier.push(run);
     }
     const verdicts = await Promise.all(earlier);
@@ -8768,6 +8774,35 @@ function headersNameOnly(prompt, namespace, taskId, taskLookupFailed) {
         .filter((line) => line.startsWith('- Namespace: ') &&
         line.includes(' | Active Task ID: `'));
     return lines.every((line) => line === idLine);
+}
+/**
+ * Whether the host could not show the launching session's chain ends at a
+ * top-level session: a child session the event stream missed must not pass
+ * for a root. The top of the chain the host has not confirmed as a root (the
+ * launching session, or a parent known from an earlier load of the plugin) is
+ * asked, also after a failed lookup; each answer may join a chain already
+ * known, whose own top is then asked, until a root is confirmed or the time
+ * is up.
+ */
+async function launchParentUnknown(hostSessionId, deadline) {
+    const root = effectiveProjectRoot(config);
+    if (hostSessionId && hostSessionGet() !== null) {
+        ensureSessionParentsLoaded(root);
+        const asked = new Set();
+        for (let top = rootSessionOf(hostSessionId); !sessionOwnsRootSlot(top) && !asked.has(top) && Date.now() < deadline; top = rootSessionOf(hostSessionId)) {
+            asked.add(top);
+            unresolvedSessionLookups.delete(top);
+            let timer;
+            await Promise.race([
+                resolveSessionParent(top, root),
+                new Promise((done) => {
+                    timer = setTimeout(done, deadline - Date.now());
+                })
+            ]);
+            clearTimeout(timer);
+        }
+    }
+    return !!hostSessionId && !sessionOwnsRootSlot(rootSessionOf(hostSessionId));
 }
 /** The run under way for each prompt object the guard took, in this process. */
 const handledTargets = new WeakMap();
@@ -10149,31 +10184,8 @@ const executeBeforeHandler = async (input) => {
     }
     // Enhancement 2 & 3: subagent tool prompt enrichment.
     if (launchToolName(toolName) !== null) {
-        // A child session the event stream missed must not pass for a root.
         const deadline = Date.now() + subagentLookupTimeoutMs();
-        const root = effectiveProjectRoot(config);
-        if (hostSessionId && hostSessionGet() !== null) {
-            ensureSessionParentsLoaded(root);
-            // The top of the chain the host has not confirmed as a root: the
-            // launching session, or a parent known from an earlier load of the
-            // plugin. A launch asks again even after a failed lookup.
-            // Each answer may join a chain already known, whose own top is then
-            // asked, until a root is confirmed or the time is up.
-            const asked = new Set();
-            for (let top = rootSessionOf(hostSessionId); !sessionOwnsRootSlot(top) && !asked.has(top) && Date.now() < deadline; top = rootSessionOf(hostSessionId)) {
-                asked.add(top);
-                unresolvedSessionLookups.delete(top);
-                let timer;
-                await Promise.race([
-                    resolveSessionParent(top, root),
-                    new Promise((done) => {
-                        timer = setTimeout(done, deadline - Date.now());
-                    })
-                ]);
-                clearTimeout(timer);
-            }
-        }
-        const unknownParent = !!hostSessionId && !sessionOwnsRootSlot(rootSessionOf(hostSessionId));
+        const unknownParent = await launchParentUnknown(hostSessionId, deadline);
         const injection = await guardSubagentPromptInjection(collectSubagentPromptTargets(input), config.namespace, null, hostSessionId, hostAgentId, { deadline, unknownParent });
         if (!injection.ok) {
             throw new Error(`Subagent launch blocked: ${injection.reason}`);
@@ -10551,7 +10563,13 @@ export async function handleHookEvent(event) {
         // daemon error, a malformed listing or a missing block never becomes an
         // allow with the generic header.
         if (launchToolName(toolNameRaw) !== null) {
-            const injection = await guardSubagentPromptInjection(collectSubagentPromptTargets(toolInput), config.namespace, null, eventSessionId, touchSession.agentId);
+            // Where the host can be asked (OpenCode), a session whose chain does
+            // not end at a confirmed top-level session gets no task, as on
+            // execute.before. Other hosts' sessions are their own roots.
+            const deadline = Date.now() + subagentLookupTimeoutMs();
+            const unknownParent = hostSessionGet() !== null &&
+                (await launchParentUnknown(eventSessionId ?? undefined, deadline));
+            const injection = await guardSubagentPromptInjection(collectSubagentPromptTargets(toolInput), config.namespace, null, eventSessionId, touchSession.agentId, { deadline, unknownParent });
             if (!injection.ok) {
                 return {
                     hookSpecificOutput: {
