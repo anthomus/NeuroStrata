@@ -9139,6 +9139,9 @@ interface BeforeHandledTouch {
   session?: string
   /** The subagent the lookup ran for: a sibling's record never pairs. */
   agent?: string
+  /** The host's id for the tool call: when both events carry one, only the
+   *  same call pairs. */
+  callId?: string
   /** Context epoch the lookup ran in: a reset makes the pair stale. */
   epoch: number
   /** Groups every memory of one before-handler lookup so one after event
@@ -9190,7 +9193,8 @@ function recordBeforeHandled(
   entries: { memoryKey?: string; path: string }[],
   session?: string,
   epoch = 0,
-  agent?: string
+  agent?: string,
+  callId?: string
 ): void {
   const now = Date.now()
   const lookupId = ++beforeHandledLookupSeq
@@ -9221,7 +9225,8 @@ function recordBeforeHandled(
       session,
       agent,
       epoch,
-      lookupId
+      lookupId,
+      callId
     })
   }
   while (beforeHandledTouches.size > TOUCH_PAIR_MAX_ENTRIES) {
@@ -9238,7 +9243,8 @@ function consumeBeforeHandled(
   path: string,
   session?: string,
   epoch = 0,
-  agent?: string
+  agent?: string,
+  callId?: string
 ): boolean {
   const now = Date.now()
   const prefix = `${namespace}\u0000`
@@ -9250,9 +9256,17 @@ function consumeBeforeHandled(
       continue
     }
     if (entry.epoch !== epoch) continue
-    // Only two named, different subagents never pair: a host may name the
-    // agent on one event of the pair only.
-    if (entry.agent && agent && entry.agent !== agent) continue
+    // Both events name their tool call: only the same call pairs. Else the
+    // agents must match, an unnamed one included, so a parent's lookup is
+    // never taken as a subagent's or the other way round; an after event
+    // that names no caller at all still pairs, as a missing session does.
+    if (entry.callId !== undefined && callId !== undefined) {
+      if (entry.callId !== callId) continue
+    } else if (
+      (session !== undefined || agent !== undefined) &&
+      entry.agent !== agent
+    )
+      continue
     if (
       entry.session !== undefined &&
       session !== undefined &&
@@ -9864,7 +9878,10 @@ async function recallMemoriesForSubagentFile(
     for (;;) {
       // A busy database is asked again within the launch's time limit, as
       // the task listing is; any other failure gives up at once.
+      // Only an error reply: a successful one may quote the phrase in a
+      // memory.
       const busy = (reply: string) =>
+        /^\s*(ERROR|Error)\b/.test(reply) &&
         reply.includes('database is busy') &&
         Date.now() + DAEMON_BUSY_RETRY_MS < deadline
       try {
@@ -12037,7 +12054,8 @@ const executeAfterHandler = async (
           fp,
           pairSession,
           currentSessionEpoch(pairSession),
-          agentId
+          agentId,
+          nativeEventId
         )
       ) {
         // The before-handler already looked this file up for the call.
@@ -12167,6 +12185,16 @@ const executeBeforeHandler = async (input: any): Promise<any> => {
     typeof input?.args === 'string'
   const hostAgentId = wraps
     ? (asString(input?.agent_id) ?? asString(input?.agentId))
+    : undefined
+  // The host's id for this tool call, from a wrapping event only, as above.
+  const recallCallId = wraps
+    ? asString(
+        input?.callID ??
+          input?.call_id ??
+          input?.toolCallId ??
+          input?.tool_call_id ??
+          input?.tool_use_id
+      )
     : undefined
   for (const target of new Set([args, altArgs]))
     stampHarnessSessionId(toolName, target, hostSessionId, hostAgentId)
@@ -12342,7 +12370,8 @@ const executeBeforeHandler = async (input: any): Promise<any> => {
       }),
       recallPairSession,
       recallPairEpoch,
-      recallPairAgent
+      recallPairAgent,
+      recallCallId
     )
   }
   if (block) {

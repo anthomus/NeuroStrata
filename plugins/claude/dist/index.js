@@ -7367,7 +7367,7 @@ function beforeHandledPathKey(namespace, path) {
 }
 /** Records the memories a before-handler lookup delivered for `path`. An
  *  entry without `memoryKey` pairs a pointer-only delivery by path. */
-function recordBeforeHandled(namespace, entries, session, epoch = 0, agent) {
+function recordBeforeHandled(namespace, entries, session, epoch = 0, agent, callId) {
     const now = Date.now();
     const lookupId = ++beforeHandledLookupSeq;
     for (const [key, entry] of beforeHandledTouches) {
@@ -7396,7 +7396,8 @@ function recordBeforeHandled(namespace, entries, session, epoch = 0, agent) {
             session,
             agent,
             epoch,
-            lookupId
+            lookupId,
+            callId
         });
     }
     while (beforeHandledTouches.size > TOUCH_PAIR_MAX_ENTRIES) {
@@ -7408,7 +7409,7 @@ function recordBeforeHandled(namespace, entries, session, epoch = 0, agent) {
 }
 /** Consumes one fresh record for `path` that `session` and `epoch` may pair
  *  with; true when the after handler can skip its duplicate lookup. */
-function consumeBeforeHandled(namespace, path, session, epoch = 0, agent) {
+function consumeBeforeHandled(namespace, path, session, epoch = 0, agent, callId) {
     const now = Date.now();
     const prefix = `${namespace}\u0000`;
     let matched;
@@ -7421,9 +7422,16 @@ function consumeBeforeHandled(namespace, path, session, epoch = 0, agent) {
         }
         if (entry.epoch !== epoch)
             continue;
-        // Only two named, different subagents never pair: a host may name the
-        // agent on one event of the pair only.
-        if (entry.agent && agent && entry.agent !== agent)
+        // Both events name their tool call: only the same call pairs. Else the
+        // agents must match, an unnamed one included, so a parent's lookup is
+        // never taken as a subagent's or the other way round; an after event
+        // that names no caller at all still pairs, as a missing session does.
+        if (entry.callId !== undefined && callId !== undefined) {
+            if (entry.callId !== callId)
+                continue;
+        }
+        else if ((session !== undefined || agent !== undefined) &&
+            entry.agent !== agent)
             continue;
         if (entry.session !== undefined &&
             session !== undefined &&
@@ -7929,7 +7937,10 @@ async function recallMemoriesForSubagentFile(namespace, filePath, seenInPrompt, 
         for (;;) {
             // A busy database is asked again within the launch's time limit, as
             // the task listing is; any other failure gives up at once.
-            const busy = (reply) => reply.includes('database is busy') &&
+            // Only an error reply: a successful one may quote the phrase in a
+            // memory.
+            const busy = (reply) => /^\s*(ERROR|Error)\b/.test(reply) &&
+                reply.includes('database is busy') &&
                 Date.now() + DAEMON_BUSY_RETRY_MS < deadline;
             try {
                 text = await memoriesForFileText(namespace, normalized, PREFETCH_MAX_CHARS, undefined, 
@@ -9732,7 +9743,7 @@ const executeAfterHandler = async (output, secondArg) => {
             const pairSession = sessionId
                 ? callerSession(sessionId).sessionId
                 : undefined;
-            if (consumeBeforeHandled(config.namespace, fp, pairSession, currentSessionEpoch(pairSession), agentId)) {
+            if (consumeBeforeHandled(config.namespace, fp, pairSession, currentSessionEpoch(pairSession), agentId, nativeEventId)) {
                 // The before-handler already looked this file up for the call.
             }
             else if (!seen.has(dedupKey)) {
@@ -9855,6 +9866,14 @@ const executeBeforeHandler = async (input) => {
         typeof input?.args === 'string';
     const hostAgentId = wraps
         ? (asString(input?.agent_id) ?? asString(input?.agentId))
+        : undefined;
+    // The host's id for this tool call, from a wrapping event only, as above.
+    const recallCallId = wraps
+        ? asString(input?.callID ??
+            input?.call_id ??
+            input?.toolCallId ??
+            input?.tool_call_id ??
+            input?.tool_use_id)
         : undefined;
     for (const target of new Set([args, altArgs]))
         stampHarnessSessionId(toolName, target, hostSessionId, hostAgentId);
@@ -9994,7 +10013,7 @@ const executeBeforeHandler = async (input) => {
             if (r.memoryIds.length === 0)
                 return r.hasPointer ? [{ path: r.path }] : [];
             return r.memoryIds.map((memoryKey) => ({ memoryKey, path: r.path }));
-        }), recallPairSession, recallPairEpoch, recallPairAgent);
+        }), recallPairSession, recallPairEpoch, recallPairAgent, recallCallId);
     };
     if (block) {
         input.additionalContext = block;

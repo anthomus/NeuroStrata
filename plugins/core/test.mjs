@@ -279,7 +279,8 @@ function createMockDaemonServer({
   taskListMode = 'ok',
   conceptualBridges = null,
   // The first N memories_for_file calls answer that the database is busy.
-  fileBusy = 0
+  fileBusy = 0,
+  fileRule = 'Always claim a task before editing files.'
 } = {}) {
   const counters = {
     memoriesForFile: 0,
@@ -367,7 +368,7 @@ function createMockDaemonServer({
                   id: 'mem-rule-1',
                   valid_from: '2026-01-01T00:00:00Z',
                   memory_type: 'rule',
-                  content: 'Always claim a task before editing files.',
+                  content: fileRule,
                   delivery_key: 'mem-rule-1#abc'
                 }
               ]
@@ -3386,6 +3387,22 @@ describe("a subagent launch gets only the launching session's own task", () => {
     assert.equal(counters.memoriesForFileLookups, 2)
   })
 
+  it('a memory that quotes the busy error is not asked again', async () => {
+    const rule = 'Retry when the database is busy.'
+    const { prompt, counters } = await launch(
+      listing([row('task-mine', 'mine')]),
+      {
+        event: {
+          session_id: 'mine',
+          tool_input: { prompt: 'read src/lib.rs and do the work' }
+        },
+        daemon: { fileRule: rule }
+      }
+    )
+    assert.ok(prompt.includes(rule), prompt)
+    assert.equal(counters.memoriesForFileLookups, 1)
+  })
+
   it('the exported enrichment ends at the limit when file lookups stay busy', async () => {
     let elapsed, changed
     await launch(listing([row('task-mine', 'mine')]), {
@@ -5331,6 +5348,14 @@ describe('prefetchMemoriesForFile whole-or-pointer recall', () => {
         { args: { path: 'src/sib.ts' }, status: 'completed', output: 'text' }
       )
       assert.equal(lookups(), before + 1, 'the second subagent looked again')
+      // The parent's own read of the file, with no agent, looks again too.
+      await handlers['execute.before'](touch('a-1', 'call-c'))
+      const afterChild = lookups()
+      await handlers['execute.after'](
+        { tool: 'read', callID: 'call-p', session_id: 'ses-sib' },
+        { args: { path: 'src/sib.ts' }, status: 'completed', output: 'text' }
+      )
+      assert.equal(lookups(), afterChild + 1, 'the parent looked again')
     } finally {
       server.close()
       resetModuleState()
@@ -21350,6 +21375,28 @@ describe('bounded give-back bookkeeping (F0377/F0382)', () => {
       'the revised memory still pairs'
     )
     d.reset()
+  })
+
+  it('a parent and a subagent pair only by the same tool call', () => {
+    const d = __fileTouchDedupTest
+    d.reset()
+    const P = '/repo/src/pair-agent.ts'
+    // Without call ids, an unnamed event never takes a named one's record.
+    d.record('ns', [{ memoryKey: 'm1:r1', path: P }], 's1', 0, 'a-1')
+    assert.equal(d.consume('ns', P, 's1', 0), false)
+    assert.equal(d.consume('ns', P, 's1', 0, 'a-1'), true)
+    d.record('ns', [{ memoryKey: 'm2:r1', path: P }], 's1', 0)
+    assert.equal(d.consume('ns', P, 's1', 0, 'a-1'), false)
+    assert.equal(d.consume('ns', P, 's1', 0), true)
+    // The same call pairs when only one event names the agent; another
+    // call does not, whoever it names.
+    d.record('ns', [{ memoryKey: 'm3:r1', path: P }], 's1', 0, 'a-1', 'c1')
+    assert.equal(d.consume('ns', P, 's1', 0, 'a-1', 'c2'), false)
+    assert.equal(d.consume('ns', P, 's1', 0, undefined, 'c1'), true)
+    // An after event that names no caller pairs, as a missing session does.
+    d.record('ns', [{ memoryKey: 'm4:r1', path: P }], 's1', 0, 'a-1')
+    assert.equal(d.consume('ns', P, undefined, 0), true)
+    assert.equal(d.size(), 0)
   })
 
   it('one before-handler lookup with several memories is consumed as one pair', () => {
