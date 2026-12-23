@@ -3423,7 +3423,10 @@ pub(crate) async fn task_payload_without_retired_entries(
             // Fail safe: cannot verify visibility/retirement, so drop golden
             // rule entries (a known restricted rule must never survive) and keep
             // only entries that are not golden.
-            let kept: Vec<&TaskBlockPart> = parts.iter().filter(|p| !p.is_golden).collect();
+            let kept: Vec<&TaskBlockPart> = parts
+                .iter()
+                .filter(|p| !p.is_golden && !p.unreadable)
+                .collect();
             if kept.len() == parts.len() {
                 return payload.clone();
             }
@@ -3485,6 +3488,9 @@ pub(crate) async fn task_payload_without_retired_entries(
     let kept: Vec<&TaskBlockPart> = parts
         .iter()
         .filter(|p| {
+            if p.unreadable {
+                return false;
+            }
             let gone = if p.is_golden {
                 &retired_golden
             } else {
@@ -3539,6 +3545,8 @@ struct TaskBlockPart<'a> {
     is_golden: bool,
     /// The memory ids an entry names; empty for headers and other text.
     ids: Vec<&'a str>,
+    /// A bridge whose ids cannot be read from its line: always dropped.
+    unreadable: bool,
     lines: Vec<&'a str>,
 }
 
@@ -3568,16 +3576,20 @@ fn task_block_parts(block: &str) -> Vec<TaskBlockPart<'_>> {
                 is_entry: false,
                 is_golden: false,
                 ids: Vec::new(),
+                unreadable: false,
                 lines: vec![line],
             });
             continue;
         }
         if section != TaskBlockSection::Other {
             if let Some(entry) = line.strip_prefix("  - ") {
-                let ids = if section == TaskBlockSection::Entries {
-                    task_block_entry_ids(line)
+                let (ids, unreadable) = if section == TaskBlockSection::Entries {
+                    (task_block_entry_ids(line), false)
                 } else {
-                    task_block_bridge_ids(entry)
+                    match task_block_bridge_ids(entry) {
+                        Some(ids) => (ids, false),
+                        None => (Vec::new(), true),
+                    }
                 };
                 parts.push(TaskBlockPart {
                     section,
@@ -3586,6 +3598,7 @@ fn task_block_parts(block: &str) -> Vec<TaskBlockPart<'_>> {
                     is_golden: section == TaskBlockSection::Entries
                         && entry.starts_with("[GOLDEN "),
                     ids,
+                    unreadable,
                     lines: vec![line],
                 });
                 continue;
@@ -3601,11 +3614,18 @@ fn task_block_parts(block: &str) -> Vec<TaskBlockPart<'_>> {
             is_entry: false,
             is_golden: false,
             ids: Vec::new(),
+            unreadable: false,
             lines: vec![line],
         });
     }
     parts
 }
+
+/// At most this many candidate ids are read from one entry line, and a
+/// bridge line with more ` -> ` separators than this is not read at all.
+/// Real ids hold few of the delimiters; the cap keeps a long rule text or a
+/// delimiter-heavy id from making the refresh look up thousands of ids.
+const TASK_BLOCK_MAX_CANDIDATES: usize = 16;
 
 /// The memory ids one entry line of a task block may name, as
 /// [`build_task_graph_context`] renders golden rules (`  - [GOLDEN rule] `id`: ...`)
@@ -3629,38 +3649,40 @@ fn task_block_entry_ids(line: &str) -> Vec<&str> {
         })
         .map(|(i, _)| &rest[..i])
         .filter(|id| !id.is_empty())
+        .take(TASK_BLOCK_MAX_CANDIDATES)
         .collect()
 }
 
-/// The memory ids one bridge line (`seed -> via -> target`) names. An id may
-/// itself hold ` -> `, so a line that does not split into exactly three ids
-/// gives every run of its pieces as a candidate, as for entry lines.
-fn task_block_bridge_ids(entry: &str) -> Vec<&str> {
-    let pieces: Vec<&str> = entry.split(" -> ").collect();
-    if pieces.len() == 3 {
-        return pieces
-            .into_iter()
-            .map(str::trim)
-            .filter(|id| !id.is_empty())
-            .collect();
+/// The memory ids one bridge line names, as the renderer writes it
+/// (`seed -> via -> target`, ids exactly as stored). An id may itself hold
+/// ` -> ` or start or end with a space, so every way of choosing two
+/// separators, overlapping ones included, gives one seed, via and target
+/// candidate. `None` when the line has more separators than
+/// [`TASK_BLOCK_MAX_CANDIDATES`]: it cannot be checked and is dropped (a
+/// bridge line quotes only ids).
+fn task_block_bridge_ids(entry: &str) -> Option<Vec<&str>> {
+    const SEP: &str = " -> ";
+    let seps: Vec<usize> = (0..entry.len())
+        .filter(|&i| entry[i..].starts_with(SEP))
+        .collect();
+    if seps.len() > TASK_BLOCK_MAX_CANDIDATES {
+        return None;
     }
-    let mut starts = vec![0];
-    let mut ends = Vec::new();
-    for (i, sep) in entry.match_indices(" -> ") {
-        ends.push(i);
-        starts.push(i + sep.len());
-    }
-    ends.push(entry.len());
     let mut ids = Vec::new();
-    for (a, start) in starts.iter().enumerate() {
-        for end in &ends[a..] {
-            let id = entry[*start..*end].trim();
-            if !id.is_empty() {
-                ids.push(id);
+    for (n, &first) in seps.iter().enumerate() {
+        for &second in &seps[n + 1..] {
+            if second < first + SEP.len() {
+                continue;
             }
+            ids.push(&entry[..first]);
+            ids.push(&entry[first + SEP.len()..second]);
+            ids.push(&entry[second + SEP.len()..]);
         }
     }
-    ids
+    ids.retain(|id| !id.is_empty());
+    ids.sort_unstable();
+    ids.dedup();
+    Some(ids)
 }
 
 #[cfg(test)]
@@ -17066,6 +17088,8 @@ mod tests {
             ("probe::a`b", json!({ "visible_to": ["alice"] })),
             ("probe::c`d", json!({})),
             ("probe::x -> y", json!({ "visible_to": ["alice"] })),
+            ("probe::v ->", json!({ "visible_to": ["alice"] })),
+            ("probe::s ", json!({ "visible_to": ["alice"] })),
             ("seed", json!({})),
             ("target", json!({})),
         ] {
@@ -17080,7 +17104,10 @@ mod tests {
             "  - [GOLDEN rule] `probe::c`d`: Anyone may read this.",
             TASK_BLOCK_BRIDGES_HEADER,
             "  - seed -> probe::x -> y -> target",
+            "  - seed -> probe::v -> -> target",
+            "  - probe::s  -> seed -> target",
             "  - seed -> probe::c`d -> target",
+            &format!("  - seed -> probe::{} -> target", "n -> ".repeat(20)),
             "- Mandatory Graph-First Lookup Rule: ...",
         ]
         .join("\n");
@@ -17100,6 +17127,20 @@ mod tests {
             ]
             .join("\n"))
         );
+    }
+
+    /// A bridge line's candidates stay few however many separators an id
+    /// holds: past the cap the line is not read and the refresh drops it.
+    #[test]
+    fn task_block_bridge_ids_are_bounded() {
+        assert_eq!(
+            task_block_bridge_ids("a -> b -> c"),
+            Some(vec!["a", "b", "c"])
+        );
+        let heavy = format!("a -> {}c", "b -> ".repeat(500));
+        assert_eq!(task_block_bridge_ids(&heavy), None);
+        let entry = format!("  - [GOLDEN rule] `a`: {}", "`x`: ".repeat(500));
+        assert!(task_block_entry_ids(&entry).len() <= TASK_BLOCK_MAX_CANDIDATES);
     }
 
     /// The session-start task block drops whole entries whose rule was retired
