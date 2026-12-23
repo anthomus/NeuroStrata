@@ -8681,29 +8681,32 @@ export async function guardSubagentPromptInjection(targets, namespace, taskId, s
         };
     }
     // A hook that runs twice on one launch (Hermes registers two) handles each
-    // prompt object once: the first run's verdict is kept on the object before
-    // it waits, so a second run by the same caller, even a concurrent one, gets
-    // the same verdict and neither looks up again nor adds a header. Another
-    // caller that hands over the same object is looked up afresh.
-    const caller = JSON.stringify([sessionId ?? null, agentId ?? null]);
+    // prompt object once while a run is under way: a second run by the same
+    // caller, even a concurrent one, waits for that run's verdict instead of
+    // looking up again. A run that starts after it checks the prompt afresh,
+    // and a prompt that already has the current block is left as it is. Another
+    // caller's launch on an object still under way is refused.
+    const caller = JSON.stringify([namespace, sessionId ?? null, agentId ?? null]);
     const earlier = [];
     const pending = [];
     for (const target of promptTargets) {
         const kept = handledTargets.get(target);
-        if (kept && kept.caller === caller)
+        if (!kept)
+            pending.push(target);
+        else if (kept.caller === caller)
             earlier.push(kept.run);
         else
-            pending.push(target);
+            return {
+                ok: false,
+                reason: 'the subagent prompt is already being prepared for another launch'
+            };
     }
     if (pending.length > 0) {
         const run = guardPromptTargets(pending, namespace, taskId, sessionId, agentId, options);
         const kept = { caller, run };
         for (const target of pending)
             handledTargets.set(target, kept);
-        // A refused launch may be retried with a fixed prompt.
-        void run.then((verdict) => {
-            if (verdict.ok)
-                return;
+        void run.finally(() => {
             for (const target of pending)
                 if (handledTargets.get(target) === kept)
                     handledTargets.delete(target);
@@ -8766,7 +8769,7 @@ function headersNameOnly(prompt, namespace, taskId, taskLookupFailed) {
         line.includes(' | Active Task ID: `'));
     return lines.every((line) => line === idLine);
 }
-/** The guard's verdict for each prompt object it took, in this process. */
+/** The run under way for each prompt object the guard took, in this process. */
 const handledTargets = new WeakMap();
 // ──────────────────────────────────────────────────────────────────────
 // Session / task tracking state

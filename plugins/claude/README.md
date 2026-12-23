@@ -33,7 +33,9 @@ Add the NeuroStrata daemon to your Claude Code MCP config
 
 ## Hook configuration (`.claude/settings.json`)
 
-Register the plugin on Claude Code hook events:
+`neurostrata-mcp hooks install` (or `neurostrata_get_snapshot`) writes these
+entries; registering them by hand looks like this (the installer adds the
+session events too):
 
 ```json
 {
@@ -41,29 +43,43 @@ Register the plugin on Claude Code hook events:
     "PreToolUse": [
       {
         "matcher": "Read|Write|Edit|MultiEdit|NotebookEdit|Bash",
-        "command": "node /path/to/@neurostrata/claude-plugin/dist/index.js handle-claude-hook-event",
-        "timeout": 30
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"/path/to/project/.NeuroStrata/plugins/claude/cli-hook.mjs\""
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Read|Write|Edit|MultiEdit|NotebookEdit|Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"/path/to/project/.NeuroStrata/plugins/claude/cli-hook.mjs\""
+          }
+        ]
       }
     ],
     "SubagentStart": [
       {
-        "matcher": "",
-        "command": "node /path/to/@neurostrata/claude-plugin/dist/index.js handle-claude-hook-event",
-        "timeout": 30
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"/path/to/project/.NeuroStrata/plugins/claude/cli-hook.mjs\""
+          }
+        ]
       }
     ],
     "Stop": [
       {
-        "matcher": "",
-        "command": "node /path/to/@neurostrata/claude-plugin/dist/index.js handle-claude-hook-event",
-        "timeout": 30
-      }
-    ],
-    "SubagentStop": [
-      {
-        "matcher": "",
-        "command": "node /path/to/@neurostrata/claude-plugin/dist/index.js handle-claude-hook-event",
-        "timeout": 30
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"/path/to/project/.NeuroStrata/plugins/claude/cli-hook.mjs\""
+          }
+        ]
       }
     ]
   }

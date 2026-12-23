@@ -3572,6 +3572,26 @@ describe("a subagent launch gets only the launching session's own task", () => {
     assert.ok(!target.prompt.includes('Block of task-b'), target.prompt)
   })
 
+  it('another caller cannot take a prompt object while its launch is under way', async () => {
+    let verdicts
+    const target = { prompt: 'do the work' }
+    await launch(listing([row('task-mine', 'mine'), row('task-b', 'other')]), {
+      before: async () => {
+        verdicts = await Promise.all([
+          guardSubagentPromptInjection([target], 'ns', null, 'mine'),
+          guardSubagentPromptInjection([target], 'ns', null, 'other')
+        ])
+      }
+    })
+    assert.deepEqual(
+      verdicts.map((v) => v.ok),
+      [true, false]
+    )
+    assert.match(verdicts[1].reason, /another launch/)
+    assert.ok(target.prompt.includes('Block of task-mine'), target.prompt)
+    assert.ok(!target.prompt.includes('Block of task-b'), target.prompt)
+  })
+
   it('a null damage mark keeps the task from the launch', async () => {
     const { prompt } = await launch(
       listing([{ ...row('task-mine', 'mine'), corrupt_downgraded: null }])
