@@ -931,11 +931,11 @@ test('hook runner replies in the shape of the failing event (#400)', async () =>
     const reply = JSON.parse(pre.stdout)
     assert.equal(reply.hookSpecificOutput.hookEventName, 'PreToolUse')
     assert.equal(reply.hookSpecificOutput.permissionDecision, 'deny')
-    // A subagent launch is never refused, even when the hook fails; another
-    // MCP server's tool of the same name is no launch.
+    // A failed hook denies a subagent launch too: it would start without
+    // its Golden Rules.
     for (const [tool_name, want] of [
-      ['task', 'allow'],
-      ['functions.task', 'allow'],
+      ['task', 'deny'],
+      ['functions.task', 'deny'],
       ['mcp__harness__Task', 'deny'],
       ['mcp__jira__create_task', 'deny']
     ]) {

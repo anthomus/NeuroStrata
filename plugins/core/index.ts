@@ -9262,6 +9262,13 @@ function consumeBeforeHandled(
     // agents must match, an unnamed one included, so a parent's lookup is
     // never taken as a subagent's or the other way round; an after event
     // that names no caller at all still pairs, as a missing session does.
+    // Two named agents that differ never pair, whatever call id each has.
+    if (
+      entry.agent !== undefined &&
+      agent !== undefined &&
+      entry.agent !== agent
+    )
+      continue
     if (entry.callId !== undefined && callId !== undefined) {
       if (entry.callId !== callId) continue
     } else if (
@@ -10168,7 +10175,9 @@ function sessionMatches(
   activeSessionId: string | null
 ): boolean {
   if (!activeSessionId) return false
-  if (recSession && recSession === activeSessionId) return true
+  // A row that names another session is that session's, whatever token it
+  // also carries.
+  if (recSession) return recSession === activeSessionId
   if (
     recSessionToken &&
     recSessionToken === opaqueSessionToken(activeSessionId)
@@ -10563,13 +10572,15 @@ async function taskListUntil(
  *  the Golden Rules. `failed`: the session holds a task that could not be
  *  determined (its holder record is damaged, or the host could not say whose
  *  subagent this is), so the launch has the rules and no task. */
-export type SubagentPromptInjectionResult = {
-  ok: boolean
-  reason?: string
-  taskId: string | null
-  injection: string | null
-  failed: boolean
-}
+export type SubagentPromptInjectionResult =
+  | {
+      ok: true
+      reason?: undefined
+      taskId: string | null
+      injection: string
+      failed: boolean
+    }
+  | { ok: false; reason: string; taskId: null; injection: null; failed: false }
 
 function refusedLaunch(reason: string): SubagentPromptInjectionResult {
   return { ok: false, reason, taskId: null, injection: null, failed: false }
@@ -10644,8 +10655,9 @@ export async function resolveSubagentPromptInjection(
   // A task of this session whose holder record could not be read: it may be
   // another subagent's, so it is never given.
   let undetermined = unknownParent
+  // Anything but an absent or false mark is no proof the record was read.
   const unreadable = (rec: Record<string, unknown>) =>
-    rec.corrupt_downgraded === true
+    rec.corrupt_downgraded != null && rec.corrupt_downgraded !== false
   try {
     // This caller's tasks, best first.
     const ranked: { id: string; rank: number }[] = []
@@ -10750,9 +10762,10 @@ function collectSubagentPromptTargets(
  * Give every prompt target the launch's task, its block and the memories of
  * the files it names, or refuse the launch. Used by every subagent launch
  * path (core hooks and the harness shims). A launch is refused when it has no
- * prompt, when the daemon cannot answer (down, busy past the limit, a
- * malformed reply or no Golden Rules), and when a prompt carries the marker
- * but not the current block.
+ * prompt (a blank one included; `startHook` lets a start hook pass the empty
+ * prompt it builds the context in), when the daemon cannot answer (down,
+ * busy past the limit, a malformed reply or no Golden Rules), and when a
+ * prompt carries the marker but not the current block.
  */
 export async function guardSubagentPromptInjection(
   targets: Record<string, unknown>[],
@@ -10760,10 +10773,16 @@ export async function guardSubagentPromptInjection(
   taskId?: string | null,
   sessionId?: string | null,
   agentId?: string,
-  options: { deadline?: number; unknownParent?: boolean } = {}
-): Promise<{ ok: boolean; reason?: string }> {
+  options: {
+    deadline?: number
+    unknownParent?: boolean
+    startHook?: boolean
+  } = {}
+): Promise<GuardVerdict> {
   const promptTargets = targets.filter(
-    (target) => typeof target.prompt === 'string'
+    (target) =>
+      typeof target.prompt === 'string' &&
+      (options.startHook === true || target.prompt.trim() !== '')
   )
   if (promptTargets.length === 0) {
     return {
@@ -10773,11 +10792,47 @@ export async function guardSubagentPromptInjection(
     }
   }
   // A hook that runs twice on one launch (Hermes registers two) handles each
-  // prompt object once: it is taken before the first wait, so a second run,
-  // even a concurrent one, neither looks up again nor adds a header.
+  // prompt object once: the first run's verdict is kept on the object before
+  // it waits, so a second run, even a concurrent one, gets the same verdict
+  // and neither looks up again nor adds a header.
+  const earlier = promptTargets
+    .map((target) => handledTargets.get(target))
+    .filter(
+      (verdict): verdict is Promise<GuardVerdict> => verdict !== undefined
+    )
   const pending = promptTargets.filter((target) => !handledTargets.has(target))
-  if (pending.length === 0) return { ok: true }
-  for (const target of pending) handledTargets.add(target)
+  if (pending.length > 0) {
+    const run = guardPromptTargets(
+      pending,
+      namespace,
+      taskId,
+      sessionId,
+      agentId,
+      options
+    )
+    for (const target of pending) handledTargets.set(target, run)
+    // A refused launch may be retried with a fixed prompt.
+    void run.then((verdict) => {
+      if (verdict.ok) return
+      for (const target of pending)
+        if (handledTargets.get(target) === run) handledTargets.delete(target)
+    })
+    earlier.push(run)
+  }
+  const verdicts = await Promise.all(earlier)
+  return verdicts.find((verdict) => !verdict.ok) ?? { ok: true }
+}
+
+type GuardVerdict = { ok: boolean; reason?: string }
+
+async function guardPromptTargets(
+  pending: Record<string, unknown>[],
+  namespace: string,
+  taskId: string | null | undefined,
+  sessionId: string | null | undefined,
+  agentId: string | undefined,
+  options: { deadline?: number; unknownParent?: boolean }
+): Promise<GuardVerdict> {
   const deadline = options.deadline ?? Date.now() + subagentLookupTimeoutMs()
   const launch = await resolveSubagentPromptInjection(
     namespace,
@@ -10787,22 +10842,18 @@ export async function guardSubagentPromptInjection(
     deadline,
     options.unknownParent === true
   )
-  const refuse = (reason: string) => {
-    // A refused launch may be retried with a fixed prompt.
-    for (const target of pending) handledTargets.delete(target)
-    return { ok: false, reason }
-  }
-  if (!launch.ok || !launch.injection)
-    return refuse(launch.reason ?? 'the Golden Rules could not be loaded')
+  if (!launch.ok) return { ok: false, reason: launch.reason }
   const injection = launch.injection
   // A marker alone proves nothing (stale, carried over, or spoofed): a marked
   // prompt without the current block is refused.
   for (const target of pending) {
     const prompt = target.prompt as string
     if (prompt.includes(SUBAGENT_CONTEXT_MARKER) && !prompt.includes(injection))
-      return refuse(
-        'the prompt already carries the NeuroStrata subagent marker but not the current Golden Rules block; refresh the prompt before launching a subagent'
-      )
+      return {
+        ok: false,
+        reason:
+          'the prompt already carries the NeuroStrata subagent marker but not the current Golden Rules block; refresh the prompt before launching a subagent'
+      }
   }
   for (const target of pending) {
     const prompt = target.prompt as string
@@ -10861,8 +10912,8 @@ function headersNameOnly(
   return lines.every((line) => line === idLine)
 }
 
-/** Prompt objects the guard already gave a header in this process. */
-const handledTargets = new WeakSet<object>()
+/** The guard's verdict for each prompt object it took, in this process. */
+const handledTargets = new WeakMap<object, Promise<GuardVerdict>>()
 
 // ──────────────────────────────────────────────────────────────────────
 // Session / task tracking state
@@ -11643,22 +11694,23 @@ function extractRecallSessionKey(
 
 /** The event's call id, scoped to its caller: two sessions may reuse an id. */
 function extractRecallCallKey(
-  primary?: Record<string, unknown>,
-  secondary?: Record<string, unknown>
+  primary?: Record<string, unknown>
 ): string | undefined {
-  const caller = recallCaller(primary) ?? [null, null]
-  for (const src of [primary, secondary]) {
-    if (!src) continue
-    const id =
-      asString(src.callID) ??
-      asString(src.call_id) ??
-      asString(src.toolCallId) ??
-      asString(src.tool_call_id) ??
-      asString(src.tool_use_id) ??
-      asString(src.id)
-    if (id) return JSON.stringify(['call', ...caller, id])
-  }
-  return undefined
+  if (!primary) return undefined
+  // Only the host's own call id: the tool's arguments and result may carry
+  // an `id` of their own.
+  const id =
+    asString(primary.callID) ??
+    asString(primary.call_id) ??
+    asString(primary.toolCallId) ??
+    asString(primary.tool_call_id) ??
+    asString(primary.tool_use_id)
+  if (!id) return undefined
+  return JSON.stringify([
+    'call',
+    ...(recallCaller(primary) ?? [null, null]),
+    id
+  ])
 }
 
 /** Drops `entry` from the order and from `pendingRecallBlocks`, which runs
@@ -11692,8 +11744,7 @@ function enqueuePendingRecall(
   pendingRecallBlocks.push(block)
   pendingRecallOrder.push(entry)
   const key =
-    extractRecallCallKey(outerInput, innerArgs) ??
-    extractRecallSessionKey(outerInput)
+    extractRecallCallKey(outerInput) ?? extractRecallSessionKey(outerInput)
   if (key) {
     const queue = pendingRecallQueues.get(key)
     if (queue) queue.push(entry)
@@ -11733,8 +11784,7 @@ function consumePendingRecall(
 
   // A caller takes only its own blocks, oldest first; an after event that
   // names no caller takes only a block no caller queued.
-  const key =
-    extractRecallCallKey(meta, target) ?? extractRecallSessionKey(meta)
+  const key = extractRecallCallKey(meta) ?? extractRecallSessionKey(meta)
   const entry = key ? shiftPendingQueue(key) : anonymousRecall.shift()
   if (!entry) return undefined
   forgetPendingRecall(entry)
@@ -12897,7 +12947,9 @@ export async function handleHookEvent(
       [target],
       config.namespace,
       null,
-      eventSessionId
+      eventSessionId,
+      undefined,
+      { startHook: true }
     )
     const header = asString(target.prompt)
     const agentContext = injection.ok

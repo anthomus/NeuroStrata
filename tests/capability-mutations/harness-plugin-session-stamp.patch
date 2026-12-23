@@ -1,9 +1,9 @@
 diff --git a/plugins/hermes/dist/index.js b/plugins/hermes/dist/index.js
-index 11b1d32f..12e123be 100644
+index f0899b64a..8030d48f6 100644
 --- a/plugins/hermes/dist/index.js
 +++ b/plugins/hermes/dist/index.js
-@@ -11162,7 +11162,7 @@ function createHermesShim() {
-             });
+@@ -11605,7 +11605,7 @@ function createHermesShim() {
+             injected = true;
          }
          const scoped = addSessionWorktree(name, toolInput, sessionProjectDir ?? asString(event.cwd) ?? process.cwd());
 -        const stamped = stampHarnessSessionId(name, toolInput, hostSession, hostAgentId);
@@ -12,10 +12,10 @@ index 11b1d32f..12e123be 100644
              const guard = await runMutatingToolGuard({
                  name,
 diff --git a/plugins/hermes/index.ts b/plugins/hermes/index.ts
-index ef9c7313..5a801615 100644
+index b9ae4b48c..ff4e1654e 100644
 --- a/plugins/hermes/index.ts
 +++ b/plugins/hermes/index.ts
-@@ -663,12 +663,7 @@ function createHermesShim() {
+@@ -680,12 +680,7 @@ function createHermesShim() {
        toolInput,
        sessionProjectDir ?? asString(event.cwd) ?? process.cwd()
      )
@@ -30,10 +30,10 @@ index ef9c7313..5a801615 100644
        const guard = await runMutatingToolGuard({
          name,
 diff --git a/plugins/openclaw/dist/index.js b/plugins/openclaw/dist/index.js
-index a086df3f..f3f5499d 100644
+index 1a5aa1a0f..64cdff91a 100644
 --- a/plugins/openclaw/dist/index.js
 +++ b/plugins/openclaw/dist/index.js
-@@ -11020,7 +11020,7 @@ function createOpenClawShim() {
+@@ -11448,7 +11448,7 @@ function createOpenClawShim() {
                  process.cwd()
          };
          const scoped = addSessionWorktree(toolName, toolInput, sessionProjectDir ?? asString(event.cwd) ?? process.cwd());
@@ -43,10 +43,10 @@ index a086df3f..f3f5499d 100644
              const path = asString(toolInput.path) ?? asString(toolInput.filePath) ?? '';
              await markFile(path, event.tool_use_id ?? event.toolUseId);
 diff --git a/plugins/openclaw/index.ts b/plugins/openclaw/index.ts
-index 6675f624..89fe846c 100644
+index cc5bcaab6..0d9b225f6 100644
 --- a/plugins/openclaw/index.ts
 +++ b/plugins/openclaw/index.ts
-@@ -505,12 +505,7 @@ function createOpenClawShim() {
+@@ -507,12 +507,7 @@ function createOpenClawShim() {
        toolInput,
        sessionProjectDir ?? asString(event.cwd) ?? process.cwd()
      )

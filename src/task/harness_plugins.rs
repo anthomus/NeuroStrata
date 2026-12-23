@@ -53,7 +53,7 @@ import { readFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 // The bundle loads inside a guard: a missing or broken bundle still gets a
-// reply in the event's shape, and a subagent launch is still allowed.
+// reply in the event's shape (a deny on PreToolUse).
 let mod = {};
 let bundleError = null;
 try {
@@ -62,9 +62,6 @@ try {
   bundleError = err;
 }
 const plugin = mod.default;
-// A launch's bare names, for a runner whose bundle did not load (core's
-// SUBAGENT_TOOLS; a test keeps the two equal).
-const BARE_LAUNCH_TOOLS = ["subagent", "Agent", "Task", "task", "dispatch_agent", "spawn_agent", "agent", "delegate_task"];
 
 // The installer writes this runner to <root>/.NeuroStrata/plugins/<harness>/;
 // the harness config of <root> is read first.
@@ -171,21 +168,6 @@ const NO_DECISION_EVENTS = {
 const hasWorkingSet = typeof mod.WORKING_SET_FRAME_OPEN === "string";
 // The name of the event being handled, so the catch can reply in its shape.
 let failedEventName;
-// The tool of the failed event: a subagent launch is never refused.
-let failedToolName;
-// A launch by its bare name or a namespaced spelling, by the bundle's own
-// rule (core's launchToolName, as the OpenClaw shim reads names), so a
-// failed hook never refuses a launch.
-function isLaunch(name) {
-  if (typeof name !== "string" || !name) return false;
-  // `openclaw_X` is OpenClaw's own spelling, a launch only there.
-  const prefixes = HARNESS === "openclaw" ? ["openclaw"] : [];
-  if (typeof mod.launchToolName === "function") return mod.launchToolName(name, prefixes) !== null;
-  // One prefix at most, as core's launchToolName strips.
-  const prefix = HARNESS === "openclaw" ? /^(functions\.|openclaw_)/ : /^functions\./;
-  return BARE_LAUNCH_TOOLS.includes(name.replace(prefix, ""));
-}
-
 async function main() {
   // Redirect all diagnostic logging to stderr so stdout carries only the
   // JSON hook response (critical when this runner is invoked by a CLI hook
@@ -214,7 +196,6 @@ async function main() {
     event.failedEventName,
     process.env.NEUROSTRATA_HOOK_EVENT
   ].find((name) => typeof name === "string" && name);
-  failedToolName = [event.tool_name, event.toolName].find((name) => typeof name === "string" && name);
   if (bundleError) throw bundleError;
   const noDecisionEvent = failedEventName ? NO_DECISION_EVENTS[failedEventName.toLowerCase()] : undefined;
   const handled = {
@@ -339,16 +320,17 @@ main().catch(async (err) => {
   // Only PreToolUse takes a permission decision. Every other event (the
   // session events, PostToolUse, each Copilot event but preToolUse) answers
   // `{}`, so the session and the tool result go on.
-  if (failed !== "pretooluse") {
-    await writeStdout("{}");
+  // A subagent's start cannot be stopped: its context says why the task
+  // context is missing (Copilot reads a top-level additionalContext).
+  if (failed === "subagentstart") {
+    const context = `NeuroStrata: task context unavailable for subagent (the hook runner failed: ${reason}). Refresh task context before relying on this subagent.`;
+    await writeStdout(JSON.stringify(process.env.NEUROSTRATA_HOOK_EVENT
+      ? { additionalContext: context }
+      : { hookSpecificOutput: { hookEventName: "SubagentStart", additionalContext: context } }));
     return;
   }
-  // A subagent launch is never refused: it goes ahead without the task
-  // context the failed hook could not add.
-  if (isLaunch(failedToolName)) {
-    await writeStdout(JSON.stringify(process.env.NEUROSTRATA_HOOK_EVENT
-      ? { permissionDecision: "allow" }
-      : { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "allow" } }));
+  if (failed !== "pretooluse") {
+    await writeStdout("{}");
     return;
   }
   // Copilot CLI (its hooks file sets NEUROSTRATA_HOOK_EVENT) reads a
@@ -6859,7 +6841,8 @@ export async function handleHookEvent() {
   if (on("THROW")) throw new Error("boom");
   return { ran: "handleHookEvent" };
 }
-export default {};
+// DEFAULT_HOOK gives the default export the handler, as a real bundle has.
+export default on("DEFAULT_HOOK") ? { handleHookEvent } : {};
 "#,
         )
         .unwrap();
@@ -6882,7 +6865,13 @@ export default {};
         if let Some(event) = copilot {
             command.env("NEUROSTRATA_HOOK_EVENT", event);
         }
-        for name in ["HANDLERS", "THROW", "THROW_EARLY", "LIFECYCLE"] {
+        for name in [
+            "HANDLERS",
+            "THROW",
+            "THROW_EARLY",
+            "LIFECYCLE",
+            "DEFAULT_HOOK",
+        ] {
             command.env_remove(name);
         }
         for flag in flags {
@@ -7102,101 +7091,81 @@ export default {};
                 "{named:?} {copilot:?} {flags:?}"
             );
         }
-        // A bundle that is missing or does not load is a failed hook: a
-        // launch is allowed and any other tool denied.
-        for bundle in ["NO_BUNDLE", "BROKEN_BUNDLE"] {
-            for (tool, decision) in [
-                (Some("LAUNCH"), "allow"),
-                (Some("PREFIXED_LAUNCH"), "allow"),
-                (Some("OPENCLAW_LAUNCH"), "deny"),
-                (Some("MCP_LAUNCH"), "deny"),
-                (None, "deny"),
+        // A failed hook denies every tool, a subagent launch included: the
+        // launch would go ahead without its Golden Rules.
+        for failure in ["NO_BUNDLE", "BROKEN_BUNDLE", "THROW", "THROW_EARLY"] {
+            for tool in [
+                Some("LAUNCH"),
+                Some("PREFIXED_LAUNCH"),
+                Some("OPENCLAW_LAUNCH"),
+                Some("MCP_LAUNCH"),
+                None,
             ] {
-                let flags: Vec<&str> = std::iter::once(bundle).chain(tool).collect();
-                let Some((reply, status)) = run_installed_runner(Some("PreToolUse"), None, &flags)
-                else {
-                    return;
-                };
-                assert_eq!(status, 0, "{flags:?}");
-                assert_eq!(
-                    reply["hookSpecificOutput"]["permissionDecision"],
-                    json!(decision),
-                    "{flags:?} {reply}"
-                );
+                for openclaw in [false, true] {
+                    let flags: Vec<&str> = std::iter::once(failure)
+                        .chain(tool)
+                        .chain(openclaw.then_some("AS_OPENCLAW"))
+                        .collect();
+                    let Some((reply, status)) =
+                        run_installed_runner(Some("PreToolUse"), None, &flags)
+                    else {
+                        return;
+                    };
+                    assert_eq!(status, 0, "{flags:?}");
+                    assert_eq!(
+                        reply["hookSpecificOutput"]["permissionDecision"],
+                        json!("deny"),
+                        "{flags:?} {reply}"
+                    );
+                }
             }
-        }
-        // A name with two prefixes is no launch, as in core.
-        for bundle in ["NO_BUNDLE", "BROKEN_BUNDLE"] {
-            let flags = [bundle, "AS_OPENCLAW", "STACKED_LAUNCH"];
-            let Some((reply, status)) = run_installed_runner(Some("PreToolUse"), None, &flags)
+            let flags = [failure, "LAUNCH"];
+            let Some((reply, status)) = run_installed_runner(None, Some("preToolUse"), &flags)
             else {
                 return;
             };
             assert_eq!(status, 0, "{flags:?}");
             assert_eq!(
-                reply["hookSpecificOutput"]["permissionDecision"],
+                reply["permissionDecision"],
                 json!("deny"),
                 "{flags:?} {reply}"
             );
         }
-        // `openclaw_Task` is a launch only for OpenClaw's own runner.
-        for bundle in ["NO_BUNDLE", "BROKEN_BUNDLE", "THROW"] {
-            let flags = [bundle, "AS_OPENCLAW", "OPENCLAW_LAUNCH"];
-            let Some((reply, status)) = run_installed_runner(Some("PreToolUse"), None, &flags)
+        // A subagent's start cannot be stopped: a failed hook tells the
+        // subagent its context is missing, in the event's shape.
+        let failures: [&[&str]; 3] = [
+            &["NO_BUNDLE"],
+            &["BROKEN_BUNDLE"],
+            &["THROW", "DEFAULT_HOOK"],
+        ];
+        for failure in failures {
+            let unavailable = |context: &Value| {
+                context.as_str().is_some_and(|c| {
+                    c.starts_with("NeuroStrata: task context unavailable for subagent (the hook runner failed: ")
+                })
+            };
+            let Some((reply, status)) = run_installed_runner(Some("SubagentStart"), None, failure)
             else {
                 return;
             };
-            assert_eq!(status, 0, "{flags:?}");
+            assert_eq!(status, 0, "{failure:?}");
             assert_eq!(
-                reply["hookSpecificOutput"]["permissionDecision"],
-                json!("allow"),
-                "{flags:?} {reply}"
+                reply["hookSpecificOutput"]["hookEventName"],
+                json!("SubagentStart"),
+                "{failure:?} {reply}"
             );
-        }
-        // A subagent launch is never refused, even when the hook fails.
-        let allows: [DenyCase<'_>; 4] = [
-            (
-                Some("PreToolUse"),
-                None,
-                &["THROW", "PREFIXED_LAUNCH"],
-                json!({ "hookSpecificOutput": {
-                    "hookEventName": "PreToolUse",
-                    "permissionDecision": "allow"
-                }}),
-            ),
-            (
-                None,
-                Some("preToolUse"),
-                &["THROW", "LAUNCH"],
-                json!({ "permissionDecision": "allow" }),
-            ),
-            (
-                Some("PreToolUse"),
-                None,
-                &["THROW", "LAUNCH"],
-                json!({ "hookSpecificOutput": {
-                    "hookEventName": "PreToolUse",
-                    "permissionDecision": "allow"
-                }}),
-            ),
-            (
-                Some("PreToolUse"),
-                None,
-                &["THROW_EARLY", "LAUNCH"],
-                json!({ "hookSpecificOutput": {
-                    "hookEventName": "PreToolUse",
-                    "permissionDecision": "allow"
-                }}),
-            ),
-        ];
-        for (named, copilot, flags, expected) in allows {
-            let Some((reply, status)) = run_installed_runner(named, copilot, flags) else {
+            assert!(
+                unavailable(&reply["hookSpecificOutput"]["additionalContext"]),
+                "{failure:?} {reply}"
+            );
+            let Some((reply, status)) = run_installed_runner(None, Some("subagentStart"), failure)
+            else {
                 return;
             };
-            assert_eq!(
-                (&reply, status),
-                (&expected, 0),
-                "{named:?} {copilot:?} {flags:?}"
+            assert_eq!(status, 0, "{failure:?}");
+            assert!(
+                unavailable(&reply["additionalContext"]),
+                "{failure:?} {reply}"
             );
         }
     }

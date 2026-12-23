@@ -3497,6 +3497,50 @@ describe("a subagent launch gets only the launching session's own task", () => {
     }
   })
 
+  it('two concurrent guards on one prompt share the refusal', async () => {
+    let verdicts
+    const target = { prompt: 'do the work' }
+    await launch(() => undefined, {
+      config: { subagentLookupTimeoutMs: 300 },
+      denied: true,
+      before: async () => {
+        verdicts = await Promise.all([
+          guardSubagentPromptInjection([target], 'ns', null, 'mine'),
+          guardSubagentPromptInjection([target], 'ns', null, 'mine')
+        ])
+      }
+    })
+    assert.deepEqual(
+      verdicts.map((v) => v.ok),
+      [false, false]
+    )
+    assert.equal(target.prompt, 'do the work')
+  })
+
+  it('a blank launch prompt is refused', async () => {
+    const { reason } = await launch(listing([row('task-mine', 'mine')]), {
+      event: { session_id: 'mine', tool_input: { prompt: '  \n ' } },
+      denied: true
+    })
+    assert.match(reason, /carries no prompt/)
+  })
+
+  it('a damage mark that is not false keeps the task from the launch', async () => {
+    const { prompt } = await launch(
+      listing([{ ...row('task-mine', 'mine'), corrupt_downgraded: 'true' }])
+    )
+    assert.match(prompt, LOST)
+    assert.ok(!prompt.includes('Block of task-mine'), prompt)
+  })
+
+  it("a row naming another session is that session's, whatever token it carries", async () => {
+    const { prompt } = await launch(
+      listing([{ ...row('task-x', 'mine'), session_id: 'other' }])
+    )
+    assert.match(prompt, NO_OWN_TASK)
+    assert.ok(!prompt.includes('task-x'), prompt)
+  })
+
   it('a listing row without a task id refuses the launch', async () => {
     const { reason } = await launch(() => JSON.stringify({ tasks: [null] }), {
       denied: true
@@ -3525,23 +3569,6 @@ describe("a subagent launch gets only the launching session's own task", () => {
       assert.ok(!prompt.includes('task-x'), prompt)
       assert.equal(asked.length, 1)
       assert.match(asked[0].query, /^neurostrata-no-task-/)
-    }
-  })
-
-  it("every runner's fallback launch names are core's SUBAGENT_TOOLS", () => {
-    const repo = fileURLToPath(new URL('../../', import.meta.url))
-    const files = [
-      ...['claude', 'codex', 'github-cli', 'opencode'].map((h) =>
-        join(repo, 'plugins', h, 'cli-hook.mjs')
-      ),
-      join(repo, 'src', 'task', 'harness_plugins.rs')
-    ]
-    for (const file of files) {
-      const text = readFileSync(file, 'utf8')
-      const list = /const BARE_LAUNCH_TOOLS = \[([^\]]*)\]/.exec(text)
-      assert.ok(list, file)
-      const names = [...list[1].matchAll(/['"]([^'"]+)['"]/g)].map((m) => m[1])
-      assert.deepEqual(names, [...SUBAGENT_TOOLS], file)
     }
   })
 
@@ -6283,6 +6310,23 @@ describe('execute.before / execute.after recall delivery', () => {
       assert.deepEqual(pendingRecallBlocks, ['X', 'Y'])
       await afterHandler({ tool: 'read', sessionID: 'd1' }, { output: 'o' })
       await afterHandler({ tool: 'read', sessionID: 'd2' }, { output: 'o' })
+      assert.equal(pendingRecallBlocks.length, 0)
+      // A tool argument's own `id` is not the host's call id: the block
+      // stays under the caller, and its after event gets it.
+      pendingRecallBlocks.length = 0
+      __pendingRecallTest.enqueue(
+        'args-id',
+        { sessionID: 's7' },
+        { id: 'document-1' }
+      )
+      const byCaller = await afterHandler(
+        { tool: 'read', sessionID: 's7' },
+        { output: 'result', id: 'other-doc' }
+      )
+      assert.ok(
+        String(byCaller?.output).startsWith('args-id'),
+        byCaller?.output
+      )
       assert.equal(pendingRecallBlocks.length, 0)
     } finally {
       server.close()
@@ -22154,6 +22198,10 @@ describe('bounded give-back bookkeeping (F0377/F0382)', () => {
     // An after event that names no caller pairs, as a missing session does.
     d.record('ns', [{ memoryKey: 'm4:r1', path: P }], 's1', 0, 'a-1')
     assert.equal(d.consume('ns', P, undefined, 0), true)
+    // Two siblings that reuse a call id never pair: both name their agent.
+    d.record('ns', [{ memoryKey: 'm5:r1', path: P }], 's1', 0, 'a-1', '1')
+    assert.equal(d.consume('ns', P, 's1', 0, 'a-2', '1'), false)
+    assert.equal(d.consume('ns', P, 's1', 0, 'a-1', '1'), true)
     assert.equal(d.size(), 0)
   })
 

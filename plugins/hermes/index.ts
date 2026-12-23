@@ -313,7 +313,14 @@ function createHermesShim() {
       if (Object.keys(target).length > 0 && !targets.includes(target))
         targets.push(target)
     }
-    if (targets.length === 0) targets.push(asRecord(input))
+    // The call itself is checked too when it carries a prompt, so a stale
+    // outer prompt never rides along unchecked.
+    const outer = asRecord(input)
+    if (
+      targets.length === 0 ||
+      (typeof outer.prompt === 'string' && !targets.includes(outer))
+    )
+      targets.push(outer)
     // Claims carry the host session id (#919), so the launch gets only a task
     // that session holds. A host that sends no id gets no task.
     const hostSession =
