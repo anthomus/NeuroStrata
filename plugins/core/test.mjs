@@ -2434,6 +2434,28 @@ describe("a subagent launch gets only the launching session's own task", () => {
     }
   }
 
+  it("a prompt that already carries the daemon's block is left alone", async () => {
+    const block =
+      '### NeuroStrata Task & Graph Context (PASTE INTO ALL SUBAGENT PROMPTS)\n' +
+      '- Namespace: `ns` | Task ID: `task-mine` | Goal: the work\n' +
+      '- Golden rule one'
+    const pasted = `${block}\n\ndo the work`
+    const { prompt } = await launch(
+      ({ query, include_prompt_injection }) =>
+        JSON.stringify({
+          tasks: [row('task-mine', 'mine')]
+            .filter((r) => !query || r.id.includes(query))
+            .map((r) =>
+              include_prompt_injection === false
+                ? r
+                : { ...r, subagent_prompt_injection: block }
+            )
+        }),
+      { event: { session_id: 'mine', tool_input: { prompt: pasted } } }
+    )
+    assert.equal(prompt, pasted)
+  })
+
   it('a prompt quoting the current block under an older header gets the current header', async () => {
     const stale =
       `${HEADER} (AUTO-INJECTED BY NEUROSTRATA PLUGIN)\n` +
@@ -5974,6 +5996,29 @@ describe('execute.before / execute.after recall delivery', () => {
         { output: 'z' }
       )
       assert.ok(String(s2?.output).startsWith('s2-call'), s2?.output)
+      // Ids that would collide as joined text stay apart.
+      __pendingRecallTest.enqueue('joined', {
+        sessionID: 's1:agent:a-1',
+        callID: '9'
+      })
+      __pendingRecallTest.enqueue('split', {
+        sessionID: 's1',
+        agent_id: 'a-1',
+        callID: '9'
+      })
+      const split = await afterHandler(
+        { tool: 'read', sessionID: 's1', agent_id: 'a-1', callID: '9' },
+        { output: 'w' }
+      )
+      assert.ok(String(split?.output).startsWith('split'), split?.output)
+      // An after event that names no caller takes only a block no caller
+      // queued.
+      __pendingRecallTest.enqueue('keyed', { sessionID: 's1', agent_id: 'a-1' })
+      const anonymous = await afterHandler({ tool: 'read' }, { output: 'v' })
+      assert.ok(!String(anonymous?.output).includes('keyed'), anonymous?.output)
+      __pendingRecallTest.enqueue('loose', {})
+      const loose = await afterHandler({ tool: 'read' }, { output: 'u' })
+      assert.ok(String(loose?.output).startsWith('loose'), loose?.output)
     } finally {
       server.close()
       resetModuleState()
@@ -6021,9 +6066,13 @@ describe('execute.before / execute.after recall delivery', () => {
         )
       )
 
-      const afterOut = await afterHandler({ output: 'tool result here' })
+      const block = pendingRecallBlocks[0]
+      const afterOut = await afterHandler(
+        { tool: 'read', sessionID: 's1' },
+        { output: 'tool result here' }
+      )
       assert.ok(
-        String(afterOut.output).startsWith(pendingRecallBlocks[0] ?? ''),
+        String(afterOut?.output).startsWith(block),
         'after prepends block to output'
       )
       assert.equal(

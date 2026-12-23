@@ -10734,9 +10734,15 @@ function headersNameOnly(
   })
     .split('\n')
     .find((line) => line.startsWith('- Namespace: '))
+  // Only the plugin header's own task line: the daemon's block has a
+  // `| Task ID:` line of its own.
   const lines = prompt
     .split('\n')
-    .filter((line) => line.startsWith('- Namespace: '))
+    .filter(
+      (line) =>
+        line.startsWith('- Namespace: ') &&
+        line.includes(' | Active Task ID: `')
+    )
   return lines.every((line) => line === idLine)
 }
 
@@ -11478,23 +11484,40 @@ export async function sessionCompactionHandler(
 // ──────────────────────────────────────────────────────────────────────
 
 export const pendingRecallBlocks: string[] = []
+/** The oldest pending block of each key in `pendingRecallQueues`, kept for
+ *  readers of the earlier single-block map. */
+export const pendingRecallByCall = new Map<string, string>()
 /** Each caller's pending blocks, oldest first, by caller key or by call key
  *  (a call id scoped to its caller). */
-export const pendingRecallByCall = new Map<string, string[]>()
+const pendingRecallQueues = new Map<string, string[]>()
 
-/** The caller an event speaks for: its session, and its agent when it names
- *  one. A subagent's block is its own, never its parent's or a sibling's. */
+function clearPendingRecallKeys(): void {
+  pendingRecallQueues.clear()
+  pendingRecallByCall.clear()
+}
+
+/** The caller an event speaks for, as a tuple so no id can pose as another:
+ *  its session, and its agent when it names one. A subagent's block is its
+ *  own, never its parent's or a sibling's. */
+function recallCaller(
+  primary?: Record<string, unknown>,
+  secondary?: Record<string, unknown>
+): [string, string | null] | undefined {
+  for (const src of [primary, secondary]) {
+    if (!src) continue
+    const sid = hostSessionOf(src)
+    const agent = asString(src.agent_id) ?? asString(src.agentId) ?? null
+    if (sid) return [sid, agent]
+  }
+  return undefined
+}
+
 function extractRecallSessionKey(
   primary?: Record<string, unknown>,
   secondary?: Record<string, unknown>
 ): string | undefined {
-  for (const src of [primary, secondary]) {
-    if (!src) continue
-    const sid = hostSessionOf(src)
-    const agent = asString(src.agent_id) ?? asString(src.agentId)
-    if (sid) return agent ? `session:${sid}:agent:${agent}` : `session:${sid}`
-  }
-  return undefined
+  const caller = recallCaller(primary, secondary)
+  return caller ? JSON.stringify(['session', ...caller]) : undefined
 }
 
 /** The event's call id, scoped to its caller: two sessions may reuse an id. */
@@ -11502,7 +11525,7 @@ function extractRecallCallKey(
   primary?: Record<string, unknown>,
   secondary?: Record<string, unknown>
 ): string | undefined {
-  const caller = extractRecallSessionKey(primary, secondary) ?? ''
+  const caller = recallCaller(primary, secondary) ?? [null, null]
   for (const src of [primary, secondary]) {
     if (!src) continue
     const id =
@@ -11511,7 +11534,7 @@ function extractRecallCallKey(
       asString(src.toolCallId) ??
       asString(src.tool_call_id) ??
       asString(src.id)
-    if (id) return `call:${caller}\u0000${id}`
+    if (id) return JSON.stringify(['call', ...caller, id])
   }
   return undefined
 }
@@ -11521,25 +11544,30 @@ function enqueuePendingRecall(
   outerInput?: Record<string, unknown>,
   innerArgs?: Record<string, unknown>
 ): void {
-  if (pendingRecallBlocks.length === 0) {
-    pendingRecallByCall.clear()
-  }
+  if (pendingRecallBlocks.length === 0) clearPendingRecallKeys()
   pendingRecallBlocks.push(block)
   const key =
     extractRecallCallKey(outerInput, innerArgs) ??
     extractRecallSessionKey(outerInput, innerArgs)
   if (key) {
-    const queue = pendingRecallByCall.get(key)
+    const queue = pendingRecallQueues.get(key)
     if (queue) queue.push(block)
-    else pendingRecallByCall.set(key, [block])
+    else {
+      pendingRecallQueues.set(key, [block])
+      pendingRecallByCall.set(key, block)
+    }
   }
 }
 
 /** Takes the oldest block queued under `key`. */
 function takePendingRecall(key: string): string | undefined {
-  const queue = pendingRecallByCall.get(key)
+  const queue = pendingRecallQueues.get(key)
   const block = queue?.shift()
-  if (queue && queue.length === 0) pendingRecallByCall.delete(key)
+  if (queue && queue.length > 0) pendingRecallByCall.set(key, queue[0])
+  else {
+    pendingRecallQueues.delete(key)
+    pendingRecallByCall.delete(key)
+  }
   if (block !== undefined) {
     const idx = pendingRecallBlocks.indexOf(block)
     if (idx !== -1) pendingRecallBlocks.splice(idx, 1)
@@ -11551,9 +11579,7 @@ function consumePendingRecall(
   meta?: Record<string, unknown>,
   target?: Record<string, unknown>
 ): string | undefined {
-  if (pendingRecallBlocks.length === 0) {
-    pendingRecallByCall.clear()
-  }
+  if (pendingRecallBlocks.length === 0) clearPendingRecallKeys()
   const afterTool =
     asString(meta?.tool) ??
     asString(meta?.tool_name) ??
@@ -11571,15 +11597,14 @@ function consumePendingRecall(
   const sessionKey = extractRecallSessionKey(meta, target)
   if (sessionKey) return takePendingRecall(sessionKey)
 
-  // An after event that names no caller: the oldest block, whoever queued it,
-  // as a host that names the caller on the before event only expects.
-  const shifted = pendingRecallBlocks[0]
-  if (shifted === undefined) return undefined
-  for (const [key, queue] of pendingRecallByCall) {
-    if (queue[0] === shifted) return takePendingRecall(key)
-  }
-  pendingRecallBlocks.shift()
-  return shifted
+  // An after event that names no caller takes only a block no caller queued:
+  // a caller's block is never handed to someone unnamed.
+  const owned = new Set<string>()
+  for (const queue of pendingRecallQueues.values())
+    for (const block of queue) owned.add(block)
+  const idx = pendingRecallBlocks.findIndex((block) => !owned.has(block))
+  if (idx === -1) return undefined
+  return pendingRecallBlocks.splice(idx, 1)[0]
 }
 
 /** Test handle: queue a block as a before event would. */
