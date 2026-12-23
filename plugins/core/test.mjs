@@ -173,6 +173,7 @@ import {
   adapterStatus,
   pendingRecallBlocks,
   pendingRecallByCall,
+  __pendingRecallTest,
   prefetchMemoriesForFiles,
   formatFileTouchRecallBlocks,
   pendingPrefetchCountForTesting,
@@ -2432,6 +2433,18 @@ describe("a subagent launch gets only the launching session's own task", () => {
       resetModuleState()
     }
   }
+
+  it('a prompt quoting the current block under an older header gets the current header', async () => {
+    const stale =
+      `${HEADER} (AUTO-INJECTED BY NEUROSTRATA PLUGIN)\n` +
+      '- Namespace: `ns` | Active Task ID: `task-old`\n' +
+      '### Block of task-mine\n\ndo the work'
+    const { prompt } = await launch(listing([row('task-mine', 'mine')]), {
+      event: { session_id: 'mine', tool_input: { prompt: stale } }
+    })
+    const head = prompt.slice(0, prompt.indexOf('task-old'))
+    assert.ok(head.includes('Active Task ID: `task-mine`'), prompt)
+  })
 
   for (const viaOpenCode of [false, true]) {
     const via = viaOpenCode ? 'execute.before' : 'PreToolUse'
@@ -5918,6 +5931,49 @@ describe('execute.before / execute.after recall delivery', () => {
         { output: 'child result' }
       )
       assert.ok(String(child?.output).startsWith(block), child?.output)
+      // The camel-case spelling is the same caller.
+      __pendingRecallTest.enqueue('child-camel', {
+        sessionId: 's1',
+        agentId: 'a-1'
+      })
+      const camelParent = await afterHandler(
+        { tool: 'read', sessionId: 's1' },
+        { output: 'parent' }
+      )
+      assert.ok(!String(camelParent?.output).includes('child-camel'))
+      const camelChild = await afterHandler(
+        { tool: 'read', sessionId: 's1', agentId: 'a-1' },
+        { output: 'child' }
+      )
+      assert.ok(String(camelChild?.output).startsWith('child-camel'))
+      // Overlapping reads of one caller come back in order; none reach the
+      // parent.
+      __pendingRecallTest.enqueue('read-a', {
+        sessionID: 's1',
+        agent_id: 'a-1'
+      })
+      __pendingRecallTest.enqueue('read-b', {
+        sessionID: 's1',
+        agent_id: 'a-1'
+      })
+      const childEvent = { tool: 'read', sessionID: 's1', agent_id: 'a-1' }
+      const first = await afterHandler(childEvent, { output: 'x' })
+      const parentNext = await afterHandler(
+        { tool: 'read', sessionID: 's1' },
+        { output: 'parent' }
+      )
+      const second = await afterHandler({ ...childEvent }, { output: 'y' })
+      assert.ok(String(first?.output).startsWith('read-a'), first?.output)
+      assert.ok(!String(parentNext?.output).includes('read-'))
+      assert.ok(String(second?.output).startsWith('read-b'), second?.output)
+      // A call id reused by another session is that session's own.
+      __pendingRecallTest.enqueue('s2-call', { sessionID: 's2', callID: '1' })
+      __pendingRecallTest.enqueue('s3-call', { sessionID: 's3', callID: '1' })
+      const s2 = await afterHandler(
+        { tool: 'read', sessionID: 's2', callID: '1' },
+        { output: 'z' }
+      )
+      assert.ok(String(s2?.output).startsWith('s2-call'), s2?.output)
     } finally {
       server.close()
       resetModuleState()
@@ -16152,8 +16208,10 @@ describe('working-set GC hook, recall, and fail-soft integration', () => {
       wsParent(root, wsState(scope))
       const after = await registerAfter(root)
       const textOnly = `[NeuroStrata Governing Memories for src/a.ts]\n${'restricted-body-'.repeat(300)}`
-      pendingRecallBlocks.push(textOnly)
-      pendingRecallByCall.set('call:call-text-recall', textOnly)
+      __pendingRecallTest.enqueue(textOnly, {
+        callID: 'call-text-recall',
+        sessionID: scope.sessionId
+      })
       const textEvent = {
         name: 'read',
         callID: 'call-text-recall',
@@ -16177,8 +16235,10 @@ describe('working-set GC hook, recall, and fail-soft integration', () => {
       ])
       const structured =
         '[NeuroStrata Governing Memories for src/b.ts]\n[NeuroStrata rule mem-rule-1 (valid_from 2026-01-01T00:00:00Z)] short restricted body'
-      pendingRecallBlocks.push(structured)
-      pendingRecallByCall.set('call:call-structured-recall', structured)
+      __pendingRecallTest.enqueue(structured, {
+        callID: 'call-structured-recall',
+        sessionID: scope.sessionId
+      })
       const structuredEvent = {
         name: 'read',
         callID: 'call-structured-recall',

@@ -8596,7 +8596,9 @@ options = {}
         const prompt = target.prompt;
         // A marker alone proves nothing (stale, carried over, or spoofed): a
         // marked prompt is left alone only when it has the current block.
-        if (launch.injection && prompt.includes(launch.injection))
+        if (launch.injection &&
+            prompt.includes(launch.injection) &&
+            headersNameOnly(prompt, namespace, launch.taskId, launch.failed))
             continue;
         const context = await collectSubagentExtraContext(prompt, namespace, launch.injection, deadline);
         const header = buildSubagentContextHeader(namespace, launch.taskId, context, {
@@ -8608,6 +8610,22 @@ options = {}
             target.prompt = header + prompt;
     }
     return { ok: true };
+}
+/** Whether every NeuroStrata header in `prompt` names this launch's task: a
+ *  prompt that quotes the current block under a header naming another task
+ *  still gets the current header. */
+function headersNameOnly(prompt, namespace, taskId, taskLookupFailed) {
+    if (!prompt.includes(SUBAGENT_CONTEXT_MARKER))
+        return true;
+    const idLine = buildSubagentContextHeader(namespace, taskId, undefined, {
+        taskLookupFailed
+    })
+        .split('\n')
+        .find((line) => line.startsWith('- Namespace: '));
+    const lines = prompt
+        .split('\n')
+        .filter((line) => line.startsWith('- Namespace: '));
+    return lines.every((line) => line === idLine);
 }
 /** Prompt objects the guard already gave a header in this process. */
 const handledTargets = new WeakSet();
@@ -9208,8 +9226,25 @@ export async function sessionCompactionHandler(event, config) {
 // Bug 5: execute.before / execute.after recall delivery
 // ──────────────────────────────────────────────────────────────────────
 export const pendingRecallBlocks = [];
+/** Each caller's pending blocks, oldest first, by caller key or by call key
+ *  (a call id scoped to its caller). */
 export const pendingRecallByCall = new Map();
+/** The caller an event speaks for: its session, and its agent when it names
+ *  one. A subagent's block is its own, never its parent's or a sibling's. */
+function extractRecallSessionKey(primary, secondary) {
+    for (const src of [primary, secondary]) {
+        if (!src)
+            continue;
+        const sid = hostSessionOf(src);
+        const agent = asString(src.agent_id) ?? asString(src.agentId);
+        if (sid)
+            return agent ? `session:${sid}:agent:${agent}` : `session:${sid}`;
+    }
+    return undefined;
+}
+/** The event's call id, scoped to its caller: two sessions may reuse an id. */
 function extractRecallCallKey(primary, secondary) {
+    const caller = extractRecallSessionKey(primary, secondary) ?? '';
     for (const src of [primary, secondary]) {
         if (!src)
             continue;
@@ -9219,19 +9254,7 @@ function extractRecallCallKey(primary, secondary) {
             asString(src.tool_call_id) ??
             asString(src.id);
         if (id)
-            return `call:${id}`;
-    }
-    return undefined;
-}
-function extractRecallSessionKey(primary, secondary) {
-    for (const src of [primary, secondary]) {
-        if (!src)
-            continue;
-        const sid = asString(src.sessionID) ?? asString(src.session_id);
-        // A subagent's block is its own, never its parent's or a sibling's.
-        const agent = asString(src.agent_id) ?? asString(src.agentId);
-        if (sid)
-            return agent ? `session:${sid}:agent:${agent}` : `session:${sid}`;
+            return `call:${caller}\u0000${id}`;
     }
     return undefined;
 }
@@ -9243,8 +9266,25 @@ function enqueuePendingRecall(block, outerInput, innerArgs) {
     const key = extractRecallCallKey(outerInput, innerArgs) ??
         extractRecallSessionKey(outerInput, innerArgs);
     if (key) {
-        pendingRecallByCall.set(key, block);
+        const queue = pendingRecallByCall.get(key);
+        if (queue)
+            queue.push(block);
+        else
+            pendingRecallByCall.set(key, [block]);
     }
+}
+/** Takes the oldest block queued under `key`. */
+function takePendingRecall(key) {
+    const queue = pendingRecallByCall.get(key);
+    const block = queue?.shift();
+    if (queue && queue.length === 0)
+        pendingRecallByCall.delete(key);
+    if (block !== undefined) {
+        const idx = pendingRecallBlocks.indexOf(block);
+        if (idx !== -1)
+            pendingRecallBlocks.splice(idx, 1);
+    }
+    return block;
 }
 function consumePendingRecall(meta, target) {
     if (pendingRecallBlocks.length === 0) {
@@ -9258,43 +9298,27 @@ function consumePendingRecall(meta, target) {
     if (afterTool && !isFileTouchTool(afterTool)) {
         return undefined;
     }
-    const removeFromArray = (val) => {
-        const idx = pendingRecallBlocks.indexOf(val);
-        if (idx !== -1)
-            pendingRecallBlocks.splice(idx, 1);
-    };
     const callKey = extractRecallCallKey(meta, target);
-    if (callKey) {
-        const matched = pendingRecallByCall.get(callKey);
-        if (matched !== undefined) {
-            pendingRecallByCall.delete(callKey);
-            removeFromArray(matched);
-        }
-        return matched;
-    }
+    if (callKey)
+        return takePendingRecall(callKey);
+    // A caller takes only its own blocks, oldest first.
     const sessionKey = extractRecallSessionKey(meta, target);
-    if (sessionKey) {
-        const matched = pendingRecallByCall.get(sessionKey);
-        if (matched !== undefined) {
-            pendingRecallByCall.delete(sessionKey);
-            removeFromArray(matched);
-            return matched;
-        }
-        if (pendingRecallByCall.size > 0) {
-            return undefined;
-        }
+    if (sessionKey)
+        return takePendingRecall(sessionKey);
+    // An after event that names no caller: the oldest block, whoever queued it,
+    // as a host that names the caller on the before event only expects.
+    const shifted = pendingRecallBlocks[0];
+    if (shifted === undefined)
+        return undefined;
+    for (const [key, queue] of pendingRecallByCall) {
+        if (queue[0] === shifted)
+            return takePendingRecall(key);
     }
-    const shifted = pendingRecallBlocks.shift();
-    if (shifted !== undefined) {
-        for (const [k, v] of pendingRecallByCall.entries()) {
-            if (v === shifted) {
-                pendingRecallByCall.delete(k);
-                break;
-            }
-        }
-    }
+    pendingRecallBlocks.shift();
     return shifted;
 }
+/** Test handle: queue a block as a before event would. */
+export const __pendingRecallTest = { enqueue: enqueuePendingRecall };
 /** Strip a git header's quoting and tab-separated timestamp. */
 function cleanPatchPath(value) {
     const tab = value.indexOf('\t');
