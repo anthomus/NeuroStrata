@@ -5636,6 +5636,10 @@ mod tests {
         let now = chrono::Utc::now().timestamp();
         let reply = send(&f, "local-user", event("compact", "ses-a", &f.root()), now).await;
         assert_eq!(reply["skipped"], Value::Null, "{reply}");
+        assert_eq!(reply["ok"], json!(true), "{reply}");
+        assert!(notes(&task_of(&f.store, &id).await)
+            .iter()
+            .any(|n| n.starts_with("handoff (compact")));
     }
 
     /// The proof names no task, so the folder the claim came from shows
