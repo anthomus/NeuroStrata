@@ -6042,6 +6042,11 @@ describe('execute.before / execute.after recall delivery', () => {
         { output: 's' }
       )
       assert.ok(!String(agentB?.output).includes('agent-a'), agentB?.output)
+      const agentA = await afterHandler(
+        { tool: 'read', agent_id: 'A' },
+        { output: 's' }
+      )
+      assert.ok(String(agentA?.output).startsWith('agent-a'), agentA?.output)
       // tool_use_id pairs each read with its own block in either order.
       __pendingRecallTest.enqueue('use-1', {
         sessionID: 's8',
@@ -6056,6 +6061,48 @@ describe('execute.before / execute.after recall delivery', () => {
         { output: 'r' }
       )
       assert.ok(String(use2?.output).startsWith('use-2'), use2?.output)
+      const use1 = await afterHandler(
+        { tool: 'read', sessionID: 's8', tool_use_id: 'u1' },
+        { output: 'r' }
+      )
+      assert.ok(String(use1?.output).startsWith('use-1'), use1?.output)
+      // The keyed 'same' still reaches its own caller.
+      const s9 = await afterHandler(
+        { tool: 'read', sessionID: 's9' },
+        { output: 'q' }
+      )
+      assert.ok(String(s9?.output).startsWith('same'), s9?.output)
+      // Session and agent from separate objects: each session its own.
+      __pendingRecallTest.enqueue(
+        'split-a',
+        { agent_id: 'w' },
+        { session_id: 'A' }
+      )
+      __pendingRecallTest.enqueue(
+        'split-b',
+        { agent_id: 'w' },
+        { session_id: 'B' }
+      )
+      const splitB = await afterHandler(
+        { tool: 'read', agent_id: 'w', session_id: 'B' },
+        { output: 'p' }
+      )
+      assert.ok(String(splitB?.output).startsWith('split-b'), splitB?.output)
+      const splitA = await afterHandler(
+        { tool: 'read', agent_id: 'w', session_id: 'A' },
+        { output: 'p' }
+      )
+      assert.ok(String(splitA?.output).startsWith('split-a'), splitA?.output)
+      // Duplicate text keeps the exported list in pending order.
+      pendingRecallBlocks.length = 0
+      __pendingRecallTest.enqueue('X', { sessionID: 'd1' })
+      __pendingRecallTest.enqueue('Y', { sessionID: 'd2' })
+      __pendingRecallTest.enqueue('X', { sessionID: 'd3' })
+      await afterHandler({ tool: 'read', sessionID: 'd3' }, { output: 'o' })
+      assert.deepEqual(pendingRecallBlocks, ['X', 'Y'])
+      await afterHandler({ tool: 'read', sessionID: 'd1' }, { output: 'o' })
+      await afterHandler({ tool: 'read', sessionID: 'd2' }, { output: 'o' })
+      assert.equal(pendingRecallBlocks.length, 0)
     } finally {
       server.close()
       resetModuleState()
