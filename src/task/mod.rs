@@ -814,51 +814,75 @@ pub fn latest_task_note(payload: &MemoryPayload) -> Option<String> {
         })
 }
 
-/// Pack Golden Rules into a byte budget: whole rules while they fit, then the
-/// rest by first sentence. `render` shapes one line for the caller's surface
-/// (snapshot text, session file) and its bytes are what the budget charges.
-/// Returns the lines that fit and how many rules did not.
+/// Pack Golden Rules into a byte budget: whole rules only. A rule that does
+/// not fit whole is omitted entirely (never cut to a sentence). `render` shapes
+/// one line for the caller's surface and its bytes are what the budget charges.
+/// Returns the lines that fit and the ids of rules that did not fit.
 pub fn pack_golden_rules(
     golden_rules: &[SearchResult],
     max_bytes: usize,
     render: impl Fn(&SearchResult, &str) -> String,
-) -> (Vec<String>, usize) {
+) -> (Vec<String>, Vec<String>) {
     let mut lines: Vec<String> = Vec::new();
     let mut used = 0usize;
-    let mut dropped = 0usize;
-    for (idx, rule) in golden_rules.iter().enumerate() {
+    let mut dropped_ids: Vec<String> = Vec::new();
+    for rule in golden_rules {
         let content = rule.payload.content.replace('\n', " ");
         let room = max_bytes.saturating_sub(used);
         // Charge the joining newline up front: every consumer renders one
         // line per entry, so a line that exactly fills the raw room would
         // still overrun the budget by its separator.
-        // J-8: once no room remains for even a minimal line, stop scanning.
         if room <= 1 {
-            dropped += golden_rules.len().saturating_sub(idx);
-            break;
+            dropped_ids.push(rule.id.clone());
+            continue;
         }
-        let fits = |line: &str| line.len() < room;
         let whole = render(rule, &content);
-        let line = if fits(&whole) {
-            Some(whole)
+        if whole.len() < room {
+            used += whole.len() + 1; // the newline joining it to the block
+            lines.push(whole);
         } else {
-            let shortened = render(rule, &first_sentence(&content));
-            fits(&shortened).then_some(shortened)
-        };
-        match line {
-            Some(line) => {
-                used += line.len() + 1; // the newline joining it to the block
-                lines.push(line);
-            }
-            None => dropped += 1,
+            dropped_ids.push(rule.id.clone());
         }
     }
-    (lines, dropped)
+    (lines, dropped_ids)
 }
 
-fn golden_rules_dropped_notice(dropped: usize) -> String {
-    // J-21: one canonical notice text across snapshot and session-start surfaces.
-    format!("(+{dropped} more Golden Rules: call neurostrata_get_snapshot)")
+fn golden_rules_dropped_notice(dropped_ids: &[String]) -> String {
+    let dropped = dropped_ids.len();
+    if dropped == 0 {
+        return String::new();
+    }
+    let ids = dropped_ids.join(", ");
+    let notice =
+        format!("(+{dropped} more Golden Rules: ids {ids}; call neurostrata_get_snapshot)");
+    if notice.len() <= 320 {
+        return notice;
+    }
+    // Keep the count and the recovery pointer inside budget when ids are long.
+    let mut kept: Vec<String> = Vec::new();
+    for id in dropped_ids {
+        let candidate = format!(
+            "(+{dropped} more Golden Rules: ids {}; call neurostrata_get_snapshot)",
+            kept.iter()
+                .cloned()
+                .chain(std::iter::once(id.clone()))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        if candidate.len() > 260 {
+            break;
+        }
+        kept.push(id.clone());
+    }
+    if kept.is_empty() {
+        format!("(+{dropped} more Golden Rules: call neurostrata_get_snapshot)")
+    } else {
+        let suffix = if kept.len() < dropped { ", ..." } else { "" };
+        format!(
+            "(+{dropped} more Golden Rules: ids {}{suffix}; call neurostrata_get_snapshot)",
+            kept.join(", ")
+        )
+    }
 }
 
 /// The named session-start sections within one byte budget: `handoff_note`
@@ -874,38 +898,55 @@ pub fn session_start_sections(
         .filter(|note| !note.is_empty());
     let used = handoff.as_ref().map(|note| note.len() + 1).unwrap_or(0);
     let budget = SESSION_START_SECTION_MAX_BYTES.saturating_sub(used);
-    // J-13: reserve room for a possible dropped notice so it is never silently lost.
+    // Reserve room for a dropped notice so it is never silently lost. The
+    // notice always includes count + get_snapshot pointer; IDs are included
+    // when they fit (golden_rules_dropped_notice enforces its own cap).
     let reserve = if golden_rules.is_empty() {
         0
     } else {
-        golden_rules_dropped_notice(golden_rules.len()).len() + 1
+        golden_rules_dropped_notice(
+            &golden_rules
+                .iter()
+                .map(|r| r.id.clone())
+                .collect::<Vec<_>>(),
+        )
+        .len()
+            + 1
     };
-    let (mut golden, mut dropped) = pack_golden_rules(
-        golden_rules,
-        budget.saturating_sub(reserve),
-        |r, snippet| format!("[{}] {}: {}", r.payload.memory_type, r.id, snippet),
-    );
-    if dropped > 0 {
-        // The notice is part of the same budget: make room by shedding the
-        // last packed lines, counting them as dropped rather than pretending
-        // they were delivered.
-        let mut used = used + golden.iter().map(|line| line.len() + 1).sum::<usize>();
-        loop {
-            let notice = golden_rules_dropped_notice(dropped);
-            if used + notice.len() < SESSION_START_SECTION_MAX_BYTES {
-                golden.push(notice);
-                break;
-            }
-            match golden.pop() {
-                Some(line) => {
-                    used -= line.len() + 1;
-                    dropped += 1;
-                }
-                None => break,
-            }
+    let mut budget_for_rules = budget.saturating_sub(reserve);
+    loop {
+        let (golden, dropped_ids) =
+            pack_golden_rules(golden_rules, budget_for_rules, |r, snippet| {
+                format!("[{}] {}: {}", r.payload.memory_type, r.id, snippet)
+            });
+        if dropped_ids.is_empty() {
+            return (handoff, golden);
         }
+        let notice = golden_rules_dropped_notice(&dropped_ids);
+        let used_bytes =
+            used + golden.iter().map(|line| line.len() + 1).sum::<usize>() + notice.len() + 1;
+        if used_bytes <= SESSION_START_SECTION_MAX_BYTES {
+            let mut out = golden;
+            out.push(notice);
+            return (handoff, out);
+        }
+        if golden.is_empty() || budget_for_rules == 0 {
+            // Keep a budget-fit notice only.
+            let mut out = golden;
+            let n = truncate_bytes(
+                &notice,
+                SESSION_START_SECTION_MAX_BYTES
+                    .saturating_sub(used + out.iter().map(|l| l.len() + 1).sum::<usize>()),
+            );
+            if !n.is_empty() {
+                out.push(n);
+            }
+            return (handoff, out);
+        }
+        // Shrink budget and repack so we can fit the real notice (IDs may grow
+        // as more rules are dropped).
+        budget_for_rules = budget_for_rules.saturating_sub(64);
     }
-    (handoff, golden)
 }
 
 #[cfg(test)]
@@ -944,21 +985,22 @@ mod session_start_section_tests {
         let rules = [rule("a", "first rule"), rule("b", "second rule")];
         let (lines, dropped) =
             pack_golden_rules(&rules, 4096, |r, snippet| format!("{}: {}", r.id, snippet));
-        assert_eq!(dropped, 0);
+        assert!(dropped.is_empty());
         assert_eq!(lines, vec!["a: first rule", "b: second rule"]);
     }
 
     #[test]
-    fn pack_falls_back_to_the_first_sentence_not_a_mid_sentence_cut() {
+    fn pack_omits_a_rule_whole_when_it_does_not_fit() {
         let long_tail = "Second sentence that would be sliced in the middle. ".repeat(20);
         let rules = [rule("a", &format!("First sentence. {long_tail}"))];
-        // Room for the first sentence only, plus the newline that joins it.
+        // Room for the first sentence only would have been enough before, but
+        // the whole rule must not be cut to a sentence.
         let budget = "a: First sentence.".len() + 1;
         let (lines, dropped) = pack_golden_rules(&rules, budget, |r, snippet| {
             format!("{}: {}", r.id, snippet)
         });
-        assert_eq!(dropped, 0);
-        assert_eq!(lines, vec!["a: First sentence.".to_string()]);
+        assert!(lines.is_empty());
+        assert_eq!(dropped, vec!["a".to_string()]);
     }
 
     #[test]
@@ -974,7 +1016,7 @@ mod session_start_section_tests {
             format!("{}: {}", r.id, snippet)
         });
         assert_eq!(lines, vec![first.to_string()]);
-        assert_eq!(dropped, 1);
+        assert_eq!(dropped, vec!["b".to_string()]);
         let packed: usize = lines.iter().map(|line| line.len() + 1).sum();
         assert!(packed <= budget, "packed {packed} exceeds budget {budget}");
 
@@ -983,7 +1025,7 @@ mod session_start_section_tests {
             format!("{}: {}", r.id, snippet)
         });
         assert_eq!(lines.len(), 2);
-        assert_eq!(dropped, 0);
+        assert!(dropped.is_empty());
         let packed: usize = lines.iter().map(|line| line.len() + 1).sum();
         assert_eq!(packed, budget + 1);
     }
@@ -995,7 +1037,7 @@ mod session_start_section_tests {
         let (lines, dropped) =
             pack_golden_rules(&rules, 4010, |r, snippet| format!("{}: {}", r.id, snippet));
         assert_eq!(lines.len(), 1);
-        assert_eq!(dropped, 1);
+        assert_eq!(dropped, vec!["b".to_string()]);
     }
 
     #[test]
@@ -1027,13 +1069,13 @@ mod session_start_section_tests {
                 .is_some_and(|last| last.contains("more Golden Rules")),
             "dropped rules are named, not silently lost: {golden:?}"
         );
-        // J-13/J-21: the notice names exactly the rules that were not
-        // delivered; the count comes from the delivered lines, never from the
-        // notice's own text.
+        // The notice names exactly the rules that were not delivered and
+        // points to get_snapshot; the count comes from delivered lines.
         let last = golden.last().expect("a last line");
         let delivered = golden.iter().filter(|line| line.starts_with('[')).count();
-        let dropped = rules.len() - delivered;
-        assert_eq!(last, &golden_rules_dropped_notice(dropped));
+        let dropped_ids: Vec<String> = rules.iter().skip(delivered).map(|r| r.id.clone()).collect();
+        assert_eq!(last, &golden_rules_dropped_notice(&dropped_ids));
+        assert!(last.contains("call neurostrata_get_snapshot"));
     }
 
     /// F4/F0225: the delivered and dropped counts are asserted from a
@@ -1054,18 +1096,23 @@ mod session_start_section_tests {
             .collect();
         let (handoff, golden) = session_start_sections(Some(&note), &rules);
         assert_eq!(handoff.unwrap().len(), SESSION_START_HANDOFF_MAX_BYTES);
-        assert_eq!(golden.len(), 7, "{golden:?}");
+        // Whole rules only (no sentence-shortening fallback), then one notice.
+        assert!(golden.len() >= 2, "{golden:?}");
         let whole = |i: usize| format!("[rule] r{i}: {}", "word ".repeat(200));
-        let shortened = |i: usize| format!("[rule] r{i}: {}...", "word ".repeat(40));
-        assert_eq!(golden[0], whole(0));
-        assert_eq!(golden[1], whole(1));
-        for (slot, i) in (2..6).enumerate() {
-            assert_eq!(golden[2 + slot], shortened(i), "rule {i}");
+        for (i, line) in golden.iter().enumerate() {
+            if line.starts_with("(+") {
+                assert!(line.contains("more Golden Rules"), "{line}");
+                assert!(line.contains("call neurostrata_get_snapshot"), "{line}");
+                // last line is the notice
+                assert_eq!(i, golden.len() - 1, "{golden:?}");
+            } else {
+                assert_eq!(*line, whole(i), "rule {i} must be whole: {golden:?}");
+            }
         }
-        assert_eq!(
-            golden[6],
-            "(+34 more Golden Rules: call neurostrata_get_snapshot)"
-        );
+        let delivered = golden.iter().filter(|l| !l.starts_with("(+")).count();
+        let notice = golden.last().unwrap();
+        assert!(notice.contains(&format!("(+{} more Golden Rules:", rules.len() - delivered)));
+        assert!(notice.contains("ids "), "{notice}");
     }
 
     #[test]
@@ -1090,18 +1137,27 @@ mod session_start_section_tests {
             section.len(),
             SESSION_START_SECTION_MAX_BYTES
         );
-        // J-13/J-21: the canonical notice names exactly the rules left out;
-        // the count comes from the rendered rule lines, never from the notice.
+        // The canonical notice names exactly the rules left out and points to
+        // get_snapshot; the count comes from rendered rule lines.
         let last = section.rsplit('\n').next().expect("a last line");
-        let delivered = section
+        let delivered_ids: Vec<String> = section
             .lines()
-            .filter(|line| line.starts_with("  - ["))
-            .count();
-        let dropped = rules.len() - delivered;
+            .filter_map(|line| {
+                let m = line.strip_prefix("  - [rule] `")?;
+                Some(m.split('`').next()?.to_string())
+            })
+            .collect();
+        let dropped_ids: Vec<String> = rules
+            .iter()
+            .map(|r| r.id.clone())
+            .filter(|id| !delivered_ids.iter().any(|d| d == id))
+            .collect();
         assert_eq!(
             last,
-            format!("  - {}", golden_rules_dropped_notice(dropped))
+            format!("  - {}", golden_rules_dropped_notice(&dropped_ids))
         );
+        assert!(last.contains("call neurostrata_get_snapshot"));
+        assert!(last.contains("ids "));
     }
 
     #[test]
@@ -2178,7 +2234,18 @@ fn is_active_golden_payload(payload: &MemoryPayload) -> bool {
 /// memory, or rule-prefixed (`RULE:` / `RULE (` / `Project Rule:`) memory
 /// qualifies. In a project namespace, any active `pinned: true` memory
 /// qualifies.
+#[cfg(test)]
 pub async fn collect_golden_rules(
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+    local_memories: Option<&[SearchResult]>,
+) -> Vec<SearchResult> {
+    collect_golden_rules_for_principal(store, namespace, local_memories, "admin").await
+}
+
+/// Public-only Golden Rules: unrestricted or wildcard ACL only. Restricted
+/// rules are excluded regardless of caller identity.
+pub async fn collect_golden_rules_public(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
     local_memories: Option<&[SearchResult]>,
@@ -2190,10 +2257,57 @@ pub async fn collect_golden_rules(
     let proj_rows: Vec<SearchResult> = match local_memories {
         _ if namespace == "global" => Vec::new(),
         Some(slice) => slice.to_vec(),
+        None => store.list_pinned(namespace).await.unwrap_or_default(),
+    };
+    golden_rules_among_public(global_rows, proj_rows)
+}
+
+/// Fallible public-only Golden Rules read. `local_memories` lets a caller
+/// reuse a namespace listing it already holds; a failed `global` read is
+/// returned rather than mistaken for an empty rule set.
+pub(crate) async fn try_collect_golden_rules_public_with_local(
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+    local_memories: Option<&[SearchResult]>,
+) -> anyhow::Result<Vec<SearchResult>> {
+    let global_rows: Vec<SearchResult> = match local_memories {
+        Some(slice) if namespace == "global" => slice.to_vec(),
+        _ => store.list("global", None, None).await?,
+    };
+    let proj_rows: Vec<SearchResult> = match local_memories {
+        _ if namespace == "global" => Vec::new(),
+        Some(slice) => slice.to_vec(),
+        None => store.list_pinned(namespace).await?,
+    };
+    Ok(golden_rules_among_public(global_rows, proj_rows))
+}
+
+pub(crate) async fn try_collect_golden_rules_public(
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+) -> anyhow::Result<Vec<SearchResult>> {
+    try_collect_golden_rules_public_with_local(store, namespace, None).await
+}
+
+/// Like [`collect_golden_rules`] but filters rules by read visibility for
+/// `principal` (rebac `visible_to`). Use this for caller-facing delivery.
+pub async fn collect_golden_rules_for_principal(
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+    local_memories: Option<&[SearchResult]>,
+    principal: &str,
+) -> Vec<SearchResult> {
+    let global_rows: Vec<SearchResult> = match local_memories {
+        Some(slice) if namespace == "global" => slice.to_vec(),
+        _ => store.list("global", None, None).await.unwrap_or_default(),
+    };
+    let proj_rows: Vec<SearchResult> = match local_memories {
+        _ if namespace == "global" => Vec::new(),
+        Some(slice) => slice.to_vec(),
         // Only pinned rows qualify here, so ask the store for those.
         None => store.list_pinned(namespace).await.unwrap_or_default(),
     };
-    golden_rules_among(global_rows, proj_rows)
+    golden_rules_among(global_rows, proj_rows, principal)
 }
 
 /// Numeric-aware id tie-break (e.g. `rule-2` < `rule-10`).
@@ -2246,32 +2360,21 @@ fn natural_cmp_id(a: &str, b: &str) -> std::cmp::Ordering {
     ab.len().cmp(&bb.len()).then_with(|| a.cmp(b))
 }
 
-/// [`collect_golden_rules`] for a caller that must not take a failed read for
-/// "no rules": the first failed read's error.
-async fn try_collect_golden_rules(
-    store: &Arc<dyn VectorStore>,
-    namespace: &str,
-) -> anyhow::Result<Vec<SearchResult>> {
-    let global_rows = store.list("global", None, None).await?;
-    let proj_rows = if namespace == "global" {
-        Vec::new()
-    } else {
-        store.list_pinned(namespace).await?
-    };
-    Ok(golden_rules_among(global_rows, proj_rows))
-}
-
 /// The Golden Rules among the global rows and a project namespace's rows,
 /// pinned first, each id and each text once.
 fn golden_rules_among(
     global_rows: Vec<SearchResult>,
     proj_rows: Vec<SearchResult>,
+    principal: &str,
 ) -> Vec<SearchResult> {
     let mut out: Vec<SearchResult> = Vec::new();
     let mut seen_ids: HashSet<String> = HashSet::new();
 
     for r in global_rows {
         if !is_active_golden_candidate(&r) {
+            continue;
+        }
+        if !crate::rebac::can_read_memory(principal, &r.payload.user_id, &r.payload.metadata) {
             continue;
         }
         let qualifies = is_pinned_memory(&r.payload.metadata)
@@ -2285,6 +2388,9 @@ fn golden_rules_among(
 
     for r in proj_rows {
         if !is_active_golden_candidate(&r) {
+            continue;
+        }
+        if !crate::rebac::can_read_memory(principal, &r.payload.user_id, &r.payload.metadata) {
             continue;
         }
         if is_pinned_memory(&r.payload.metadata) && seen_ids.insert(r.id.clone()) {
@@ -2310,38 +2416,92 @@ fn golden_rules_among(
     out
 }
 
+/// Public-only Golden Rules: unrestricted or wildcard ACL only.
+fn golden_rules_among_public(
+    global_rows: Vec<SearchResult>,
+    proj_rows: Vec<SearchResult>,
+) -> Vec<SearchResult> {
+    let mut out: Vec<SearchResult> = Vec::new();
+    let mut seen_ids: HashSet<String> = HashSet::new();
+
+    for r in global_rows {
+        if !is_active_golden_candidate(&r) || crate::rebac::is_restricted(&r.payload.metadata) {
+            continue;
+        }
+        let qualifies = is_pinned_memory(&r.payload.metadata)
+            || r.payload.memory_type == "rule"
+            || r.payload.memory_type == "guard_rule"
+            || is_rule_prefixed_content(&r.payload.content);
+        if qualifies && seen_ids.insert(r.id.clone()) {
+            out.push(r);
+        }
+    }
+
+    for r in proj_rows {
+        if !is_active_golden_candidate(&r) || crate::rebac::is_restricted(&r.payload.metadata) {
+            continue;
+        }
+        if is_pinned_memory(&r.payload.metadata) && seen_ids.insert(r.id.clone()) {
+            out.push(r);
+        }
+    }
+
+    out.sort_by(|a, b| {
+        let a_pin = is_pinned_memory(&a.payload.metadata);
+        let b_pin = is_pinned_memory(&b.payload.metadata);
+        let a_not_guard = a.payload.memory_type != "guard_rule";
+        let b_not_guard = b.payload.memory_type != "guard_rule";
+        b_pin
+            .cmp(&a_pin)
+            .then_with(|| b_not_guard.cmp(&a_not_guard))
+            .then_with(|| natural_cmp_id(&a.id, &b.id))
+    });
+    let mut seen_content: HashSet<String> = HashSet::new();
+    out.retain(|r| seen_content.insert(r.payload.content.trim().to_string()));
+    out
+}
+
 /// Render the Golden Rules block for `neurostrata_get_snapshot`. Whole rules
-/// fit first; the rest are named by their first sentence, and the count of
-/// rules the budget left out is never silently lost.
+/// only fit; omitted rules are listed by id with a pointer to
+/// `neurostrata_get_snapshot`, and the notice is never silently lost.
 pub fn format_golden_rules_section(golden_rules: &[SearchResult]) -> String {
     if golden_rules.is_empty() {
         return String::new();
     }
     let header = "### Golden Rules (Global & Pinned — ALWAYS ENFORCED):";
-    // J-3: the header and a possible dropped notice share the rule budget.
-    // Reserve the notice for the worst case (every rule dropped) so it can
-    // never be appended past the limit or silently lost (J-13, J-21). The
-    // reserve is the exact rendered notice, prefix included, not a magic pad.
     let notice_prefix = "\n  - ";
-    let notice_reserve =
-        notice_prefix.len() + golden_rules_dropped_notice(golden_rules.len()).len();
-    let budget = SESSION_START_SECTION_MAX_BYTES
+    let worst_notice = golden_rules_dropped_notice(
+        &golden_rules
+            .iter()
+            .map(|r| r.id.clone())
+            .collect::<Vec<_>>(),
+    );
+    let notice_reserve = notice_prefix.len() + worst_notice.len();
+    let mut budget = SESSION_START_SECTION_MAX_BYTES
         .saturating_sub(header.len())
         .saturating_sub(notice_reserve);
-    let (lines, dropped) = pack_golden_rules(golden_rules, budget, |r, snippet| {
-        format!(
-            "  - [{}] `{}`: {}",
-            r.payload.memory_type,
-            r.id,
-            snippet.replace('\n', " ")
-        )
-    });
-    let notice = if dropped > 0 {
-        format!("{notice_prefix}{}", golden_rules_dropped_notice(dropped))
-    } else {
-        String::new()
-    };
-    assemble_golden_rules_section(header, &lines, &notice)
+    loop {
+        let (lines, dropped_ids) = pack_golden_rules(golden_rules, budget, |r, snippet| {
+            format!(
+                "  - [{}] `{}`: {}",
+                r.payload.memory_type,
+                r.id,
+                snippet.replace('\n', " ")
+            )
+        });
+        if dropped_ids.is_empty() {
+            return assemble_golden_rules_section(header, &lines, "");
+        }
+        let notice = format!(
+            "{notice_prefix}{}",
+            golden_rules_dropped_notice(&dropped_ids)
+        );
+        let section = assemble_golden_rules_section(header, &lines, &notice);
+        if section.len() <= SESSION_START_SECTION_MAX_BYTES || budget == 0 {
+            return section;
+        }
+        budget = budget.saturating_sub(64);
+    }
 }
 
 /// Join the header, packed rule lines and notice under the hard budget.
@@ -3206,7 +3366,8 @@ fn restored_task_context(mut restored: Value, full_rows: bool) -> Value {
 /// a hybrid search and lists the namespace, which took seconds on a large
 /// store, longer than session start waits. An entry whose row is not found is
 /// kept (it may live in a namespace this read does not ask), and if the rows
-/// cannot be read the cached block is kept whole.
+/// cannot be read the cached block keeps its non-golden entries only (golden
+/// entries are dropped because visibility and retirement cannot be verified).
 pub(crate) async fn task_payload_without_retired_entries(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
@@ -3236,15 +3397,40 @@ pub(crate) async fn task_payload_without_retired_entries(
     } else {
         vec![namespace, "global"]
     };
-    let Ok(rows) = store.get_many(&namespaces, &ids).await else {
-        return payload.clone();
+    let rows = match store.get_many(&namespaces, &ids).await {
+        Ok(rows) => rows,
+        Err(_) => {
+            // Fail safe: cannot verify visibility/retirement, so drop golden
+            // rule entries (a known restricted rule must never survive) and keep
+            // only entries that are not golden.
+            let kept: Vec<&TaskBlockPart> = parts.iter().filter(|p| !p.is_golden).collect();
+            if kept.len() == parts.len() {
+                return payload.clone();
+            }
+            let mut lines: Vec<&str> = Vec::new();
+            for (i, part) in kept.iter().enumerate() {
+                let entries_left = kept
+                    .get(i + 1)
+                    .is_some_and(|next| next.section == part.section && next.is_entry);
+                if part.is_header && part.section != TaskBlockSection::Other && !entries_left {
+                    continue;
+                }
+                lines.extend(part.lines.iter().copied());
+            }
+            let mut current = payload.clone();
+            task_obj_mut(&mut current).insert(
+                "subagent_prompt_injection".to_string(),
+                json!(lines.join("\n")),
+            );
+            return current;
+        }
     };
     let now = chrono::Utc::now().timestamp();
     let is_live = |row: &MemoryPayload| is_live_memory(row, now);
     // An id is dropped only when no row found for it passes; the same id can
     // exist once in the task's namespace and once in `global`. Golden entries
-    // are held to the test that picked them (`collect_golden_rules`), the
-    // others to the retirement checks search applies.
+    // are held to the test that picked them and must be public for shared
+    // session files. Other entries use the retirement checks search applies.
     fn retired_by(
         rows: &[(String, MemoryPayload)],
         passes: impl Fn(&MemoryPayload) -> bool,
@@ -3260,7 +3446,9 @@ pub(crate) async fn task_payload_without_retired_entries(
             .collect()
     }
     let retired = retired_by(&rows, is_live);
-    let retired_golden = retired_by(&rows, is_active_golden_payload);
+    let retired_golden = retired_by(&rows, |row| {
+        is_active_golden_payload(row) && !crate::rebac::is_restricted(&row.metadata)
+    });
     let kept: Vec<&TaskBlockPart> = parts
         .iter()
         .filter(|p| {
@@ -3519,7 +3707,19 @@ fn session_attestation_key_from_disk(created: &str, on_disk: Option<String>) -> 
 /// The key a VERIFY uses. Read-only and fail-closed: a missing, empty, or
 /// unreadable `operator.token` yields `None` and never creates a replacement.
 fn session_attestation_key_verify() -> Option<[u8; 32]> {
+    #[cfg(test)]
+    if VERIFY_KEY_UNREADABLE.with(std::cell::Cell::get) {
+        return None;
+    }
     session_attestation_subkey(&crate::daemon::read_operator_token()?)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Makes the verify key unreadable on this thread, as an unreadable
+    /// `operator.token` would.
+    pub(super) static VERIFY_KEY_UNREADABLE: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
 }
 
 /// How long a daemon-minted attestation stays usable. It bounds replay of
@@ -3668,6 +3868,36 @@ pub(super) fn verify_session_attestation_at(
     constant_time_eq(expected.as_bytes(), presented.trim().as_bytes())
 }
 
+/// Whether `presented` is a MAC this daemon minted for the namespace, session
+/// and root, at any age (a far-future stamp still fails). Authentic is not
+/// fresh: only [`verify_session_attestation`] authorizes a report. A refresh
+/// uses this to renew the daemon's own taskless proof past its TTL while the
+/// session holds a claim, as it renews an entry that names a held task.
+/// `None` when the verify key cannot be read: no evidence either way. The key
+/// is read once, so a failed read is never mistaken for a forged MAC.
+pub(super) fn session_attestation_authentic(
+    namespace: &str,
+    session: &str,
+    canonical_root: &str,
+    presented: &str,
+) -> Option<bool> {
+    let key = session_attestation_key_verify()?;
+    let Some((issued_at, _)) = presented.trim().split_once('.') else {
+        return Some(false);
+    };
+    let Ok(issued_at) = issued_at.parse::<i64>() else {
+        return Some(false);
+    };
+    if issued_at > chrono::Utc::now().timestamp().saturating_add(60) {
+        return Some(false);
+    }
+    let expected = session_attestation_tag(&key, namespace, session, canonical_root, issued_at);
+    Some(constant_time_eq(
+        expected.as_bytes(),
+        presented.trim().as_bytes(),
+    ))
+}
+
 pub(super) fn verify_session_attestation(
     namespace: &str,
     session: &str,
@@ -3730,6 +3960,7 @@ fn persist_session_file_classified(
     stale_observed_at: Option<i64>,
     homes: &[std::path::PathBuf],
 ) {
+    let proof = scan.proof.as_ref();
     if let Some(reason) = session_root_denied(project_root, namespace, None, homes) {
         tracing::warn!(
             operation = "persist_active_session",
@@ -3762,7 +3993,40 @@ fn persist_session_file_classified(
             return;
         }
     };
-    let mut active: Map<String, Value> = read_session_object(&session_path).unwrap_or_default();
+    // A proof is extra: it never replaces a session file it cannot read,
+    // which may hold state a person or a plugin can still recover. The one
+    // validated read is the state it writes from; only a missing file starts
+    // empty.
+    let mut active: Map<String, Value> = if proof.is_some() {
+        let parsed = match std::fs::read_to_string(&session_path) {
+            Ok(text) => serde_json::from_str::<Value>(&text)
+                .ok()
+                .and_then(|v| v.as_object().cloned())
+                .filter(|o| {
+                    o.get(SESSION_CLAIMS_KEY)
+                        .is_none_or(|m| m.is_object() || m.is_null())
+                })
+                // Checked again under the lock: another namespace's file may
+                // have landed since the folder check.
+                .filter(|o| {
+                    o.get("namespace")
+                        .is_none_or(|n| n.as_str() == Some(namespace))
+                }),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(Map::new()),
+            Err(_) => None,
+        };
+        let Some(parsed) = parsed else {
+            tracing::warn!(
+                operation = "persist_active_session",
+                path = %session_path.display(),
+                "the session file is unreadable or malformed; leaving it as it is and writing no session proof"
+            );
+            return;
+        };
+        parsed
+    } else {
+        read_session_object(&session_path).unwrap_or_default()
+    };
 
     active.insert("namespace".to_string(), json!(namespace));
     let mut claims = take_session_claims(&mut active);
@@ -3783,7 +4047,17 @@ fn persist_session_file_classified(
         // shelters a genuinely stale one. An entry without a readable stamp
         // cannot be proven older than the scan, so it is sheltered too:
         // dropping it could erase a claim that just landed.
-        if let Some(observed) = stale_observed_at {
+        // An entry that names no task is sheltered only when the daemon
+        // signed it (a proof written during the scan): an unsigned one, with
+        // any stamp, was not written by the daemon and is dropped.
+        let unsigned_taskless = session_entry_task_ids(&entry).is_empty()
+            && entry_signed(
+                namespace,
+                session,
+                &session_attestation_canonical_root(project_root),
+                &entry,
+            ) == Some(false);
+        if let Some(observed) = stale_observed_at.filter(|_| !unsigned_taskless) {
             match session_updated_at(entry.get("updated_at")) {
                 Some(ts) if ts < observed => {}
                 _ => {
@@ -3809,6 +4083,30 @@ fn persist_session_file_classified(
                     .unwrap_or_default()
             });
         task_ids.retain(|id| id != stale_task.as_str());
+        // A proof signed into the entry since the scan is kept as it stands:
+        // its attestation too, like a sheltered entry's.
+        let became = scan.proof_at_scan.get(session).is_some_and(|at_read| {
+            became_proof(
+                namespace,
+                session,
+                &session_attestation_canonical_root(project_root),
+                &entry,
+                at_read.as_deref(),
+            )
+        });
+        if became {
+            sheltered.insert(session.clone());
+        }
+        if task_ids.is_empty() && (became || scan.verified_live.contains(session.as_str())) {
+            // A signed entry of a session that still holds a claim in
+            // another worktree: its task goes, the proof stays.
+            let mut next = entry.as_object().cloned().unwrap_or_default();
+            for key in ["task_id", "task_ids", "status", "task_updated_at"] {
+                next.remove(key);
+            }
+            claims.insert(session.clone(), Value::Object(next));
+            continue;
+        }
         if task_ids.is_empty() {
             claims.remove(session);
             continue;
@@ -3873,6 +4171,17 @@ fn persist_session_file_classified(
                     });
                 task_ids.retain(|id| id != tid);
                 if task_ids.is_empty() {
+                    // A proof the daemon wrote stays without the task: whether
+                    // its session still holds a claim elsewhere is the scan's
+                    // call, and the signing below keeps, renews or strips its
+                    // attestation by it.
+                    if entry.get(SESSION_PROOF_KEY).and_then(Value::as_bool) == Some(true) {
+                        let mut next = entry.as_object().cloned().unwrap_or_default();
+                        for key in ["task_id", "task_ids", "status", "task_updated_at"] {
+                            next.remove(key);
+                        }
+                        claims.insert(session, Value::Object(next));
+                    }
                     continue;
                 }
                 let mut next = entry.as_object().cloned().unwrap_or_default();
@@ -3951,6 +4260,26 @@ fn persist_session_file_classified(
             next.insert("task_ids".to_string(), json!(task_ids));
             claims.insert(holder.to_string(), Value::Object(next));
         }
+    }
+    // The proof entry adds no task: an entry the session already has keeps
+    // its tasks, and a new one names none, so the folder shows only its own
+    // work. Its stamp shelters it from a cleanup that scanned before it.
+    if let Some(session) = proof.map(|p| p.session.as_str()) {
+        let mut entry = claims
+            .get(session)
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        // An entry that names tasks keeps its stamp: the cleanup reads a
+        // newer one as a reclaim of those tasks and would skip a finished one.
+        if session_entry_task_ids(&Value::Object(entry.clone())).is_empty() {
+            entry.insert(
+                "updated_at".to_string(),
+                json!(chrono::Utc::now().timestamp_millis()),
+            );
+        }
+        entry.insert(SESSION_PROOF_KEY.to_string(), json!(true));
+        claims.insert(session.to_string(), Value::Object(entry));
     }
     put_session_claims(&mut active, claims);
 
@@ -4051,7 +4380,9 @@ fn persist_session_file_classified(
             active.remove("handoff_note");
         }
     }
-    active.insert("golden_rules".to_string(), json!(golden_strings));
+    if !proof.is_some_and(|p| p.keep_rules) {
+        active.insert("golden_rules".to_string(), json!(golden_strings));
+    }
 
     // Daemon-issued attestation: binds this session file to namespace/session/root
     // so a planted file cannot authorize End/Compact (#746). It carries an
@@ -4101,12 +4432,38 @@ fn persist_session_file_classified(
     }
     if let Some(sessions) = active.get_mut("sessions").and_then(Value::as_object_mut) {
         let session_ids: Vec<String> = sessions.keys().cloned().collect();
+        // Entries that name no task and that the daemon did not sign, as they
+        // stand under the lock: they prove nothing and go.
+        let mut unsigned_taskless: Vec<String> = Vec::new();
         for sid in session_ids {
             let live = scan.verified_live.contains(sid.as_str())
                 || active_holder.as_deref() == Some(sid.as_str());
-            let uncertain =
+            let mut uncertain =
                 sheltered.contains(sid.as_str()) || scan.unverified.contains(sid.as_str());
             if let Some(entry) = sessions.get_mut(&sid).and_then(Value::as_object_mut) {
+                // A taskless entry is signed again only as it stands now, under
+                // the lock, and only when that copy verifies: one replaced
+                // since the scan is not renewed, and one that cannot be checked
+                // now is kept as it is (the proof this write adds is checked
+                // already).
+                let now_signed = if proof.is_none_or(|p| p.session != sid)
+                    && session_entry_task_ids(&Value::Object(entry.clone())).is_empty()
+                {
+                    entry_signed(
+                        namespace,
+                        &sid,
+                        &canonical_root,
+                        &Value::Object(entry.clone()),
+                    )
+                } else {
+                    Some(true)
+                };
+                if now_signed == Some(false) {
+                    unsigned_taskless.push(sid.clone());
+                    continue;
+                }
+                uncertain |= live && now_signed.is_none();
+                let live = live && now_signed == Some(true);
                 if live {
                     if let Some(att) = session_attestation(namespace, &sid, &canonical_root) {
                         entry.insert("attestation".to_string(), json!(att));
@@ -4121,6 +4478,9 @@ fn persist_session_file_classified(
                     entry.remove("attestation");
                 }
             }
+        }
+        for sid in unsigned_taskless {
+            sessions.remove(&sid);
         }
     }
 
@@ -5618,6 +5978,166 @@ pub(crate) async fn refresh_active_session_file(
     claimed: Option<(&str, &MemoryPayload)>,
     candidate: Option<&str>,
 ) {
+    refresh_session_file_with_proof(
+        store,
+        project_root,
+        namespace,
+        golden_rules,
+        claimed,
+        candidate,
+        None,
+    )
+    .await;
+}
+
+/// A claim for another worktree writes its signed session entry only into
+/// that worktree's session file, so a lifecycle report from the folder the
+/// session runs in had no proof of the session and the end/compact identity
+/// gate (#746 D-P2-4) refused it. This refreshes the session file of that
+/// folder (`root`) with an entry for `session` that names no task, signed
+/// with the same attestation as every other entry. The entry gives no
+/// authority by itself: the gate still requires the claim to be held, and a
+/// refresh drops the entry once the session holds no claim.
+///
+/// `task_ids` are claims `session` holds for other worktrees; the first that
+/// is still its claim under the file lock is the one the proof stands for (a
+/// handover may move several, and one may finish meanwhile). A write that
+/// does not land is tried once more, then logged: the claim reply has no
+/// field for it. Returns whether the folder now holds a fresh proof.
+async fn write_session_proof(
+    store: &Arc<dyn VectorStore>,
+    root: &std::path::Path,
+    namespace: &str,
+    task_ids: &[&str],
+    session: &str,
+) -> bool {
+    let registry_root = match registry_project_root(store, namespace).await {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::warn!(namespace = %namespace, path = %root.display(), error = %e, "no session proof written: the registry root is ambiguous or unreadable");
+            return false;
+        }
+    };
+    // The same folder proof a lifecycle report from `root` must pass: no
+    // entry where the report would be refused anyway.
+    if session_root_denied(
+        root,
+        namespace,
+        registry_root.as_deref(),
+        &session_home_dirs(),
+    )
+    .is_some()
+        || !session_root_authorized(root, namespace, registry_root.as_deref(), true)
+    {
+        tracing::warn!(namespace = %namespace, path = %root.display(), "no session proof written: the folder does not belong to this namespace");
+        return false;
+    }
+    // Rules that cannot be read are left as the file has them: the proof
+    // is still written, and this folder's rules are not emptied.
+    let (golden, keep_rules) = match try_collect_golden_rules_public(store, namespace).await {
+        Ok(rules) => (rules, false),
+        Err(e) => {
+            tracing::warn!(namespace = %namespace, error = %e, "could not read the Golden Rules; the session proof keeps the folder's rules");
+            (Vec::new(), true)
+        }
+    };
+    let write = ProofWrite {
+        session: session.to_string(),
+        keep_rules,
+    };
+    for _attempt in 0..2 {
+        for task_id in task_ids {
+            refresh_session_file_with_proof(
+                store,
+                root,
+                namespace,
+                &golden,
+                None,
+                None,
+                Some((task_id, &write)),
+            )
+            .await;
+            if session_proof_present(root, namespace, session) {
+                return true;
+            }
+        }
+    }
+    tracing::warn!(
+        namespace = %namespace,
+        path = %root.display(),
+        session = %session,
+        "could not write the session's proof into the folder it runs in; its end and compaction reports from there will be refused"
+    );
+    false
+}
+
+/// Whether the session file at `root` names `session` with a fresh
+/// attestation, as the end/compact identity gate would accept it.
+fn session_proof_present(root: &std::path::Path, namespace: &str, session: &str) -> bool {
+    let canonical_root = session_attestation_canonical_root(root);
+    read_session_object(&session_events::active_session_path(root))
+        .and_then(|file| file.get(SESSION_CLAIMS_KEY)?.get(session).cloned())
+        .and_then(|entry| entry.get("attestation")?.as_str().map(str::to_string))
+        .is_some_and(|att| verify_session_attestation(namespace, session, &canonical_root, &att))
+}
+
+/// The task field that records the principal a claim was taken under.
+pub(super) const CLAIM_PRINCIPAL_KEY: &str = "claim_principal";
+
+/// The record of the principal a claim was taken under: `{principal,
+/// claimed_at}`. The claim's own `claimed_at` binds it to that claim cycle, so
+/// a later claim of the task (through `task_update`, after a release) that did
+/// not write it again finds a record of another cycle and is not matched.
+pub(super) fn claim_principal_record(principal: &str, task: &Value) -> Value {
+    let claim = claim::read_claim(task);
+    json!({
+        "principal": principal,
+        "session": claim.as_ref().map(|c| c.holder.session_id.clone()),
+        "claimed_at": claim.and_then(|c| c.claimed_at),
+    })
+}
+
+/// The principal the task's current claim was taken under, when recorded for
+/// this claim cycle.
+fn claim_principal(payload: &MemoryPayload) -> Option<&str> {
+    let task = payload.metadata.get("task")?;
+    let record = task.get(CLAIM_PRINCIPAL_KEY)?;
+    let current = claim::read_claim(task)?;
+    let same_cycle = current.claimed_at.is_some()
+        && record.get("claimed_at").and_then(Value::as_str) == current.claimed_at.as_deref()
+        && record.get("session").and_then(Value::as_str)
+            == Some(current.holder.session_id.as_str());
+    same_cycle
+        .then(|| record.get("principal")?.as_str())
+        .flatten()
+}
+
+/// The folder the claim came from (its `cwd`, which the stdio proxy stamps
+/// with the harness's folder) when the claim names another root for its
+/// session file; `None` when they are the same folder or no `cwd` is given.
+fn claim_caller_root(
+    args: &Value,
+    session_root: Option<&std::path::Path>,
+) -> Option<std::path::PathBuf> {
+    let cwd = arg_str(args, "cwd")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let caller = resolve_session_root_dir(std::path::Path::new(cwd));
+    let differs = session_root.is_none_or(|root| {
+        !crate::paths::same_location(&root.to_string_lossy(), &caller.to_string_lossy())
+    });
+    differs.then_some(caller)
+}
+
+async fn refresh_session_file_with_proof(
+    store: &Arc<dyn VectorStore>,
+    project_root: &std::path::Path,
+    namespace: &str,
+    golden_rules: &[SearchResult],
+    claimed: Option<(&str, &MemoryPayload)>,
+    candidate: Option<&str>,
+    proof: Option<(&str, &ProofWrite)>,
+) {
     // Read the registry root before taking the file lock: a slow store must
     // not extend the lock's hold, and the root is needed for the cross-checkout
     // guard below.
@@ -5649,6 +6169,8 @@ pub(crate) async fn refresh_active_session_file(
     // could not be read are carried too, so persist neither drops their claim
     // nor strips their evidence on uncertain evidence.
     let mut scan = scan_session_claims(store, namespace, project_root).await;
+    #[cfg(test)]
+    run_stale_read_hook("after-scan");
     let _session_guard = SESSION_FILE_LOCK.lock().await;
     // The file is only ever this namespace's: a root that carries another
     // project's marker or session state -- including a different git checkout
@@ -5666,6 +6188,35 @@ pub(crate) async fn refresh_active_session_file(
             "refusing to refresh the session file in a root that does not belong to this namespace"
         );
         return;
+    }
+    // An entry another write added between the scan and this lock (a claim
+    // in this folder, or a session's proof) is kept as that write left it:
+    // unclassified, the persist would strip its attestation, and classifying
+    // it here would read the store under the lock (#517). The next refresh
+    // classifies it. A taskless one the daemon did not sign needs no store
+    // read to judge: it goes, as at any refresh.
+    let scanned: std::collections::HashSet<String> = scan
+        .stale
+        .iter()
+        .map(|(s, _)| s.clone())
+        .chain(scan.verified_live.iter().cloned())
+        .chain(scan.unverified.iter().cloned())
+        .collect();
+    if let Some(mut file) = read_session_object(&session_events::active_session_path(project_root))
+    {
+        let canonical_root = session_attestation_canonical_root(project_root);
+        for (session, entry) in take_session_claims(&mut file) {
+            if scanned.contains(session.as_str()) {
+                continue;
+            }
+            if session_entry_task_ids(&entry).is_empty()
+                && entry_signed(namespace, &session, &canonical_root, &entry) == Some(false)
+            {
+                scan.stale.push((session, String::new()));
+            } else {
+                scan.unverified.insert(session);
+            }
+        }
     }
     if let Some((claimed_id, claimed_payload)) = claimed {
         // A completion may land between the claim's save and this lock. Re-read
@@ -5702,6 +6253,17 @@ pub(crate) async fn refresh_active_session_file(
             .await;
         }
         return;
+    }
+    // A proof is written only while the session still holds the claim it
+    // stands for, read under the lock as the claimed path above does.
+    if let Some((task_id, write)) = proof {
+        match in_progress_task(store, namespace, task_id).await {
+            Ok(Some(task)) if file_names_current_claim(Some(&write.session), &task) => {
+                scan.verified_live.insert(write.session.clone());
+                scan.proof = Some(write.clone());
+            }
+            _ => return,
+        }
     }
     enum SnapshotOwnership {
         /// The task the file already names, with the session id it names.
@@ -5831,7 +6393,7 @@ async fn refresh_handoff_after_note(
     // The file's rules are replaced with these, so a failed read must not
     // pass for an empty list. The note is saved on the task either way, and
     // the next claim or snapshot here writes it to the file.
-    let golden = match try_collect_golden_rules(store, namespace).await {
+    let golden = match try_collect_golden_rules_public(store, namespace).await {
         Ok(golden) => golden,
         Err(err) => {
             tracing::warn!(
@@ -5861,6 +6423,21 @@ struct SessionClaimScan {
     /// claims and attestations are left untouched -- a read error proves
     /// nothing, and stripping evidence on uncertainty is a false deny (#746).
     unverified: std::collections::HashSet<String>,
+    /// A proof to write with this persist (see [`write_session_proof`]).
+    proof: Option<ProofWrite>,
+    /// Each scanned session's entry as a proof when the scan read it (see
+    /// [`proof_state`], [`became_proof`]).
+    proof_at_scan: std::collections::HashMap<String, Option<String>>,
+}
+
+/// A session the caller verified as a live holder of a claim in another
+/// worktree: the persist gives it an entry here that names no task, so a
+/// report from this folder can prove the session. `keep_rules` leaves the
+/// file's Golden Rules as they are, when they could not be read.
+#[derive(Default, Clone)]
+struct ProofWrite {
+    session: String,
+    keep_rules: bool,
 }
 
 /// The per-session entries of the session file at `project_root` classified
@@ -5878,31 +6455,107 @@ async fn scan_session_claims(
             stale: Vec::new(),
             verified_live: std::collections::HashSet::new(),
             unverified: std::collections::HashSet::new(),
+            proof: None,
+            proof_at_scan: std::collections::HashMap::new(),
         };
     };
     let claims = take_session_claims(&mut active);
-    let entries = claims
-        .keys()
-        .map(|session| {
+    let canonical_root = session_attestation_canonical_root(project_root);
+    let entries: Vec<(String, String, Option<bool>)> = claims
+        .iter()
+        .map(|(session, entry)| {
             let task = session_claim_task(&claims, session).unwrap_or("");
-            (session.clone(), task.to_string())
+            let signed = entry_signed(namespace, session, &canonical_root, entry);
+            (session.clone(), task.to_string(), signed)
         })
         .collect();
-    classify_session_claims(store, namespace, entries).await
+    let proof_at_scan = claims
+        .iter()
+        .map(|(session, entry)| (session.clone(), proof_state(entry)))
+        .collect();
+    SessionClaimScan {
+        proof_at_scan,
+        ..classify_session_claims(store, namespace, entries).await
+    }
 }
 
-/// Classify `(session, task)` entries as stale or verified-live. An entry
-/// whose row cannot be read is kept out of both sets so callers neither drop
-/// nor attest it on uncertain evidence.
+/// An entry as a proof, for [`became_proof`]: its attestation when it carries
+/// the proof mark, else `None`.
+fn proof_state(entry: &Value) -> Option<String> {
+    (entry.get(SESSION_PROOF_KEY).and_then(Value::as_bool) == Some(true))
+        .then(|| entry.get("attestation")?.as_str().map(str::to_string))
+        .flatten()
+}
+
+/// Under the session-file lock: whether a proof write signed `entry` since it
+/// was read without the lock -- it is now marked and verifies, and its proof
+/// state differs from the one read (`at_read`, see [`proof_state`]), whether
+/// it was no proof then or one signed earlier. A proof write checked its claim
+/// under this lock, so the entry is kept as the session's proof without a
+/// store read (#517). The one rule for every write that planned from an
+/// earlier read.
+fn became_proof(
+    namespace: &str,
+    session: &str,
+    canonical_root: &str,
+    entry: &Value,
+    at_read: Option<&str>,
+) -> bool {
+    proof_state(entry).as_deref() != at_read
+        && entry_signed(namespace, session, canonical_root, entry) == Some(true)
+}
+
+/// The key a proof write sets on the entry it writes (see
+/// [`write_session_proof`]). Only a marked entry may stay as the session's
+/// proof once it names no task: an entry a claim wrote for its task in this
+/// folder goes with that task, as before.
+const SESSION_PROOF_KEY: &str = "proof";
+
+/// Whether a session entry is a proof the daemon wrote: marked as one and
+/// carrying an attestation this daemon minted for this namespace, session and
+/// folder, at any age. Only such an entry may stay as the session's proof
+/// without a task: a refresh never signs an entry whose shape alone a folder
+/// writer could have planted, and renews an expired one it wrote itself.
+///
+/// `None` when the entry carries an attestation that cannot be checked now
+/// (the verify key is unreadable): that is no evidence either way, so the
+/// entry is kept as it is, not renewed and not dropped.
+fn entry_signed(
+    namespace: &str,
+    session: &str,
+    canonical_root: &str,
+    entry: &Value,
+) -> Option<bool> {
+    if entry.get(SESSION_PROOF_KEY).and_then(Value::as_bool) != Some(true) {
+        return Some(false);
+    }
+    let Some(att) = entry.get("attestation").and_then(Value::as_str) else {
+        return Some(false);
+    };
+    session_attestation_authentic(namespace, session, canonical_root, att)
+}
+
+/// Classify `(session, task, signed)` entries as stale or verified-live. An
+/// entry whose row cannot be read is kept out of both sets so callers neither
+/// drop nor attest it on uncertain evidence.
+///
+/// An entry whose task is not (or no longer) the session's claim here is
+/// still the session's proof in this folder when it carries a valid
+/// attestation (`signed`) and the session holds a claim in another worktree:
+/// it is then live (signed again) and, when it names a task, stale for that
+/// task, so the write keeps it without the task. An unsigned one goes as
+/// stale, as before.
 async fn classify_session_claims(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
-    entries: Vec<(String, String)>,
+    entries: Vec<(String, String, Option<bool>)>,
 ) -> SessionClaimScan {
     let mut stale = Vec::new();
     let mut verified_live = std::collections::HashSet::new();
     let mut unverified = std::collections::HashSet::new();
-    for (session, task_id) in entries {
+    // Read once per scan, and only when an entry needs it.
+    let mut holders: Option<Result<std::collections::HashSet<String>, String>> = None;
+    for (session, task_id, signed) in entries {
         #[cfg(test)]
         run_stale_read_hook("scan");
         let held = if task_id.is_empty() {
@@ -5918,6 +6571,30 @@ async fn classify_session_claims(
             Ok(true) => {
                 verified_live.insert(session);
             }
+            Ok(false) if signed.is_none() => {
+                unverified.insert(session);
+            }
+            Ok(false) if signed == Some(true) => {
+                if holders.is_none() {
+                    holders = Some(session_events::claim_holders(store, namespace).await);
+                }
+                match holders
+                    .as_ref()
+                    .map(|h| h.as_ref().map(|set| set.contains(&session)))
+                    .unwrap_or(Ok(false))
+                {
+                    Ok(true) => {
+                        verified_live.insert(session.clone());
+                        if !task_id.is_empty() {
+                            stale.push((session, task_id));
+                        }
+                    }
+                    Ok(false) => stale.push((session, task_id)),
+                    Err(_) => {
+                        unverified.insert(session);
+                    }
+                }
+            }
             Ok(false) => stale.push((session, task_id)),
             Err(()) => {
                 unverified.insert(session);
@@ -5928,6 +6605,8 @@ async fn classify_session_claims(
         stale,
         verified_live,
         unverified,
+        proof: None,
+        proof_at_scan: std::collections::HashMap::new(),
     }
 }
 
@@ -5940,6 +6619,12 @@ type StaleReadHook = Box<dyn Fn(&'static str) + Send + Sync>;
 
 #[cfg(test)]
 static STALE_READ_HOOK: std::sync::Mutex<Option<StaleReadHook>> = std::sync::Mutex::new(None);
+
+/// Held by every test that installs [`STALE_READ_HOOK`]: there is one hook
+/// for the whole test binary, so two such tests running at once would
+/// replace or clear each other's.
+#[cfg(test)]
+pub(super) static STALE_READ_HOOK_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[cfg(test)]
 fn run_stale_read_hook(site: &'static str) {
@@ -5959,6 +6644,12 @@ type ClearPhaseHook = Box<dyn Fn(&std::path::Path) + Send + Sync>;
 
 #[cfg(test)]
 static CLEAR_PHASE_HOOK: std::sync::Mutex<Option<ClearPhaseHook>> = std::sync::Mutex::new(None);
+
+/// Held by every test that installs [`CLEAR_PHASE_HOOK`]: there is one hook
+/// for the whole test binary, so two such tests running at once would
+/// replace or clear each other's.
+#[cfg(test)]
+static CLEAR_PHASE_HOOK_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[cfg(test)]
 fn set_clear_phase_hook(hook: Option<ClearPhaseHook>) {
@@ -6069,8 +6760,9 @@ pub(crate) async fn clear_finished_task_from_session_file(
         session_path: std::path::PathBuf,
         ns_dir: std::path::PathBuf,
         clear_top: Option<Option<String>>,
-        drop_plans: Vec<(String, Vec<String>)>,
+        drop_plans: Vec<(String, Vec<String>, bool, Option<String>)>,
         observed_at: i64,
+        attest_root: String,
     }
     let mut plans: Vec<CleanupPlan> = Vec::new();
 
@@ -6086,10 +6778,15 @@ pub(crate) async fn clear_finished_task_from_session_file(
         let read_ns_dir = ns_dir.clone();
         let read_path = session_path.clone();
         let read_task = task_id.to_string();
+        let read_namespace = namespace.to_string();
+        let read_root = session_attestation_canonical_root(root);
         // The top-level claim (`Some` with the session id it names, when it
         // names this task) and the sessions whose own entry names this task,
         // each with the task ids that entry currently holds.
-        type Named = (Option<Option<String>>, Vec<(String, Vec<String>)>);
+        type Named = (
+            Option<Option<String>>,
+            Vec<(String, Vec<String>, bool, Option<String>)>,
+        );
         let named = match tokio::task::spawn_blocking(move || -> std::io::Result<Option<Named>> {
             // A root with no session file has nothing to clear: do not
             // create the `.NeuroStrata` folder or its lock file just to
@@ -6111,13 +6808,16 @@ pub(crate) async fn clear_finished_task_from_session_file(
                         .map(String::from)
                 });
             let claims = take_session_claims(&mut active);
-            let sessions: Vec<(String, Vec<String>)> = claims
+            let sessions: Vec<(String, Vec<String>, bool, Option<String>)> = claims
                 .iter()
                 .filter_map(|(session, entry)| {
                     let ids = session_entry_task_ids(entry);
-                    ids.iter()
-                        .any(|id| id == read_task.as_str())
-                        .then(|| (session.clone(), ids))
+                    ids.iter().any(|id| id == read_task.as_str()).then(|| {
+                        // An entry that cannot be checked now is kept.
+                        let signed = entry_signed(&read_namespace, session, &read_root, entry)
+                            .unwrap_or(true);
+                        (session.clone(), ids, signed, proof_state(entry))
+                    })
                 })
                 .collect();
             if top.is_none() && sessions.is_empty() {
@@ -6171,16 +6871,14 @@ pub(crate) async fn clear_finished_task_from_session_file(
         // again. When the finished task is removed, a sibling is promoted only
         // if it is still in progress: a finished task must never be
         // resurrected as the session's active claim (#517).
-        let mut drop_plans: Vec<(String, Vec<String>)> = Vec::new();
-        for (session, held_ids) in named_sessions {
+        // The flag keeps an entry left with no task as the session's proof in
+        // this folder while it still holds a claim in another worktree.
+        let mut drop_plans: Vec<(String, Vec<String>, bool, Option<String>)> = Vec::new();
+        for (session, held_ids, signed, at_read) in named_sessions {
             if still_held(Some(session.as_str())) {
                 continue;
             }
             let remaining: Vec<String> = held_ids.into_iter().filter(|id| id != task_id).collect();
-            if remaining.is_empty() {
-                drop_plans.push((session, Vec::new()));
-                continue;
-            }
             let mut kept = Vec::with_capacity(remaining.len());
             for sibling in remaining {
                 #[cfg(test)]
@@ -6195,7 +6893,15 @@ pub(crate) async fn clear_finished_task_from_session_file(
                     Ok(None) => {}
                 }
             }
-            drop_plans.push((session, kept));
+            // Only a signed entry stays as the proof. A failed lookup keeps
+            // it too: the entry gives no authority by itself, and a later
+            // refresh drops it once the session holds no claim.
+            let proof = kept.is_empty()
+                && signed
+                && session_events::session_holds_claim(store, namespace, &session)
+                    .await
+                    .unwrap_or(true);
+            drop_plans.push((session, kept, proof, at_read));
         }
         plans.push(CleanupPlan {
             session_path,
@@ -6203,6 +6909,7 @@ pub(crate) async fn clear_finished_task_from_session_file(
             clear_top,
             drop_plans,
             observed_at,
+            attest_root: session_attestation_canonical_root(root),
         });
     }
     // Phase 2, under the lock: only file re-reads and writes. The guards
@@ -6215,6 +6922,7 @@ pub(crate) async fn clear_finished_task_from_session_file(
         clear_top,
         drop_plans,
         observed_at,
+        attest_root,
     } in plans
     {
         // Tests swap the state between the two phases here; production builds
@@ -6227,6 +6935,7 @@ pub(crate) async fn clear_finished_task_from_session_file(
         let write_path = session_path.clone();
         let write_ns_dir = ns_dir.clone();
         let write_task = task_id.to_string();
+        let write_namespace = namespace.to_string();
         match tokio::task::spawn_blocking(move || -> std::io::Result<()> {
             // The file may have been removed or replaced since the read
             // phase: nothing to clear, and never recreate state to look. A
@@ -6282,7 +6991,7 @@ pub(crate) async fn clear_finished_task_from_session_file(
                 }
             }
             let mut claims = take_session_claims(&mut active);
-            for (session, kept) in drop_plans {
+            for (session, kept, proof, at_read) in drop_plans {
                 let Some(entry) = claims.get(session.as_str()).cloned() else {
                     continue;
                 };
@@ -6300,7 +7009,27 @@ pub(crate) async fn clear_finished_task_from_session_file(
                 // `kept` was validated in the async phase: only the finished
                 // task is removed, and a sibling is promoted only if it is
                 // still in progress.
-                if kept.is_empty() {
+                // A proof a claim elsewhere signed into this entry after the
+                // read (the entry was not a proof then) stays too: that write
+                // checked its claim under the lock, and the entry as it is now
+                // needs no store read to judge (#517).
+                let proof = proof
+                    || became_proof(
+                        &write_namespace,
+                        &session,
+                        &attest_root,
+                        &entry,
+                        at_read.as_deref(),
+                    );
+                if kept.is_empty() && proof {
+                    // Still the session's proof for its claim elsewhere: the
+                    // tasks go, the entry and its attestation stay.
+                    let mut next = entry.as_object().cloned().unwrap_or_default();
+                    for key in ["task_id", "task_ids", "status", "task_updated_at"] {
+                        next.remove(key);
+                    }
+                    claims.insert(session, Value::Object(next));
+                } else if kept.is_empty() {
                     claims.remove(session.as_str());
                 } else {
                     let mut next = entry.as_object().cloned().unwrap_or_default();
@@ -6378,6 +7107,7 @@ const TASK_GOLDEN_RULE_MAX_BYTES: usize = 6500;
 
 /// Auto-retrieve relevant governing rules, memories, code symbols, and 1-hop
 /// graph edges for a task, and format a ready-to-paste subagent prompt block.
+#[cfg(test)]
 pub async fn build_task_graph_context(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
@@ -6392,6 +7122,7 @@ pub async fn build_task_graph_context(
 /// consume the reply budget. Otherwise a rule deferred by the cap is deferred
 /// again on every later call: the earlier rules still use the whole budget
 /// before `leave_out_delivered` can take them out (#746 review finding 1).
+#[cfg(test)]
 pub async fn build_task_graph_context_with_delivery(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
@@ -6403,7 +7134,31 @@ pub async fn build_task_graph_context_with_delivery(
         &crate::context::delivered::SessionScope,
     )>,
 ) -> (Value, String) {
-    let golden_rules = collect_golden_rules(store, namespace, None).await;
+    build_task_graph_context_with_delivery_for_principal(
+        store,
+        namespace,
+        task_id,
+        vector,
+        payload,
+        delivered_scope,
+        "admin",
+    )
+    .await
+}
+
+pub async fn build_task_graph_context_with_delivery_for_principal(
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+    task_id: &str,
+    vector: &[f32],
+    payload: &MemoryPayload,
+    delivered_scope: Option<(
+        &crate::context::delivered::DeliveredLedger,
+        &crate::context::delivered::SessionScope,
+    )>,
+    principal: &str,
+) -> (Value, String) {
+    let golden_rules = collect_golden_rules_for_principal(store, namespace, None, principal).await;
     build_task_graph_context_with_rules(
         store,
         namespace,
@@ -6411,7 +7166,35 @@ pub async fn build_task_graph_context_with_delivery(
         vector,
         payload,
         delivered_scope,
-        &golden_rules,
+        TaskContextRules {
+            golden_rules: &golden_rules,
+            visibility: RuleHitVisibility::Principal(principal),
+        },
+    )
+    .await
+}
+
+/// Public-only variant for stored/shared copies. No caller delivery scope is
+/// passed, so building this block never charges the reply ledger.
+pub async fn build_task_graph_context_public(
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+    task_id: &str,
+    vector: &[f32],
+    payload: &MemoryPayload,
+) -> (Value, String) {
+    let golden_rules = collect_golden_rules_public(store, namespace, None).await;
+    build_task_graph_context_with_rules(
+        store,
+        namespace,
+        task_id,
+        vector,
+        payload,
+        None,
+        TaskContextRules {
+            golden_rules: &golden_rules,
+            visibility: RuleHitVisibility::Public,
+        },
     )
     .await
 }
@@ -6426,6 +7209,7 @@ pub(crate) async fn build_task_graph_context_reusing_rules(
     task_id: &str,
     vector: &[f32],
     payload: &MemoryPayload,
+    principal: &str,
     golden_rules: &[SearchResult],
 ) -> (Value, String) {
     build_task_graph_context_with_rules(
@@ -6435,9 +7219,38 @@ pub(crate) async fn build_task_graph_context_reusing_rules(
         vector,
         payload,
         None,
-        golden_rules,
+        TaskContextRules {
+            golden_rules,
+            visibility: RuleHitVisibility::Principal(principal),
+        },
     )
     .await
+}
+
+/// Visibility a rule hit must satisfy before the task-context block quotes it:
+/// caller-facing blocks check the caller's read access, while saved/shared
+/// copies admit only unrestricted rules (`admin` bypasses `can_read_memory`,
+/// so it must not be used to decide what a stored copy may contain).
+#[derive(Clone, Copy)]
+enum RuleHitVisibility<'a> {
+    Principal(&'a str),
+    Public,
+}
+
+fn rule_hit_is_visible(visibility: RuleHitVisibility<'_>, payload: &MemoryPayload) -> bool {
+    match visibility {
+        RuleHitVisibility::Principal(principal) => {
+            crate::rebac::can_read_memory(principal, &payload.user_id, &payload.metadata)
+        }
+        RuleHitVisibility::Public => !crate::rebac::is_restricted(&payload.metadata),
+    }
+}
+
+/// Golden rules already read for this block plus the visibility a rule hit
+/// must satisfy before the block quotes it.
+struct TaskContextRules<'a> {
+    golden_rules: &'a [SearchResult],
+    visibility: RuleHitVisibility<'a>,
 }
 
 async fn build_task_graph_context_with_rules(
@@ -6450,19 +7263,20 @@ async fn build_task_graph_context_with_rules(
         &crate::context::delivered::DeliveredLedger,
         &crate::context::delivered::SessionScope,
     )>,
-    golden_rules: &[SearchResult],
+    rules: TaskContextRules<'_>,
 ) -> (Value, String) {
     let mut golden_json = Vec::new();
     // Every rule, also the held and deferred ones below: the byte budget is
     // for the session's own reply, and a subagent has no later call.
-    let golden_lines = golden_prompt_lines(golden_rules);
+    let golden_lines = golden_prompt_lines(rules.golden_rules);
     let mut seen_ids: HashSet<String> = HashSet::new();
     let mut golden_bytes: usize = 0;
     let mut shown_fresh: usize = 0;
     let mut held_golden_ids: Vec<String> = Vec::new();
     let mut held_golden_json: Vec<Value> = Vec::new();
+    let mut omitted_golden_ids: Vec<String> = Vec::new();
 
-    for r in golden_rules {
+    for r in rules.golden_rules {
         // Whole, not a snippet: a session is sent a rule once, so a cut copy
         // would be the only one it gets.
         let presented =
@@ -6503,6 +7317,7 @@ async fn build_task_graph_context_with_rules(
             // Defer whole rule: exclude from this call's delivered context, and
             // do NOT record delivery keys so a later call can send it whole
             // once budget is free.
+            omitted_golden_ids.push(r.id.clone());
             seen_ids.insert(r.id.clone());
             continue;
         }
@@ -6544,6 +7359,8 @@ async fn build_task_graph_context_with_rules(
         if r.id == task_id
             || seen_ids.contains(&r.id)
             || r.payload.memory_type == "task"
+            || ((r.payload.memory_type == "rule" || r.payload.memory_type == "guard_rule")
+                && !rule_hit_is_visible(rules.visibility, &r.payload))
             || crate::registry::is_registry_row(&r.payload.metadata)
             || crate::handlers::archive_memory::is_archived(&r.payload)
         {
@@ -6610,6 +7427,10 @@ async fn build_task_graph_context_with_rules(
             break;
         }
     }
+    // The full retrieved set, in rank order, before the dedupe below empties
+    // `items` of every categorized row: graph expansion (edges, seeds,
+    // routing, bridges) must still see the normative and structural rows.
+    let retrieved_hits = hits_json.clone();
     // Partition the retrieved items into reserved normative memories and structural anchors.
     let normative_memories: Vec<Value> = hits_json
         .iter()
@@ -6627,10 +7448,37 @@ async fn build_task_graph_context_with_rules(
         .take(MAX_STRUCTURAL_ANCHORS)
         .cloned()
         .collect();
+    // Deduplicate within a single reply: a memory appears once across the
+    // categorized lists and the general items list (issue #743 token burn).
+    let mut categorized_ids: HashSet<String> = HashSet::new();
+    for row in normative_memories.iter().chain(structural_anchors.iter()) {
+        if let Some(id) = row.get("id").and_then(Value::as_str) {
+            categorized_ids.insert(id.to_string());
+        }
+    }
+    hits_json.retain(|row| {
+        row.get("id")
+            .and_then(Value::as_str)
+            .map(|id| !categorized_ids.contains(id))
+            .unwrap_or(true)
+    });
 
     // Synthesise up to MAX_CONCEPTUAL_BRIDGES cross-domain 2-hop bridges from the
     // retrieved seed memories to normative targets in a disjoint domain.
-    let conceptual_bridges = synthesize_conceptual_bridges(store, namespace, &hits_json).await;
+    let mut excluded_ids: HashSet<String> = HashSet::new();
+    for row in golden_json
+        .iter()
+        .chain(held_golden_json.iter())
+        .chain(hits_json.iter())
+        .chain(normative_memories.iter())
+        .chain(structural_anchors.iter())
+    {
+        if let Some(id) = row.get("id").and_then(Value::as_str) {
+            excluded_ids.insert(id.to_string());
+        }
+    }
+    let conceptual_bridges =
+        synthesize_conceptual_bridges(store, namespace, &retrieved_hits, &excluded_ids).await;
 
     // Context-budgeted (<= 1200 chars) unrestricted Project Thesis & matched SKOS concepts (`neurostrata-f0bn`).
     let (project_thesis, domain_concepts, mut taxonomy_prompt) =
@@ -6647,7 +7495,7 @@ async fn build_task_graph_context_with_rules(
     let mut expansion_error: Option<String> = None;
 
     // Metadata-declared edges (GOVERNS / DEPENDS_ON / calls / imports).
-    for h in &hits_json {
+    for h in &retrieved_hits {
         let sid = h.get("id").and_then(|v| v.as_str()).unwrap_or("");
         if sid.is_empty() {
             continue;
@@ -6682,7 +7530,7 @@ async fn build_task_graph_context_with_rules(
     let metadata_edge_count = related_edges.len();
 
     // 1-hop graph edges via LadybugStore::related (bounded).
-    let seeds: Vec<String> = hits_json
+    let seeds: Vec<String> = retrieved_hits
         .iter()
         .filter_map(|h| h.get("id").and_then(|v| v.as_str()).map(String::from))
         .take(MAX_RELATED_SEEDS)
@@ -6745,7 +7593,7 @@ async fn build_task_graph_context_with_rules(
     // caller. Default task metadata fires nothing, so existing context tests
     // are unchanged; the overall cap stays at three actions (§5).
     let task_triggers = task_routing_triggers(namespace, &payload.metadata);
-    let lookup_ids: Vec<String> = hits_json
+    let lookup_ids: Vec<String> = retrieved_hits
         .iter()
         .filter_map(|h| h.get("id").and_then(Value::as_str).map(String::from))
         .collect();
@@ -6777,6 +7625,12 @@ async fn build_task_graph_context_with_rules(
     }
     if !held_golden_json.is_empty() {
         auto_retrieved_context["held_golden_rules_snapshot"] = json!(held_golden_json);
+    }
+    if !omitted_golden_ids.is_empty() {
+        auto_retrieved_context["golden_rules_omitted"] = json!(omitted_golden_ids);
+        auto_retrieved_context["golden_rules_omitted_note"] = json!(
+            "Some Golden Rules were omitted from this reply for budget; call neurostrata_get_snapshot to retrieve them."
+        );
     }
 
     let mut bridges_prompt = conceptual_bridges
@@ -6854,8 +7708,8 @@ async fn build_task_graph_context_with_rules(
 }
 
 /// The memory lists in `auto_retrieved_context` whose rows carry each memory's
-/// full metadata. `normative_memories` and `structural_anchors` repeat rows
-/// of `items`.
+/// full metadata. Each memory id should appear in at most one of these lists
+/// within a single reply (deduped for token efficiency).
 const CONTEXT_MEMORY_LISTS: [&str; 4] = [
     "golden_rules",
     "items",
@@ -7101,18 +7955,27 @@ fn leave_out_delivered(
 ) -> Vec<String> {
     use crate::context::delivered::{delivery_key, plan_once, DeliveryItem};
     let field = |row: &Value, key: &str| row[key].as_str().unwrap_or_default().to_string();
-    // The other two memory lists repeat rows of `items`.
+    // Plan over every memory list (golden_rules, items, normative_memories,
+    // structural_anchors). Some rows may appear in only one list after #743
+    // dedupe, so planning must not ignore categorized-only rows.
     // Hold on the mode-independent fingerprint: an unchanged row stays held
     // across a short/full switch, while a content or metadata change misses.
-    let items: Vec<DeliveryItem> = ["golden_rules", "items"]
+    let mut seen: HashSet<String> = HashSet::new();
+    let items: Vec<DeliveryItem> = CONTEXT_MEMORY_LISTS
         .iter()
         .filter_map(|list| context[*list].as_array())
         .flatten()
-        .map(|row| DeliveryItem {
-            id: field(row, "id"),
-            // Mode-independent identity: unchanged rows stay held across a
-            // short/full switch, while content or metadata changes miss.
-            content: metadata_fingerprint(row),
+        .filter_map(|row| {
+            let id = field(row, "id");
+            if !seen.insert(id.clone()) {
+                return None;
+            }
+            Some(DeliveryItem {
+                id,
+                // Mode-independent identity: unchanged rows stay held across a
+                // short/full switch, while content or metadata changes miss.
+                content: metadata_fingerprint(row),
+            })
         })
         .collect();
     let plan = plan_once(ledger, Some(scope), &items, usize::MAX);
@@ -7249,6 +8112,7 @@ async fn synthesize_conceptual_bridges(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
     items: &[Value],
+    excluded_ids: &HashSet<String>,
 ) -> Value {
     let mut bridges: Vec<Value> = Vec::new();
     let mut seen_targets: HashSet<String> = HashSet::new();
@@ -7317,7 +8181,7 @@ async fn synthesize_conceptual_bridges(
                     } else {
                         continue;
                     };
-                if seen_targets.contains(target_id) {
+                if seen_targets.contains(target_id) || excluded_ids.contains(target_id) {
                     continue;
                 }
                 let target_node = match result.nodes.iter().find(|n| n.id == target_id) {
@@ -8113,6 +8977,17 @@ pub async fn task_create_with_delivery(
     store: Arc<dyn VectorStore>,
     delivered: &crate::context::delivered::DeliveredLedger,
 ) -> String {
+    let include_context = match args.get("include_context") {
+        None => true,
+        Some(Value::Bool(b)) => *b,
+        Some(other) => {
+            return format!(
+                "ERROR: neurostrata_task_create.include_context must be a boolean, got {other}"
+            )
+        }
+    };
+    let principal =
+        crate::server::resolve_request_principal(args.get("principal").and_then(Value::as_str));
     let namespace = match required_str(&args, "namespace") {
         Ok(n) => n,
         Err(e) => return e,
@@ -8262,16 +9137,31 @@ pub async fn task_create_with_delivery(
     .await
     {
         Ok((id, mut payload)) => {
+            if !include_context {
+                return encode_task_reply(json!({
+                    "id": id,
+                    "namespace": namespace,
+                    "task": task_summary(&id, &payload, false),
+                    "redactions": redactions_json(&redactions),
+                }));
+            }
             let vector = emb.embed(&payload.content).await.unwrap_or_default();
-            let (mut hits_json, subagent_prompt) = build_task_graph_context_with_delivery(
-                &store,
-                &namespace,
-                &id,
-                &vector,
-                &payload,
-                reply_scope.as_ref().map(|rc| (delivered, &rc.scope)),
-            )
-            .await;
+            let (mut hits_json, subagent_prompt) =
+                build_task_graph_context_with_delivery_for_principal(
+                    &store,
+                    &namespace,
+                    &id,
+                    &vector,
+                    &payload,
+                    reply_scope.as_ref().map(|rc| (delivered, &rc.scope)),
+                    &principal,
+                )
+                .await;
+            // Public-only block for the stored/shared task row; reply keeps the
+            // caller-filtered view. No delivered_scope so this does not charge
+            // the reply ledger.
+            let (_public_ctx, public_prompt) =
+                build_task_graph_context_public(&store, &namespace, &id, &vector, &payload).await;
             // Re-read the freshest row under the task claim lock so a
             // concurrent create/update cannot be overwritten mid-context-build.
             let claim_mutex = claim_lock(&id);
@@ -8281,7 +9171,7 @@ pub async fn task_create_with_delivery(
                     let obj = task_obj_mut(&mut latest_task.payload);
                     obj.insert(
                         "subagent_prompt_injection".to_string(),
-                        json!(subagent_prompt),
+                        json!(public_prompt),
                     );
                 }
                 // The task exists and the reply carries the block, so only the
@@ -8296,7 +9186,7 @@ pub async fn task_create_with_delivery(
                 let obj = task_obj_mut(&mut payload);
                 obj.insert(
                     "subagent_prompt_injection".to_string(),
-                    json!(subagent_prompt),
+                    json!(public_prompt),
                 );
             }
             let full_rows = wants_metadata(&args);
@@ -9504,6 +10394,8 @@ pub async fn task_claim_with_delivery(
                 .to_string()
         }
     };
+    let principal =
+        crate::server::resolve_request_principal(args.get("principal").and_then(Value::as_str));
     // A qualified task id names its owner; a foreign prefix must not load or
     // claim a row through this namespace.
     if let Err(e) = crate::domain::validate_id_for_namespace(&id, &namespace) {
@@ -9647,15 +10539,44 @@ pub async fn task_claim_with_delivery(
                     );
                 }
             };
-            let session_root = if let Some(ref exp) = explicit_root {
-                scope
+            // A repeat that names no worktree or project root keeps the claim
+            // where it is recorded: its `cwd` (the proxy's folder) is where
+            // the session runs, not where the task belongs.
+            let names_root = ["worktree", "project_root"]
+                .iter()
+                .any(|key| arg_str(&args, key).is_some_and(|v| !v.trim().is_empty()));
+            let retained = task
+                .claim_fields()
+                .worktree
+                .filter(|w| !w.trim().is_empty())
+                .map(std::path::PathBuf::from);
+            let session_root = match (&explicit_root, retained) {
+                (Some(_), Some(retained)) if !names_root => Some(retained),
+                (Some(exp), _) => scope
                     .worktree
                     .as_deref()
                     .map(std::path::PathBuf::from)
-                    .or_else(|| Some(resolve_session_root_dir(exp)))
-            } else {
-                registry_root.clone()
+                    .or_else(|| Some(resolve_session_root_dir(exp))),
+                (None, _) => registry_root.clone(),
             };
+            // A repeat claim signs the session's proof in its own folder
+            // again, as it re-signs the worktree's entry below. A session id
+            // is no credential: only the principal the claim was taken under
+            // (or an admin/owner) may have a new folder signed for it.
+            let principal = crate::server::current_authenticated_principal();
+            let may_sign = is_admin_or_owner(&principal)
+                || claim_principal(&task.payload) == Some(principal.as_str());
+            if let Some(caller_root) = claim_caller_root(&args, session_root.as_deref()) {
+                if may_sign {
+                    write_session_proof(&store, &caller_root, &namespace, &[id.as_str()], &session)
+                        .await;
+                } else {
+                    tracing::warn!(
+                        task_id = %id,
+                        "repeat claim by another principal than the claim's: no session proof written"
+                    );
+                }
+            }
             if let Some(root) = session_root {
                 if session_root_denied(
                     &root,
@@ -9665,16 +10586,27 @@ pub async fn task_claim_with_delivery(
                 )
                 .is_none()
                 {
-                    let golden = collect_golden_rules(&store, &namespace, None).await;
-                    refresh_active_session_file(
-                        &store,
-                        &root,
-                        &namespace,
-                        &golden,
-                        Some((&id, &task.payload)),
-                        None,
-                    )
-                    .await;
+                    match try_collect_golden_rules_public(&store, &namespace).await {
+                        Ok(golden) => {
+                            refresh_active_session_file(
+                                &store,
+                                &root,
+                                &namespace,
+                                &golden,
+                                Some((&id, &task.payload)),
+                                None,
+                            )
+                            .await;
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                operation = "task_claim",
+                                task_id = %id,
+                                error = %err,
+                                "could not read Golden Rules; leaving session file unchanged"
+                            );
+                        }
+                    }
                 }
             }
             let mut body = json!({
@@ -9723,21 +10655,31 @@ pub async fn task_claim_with_delivery(
     // BEFORE the single save, while _claim_guard is still held, so a
     // concurrent claim cannot observe a row without the injection.
 
-    let (mut hits_json, subagent_prompt) = build_task_graph_context_with_delivery(
+    let (mut hits_json, subagent_prompt) = build_task_graph_context_with_delivery_for_principal(
         &store,
         &namespace,
         &id,
         &vector,
         &task.payload,
         reply_scope.as_ref().map(|rc| (delivered, &rc.scope)),
+        &principal,
     )
     .await;
+    let (_public_ctx, public_prompt) =
+        build_task_graph_context_public(&store, &namespace, &id, &vector, &task.payload).await;
     {
         let obj = task_obj_mut(&mut task.payload);
         obj.insert(
             "subagent_prompt_injection".to_string(),
-            json!(subagent_prompt),
+            json!(public_prompt),
         );
+        // The principal the claim is taken under: a later repeat of the
+        // claim may sign a new folder for its session only as this principal.
+        let record = claim_principal_record(
+            &crate::server::current_authenticated_principal(),
+            &Value::Object(obj.clone()),
+        );
+        obj.insert(CLAIM_PRINCIPAL_KEY.to_string(), record);
     }
     if let Err(e) = save_task(
         &store,
@@ -9773,6 +10715,12 @@ pub async fn task_claim_with_delivery(
         registry_root.clone()
     };
     let hint_root = explicit_root.clone().or_else(|| session_root.clone());
+    // A claim for another worktree: the folder the session runs in gets the
+    // session's signed proof too, so its compaction and end reports pass the
+    // #746 identity gate there.
+    if let Some(caller_root) = claim_caller_root(&args, session_root.as_deref()) {
+        write_session_proof(&store, &caller_root, &namespace, &[id.as_str()], &session).await;
+    }
     if let Some(root) = session_root {
         // The negative guards only: an explicit non-registry cwd keeps its
         // established behavior, but a root that provably belongs to another
@@ -9790,16 +10738,27 @@ pub async fn task_claim_with_delivery(
                 "refusing to write the session file into a root that does not belong to this namespace"
             );
         } else {
-            let golden = collect_golden_rules(&store, &namespace, None).await;
-            refresh_active_session_file(
-                &store,
-                &root,
-                &namespace,
-                &golden,
-                Some((&id, &task.payload)),
-                None,
-            )
-            .await;
+            match try_collect_golden_rules_public(&store, &namespace).await {
+                Ok(golden) => {
+                    refresh_active_session_file(
+                        &store,
+                        &root,
+                        &namespace,
+                        &golden,
+                        Some((&id, &task.payload)),
+                        None,
+                    )
+                    .await;
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        operation = "task_claim",
+                        task_id = %id,
+                        error = %err,
+                        "could not read Golden Rules; leaving session file unchanged"
+                    );
+                }
+            }
         }
     }
     // After the new claim is written: a file there that names this task under
@@ -10406,7 +11365,22 @@ pub async fn handle_task_update(
                             };
                         }
                     }
-                    Ok(ClaimOutcome::Claimed { .. }) => {}
+                    // As on task_claim: a later repeat of this claim may sign
+                    // a new folder for its session only as this principal.
+                    Ok(ClaimOutcome::Claimed { .. }) => {
+                        let claimed = task
+                            .payload
+                            .metadata
+                            .get("task")
+                            .cloned()
+                            .unwrap_or(Value::Null);
+                        let record = claim_principal_record(
+                            &crate::server::current_authenticated_principal(),
+                            &claimed,
+                        );
+                        task_obj_mut(&mut task.payload)
+                            .insert(CLAIM_PRINCIPAL_KEY.to_string(), record);
+                    }
                 }
             } else {
                 // The machine releases the holder's marks with the move.
@@ -10516,9 +11490,21 @@ pub async fn handle_task_update(
         }
     }
 
-    let refreshed_prompt = if rename_note.is_some() && task.status() == Status::InProgress {
+    let transitioned_into_in_progress =
+        from != Status::InProgress && task.status() == Status::InProgress;
+    let needs_prompt = task.status() == Status::InProgress
+        && (rename_note.is_some()
+            || transitioned_into_in_progress
+            || task
+                .payload
+                .metadata
+                .get("task")
+                .and_then(|t| t.get("subagent_prompt_injection"))
+                .and_then(Value::as_str)
+                .is_none_or(|s| s.trim().is_empty()));
+    let refreshed_prompt = if needs_prompt {
         let (_hits, prompt) =
-            build_task_graph_context(&store, &namespace, &id, &vector, &task.payload).await;
+            build_task_graph_context_public(&store, &namespace, &id, &vector, &task.payload).await;
         Some(prompt)
     } else {
         None
@@ -10538,12 +11524,12 @@ pub async fn handle_task_update(
     // Field updates ride on whatever the transition produced.
     {
         let obj = task_obj_mut(&mut task.payload);
-        if rename_note.is_some() {
-            if let Some(prompt) = refreshed_prompt {
-                obj.insert("subagent_prompt_injection".to_string(), json!(prompt));
-            } else {
-                obj.remove("subagent_prompt_injection");
-            }
+        if let Some(prompt) = refreshed_prompt {
+            obj.insert("subagent_prompt_injection".to_string(), json!(prompt));
+        } else if rename_note.is_some() {
+            // Renamed but not in_progress: drop stale block so a later claim/update
+            // rebuilds a fresh public-only one.
+            obj.remove("subagent_prompt_injection");
         }
         if let Some(p) = priority {
             obj.insert("priority".to_string(), json!(p));
@@ -10656,6 +11642,13 @@ pub async fn handle_task_update(
                 );
             }
         };
+        // An update that claims for another worktree is a claim route too:
+        // the folder the session runs in gets its proof, as in task_claim.
+        if let (true, Some(holder)) = (caller_matches_holder, effective_session.as_deref()) {
+            if let Some(caller_root) = claim_caller_root(&args, session_root.as_deref()) {
+                write_session_proof(&store, &caller_root, &namespace, &[id.as_str()], holder).await;
+            }
+        }
         if let Some(root) = session_root {
             let denied = session_root_denied(
                 &root,
@@ -10683,16 +11676,27 @@ pub async fn handle_task_update(
                     "refusing to write the session file without positive proof that the root belongs to this namespace"
                 );
             } else {
-                let golden = collect_golden_rules(&store, &namespace, None).await;
-                refresh_active_session_file(
-                    &store,
-                    &root,
-                    &namespace,
-                    &golden,
-                    Some((&id, &task.payload)),
-                    Some(&id),
-                )
-                .await;
+                match try_collect_golden_rules_public(&store, &namespace).await {
+                    Ok(golden) => {
+                        refresh_active_session_file(
+                            &store,
+                            &root,
+                            &namespace,
+                            &golden,
+                            Some((&id, &task.payload)),
+                            Some(&id),
+                        )
+                        .await;
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            operation = "task_update",
+                            task_id = %id,
+                            error = %err,
+                            "could not read Golden Rules; leaving session file unchanged"
+                        );
+                    }
+                }
             }
         }
     } else if note.is_some() && task.status() == Status::InProgress {
@@ -11147,6 +12151,8 @@ async fn task_list_with_warnings(
         return e;
     }
     let namespace = crate::server::resolve_namespace(&store, namespace).await;
+    let principal =
+        crate::server::resolve_request_principal(args.get("principal").and_then(Value::as_str));
 
     // `status` and `assignee` are refused on a wrong type like `query` and
     // the flags: silently ignoring one returned the whole listing, and for
@@ -11367,12 +12373,8 @@ async fn task_list_with_warnings(
     // every block in one reply then describes the same rule snapshot, and the
     // read repeats with the listing, not with each row in it. Every in-progress
     // row still gets its block -- nothing is truncated.
-    let needs_rules = include_prompt_injection
-        && tasks
-            .iter()
-            .any(|m| gate::task_status(m) == Status::InProgress);
-    let golden_rules = if needs_rules {
-        collect_golden_rules(&store, &namespace, None).await
+    let golden_rules = if include_prompt_injection {
+        collect_golden_rules_for_principal(&store, &namespace, None, &principal).await
     } else {
         Vec::new()
     };
@@ -11407,6 +12409,7 @@ async fn task_list_with_warnings(
                 &m.id,
                 &vector,
                 &m.payload,
+                &principal,
                 &golden_rules,
             )
             .await;
@@ -11418,12 +12421,21 @@ async fn task_list_with_warnings(
 
     // Compact, unlike the other task replies: a listing is many rows, and
     // indentation adds to each one.
-    json!({
+    let mut out = json!({
         "namespace": namespace,
         "count": summaries.len(),
         "tasks": summaries,
-    })
-    .to_string()
+    });
+    if include_prompt_injection {
+        let section = format_golden_rules_section(&golden_rules);
+        let golden_rules_prompt = if section.is_empty() {
+            "### Golden Rules (Global & Pinned — ALWAYS ENFORCED):\n  - (no Golden Rules configured)".to_string()
+        } else {
+            section
+        };
+        out["golden_rules_prompt"] = json!(golden_rules_prompt);
+    }
+    out.to_string()
 }
 
 // ── tool: neurostrata_task_complete ────────────────────────────────────────
@@ -16460,9 +17472,11 @@ mod tests {
     /// after the claim (with the lines that continue them) and bridges whose
     /// path runs through one; it keeps live and unknown entries and leaves the
     /// goal and taxonomy text alone even when a line there looks like an entry.
-    /// It stays whole when the rows cannot be read.
+    /// When the rows cannot be read it drops every Golden Rule entry (and its
+    /// continuation lines), since visibility and retirement cannot be
+    /// verified, and keeps the rest of the block.
     #[tokio::test]
-    async fn task_block_drops_retired_entries_and_keeps_it_whole_on_a_read_error() {
+    async fn task_block_drops_retired_entries_and_goldens_on_a_read_error() {
         use crate::guard::testkit::MockStore;
 
         let mock = Arc::new(MockStore::new());
@@ -16600,10 +17614,28 @@ mod tests {
         task.metadata["task"]["subagent_prompt_injection"] = json!(block);
         mock.set_get_fails(true);
         let unread = task_payload_without_retired_entries(&store, "probe", &task).await;
+        let expected_unread = [
+            "### NeuroStrata Task & Graph Context (PASTE INTO ALL SUBAGENT PROMPTS)",
+            "- Namespace: `probe` | Task ID: `probe-t1` | Goal: Fix the deploy",
+            "  - [rule] `rule-gone`: a goal line that looks like an entry",
+            TASK_BLOCK_ENTRIES_HEADER,
+            "  - [fact] `fact-elsewhere` (src/a.rs): Lives in another namespace.",
+            "  - [fact] `fact-gone` (memory): Expired fact.",
+            "continued expired fact",
+            "  - [fact] `fact-ending` (memory): Expires later, still live.",
+            TASK_BLOCK_BRIDGES_HEADER,
+            "  - fact-live -> src/a.rs -> rule-live",
+            "  - fact-live -> src/a.rs -> rule-gone",
+            "  - fact-gone -> src/b.rs -> rule-live",
+            "### Project Thesis & Domain Expertise",
+            "  - [concept:a | b] `rule-gone` (Label): a concept line",
+            "- Mandatory Graph-First Lookup Rule: ...",
+        ]
+        .join("\n");
         assert_eq!(
             unread.metadata["task"]["subagent_prompt_injection"],
-            json!(block),
-            "a read error keeps the cached block whole"
+            json!(expected_unread),
+            "a read error drops unverifiable Golden Rule entries and keeps the rest"
         );
     }
 
@@ -18543,18 +19575,27 @@ exit 0
         );
         assert!(ctx.get("compact").is_none());
         assert!(full["auto_retrieved_context"].get("note").is_none());
-        let items = ctx["items"].as_array().unwrap();
-        assert!(!items.is_empty(), "the fixture memories are retrieved");
-        for row in items {
+        // Rows are split across the memory lists (#743 dedupe), so read them
+        // all: every delivered row is trimmed, and the full form keeps each
+        // memory's metadata.
+        let delivered_rows = |ctx: &Value| -> Vec<Value> {
+            CONTEXT_MEMORY_LISTS
+                .iter()
+                .flat_map(|list| ctx[*list].as_array().cloned().unwrap_or_default())
+                .collect()
+        };
+        let rows = delivered_rows(ctx);
+        assert!(!rows.is_empty(), "the fixture memories are retrieved");
+        for row in &rows {
             assert!(
                 row.get("metadata").is_none() && row.get("calls").is_none(),
                 "{row}"
             );
         }
         assert!(
-            full["auto_retrieved_context"]["items"][0]
-                .get("metadata")
-                .is_some(),
+            delivered_rows(&full["auto_retrieved_context"])
+                .iter()
+                .any(|row| row.get("metadata").is_some()),
             "include_metadata: true keeps each memory's metadata"
         );
         let keys = |v: &Value| -> Vec<String> {
@@ -20027,6 +21068,162 @@ exit 0
             panic!("create child failed: {reply} -- {e}");
         });
         parsed["id"].as_str().expect("child id").to_string()
+    }
+
+    #[tokio::test]
+    async fn public_task_prompt_omits_restricted_rule_but_caller_reply_can_include_it() {
+        let store = temp_store().await;
+        store.init("OnceNs").await.expect("init probe");
+        let public_rule = MemoryPayload {
+            content: "ALWAYS: public rule".to_string(),
+            user_id: "owner".to_string(),
+            memory_type: "rule".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({"pinned": true, "governs": ["global"]}),
+        };
+        let secret_rule = MemoryPayload {
+            content: "ALWAYS: secret rule".to_string(),
+            user_id: "owner".to_string(),
+            memory_type: "rule".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({"pinned": true, "governs": ["global"], "visible_to": ["alice"]}),
+        };
+        store
+            .upsert("OnceNs", "pub-rule", vec![0.1; 4], public_rule)
+            .await
+            .unwrap();
+        store
+            .upsert("OnceNs", "sec-rule", vec![0.1; 4], secret_rule)
+            .await
+            .unwrap();
+        let payload = MemoryPayload {
+            content: "do work".to_string(),
+            user_id: "owner".to_string(),
+            memory_type: "task".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({}),
+        };
+        let (_ctx_admin, prompt_admin) = build_task_graph_context_with_delivery_for_principal(
+            &store,
+            "OnceNs",
+            "task-1",
+            &[0.1f32; 4],
+            &payload,
+            None,
+            "alice",
+        )
+        .await;
+        assert!(prompt_admin.contains("secret rule"));
+        assert!(prompt_admin.contains("public rule"));
+
+        let (_ctx_public, prompt_public) =
+            build_task_graph_context_public(&store, "OnceNs", "task-1", &[0.1f32; 4], &payload)
+                .await;
+        assert!(prompt_public.contains("public rule"));
+        assert!(!prompt_public.contains("secret rule"));
+        assert!(!prompt_public.contains("sec-rule"));
+
+        // Shared session file must use public-only rules.
+        let root = std::env::temp_dir().join(format!("ns-session-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join(".NeuroStrata")).unwrap();
+        // Minimal git repo marker so refresh doesn't bail? refresh checks registry root; but no registry row means warning+return.
+        // Instead test sanitizer directly for stored payload shape.
+        let mut stored_payload = payload.clone();
+        stored_payload.metadata = json!({"task": {"subagent_prompt_injection": prompt_admin}});
+        let sanitized =
+            task_payload_without_retired_entries(&store, "OnceNs", &stored_payload).await;
+        let sanitized_prompt = sanitized.metadata["task"]["subagent_prompt_injection"]
+            .as_str()
+            .unwrap_or("");
+        assert!(
+            sanitized_prompt.contains("public rule"),
+            "{sanitized_prompt}"
+        );
+        assert!(
+            !sanitized_prompt.contains("secret rule"),
+            "{sanitized_prompt}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn task_update_rebuilds_public_prompt_on_transition_to_in_progress() {
+        let store = store_with_namespace("MyProj").await;
+        // Restricted rule (caller would see if readable) + public rule.
+        let public_rule = MemoryPayload {
+            content: "ALWAYS: public rule".to_string(),
+            user_id: "owner".to_string(),
+            memory_type: "rule".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({"pinned": true, "governs": ["global"]}),
+        };
+        let secret_rule = MemoryPayload {
+            content: "ALWAYS: secret rule".to_string(),
+            user_id: "owner".to_string(),
+            memory_type: "rule".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({"pinned": true, "governs": ["global"], "visible_to": ["alice"]}),
+        };
+        store
+            .upsert("MyProj", "pub-rule", vec![0.1; 4], public_rule)
+            .await
+            .unwrap();
+        store
+            .upsert("MyProj", "sec-rule", vec![0.1; 4], secret_rule)
+            .await
+            .unwrap();
+
+        let create = handle_task_create(
+            json!({ "namespace": "MyProj", "title": "resume work", "include_context": false }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        let created: Value = serde_json::from_str(&create).expect("create json");
+        let id = created["id"].as_str().unwrap().to_string();
+        let (_, row0) = store.get("MyProj", &id).await.unwrap().unwrap();
+        assert!(
+            row0.metadata["task"]
+                .get("subagent_prompt_injection")
+                .is_none()
+                || row0.metadata["task"]["subagent_prompt_injection"]
+                    .as_str()
+                    .unwrap_or("")
+                    .is_empty()
+        );
+
+        let to_blocked = handle_task_update(
+            json!({ "namespace": "MyProj", "id": id, "status": "blocked", "note": "waiting", "session_id": "ses_a" }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        assert!(!to_blocked.starts_with("ERROR"), "{to_blocked}");
+
+        let to_ip = handle_task_update(
+            json!({ "namespace": "MyProj", "id": id, "status": "in_progress", "note": "resuming", "session_id": "ses_a" }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        assert!(!to_ip.starts_with("ERROR"), "{to_ip}");
+        let (_, row) = store.get("MyProj", &id).await.unwrap().unwrap();
+        let stored = row.metadata["task"]["subagent_prompt_injection"]
+            .as_str()
+            .unwrap_or("");
+        assert!(stored.contains("public rule"), "{stored}");
+        assert!(!stored.contains("secret rule"), "{stored}");
+        assert!(!stored.contains("sec-rule"), "{stored}");
     }
 
     #[tokio::test]
@@ -31665,6 +32862,7 @@ exit 0
     // dropping it at an await would let parallel tests race the environment.
     #[allow(clippy::await_holding_lock)]
     async fn the_stale_entry_check_reads_rows_outside_the_session_file_lock() {
+        let _hook_tests = STALE_READ_HOOK_TESTS.lock().await;
         let _env_guard = crate::daemon::project_root_env_test_lock();
         let store = store_with_namespace("MyProj").await;
         let root = git_checkout();
@@ -31984,12 +33182,116 @@ exit 0
         );
     }
 
+    /// A proof a claim for another worktree signs into the entry between the
+    /// cleanup's read and its write survives the cleanup of the entry's
+    /// local task: the task goes, the signed proof stays.
+    #[tokio::test]
+    async fn a_proof_signed_during_cleanup_survives_it() {
+        let _hook_tests = CLEAR_PHASE_HOOK_TESTS.lock().await;
+        ensure_test_credential_tokens();
+        let store = store_with_namespace("MyProj").await;
+        let root = git_checkout();
+        let session_path = test_session_path(root.path());
+        std::fs::create_dir_all(session_path.parent().unwrap()).unwrap();
+        let entry = json!({
+            "task_id": "t-local", "task_ids": ["t-local"], "status": "in_progress",
+            "updated_at": 1
+        });
+        std::fs::write(
+            &session_path,
+            json!({ "namespace": "MyProj", "sessions": { "ses-a": entry } }).to_string(),
+        )
+        .unwrap();
+        let canonical = session_attestation_canonical_root(root.path());
+        let att = session_attestation("MyProj", "ses-a", &canonical).unwrap();
+        // Between the phases the proof write signs the entry and keeps its
+        // stamp, as it does for an entry that names tasks.
+        let (hook_path, hook_att) = (session_path.clone(), att.clone());
+        set_clear_phase_hook(Some(Box::new(move |path: &std::path::Path| {
+            if path != hook_path.as_path() {
+                return;
+            }
+            let mut signed = entry.clone();
+            signed["attestation"] = json!(hook_att);
+            signed["proof"] = json!(true);
+            std::fs::write(
+                path,
+                json!({ "namespace": "MyProj", "sessions": { "ses-a": signed } }).to_string(),
+            )
+            .unwrap();
+        })));
+        let _guard = ClearPhaseHookGuard;
+        clear_finished_task_from_session_file(
+            &store,
+            "MyProj",
+            "t-local",
+            &[root.path().to_path_buf()],
+        )
+        .await;
+        let stored = stored_session(root.path());
+        let kept = &stored["sessions"]["ses-a"];
+        assert!(kept.get("task_id").is_none(), "{stored}");
+        assert_eq!(kept["attestation"], json!(att), "{stored}");
+    }
+
+    /// A proof that was already signed at the cleanup's read, for a session
+    /// holding no claim then, and that a claim elsewhere signs again before
+    /// the write, survives the cleanup with the new signature.
+    #[tokio::test]
+    async fn a_proof_signed_again_during_cleanup_survives_it() {
+        let _hook_tests = CLEAR_PHASE_HOOK_TESTS.lock().await;
+        ensure_test_credential_tokens();
+        let store = store_with_namespace("MyProj").await;
+        let root = git_checkout();
+        let session_path = test_session_path(root.path());
+        std::fs::create_dir_all(session_path.parent().unwrap()).unwrap();
+        let canonical = session_attestation_canonical_root(root.path());
+        let aged = chrono::Utc::now().timestamp() - 600;
+        let old = session_attestation_at("MyProj", "ses-a", &canonical, aged).unwrap();
+        let entry = json!({
+            "task_id": "t-local", "task_ids": ["t-local"], "status": "in_progress",
+            "updated_at": 1, "proof": true, "attestation": old
+        });
+        std::fs::write(
+            &session_path,
+            json!({ "namespace": "MyProj", "sessions": { "ses-a": entry } }).to_string(),
+        )
+        .unwrap();
+        let fresh = session_attestation("MyProj", "ses-a", &canonical).unwrap();
+        let (hook_path, hook_att) = (session_path.clone(), fresh.clone());
+        set_clear_phase_hook(Some(Box::new(move |path: &std::path::Path| {
+            if path != hook_path.as_path() {
+                return;
+            }
+            let mut signed = entry.clone();
+            signed["attestation"] = json!(hook_att);
+            std::fs::write(
+                path,
+                json!({ "namespace": "MyProj", "sessions": { "ses-a": signed } }).to_string(),
+            )
+            .unwrap();
+        })));
+        let _guard = ClearPhaseHookGuard;
+        clear_finished_task_from_session_file(
+            &store,
+            "MyProj",
+            "t-local",
+            &[root.path().to_path_buf()],
+        )
+        .await;
+        let stored = stored_session(root.path());
+        let kept = &stored["sessions"]["ses-a"];
+        assert!(kept.get("task_id").is_none(), "{stored}");
+        assert_eq!(kept["attestation"], json!(fresh), "{stored}");
+    }
+
     /// A same-session reclaim that lands between the cleanup's row read and
     /// its write keeps its claim: the stamps carry millisecond resolution,
     /// so a reclaim inside the same second still reads as newer than the
     /// observation (#517).
     #[tokio::test]
     async fn a_same_second_reclaim_survives_cleanup() {
+        let _hook_tests = CLEAR_PHASE_HOOK_TESTS.lock().await;
         let store = store_with_namespace("MyProj").await;
         let id = create_task(&store, "MyProj", "the work", 2).await;
         let root = git_checkout();
@@ -32072,6 +33374,7 @@ exit 0
     // dropping it at an await would let parallel tests race the environment.
     #[allow(clippy::await_holding_lock)]
     async fn a_reclaim_between_scan_and_write_survives_the_stale_drop() {
+        let _hook_tests = STALE_READ_HOOK_TESTS.lock().await;
         let _env_guard = crate::daemon::project_root_env_test_lock();
         let store = store_with_namespace("MyProj").await;
         let root = git_checkout();
@@ -32165,6 +33468,7 @@ exit 0
     /// (#517).
     #[tokio::test]
     async fn cleanup_reads_rows_outside_the_session_file_lock() {
+        let _hook_tests = STALE_READ_HOOK_TESTS.lock().await;
         let store = store_with_namespace("MyProj").await;
         let id = create_task(&store, "MyProj", "the work", 2).await;
         let sibling = create_task(&store, "MyProj", "held sibling", 2).await;
@@ -33181,6 +34485,7 @@ exit 0
     #[cfg(unix)]
     #[tokio::test]
     async fn session_file_cleanup_surfaces_a_write_phase_lock_error() {
+        let _hook_tests = CLEAR_PHASE_HOOK_TESTS.lock().await;
         let store = store_with_namespace("MyProj").await;
         let id = create_task(&store, "MyProj", "the work", 2).await;
         let dir = tempfile::tempdir().unwrap();
@@ -33235,6 +34540,7 @@ exit 0
     #[cfg(unix)]
     #[tokio::test]
     async fn session_file_cleanup_ignores_a_file_swapped_to_a_symlink_between_phases() {
+        let _hook_tests = CLEAR_PHASE_HOOK_TESTS.lock().await;
         let store = store_with_namespace("MyProj").await;
         let id = create_task(&store, "MyProj", "the work", 2).await;
         let dir = tempfile::tempdir().unwrap();
@@ -33280,6 +34586,7 @@ exit 0
     /// error and never a reason to recreate it.
     #[tokio::test]
     async fn session_file_cleanup_tolerates_a_file_removed_between_phases() {
+        let _hook_tests = CLEAR_PHASE_HOOK_TESTS.lock().await;
         let store = store_with_namespace("MyProj").await;
         let id = create_task(&store, "MyProj", "the work", 2).await;
         let dir = tempfile::tempdir().unwrap();
@@ -34750,6 +36057,8 @@ exit 0
                 stale: Vec::new(),
                 verified_live: live.clone(),
                 unverified: std::collections::HashSet::new(),
+                proof: None,
+                proof_at_scan: std::collections::HashMap::new(),
             },
             None,
             &session_home_dirs(),
@@ -34784,6 +36093,8 @@ exit 0
                 stale: Vec::new(),
                 verified_live: live.clone(),
                 unverified: std::collections::HashSet::new(),
+                proof: None,
+                proof_at_scan: std::collections::HashMap::new(),
             },
             None,
             &session_home_dirs(),
@@ -34839,6 +36150,8 @@ exit 0
                 stale: Vec::new(),
                 verified_live: live.clone(),
                 unverified: std::collections::HashSet::new(),
+                proof: None,
+                proof_at_scan: std::collections::HashMap::new(),
             },
             None,
             &session_home_dirs(),
@@ -34893,6 +36206,8 @@ exit 0
                 stale: vec![("ses-b".to_string(), "neurostrata-b".to_string())],
                 verified_live: std::collections::HashSet::new(),
                 unverified: std::collections::HashSet::new(),
+                proof: None,
+                proof_at_scan: std::collections::HashMap::new(),
             },
             Some(observed_at),
             // not verified live (scan said stale)
@@ -34972,6 +36287,8 @@ exit 0
                     stale: vec![("ses-b".to_string(), "neurostrata-b".to_string())],
                     verified_live: std::collections::HashSet::new(),
                     unverified: std::collections::HashSet::new(),
+                    proof: None,
+                    proof_at_scan: std::collections::HashMap::new(),
                 },
                 Some(observed_at),
                 &session_home_dirs(),
@@ -35049,6 +36366,8 @@ exit 0
                 stale: Vec::new(),
                 verified_live: std::collections::HashSet::new(),
                 unverified: unverified.clone(),
+                proof: None,
+                proof_at_scan: std::collections::HashMap::new(),
             },
             None,
             &session_home_dirs(),
@@ -35084,8 +36403,12 @@ exit 0
             &faulty,
             "NeuroStrata",
             vec![
-                ("ses-unreadable".to_string(), "t-unreadable".to_string()),
-                ("ses-empty".to_string(), String::new()),
+                (
+                    "ses-unreadable".to_string(),
+                    "t-unreadable".to_string(),
+                    Some(false),
+                ),
+                ("ses-empty".to_string(), String::new(), Some(false)),
             ],
         )
         .await;
@@ -35106,6 +36429,194 @@ exit 0
             scan.stale,
             vec![("ses-empty".to_string(), String::new())],
             "an entry with no task id is stale"
+        );
+    }
+
+    /// A proof write whose Golden Rules read fails keeps the folder's rules
+    /// as they are and still writes the proof.
+    #[tokio::test]
+    async fn a_proof_write_keeps_the_folder_rules_when_they_cannot_be_read() {
+        ensure_test_credential_tokens();
+        let inner = store_with_namespace("MyProj").await;
+        let caller = git_checkout();
+        let work = git_checkout();
+        let id = create_task(&inner, "MyProj", "work elsewhere", 2).await;
+        let reply = handle_task_claim(
+            json!({
+                "namespace": "MyProj", "id": id, "session_id": "ses-a",
+                "cwd": work.path().to_string_lossy()
+            }),
+            inner.clone(),
+        )
+        .await;
+        assert!(!reply.starts_with("ERROR"), "{reply}");
+        let path = test_session_path(caller.path());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            json!({ "namespace": "MyProj", "golden_rules": ["keep me"] }).to_string(),
+        )
+        .unwrap();
+        let faulty: Arc<dyn VectorStore> = Arc::new(FaultStore {
+            fail_list_namespace: Some("global".to_string()),
+            ..FaultStore::new(inner)
+        });
+        assert!(
+            write_session_proof(&faulty, caller.path(), "MyProj", &[id.as_str()], "ses-a").await
+        );
+        let file = stored_session(caller.path());
+        assert_eq!(file["golden_rules"], json!(["keep me"]), "{file}");
+        assert!(
+            file["sessions"]["ses-a"]["attestation"].is_string(),
+            "{file}"
+        );
+    }
+
+    /// A store failure while the cleanup asks whether the session still
+    /// holds a claim elsewhere keeps the session's signed proof: the entry
+    /// loses the finished task, not its attestation. A later refresh drops it
+    /// once the session holds nothing.
+    #[tokio::test]
+    async fn a_failed_claim_lookup_keeps_the_signed_proof_at_cleanup() {
+        ensure_test_credential_tokens();
+        let inner = store_with_namespace("MyProj").await;
+        let faulty: Arc<dyn VectorStore> = Arc::new(FaultStore {
+            fail_list: true,
+            ..FaultStore::new(inner)
+        });
+        let root = tempfile::tempdir().unwrap();
+        let canonical = session_attestation_canonical_root(root.path());
+        let att = session_attestation("MyProj", "ses-a", &canonical).expect("attestation");
+        let ns_dir = root.path().join(".NeuroStrata");
+        std::fs::create_dir_all(&ns_dir).unwrap();
+        std::fs::write(
+            ns_dir.join("active_session.json"),
+            json!({
+                "namespace": "MyProj",
+                "sessions": { "ses-a": {
+                    "task_id": "t-done", "task_ids": ["t-done"], "status": "in_progress",
+                    "attestation": att, "updated_at": 0, "proof": true
+                } }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        clear_finished_task_from_session_file(
+            &faulty,
+            "MyProj",
+            "t-done",
+            &[root.path().to_path_buf()],
+        )
+        .await;
+        let file: Value = serde_json::from_str(
+            &std::fs::read_to_string(ns_dir.join("active_session.json")).unwrap(),
+        )
+        .unwrap();
+        let entry = &file["sessions"]["ses-a"];
+        assert!(entry.get("task_id").is_none(), "{file}");
+        assert_eq!(entry["attestation"], json!(att), "{file}");
+    }
+
+    /// A takeover of the last task in a session's proof entry keeps the entry
+    /// without the task when the scan could not tell whether that session
+    /// still holds a claim elsewhere: its attestation stays as it is.
+    #[test]
+    fn a_takeover_keeps_an_unverified_sessions_proof() {
+        ensure_test_credential_tokens();
+        let root = git_checkout();
+        let ns_dir = root.path().join(".NeuroStrata");
+        std::fs::create_dir_all(&ns_dir).unwrap();
+        let canonical = session_attestation_canonical_root(root.path());
+        let att = session_attestation("NeuroStrata", "ses-a", &canonical).unwrap();
+        std::fs::write(
+            ns_dir.join("active_session.json"),
+            json!({
+                "namespace": "NeuroStrata",
+                "sessions": { "ses-a": {
+                    "task_id": "t-sub", "task_ids": ["t-sub"], "status": "in_progress",
+                    "attestation": att, "updated_at": 1, "proof": true
+                } }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let taken = MemoryPayload {
+            content: "sub".into(),
+            user_id: "k".into(),
+            memory_type: "task".into(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({"task":{"status":"in_progress","session_id":"ses-b","updated_at":"2026-06-01T00:00:00Z"}}),
+        };
+        let mut unverified = std::collections::HashSet::new();
+        unverified.insert("ses-a".to_string());
+        persist_session_file_classified(
+            root.path(),
+            "NeuroStrata",
+            &[],
+            Some(("t-sub", &taken)),
+            &SessionClaimScan {
+                stale: Vec::new(),
+                verified_live: std::collections::HashSet::new(),
+                unverified,
+                proof: None,
+                proof_at_scan: std::collections::HashMap::new(),
+            },
+            None,
+            &session_home_dirs(),
+        );
+        let stored = stored_session(root.path());
+        let entry = &stored["sessions"]["ses-a"];
+        assert!(entry.get("task_id").is_none(), "{stored}");
+        assert_eq!(entry["attestation"], json!(att), "{stored}");
+    }
+
+    /// The write signs a taskless proof again only when its copy under the
+    /// lock verifies: one that cannot be checked now (the verify key is
+    /// unreadable) is kept as it stands, not renewed, even though the scan
+    /// verified the session.
+    #[test]
+    fn persist_keeps_a_taskless_proof_it_cannot_verify_under_the_lock() {
+        ensure_test_credential_tokens();
+        let root = git_checkout();
+        let ns_dir = root.path().join(".NeuroStrata");
+        std::fs::create_dir_all(&ns_dir).unwrap();
+        let fabricated = format!("{}.{}", chrono::Utc::now().timestamp(), "0".repeat(64));
+        std::fs::write(
+            ns_dir.join("active_session.json"),
+            json!({
+                "namespace": "NeuroStrata",
+                "sessions": { "ses-a": {
+                    "attestation": fabricated, "updated_at": 1, "proof": true
+                } }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut live = std::collections::HashSet::new();
+        live.insert("ses-a".to_string());
+        VERIFY_KEY_UNREADABLE.with(|c| c.set(true));
+        persist_session_file_dropping_stale(
+            root.path(),
+            "NeuroStrata",
+            None,
+            &SessionClaimScan {
+                stale: Vec::new(),
+                verified_live: live,
+                unverified: std::collections::HashSet::new(),
+                proof: None,
+                proof_at_scan: std::collections::HashMap::new(),
+            },
+            None,
+            &session_home_dirs(),
+        );
+        VERIFY_KEY_UNREADABLE.with(|c| c.set(false));
+        let stored = stored_session(root.path());
+        assert_eq!(
+            stored["sessions"]["ses-a"]["attestation"],
+            json!(fabricated),
+            "{stored}"
         );
     }
 
@@ -35155,6 +36666,8 @@ exit 0
                 stale: vec![("ses-stale".to_string(), "neurostrata-old".to_string())],
                 verified_live: live.clone(),
                 unverified: std::collections::HashSet::new(),
+                proof: None,
+                proof_at_scan: std::collections::HashMap::new(),
             },
             Some(2_000),
             &session_home_dirs(),
@@ -35234,6 +36747,8 @@ exit 0
                 stale: Vec::new(),
                 verified_live: std::collections::HashSet::new(),
                 unverified: std::collections::HashSet::new(),
+                proof: None,
+                proof_at_scan: std::collections::HashMap::new(),
             },
             Some(2_000),
             &session_home_dirs(),
@@ -35265,6 +36780,8 @@ exit 0
                 stale: Vec::new(),
                 verified_live: live.clone(),
                 unverified: std::collections::HashSet::new(),
+                proof: None,
+                proof_at_scan: std::collections::HashMap::new(),
             },
             Some(2_000),
             &session_home_dirs(),
@@ -35383,6 +36900,8 @@ exit 0
                     stale: Vec::new(),
                     verified_live: live.clone(),
                     unverified: std::collections::HashSet::new(),
+                    proof: None,
+                    proof_at_scan: std::collections::HashMap::new(),
                 },
                 None,
                 &session_home_dirs(),
@@ -35454,6 +36973,8 @@ exit 0
                 stale: Vec::new(),
                 verified_live: live.clone(),
                 unverified: std::collections::HashSet::new(),
+                proof: None,
+                proof_at_scan: std::collections::HashMap::new(),
             },
             None,
             &session_home_dirs(),
@@ -43222,6 +44743,50 @@ exit 0
             .await
             .expect("seed M1 rule");
 
+        // M2: a normative rule no context list carries, so it stays eligible
+        // as a bridge target. Its orthogonal vector keeps it out of the top-5
+        // retrieved rows the zero query vector returns.
+        let m2_id = "mem-rule-m2".to_string();
+        store
+            .upsert(
+                "probe",
+                &m2_id,
+                vec![1.0f32, 0.0, 0.0, 0.0],
+                MemoryPayload {
+                    content: "quarterly metric rollup is archived".to_string(),
+                    user_id: "owner".to_string(),
+                    memory_type: "rule".to_string(),
+                    agent_name: None,
+                    location: "src/data.rs".to_string(),
+                    location_lines: String::new(),
+                    metadata: json!({"domain": "data", "source": "owner 2026-11-07"}),
+                },
+            )
+            .await
+            .expect("seed M2 rule");
+        // Filler rows at distance 0 fill the top-5, so M2 (distance 1) is not
+        // retrieved and cannot appear in any context list.
+        for i in 1..=2 {
+            let id = format!("zz-filler-{i}");
+            store
+                .upsert(
+                    "probe",
+                    &id,
+                    vec![0.0f32; 4],
+                    MemoryPayload {
+                        content: format!("filler row {i}"),
+                        user_id: "owner".to_string(),
+                        memory_type: "code_ast".to_string(),
+                        agent_name: None,
+                        location: format!("src/filler_{i}.rs"),
+                        location_lines: String::new(),
+                        metadata: json!({}),
+                    },
+                )
+                .await
+                .expect("seed filler");
+        }
+
         // File B: plugins/core/index.ts (frontend domain), structural anchor.
         let file_b_id = "mem-file-b".to_string();
         store
@@ -43274,6 +44839,8 @@ exit 0
         for (rel, a, b) in [
             ("DEPENDS_ON", "mem-file-b", "mem-via"),
             ("RELATES_TO", "mem-via", "mem-rule-m1"),
+            // 2-hop path to a target no context list carries.
+            ("RELATES_TO", "mem-via", "mem-rule-m2"),
         ] {
             ladybug
                 .with_conn(move |conn| {
@@ -43356,8 +44923,13 @@ exit 0
         let bridge = cb.first().expect("at least one bridge");
         assert_eq!(
             bridge.get("id").and_then(|v| v.as_str()),
-            Some("mem-rule-m1"),
-            "bridge target must be M1: {bridge:?}"
+            Some("mem-rule-m2"),
+            "bridge target must be the rule no list carries: {bridge:?}"
+        );
+        assert!(
+            cb.iter()
+                .all(|b| b.get("id").and_then(|v| v.as_str()) != Some("mem-rule-m1")),
+            "an id already emitted in a context list is never a bridge target: {cb:?}"
         );
         assert!(
             bridge
@@ -43374,6 +44946,10 @@ exit 0
         assert!(
             prompt.contains("mem-rule-m1"),
             "prompt references M1: {prompt}"
+        );
+        assert!(
+            prompt.contains("mem-rule-m2"),
+            "prompt references the bridge target M2: {prompt}"
         );
 
         // Over the size target the code rows go, then the bridges, then the
@@ -43488,6 +45064,7 @@ exit 0
                     evidence: None,
                 }],
                 Vec::new(),
+                "admin",
             );
             assert_eq!(
                 eligible
@@ -45603,6 +47180,84 @@ exit 0
         }
     }
 
+    #[tokio::test]
+    async fn restricted_rule_does_not_leak_into_task_context_hits() {
+        let store = temp_store().await;
+        store.init("OnceNs").await.expect("init probe");
+        store
+            .upsert(
+                "OnceNs",
+                "public-fact",
+                vec![0.5f32; 4],
+                MemoryPayload {
+                    content: "public fact".to_string(),
+                    user_id: "owner".to_string(),
+                    memory_type: "fact".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: json!({}),
+                },
+            )
+            .await
+            .expect("seed fact");
+        store
+            .upsert(
+                "OnceNs",
+                "secret-rule",
+                vec![0.5f32; 4],
+                MemoryPayload {
+                    content: "secret rule content".to_string(),
+                    user_id: "owner".to_string(),
+                    memory_type: "rule".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: json!({"pinned": true, "visible_to": ["alice"]}),
+                },
+            )
+            .await
+            .expect("seed restricted rule");
+        let payload = MemoryPayload {
+            content: "secret rule task".to_string(),
+            user_id: "owner".to_string(),
+            memory_type: "task".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({}),
+        };
+        let (ctx, prompt) = build_task_graph_context_with_delivery_for_principal(
+            &store,
+            "OnceNs",
+            "task-1",
+            &[0.5f32; 4],
+            &payload,
+            None,
+            "bob",
+        )
+        .await;
+        for list in [
+            "golden_rules",
+            "items",
+            "normative_memories",
+            "structural_anchors",
+        ] {
+            let ids: Vec<String> = ctx[list]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|r| r.get("id").and_then(Value::as_str).map(str::to_string))
+                .collect();
+            assert!(
+                !ids.iter().any(|id| id == "secret-rule"),
+                "{list} leaked restricted rule: {ctx}"
+            );
+        }
+        assert!(!prompt.contains("secret-rule"), "{prompt}");
+        assert!(!prompt.contains("secret rule content"), "{prompt}");
+    }
+
     // Rules over 3,500 chars on their own: every rule still arrives whole, and
     // the fact row stays.
     #[tokio::test]
@@ -45665,8 +47320,15 @@ exit 0
                 "golden rule {id} was cut or dropped"
             );
         }
-        let items = ctx["items"].as_array().unwrap();
-        assert!(items.iter().any(|row| row["id"] == "other-1"), "{ctx}");
+        let rows: Vec<&Value> = CONTEXT_MEMORY_LISTS
+            .iter()
+            .filter_map(|list| ctx[*list].as_array())
+            .flatten()
+            .collect();
+        assert!(
+            rows.iter().any(|row| row["id"] == "other-1"),
+            "the fact row is kept: {ctx}"
+        );
         assert!(prompt.contains("a fact that stays"), "{prompt}");
     }
 
@@ -45716,7 +47378,14 @@ exit 0
             ("row-3", "doc_section"),
             ("row-4", "rule"),
         ] {
-            seed_once(&store, id, kind, &format!("text of {id}"), json!({})).await;
+            // A project rule is delivered as a Golden Rule (pinned); search
+            // hits skip every rule row so a restricted rule cannot leak there.
+            let meta = if kind == "rule" {
+                json!({"pinned": true})
+            } else {
+                json!({})
+            };
+            seed_once(&store, id, kind, &format!("text of {id}"), meta).await;
         }
         let task = MemoryPayload {
             content: "once fixture work".to_string(),
@@ -45736,13 +47405,25 @@ exit 0
                 seed_once(&store, "golden", "rule", &"g".repeat(len), pinned).await;
                 let (ctx, prompt) =
                     build_task_graph_context(&store, "OnceNs", "task-1", &[0.5f32; 4], &task).await;
-                let items = ctx["items"].as_array().unwrap();
-                assert_eq!(items.len(), 4, "{ctx}");
-                let ranked: Vec<String> = items
+                // A row lands in exactly one of the memory lists (#743 dedupe):
+                // gather them all before judging presence or rank.
+                let rows: Vec<Value> = CONTEXT_MEMORY_LISTS
+                    .iter()
+                    .flat_map(|list| ctx[*list].as_array().cloned().unwrap_or_default())
+                    .collect();
+                for id in ["row-1", "row-2", "row-3", "row-4"] {
+                    assert_eq!(
+                        rows.iter().filter(|row| row["id"] == id).count(),
+                        1,
+                        "{id} appears exactly once across the context lists: {ctx}"
+                    );
+                }
+                let ranked: Vec<String> = rows
                     .iter()
                     .filter(|row| row["memory_type"] != "fact" && row["memory_type"] != "rule")
                     .map(|row| row["id"].as_str().unwrap().to_string())
                     .collect();
+                assert_eq!(ranked.len(), 2, "code and doc rows: {ctx}");
                 assert!(prompt.contains(&"g".repeat(len)), "{prompt}");
                 for id in ["row-2", "row-4"] {
                     assert!(prompt.contains(&format!("text of {id}")), "{prompt}");
@@ -46321,6 +48002,9 @@ exit 0
         /// Fail every delete, to reach the outbox row's retained-on-error leg.
         fail_delete: std::sync::atomic::AtomicBool,
         fail_list: bool,
+        /// Fail only the lists of this namespace (e.g. `global`, where the
+        /// Golden Rules are read).
+        fail_list_namespace: Option<String>,
         /// Fail the bounded task-row lookup instead (F0342): the related-rulings
         /// stage no longer reads the full list, so its error path is injected here.
         fail_task_rows: bool,
@@ -46350,6 +48034,7 @@ exit 0
                 hide_extracted_on_call: None,
                 fail_delete: std::sync::atomic::AtomicBool::new(false),
                 fail_list: false,
+                fail_list_namespace: None,
                 fail_task_rows: false,
                 fail_reconcile_contains_parents_once: std::sync::atomic::AtomicBool::new(false),
                 fail_get_id: None,
@@ -46432,7 +48117,10 @@ exit 0
             user_id: Option<&str>,
             memory_type: Option<&str>,
         ) -> anyhow::Result<Vec<SearchResult>> {
-            if self.fail_list || self.list_armed.load(std::sync::atomic::Ordering::SeqCst) {
+            if self.fail_list
+                || self.list_armed.load(std::sync::atomic::Ordering::SeqCst)
+                || self.fail_list_namespace.as_deref() == Some(namespace)
+            {
                 anyhow::bail!("{}", self.list_failure_message);
             }
             let after_commit = self
