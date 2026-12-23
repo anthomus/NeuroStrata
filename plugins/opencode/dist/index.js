@@ -9251,15 +9251,12 @@ function clearPendingRecallKeys() {
  *  its session and its agent, either of which may be missing. A subagent's
  *  block is its own, never its parent's or a sibling's. */
 function recallCaller(primary, secondary) {
-    for (const src of [primary, secondary]) {
-        if (!src)
-            continue;
-        const sid = hostSessionOf(src) ?? null;
-        const agent = asString(src.agent_id) ?? asString(src.agentId) ?? null;
-        if (sid || agent)
-            return [sid, agent];
-    }
-    return undefined;
+    // Each from whichever object names it: a host may wrap the arguments with
+    // one and put the other inside.
+    const agentOf = (src) => asString(src?.agent_id) ?? asString(src?.agentId);
+    const sid = hostSessionOf(primary) ?? hostSessionOf(secondary) ?? null;
+    const agent = agentOf(primary) ?? agentOf(secondary) ?? null;
+    return sid || agent ? [sid, agent] : undefined;
 }
 function extractRecallSessionKey(primary, secondary) {
     const caller = recallCaller(primary, secondary);
@@ -9282,14 +9279,14 @@ function extractRecallCallKey(primary, secondary) {
     }
     return undefined;
 }
-/** Drops `entry` from the order and its text from `pendingRecallBlocks`. */
+/** Drops `entry` from the order and from `pendingRecallBlocks`, which runs
+ *  beside the order one for one. */
 function forgetPendingRecall(entry) {
     const at = pendingRecallOrder.indexOf(entry);
-    if (at !== -1)
-        pendingRecallOrder.splice(at, 1);
-    const idx = pendingRecallBlocks.indexOf(entry.block);
-    if (idx !== -1)
-        pendingRecallBlocks.splice(idx, 1);
+    if (at === -1)
+        return;
+    pendingRecallOrder.splice(at, 1);
+    pendingRecallBlocks.splice(at, 1);
 }
 /** Takes the oldest entry of the queue under `key`. */
 function shiftPendingQueue(key) {
