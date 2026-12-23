@@ -8843,7 +8843,7 @@ pub(crate) fn claim_lock(task_id: &str) -> Arc<tokio::sync::Mutex<()>> {
 static PARENT_LOCKS: OnceLock<StdMutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>> =
     OnceLock::new();
 
-fn parent_lock(namespace: &str) -> Arc<tokio::sync::Mutex<()>> {
+pub(crate) fn parent_lock(namespace: &str) -> Arc<tokio::sync::Mutex<()>> {
     let registry = PARENT_LOCKS.get_or_init(|| StdMutex::new(HashMap::new()));
     let mut map = registry.lock().unwrap_or_else(|e| e.into_inner());
     map.retain(|_, lock| lock.strong_count() > 0);
@@ -9281,6 +9281,26 @@ pub(crate) struct Takeover<'a> {
     pub principal: Option<&'a str>,
 }
 
+/// The task that replaced this one, as its row names it. A blank id names
+/// none.
+pub(crate) fn replaced_by(payload: &MemoryPayload, now: i64) -> Option<&str> {
+    payload
+        .metadata
+        .get("superseded_by")
+        .and_then(Value::as_str)
+        .filter(|new| !new.trim().is_empty())
+        .filter(|_| gate::is_retired(&payload.metadata, now))
+}
+
+/// Why a replaced task can be neither claimed nor started.
+fn refuse_replaced(task: &Task, now: i64) -> Option<String> {
+    let new = replaced_by(&task.payload, now)?;
+    Some(format!(
+        "ERROR: task {} was replaced by {new}. Claim {new} instead.",
+        task.id
+    ))
+}
+
 /// The only place a claim is decided (task_claim, and task_update's
 /// open -> in_progress): the kernel judges the caller's relation to the holder
 /// and the claim's liveness, and this writes the result. `ctx` is the history
@@ -9302,6 +9322,10 @@ pub(crate) async fn claim_into(
     now: i64,
     takeover: Option<Takeover<'_>>,
 ) -> Result<ClaimOutcome, String> {
+    // The work goes on in the replacement; a claim here would hold history.
+    if let Some(refused) = refuse_replaced(task, now) {
+        return Err(refused);
+    }
     let session = holder.session_id.clone();
     let real = claim::is_session(Some(&session));
     // A caller without a session keeps main's path, which has no takeover.
@@ -10599,7 +10623,24 @@ pub async fn handle_task_update(
             spawned_from_of(&task.payload).unwrap_or_default()
         );
     }
+    let read_at = chrono::Utc::now().timestamp();
+    // A parent move on a replaced row would hang history under a live parent.
+    // The work goes on in the replacement.
+    if has_parent && gate::is_retired(&task.payload.metadata, read_at) {
+        return match replaced_by(&task.payload, read_at) {
+            Some(new) => format!("ERROR: task {id} was replaced by {new}. Update {new} instead."),
+            None => format!("ERROR: task {id} is retired, so its parent cannot change."),
+        };
+    }
     let from = task.status();
+    // Checked here as well as in `claim_into`, which a move without a session
+    // does not reach, and before the holder check, whose refusal would send
+    // the caller to wait for a task that is history.
+    if target == Some(Status::InProgress) && from != Status::InProgress {
+        if let Some(refused) = refuse_replaced(&task, read_at) {
+            return refused;
+        }
+    }
     // A status transition OR any non-status field change requires holder
     // ownership. Evaluate the non-status fields independently of whether a
     // status was supplied: a caller that echoes the current status alongside a
