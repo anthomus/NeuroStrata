@@ -1726,6 +1726,122 @@ test('the working-set session start frame lists them too', async () => {
   }
 })
 
+// Claude Code cancels a SessionEnd hook that runs past its limit. Each runner
+// that ships is stopped here in its first request: the three packages' own, and
+// the generic one the installer gives the other harnesses.
+test('an end hook stopped mid-request still reports the end on the next start', async () => {
+  const embedded = readFileSync(
+    new URL('../../src/task/harness_plugins.rs', import.meta.url),
+    'utf8'
+  ).match(/const CLI_HOOK_RUNNER_MJS: &str = r#"([\s\S]*?)"#;/)
+  assert.ok(embedded, 'CLI_HOOK_RUNNER_MJS must be extractable')
+  for (const kind of ['claude', 'codex', 'github-cli', 'generic']) {
+    const seen = []
+    let hang = true
+    let asked
+    const firstRequest = new Promise((done) => (asked = done))
+    const server = http.createServer((req, res) => {
+      let body = ''
+      req.on('data', (c) => (body += c))
+      req.on('end', () => {
+        asked(req.url)
+        if (hang) return
+        if (req.url !== '/session/event') {
+          res.writeHead(503)
+          res.end()
+          return
+        }
+        seen.push(JSON.parse(body))
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ ok: true, did: [], skipped: null }))
+      })
+    })
+    await new Promise((done) => server.listen(0, '127.0.0.1', done))
+    const { base, repo } = lifecycleRepo(
+      `http://127.0.0.1:${server.address().port}/mcp`
+    )
+    let end
+    try {
+      let runner = RUNNER
+      if (kind === 'codex' || kind === 'github-cli')
+        runner = fileURLToPath(
+          new URL(`../${kind}/cli-hook.mjs`, import.meta.url)
+        )
+      if (kind === 'generic') {
+        const dir = join(repo, '.NeuroStrata', 'plugins', 'opencode')
+        mkdirSync(join(dir, 'dist'), { recursive: true })
+        copyFileSync(
+          fileURLToPath(new URL('../opencode/dist/index.js', import.meta.url)),
+          join(dir, 'dist', 'index.js')
+        )
+        writeFileSync(
+          join(dir, 'package.json'),
+          JSON.stringify({ type: 'module' })
+        )
+        runner = join(dir, 'cli-hook.mjs')
+        writeFileSync(runner, embedded[1])
+      }
+      const env = runnerEnv({ CLAUDE_PROJECT_DIR: repo, CLAUDE_PID: '4242' })
+      const spawnHook = (event) => {
+        const child = spawnAsync(process.execPath, [runner], {
+          cwd: repo,
+          env,
+          stdio: ['pipe', 'ignore', 'pipe']
+        })
+        let stderr = ''
+        child.stderr.on('data', (c) => (stderr += c))
+        const closed = new Promise((done) =>
+          child.on('close', (code) => done(`exit ${code}: ${stderr}`))
+        )
+        child.stdin.end(JSON.stringify({ cwd: repo, ...event }))
+        return { child, closed }
+      }
+      end = spawnHook({
+        hook_event_name: 'SessionEnd',
+        session_id: 'ses-a',
+        reason: 'clear'
+      })
+      const limit = setTimeout(() => end.child.kill(), 20000)
+      const first = await Promise.race([firstRequest, end.closed])
+      clearTimeout(limit)
+      assert.equal(first, '/session/event', kind)
+      end.child.kill()
+      await end.closed
+      const file = JSON.parse(
+        readFileSync(join(repo, '.NeuroStrata', 'active_session.json'), 'utf8')
+      )
+      assert.deepEqual(
+        (file.pending_events ?? []).map((e) => [
+          e.body.kind,
+          e.body.session_id
+        ]),
+        [['end', 'ses-a']],
+        kind
+      )
+      hang = false
+      await spawnHook({
+        hook_event_name: 'SessionStart',
+        session_id: 'ses-b',
+        source: 'clear'
+      }).closed
+      assert.deepEqual(
+        seen.map((r) => [r.kind, r.session_id, r.replaces]),
+        [
+          ['end', 'ses-a', undefined],
+          ['start', 'ses-b', 'ses-a']
+        ],
+        kind
+      )
+    } finally {
+      end?.child.kill()
+      await end?.closed
+      server.closeAllConnections?.()
+      server.close()
+      rmSync(base, { recursive: true, force: true })
+    }
+  }
+})
+
 test("a pending report goes out before the agent's own prefixed MCP call", async () => {
   const seen = []
   const server = http.createServer((req, res) => {

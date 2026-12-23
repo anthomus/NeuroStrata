@@ -18,6 +18,8 @@ import {
   readdirSync,
   realpathSync
 } from 'node:fs'
+import fs from 'node:fs'
+import { syncBuiltinESMExports } from 'node:module'
 import { tmpdir, homedir } from 'node:os'
 import { join, isAbsolute, relative, resolve, dirname, sep } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -272,7 +274,8 @@ function createMockDaemonServer({
   ledger = null,
   oldPlanner = false,
   taskListMode = 'ok',
-  conceptualBridges = null
+  conceptualBridges = null,
+  goldenRulesPrompt = null
 } = {}) {
   const counters = {
     memoriesForFile: 0,
@@ -387,6 +390,9 @@ function createMockDaemonServer({
                 : taskListMode === 'malformed-shape'
                   ? JSON.stringify({ unexpected: true })
                   : JSON.stringify({
+                      ...(goldenRulesPrompt
+                        ? { golden_rules_prompt: goldenRulesPrompt }
+                        : {}),
                       tasks:
                         taskListMode === 'missing-injection'
                           ? [
@@ -410,7 +416,6 @@ function createMockDaemonServer({
                               : (returnTask ?? [
                                   {
                                     id: 'task-d1',
-                                    session_id: 'sess-d1',
                                     status: 'in_progress',
                                     subagent_prompt_injection:
                                       '### Injected daemon context'
@@ -1544,7 +1549,7 @@ describe('resolveActiveTaskFromDaemon', () => {
         hooks: {}
       }
       await initialize(ctx)
-      const res = await resolveActiveTaskFromDaemon('ns', null, true)
+      const res = await resolveActiveTaskFromDaemon('ns', null, true, 'sess-d1')
       assert.equal(res.taskId, 'task-d1')
       assert.equal(res.sessionId, 'sess-d1')
       assert.equal(res.promptInjection, '### Injected daemon context')
@@ -8533,11 +8538,12 @@ export function resolveHookProjectDir(harness, event) {
 export const readHarnessConfig = () => ({});
 export const usableNamespace = () => undefined;
 export function isSubagentEvent() { return false; }
-export async function initialize() {}
+let checked;
+export async function initialize(ctx) { checked = ctx.capabilityCheck; }
 export async function onTurnEnd() {}
 export async function handleHookEvent() {
   if (on("THROW")) throw new Error("boom");
-  return { ran: "handleHookEvent" };
+  return { ran: on("CHECKED") ? "checked: " + checked : "handleHookEvent" };
 }
 export default { handleHookEvent };
 `
@@ -8570,7 +8576,8 @@ export default { handleHookEvent };
           'CLAUDE_PROJECT_DIR',
           'HANDLERS',
           'THROW',
-          'THROW_EARLY'
+          'THROW_EARLY',
+          'CHECKED'
         ]) {
           delete env[name]
         }
@@ -8605,6 +8612,22 @@ export default { handleHookEvent };
       [{ copilot: 'sessionStart' }, sessionStart, 0],
       [{ copilot: 'sessionEnd', flags: ['HANDLERS', 'THROW_EARLY'] }, {}, 0],
       [{ copilot: 'sessionEnd', flags: ['HANDLERS'] }, ran, 0],
+      // SessionEnd asks the daemon nothing before its report is saved.
+      [
+        { named: 'SessionEnd', flags: ['HANDLERS', 'CHECKED'] },
+        { ran: 'checked: false' },
+        0
+      ],
+      [
+        { copilot: 'sessionEnd', flags: ['HANDLERS', 'CHECKED'] },
+        { ran: 'checked: false' },
+        0
+      ],
+      [
+        { named: 'PreCompact', flags: ['HANDLERS', 'CHECKED'] },
+        { ran: 'checked: true' },
+        0
+      ],
       [{ named: 'SessionStart' }, sessionStart, 0],
       [{ named: 'SessionStart', flags: ['HANDLERS'] }, ran, 0],
       [{ named: 'PreCompact', flags: ['HANDLERS'] }, ran, 0],
@@ -9570,9 +9593,10 @@ describe('regression: variable-valued Code Mode task IDs / notes', () => {
 describe('resolveActiveTaskFromDaemon session/worktree scoping', () => {
   const root = process.cwd()
 
-  async function withDaemon(tasks, fn) {
+  async function withDaemon(tasks, fn, options = {}) {
     const { server, url, counters } = await createMockDaemonServer({
-      returnTask: tasks
+      returnTask: tasks,
+      ...options
     })
     try {
       resetClientForTesting()
@@ -9722,13 +9746,45 @@ describe('resolveActiveTaskFromDaemon session/worktree scoping', () => {
     })
   })
 
-  it('honors an explicit preferredTaskId across sessions and adopts its session', async () => {
+  it('honors an explicit preferredTaskId when no session is known and adopts its session', async () => {
+    const tasks = [
+      {
+        id: 'first',
+        status: 'in_progress',
+        subagent_prompt_injection: 'FIRST'
+      },
+      {
+        id: 'preferred',
+        session_id: 'ses-preferred',
+        worktree: '/tmp/other-wt',
+        status: 'in_progress',
+        subagent_prompt_injection: 'PREFERRED'
+      }
+    ]
+    await withDaemon(tasks, async () => {
+      const res = await resolveActiveTaskFromDaemon(
+        'scope-ns',
+        'preferred',
+        true
+      )
+      assert.equal(res.taskId, 'preferred')
+      assert.equal(res.sessionId, 'ses-preferred')
+      assert.equal(
+        getTrackingState().activeSessionId,
+        'ses-preferred',
+        'explicit preference may adopt a session when none is known'
+      )
+    })
+  })
+
+  it('never hands a preferred task of another session to a known session', async () => {
     const tasks = [
       {
         id: 'mine',
         session_id: 'ses-mine',
         worktree: root,
-        status: 'in_progress'
+        status: 'in_progress',
+        subagent_prompt_injection: 'MINE'
       },
       {
         id: 'preferred',
@@ -9745,13 +9801,294 @@ describe('resolveActiveTaskFromDaemon session/worktree scoping', () => {
         'preferred',
         true
       )
-      assert.equal(res.taskId, 'preferred')
-      assert.equal(res.sessionId, 'ses-preferred')
+      assert.equal(res.taskId, 'mine')
+      assert.equal(res.promptInjection, 'MINE')
       assert.equal(
         getTrackingState().activeSessionId,
-        'ses-preferred',
-        'explicit preference may adopt a session'
+        'ses-mine',
+        'a preferred task never switches a known session'
       )
+    })
+  })
+
+  it('with no session, skips tasks that name one and takes the first unowned in-progress', async () => {
+    const tasks = [
+      {
+        id: 'owned',
+        session_id: 'ses-other',
+        status: 'in_progress',
+        subagent_prompt_injection: 'OWNED'
+      },
+      {
+        id: 'unowned',
+        status: 'in_progress',
+        subagent_prompt_injection: 'UNOWNED'
+      }
+    ]
+    await withDaemon(tasks, async () => {
+      const res = await resolveActiveTaskFromDaemon('scope-ns', null, true)
+      assert.equal(res.taskId, 'unowned')
+      assert.equal(res.promptInjection, 'UNOWNED')
+      assert.equal(getTrackingState().activeSessionId, null)
+    })
+  })
+
+  it('with no session, prefers a worktree task without a session id', async () => {
+    const tasks = [
+      {
+        id: 'first',
+        status: 'in_progress',
+        subagent_prompt_injection: 'FIRST'
+      },
+      {
+        id: 'worktree',
+        worktree: root,
+        status: 'in_progress',
+        subagent_prompt_injection: 'WORKTREE'
+      }
+    ]
+    await withDaemon(tasks, async () => {
+      const res = await resolveActiveTaskFromDaemon('scope-ns', null, true)
+      assert.equal(res.taskId, 'worktree')
+      assert.equal(res.promptInjection, 'WORKTREE')
+    })
+  })
+
+  it('with no session, falls to the first task without a session id when none is in progress', async () => {
+    const tasks = [
+      {
+        id: 'owned-open',
+        session_id: 'ses-other',
+        status: 'open'
+      },
+      { id: 'unowned-open', status: 'open' }
+    ]
+    await withDaemon(tasks, async () => {
+      const res = await resolveActiveTaskFromDaemon('scope-ns', null, true)
+      assert.equal(res.taskId, 'unowned-open')
+    })
+  })
+
+  it('a known session gets the Golden Rules when no task row carries its session', async () => {
+    const tasks = [
+      {
+        id: 'foreign',
+        session_id: 'ses-other',
+        status: 'in_progress',
+        subagent_prompt_injection: 'FOREIGN'
+      },
+      {
+        id: 'unowned',
+        status: 'in_progress',
+        subagent_prompt_injection: 'UNOWNED'
+      }
+    ]
+    await withDaemon(
+      tasks,
+      async () => {
+        await seedSession('ses-mine')
+        const res = await resolveActiveTaskFromDaemon('scope-ns', null, true)
+        assert.equal(res.taskId, null)
+        assert.equal(res.promptInjection, 'GOLDEN_RULES')
+        assert.equal(res.promptInjectionState, 'available')
+      },
+      { goldenRulesPrompt: 'GOLDEN_RULES' }
+    )
+  })
+})
+
+// ──────────────────────────────────────────────────────────────────────
+// SubagentStart: the event's session owns the task context.
+// ──────────────────────────────────────────────────────────────────────
+
+describe('SubagentStart resolves the event session', () => {
+  async function withDaemon({ tasks, projectDir, ...options }, fn) {
+    const { server, url } = await createMockDaemonServer({
+      returnTask: tasks,
+      ...options
+    })
+    try {
+      resetClientForTesting()
+      await initialize({
+        config: {
+          namespace: 'sub-ns',
+          endpoint: url,
+          bearerToken: 'tok',
+          strictMode: false,
+          requestTimeoutMs: 2000
+        },
+        projectDir,
+        tool: { hook: async () => {} },
+        hooks: {}
+      })
+      return await fn()
+    } finally {
+      server.close()
+      resetModuleState()
+    }
+  }
+
+  it('injects the event session task, not another session first in-progress task', async () => {
+    const tasks = [
+      {
+        id: 'foreign',
+        session_id: 'ses-other',
+        status: 'in_progress',
+        subagent_prompt_injection: 'INJECTION_FOREIGN'
+      },
+      {
+        id: 'mine',
+        session_id: 'ses-mine',
+        status: 'in_progress',
+        subagent_prompt_injection: 'INJECTION_MINE'
+      }
+    ]
+    await withDaemon(
+      { tasks, projectDir: canonicalTempDir('ns-subagent-start-') },
+      async () => {
+        // A long-lived host may still hold another session's claim; the event
+        // session must win over it.
+        await handleHookEvent({
+          hook_event_name: 'PreToolUse',
+          tool_name: 'neurostrata_task_claim',
+          tool_input: { id: 'foreign', session_id: 'ses-other' }
+        })
+        assert.equal(getTrackingState().activeSessionId, 'ses-other')
+        const out = await handleHookEvent({
+          hook_event_name: 'SubagentStart',
+          session_id: 'ses-mine'
+        })
+        const context = out.hookSpecificOutput.additionalContext
+        assert.match(context, /INJECTION_MINE/)
+        assert.doesNotMatch(context, /INJECTION_FOREIGN/)
+        assert.equal(getTrackingState().activeSessionId, 'ses-mine')
+        assert.equal(getTrackingState().activeTaskId, 'mine')
+      }
+    )
+  })
+
+  it('starts a subagent with the Golden Rules when no task matches the session', async () => {
+    const tasks = [
+      {
+        id: 'foreign',
+        session_id: 'ses-other',
+        status: 'in_progress',
+        subagent_prompt_injection: 'INJECTION_FOREIGN'
+      }
+    ]
+    await withDaemon(
+      {
+        tasks,
+        projectDir: canonicalTempDir('ns-subagent-start-'),
+        goldenRulesPrompt: 'GOLDEN_RULES_MINE'
+      },
+      async () => {
+        const out = await handleHookEvent({
+          hook_event_name: 'SubagentStart',
+          session_id: 'ses-mine'
+        })
+        const context = out.hookSpecificOutput.additionalContext
+        assert.doesNotMatch(context, /INJECTION_FOREIGN/)
+        assert.doesNotMatch(context, /task context unavailable/)
+        assert.match(context, /GOLDEN_RULES_MINE/)
+        assert.equal(getTrackingState().activeTaskId, null)
+      }
+    )
+  })
+
+  it('never injects a task row that names no session into a known session', async () => {
+    const tasks = [
+      {
+        id: 'unowned',
+        status: 'in_progress',
+        subagent_prompt_injection: 'INJECTION_UNOWNED'
+      }
+    ]
+    await withDaemon(
+      {
+        tasks,
+        projectDir: canonicalTempDir('ns-subagent-start-'),
+        goldenRulesPrompt: 'GOLDEN_RULES_MINE'
+      },
+      async () => {
+        const out = await handleHookEvent({
+          hook_event_name: 'SubagentStart',
+          session_id: 'ses-mine'
+        })
+        const context = out.hookSpecificOutput.additionalContext
+        assert.doesNotMatch(context, /INJECTION_UNOWNED/)
+        assert.match(context, /GOLDEN_RULES_MINE/)
+      }
+    )
+  })
+
+  it('the event session claim wins over a persisted sibling task id', async () => {
+    const projectDir = canonicalTempDir('ns-subagent-start-')
+    mkdirSync(join(projectDir, '.NeuroStrata'), { recursive: true })
+    writeFileSync(
+      join(projectDir, '.NeuroStrata', 'active_session.json'),
+      JSON.stringify({ sessions: { 'ses-mine': { task_id: 'foreign' } } })
+    )
+    const tasks = [
+      {
+        id: 'foreign',
+        session_id: 'ses-other',
+        status: 'in_progress',
+        subagent_prompt_injection: 'INJECTION_FOREIGN'
+      },
+      {
+        id: 'mine',
+        session_id: 'ses-mine',
+        status: 'in_progress',
+        subagent_prompt_injection: 'INJECTION_MINE'
+      }
+    ]
+    await withDaemon({ tasks, projectDir }, async () => {
+      const out = await handleHookEvent({
+        hook_event_name: 'SubagentStart',
+        session_id: 'ses-mine'
+      })
+      const context = out.hookSpecificOutput.additionalContext
+      assert.match(context, /INJECTION_MINE/)
+      assert.doesNotMatch(context, /INJECTION_FOREIGN/)
+      assert.equal(getTrackingState().activeTaskId, 'mine')
+    })
+  })
+
+  it('uses persisted session state when the runner has no prior process state', async () => {
+    const projectDir = canonicalTempDir('ns-subagent-start-')
+    mkdirSync(join(projectDir, '.NeuroStrata'), { recursive: true })
+    writeFileSync(
+      join(projectDir, '.NeuroStrata', 'active_session.json'),
+      JSON.stringify({ sessions: { 'ses-mine': { task_id: 'task-b' } } })
+    )
+    // Two tasks of the same session tie on session rank; the persisted claim
+    // is what names the right one.
+    const tasks = [
+      {
+        id: 'task-a',
+        session_id: 'ses-mine',
+        status: 'in_progress',
+        subagent_prompt_injection: 'INJECTION_TASK_A'
+      },
+      {
+        id: 'task-b',
+        session_id: 'ses-mine',
+        status: 'in_progress',
+        subagent_prompt_injection: 'INJECTION_TASK_B'
+      }
+    ]
+    await withDaemon({ tasks, projectDir }, async () => {
+      assert.equal(getTrackingState().activeSessionId, null)
+      assert.equal(getTrackingState().activeTaskId, null)
+      const out = await handleHookEvent({
+        hook_event_name: 'SubagentStart',
+        session_id: 'ses-mine'
+      })
+      const context = out.hookSpecificOutput.additionalContext
+      assert.match(context, /INJECTION_TASK_B/)
+      assert.doesNotMatch(context, /INJECTION_TASK_A/)
+      assert.equal(getTrackingState().activeTaskId, 'task-b')
     })
   })
 })
@@ -18764,7 +19101,8 @@ describe('session start, end and compaction reports', () => {
 
 import {
   queuePendingSessionEvent,
-  sessionEventAuthBinding
+  sessionEventAuthBinding,
+  SESSION_LOCK_TIMEOUT_MS
 } from './dist/index.js'
 
 describe('pending lifecycle reports stay until the daemon takes them', () => {
@@ -18811,10 +19149,11 @@ describe('pending lifecycle reports stay until the daemon takes them', () => {
     return root
   }
 
-  const pendingOf = (root) =>
-    JSON.parse(
-      readFileSync(join(root, '.NeuroStrata', 'active_session.json'), 'utf8')
-    ).pending_events ?? []
+  const pendingOf = (root) => {
+    const path = join(root, '.NeuroStrata', 'active_session.json')
+    if (!existsSync(path)) return []
+    return JSON.parse(readFileSync(path, 'utf8')).pending_events ?? []
+  }
 
   const report = (kind, session) => ({
     namespace: 'LifecycleNs',
@@ -19315,6 +19654,306 @@ describe('pending lifecycle reports stay until the daemon takes them', () => {
       d.close()
       rmSync(root, { recursive: true, force: true })
     }
+  })
+
+  it('an end leaves a later start to its own session', async () => {
+    const d = await daemon(200)
+    const root = folder()
+    try {
+      queuePendingSessionEvent(
+        root,
+        { ...report('start', 'ses-b'), replaces: 'ses-a' },
+        Date.now() + 5000
+      )
+      const client = new LifecycleClient({
+        endpoint: d.endpoint,
+        token: null,
+        timeoutMs: 5000
+      })
+      await client.sendSessionEvent(report('end', 'ses-a'), root)
+      assert.deepEqual(
+        d.reports.map((r) => r.kind),
+        ['end']
+      )
+      assert.deepEqual(
+        pendingOf(root).map((e) => e.body.kind),
+        ['start']
+      )
+    } finally {
+      d.close()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('a clear end and the record the next start pairs with are one write', async () => {
+    const d = await daemon(200)
+    const root = folder()
+    try {
+      await lifecycleInitialize({
+        config: {
+          endpoint: d.endpoint,
+          namespace: 'LifecycleNs',
+          bearerToken: 't'
+        },
+        projectDir: root
+      })
+      const path = join(root, '.NeuroStrata', 'active_session.json')
+      const seen = []
+      const realRename = fs.renameSync
+      fs.renameSync = (from, to) => {
+        realRename(from, to)
+        if (String(to).endsWith('active_session.json')) {
+          const file = JSON.parse(readFileSync(path, 'utf8'))
+          seen.push([
+            (file.pending_events ?? []).map((e) => e.body.kind),
+            file.ending_sessions?.['4242']?.session_id
+          ])
+        }
+      }
+      syncBuiltinESMExports()
+      try {
+        await writeSessionHandoff(
+          {
+            hook_event_name: 'SessionEnd',
+            session_id: 'ses-a',
+            reason: 'clear'
+          },
+          { CLAUDE_PID: '4242' }
+        )
+      } finally {
+        fs.renameSync = realRename
+        syncBuiltinESMExports()
+      }
+      assert.deepEqual(seen[0], [['end'], 'ses-a'])
+      assert.deepEqual(
+        d.reports.map((r) => r.kind),
+        ['end']
+      )
+      assert.deepEqual(pendingOf(root), [])
+    } finally {
+      lifecycleReset()
+      d.close()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('a /clear end saved at the second try still brings its pairing', async () => {
+    const d = await daemon(200)
+    const root = folder()
+    const path = join(root, '.NeuroStrata', 'active_session.json')
+    const realRename = fs.renameSync
+    const pairings = []
+    try {
+      await lifecycleInitialize({
+        config: {
+          endpoint: d.endpoint,
+          namespace: 'LifecycleNs',
+          bearerToken: 't'
+        },
+        projectDir: root
+      })
+      let failed = 0
+      fs.renameSync = (from, to) => {
+        if (String(to).endsWith('active_session.json') && failed === 0) {
+          failed++
+          throw Object.assign(new Error('no space'), { code: 'ENOSPC' })
+        }
+        realRename(from, to)
+        if (String(to).endsWith('active_session.json'))
+          pairings.push(JSON.parse(readFileSync(path, 'utf8')).ending_sessions)
+      }
+      syncBuiltinESMExports()
+      await writeSessionHandoff(
+        { hook_event_name: 'SessionEnd', session_id: 'ses-a', reason: 'clear' },
+        { CLAUDE_PID: '4242' }
+      )
+      assert.equal(failed, 1)
+      assert.equal(pairings[0]?.['4242']?.session_id, 'ses-a')
+    } finally {
+      fs.renameSync = realRename
+      syncBuiltinESMExports()
+      lifecycleReset()
+      d.close()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('a /clear end at a full queue has its pairing on disk before the flush', async () => {
+    const d = await daemon(200)
+    const root = folder()
+    const realFetch = globalThis.fetch
+    try {
+      const now = Date.now()
+      for (let i = 0; i < 10; i++)
+        queuePendingSessionEvent(root, report('compact', `ses-${i}`), now + i)
+      const client = new LifecycleClient({
+        endpoint: d.endpoint,
+        token: null,
+        timeoutMs: 5000
+      })
+      const path = join(root, '.NeuroStrata', 'active_session.json')
+      let atFirstRequest
+      globalThis.fetch = async (url, init) => {
+        if (atFirstRequest === undefined)
+          atFirstRequest =
+            JSON.parse(readFileSync(path, 'utf8')).ending_sessions?.['4242']
+              ?.session_id ?? null
+        return realFetch(url, init)
+      }
+      await client.sendSessionEvent(report('end', 'ses-a'), root, undefined, {
+        ending: {
+          key: '4242',
+          entry: { session_id: 'ses-a', folder: root, at: Date.now() }
+        }
+      })
+      assert.equal(atFirstRequest, 'ses-a')
+    } finally {
+      globalThis.fetch = realFetch
+      d.close()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it("an end saved before its turn is left by the client's other flushes", async () => {
+    const d = await daemon(200)
+    const root = folder()
+    try {
+      const client = new LifecycleClient({
+        endpoint: d.endpoint,
+        token: null,
+        timeoutMs: 5000
+      })
+      const id = client.queueEnd(report('end', 'ses-a'), root)
+      assert.ok(id)
+      assert.equal(await client.flushSessionEvents(root), true)
+      assert.deepEqual(d.reports, [])
+      assert.deepEqual(
+        pendingOf(root).map((e) => e.body.kind),
+        ['end']
+      )
+      await client.sendSessionEvent(report('end', 'ses-a'), root, undefined, {
+        queuedId: id
+      })
+      assert.deepEqual(
+        d.reports.map((r) => r.kind),
+        ['end']
+      )
+      assert.deepEqual(pendingOf(root), [])
+    } finally {
+      d.close()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('an end saved during a long flush is still there after it', async () => {
+    const d = await daemon(200)
+    const root = folder()
+    const realFetch = globalThis.fetch
+    const realNow = Date.now
+    try {
+      queuePendingSessionEvent(root, report('compact', 'ses-a'))
+      const client = new LifecycleClient({
+        endpoint: d.endpoint,
+        token: null,
+        timeoutMs: 5000
+      })
+      // The machine sleeps during the request; then another session ends.
+      globalThis.fetch = async (url, init) => {
+        const reply = await realFetch(url, init)
+        Date.now = () => realNow() + 90000
+        queuePendingSessionEvent(root, report('end', 'ses-b'))
+        return reply
+      }
+      await client.flushSessionEvents(root)
+      assert.deepEqual(
+        pendingOf(root).map((e) => e.body.session_id),
+        ['ses-b']
+      )
+    } finally {
+      globalThis.fetch = realFetch
+      Date.now = realNow
+      d.close()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('a late answer to a start leaves the pairing of a newer /clear', async () => {
+    for (const again of [true, false]) {
+      const d = await daemon(200)
+      const root = folder()
+      const pairing = () =>
+        JSON.parse(
+          readFileSync(
+            join(root, '.NeuroStrata', 'active_session.json'),
+            'utf8'
+          )
+        ).ending_sessions?.['4242']?.session_id
+      const realFetch = globalThis.fetch
+      try {
+        await lifecycleInitialize({
+          config: {
+            endpoint: d.endpoint,
+            namespace: 'LifecycleNs',
+            bearerToken: 't'
+          },
+          projectDir: root
+        })
+        const env = { CLAUDE_PID: '4242' }
+        const clear = (id) =>
+          writeSessionHandoff(
+            { hook_event_name: 'SessionEnd', session_id: id, reason: 'clear' },
+            env
+          )
+        await clear('ses-a')
+        assert.equal(pairing(), 'ses-a')
+        // The start's request is held while the next /clear comes in.
+        let release
+        const held = new Promise((done) => (release = done))
+        globalThis.fetch = async (url, init) => {
+          if (JSON.parse(init.body).kind === 'start') await held
+          return realFetch(url, init)
+        }
+        const start = reportSessionStart(
+          { session_id: 'ses-b', source: 'clear' },
+          env
+        )
+        // The newer end is saved before its own flush reaches the held start.
+        const second = again ? clear('ses-b') : undefined
+        release()
+        await start
+        await second
+        const started = d.reports.find((r) => r.kind === 'start')
+        assert.equal(started.replaces, 'ses-a')
+        assert.equal(pairing(), again ? 'ses-b' : undefined)
+      } finally {
+        globalThis.fetch = realFetch
+        lifecycleReset()
+        d.close()
+        rmSync(root, { recursive: true, force: true })
+      }
+    }
+  })
+
+  it('the Claude SessionEnd timeout outlasts the waits before the end is sent', () => {
+    const installer = readFileSync(
+      new URL('../../src/task/harness_plugins.rs', import.meta.url),
+      'utf8'
+    )
+    const secs = Number(
+      installer.match(
+        /const CLAUDE_SESSION_END_TIMEOUT_SECS: u64 = (\d+);/
+      )?.[1]
+    )
+    assert.ok(secs > 0, 'CLAUDE_SESSION_END_TIMEOUT_SECS must be readable')
+    // The end hook asks the daemon nothing first (capabilityCheck false). It
+    // waits for the session file's lock to read the queue, to save its end
+    // and to read the queue again, then for its one request; the remainder
+    // is node's own start.
+    const waits = 3 * SESSION_LOCK_TIMEOUT_MS + SESSION_EVENT_TIMEOUT_MS
+    assert.ok(
+      waits < secs * 1000,
+      `${waits} ms of waits do not fit in a ${secs} s SessionEnd timeout`
+    )
   })
 
   it('reports go out oldest first and each leaves the file once taken', async () => {
