@@ -2789,6 +2789,44 @@ describe("a subagent launch gets only the launching session's own task", () => {
     assert.ok(!prompt.includes('task-x'), prompt)
   })
 
+  for (const spelling of ['tool_name', 'toolName']) {
+    it(`a PreToolUse launch (${spelling}) never waits past its limit on a silent host`, async () => {
+      const started = Date.now()
+      const { server, url } = await createMockDaemonServer({
+        returnTask: listing([row('task-x', 'sub-1')])
+      })
+      try {
+        await initialize({
+          config: {
+            namespace: 'ns',
+            endpoint: url,
+            bearerToken: 'tok',
+            strictMode: true,
+            requestTimeoutMs: 2000,
+            subagentLookupTimeoutMs: 300
+          },
+          session: { get: () => new Promise(() => {}) },
+          hooks: {}
+        })
+        const out = await handleHookEvent({
+          hook_event_name: 'PreToolUse',
+          session_id: 'sub-1',
+          [spelling]: 'Agent',
+          tool_input: { prompt: 'do the work' }
+        })
+        assert.equal(out.hookSpecificOutput.permissionDecision, 'deny')
+        assert.ok(
+          Date.now() - started < 1500,
+          `took ${Date.now() - started} ms`
+        )
+      } finally {
+        server.closeAllConnections?.()
+        server.close()
+        resetModuleState()
+      }
+    })
+  }
+
   it('an OpenCode child whose parent the host cannot name in time is refused', async () => {
     // The host's silence spends the whole limit, so the Golden Rules cannot
     // be asked for in time.
@@ -3658,6 +3696,36 @@ describe("a subagent launch gets only the launching session's own task", () => {
         ])
       }
     })
+    assert.deepEqual(
+      verdicts.map((v) => v.ok),
+      [true, false]
+    )
+  })
+
+  it('a caller whose time runs out while it waits on another run is refused', async () => {
+    let verdicts
+    const target = { prompt: 'do the work' }
+    const slow = listing([row('task-mine', 'mine')])
+    await launch(
+      (args) => new Promise((done) => setTimeout(() => done(slow(args)), 200)),
+      {
+        before: async () => {
+          verdicts = await Promise.all([
+            guardSubagentPromptInjection([target], 'ns', null, 'mine'),
+            guardSubagentPromptInjection(
+              [target],
+              'ns',
+              null,
+              'mine',
+              undefined,
+              {
+                deadline: Date.now() + 50
+              }
+            )
+          ])
+        }
+      }
+    )
     assert.deepEqual(
       verdicts.map((v) => v.ok),
       [true, false]
