@@ -2827,6 +2827,24 @@ describe("a subagent launch gets only the launching session's own task", () => {
     })
   }
 
+  it('a fresh PreToolUse runner reads a child session parent from disk', async () => {
+    const root = canonicalTempDir('ns-core-launch-disk-parent-')
+    try {
+      mkdirSync(join(root, '.NeuroStrata'), { recursive: true })
+      writeFileSync(
+        join(root, '.NeuroStrata', 'active_session.json'),
+        JSON.stringify({ session_parents: { 'sub-1': 'mine' } })
+      )
+      const { prompt } = await launch(listing([row('task-mine', 'mine')]), {
+        event: { session_id: 'sub-1' },
+        projectDir: root
+      })
+      assert.ok(prompt.includes('### Block of task-mine'), prompt)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
   it('an OpenCode child whose parent the host cannot name in time is refused', async () => {
     // The host's silence spends the whole limit, so the Golden Rules cannot
     // be asked for in time.
