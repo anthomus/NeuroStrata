@@ -1228,7 +1228,6 @@ fn config_toml_wires_runner(
 /// cannot add them there.
 const CODEX_HOOK_EVENTS: [(&str, Option<&str>); 9] = [
     ("SessionStart", None),
-    ("SubagentStart", None),
     ("PreToolUse", Some(CODEX_PRE_TOOL_USE_MATCHER)),
     ("PreToolUse", Some(SESSION_SCOPE_MATCHER)),
     ("UserPromptSubmit", None),
@@ -1533,7 +1532,6 @@ const COPILOT_HOOKS_REL: &str = ".github/hooks/neurostrata.json";
 /// ([`copilot_hook_events`]).
 const COPILOT_HOOK_EVENTS: [&str; 6] = [
     "sessionStart",
-    "subagentStart",
     "preToolUse",
     "postToolUse",
     "subagentStart",
