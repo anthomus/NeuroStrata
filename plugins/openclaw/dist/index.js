@@ -1906,6 +1906,7 @@ export function recordSessionParent(child, parent) {
         return;
     sessionParents.set(child, parent);
     resolvedSessionRoots.delete(child);
+    hostConfirmedRoots.delete(child);
     unresolvedSessionLookups.delete(child);
 }
 /**
@@ -1958,6 +1959,11 @@ function hostSessionGet() {
  * can answer again. A session in neither cache is not a root yet.
  */
 const resolvedSessionRoots = new Set();
+/** Roots the host named itself, with no error and no parent. Only these
+ *  report a start from their first context: a failed, empty or wrapped
+ *  answer still counts as a root on the other paths, as on main, but is
+ *  not proof enough to report a start for what may be a subagent. */
+const hostConfirmedRoots = new Set();
 const unresolvedSessionLookups = new Set();
 const sessionParentFolders = new Set();
 /** Sessions the event stream reported deleted: their late calls are stale. */
@@ -2015,6 +2021,10 @@ export async function resolveSessionParent(sessionId, folder) {
     if (!parent || parent === sessionId) {
         resolvedSessionRoots.add(sessionId);
         boundSessionParentCache(resolvedSessionRoots);
+        if (hostNamesItselfAsRoot(info, sessionId)) {
+            hostConfirmedRoots.add(sessionId);
+            boundSessionParentCache(hostConfirmedRoots);
+        }
         return;
     }
     recordSessionParent(sessionId, parent);
@@ -2035,6 +2045,10 @@ export async function resolveSessionParent(sessionId, folder) {
         if (!ancestor || ancestor === current) {
             resolvedSessionRoots.add(current);
             boundSessionParentCache(resolvedSessionRoots);
+            if (hostNamesItselfAsRoot(ancestorInfo, current)) {
+                hostConfirmedRoots.add(current);
+                boundSessionParentCache(hostConfirmedRoots);
+            }
             return;
         }
         if (seen.has(ancestor))
@@ -2044,6 +2058,24 @@ export async function resolveSessionParent(sessionId, folder) {
         keepSessionParent(root, current, ancestor);
         current = ancestor;
     }
+}
+/** Whether a host lookup answer is this session's own record, top level or
+ *  under `data`, with no error and no parent other than itself. */
+function hostNamesItselfAsRoot(info, sessionId) {
+    if (info === null || typeof info !== 'object')
+        return false;
+    const answer = asRecord(info);
+    if (answer.error !== undefined)
+        return false;
+    const record = answer.data !== undefined
+        ? answer.data !== null && typeof answer.data === 'object'
+            ? asRecord(answer.data)
+            : null
+        : answer;
+    if (record === null || asString(record.id) !== sessionId)
+        return false;
+    const parent = record.parentID;
+    return parent === undefined || parent === null || parent === sessionId;
 }
 /**
  * Synchronous gate in front of [resolveSessionParent]: it loads the folder's
@@ -2414,6 +2446,8 @@ function reportOpenCodeStartOnce(sessionId, cfg) {
     // A subagent's child session counts as its top session; it starts nothing.
     // With a host lookup, only a session the host confirmed as a root reports.
     if (!sessionOwnsRootSlot(sessionId))
+        return;
+    if (hostSessionGet() !== null && !hostConfirmedRoots.has(sessionId))
         return;
     startsReported.add(sessionId);
     // Seen here before the report goes out, as a stream start is: a later
@@ -8708,6 +8742,7 @@ export function resetState() {
     openCodeSessionStream = false;
     sessionParents.clear();
     resolvedSessionRoots.clear();
+    hostConfirmedRoots.clear();
     unresolvedSessionLookups.clear();
     sessionParentFolders.clear();
     endedSessions.clear();
@@ -10711,6 +10746,7 @@ export function openCodeSessionReport(event, folder, notOurs) {
             // stream speaking about it again, so its earlier end no longer holds.
             endedSessions.delete(session);
             resolvedSessionRoots.delete(session);
+            hostConfirmedRoots.delete(session);
             unresolvedSessionLookups.delete(session);
             // A child session in this folder is a subagent: its calls are sent
             // as its top session's (see [callerSession]). The location can be
@@ -10760,6 +10796,7 @@ export function openCodeSessionReport(event, folder, notOurs) {
             startsReported.delete(session);
             startLookupRetries.delete(session);
             resolvedSessionRoots.delete(session);
+            hostConfirmedRoots.delete(session);
             unresolvedSessionLookups.delete(session);
             // A lookup still pending or overdue must not stand in for the fresh
             // one a re-created session needs.
