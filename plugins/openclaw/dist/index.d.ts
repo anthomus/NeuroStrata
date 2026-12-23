@@ -1035,10 +1035,10 @@ declare function beforeHandledKey(namespace: string, memoryId: string, revision?
 declare function recordBeforeHandled(namespace: string, entries: {
     memoryKey?: string;
     path: string;
-}[], session?: string, epoch?: number, agent?: string): void;
+}[], session?: string, epoch?: number, agent?: string, callId?: string): void;
 /** Consumes one fresh record for `path` that `session` and `epoch` may pair
  *  with; true when the after handler can skip its duplicate lookup. */
-declare function consumeBeforeHandled(namespace: string, path: string, session?: string, epoch?: number, agent?: string): boolean;
+declare function consumeBeforeHandled(namespace: string, path: string, session?: string, epoch?: number, agent?: string, callId?: string): boolean;
 /** Test handle for the file-touch pair bookkeeping. */
 export declare const __fileTouchDedupTest: {
     key: typeof beforeHandledKey;
