@@ -9215,8 +9215,10 @@ function recordBeforeHandled(
     } else {
       key = beforeHandledPathKey(namespace, entry.path)
     }
-    // A sibling's record for the same memory is its own entry.
+    // A sibling's record for the same memory is its own entry, and so is
+    // another call's.
     if (agent) key += `\u0000${agent}`
+    if (callId) key += `\u0000call:${callId}`
     // Re-record at the newest position so the bound evicts the stalest.
     beforeHandledTouches.delete(key)
     beforeHandledTouches.set(key, {
@@ -9878,12 +9880,14 @@ async function recallMemoriesForSubagentFile(
     for (;;) {
       // A busy database is asked again within the launch's time limit, as
       // the task listing is; any other failure gives up at once.
-      // Only an error reply: a successful one may quote the phrase in a
-      // memory.
+      // Only an error: a text error reply, or the tool's failed-lookup JSON
+      // (`status: "failed"`, the cause in `error`). A memory may quote the
+      // phrase in a successful reply.
       const busy = (reply: string) =>
-        /^\s*(ERROR|Error)\b/.test(reply) &&
-        reply.includes('database is busy') &&
-        Date.now() + DAEMON_BUSY_RETRY_MS < deadline
+        Date.now() + DAEMON_BUSY_RETRY_MS < deadline &&
+        (/^\s*(ERROR|Error)\b/.test(reply)
+          ? reply.includes('database is busy')
+          : failedLookupError(reply).includes('database is busy'))
       try {
         text = await memoriesForFileText(
           namespace,
@@ -10431,6 +10435,17 @@ export async function enrichAndInjectSubagentPrompt(
 }
 
 const DAEMON_BUSY_RETRY_MS = 300
+
+/** The `error` of a `memories_for_file` reply whose lookup failed; ''
+ *  for any other reply. */
+function failedLookupError(reply: string): string {
+  try {
+    const body = asRecord(JSON.parse(reply))
+    return body.status === 'failed' ? (asString(body.error) ?? '') : ''
+  } catch {
+    return ''
+  }
+}
 
 /** A task listing, asked again while the daemon says its database is busy. */
 async function taskListUntil(
@@ -11463,7 +11478,9 @@ function extractRecallSessionKey(
   for (const src of [primary, secondary]) {
     if (!src) continue
     const sid = asString(src.sessionID) ?? asString(src.session_id)
-    if (sid) return `session:${sid}`
+    // A subagent's block is its own, never its parent's or a sibling's.
+    const agent = asString(src.agent_id) ?? asString(src.agentId)
+    if (sid) return agent ? `session:${sid}:agent:${agent}` : `session:${sid}`
   }
   return undefined
 }

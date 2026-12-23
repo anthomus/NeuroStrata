@@ -43484,11 +43484,41 @@ exit 0
             }
             handle_task_claim(args, store.clone())
         };
+        // The session's own in_progress update takes the task back from a
+        // claim a sibling stored as holder unknown.
+        let update = || {
+            handle_task_update(
+                json!({
+                    "id": ids[1], "namespace": "MyProj", "status": "in_progress",
+                    "session_id": "s2",
+                }),
+                emb(),
+                store.clone(),
+            )
+        };
+        let damage = || async {
+            store
+                .upsert("MyProj", &ids[1], vec.clone(), payload.clone())
+                .await
+                .unwrap();
+        };
         claim(Some("sub-2")).await;
         let sibling = rows().await;
         assert_eq!(sibling[1]["corrupt_downgraded"], true, "{}", sibling[1]);
         let (_, stored) = store.get("MyProj", &ids[1]).await.unwrap().unwrap();
         assert_eq!(stored.metadata["task"]["claim"]["holder_unknown"], true);
+        let reply = update().await;
+        assert!(!reply.starts_with("ERROR"), "{reply}");
+        let taken_back = rows().await;
+        assert!(
+            taken_back[1].get("corrupt_downgraded").is_none(),
+            "{}",
+            taken_back[1]
+        );
+        // So does the session's own claim.
+        damage().await;
+        claim(Some("sub-2")).await;
+        assert_eq!(rows().await[1]["corrupt_downgraded"], true);
         claim(None).await;
         let repaired = rows().await;
         assert!(
@@ -43496,33 +43526,16 @@ exit 0
             "{}",
             repaired[1]
         );
-        // So does the session's own in_progress update; a subagent's keeps
-        // the mark.
-        store
-            .upsert("MyProj", &ids[1], vec.clone(), payload.clone())
-            .await
-            .unwrap();
-        let update = |agent: Option<&str>| {
-            let mut args = json!({
-                "id": ids[1], "namespace": "MyProj", "status": "in_progress",
-                "session_id": "s2",
-            });
-            if let Some(agent) = agent {
-                args["agent_id"] = json!(agent);
-            }
-            handle_task_update(args, emb(), store.clone())
-        };
-        let reply = update(Some("sub-2")).await;
+        // And the update on a record that does not read at all.
+        damage().await;
+        assert_eq!(rows().await[1]["corrupt_downgraded"], true);
+        let reply = update().await;
         assert!(!reply.starts_with("ERROR"), "{reply}");
-        let marked = rows().await;
-        assert_eq!(marked[1]["corrupt_downgraded"], true, "{}", marked[1]);
-        let reply = update(None).await;
-        assert!(!reply.starts_with("ERROR"), "{reply}");
-        let taken_back = rows().await;
+        let unreadable = rows().await;
         assert!(
-            taken_back[1].get("corrupt_downgraded").is_none(),
+            unreadable[1].get("corrupt_downgraded").is_none(),
             "{}",
-            taken_back[1]
+            unreadable[1]
         );
         payload.metadata["task"]["claim"] = saved;
         payload.metadata["task"]["branch"] = kept_branch;

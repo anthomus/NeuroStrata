@@ -347,11 +347,19 @@ function createMockDaemonServer({
               name === 'neurostrata_memories_for_file' &&
               counters.memoriesForFileLookups <= fileBusy
             ) {
+              // The daemon's failed-lookup reply: JSON, not an ERROR text.
               respond({
                 content: [
                   {
                     type: 'text',
-                    text: 'ERROR: the database is busy: reading the database did not finish within 3s. No statement was dispatched, so retrying is safe.'
+                    text: JSON.stringify({
+                      memories: [],
+                      unsupported: false,
+                      path: args.path,
+                      error:
+                        'the database is busy: reading the database did not finish within 3s. No statement was dispatched, so retrying is safe.',
+                      status: 'failed'
+                    })
                   }
                 ]
               })
@@ -5318,7 +5326,7 @@ describe('prefetchMemoriesForFile whole-or-pointer recall', () => {
       memories: [{ id: 'mem-a', memory_type: 'rule', content: 'A rule.' }]
     }
     const { server, calls } = await fileRecallDaemon(
-      { 'src/sib.ts': body },
+      { 'src/sib.ts': body, 'src/sib2.ts': body },
       {
         handlers,
         location: {
@@ -5356,6 +5364,20 @@ describe('prefetchMemoriesForFile whole-or-pointer recall', () => {
         { args: { path: 'src/sib.ts' }, status: 'completed', output: 'text' }
       )
       assert.equal(lookups(), afterChild + 1, 'the parent looked again')
+      // Without call ids too: the parent's after event names its session
+      // but no agent.
+      await handlers['execute.before']({
+        tool: 'read',
+        session_id: 'ses-sib',
+        agent_id: 'a-1',
+        input: { path: 'src/sib2.ts' }
+      })
+      const noIds = lookups()
+      await handlers['execute.after'](
+        { tool: 'read', session_id: 'ses-sib' },
+        { args: { path: 'src/sib2.ts' }, status: 'completed', output: 'text' }
+      )
+      assert.equal(lookups(), noIds + 1, 'the parent looked again, no ids')
     } finally {
       server.close()
       resetModuleState()
@@ -5856,6 +5878,52 @@ describe('recordLocalSessionQuery ledger object format', () => {
 // ──────────────────────────────────────────────────────────────────────
 
 describe('execute.before / execute.after recall delivery', () => {
+  it("a subagent's pending recall block is not delivered to its parent", async () => {
+    const { server, url } = await createMockDaemonServer()
+    let beforeHandler
+    let afterHandler
+    try {
+      await initialize({
+        config: {
+          namespace: 'recall-ns',
+          endpoint: url,
+          bearerToken: 'tok',
+          strictMode: false,
+          requestTimeoutMs: 2000,
+          intentDetection: { enabled: false, injectReminder: false }
+        },
+        tool: {
+          hook: async (name, cb) => {
+            if (name === 'execute.before') beforeHandler = cb
+            if (name === 'execute.after') afterHandler = cb
+          }
+        },
+        hooks: {}
+      })
+      await beforeHandler({
+        tool: 'read',
+        input: { path: 'src/child.ts' },
+        sessionID: 's1',
+        agent_id: 'a-1'
+      })
+      const block = pendingRecallBlocks[0] ?? ''
+      assert.ok(block.includes('src/child.ts'), block)
+      const parent = await afterHandler(
+        { tool: 'read', sessionID: 's1' },
+        { output: 'parent result' }
+      )
+      assert.ok(!String(parent?.output).includes(block), parent?.output)
+      const child = await afterHandler(
+        { tool: 'read', sessionID: 's1', agent_id: 'a-1' },
+        { output: 'child result' }
+      )
+      assert.ok(String(child?.output).startsWith(block), child?.output)
+    } finally {
+      server.close()
+      resetModuleState()
+    }
+  })
+
   it('before attaches recall block, after delivers it onto output', async () => {
     const { server, url } = await createMockDaemonServer()
     let beforeHandler
