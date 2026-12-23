@@ -977,6 +977,11 @@ const SPAWNS_WITHOUT_STORE: &[(&str, &str, &str)] = &[
         ),
         (
             "src/task/mod.rs",
+            "tokio::task::spawn_blocking(move || rewrite_session_file_rules(&root, &rules)).await",
+            "writing the session file's Golden Rules",
+        ),
+        (
+            "src/task/mod.rs",
             "let named = match tokio::task::spawn_blocking(move || -> std::io::Result<Option<Named>> {",
             "reading the session file",
         ),
