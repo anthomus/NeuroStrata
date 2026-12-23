@@ -3575,13 +3575,9 @@ fn task_block_parts(block: &str) -> Vec<TaskBlockPart<'_>> {
         if section != TaskBlockSection::Other {
             if let Some(entry) = line.strip_prefix("  - ") {
                 let ids = if section == TaskBlockSection::Entries {
-                    task_block_entry_id(line).into_iter().collect()
+                    task_block_entry_ids(line)
                 } else {
-                    entry
-                        .split(" -> ")
-                        .map(str::trim)
-                        .filter(|id| !id.is_empty())
-                        .collect()
+                    task_block_bridge_ids(entry)
                 };
                 parts.push(TaskBlockPart {
                     section,
@@ -3611,15 +3607,60 @@ fn task_block_parts(block: &str) -> Vec<TaskBlockPart<'_>> {
     parts
 }
 
-/// The memory id of one entry line of a task block, as
+/// The memory ids one entry line of a task block may name, as
 /// [`build_task_graph_context`] renders golden rules (`  - [GOLDEN rule] `id`: ...`)
-/// and retrieved memories (`  - [fact] `id` (location): ...`); `None` for any
-/// other line.
-fn task_block_entry_id(line: &str) -> Option<&str> {
-    let rest = line.strip_prefix("  - [")?;
-    let (_, rest) = rest.split_once("] `")?;
-    let (id, _) = rest.split_once('`')?;
-    (!id.is_empty()).then_some(id)
+/// and retrieved memories (`  - [fact] `id` (location): ...`); empty for any
+/// other line. A qualified id may itself hold a backtick, and the line does
+/// not escape it, so every backtick followed by `: ` or ` (` ends one
+/// candidate. A candidate that names no row changes nothing; a line is
+/// dropped when any candidate names a row that fails, so an id with a
+/// backtick can never keep a restricted row's text.
+fn task_block_entry_ids(line: &str) -> Vec<&str> {
+    let Some(rest) = line.strip_prefix("  - [") else {
+        return Vec::new();
+    };
+    let Some((_, rest)) = rest.split_once("] `") else {
+        return Vec::new();
+    };
+    rest.match_indices('`')
+        .filter(|(i, _)| {
+            let after = &rest[i + 1..];
+            after.starts_with(": ") || after.starts_with(" (")
+        })
+        .map(|(i, _)| &rest[..i])
+        .filter(|id| !id.is_empty())
+        .collect()
+}
+
+/// The memory ids one bridge line (`seed -> via -> target`) names. An id may
+/// itself hold ` -> `, so a line that does not split into exactly three ids
+/// gives every run of its pieces as a candidate, as for entry lines.
+fn task_block_bridge_ids(entry: &str) -> Vec<&str> {
+    let pieces: Vec<&str> = entry.split(" -> ").collect();
+    if pieces.len() == 3 {
+        return pieces
+            .into_iter()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .collect();
+    }
+    let mut starts = vec![0];
+    let mut ends = Vec::new();
+    for (i, sep) in entry.match_indices(" -> ") {
+        ends.push(i);
+        starts.push(i + sep.len());
+    }
+    ends.push(entry.len());
+    let mut ids = Vec::new();
+    for (a, start) in starts.iter().enumerate() {
+        for end in &ends[a..] {
+            let id = entry[*start..*end].trim();
+            if !id.is_empty() {
+                ids.push(id);
+            }
+        }
+    }
+    ids
 }
 
 #[cfg(test)]
@@ -16997,6 +17038,64 @@ mod tests {
             json!([
                 TASK_BLOCK_ENTRIES_HEADER,
                 "  - [fact] `fact-public` (memory): Anyone may read this.",
+                "- Mandatory Graph-First Lookup Rule: ...",
+            ]
+            .join("\n"))
+        );
+    }
+
+    /// A qualified id may hold a backtick or ` -> `, which the saved block
+    /// does not escape. The refresh still finds the row such an entry or
+    /// bridge names, so a restricted row's text is dropped; a public row
+    /// with such an id stays.
+    #[tokio::test]
+    async fn task_block_drops_restricted_rows_whose_id_holds_a_delimiter() {
+        use crate::guard::testkit::MockStore;
+
+        let store: Arc<dyn VectorStore> = Arc::new(MockStore::new());
+        let rule = |metadata: Value| MemoryPayload {
+            content: "rule".to_string(),
+            user_id: "owner".to_string(),
+            memory_type: "rule".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata,
+        };
+        for (id, metadata) in [
+            ("probe::a`b", json!({ "visible_to": ["alice"] })),
+            ("probe::c`d", json!({})),
+            ("probe::x -> y", json!({ "visible_to": ["alice"] })),
+            ("seed", json!({})),
+            ("target", json!({})),
+        ] {
+            store
+                .upsert("probe", id, vec![0.1; 4], rule(metadata))
+                .await
+                .unwrap();
+        }
+        let block = [
+            TASK_BLOCK_ENTRIES_HEADER,
+            "  - [GOLDEN rule] `probe::a`b`: Only alice may read this.",
+            "  - [GOLDEN rule] `probe::c`d`: Anyone may read this.",
+            TASK_BLOCK_BRIDGES_HEADER,
+            "  - seed -> probe::x -> y -> target",
+            "  - seed -> probe::c`d -> target",
+            "- Mandatory Graph-First Lookup Rule: ...",
+        ]
+        .join("\n");
+        let mut task = rule(json!({ "task": { "status": "in_progress" } }));
+        task.memory_type = "task".to_string();
+        task.metadata["task"]["subagent_prompt_injection"] = json!(block);
+
+        let current = task_payload_without_retired_entries(&store, "probe", &task).await;
+        assert_eq!(
+            current.metadata["task"]["subagent_prompt_injection"],
+            json!([
+                TASK_BLOCK_ENTRIES_HEADER,
+                "  - [GOLDEN rule] `probe::c`d`: Anyone may read this.",
+                TASK_BLOCK_BRIDGES_HEADER,
+                "  - seed -> probe::c`d -> target",
                 "- Mandatory Graph-First Lookup Rule: ...",
             ]
             .join("\n"))
