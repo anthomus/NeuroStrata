@@ -5913,6 +5913,16 @@ describe('recordLocalSessionQuery ledger object format', () => {
 // ──────────────────────────────────────────────────────────────────────
 
 describe('execute.before / execute.after recall delivery', () => {
+  it('pending recall blocks whose after event never comes are capped', () => {
+    pendingRecallBlocks.length = 0
+    for (let i = 0; i < 300; i++)
+      __pendingRecallTest.enqueue(`leak-${i}`, { sessionID: `leak-${i}` })
+    assert.equal(pendingRecallBlocks.length, 256)
+    assert.equal(pendingRecallBlocks[0], 'leak-44')
+    assert.equal(pendingRecallByCall.size, 256)
+    pendingRecallBlocks.length = 0
+  })
+
   it("a subagent's pending recall block is not delivered to its parent", async () => {
     const { server, url } = await createMockDaemonServer()
     let beforeHandler
@@ -6019,6 +6029,33 @@ describe('execute.before / execute.after recall delivery', () => {
       __pendingRecallTest.enqueue('loose', {})
       const loose = await afterHandler({ tool: 'read' }, { output: 'u' })
       assert.ok(String(loose?.output).startsWith('loose'), loose?.output)
+      // The same text queued once by a caller and once by no one: the
+      // unnamed after event still gets its own.
+      __pendingRecallTest.enqueue('same', { sessionID: 's9' })
+      __pendingRecallTest.enqueue('same', {})
+      const same = await afterHandler({ tool: 'read' }, { output: 't' })
+      assert.ok(String(same?.output).startsWith('same'), same?.output)
+      // An agent named without a session is still that agent.
+      __pendingRecallTest.enqueue('agent-a', { agent_id: 'A' })
+      const agentB = await afterHandler(
+        { tool: 'read', agent_id: 'B' },
+        { output: 's' }
+      )
+      assert.ok(!String(agentB?.output).includes('agent-a'), agentB?.output)
+      // tool_use_id pairs each read with its own block in either order.
+      __pendingRecallTest.enqueue('use-1', {
+        sessionID: 's8',
+        tool_use_id: 'u1'
+      })
+      __pendingRecallTest.enqueue('use-2', {
+        sessionID: 's8',
+        tool_use_id: 'u2'
+      })
+      const use2 = await afterHandler(
+        { tool: 'read', sessionID: 's8', tool_use_id: 'u2' },
+        { output: 'r' }
+      )
+      assert.ok(String(use2?.output).startsWith('use-2'), use2?.output)
     } finally {
       server.close()
       resetModuleState()
