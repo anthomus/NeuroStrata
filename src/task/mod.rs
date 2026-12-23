@@ -4085,13 +4085,15 @@ fn persist_session_file_classified(
         task_ids.retain(|id| id != stale_task.as_str());
         // A proof signed into the entry since the scan is kept as it stands:
         // its attestation too, like a sheltered entry's.
-        let became = became_proof(
-            namespace,
-            session,
-            &session_attestation_canonical_root(project_root),
-            &entry,
-            !scan.unsigned_at_scan.contains(session.as_str()),
-        );
+        let became = scan.proof_at_scan.get(session).is_some_and(|at_read| {
+            became_proof(
+                namespace,
+                session,
+                &session_attestation_canonical_root(project_root),
+                &entry,
+                at_read.as_deref(),
+            )
+        });
         if became {
             sheltered.insert(session.clone());
         }
@@ -4430,6 +4432,9 @@ fn persist_session_file_classified(
     }
     if let Some(sessions) = active.get_mut("sessions").and_then(Value::as_object_mut) {
         let session_ids: Vec<String> = sessions.keys().cloned().collect();
+        // Entries that name no task and that the daemon did not sign, as they
+        // stand under the lock: they prove nothing and go.
+        let mut unsigned_taskless: Vec<String> = Vec::new();
         for sid in session_ids {
             let live = scan.verified_live.contains(sid.as_str())
                 || active_holder.as_deref() == Some(sid.as_str());
@@ -4453,6 +4458,10 @@ fn persist_session_file_classified(
                 } else {
                     Some(true)
                 };
+                if now_signed == Some(false) {
+                    unsigned_taskless.push(sid.clone());
+                    continue;
+                }
                 uncertain |= live && now_signed.is_none();
                 let live = live && now_signed == Some(true);
                 if live {
@@ -4469,6 +4478,9 @@ fn persist_session_file_classified(
                     entry.remove("attestation");
                 }
             }
+        }
+        for sid in unsigned_taskless {
+            sessions.remove(&sid);
         }
     }
 
@@ -6413,9 +6425,9 @@ struct SessionClaimScan {
     unverified: std::collections::HashSet<String>,
     /// A proof to write with this persist (see [`write_session_proof`]).
     proof: Option<ProofWrite>,
-    /// Sessions whose entry was not a proof the daemon wrote when the scan
-    /// read it (see [`became_proof`]).
-    unsigned_at_scan: std::collections::HashSet<String>,
+    /// Each scanned session's entry as a proof when the scan read it (see
+    /// [`proof_state`], [`became_proof`]).
+    proof_at_scan: std::collections::HashMap<String, Option<String>>,
 }
 
 /// A session the caller verified as a live holder of a claim in another
@@ -6444,7 +6456,7 @@ async fn scan_session_claims(
             verified_live: std::collections::HashSet::new(),
             unverified: std::collections::HashSet::new(),
             proof: None,
-            unsigned_at_scan: std::collections::HashSet::new(),
+            proof_at_scan: std::collections::HashMap::new(),
         };
     };
     let claims = take_session_claims(&mut active);
@@ -6457,31 +6469,40 @@ async fn scan_session_claims(
             (session.clone(), task.to_string(), signed)
         })
         .collect();
-    let unsigned_at_scan = entries
+    let proof_at_scan = claims
         .iter()
-        .filter(|(_, _, signed)| *signed == Some(false))
-        .map(|(session, _, _)| session.clone())
+        .map(|(session, entry)| (session.clone(), proof_state(entry)))
         .collect();
     SessionClaimScan {
-        unsigned_at_scan,
+        proof_at_scan,
         ..classify_session_claims(store, namespace, entries).await
     }
 }
 
-/// Under the session-file lock: whether `entry` became the session's proof
-/// since it was read without the lock -- it was not one then
-/// (`proof_at_read` false) and is now marked and verifies. Only a proof write
-/// marks an entry, and it checked its claim under this lock, so the entry is
-/// kept as the session's proof without a store read (#517). The one rule for
-/// every write that planned from an earlier read.
+/// An entry as a proof, for [`became_proof`]: its attestation when it carries
+/// the proof mark, else `None`.
+fn proof_state(entry: &Value) -> Option<String> {
+    (entry.get(SESSION_PROOF_KEY).and_then(Value::as_bool) == Some(true))
+        .then(|| entry.get("attestation")?.as_str().map(str::to_string))
+        .flatten()
+}
+
+/// Under the session-file lock: whether a proof write signed `entry` since it
+/// was read without the lock -- it is now marked and verifies, and its proof
+/// state differs from the one read (`at_read`, see [`proof_state`]), whether
+/// it was no proof then or one signed earlier. A proof write checked its claim
+/// under this lock, so the entry is kept as the session's proof without a
+/// store read (#517). The one rule for every write that planned from an
+/// earlier read.
 fn became_proof(
     namespace: &str,
     session: &str,
     canonical_root: &str,
     entry: &Value,
-    proof_at_read: bool,
+    at_read: Option<&str>,
 ) -> bool {
-    !proof_at_read && entry_signed(namespace, session, canonical_root, entry) == Some(true)
+    proof_state(entry).as_deref() != at_read
+        && entry_signed(namespace, session, canonical_root, entry) == Some(true)
 }
 
 /// The key a proof write sets on the entry it writes (see
@@ -6585,7 +6606,7 @@ async fn classify_session_claims(
         verified_live,
         unverified,
         proof: None,
-        unsigned_at_scan: std::collections::HashSet::new(),
+        proof_at_scan: std::collections::HashMap::new(),
     }
 }
 
@@ -6739,7 +6760,7 @@ pub(crate) async fn clear_finished_task_from_session_file(
         session_path: std::path::PathBuf,
         ns_dir: std::path::PathBuf,
         clear_top: Option<Option<String>>,
-        drop_plans: Vec<(String, Vec<String>, bool, bool)>,
+        drop_plans: Vec<(String, Vec<String>, bool, Option<String>)>,
         observed_at: i64,
         attest_root: String,
     }
@@ -6762,7 +6783,10 @@ pub(crate) async fn clear_finished_task_from_session_file(
         // The top-level claim (`Some` with the session id it names, when it
         // names this task) and the sessions whose own entry names this task,
         // each with the task ids that entry currently holds.
-        type Named = (Option<Option<String>>, Vec<(String, Vec<String>, bool)>);
+        type Named = (
+            Option<Option<String>>,
+            Vec<(String, Vec<String>, bool, Option<String>)>,
+        );
         let named = match tokio::task::spawn_blocking(move || -> std::io::Result<Option<Named>> {
             // A root with no session file has nothing to clear: do not
             // create the `.NeuroStrata` folder or its lock file just to
@@ -6784,7 +6808,7 @@ pub(crate) async fn clear_finished_task_from_session_file(
                         .map(String::from)
                 });
             let claims = take_session_claims(&mut active);
-            let sessions: Vec<(String, Vec<String>, bool)> = claims
+            let sessions: Vec<(String, Vec<String>, bool, Option<String>)> = claims
                 .iter()
                 .filter_map(|(session, entry)| {
                     let ids = session_entry_task_ids(entry);
@@ -6792,7 +6816,7 @@ pub(crate) async fn clear_finished_task_from_session_file(
                         // An entry that cannot be checked now is kept.
                         let signed = entry_signed(&read_namespace, session, &read_root, entry)
                             .unwrap_or(true);
-                        (session.clone(), ids, signed)
+                        (session.clone(), ids, signed, proof_state(entry))
                     })
                 })
                 .collect();
@@ -6849,8 +6873,8 @@ pub(crate) async fn clear_finished_task_from_session_file(
         // resurrected as the session's active claim (#517).
         // The flag keeps an entry left with no task as the session's proof in
         // this folder while it still holds a claim in another worktree.
-        let mut drop_plans: Vec<(String, Vec<String>, bool, bool)> = Vec::new();
-        for (session, held_ids, signed) in named_sessions {
+        let mut drop_plans: Vec<(String, Vec<String>, bool, Option<String>)> = Vec::new();
+        for (session, held_ids, signed, at_read) in named_sessions {
             if still_held(Some(session.as_str())) {
                 continue;
             }
@@ -6877,7 +6901,7 @@ pub(crate) async fn clear_finished_task_from_session_file(
                 && session_events::session_holds_claim(store, namespace, &session)
                     .await
                     .unwrap_or(true);
-            drop_plans.push((session, kept, proof, signed));
+            drop_plans.push((session, kept, proof, at_read));
         }
         plans.push(CleanupPlan {
             session_path,
@@ -6967,7 +6991,7 @@ pub(crate) async fn clear_finished_task_from_session_file(
                 }
             }
             let mut claims = take_session_claims(&mut active);
-            for (session, kept, proof, signed_at_read) in drop_plans {
+            for (session, kept, proof, at_read) in drop_plans {
                 let Some(entry) = claims.get(session.as_str()).cloned() else {
                     continue;
                 };
@@ -6995,7 +7019,7 @@ pub(crate) async fn clear_finished_task_from_session_file(
                         &session,
                         &attest_root,
                         &entry,
-                        signed_at_read,
+                        at_read.as_deref(),
                     );
                 if kept.is_empty() && proof {
                     // Still the session's proof for its claim elsewhere: the
@@ -33210,6 +33234,57 @@ exit 0
         assert_eq!(kept["attestation"], json!(att), "{stored}");
     }
 
+    /// A proof that was already signed at the cleanup's read, for a session
+    /// holding no claim then, and that a claim elsewhere signs again before
+    /// the write, survives the cleanup with the new signature.
+    #[tokio::test]
+    async fn a_proof_signed_again_during_cleanup_survives_it() {
+        let _hook_tests = CLEAR_PHASE_HOOK_TESTS.lock().await;
+        ensure_test_credential_tokens();
+        let store = store_with_namespace("MyProj").await;
+        let root = git_checkout();
+        let session_path = test_session_path(root.path());
+        std::fs::create_dir_all(session_path.parent().unwrap()).unwrap();
+        let canonical = session_attestation_canonical_root(root.path());
+        let aged = chrono::Utc::now().timestamp() - 600;
+        let old = session_attestation_at("MyProj", "ses-a", &canonical, aged).unwrap();
+        let entry = json!({
+            "task_id": "t-local", "task_ids": ["t-local"], "status": "in_progress",
+            "updated_at": 1, "proof": true, "attestation": old
+        });
+        std::fs::write(
+            &session_path,
+            json!({ "namespace": "MyProj", "sessions": { "ses-a": entry } }).to_string(),
+        )
+        .unwrap();
+        let fresh = session_attestation("MyProj", "ses-a", &canonical).unwrap();
+        let (hook_path, hook_att) = (session_path.clone(), fresh.clone());
+        set_clear_phase_hook(Some(Box::new(move |path: &std::path::Path| {
+            if path != hook_path.as_path() {
+                return;
+            }
+            let mut signed = entry.clone();
+            signed["attestation"] = json!(hook_att);
+            std::fs::write(
+                path,
+                json!({ "namespace": "MyProj", "sessions": { "ses-a": signed } }).to_string(),
+            )
+            .unwrap();
+        })));
+        let _guard = ClearPhaseHookGuard;
+        clear_finished_task_from_session_file(
+            &store,
+            "MyProj",
+            "t-local",
+            &[root.path().to_path_buf()],
+        )
+        .await;
+        let stored = stored_session(root.path());
+        let kept = &stored["sessions"]["ses-a"];
+        assert!(kept.get("task_id").is_none(), "{stored}");
+        assert_eq!(kept["attestation"], json!(fresh), "{stored}");
+    }
+
     /// A same-session reclaim that lands between the cleanup's row read and
     /// its write keeps its claim: the stamps carry millisecond resolution,
     /// so a reclaim inside the same second still reads as newer than the
@@ -35983,7 +36058,7 @@ exit 0
                 verified_live: live.clone(),
                 unverified: std::collections::HashSet::new(),
                 proof: None,
-                unsigned_at_scan: std::collections::HashSet::new(),
+                proof_at_scan: std::collections::HashMap::new(),
             },
             None,
             &session_home_dirs(),
@@ -36019,7 +36094,7 @@ exit 0
                 verified_live: live.clone(),
                 unverified: std::collections::HashSet::new(),
                 proof: None,
-                unsigned_at_scan: std::collections::HashSet::new(),
+                proof_at_scan: std::collections::HashMap::new(),
             },
             None,
             &session_home_dirs(),
@@ -36076,7 +36151,7 @@ exit 0
                 verified_live: live.clone(),
                 unverified: std::collections::HashSet::new(),
                 proof: None,
-                unsigned_at_scan: std::collections::HashSet::new(),
+                proof_at_scan: std::collections::HashMap::new(),
             },
             None,
             &session_home_dirs(),
@@ -36132,7 +36207,7 @@ exit 0
                 verified_live: std::collections::HashSet::new(),
                 unverified: std::collections::HashSet::new(),
                 proof: None,
-                unsigned_at_scan: std::collections::HashSet::new(),
+                proof_at_scan: std::collections::HashMap::new(),
             },
             Some(observed_at),
             // not verified live (scan said stale)
@@ -36213,7 +36288,7 @@ exit 0
                     verified_live: std::collections::HashSet::new(),
                     unverified: std::collections::HashSet::new(),
                     proof: None,
-                    unsigned_at_scan: std::collections::HashSet::new(),
+                    proof_at_scan: std::collections::HashMap::new(),
                 },
                 Some(observed_at),
                 &session_home_dirs(),
@@ -36292,7 +36367,7 @@ exit 0
                 verified_live: std::collections::HashSet::new(),
                 unverified: unverified.clone(),
                 proof: None,
-                unsigned_at_scan: std::collections::HashSet::new(),
+                proof_at_scan: std::collections::HashMap::new(),
             },
             None,
             &session_home_dirs(),
@@ -36486,7 +36561,7 @@ exit 0
                 verified_live: std::collections::HashSet::new(),
                 unverified,
                 proof: None,
-                unsigned_at_scan: std::collections::HashSet::new(),
+                proof_at_scan: std::collections::HashMap::new(),
             },
             None,
             &session_home_dirs(),
@@ -36531,7 +36606,7 @@ exit 0
                 verified_live: live,
                 unverified: std::collections::HashSet::new(),
                 proof: None,
-                unsigned_at_scan: std::collections::HashSet::new(),
+                proof_at_scan: std::collections::HashMap::new(),
             },
             None,
             &session_home_dirs(),
@@ -36592,7 +36667,7 @@ exit 0
                 verified_live: live.clone(),
                 unverified: std::collections::HashSet::new(),
                 proof: None,
-                unsigned_at_scan: std::collections::HashSet::new(),
+                proof_at_scan: std::collections::HashMap::new(),
             },
             Some(2_000),
             &session_home_dirs(),
@@ -36673,7 +36748,7 @@ exit 0
                 verified_live: std::collections::HashSet::new(),
                 unverified: std::collections::HashSet::new(),
                 proof: None,
-                unsigned_at_scan: std::collections::HashSet::new(),
+                proof_at_scan: std::collections::HashMap::new(),
             },
             Some(2_000),
             &session_home_dirs(),
@@ -36706,7 +36781,7 @@ exit 0
                 verified_live: live.clone(),
                 unverified: std::collections::HashSet::new(),
                 proof: None,
-                unsigned_at_scan: std::collections::HashSet::new(),
+                proof_at_scan: std::collections::HashMap::new(),
             },
             Some(2_000),
             &session_home_dirs(),
@@ -36826,7 +36901,7 @@ exit 0
                     verified_live: live.clone(),
                     unverified: std::collections::HashSet::new(),
                     proof: None,
-                    unsigned_at_scan: std::collections::HashSet::new(),
+                    proof_at_scan: std::collections::HashMap::new(),
                 },
                 None,
                 &session_home_dirs(),
@@ -36899,7 +36974,7 @@ exit 0
                 verified_live: live.clone(),
                 unverified: std::collections::HashSet::new(),
                 proof: None,
-                unsigned_at_scan: std::collections::HashSet::new(),
+                proof_at_scan: std::collections::HashMap::new(),
             },
             None,
             &session_home_dirs(),

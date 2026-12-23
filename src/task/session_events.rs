@@ -5130,7 +5130,11 @@ mod tests {
             now + 2,
         )
         .await;
+        assert_eq!(compact["ok"], json!(true), "{compact}");
         assert_eq!(compact["skipped"], Value::Null, "{compact}");
+        assert!(notes(&task_of(&f.store, &id).await)
+            .iter()
+            .any(|n| n.starts_with("handoff (compact")));
     }
 
     /// A proof a claim for another worktree signs into the session's entry
@@ -5196,6 +5200,98 @@ mod tests {
         let reply = send(&f, "local-user", event("compact", "ses-a", &f.root()), now).await;
         assert_eq!(reply["ok"], json!(true), "{reply}");
         assert_eq!(reply["skipped"], Value::Null, "{reply}");
+    }
+
+    /// `after-scan` hook test helper: writes `body` to `path` once, on this
+    /// thread, between a refresh's scan and its lock.
+    fn write_after_scan(path: std::path::PathBuf, body: String) -> AfterScanHook {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let me = std::thread::current().id();
+        let fired = Arc::new(AtomicBool::new(false));
+        let hook_fired = fired.clone();
+        *super::super::STALE_READ_HOOK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(Box::new(move |site| {
+            if site == "after-scan"
+                && std::thread::current().id() == me
+                && !hook_fired.swap(true, Ordering::SeqCst)
+            {
+                std::fs::write(&path, &body).unwrap();
+            }
+        }));
+        AfterScanHook(fired)
+    }
+
+    struct AfterScanHook(Arc<AtomicBool>);
+
+    impl AfterScanHook {
+        fn fired(&self) -> bool {
+            self.0.load(Ordering::SeqCst)
+        }
+    }
+
+    impl Drop for AfterScanHook {
+        fn drop(&mut self) {
+            *super::super::STALE_READ_HOOK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
+        }
+    }
+
+    /// A proof that was already signed when a snapshot scanned it (for a
+    /// session the scan found holding no claim), and that a claim elsewhere
+    /// signs again before the snapshot's lock, survives the snapshot with the
+    /// new signature.
+    #[tokio::test]
+    async fn a_proof_signed_again_during_a_snapshot_survives_it() {
+        let _hook_tests = super::super::STALE_READ_HOOK_TESTS.lock().await;
+        ensure_test_credential_tokens();
+        let f = fixture().await;
+        let path = active_session_path(f.repo.path());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let canonical = super::super::session_attestation_canonical_root(f.repo.path());
+        let aged = chrono::Utc::now().timestamp() - 600;
+        let old = super::super::session_attestation_at(NS, "ses-a", &canonical, aged).unwrap();
+        let file = json!({
+            "namespace": NS,
+            "sessions": { "ses-a": {
+                "task_id": "t-gone", "task_ids": ["t-gone"], "status": "in_progress",
+                "updated_at": 1, "proof": true, "attestation": old
+            } }
+        });
+        std::fs::write(&path, file.to_string()).unwrap();
+        let fresh = super::super::session_attestation(NS, "ses-a", &canonical).unwrap();
+        let mut signed = file.clone();
+        signed["sessions"]["ses-a"]["attestation"] = json!(fresh);
+        let hook = write_after_scan(path.clone(), signed.to_string());
+        let root = std::path::PathBuf::from(f.root());
+        super::super::refresh_active_session_file(&f.store, &root, NS, &[], None, None).await;
+        assert!(hook.fired(), "the proof was signed again mid-snapshot");
+        drop(hook);
+        let file = session_file(f.repo.path());
+        let kept = &file["sessions"]["ses-a"];
+        assert!(kept.get("task_id").is_none(), "{file}");
+        assert_eq!(kept["attestation"], json!(fresh), "{file}");
+    }
+
+    /// A scanned session's proof replaced by an unsigned taskless entry
+    /// before the snapshot's lock is dropped, not kept without a signature.
+    #[tokio::test]
+    async fn an_unsigned_replacement_of_a_scanned_proof_is_dropped() {
+        let _hook_tests = super::super::STALE_READ_HOOK_TESTS.lock().await;
+        let f = fixture().await;
+        let wt = side_worktree(&f);
+        claim_for_worktree(&f, "ses-a", &wt).await;
+        let path = active_session_path(f.repo.path());
+        let mut planted = session_file(f.repo.path());
+        planted["sessions"]["ses-a"] = json!({});
+        let hook = write_after_scan(path.clone(), planted.to_string());
+        let root = std::path::PathBuf::from(f.root());
+        super::super::refresh_active_session_file(&f.store, &root, NS, &[], None, None).await;
+        assert!(hook.fired(), "the entry was replaced mid-snapshot");
+        drop(hook);
+        let file = session_file(f.repo.path());
+        assert!(file["sessions"].get("ses-a").is_none(), "{file}");
     }
 
     /// An unsigned taskless entry planted between a refresh's scan and its
