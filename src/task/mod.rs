@@ -4157,6 +4157,17 @@ fn persist_session_file_classified(
                     });
                 task_ids.retain(|id| id != tid);
                 if task_ids.is_empty() {
+                    // A proof the daemon wrote stays without the task: whether
+                    // its session still holds a claim elsewhere is the scan's
+                    // call, and the signing below keeps, renews or strips its
+                    // attestation by it.
+                    if entry.get(SESSION_PROOF_KEY).and_then(Value::as_bool) == Some(true) {
+                        let mut next = entry.as_object().cloned().unwrap_or_default();
+                        for key in ["task_id", "task_ids", "status", "task_updated_at"] {
+                            next.remove(key);
+                        }
+                        claims.insert(session, Value::Object(next));
+                    }
                     continue;
                 }
                 let mut next = entry.as_object().cloned().unwrap_or_default();
@@ -6158,7 +6169,8 @@ async fn refresh_session_file_with_proof(
     // in this folder, or a session's proof) is kept as that write left it:
     // unclassified, the persist would strip its attestation, and classifying
     // it here would read the store under the lock (#517). The next refresh
-    // classifies it.
+    // classifies it. A taskless one the daemon did not sign needs no store
+    // read to judge: it goes, as at any refresh.
     let scanned: std::collections::HashSet<String> = scan
         .stale
         .iter()
@@ -6168,12 +6180,19 @@ async fn refresh_session_file_with_proof(
         .collect();
     if let Some(mut file) = read_session_object(&session_events::active_session_path(project_root))
     {
-        let late = take_session_claims(&mut file)
-            .keys()
-            .filter(|s| !scanned.contains(s.as_str()))
-            .cloned()
-            .collect::<Vec<_>>();
-        scan.unverified.extend(late);
+        let canonical_root = session_attestation_canonical_root(project_root);
+        for (session, entry) in take_session_claims(&mut file) {
+            if scanned.contains(session.as_str()) {
+                continue;
+            }
+            if session_entry_task_ids(&entry).is_empty()
+                && entry_signed(namespace, &session, &canonical_root, &entry) == Some(false)
+            {
+                scan.stale.push((session, String::new()));
+            } else {
+                scan.unverified.insert(session);
+            }
+        }
     }
     if let Some((claimed_id, claimed_payload)) = claimed {
         // A completion may land between the claim's save and this lock. Re-read
@@ -6538,6 +6557,12 @@ type StaleReadHook = Box<dyn Fn(&'static str) + Send + Sync>;
 
 #[cfg(test)]
 static STALE_READ_HOOK: std::sync::Mutex<Option<StaleReadHook>> = std::sync::Mutex::new(None);
+
+/// Held by every test that installs [`STALE_READ_HOOK`]: there is one hook
+/// for the whole test binary, so two such tests running at once would
+/// replace or clear each other's.
+#[cfg(test)]
+pub(super) static STALE_READ_HOOK_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[cfg(test)]
 fn run_stale_read_hook(site: &'static str) {
@@ -32750,6 +32775,7 @@ exit 0
     // dropping it at an await would let parallel tests race the environment.
     #[allow(clippy::await_holding_lock)]
     async fn the_stale_entry_check_reads_rows_outside_the_session_file_lock() {
+        let _hook_tests = STALE_READ_HOOK_TESTS.lock().await;
         let _env_guard = crate::daemon::project_root_env_test_lock();
         let store = store_with_namespace("MyProj").await;
         let root = git_checkout();
@@ -33157,6 +33183,7 @@ exit 0
     // dropping it at an await would let parallel tests race the environment.
     #[allow(clippy::await_holding_lock)]
     async fn a_reclaim_between_scan_and_write_survives_the_stale_drop() {
+        let _hook_tests = STALE_READ_HOOK_TESTS.lock().await;
         let _env_guard = crate::daemon::project_root_env_test_lock();
         let store = store_with_namespace("MyProj").await;
         let root = git_checkout();
@@ -33250,6 +33277,7 @@ exit 0
     /// (#517).
     #[tokio::test]
     async fn cleanup_reads_rows_outside_the_session_file_lock() {
+        let _hook_tests = STALE_READ_HOOK_TESTS.lock().await;
         let store = store_with_namespace("MyProj").await;
         let id = create_task(&store, "MyProj", "the work", 2).await;
         let sibling = create_task(&store, "MyProj", "held sibling", 2).await;
@@ -36287,6 +36315,60 @@ exit 0
         let entry = &file["sessions"]["ses-a"];
         assert!(entry.get("task_id").is_none(), "{file}");
         assert_eq!(entry["attestation"], json!(att), "{file}");
+    }
+
+    /// A takeover of the last task in a session's proof entry keeps the entry
+    /// without the task when the scan could not tell whether that session
+    /// still holds a claim elsewhere: its attestation stays as it is.
+    #[test]
+    fn a_takeover_keeps_an_unverified_sessions_proof() {
+        ensure_test_credential_tokens();
+        let root = git_checkout();
+        let ns_dir = root.path().join(".NeuroStrata");
+        std::fs::create_dir_all(&ns_dir).unwrap();
+        let canonical = session_attestation_canonical_root(root.path());
+        let att = session_attestation("NeuroStrata", "ses-a", &canonical).unwrap();
+        std::fs::write(
+            ns_dir.join("active_session.json"),
+            json!({
+                "namespace": "NeuroStrata",
+                "sessions": { "ses-a": {
+                    "task_id": "t-sub", "task_ids": ["t-sub"], "status": "in_progress",
+                    "attestation": att, "updated_at": 1, "proof": true
+                } }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let taken = MemoryPayload {
+            content: "sub".into(),
+            user_id: "k".into(),
+            memory_type: "task".into(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({"task":{"status":"in_progress","session_id":"ses-b","updated_at":"2026-06-01T00:00:00Z"}}),
+        };
+        let mut unverified = std::collections::HashSet::new();
+        unverified.insert("ses-a".to_string());
+        persist_session_file_classified(
+            root.path(),
+            "NeuroStrata",
+            &[],
+            Some(("t-sub", &taken)),
+            &SessionClaimScan {
+                stale: Vec::new(),
+                verified_live: std::collections::HashSet::new(),
+                unverified,
+                proof: None,
+            },
+            None,
+            &session_home_dirs(),
+        );
+        let stored = stored_session(root.path());
+        let entry = &stored["sessions"]["ses-a"];
+        assert!(entry.get("task_id").is_none(), "{stored}");
+        assert_eq!(entry["attestation"], json!(att), "{stored}");
     }
 
     /// The write signs a taskless proof again only when its copy under the

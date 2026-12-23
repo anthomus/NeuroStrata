@@ -666,6 +666,16 @@ async fn replace_session(
     if moved.is_empty() && elsewhere.is_empty() {
         return;
     }
+    // A claim moved in another folder is recorded there, so the start folder
+    // gets `new`'s proof (no task), as a claim for another worktree does:
+    // the new session's own compaction and end from here must pass too. Any
+    // moved claim still `new`'s under the file lock will do: one may finish
+    // between the handover and this write. It comes first: the proof reads
+    // its own rules and registry root, so a failed read below cannot skip it.
+    if !moved_elsewhere.is_empty() {
+        let ids: Vec<&str> = moved_elsewhere.iter().map(String::as_str).collect();
+        super::write_session_proof(store, root, namespace, &ids, new).await;
+    }
     let golden = match super::try_collect_golden_rules_public(store, namespace).await {
         Ok(g) => g,
         Err(err) => {
@@ -713,15 +723,6 @@ async fn replace_session(
             continue;
         }
         super::refresh_active_session_file(store, &other, namespace, &golden, None, None).await;
-    }
-    // A claim moved in another folder is recorded there, so the start folder
-    // gets `new`'s proof (no task), as a claim for another worktree does:
-    // the new session's own compaction and end from here must pass too. Any
-    // moved claim still `new`'s under the file lock will do: one may finish
-    // between the handover and this write.
-    if !moved_elsewhere.is_empty() {
-        let ids: Vec<&str> = moved_elsewhere.iter().map(String::as_str).collect();
-        super::write_session_proof(store, root, namespace, &ids, new).await;
     }
     if moved.is_empty() {
         return;
@@ -2235,6 +2236,8 @@ mod tests {
         fail_writes: AtomicBool,
         fail_list: AtomicBool,
         fail_write_id: std::sync::Mutex<Option<String>>,
+        /// Fail only the `global` listing, where the Golden Rules are read.
+        fail_list_global: AtomicBool,
     }
 
     impl crate::traits::AsAny for FlakyStore {
@@ -2359,7 +2362,9 @@ mod tests {
             user_id: Option<&str>,
             memory_type: Option<&str>,
         ) -> anyhow::Result<Vec<crate::traits::SearchResult>> {
-            if self.fail_list.load(Ordering::SeqCst) {
+            if self.fail_list.load(Ordering::SeqCst)
+                || (namespace == "global" && self.fail_list_global.load(Ordering::SeqCst))
+            {
                 anyhow::bail!("injected list failure");
             }
             self.inner.list(namespace, user_id, memory_type).await
@@ -2481,6 +2486,7 @@ mod tests {
             fail_writes: AtomicBool::new(true),
             fail_list: AtomicBool::new(false),
             fail_write_id: std::sync::Mutex::new(None),
+            fail_list_global: AtomicBool::new(false),
         });
         let store: Arc<dyn VectorStore> = flaky.clone();
         let end = SessionEvent::from_json(&event("end", "ses-a", &f.root()));
@@ -5034,6 +5040,7 @@ mod tests {
     /// its folder pass.
     #[tokio::test]
     async fn a_proof_written_during_a_refresh_keeps_its_signature() {
+        let _hook_tests = super::super::STALE_READ_HOOK_TESTS.lock().await;
         use std::sync::atomic::{AtomicBool, Ordering};
         let f = fixture().await;
         let wt = side_worktree(&f);
@@ -5081,6 +5088,95 @@ mod tests {
         let end = send(&f, "local-user", event("end", "ses-a", &f.root()), now + 1).await;
         assert_eq!(end["skipped"], Value::Null, "{end}");
         assert!(claim_of(&f.store, &id).await.ended.is_some());
+    }
+
+    /// A Golden Rules read that fails at `/clear` does not skip the new
+    /// session's proof in its start folder: its compaction from there passes.
+    #[tokio::test]
+    async fn a_failed_rules_read_still_writes_the_handover_proof() {
+        let f = fixture().await;
+        let wt = side_worktree(&f);
+        let id = claim_for_worktree(&f, "ses-a", &wt).await;
+        let now = chrono::Utc::now().timestamp();
+        let ended = send(&f, "local-user", event("end", "ses-a", &f.root()), now).await;
+        assert_eq!(ended["skipped"], Value::Null, "{ended}");
+        let flaky: Arc<dyn VectorStore> = Arc::new(FlakyStore {
+            inner: f.store.clone(),
+            fail_writes: AtomicBool::new(false),
+            fail_list: AtomicBool::new(false),
+            fail_write_id: std::sync::Mutex::new(None),
+            fail_list_global: AtomicBool::new(true),
+        });
+        let mut start = event("start", "ses-b", &f.root());
+        start["replaces"] = json!("ses-a");
+        start["replaced_ended"] = json!(true);
+        handle_session_event_at(
+            SessionEvent::from_json(&start),
+            flaky,
+            "local-user",
+            now + 1,
+        )
+        .await;
+        assert_eq!(claim_of(&f.store, &id).await.holder.session_id, "ses-b");
+        let file = session_file(f.repo.path());
+        assert!(
+            file["sessions"]["ses-b"]["attestation"].is_string(),
+            "{file}"
+        );
+        let compact = send(
+            &f,
+            "local-user",
+            event("compact", "ses-b", &f.root()),
+            now + 2,
+        )
+        .await;
+        assert_eq!(compact["skipped"], Value::Null, "{compact}");
+    }
+
+    /// An unsigned taskless entry planted between a refresh's scan and its
+    /// lock is dropped by that refresh, as one planted earlier would be.
+    #[tokio::test]
+    async fn an_entry_planted_during_a_refresh_is_dropped() {
+        let _hook_tests = super::super::STALE_READ_HOOK_TESTS.lock().await;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let f = fixture().await;
+        let wt = side_worktree(&f);
+        claim_for_worktree(&f, "ses-a", &wt).await;
+        let path = active_session_path(f.repo.path());
+        let mut planted = session_file(f.repo.path());
+        planted["sessions"]["ses-x"] = json!({});
+        let me = std::thread::current().id();
+        let fired = Arc::new(AtomicBool::new(false));
+        let (hook_path, hook_body, hook_fired) = (path.clone(), planted.to_string(), fired.clone());
+        struct ClearHook;
+        impl Drop for ClearHook {
+            fn drop(&mut self) {
+                *super::super::STALE_READ_HOOK
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = None;
+            }
+        }
+        *super::super::STALE_READ_HOOK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(Box::new(move |site| {
+            if site == "after-scan"
+                && std::thread::current().id() == me
+                && !hook_fired.swap(true, Ordering::SeqCst)
+            {
+                std::fs::write(&hook_path, &hook_body).unwrap();
+            }
+        }));
+        let _clear = ClearHook;
+        let root = std::path::PathBuf::from(f.root());
+        super::super::refresh_active_session_file(&f.store, &root, NS, &[], None, None).await;
+        drop(_clear);
+        assert!(fired.load(Ordering::SeqCst), "the entry landed mid-refresh");
+        let file = session_file(f.repo.path());
+        assert!(file["sessions"].get("ses-x").is_none(), "{file}");
+        assert!(
+            file["sessions"]["ses-a"]["attestation"].is_string(),
+            "{file}"
+        );
     }
 
     /// The handover's proof stands for any moved claim still held: the first
@@ -5231,6 +5327,10 @@ mod tests {
             claim_for_worktree(&f, "ses-a", &wt),
         )
         .await;
+        let alice_record = task_value(&load_task(&f.store, NS, &id).await.unwrap().0)
+            [super::super::CLAIM_PRINCIPAL_KEY]
+            .clone();
+        assert_eq!(alice_record["principal"], json!("alice"), "{alice_record}");
         let emb: Arc<dyn Embedder> = Arc::new(StubEmbedder);
         let update = |session: &str, status: &str| json!({ "namespace": NS, "id": id, "session_id": session, "status": status, "worktree": wt });
         let released =
@@ -5244,6 +5344,15 @@ mod tests {
         .await;
         assert!(!taken.starts_with("ERROR"), "{taken}");
         assert_eq!(claim_of(&f.store, &id).await.holder.session_id, "ses-b");
+        // The row carries alice's record of the earlier cycle again, as after
+        // a claim route that does not write one: only the cycle binding
+        // (session and claimed_at) refuses it.
+        let (mut task, vector) = load_task(&f.store, NS, &id).await.unwrap();
+        task_obj_mut(&mut task.payload)
+            .insert(super::super::CLAIM_PRINCIPAL_KEY.into(), alice_record);
+        save_task(&f.store, NS, &id, vector, task.payload)
+            .await
+            .unwrap();
         let repeat = crate::server::with_authenticated_principal(
             "alice",
             super::super::handle_task_claim(
@@ -6191,6 +6300,7 @@ mod tests {
             fail_writes: AtomicBool::new(false),
             fail_list: AtomicBool::new(false),
             fail_write_id: std::sync::Mutex::new(Some("t-2".to_string())),
+            fail_list_global: AtomicBool::new(false),
         });
         let store: Arc<dyn VectorStore> = flaky.clone();
         let end = SessionEvent::from_json(&event("end", "ses-a", &f.root()));
@@ -6231,6 +6341,7 @@ mod tests {
             fail_writes: AtomicBool::new(false),
             fail_list: AtomicBool::new(false),
             fail_write_id: std::sync::Mutex::new(Some("t-2".to_string())),
+            fail_list_global: AtomicBool::new(false),
         });
         let store: Arc<dyn VectorStore> = flaky.clone();
         let end = SessionEvent::from_json(&event("end", "ses-a", &f.root()));
