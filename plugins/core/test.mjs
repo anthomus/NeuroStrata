@@ -6072,27 +6072,18 @@ describe('execute.before / execute.after recall delivery', () => {
         { output: 'q' }
       )
       assert.ok(String(s9?.output).startsWith('same'), s9?.output)
-      // Session and agent from separate objects: each session its own.
+      // A session inside the tool's arguments is not the caller: before and
+      // after both key by the host's event alone.
       __pendingRecallTest.enqueue(
-        'split-a',
-        { agent_id: 'w' },
+        'nested',
+        { agent_id: 'w', args: { session_id: 'A' } },
         { session_id: 'A' }
       )
-      __pendingRecallTest.enqueue(
-        'split-b',
-        { agent_id: 'w' },
-        { session_id: 'B' }
-      )
-      const splitB = await afterHandler(
-        { tool: 'read', agent_id: 'w', session_id: 'B' },
+      const nested = await afterHandler(
+        { tool: 'read', agent_id: 'w', args: { session_id: 'A' } },
         { output: 'p' }
       )
-      assert.ok(String(splitB?.output).startsWith('split-b'), splitB?.output)
-      const splitA = await afterHandler(
-        { tool: 'read', agent_id: 'w', session_id: 'A' },
-        { output: 'p' }
-      )
-      assert.ok(String(splitA?.output).startsWith('split-a'), splitA?.output)
+      assert.ok(String(nested?.output).startsWith('nested'), nested?.output)
       // Duplicate text keeps the exported list in pending order.
       pendingRecallBlocks.length = 0
       __pendingRecallTest.enqueue('X', { sessionID: 'd1' })

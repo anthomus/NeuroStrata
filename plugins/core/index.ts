@@ -11506,27 +11506,23 @@ function clearPendingRecallKeys(): void {
   pendingRecallOrder.length = 0
 }
 
-/** The caller an event speaks for, as a tuple so no id can pose as another:
- *  its session and its agent, either of which may be missing. A subagent's
+/** The caller the host's event speaks for, as a tuple so no id can pose as
+ *  another: its session and its agent, either of which may be missing. Only
+ *  the host's own event counts, never the tool's arguments, as for the
+ *  lookup itself; so before and after name the same caller. A subagent's
  *  block is its own, never its parent's or a sibling's. */
 function recallCaller(
-  primary?: Record<string, unknown>,
-  secondary?: Record<string, unknown>
+  event?: Record<string, unknown>
 ): [string | null, string | null] | undefined {
-  // Each from whichever object names it: a host may wrap the arguments with
-  // one and put the other inside.
-  const agentOf = (src?: Record<string, unknown>) =>
-    asString(src?.agent_id) ?? asString(src?.agentId)
-  const sid = hostSessionOf(primary) ?? hostSessionOf(secondary) ?? null
-  const agent = agentOf(primary) ?? agentOf(secondary) ?? null
+  const sid = hostSessionOf(event) ?? null
+  const agent = asString(event?.agent_id) ?? asString(event?.agentId) ?? null
   return sid || agent ? [sid, agent] : undefined
 }
 
 function extractRecallSessionKey(
-  primary?: Record<string, unknown>,
-  secondary?: Record<string, unknown>
+  primary?: Record<string, unknown>
 ): string | undefined {
-  const caller = recallCaller(primary, secondary)
+  const caller = recallCaller(primary)
   return caller ? JSON.stringify(['session', ...caller]) : undefined
 }
 
@@ -11535,7 +11531,7 @@ function extractRecallCallKey(
   primary?: Record<string, unknown>,
   secondary?: Record<string, unknown>
 ): string | undefined {
-  const caller = recallCaller(primary, secondary) ?? [null, null]
+  const caller = recallCaller(primary) ?? [null, null]
   for (const src of [primary, secondary]) {
     if (!src) continue
     const id =
@@ -11582,7 +11578,7 @@ function enqueuePendingRecall(
   pendingRecallOrder.push(entry)
   const key =
     extractRecallCallKey(outerInput, innerArgs) ??
-    extractRecallSessionKey(outerInput, innerArgs)
+    extractRecallSessionKey(outerInput)
   if (key) {
     const queue = pendingRecallQueues.get(key)
     if (queue) queue.push(entry)
@@ -11623,7 +11619,7 @@ function consumePendingRecall(
   // A caller takes only its own blocks, oldest first; an after event that
   // names no caller takes only a block no caller queued.
   const key =
-    extractRecallCallKey(meta, target) ?? extractRecallSessionKey(meta, target)
+    extractRecallCallKey(meta, target) ?? extractRecallSessionKey(meta)
   const entry = key ? shiftPendingQueue(key) : anonymousRecall.shift()
   if (!entry) return undefined
   forgetPendingRecall(entry)

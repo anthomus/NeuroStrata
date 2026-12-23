@@ -9247,24 +9247,23 @@ function clearPendingRecallKeys() {
     anonymousRecall.length = 0;
     pendingRecallOrder.length = 0;
 }
-/** The caller an event speaks for, as a tuple so no id can pose as another:
- *  its session and its agent, either of which may be missing. A subagent's
+/** The caller the host's event speaks for, as a tuple so no id can pose as
+ *  another: its session and its agent, either of which may be missing. Only
+ *  the host's own event counts, never the tool's arguments, as for the
+ *  lookup itself; so before and after name the same caller. A subagent's
  *  block is its own, never its parent's or a sibling's. */
-function recallCaller(primary, secondary) {
-    // Each from whichever object names it: a host may wrap the arguments with
-    // one and put the other inside.
-    const agentOf = (src) => asString(src?.agent_id) ?? asString(src?.agentId);
-    const sid = hostSessionOf(primary) ?? hostSessionOf(secondary) ?? null;
-    const agent = agentOf(primary) ?? agentOf(secondary) ?? null;
+function recallCaller(event) {
+    const sid = hostSessionOf(event) ?? null;
+    const agent = asString(event?.agent_id) ?? asString(event?.agentId) ?? null;
     return sid || agent ? [sid, agent] : undefined;
 }
-function extractRecallSessionKey(primary, secondary) {
-    const caller = recallCaller(primary, secondary);
+function extractRecallSessionKey(primary) {
+    const caller = recallCaller(primary);
     return caller ? JSON.stringify(['session', ...caller]) : undefined;
 }
 /** The event's call id, scoped to its caller: two sessions may reuse an id. */
 function extractRecallCallKey(primary, secondary) {
-    const caller = recallCaller(primary, secondary) ?? [null, null];
+    const caller = recallCaller(primary) ?? [null, null];
     for (const src of [primary, secondary]) {
         if (!src)
             continue;
@@ -9307,7 +9306,7 @@ function enqueuePendingRecall(block, outerInput, innerArgs) {
     pendingRecallBlocks.push(block);
     pendingRecallOrder.push(entry);
     const key = extractRecallCallKey(outerInput, innerArgs) ??
-        extractRecallSessionKey(outerInput, innerArgs);
+        extractRecallSessionKey(outerInput);
     if (key) {
         const queue = pendingRecallQueues.get(key);
         if (queue)
@@ -9346,7 +9345,7 @@ function consumePendingRecall(meta, target) {
     }
     // A caller takes only its own blocks, oldest first; an after event that
     // names no caller takes only a block no caller queued.
-    const key = extractRecallCallKey(meta, target) ?? extractRecallSessionKey(meta, target);
+    const key = extractRecallCallKey(meta, target) ?? extractRecallSessionKey(meta);
     const entry = key ? shiftPendingQueue(key) : anonymousRecall.shift();
     if (!entry)
         return undefined;
