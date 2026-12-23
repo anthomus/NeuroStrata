@@ -3408,7 +3408,7 @@ pub(crate) async fn task_payload_without_retired_entries(
         .collect();
     ids.sort();
     ids.dedup();
-    if ids.is_empty() {
+    if ids.is_empty() && !parts.iter().any(|p| p.unreadable) {
         return payload.clone();
     }
     // Golden rules come from `global` as well as the task's namespace.
@@ -3545,7 +3545,8 @@ struct TaskBlockPart<'a> {
     is_golden: bool,
     /// The memory ids an entry names; empty for headers and other text.
     ids: Vec<&'a str>,
-    /// A bridge whose ids cannot be read from its line: always dropped.
+    /// An entry or bridge whose ids cannot be read from its line: always
+    /// dropped.
     unreadable: bool,
     lines: Vec<&'a str>,
 }
@@ -3583,14 +3584,13 @@ fn task_block_parts(block: &str) -> Vec<TaskBlockPart<'_>> {
         }
         if section != TaskBlockSection::Other {
             if let Some(entry) = line.strip_prefix("  - ") {
-                let (ids, unreadable) = if section == TaskBlockSection::Entries {
-                    (task_block_entry_ids(line), false)
+                let ids = if section == TaskBlockSection::Entries {
+                    task_block_entry_ids(line)
                 } else {
-                    match task_block_bridge_ids(entry) {
-                        Some(ids) => (ids, false),
-                        None => (Vec::new(), true),
-                    }
+                    task_block_bridge_ids(entry)
                 };
+                let unreadable = ids.is_none();
+                let ids = ids.unwrap_or_default();
                 parts.push(TaskBlockPart {
                     section,
                     is_header: false,
@@ -3621,36 +3621,41 @@ fn task_block_parts(block: &str) -> Vec<TaskBlockPart<'_>> {
     parts
 }
 
-/// At most this many candidate ids are read from one entry line, and a
-/// bridge line with more ` -> ` separators than this is not read at all.
-/// Real ids hold few of the delimiters; the cap keeps a long rule text or a
-/// delimiter-heavy id from making the refresh look up thousands of ids.
+/// A line whose ids could be cut more ways than this is not read: the
+/// refresh drops it, as it cannot tell which row it quotes. Real ids hold
+/// few delimiters; the cap keeps a long rule text or a delimiter-heavy id
+/// from making the refresh look up thousands of ids.
 const TASK_BLOCK_MAX_CANDIDATES: usize = 16;
 
 /// The memory ids one entry line of a task block may name, as
 /// [`build_task_graph_context`] renders golden rules (`  - [GOLDEN rule] `id`: ...`)
 /// and retrieved memories (`  - [fact] `id` (location): ...`); empty for any
 /// other line. A qualified id may itself hold a backtick, and the line does
-/// not escape it, so every backtick followed by `: ` or ` (` ends one
-/// candidate. A candidate that names no row changes nothing; a line is
-/// dropped when any candidate names a row that fails, so an id with a
-/// backtick can never keep a restricted row's text.
-fn task_block_entry_ids(line: &str) -> Vec<&str> {
+/// not escape it, so every backtick followed by what the renderer writes
+/// after the id (`: ` for a golden rule, ` (` for a hit) ends one candidate.
+/// A candidate that names no row changes nothing; a line is dropped when any
+/// candidate names a row that fails, so an id with a backtick can never keep
+/// a restricted row's text. `None` past [`TASK_BLOCK_MAX_CANDIDATES`].
+fn task_block_entry_ids(line: &str) -> Option<Vec<&str>> {
     let Some(rest) = line.strip_prefix("  - [") else {
-        return Vec::new();
+        return Some(Vec::new());
+    };
+    let after_id = if rest.starts_with("GOLDEN ") {
+        ": "
+    } else {
+        " ("
     };
     let Some((_, rest)) = rest.split_once("] `") else {
-        return Vec::new();
+        return Some(Vec::new());
     };
-    rest.match_indices('`')
-        .filter(|(i, _)| {
-            let after = &rest[i + 1..];
-            after.starts_with(": ") || after.starts_with(" (")
-        })
+    let ids: Vec<&str> = rest
+        .match_indices('`')
+        .filter(|(i, _)| rest[i + 1..].starts_with(after_id))
         .map(|(i, _)| &rest[..i])
         .filter(|id| !id.is_empty())
-        .take(TASK_BLOCK_MAX_CANDIDATES)
-        .collect()
+        .take(TASK_BLOCK_MAX_CANDIDATES + 1)
+        .collect();
+    (ids.len() <= TASK_BLOCK_MAX_CANDIDATES).then_some(ids)
 }
 
 /// The memory ids one bridge line names, as the renderer writes it
@@ -3662,8 +3667,13 @@ fn task_block_entry_ids(line: &str) -> Vec<&str> {
 /// bridge line quotes only ids).
 fn task_block_bridge_ids(entry: &str) -> Option<Vec<&str>> {
     const SEP: &str = " -> ";
-    let seps: Vec<usize> = (0..entry.len())
+    // Every separator, overlapping ones included; a separator starts on a
+    // char boundary, so stepping by char keeps the slices valid.
+    let seps: Vec<usize> = entry
+        .char_indices()
+        .map(|(i, _)| i)
         .filter(|&i| entry[i..].starts_with(SEP))
+        .take(TASK_BLOCK_MAX_CANDIDATES + 1)
         .collect();
     if seps.len() > TASK_BLOCK_MAX_CANDIDATES {
         return None;
@@ -17090,6 +17100,10 @@ mod tests {
             ("probe::x -> y", json!({ "visible_to": ["alice"] })),
             ("probe::v ->", json!({ "visible_to": ["alice"] })),
             ("probe::s ", json!({ "visible_to": ["alice"] })),
+            (
+                &format!("probe::{}z", "`: x".repeat(17)),
+                json!({ "pinned": true, "visible_to": ["alice"] }),
+            ),
             ("seed", json!({})),
             ("target", json!({})),
         ] {
@@ -17102,7 +17116,12 @@ mod tests {
             TASK_BLOCK_ENTRIES_HEADER,
             "  - [GOLDEN rule] `probe::a`b`: Only alice may read this.",
             "  - [GOLDEN rule] `probe::c`d`: Anyone may read this.",
+            &format!(
+                "  - [GOLDEN fact] `probe::{}z`: Only alice may read this one.",
+                "`: x".repeat(17)
+            ),
             TASK_BLOCK_BRIDGES_HEADER,
+            "  - seed -> src/café.rs -> target",
             "  - seed -> probe::x -> y -> target",
             "  - seed -> probe::v -> -> target",
             "  - probe::s  -> seed -> target",
@@ -17122,10 +17141,43 @@ mod tests {
                 TASK_BLOCK_ENTRIES_HEADER,
                 "  - [GOLDEN rule] `probe::c`d`: Anyone may read this.",
                 TASK_BLOCK_BRIDGES_HEADER,
+                "  - seed -> src/café.rs -> target",
                 "  - seed -> probe::c`d -> target",
                 "- Mandatory Graph-First Lookup Rule: ...",
             ]
             .join("\n"))
+        );
+    }
+
+    /// A block whose only entry is a bridge too delimiter-heavy to read
+    /// still loses that bridge, though it names no id to look up.
+    #[tokio::test]
+    async fn task_block_drops_an_unreadable_bridge_with_nothing_else_to_read() {
+        use crate::guard::testkit::MockStore;
+
+        let store: Arc<dyn VectorStore> = Arc::new(MockStore::new());
+        let heavy = format!("  - seed -> probe::{}z -> target", "n -> ".repeat(20));
+        let block = [
+            TASK_BLOCK_BRIDGES_HEADER,
+            heavy.as_str(),
+            "- Mandatory Graph-First Lookup Rule: ...",
+        ]
+        .join("\n");
+        let mut task = MemoryPayload {
+            content: "task".to_string(),
+            user_id: "owner".to_string(),
+            memory_type: "task".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({ "task": { "status": "in_progress" } }),
+        };
+        task.metadata["task"]["subagent_prompt_injection"] = json!(block);
+
+        let current = task_payload_without_retired_entries(&store, "probe", &task).await;
+        assert_eq!(
+            current.metadata["task"]["subagent_prompt_injection"],
+            json!("- Mandatory Graph-First Lookup Rule: ...")
         );
     }
 
@@ -17139,8 +17191,17 @@ mod tests {
         );
         let heavy = format!("a -> {}c", "b -> ".repeat(500));
         assert_eq!(task_block_bridge_ids(&heavy), None);
+        // Separators are found between multi-byte characters too.
+        assert_eq!(
+            task_block_bridge_ids("seed -> src/café.rs -> 目标"),
+            Some(vec!["seed", "src/café.rs", "目标"])
+        );
         let entry = format!("  - [GOLDEN rule] `a`: {}", "`x`: ".repeat(500));
-        assert!(task_block_entry_ids(&entry).len() <= TASK_BLOCK_MAX_CANDIDATES);
+        assert_eq!(task_block_entry_ids(&entry), None);
+        // Only what the renderer writes after the id ends a candidate: a
+        // golden line's text may hold ` (` freely.
+        let entry = format!("  - [GOLDEN rule] `a`: {}", "`x` (y) ".repeat(500));
+        assert_eq!(task_block_entry_ids(&entry), Some(vec!["a"]));
     }
 
     /// The session-start task block drops whole entries whose rule was retired
