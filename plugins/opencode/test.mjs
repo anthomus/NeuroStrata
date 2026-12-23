@@ -2106,7 +2106,41 @@ test('opencode: a deleted session that is created again gets a fresh host lookup
   }
 })
 
-test('opencode: a host lookup that answers under data places the session', async () => {
+test('opencode: a root whose first lookup answers with an error reports its start on a later context', async () => {
+  const daemon = await recordingDaemon(5)
+  let asked = 0
+  const { root, hooks } = await setupOpenCode(
+    daemon,
+    'ns-opencode-error-then-root-',
+    {
+      session: {
+        get: async ({ sessionID }) => {
+          asked++
+          return asked === 1
+            ? { error: { message: 'busy' } }
+            : { id: sessionID }
+        }
+      },
+      event: { subscribe: () => stream([]) }
+    }
+  )
+  try {
+    await hooks.context(ctxFor('ses_er'))
+    await new Promise((r) => setTimeout(r, 30))
+    assert.deepEqual(daemon.reports, [], 'an error answer reports no start')
+    await hooks.context(ctxFor('ses_er'))
+    assert.deepEqual(
+      daemon.reports.map((r) => [r.kind, r.session_id]),
+      [['start', 'ses_er']]
+    )
+  } finally {
+    daemon.close()
+    resetModuleState()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('opencode: a host lookup that answers under data starts only the top session', async () => {
   const daemon = await recordingDaemon(5)
   const { root, hooks } = await setupOpenCode(
     daemon,

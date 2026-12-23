@@ -2413,7 +2413,12 @@ async function resolveSessionParentBounded(sessionId, folder) {
 function retryFailedStartLookup(sessionId) {
     if (!sessionId || startsReported.has(sessionId))
         return;
-    if (!unresolvedSessionLookups.has(sessionId))
+    // A lookup that threw, or one that answered without naming this session
+    // as a root (an error, null, another record): either way no start went out.
+    const unconfirmedRoot = resolvedSessionRoots.has(sessionId) &&
+        !hostConfirmedRoots.has(sessionId) &&
+        !sessionParents.has(sessionId);
+    if (!unresolvedSessionLookups.has(sessionId) && !unconfirmedRoot)
         return;
     const tries = startLookupRetries.get(sessionId) ?? 0;
     if (tries >= START_LOOKUP_RETRIES)
@@ -2425,6 +2430,8 @@ function retryFailedStartLookup(sessionId) {
             startLookupRetries.delete(oldest);
     }
     unresolvedSessionLookups.delete(sessionId);
+    if (unconfirmedRoot)
+        resolvedSessionRoots.delete(sessionId);
 }
 /**
  * OpenCode: reports a top-level session's start from its first context when

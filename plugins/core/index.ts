@@ -2815,7 +2815,13 @@ async function resolveSessionParentBounded(
  *  failed is asked about again, a bounded number of times. */
 function retryFailedStartLookup(sessionId: string | undefined): void {
   if (!sessionId || startsReported.has(sessionId)) return
-  if (!unresolvedSessionLookups.has(sessionId)) return
+  // A lookup that threw, or one that answered without naming this session
+  // as a root (an error, null, another record): either way no start went out.
+  const unconfirmedRoot =
+    resolvedSessionRoots.has(sessionId) &&
+    !hostConfirmedRoots.has(sessionId) &&
+    !sessionParents.has(sessionId)
+  if (!unresolvedSessionLookups.has(sessionId) && !unconfirmedRoot) return
   const tries = startLookupRetries.get(sessionId) ?? 0
   if (tries >= START_LOOKUP_RETRIES) return
   startLookupRetries.set(sessionId, tries + 1)
@@ -2824,6 +2830,7 @@ function retryFailedStartLookup(sessionId: string | undefined): void {
     if (oldest !== undefined) startLookupRetries.delete(oldest)
   }
   unresolvedSessionLookups.delete(sessionId)
+  if (unconfirmedRoot) resolvedSessionRoots.delete(sessionId)
 }
 
 /**
