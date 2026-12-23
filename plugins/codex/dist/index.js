@@ -8571,7 +8571,7 @@ unknownParent = false) {
     // another subagent's, so it is never given.
     let undetermined = unknownParent;
     // Anything but an absent or false mark is no proof the record was read.
-    const unreadable = (rec) => rec.corrupt_downgraded != null && rec.corrupt_downgraded !== false;
+    const unreadable = (rec) => 'corrupt_downgraded' in rec && rec.corrupt_downgraded !== false;
     try {
         // This caller's tasks, best first.
         const ranked = [];
@@ -8665,32 +8665,47 @@ function collectSubagentPromptTargets(value) {
  * prompt carries the marker but not the current block.
  */
 export async function guardSubagentPromptInjection(targets, namespace, taskId, sessionId, agentId, options = {}) {
-    const promptTargets = targets.filter((target) => typeof target.prompt === 'string' &&
-        (options.startHook === true || target.prompt.trim() !== ''));
+    const promptTargets = targets.filter((target) => typeof target.prompt === 'string');
     if (promptTargets.length === 0) {
         return {
             ok: false,
             reason: 'the subagent call carries no prompt; the Golden Rules cannot be injected'
         };
     }
+    // Any blank prompt the launch carries refuses it, beside a filled one too.
+    if (options.startHook !== true &&
+        promptTargets.some((target) => target.prompt.trim() === '')) {
+        return {
+            ok: false,
+            reason: 'the subagent call carries a blank prompt; the Golden Rules cannot be injected'
+        };
+    }
     // A hook that runs twice on one launch (Hermes registers two) handles each
     // prompt object once: the first run's verdict is kept on the object before
-    // it waits, so a second run, even a concurrent one, gets the same verdict
-    // and neither looks up again nor adds a header.
-    const earlier = promptTargets
-        .map((target) => handledTargets.get(target))
-        .filter((verdict) => verdict !== undefined);
-    const pending = promptTargets.filter((target) => !handledTargets.has(target));
+    // it waits, so a second run by the same caller, even a concurrent one, gets
+    // the same verdict and neither looks up again nor adds a header. Another
+    // caller that hands over the same object is looked up afresh.
+    const caller = JSON.stringify([sessionId ?? null, agentId ?? null]);
+    const earlier = [];
+    const pending = [];
+    for (const target of promptTargets) {
+        const kept = handledTargets.get(target);
+        if (kept && kept.caller === caller)
+            earlier.push(kept.run);
+        else
+            pending.push(target);
+    }
     if (pending.length > 0) {
         const run = guardPromptTargets(pending, namespace, taskId, sessionId, agentId, options);
+        const kept = { caller, run };
         for (const target of pending)
-            handledTargets.set(target, run);
+            handledTargets.set(target, kept);
         // A refused launch may be retried with a fixed prompt.
         void run.then((verdict) => {
             if (verdict.ok)
                 return;
             for (const target of pending)
-                if (handledTargets.get(target) === run)
+                if (handledTargets.get(target) === kept)
                     handledTargets.delete(target);
         });
         earlier.push(run);

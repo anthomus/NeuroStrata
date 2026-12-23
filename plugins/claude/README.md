@@ -40,6 +40,13 @@ Register the plugin on Claude Code hook events:
   "hooks": {
     "PreToolUse": [
       {
+        "matcher": "Read|Write|Edit|MultiEdit|NotebookEdit|Bash",
+        "command": "node /path/to/@neurostrata/claude-plugin/dist/index.js handle-claude-hook-event",
+        "timeout": 30
+      }
+    ],
+    "SubagentStart": [
+      {
         "matcher": "",
         "command": "node /path/to/@neurostrata/claude-plugin/dist/index.js handle-claude-hook-event",
         "timeout": 30
