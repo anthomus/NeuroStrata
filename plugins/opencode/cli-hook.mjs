@@ -314,7 +314,11 @@ async function main() {
   // Handler chain: execute.before-style handleHookEvent takes precedence, then
   // the Claude handleClaudeHookEvent alias, falling back to the default export.
   const handler =
-    plugin.handleHookEvent ?? plugin.handleClaudeHookEvent ?? plugin
+    plugin?.handleHookEvent ??
+    plugin?.handleClaudeHookEvent ??
+    mod.handleHookEvent ??
+    mod.handleClaudeHookEvent ??
+    plugin
   // A bundle without working-set helpers keeps the plugin's own handling of
   // the session events and PostToolUse.
   if (!hasWorkingSet && typeof handler === 'function') {

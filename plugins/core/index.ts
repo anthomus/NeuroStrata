@@ -10789,6 +10789,13 @@ export async function guardSubagentPromptInjection(
         'the subagent call carries no prompt; the Golden Rules cannot be injected'
     }
   }
+  // A caller whose time is up is refused, also when another run is under way.
+  if (options.deadline !== undefined && Date.now() >= options.deadline) {
+    return {
+      ok: false,
+      reason: 'the subagent lookup ran out of time before it could start'
+    }
+  }
   // Any blank prompt the launch carries refuses it, beside a filled one too.
   if (
     options.startHook !== true &&
@@ -12964,7 +12971,12 @@ export async function handleHookEvent(
     sessionId: eventSessionId,
     agentId: asString(event.agent_id) ?? asString(event.agentId)
   }
+  // A launch asks the host within its own time limit, below.
+  const launchEvent =
+    hookEventName === 'PreToolUse' &&
+    launchToolName(asString(event.tool_name) ?? '') !== null
   if (
+    !launchEvent &&
     eventSessionId &&
     sessionParentLookupNeeded(eventSessionId, effectiveProjectRoot(config))
   )
