@@ -4253,6 +4253,7 @@ fn persist_session_file_classified(
                 json!(chrono::Utc::now().timestamp_millis()),
             );
         }
+        entry.insert(SESSION_PROOF_KEY.to_string(), json!(true));
         claims.insert(session.to_string(), Value::Object(entry));
     }
     put_session_claims(&mut active, claims);
@@ -4409,21 +4410,28 @@ fn persist_session_file_classified(
         for sid in session_ids {
             let live = scan.verified_live.contains(sid.as_str())
                 || active_holder.as_deref() == Some(sid.as_str());
-            let uncertain =
+            let mut uncertain =
                 sheltered.contains(sid.as_str()) || scan.unverified.contains(sid.as_str());
             if let Some(entry) = sessions.get_mut(&sid).and_then(Value::as_object_mut) {
                 // A taskless entry is signed again only as it stands now, under
-                // the lock: one replaced since the scan by an unsigned copy is
-                // not renewed (the proof this write adds is checked already).
-                let replaced = proof.is_none_or(|p| p.session != sid)
+                // the lock, and only when that copy verifies: one replaced
+                // since the scan is not renewed, and one that cannot be checked
+                // now is kept as it is (the proof this write adds is checked
+                // already).
+                let now_signed = if proof.is_none_or(|p| p.session != sid)
                     && session_entry_task_ids(&Value::Object(entry.clone())).is_empty()
-                    && entry_signed(
+                {
+                    entry_signed(
                         namespace,
                         &sid,
                         &canonical_root,
                         &Value::Object(entry.clone()),
-                    ) == Some(false);
-                let live = live && !replaced;
+                    )
+                } else {
+                    Some(true)
+                };
+                uncertain |= live && now_signed.is_none();
+                let live = live && now_signed == Some(true);
                 if live {
                     if let Some(att) = session_attestation(namespace, &sid, &canonical_root) {
                         entry.insert("attestation".to_string(), json!(att));
@@ -6147,8 +6155,10 @@ async fn refresh_session_file_with_proof(
         return;
     }
     // An entry another write added between the scan and this lock (a claim
-    // in this folder, or a session's proof) is classified now, under the
-    // lock: unclassified, the persist would strip its attestation.
+    // in this folder, or a session's proof) is kept as that write left it:
+    // unclassified, the persist would strip its attestation, and classifying
+    // it here would read the store under the lock (#517). The next refresh
+    // classifies it.
     let scanned: std::collections::HashSet<String> = scan
         .stale
         .iter()
@@ -6156,11 +6166,15 @@ async fn refresh_session_file_with_proof(
         .chain(scan.verified_live.iter().cloned())
         .chain(scan.unverified.iter().cloned())
         .collect();
-    let late =
-        scan_session_claims_where(store, namespace, project_root, |s| !scanned.contains(s)).await;
-    scan.stale.extend(late.stale);
-    scan.verified_live.extend(late.verified_live);
-    scan.unverified.extend(late.unverified);
+    if let Some(mut file) = read_session_object(&session_events::active_session_path(project_root))
+    {
+        let late = take_session_claims(&mut file)
+            .keys()
+            .filter(|s| !scanned.contains(s.as_str()))
+            .cloned()
+            .collect::<Vec<_>>();
+        scan.unverified.extend(late);
+    }
     if let Some((claimed_id, claimed_payload)) = claimed {
         // A completion may land between the claim's save and this lock. Re-read
         // under the lock and persist only while the row is still the in-progress
@@ -6389,16 +6403,6 @@ async fn scan_session_claims(
     namespace: &str,
     project_root: &std::path::Path,
 ) -> SessionClaimScan {
-    scan_session_claims_where(store, namespace, project_root, |_| true).await
-}
-
-/// [`scan_session_claims`] for the entries whose session `wanted` accepts.
-async fn scan_session_claims_where(
-    store: &Arc<dyn VectorStore>,
-    namespace: &str,
-    project_root: &std::path::Path,
-    wanted: impl Fn(&str) -> bool,
-) -> SessionClaimScan {
     let Some(mut active) = read_session_object(&session_events::active_session_path(project_root))
     else {
         return SessionClaimScan {
@@ -6412,7 +6416,6 @@ async fn scan_session_claims_where(
     let canonical_root = session_attestation_canonical_root(project_root);
     let entries = claims
         .iter()
-        .filter(|(session, _)| wanted(session))
         .map(|(session, entry)| {
             let task = session_claim_task(&claims, session).unwrap_or("");
             let signed = entry_signed(namespace, session, &canonical_root, entry);
@@ -6422,11 +6425,17 @@ async fn scan_session_claims_where(
     classify_session_claims(store, namespace, entries).await
 }
 
-/// Whether a session entry carries an attestation this daemon minted for this
-/// namespace, session and folder, at any age. Only such an entry may stay as
-/// the session's proof without a task: a refresh never signs an entry whose
-/// shape alone a folder writer could have planted, and renews an expired one
-/// it wrote itself.
+/// The key a proof write sets on the entry it writes (see
+/// [`write_session_proof`]). Only a marked entry may stay as the session's
+/// proof once it names no task: an entry a claim wrote for its task in this
+/// folder goes with that task, as before.
+const SESSION_PROOF_KEY: &str = "proof";
+
+/// Whether a session entry is a proof the daemon wrote: marked as one and
+/// carrying an attestation this daemon minted for this namespace, session and
+/// folder, at any age. Only such an entry may stay as the session's proof
+/// without a task: a refresh never signs an entry whose shape alone a folder
+/// writer could have planted, and renews an expired one it wrote itself.
 ///
 /// `None` when the entry carries an attestation that cannot be checked now
 /// (the verify key is unreadable): that is no evidence either way, so the
@@ -6437,6 +6446,9 @@ fn entry_signed(
     canonical_root: &str,
     entry: &Value,
 ) -> Option<bool> {
+    if entry.get(SESSION_PROOF_KEY).and_then(Value::as_bool) != Some(true) {
+        return Some(false);
+    }
     let Some(att) = entry.get("attestation").and_then(Value::as_str) else {
         return Some(false);
     };
@@ -36255,7 +36267,7 @@ exit 0
                 "namespace": "MyProj",
                 "sessions": { "ses-a": {
                     "task_id": "t-done", "task_ids": ["t-done"], "status": "in_progress",
-                    "attestation": att, "updated_at": 0
+                    "attestation": att, "updated_at": 0, "proof": true
                 } }
             })
             .to_string(),
@@ -36275,6 +36287,53 @@ exit 0
         let entry = &file["sessions"]["ses-a"];
         assert!(entry.get("task_id").is_none(), "{file}");
         assert_eq!(entry["attestation"], json!(att), "{file}");
+    }
+
+    /// The write signs a taskless proof again only when its copy under the
+    /// lock verifies: one that cannot be checked now (the verify key is
+    /// unreadable) is kept as it stands, not renewed, even though the scan
+    /// verified the session.
+    #[test]
+    fn persist_keeps_a_taskless_proof_it_cannot_verify_under_the_lock() {
+        ensure_test_credential_tokens();
+        let root = git_checkout();
+        let ns_dir = root.path().join(".NeuroStrata");
+        std::fs::create_dir_all(&ns_dir).unwrap();
+        let fabricated = format!("{}.{}", chrono::Utc::now().timestamp(), "0".repeat(64));
+        std::fs::write(
+            ns_dir.join("active_session.json"),
+            json!({
+                "namespace": "NeuroStrata",
+                "sessions": { "ses-a": {
+                    "attestation": fabricated, "updated_at": 1, "proof": true
+                } }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut live = std::collections::HashSet::new();
+        live.insert("ses-a".to_string());
+        VERIFY_KEY_UNREADABLE.with(|c| c.set(true));
+        persist_session_file_dropping_stale(
+            root.path(),
+            "NeuroStrata",
+            None,
+            &SessionClaimScan {
+                stale: Vec::new(),
+                verified_live: live,
+                unverified: std::collections::HashSet::new(),
+                proof: None,
+            },
+            None,
+            &session_home_dirs(),
+        );
+        VERIFY_KEY_UNREADABLE.with(|c| c.set(false));
+        let stored = stored_session(root.path());
+        assert_eq!(
+            stored["sessions"]["ses-a"]["attestation"],
+            json!(fabricated),
+            "{stored}"
+        );
     }
 
     #[test]

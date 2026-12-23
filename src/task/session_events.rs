@@ -4980,7 +4980,7 @@ mod tests {
         let aged = chrono::Utc::now().timestamp() - super::super::SESSION_ATTESTATION_TTL_SECS - 10;
         let old = super::super::session_attestation_at(NS, "ses-a", &canonical, aged).unwrap();
         let mut file = session_file(f.repo.path());
-        file["sessions"]["ses-a"] = json!({ "attestation": old, "updated_at": 1 });
+        file["sessions"]["ses-a"] = json!({ "attestation": old, "updated_at": 1, "proof": true });
         std::fs::write(&path, file.to_string()).unwrap();
         let root = std::path::PathBuf::from(f.root());
         super::super::refresh_active_session_file(&f.store, &root, NS, &[], None, None).await;
@@ -5575,6 +5575,48 @@ mod tests {
         let now = chrono::Utc::now().timestamp();
         let reply = send(&f, "local-user", event("compact", "ses-a", &f.root()), now).await;
         assert_eq!(reply["skipped"], Value::Null, "{reply}");
+    }
+
+    /// A claim's entry in its worktree is not a proof: releasing that task
+    /// while the session holds another claim elsewhere drops the entry, as
+    /// before; only the folder the session runs in keeps its proof.
+    #[tokio::test]
+    async fn releasing_a_task_drops_its_worktree_entry_while_another_claim_is_held() {
+        let f = fixture().await;
+        let w1 = side_worktree(&f);
+        let w2 = f.repo.path().join("side-worktree-2");
+        git(
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "side2",
+                &w2.to_string_lossy(),
+            ],
+            f.repo.path(),
+        );
+        let w2 = w2.to_string_lossy().into_owned();
+        let t1 = claim_for_worktree(&f, "ses-a", &w1).await;
+        claim_for_worktree(&f, "ses-a", &w2).await;
+        assert!(session_file(Path::new(&w1))["sessions"]["ses-a"]["attestation"].is_string());
+        let emb: Arc<dyn Embedder> = Arc::new(StubEmbedder);
+        let released = super::super::handle_task_update(
+            json!({ "namespace": NS, "id": t1, "status": "open", "session_id": "ses-a" }),
+            emb,
+            f.store.clone(),
+        )
+        .await;
+        assert!(!released.starts_with("ERROR"), "{released}");
+        let w1_root = std::path::PathBuf::from(&w1);
+        super::super::refresh_active_session_file(&f.store, &w1_root, NS, &[], None, None).await;
+        let file = session_file(Path::new(&w1));
+        assert!(file["sessions"].get("ses-a").is_none(), "{file}");
+        let here = session_file(f.repo.path());
+        assert!(
+            here["sessions"]["ses-a"]["attestation"].is_string(),
+            "{here}"
+        );
     }
 
     /// F0103 (#746): cross-worktree end has no session file in the reporting
