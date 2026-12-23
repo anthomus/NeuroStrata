@@ -8052,10 +8052,7 @@ export function markdownCodeSpanValue(value) {
 function buildSubagentContextHeaderInternal(namespace, taskId, extraContext, options) {
     // A read-only subagent has no NeuroStrata tools to call.
     const readOnly = isReadOnlySubagentAgent(options?.agentId);
-    const taskLabel = taskId ??
-        (options?.taskLookupFailed
-            ? `could not be looked up${readOnly ? '' : ' (call neurostrata_task_list to find it)'}`
-            : `unclaimed${readOnly ? '' : ' (claim a task first)'}`);
+    const taskLabel = taskId ?? (options?.taskLookupFailed ? 'could not be determined' : 'none');
     const extra = extraContext && extraContext.trim() ? `\n${extraContext.trim()}\n` : '';
     let lookupRule;
     if (isReadOnlySubagentAgent(options?.agentId)) {
@@ -8070,12 +8067,15 @@ function buildSubagentContextHeaderInternal(namespace, taskId, extraContext, opt
         lookupRule =
             '- Mandatory Graph-First Lookup Rule: Before editing any file, check whether its path and governing memory IDs (`mem-...`) are already listed in the auto-injected context block in your prompt. For any file you touch that is NOT listed in that block, call `neurostrata_memories_for_file` first (or `neurostrata_search_memory` / `neurostrata_related`).\n';
     }
-    // The Golden Rules come with a task's context, so without a task there are none.
-    const contextMissing = !taskId
-        ? `- (Golden Rules not included${readOnly ? '' : ': call neurostrata_get_snapshot'})\n`
+    // Without a task the launch still carries the Golden Rules. A task that
+    // could not be determined (its record is damaged) is named by the brief.
+    const contextMissing = taskId
+        ? ''
         : options?.taskLookupFailed
-            ? `- (Task context could not be loaded${readOnly ? '' : ': call neurostrata_get_snapshot and neurostrata_search_memory'})\n`
-            : '';
+            ? "- (The session's task could not be determined: the brief names it.)\n"
+            : readOnly
+                ? ''
+                : '- (No task: claim or create your own before writing task notes.)\n';
     return (`${SUBAGENT_CONTEXT_MARKER} (AUTO-INJECTED BY NEUROSTRATA PLUGIN)\n` +
         `- Namespace: \`${markdownCodeSpanValue(namespace)}\` | Active Task ID: \`${markdownCodeSpanValue(taskLabel)}\`\n` +
         contextMissing +
@@ -8219,15 +8219,24 @@ export async function resolveActiveTaskFromDaemon(namespace, preferredTaskId,
 // read the block. Nothing is cached then, so a later subagent call asks again.
 // Required, not defaulted: every caller states whether it wants the block,
 // so the type checker, not a textual count, enumerates them.
-withPromptInjection) {
+withPromptInjection, 
+// The caller's session, when the event names one. Task selection is scoped
+// to it: a task owned by another session is never handed to this caller.
+sessionId) {
     // Only an explicit false is the lean listing. A caller that omits the flag
     // at runtime (a dynamic or un-upgraded call site TypeScript cannot see)
-    // keeps the old default: the block is required.
+    // keeps the old default: the block is required, so a daemon that cannot
+    // supply it fails the launch closed.
     const requiresBlock = withPromptInjection !== false;
+    // The event's session is the identity selection matches on. A task cached
+    // for another session must not win it.
+    const session = sessionId ?? activeSessionId;
+    if (sessionId)
+        activeSessionId = sessionId;
     if (!mcpClient) {
         return {
             taskId: activeTaskId,
-            sessionId: activeSessionId,
+            sessionId: session,
             promptInjection: null,
             promptInjectionState: requiresBlock ? 'unavailable' : 'not_requested'
         };
@@ -8243,19 +8252,40 @@ withPromptInjection) {
             // The daemon builds the block only when asked.
             include_prompt_injection: requiresBlock
         });
-        const tasks = taskListRows(text);
-        if (tasks === null) {
+        let body;
+        try {
+            body = asRecord(JSON.parse(text));
+        }
+        catch {
             return {
                 taskId: activeTaskId,
-                sessionId: activeSessionId,
+                sessionId: session,
                 promptInjection: null,
                 promptInjectionState: requiresBlock ? 'malformed' : 'not_requested'
             };
         }
+        const tasks = Array.isArray(body.tasks)
+            ? body.tasks
+            : Array.isArray(body.items)
+                ? body.items
+                : null;
+        if (tasks === null) {
+            return {
+                taskId: activeTaskId,
+                sessionId: session,
+                promptInjection: null,
+                promptInjectionState: requiresBlock ? 'malformed' : 'not_requested'
+            };
+        }
+        // The caller-visible Golden Rules, whole and without a task id or goal.
+        // The daemon returns them beside the task rows so a session with no task
+        // of its own still starts its subagent with the rules.
+        const goldenRules = asString(body.golden_rules_prompt) ?? null;
         const projectRoot = effectiveProjectRoot(config);
         let target = null;
-        let targetRank = -1;
+        let targetRank = 0;
         let firstInProgress = null;
+        let firstTask = null;
         for (const item of tasks) {
             if (typeof item !== 'object' || item === null)
                 continue;
@@ -8264,61 +8294,85 @@ withPromptInjection) {
             if (recId) {
                 cacheInjection(recId, asString(rec.subagent_prompt_injection) ?? null);
             }
+            const claim = asRecord(rec.claim);
+            const recSession = asString(rec.session_id) ?? asString(claim.session_id) ?? null;
+            const recSessionToken = asString(rec.session_token) ?? asString(claim.session_token) ?? null;
+            const recWorktree = asString(rec.worktree) ?? asString(claim.worktree) ?? null;
+            const sameSession = sessionMatches(recSession, recSessionToken, session);
+            const hasSessionOwner = recSession !== null || recSessionToken !== null;
+            // With a known session, another session's task is never this caller's,
+            // not even as an explicit preference: it would hand this agent (or one
+            // subagent) a sibling's task. Without one, a task that names a session
+            // is another session's too: only an explicit preference may name it,
+            // never a fallback.
+            if (hasSessionOwner &&
+                !sameSession &&
+                (session !== null || recId !== preferredTaskId)) {
+                continue;
+            }
+            if (!session && !hasSessionOwner) {
+                if (!firstTask)
+                    firstTask = rec;
+                if (asString(rec.status) === 'in_progress' && !firstInProgress)
+                    firstInProgress = rec;
+            }
             if (asString(rec.status) !== 'in_progress')
                 continue;
-            if (!firstInProgress)
-                firstInProgress = rec;
-            const rank = taskRank(rec, preferredTaskId, activeSessionId, projectRoot);
+            // Strict specificity. With a session: its own preferred task, then its
+            // worktree task, then any of its tasks. An unowned task is taken only as
+            // the explicit preference (persisted claim state), never as a guess.
+            // Without one: an explicit preference, then the worktree match.
+            let rank = 0;
+            if (preferredTaskId && recId === preferredTaskId)
+                rank = session && !sameSession ? 2 : 5;
+            else if (session &&
+                sameSession &&
+                recWorktree &&
+                recWorktree === projectRoot)
+                rank = 4;
+            else if (session && sameSession)
+                rank = 3;
+            else if (!session && recWorktree && recWorktree === projectRoot)
+                rank = 2;
             if (rank > targetRank) {
                 target = rec;
                 targetRank = rank;
             }
         }
-        if (!target)
+        // Without a known session, the first in-progress (then first) task without
+        // a session id is the only context available. A task that names a session
+        // belongs to that session: injecting it would hand this agent the wrong
+        // task.
+        if (!target && !session)
             target = firstInProgress;
-        if (!target &&
-            tasks.length > 0 &&
-            typeof tasks[0] === 'object' &&
-            tasks[0] !== null) {
-            target = tasks[0];
-        }
+        if (!target && !session)
+            target = firstTask;
         if (target) {
             const taskId = asString(target.id);
             const claim = asRecord(target.claim);
-            const sessionId = asString(target.session_id) ?? asString(claim.session_id) ?? null;
-            const sessionToken = asString(target.session_token) ?? asString(claim.session_token) ?? null;
+            const targetSession = asString(target.session_id) ?? asString(claim.session_id) ?? null;
             const promptInjection = asString(target.subagent_prompt_injection) ?? null;
             if (taskId) {
-                if (!preferredTaskId || taskId === preferredTaskId) {
-                    activeTaskId = taskId;
-                    // Never store an opaque token as the active session id; keep the real
-                    // session id for MCP calls. Adopt a raw id only when present
-                    // (non-redacted); preferredTaskId may intentionally switch sessions.
-                    if (sessionId &&
-                        (!activeSessionId ||
-                            sessionId === activeSessionId ||
-                            preferredTaskId)) {
-                        activeSessionId = sessionId;
-                    }
-                    // When server redacts session_id (null) but provides a matching
-                    // session_token, keep existing activeSessionId unchanged.
+                activeTaskId = taskId;
+                // Never store an opaque token as the active session id; keep the real
+                // session id for MCP calls. Adopt a raw id only when present
+                // (non-redacted).
+                if (targetSession &&
+                    (!activeSessionId || targetSession === activeSessionId)) {
+                    activeSessionId = targetSession;
                 }
+                // When server redacts session_id (null) but provides a matching
+                // session_token, keep existing activeSessionId unchanged.
                 cacheInjection(taskId, promptInjection);
             }
-            if (preferredTaskId && !cachedTaskInjection.has(preferredTaskId)) {
-                cacheInjection(preferredTaskId, promptInjection);
-            }
-            const effectiveInjection = preferredTaskId
-                ? (cachedTaskInjection.get(preferredTaskId) ?? promptInjection)
-                : promptInjection;
             return {
-                taskId: preferredTaskId ?? taskId ?? null,
-                sessionId: sessionId ?? activeSessionId,
-                promptInjection: effectiveInjection,
+                taskId: taskId ?? null,
+                sessionId: targetSession ?? activeSessionId,
+                promptInjection,
                 // A whitespace-only block is not available: the launch guard
                 // requires a non-empty trimmed block, so the state must agree.
                 promptInjectionState: requiresBlock
-                    ? effectiveInjection?.trim()
+                    ? promptInjection?.trim()
                         ? 'available'
                         : 'missing'
                     : 'not_requested'
@@ -8327,9 +8381,20 @@ withPromptInjection) {
         if (preferredTaskId && !cachedTaskInjection.has(preferredTaskId)) {
             cacheInjection(preferredTaskId, null);
         }
+        // No task belongs to this session. The daemon's Golden Rules are still
+        // mandatory context: return them with no task id so the launch is allowed.
+        if (requiresBlock && goldenRules && goldenRules.trim()) {
+            activeTaskId = null;
+            return {
+                taskId: null,
+                sessionId: session,
+                promptInjection: goldenRules,
+                promptInjectionState: 'available'
+            };
+        }
         return {
             taskId: activeTaskId,
-            sessionId: activeSessionId,
+            sessionId: session,
             promptInjection: null,
             promptInjectionState: requiresBlock ? 'missing' : 'not_requested'
         };
@@ -8338,7 +8403,7 @@ withPromptInjection) {
         // fail-soft: daemon unreachable or "Unknown tool"
         return {
             taskId: activeTaskId,
-            sessionId: activeSessionId,
+            sessionId: session,
             promptInjection: null,
             promptInjectionState: requiresBlock ? 'unavailable' : 'not_requested'
         };
@@ -8396,8 +8461,9 @@ function failedLookupError(reply) {
         return '';
     }
 }
-/** A task listing, asked again while the daemon says its database is busy. */
-async function taskListUntil(args, deadline) {
+/** A task listing and its Golden Rules (sent only when blocks are asked
+ *  for), asked again while the daemon says its database is busy. */
+async function taskListReplyUntil(args, deadline) {
     for (;;) {
         const text = await mcpClient
             ?.callTool('neurostrata_task_list', args, deadline)
@@ -8407,7 +8473,15 @@ async function taskListUntil(args, deadline) {
             // A row that is no task is a broken reply, not a task nobody holds.
             if (rows.some((row) => !asString(asRecord(row).id)))
                 throw new Error('neurostrata_task_list: a row without a task id');
-            return rows.map(asRecord);
+            let goldenRules = null;
+            try {
+                goldenRules =
+                    asString(asRecord(JSON.parse(text ?? '')).golden_rules_prompt) ?? null;
+            }
+            catch {
+                // taskListRows parsed it already
+            }
+            return { rows: rows.map(asRecord), goldenRules };
         }
         if (!text?.includes('database is busy') ||
             Date.now() + DAEMON_BUSY_RETRY_MS >= deadline)
@@ -8417,39 +8491,29 @@ async function taskListUntil(args, deadline) {
         await new Promise((done) => setTimeout(done, DAEMON_BUSY_RETRY_MS));
     }
 }
-function launchLookup(taskId, injection, failed) {
-    return failed
-        ? {
-            ok: false,
-            reason: 'the task context could not be loaded',
-            taskId,
-            injection,
-            failed
-        }
-        : injection
-            ? { ok: true, taskId, injection, failed }
-            : {
-                ok: false,
-                reason: 'the caller holds no task in progress',
-                taskId,
-                injection,
-                failed
-            };
+/** A task listing, asked again while the daemon says its database is busy. */
+async function taskListUntil(args, deadline) {
+    return (await taskListReplyUntil(args, deadline)).rows;
+}
+function refusedLaunch(reason) {
+    return { ok: false, reason, taskId: null, injection: null, failed: false };
 }
 /**
  * The task a subagent launch belongs to, and its prompt block. With a session
  * id it is a task that caller holds, never another session's or another
  * subagent's: a subagent's own claim first, then the session's own; of several,
  * `knownTaskId` when a caller of this export names one, else the newest the
- * session file lists that the caller holds (hooks pass none). Without a
- * session id, no task. The
- * rows are listed without blocks first, then the one block is asked for: the daemon
- * runs a search per block. `deadline` (epoch ms) bounds both calls. `failed`:
- * the task, or its block, could not be loaded.
+ * session file lists that the caller holds (hooks pass none). A row whose
+ * holder record could not be read is never picked. Without a task (or without
+ * a session id) the launch gets the daemon's Golden Rules alone. The rows are
+ * listed without blocks first, then the one block is asked for: the daemon
+ * runs a search per block. `deadline` (epoch ms) bounds both calls.
  */
-export async function resolveSubagentPromptInjection(namespace, knownTaskId, sessionId, agentId, deadline = Date.now() + subagentLookupTimeoutMs()) {
+export async function resolveSubagentPromptInjection(namespace, knownTaskId, sessionId, agentId, deadline = Date.now() + subagentLookupTimeoutMs(), 
+// The host could not say whose subagent this session is.
+unknownParent = false) {
     const listing = { namespace, status: 'in_progress' };
-    const caller = sessionId ? callerSession(sessionId, agentId) : null;
+    const caller = sessionId && !unknownParent ? callerSession(sessionId, agentId) : null;
     const session = caller?.sessionId ?? null;
     const projectRoot = effectiveProjectRoot(config);
     // The session file lists each session's claims newest first, a subagent's
@@ -8465,6 +8529,8 @@ export async function resolveSubagentPromptInjection(namespace, knownTaskId, ses
         : [];
     /** 0 for a task this caller does not hold in progress. */
     const ownRank = (rec) => {
+        if (!session)
+            return 0;
         const holder = asString(rec.agent_id);
         // An agent_id that is neither absent nor a name is no proof of whose
         // claim it is: the row is not this caller's.
@@ -8494,58 +8560,71 @@ export async function resolveSubagentPromptInjection(namespace, knownTaskId, ses
         // Each weight is above the sum of all below it.
         return 1 + here + 2 * listed + 4000 * named + 8000 * whose;
     };
-    // Without the caller's session no task can be shown to be its own.
-    if (!session)
-        return launchLookup(null, null, false);
-    let taskId = null;
     // A task of this session whose holder record could not be read: it may be
-    // another subagent's, so it is never given. With no other task, the lookup
-    // failed (the subagent's brief names its task), not "no task".
-    let damaged = false;
+    // another subagent's, so it is never given.
+    let undetermined = unknownParent;
     const unreadable = (rec) => rec.corrupt_downgraded === true;
     try {
         // This caller's tasks, best first.
         const ranked = [];
-        for (const rec of await taskListUntil({ ...listing, include_prompt_injection: false }, deadline)) {
-            const rank = ownRank(rec);
-            const id = asString(rec.id);
-            if (!rank || !id)
-                continue;
-            if (unreadable(rec))
-                damaged = true;
-            else
-                ranked.push({ id, rank });
+        if (session) {
+            for (const rec of await taskListUntil({ ...listing, include_prompt_injection: false }, deadline)) {
+                const rank = ownRank(rec);
+                const id = asString(rec.id);
+                if (!rank || !id)
+                    continue;
+                if (unreadable(rec))
+                    undetermined = true;
+                else
+                    ranked.push({ id, rank });
+            }
+            ranked.sort((a, b) => b.rank - a.rank);
         }
-        ranked.sort((a, b) => b.rank - a.rank);
         // A task can change between the two requests: then the next one is
         // tried, within the same time limit.
+        let goldenRules = null;
         for (const { id } of ranked) {
-            taskId = id;
-            const rows = await taskListUntil({ ...listing, query: id, include_prompt_injection: true }, deadline);
+            const reply = await taskListReplyUntil({ ...listing, query: id, include_prompt_injection: true }, deadline);
+            goldenRules = reply.goldenRules;
             // The filter also finds tasks that only mention the id.
-            const own = rows.find((rec) => asString(rec.id) === id);
+            const own = reply.rows.find((rec) => asString(rec.id) === id);
             if (own && unreadable(own))
-                damaged = true;
-            if (!own || !ownRank(own) || unreadable(own)) {
-                taskId = null;
+                undetermined = true;
+            // Gone from the caller between the two requests: the next one.
+            if (!own || !ownRank(own) || unreadable(own))
                 continue;
-            }
             const injection = asString(own.subagent_prompt_injection);
-            if (injection?.trim())
-                return launchLookup(id, injection, false);
-            break;
+            if (!injection?.trim())
+                return refusedLaunch(`neurostrata_task_list returned no subagent block for task \`${id}\`; refusing to launch a subagent without the Golden Rules`);
+            return { ok: true, taskId: id, injection, failed: false };
         }
+        if (goldenRules === null) {
+            // The Golden Rules come with any listing that asks for blocks; a query
+            // no task text can hold keeps the daemon from building any block.
+            goldenRules = (await taskListReplyUntil({
+                ...listing,
+                query: `neurostrata-no-task-${randomUUID()}`,
+                include_prompt_injection: true
+            }, deadline)).goldenRules;
+        }
+        if (!goldenRules?.trim())
+            return refusedLaunch('neurostrata_task_list returned no Golden Rules; refusing to launch a subagent without them');
+        return {
+            ok: true,
+            taskId: null,
+            injection: goldenRules,
+            failed: undetermined
+        };
     }
-    catch {
-        return launchLookup(taskId, null, true);
+    catch (err) {
+        return refusedLaunch(`${err instanceof Error ? err.message : String(err)}; refusing to launch a subagent without the Golden Rules`);
     }
-    return launchLookup(taskId, null, taskId !== null || damaged);
 }
 /**
  * Every prompt-carrying object a subagent call may hand us: the call itself
  * plus its nested `input`/`args` payloads, once each by identity. Shared by
- * the PreToolUse reply and the execute.before hook so both paths inject
- * identically.
+ * the PreToolUse reply and the execute.before hook so both paths inject and
+ * deny identically.
  */
 function collectSubagentPromptTargets(value) {
     const targets = [];
@@ -8569,38 +8648,55 @@ function collectSubagentPromptTargets(value) {
     return targets;
 }
 /**
- * Give every prompt target the launch's task, its Golden Rules block and the
- * memories of the files it names. Used by every subagent launch path (core
- * hooks and the harness shims). It never stops a launch: the header says when
- * the task or its context could not be loaded.
+ * Give every prompt target the launch's task, its block and the memories of
+ * the files it names, or refuse the launch. Used by every subagent launch
+ * path (core hooks and the harness shims). A launch is refused when it has no
+ * prompt, when the daemon cannot answer (down, busy past the limit, a
+ * malformed reply or no Golden Rules), and when a prompt carries the marker
+ * but not the current block.
  */
-export async function guardSubagentPromptInjection(targets, namespace, taskId, sessionId, agentId, 
-// unknownParent: the host could not say whose subagent this session is.
-options = {}
-// Always ok: a launch is never refused. The shape stays for callers that
-// read `ok`.
-) {
+export async function guardSubagentPromptInjection(targets, namespace, taskId, sessionId, agentId, options = {}) {
+    const promptTargets = targets.filter((target) => typeof target.prompt === 'string');
+    if (promptTargets.length === 0) {
+        return {
+            ok: false,
+            reason: 'the subagent call carries no prompt; the Golden Rules cannot be injected'
+        };
+    }
     // A hook that runs twice on one launch (Hermes registers two) handles each
     // prompt object once: it is taken before the first wait, so a second run,
     // even a concurrent one, neither looks up again nor adds a header.
-    const pending = targets.filter((target) => typeof target.prompt === 'string' && !handledTargets.has(target));
+    const pending = promptTargets.filter((target) => !handledTargets.has(target));
     if (pending.length === 0)
         return { ok: true };
     for (const target of pending)
         handledTargets.add(target);
     const deadline = options.deadline ?? Date.now() + subagentLookupTimeoutMs();
-    const launch = options.unknownParent
-        ? launchLookup(null, null, true)
-        : await resolveSubagentPromptInjection(namespace, taskId, sessionId, agentId, deadline);
+    const launch = await resolveSubagentPromptInjection(namespace, taskId, sessionId, agentId, deadline, options.unknownParent === true);
+    const refuse = (reason) => {
+        // A refused launch may be retried with a fixed prompt.
+        for (const target of pending)
+            handledTargets.delete(target);
+        return { ok: false, reason };
+    };
+    if (!launch.ok || !launch.injection)
+        return refuse(launch.reason ?? 'the Golden Rules could not be loaded');
+    const injection = launch.injection;
+    // A marker alone proves nothing (stale, carried over, or spoofed): a marked
+    // prompt without the current block is refused.
     for (const target of pending) {
         const prompt = target.prompt;
-        // A marker alone proves nothing (stale, carried over, or spoofed): a
-        // marked prompt is left alone only when it has the current block.
-        if (launch.injection &&
-            prompt.includes(launch.injection) &&
+        if (prompt.includes(SUBAGENT_CONTEXT_MARKER) && !prompt.includes(injection))
+            return refuse('the prompt already carries the NeuroStrata subagent marker but not the current Golden Rules block; refresh the prompt before launching a subagent');
+    }
+    for (const target of pending) {
+        const prompt = target.prompt;
+        // A prompt with the current block is left alone, unless it quotes it
+        // under a header that names another task.
+        if (prompt.includes(injection) &&
             headersNameOnly(prompt, namespace, launch.taskId, launch.failed))
             continue;
-        const context = await collectSubagentExtraContext(prompt, namespace, launch.injection, deadline);
+        const context = await collectSubagentExtraContext(prompt, namespace, injection, deadline);
         const header = buildSubagentContextHeader(namespace, launch.taskId, context, {
             agentId: resolveSubagentAgentId(target),
             codeMode: detectCodeMode(pluginCtx, config),
@@ -9247,24 +9343,23 @@ function clearPendingRecallKeys() {
     anonymousRecall.length = 0;
     pendingRecallOrder.length = 0;
 }
-/** The caller an event speaks for, as a tuple so no id can pose as another:
- *  its session and its agent, either of which may be missing. A subagent's
+/** The caller the host's event speaks for, as a tuple so no id can pose as
+ *  another: its session and its agent, either of which may be missing. Only
+ *  the host's own event counts, never the tool's arguments, as for the
+ *  lookup itself; so before and after name the same caller. A subagent's
  *  block is its own, never its parent's or a sibling's. */
-function recallCaller(primary, secondary) {
-    // Each from whichever object names it: a host may wrap the arguments with
-    // one and put the other inside.
-    const agentOf = (src) => asString(src?.agent_id) ?? asString(src?.agentId);
-    const sid = hostSessionOf(primary) ?? hostSessionOf(secondary) ?? null;
-    const agent = agentOf(primary) ?? agentOf(secondary) ?? null;
+function recallCaller(event) {
+    const sid = hostSessionOf(event) ?? null;
+    const agent = asString(event?.agent_id) ?? asString(event?.agentId) ?? null;
     return sid || agent ? [sid, agent] : undefined;
 }
-function extractRecallSessionKey(primary, secondary) {
-    const caller = recallCaller(primary, secondary);
+function extractRecallSessionKey(primary) {
+    const caller = recallCaller(primary);
     return caller ? JSON.stringify(['session', ...caller]) : undefined;
 }
 /** The event's call id, scoped to its caller: two sessions may reuse an id. */
 function extractRecallCallKey(primary, secondary) {
-    const caller = recallCaller(primary, secondary) ?? [null, null];
+    const caller = recallCaller(primary) ?? [null, null];
     for (const src of [primary, secondary]) {
         if (!src)
             continue;
@@ -9307,7 +9402,7 @@ function enqueuePendingRecall(block, outerInput, innerArgs) {
     pendingRecallBlocks.push(block);
     pendingRecallOrder.push(entry);
     const key = extractRecallCallKey(outerInput, innerArgs) ??
-        extractRecallSessionKey(outerInput, innerArgs);
+        extractRecallSessionKey(outerInput);
     if (key) {
         const queue = pendingRecallQueues.get(key);
         if (queue)
@@ -9346,7 +9441,7 @@ function consumePendingRecall(meta, target) {
     }
     // A caller takes only its own blocks, oldest first; an after event that
     // names no caller takes only a block no caller queued.
-    const key = extractRecallCallKey(meta, target) ?? extractRecallSessionKey(meta, target);
+    const key = extractRecallCallKey(meta, target) ?? extractRecallSessionKey(meta);
     const entry = key ? shiftPendingQueue(key) : anonymousRecall.shift();
     if (!entry)
         return undefined;
@@ -10035,7 +10130,10 @@ const executeBeforeHandler = async (input) => {
             }
         }
         const unknownParent = !!hostSessionId && !sessionOwnsRootSlot(rootSessionOf(hostSessionId));
-        await guardSubagentPromptInjection(collectSubagentPromptTargets(input), config.namespace, null, hostSessionId, hostAgentId, { deadline, unknownParent });
+        const injection = await guardSubagentPromptInjection(collectSubagentPromptTargets(input), config.namespace, null, hostSessionId, hostAgentId, { deadline, unknownParent });
+        if (!injection.ok) {
+            throw new Error(`Subagent launch blocked: ${injection.reason}`);
+        }
     }
     // Bug 5: file-touch recall, for every file the call touches.
     let recalls = [];
@@ -10334,21 +10432,25 @@ export async function handleHookEvent(event) {
     if (eventSessionId &&
         sessionParentLookupNeeded(eventSessionId, effectiveProjectRoot(config)))
         await resolveSessionParent(eventSessionId, effectiveProjectRoot(config));
-    // A subagent's start (Codex, Copilot): the header a launch prompt gets goes
-    // in as the subagent's context instead. Codex encrypts the launch brief,
-    // so the brief itself cannot carry it.
+    // A subagent's start (Claude Code, Codex, Copilot): the header a launch
+    // prompt gets goes in as the subagent's context instead. Codex encrypts the
+    // launch brief, so the brief itself cannot carry it. The hook cannot stop
+    // the subagent, so a lookup the guard refuses says so in the context.
     if (hookEventName === 'SubagentStart') {
         const target = {
             prompt: '',
             agent: asString(event.agent_type) ?? asString(event.agentName)
         };
-        await guardSubagentPromptInjection([target], config.namespace, null, eventSessionId);
+        const injection = await guardSubagentPromptInjection([target], config.namespace, null, eventSessionId);
         const header = asString(target.prompt);
-        return header
+        const agentContext = injection.ok
+            ? header
+            : `NeuroStrata: task context unavailable for subagent (${injection.reason ?? 'unknown reason'}). Refresh task context before relying on this subagent.`;
+        return agentContext
             ? {
                 hookSpecificOutput: {
                     hookEventName: 'SubagentStart',
-                    additionalContext: header
+                    additionalContext: agentContext
                 }
             }
             : {};
@@ -10401,9 +10503,20 @@ export async function handleHookEvent(event) {
                 cachedTaskInjection.clear();
             }
         }
-        // Subagent tools: inject the task context; a launch is never stopped.
+        // Subagent tools: inject the task context, or deny the launch so a
+        // daemon error, a malformed listing or a missing block never becomes an
+        // allow with the generic header.
         if (launchToolName(toolNameRaw) !== null) {
-            await guardSubagentPromptInjection(collectSubagentPromptTargets(toolInput), config.namespace, null, eventSessionId, touchSession.agentId);
+            const injection = await guardSubagentPromptInjection(collectSubagentPromptTargets(toolInput), config.namespace, null, eventSessionId, touchSession.agentId);
+            if (!injection.ok) {
+                return {
+                    hookSpecificOutput: {
+                        hookEventName: 'PreToolUse',
+                        permissionDecision: 'deny',
+                        permissionDecisionReason: `Subagent launch blocked: ${injection.reason}`
+                    }
+                };
+            }
             // Codex rejects `continue` on PreToolUse replies; the allow decision
             // alone is the contract. `continue` stays on Stop replies below.
             return {
@@ -11188,7 +11301,7 @@ function createHermesShim() {
     async function injectSubagent(input) {
         const name = toolName(input);
         if (launchToolName(name) === null)
-            return;
+            return { ok: true };
         const targets = [];
         for (const key of ['input', 'args']) {
             const target = asRecord(input?.[key]);
@@ -11204,7 +11317,7 @@ function createHermesShim() {
             asString(input?.sessionId) ??
             asString(input?.sessionID);
         const hostAgentId = asString(input?.agent_id) ?? asString(input?.agentId);
-        await guardSubagentPromptInjection(targets, config.namespace, null, hostSession, hostAgentId);
+        return guardSubagentPromptInjection(targets, config.namespace, null, hostSession, hostAgentId);
     }
     async function hermesInitialize(ctx) {
         resetHermesState();
@@ -11231,7 +11344,10 @@ function createHermesShim() {
         await ctx?.hooks?.beforeToolCall?.(async (input) => {
             if (executeRegistered) {
                 await markTool(input);
-                await injectSubagent(input);
+                const injection = await injectSubagent(input);
+                if (!injection.ok) {
+                    throw new Error(`Subagent launch blocked: ${injection.reason}`);
+                }
                 return;
             }
             await beforeTool(input);
@@ -11344,7 +11460,10 @@ function createHermesShim() {
         const hostAgentId = asString(input?.agent_id) ?? asString(input?.agentId);
         stampHarnessSessionId(name, args, hostSession, hostAgentId);
         await markTool(input);
-        await injectSubagent(input);
+        const injection = await injectSubagent(input);
+        if (!injection.ok) {
+            throw new Error(`Subagent launch blocked: ${injection.reason}`);
+        }
         if (HERMES_FILE_TOOLS.includes(name)) {
             const filePath = asString(args.filePath) ??
                 asString(args.path) ??
@@ -11466,13 +11585,24 @@ function createHermesShim() {
             session_id: hostSession,
             tool_use_id: event.tool_use_id
         });
+        let injected = false;
         if (launchToolName(name) !== null) {
-            await injectSubagent({
+            const injection = await injectSubagent({
                 tool: name,
                 input: toolInput,
                 session_id: hostSession,
                 agent_id: hostAgentId
             });
+            if (!injection.ok) {
+                return {
+                    hookSpecificOutput: {
+                        hookEventName: 'PreToolUse',
+                        permissionDecision: 'deny',
+                        permissionDecisionReason: `Subagent launch blocked: ${injection.reason}`
+                    }
+                };
+            }
+            injected = true;
         }
         const scoped = addSessionWorktree(name, toolInput, sessionProjectDir ?? asString(event.cwd) ?? process.cwd());
         const stamped = stampHarnessSessionId(name, toolInput, hostSession, hostAgentId);
@@ -11506,9 +11636,7 @@ function createHermesShim() {
             hookSpecificOutput: {
                 hookEventName: 'PreToolUse',
                 permissionDecision: 'allow',
-                ...(scoped || stamped || launchToolName(name) !== null
-                    ? { updatedInput: toolInput }
-                    : {})
+                ...(scoped || stamped || injected ? { updatedInput: toolInput } : {})
             }
         };
     }

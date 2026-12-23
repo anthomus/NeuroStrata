@@ -51,6 +51,11 @@ function startSubagentDaemon({ taskListMode = 'error' } = {}) {
               {
                 type: 'text',
                 text: JSON.stringify({
+                  // The daemon sends the Golden Rules whenever blocks are
+                  // asked for.
+                  ...(call?.params?.arguments?.include_prompt_injection === true
+                    ? { golden_rules_prompt: 'OPENCLAW_GOLDEN_RULES' }
+                    : {}),
                   tasks: [
                     {
                       id: 'task-oc1',
@@ -117,9 +122,9 @@ describe('OpenClaw Plugin', () => {
     assert.ok(t.prompt.includes('### NeuroStrata Task & Graph Context'))
   })
 })
-describe('a subagent launch is never stopped', () => {
+describe('a subagent launch fails closed', () => {
   for (const [taskListMode, says] of [
-    ['error', 'Active Task ID: `could not be looked up'],
+    ['error', null],
     ['ok', '### OpenClaw daemon injection']
   ]) {
     it(`handleHookEvent task_list ${taskListMode} -> ${says}`, async () => {
@@ -155,6 +160,11 @@ describe('a subagent launch is never stopped', () => {
           tool_name: 'Task',
           tool_input: target
         })
+        if (says === null) {
+          assert.strictEqual(out.hookSpecificOutput.permissionDecision, 'deny')
+          assert.strictEqual(target.prompt, 'do the work')
+          return
+        }
         assert.strictEqual(out.hookSpecificOutput.permissionDecision, 'allow')
         assert.ok(target.prompt.includes(says), target.prompt)
       } finally {
@@ -194,10 +204,8 @@ describe('a subagent launch is never stopped', () => {
         tool_input: target
       })
       assert.ok(!target.prompt.includes('task-oc1'), target.prompt)
-      assert.ok(
-        target.prompt.includes('unclaimed (claim a task first)'),
-        target.prompt
-      )
+      assert.ok(target.prompt.includes('Active Task ID: `none`'), target.prompt)
+      assert.ok(target.prompt.includes('OPENCLAW_GOLDEN_RULES'), target.prompt)
     } finally {
       mod.resetState()
       server.close()
@@ -266,10 +274,8 @@ describe('a subagent launch is never stopped', () => {
         tool_input: target
       })
       assert.ok(!target.prompt.includes('task-oc1'), target.prompt)
-      assert.ok(
-        target.prompt.includes('unclaimed (claim a task first)'),
-        target.prompt
-      )
+      assert.ok(target.prompt.includes('Active Task ID: `none`'), target.prompt)
+      assert.ok(target.prompt.includes('OPENCLAW_GOLDEN_RULES'), target.prompt)
     } finally {
       mod.resetState()
       server.close()
@@ -321,13 +327,10 @@ describe('subagent launch recognizes harness-prefixed tool names', () => {
   // OpenClaw's own prefix. An MCP tool (`mcp__<server>__<tool>`) is another
   // server's, never a launch, and a tool such as `my_task` stays a plain tool.
   for (const toolName of ['functions.Task', 'openclaw_Task']) {
-    it(`${toolName} is a launch, also when task_list errors`, async () => {
+    it(`${toolName} is a launch: denied when task_list errors`, async () => {
       const { out, target } = await runSubagentHook({ toolName })
-      assert.strictEqual(out.hookSpecificOutput.permissionDecision, 'allow')
-      assert.ok(
-        target.prompt.includes('Active Task ID: `could not be looked up'),
-        target.prompt
-      )
+      assert.strictEqual(out.hookSpecificOutput.permissionDecision, 'deny')
+      assert.strictEqual(target.prompt, 'do the work')
     })
   }
 

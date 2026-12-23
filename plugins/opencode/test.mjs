@@ -553,7 +553,8 @@ test('buildSubagentContextHeader includes required fields', () => {
   // With null taskId
   const headerNull = buildSubagentContextHeader('other-ns', null)
   assert.ok(
-    headerNull.includes('Active Task ID: \`unclaimed (claim a task first)\`')
+    headerNull.includes('Active Task ID: \`none\`') &&
+      headerNull.includes('(No task: claim or create your own')
   )
 })
 
@@ -575,7 +576,7 @@ test('opencode thin wrapper re-exports core surface and builds its own plugin', 
 })
 
 test('opencode default export handleHookEvent and handleClaudeHookEvent are aliased', async () => {
-  // No daemon: both aliases still launch the subagent, with the header.
+  // No daemon: both aliases refuse the launch alike.
   const target = { prompt: 'refactor this file' }
   const out = await plugin.handleHookEvent({
     hook_event_name: 'PreToolUse',
@@ -583,8 +584,8 @@ test('opencode default export handleHookEvent and handleClaudeHookEvent are alia
     tool_input: target
   })
   assert.equal(out.continue, undefined) // #368 F3: no continue on PreToolUse
-  assert.equal(out.hookSpecificOutput.permissionDecision, 'allow')
-  assert.ok(target.prompt.startsWith('### NeuroStrata Task & Graph Context'))
+  assert.equal(out.hookSpecificOutput.permissionDecision, 'deny')
+  assert.equal(target.prompt, 'refactor this file')
 
   const target2 = { prompt: 'refactor this file too' }
   const out2 = await plugin.handleClaudeHookEvent({
@@ -593,8 +594,8 @@ test('opencode default export handleHookEvent and handleClaudeHookEvent are alia
     tool_input: target2
   })
   assert.equal(out2.continue, undefined) // #368 F3: no continue on PreToolUse
-  assert.equal(out2.hookSpecificOutput.permissionDecision, 'allow')
-  assert.ok(target2.prompt.startsWith('### NeuroStrata Task & Graph Context'))
+  assert.equal(out2.hookSpecificOutput.permissionDecision, 'deny')
+  assert.equal(target2.prompt, 'refactor this file too')
 })
 
 test('OpenCode V2 execute.after mutates event.result.content and registers session.hook context/compaction', async () => {

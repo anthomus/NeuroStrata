@@ -1153,7 +1153,8 @@ export declare const cachedSubagentPromptByTask: Map<string, string | null>;
 /**
  * How the requested prompt block fared. `not_requested` is the lean listing
  * (`include_prompt_injection: false`); every other value answers a caller that
- * asked for the block.
+ * asked for the block. Subagent launch treats anything but `available` as a
+ * denial: the Golden Rules are not optional context.
  */
 export type PromptInjectionState = 'not_requested' | 'available' | 'missing' | 'malformed' | 'unavailable';
 /**
@@ -1162,7 +1163,7 @@ export type PromptInjectionState = 'not_requested' | 'available' | 'missing' | '
  * promptInjectionState tells a caller that asked for the block whether it is
  * safe to launch a subagent.
  */
-export declare function resolveActiveTaskFromDaemon(namespace: string, preferredTaskId: string | null, withPromptInjection: boolean): Promise<{
+export declare function resolveActiveTaskFromDaemon(namespace: string, preferredTaskId: string | null, withPromptInjection: boolean, sessionId?: string | null): Promise<{
     taskId: string | null;
     sessionId: string | null;
     promptInjection: string | null;
@@ -1174,9 +1175,12 @@ export declare function resolveActiveTaskFromDaemon(namespace: string, preferred
  * target prompt. Idempotent.
  */
 export declare function enrichAndInjectSubagentPrompt(target: Record<string, unknown>, namespace: string, taskId?: string | null, sessionId?: string | null, agentId?: string): Promise<boolean>;
-/** A launch's task and its prompt block; `failed`: either could not be loaded.
- *  `ok` and `reason` keep the earlier shape for callers that read them: `ok`
- *  only when there is a block to inject. */
+/** A launch's task and the block it injects: the task's block, or the
+ *  Golden Rules alone when the caller holds no task. `ok: false` refuses the
+ *  launch (`reason` says why): the daemon did not answer, or answered without
+ *  the Golden Rules. `failed`: the session holds a task that could not be
+ *  determined (its holder record is damaged, or the host could not say whose
+ *  subagent this is), so the launch has the rules and no task. */
 export type SubagentPromptInjectionResult = {
     ok: boolean;
     reason?: string;
@@ -1189,18 +1193,20 @@ export type SubagentPromptInjectionResult = {
  * id it is a task that caller holds, never another session's or another
  * subagent's: a subagent's own claim first, then the session's own; of several,
  * `knownTaskId` when a caller of this export names one, else the newest the
- * session file lists that the caller holds (hooks pass none). Without a
- * session id, no task. The
- * rows are listed without blocks first, then the one block is asked for: the daemon
- * runs a search per block. `deadline` (epoch ms) bounds both calls. `failed`:
- * the task, or its block, could not be loaded.
+ * session file lists that the caller holds (hooks pass none). A row whose
+ * holder record could not be read is never picked. Without a task (or without
+ * a session id) the launch gets the daemon's Golden Rules alone. The rows are
+ * listed without blocks first, then the one block is asked for: the daemon
+ * runs a search per block. `deadline` (epoch ms) bounds both calls.
  */
-export declare function resolveSubagentPromptInjection(namespace: string, knownTaskId?: string | null, sessionId?: string | null, agentId?: string, deadline?: number): Promise<SubagentPromptInjectionResult>;
+export declare function resolveSubagentPromptInjection(namespace: string, knownTaskId?: string | null, sessionId?: string | null, agentId?: string, deadline?: number, unknownParent?: boolean): Promise<SubagentPromptInjectionResult>;
 /**
- * Give every prompt target the launch's task, its Golden Rules block and the
- * memories of the files it names. Used by every subagent launch path (core
- * hooks and the harness shims). It never stops a launch: the header says when
- * the task or its context could not be loaded.
+ * Give every prompt target the launch's task, its block and the memories of
+ * the files it names, or refuse the launch. Used by every subagent launch
+ * path (core hooks and the harness shims). A launch is refused when it has no
+ * prompt, when the daemon cannot answer (down, busy past the limit, a
+ * malformed reply or no Golden Rules), and when a prompt carries the marker
+ * but not the current block.
  */
 export declare function guardSubagentPromptInjection(targets: Record<string, unknown>[], namespace: string, taskId?: string | null, sessionId?: string | null, agentId?: string, options?: {
     deadline?: number;

@@ -247,6 +247,12 @@ function createMockDaemonServer(port = 0, { taskListMode = 'error' } = {}) {
                       {
                         type: 'text',
                         text: JSON.stringify({
+                          // The daemon sends the Golden Rules whenever
+                          // blocks are asked for.
+                          ...(params.arguments?.include_prompt_injection ===
+                          true
+                            ? { golden_rules_prompt: 'HERMES_GOLDEN_RULES' }
+                            : {}),
                           tasks: [
                             {
                               id: 'task-h1',
@@ -558,11 +564,12 @@ test('buildSubagentContextHeader includes required fields', () => {
   // With null taskId
   const headerNull = buildSubagentContextHeader('other-ns', null)
   assert.ok(
-    headerNull.includes('Active Task ID: \`unclaimed (claim a task first)\`')
+    headerNull.includes('Active Task ID: \`none\`') &&
+      headerNull.includes('(No task: claim or create your own')
   )
 })
 
-test('subagent launch goes ahead when task_list errors (beforeToolCall)', async () => {
+test('subagent launch is blocked when task_list errors (beforeToolCall)', async () => {
   const { server, url } = await createMockDaemonServer()
   const mod = await import('./dist/index.js')
   try {
@@ -588,15 +595,15 @@ test('subagent launch goes ahead when task_list errors (beforeToolCall)', async 
       input: { id: 'task-h1', namespace: 'hermes', session_id: 'ses-h1' }
     })
     const target = { prompt: 'do the work' }
-    await hooks.beforeToolCall({
-      tool: 'subagent',
-      session_id: 'ses-h1',
-      input: target
-    })
-    assert.ok(
-      target.prompt.includes('Active Task ID: `could not be looked up'),
-      target.prompt
+    await assert.rejects(
+      hooks.beforeToolCall({
+        tool: 'subagent',
+        session_id: 'ses-h1',
+        input: target
+      }),
+      /Subagent launch blocked: /
     )
+    assert.equal(target.prompt, 'do the work')
   } finally {
     mod.resetState()
     server.close()
@@ -604,7 +611,9 @@ test('subagent launch goes ahead when task_list errors (beforeToolCall)', async 
 })
 
 test('a launch whose input and args are one object, run twice, gets one header', async () => {
-  const { server, url } = await createMockDaemonServer()
+  const { server, url } = await createMockDaemonServer(0, {
+    taskListMode: 'ok'
+  })
   const mod = await import('./dist/index.js')
   try {
     mod.resetState()
@@ -636,9 +645,9 @@ test('a launch whose input and args are one object, run twice, gets one header',
   }
 })
 
-test('subagent hook allows the launch with and without the daemon block', async () => {
+test('subagent hook denies the launch without the daemon block and allows it with', async () => {
   for (const [taskListMode, says] of [
-    ['error', 'Active Task ID: `could not be looked up'],
+    ['error', null],
     ['ok', '### Hermes daemon injection']
   ]) {
     const { server, url } = await createMockDaemonServer(0, { taskListMode })
@@ -667,6 +676,11 @@ test('subagent hook allows the launch with and without the daemon block', async 
         tool_name: 'Task',
         tool_input: target
       })
+      if (says === null) {
+        assert.equal(out.hookSpecificOutput.permissionDecision, 'deny')
+        assert.equal(target.prompt, 'do the work')
+        continue
+      }
       assert.equal(out.hookSpecificOutput.permissionDecision, 'allow')
       assert.ok(target.prompt.includes(says), target.prompt)
       assert.ok(
@@ -710,10 +724,8 @@ test("a launch without a session id does not get this process's claimed task", a
       tool_input: target
     })
     assert.ok(!target.prompt.includes('task-h1'), target.prompt)
-    assert.ok(
-      target.prompt.includes('unclaimed (claim a task first)'),
-      target.prompt
-    )
+    assert.ok(target.prompt.includes('Active Task ID: `none`'), target.prompt)
+    assert.ok(target.prompt.includes('HERMES_GOLDEN_RULES'), target.prompt)
   } finally {
     mod.resetState()
     server.close()
@@ -751,10 +763,8 @@ test("a launch from another session does not get this process's claimed task", a
       tool_input: target
     })
     assert.ok(!target.prompt.includes('task-h1'), target.prompt)
-    assert.ok(
-      target.prompt.includes('unclaimed (claim a task first)'),
-      target.prompt
-    )
+    assert.ok(target.prompt.includes('Active Task ID: `none`'), target.prompt)
+    assert.ok(target.prompt.includes('HERMES_GOLDEN_RULES'), target.prompt)
   } finally {
     mod.resetState()
     server.close()
@@ -765,7 +775,9 @@ test('every core subagent tool name is a launch', async () => {
   // The Hermes list must not drift from core's SUBAGENT_TOOLS: spawn_agent
   // and agent are subagent launches too.
   for (const name of ['spawn_agent', 'agent']) {
-    const { server, url } = await createMockDaemonServer()
+    const { server, url } = await createMockDaemonServer(0, {
+      taskListMode: 'ok'
+    })
     const mod = await import('./dist/index.js')
     try {
       mod.resetState()
@@ -801,7 +813,9 @@ test('a namespaced launch is a launch on both routes; an MCP tool is not', async
     ['functions.Task', true],
     ['mcp__harness__Task', false]
   ]) {
-    const { server, url } = await createMockDaemonServer()
+    const { server, url } = await createMockDaemonServer(0, {
+      taskListMode: 'ok'
+    })
     const mod = await import('./dist/index.js')
     try {
       mod.resetState()

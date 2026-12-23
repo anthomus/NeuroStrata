@@ -465,13 +465,22 @@ function createOpenClawShim() {
       }
       // Claims carry the host session id (#919), so the launch gets only a
       // task that session holds. A host that sends no id gets no task.
-      await guardSubagentPromptInjection(
+      const injection = await guardSubagentPromptInjection(
         targets,
         config.namespace,
         null,
         hostSession,
         hostAgentId
       )
+      if (!injection.ok) {
+        return {
+          hookSpecificOutput: {
+            hookEventName: 'PreToolUse',
+            permissionDecision: 'deny',
+            permissionDecisionReason: `Subagent launch blocked: ${injection.reason}`
+          }
+        }
+      }
       return {
         hookSpecificOutput: {
           hookEventName: 'PreToolUse',
