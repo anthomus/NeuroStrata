@@ -13190,14 +13190,17 @@ async fn handle_supersede_memory(
     // through the retirement. The embed reads only the caller's content, so
     // it runs first and never holds either lock. A row the checks below would
     // refuse is not embedded, so their refusal comes even when the embedder
-    // is down, and a failed peek leaves the read below to report the error.
+    // is down.
     let mut embedded: Option<Vec<f32>> = None;
-    let peek_now = chrono::Utc::now().timestamp();
     let task_locks = match lookup_effective_row(store.as_ref(), namespace, id).await {
+        Err(e) => return format!("Failed to read memory {}: {}", id, e),
         Ok(Some((effective, _, payload)))
             if payload.memory_type == "task"
                 && payload.metadata.is_object()
-                && !crate::store::ladybug::is_retired_at(&payload.metadata, peek_now)
+                && !crate::store::ladybug::is_retired_at(
+                    &payload.metadata,
+                    chrono::Utc::now().timestamp(),
+                )
                 && arguments.get("contained_by").is_none_or(Value::is_null)
                 && (!crate::rebac::has_access_list(&payload.metadata)
                     || crate::rebac::can_write_memory(
@@ -13301,6 +13304,15 @@ async fn handle_supersede_memory(
         }
         return format!(
             "Memory {} was already superseded; it is history. Supersede the memory that replaced it, or add a new one.",
+            id
+        );
+    }
+
+    // A task that passed every check above without the task locks became a
+    // task only after the first read: copying it unlocked could lose a claim.
+    if old_payload.memory_type == "task" && task_locks.is_none() {
+        return format!(
+            "Memory {} changed while it was read; nothing was changed. Retry the supersede.",
             id
         );
     }
@@ -24164,6 +24176,7 @@ mod tests {
         armed: std::sync::atomic::AtomicBool,
         started: Arc<tokio::sync::Notify>,
         release: Arc<tokio::sync::Notify>,
+        fail_next_get: std::sync::atomic::AtomicBool,
     }
 
     impl GateStore {
@@ -24181,6 +24194,7 @@ mod tests {
                 armed: std::sync::atomic::AtomicBool::new(true),
                 started: started.clone(),
                 release: release.clone(),
+                fail_next_get: std::sync::atomic::AtomicBool::new(false),
             });
             (store, started, release)
         }
@@ -24293,6 +24307,12 @@ mod tests {
             ns: &str,
             id: &str,
         ) -> anyhow::Result<Option<(Vec<f32>, crate::traits::MemoryPayload)>> {
+            if self
+                .fail_next_get
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                anyhow::bail!("injected read failure");
+            }
             self.inner.get(ns, id).await
         }
         async fn relocate(
@@ -24333,6 +24353,32 @@ mod tests {
         }
     }
 
+    /// A failed first read ends the supersede: it never goes on unlocked
+    /// because a second read worked.
+    #[tokio::test]
+    async fn a_failed_first_read_stops_a_task_supersede() {
+        let (inner, _) = store_with_one_rule("probe").await;
+        let (store, _, _) = GateStore::around(inner);
+        let id = task_titled(&store, "the task").await;
+        let gate = store.as_any().downcast_ref::<GateStore>().unwrap();
+        gate.fail_next_get
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let reply = handle_supersede_memory(
+            serde_json::json!({ "id": id, "namespace": "probe", "content": "the task, reworded" }),
+            Arc::new(StubEmbedder),
+            store.clone(),
+            quiet_bus(),
+        )
+        .await;
+        assert!(reply.starts_with("Failed to read memory"), "{reply}");
+        let (_, row) = store.get("probe", &id).await.unwrap().unwrap();
+        assert!(
+            row.metadata.get("superseded_by").is_none(),
+            "{}",
+            row.metadata
+        );
+    }
+
     /// A task supersede copies the parent, then retires the old row in favor
     /// of the new one. Parent moves in between could leave a loop once the
     /// old id maps to the new, or hang the retired row under a live parent;
@@ -24364,6 +24410,15 @@ mod tests {
         ));
         bounded(started.notified()).await;
 
+        // A move of two other tasks waits on the namespace lock alone.
+        let c = id_of(create("another task", serde_json::json!({})).await);
+        let d = id_of(create("another parent", serde_json::json!({})).await);
+        let other = tokio::spawn(crate::task::handle_task_update(
+            serde_json::json!({ "namespace": "probe", "id": c, "parent_id": d }),
+            Arc::new(StubEmbedder),
+            store.clone(),
+        ));
+
         // Take B out of A, then put A under B.
         let (moves_store, a_moved, b_moved) = (store.clone(), a.clone(), b.clone());
         let moves = tokio::spawn(async move {
@@ -24383,7 +24438,13 @@ mod tests {
             !moves.is_finished(),
             "a parent move ran during the supersede"
         );
+        assert!(
+            !other.is_finished(),
+            "a parent move of another task ran during the supersede"
+        );
         release.notify_one();
+        let other = bounded(other).await.unwrap();
+        assert!(!other.starts_with("ERROR"), "{other}");
         let reply = bounded(supersede).await.unwrap();
         let b_new = new_id_from(&reply);
         let (out, under) = bounded(moves).await.unwrap();
@@ -24485,11 +24546,17 @@ mod tests {
             crate::task::handle_task_update(all, Arc::new(StubEmbedder), store.clone())
         };
         claim_as(store.clone(), id.clone(), "ses_a").await;
-        let blocked = update(serde_json::json!({
-            "status": "blocked", "note": "waiting", "session_id": "ses_a"
-        }))
-        .await;
-        assert!(!blocked.starts_with("ERROR"), "{blocked}");
+        // A blocked row that still carries ses_a's live claim: the move to
+        // blocked would release it, so the status is set on the row itself.
+        let (vector, mut row) = store.get("probe", &id).await.unwrap().unwrap();
+        row.metadata["task"]["status"] = serde_json::json!("blocked");
+        store.upsert("probe", &id, vector, row).await.unwrap();
+        assert_eq!(holder_of(&store, &id).await.as_deref(), Some("ses_a"));
+        let held = update(serde_json::json!({ "status": "open", "session_id": "ses_b" })).await;
+        assert!(
+            held.starts_with("ERROR") && !held.contains("replaced"),
+            "{held}"
+        );
         let reply = handle_supersede_memory(
             serde_json::json!({ "id": id, "namespace": "probe", "content": "the task, reworded" }),
             Arc::new(StubEmbedder),
@@ -24605,6 +24672,82 @@ mod tests {
         )
         .await;
         assert!(reply.contains("cannot change a task's parent"), "{reply}");
+    }
+
+    /// Rows the supersede refuses are not embedded first: with the embedder
+    /// down, a retired task, a task with legacy metadata and a task the
+    /// caller may not write each get their own refusal, the last one in the
+    /// words a missing id gets.
+    #[tokio::test]
+    async fn task_rows_the_supersede_refuses_are_not_embedded() {
+        struct FailEmbedder;
+        #[async_trait::async_trait]
+        impl Embedder for FailEmbedder {
+            async fn embed(&self, _text: &str) -> anyhow::Result<Vec<f32>> {
+                anyhow::bail!("the embedder is down")
+            }
+            fn dimensions(&self) -> usize {
+                StubEmbedder.dimensions()
+            }
+        }
+        let (store, _) = store_with_one_rule("probe").await;
+        let supersede = |id: &str| {
+            handle_supersede_memory(
+                serde_json::json!({ "id": id, "namespace": "probe", "content": "new text" }),
+                Arc::new(FailEmbedder),
+                store.clone(),
+                quiet_bus(),
+            )
+        };
+
+        let retired = task_titled(&store, "a replaced task").await;
+        let first = handle_supersede_memory(
+            serde_json::json!({ "id": retired, "namespace": "probe", "content": "reworded" }),
+            Arc::new(StubEmbedder),
+            store.clone(),
+            quiet_bus(),
+        )
+        .await;
+        new_id_from(&first);
+        let reply = supersede(&retired).await;
+        assert!(reply.contains("was already superseded"), "{reply}");
+
+        let mut legacy = payload("a task with legacy metadata");
+        legacy.memory_type = "task".to_string();
+        legacy.metadata = serde_json::json!("legacy");
+        store
+            .upsert(
+                "probe",
+                "task-legacy",
+                vec![0.0; StubEmbedder.dimensions()],
+                legacy,
+            )
+            .await
+            .unwrap();
+        let reply = supersede("task-legacy").await;
+        assert!(reply.contains("legacy-shaped metadata"), "{reply}");
+
+        let mut restricted = payload("a restricted task");
+        restricted.memory_type = "task".to_string();
+        restricted.user_id = "owner-user".to_string();
+        restricted.metadata = serde_json::json!({
+            "task": { "status": "open" },
+            "visible_to": ["viewer-user"]
+        });
+        store
+            .upsert(
+                "probe",
+                "task-restricted",
+                vec![0.0; StubEmbedder.dimensions()],
+                restricted,
+            )
+            .await
+            .unwrap();
+        let reply = with_authenticated_principal("viewer-user", supersede("task-restricted")).await;
+        assert_eq!(
+            reply,
+            "No memory with id task-restricted in namespace probe."
+        );
     }
 
     #[tokio::test]
