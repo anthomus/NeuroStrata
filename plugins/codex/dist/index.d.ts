@@ -439,6 +439,10 @@ export declare class NeuroStrataMCPClient {
      * pending reports go first.
      */
     flushSessionEvents(projectRoot: string, excludeId?: string): Promise<boolean>;
+    /** A flush from outside the lifecycle reports (a tool call, a file
+     *  touch) takes its turn in their order, so a retried start cannot land
+     *  after a compaction or end that already cleared its handoffs. */
+    private flushInReportOrder;
     /** Bind the folder whose pending reports go out before the next call. */
     watchPendingSessionEvents(projectRoot: string): void;
     listToolNames(timeoutMs?: number): Promise<string[]>;

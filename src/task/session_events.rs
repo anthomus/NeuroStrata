@@ -21,6 +21,48 @@ use serde_json::{json, Map, Value};
 use std::path::Path;
 use std::sync::Arc;
 
+type StartTurns =
+    std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, Arc<tokio::sync::Mutex<()>>>>;
+
+/// One lock per folder, held by a session start from reading the Golden
+/// Rules until the session file is written.
+static START_TURNS: std::sync::LazyLock<StartTurns> = std::sync::LazyLock::new(Default::default);
+
+/// A start's turn in its folder. Dropping it lets the next start in, and
+/// forgets the folder's lock once no start holds it or waits for it.
+struct StartTurn {
+    root: std::path::PathBuf,
+    guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+impl Drop for StartTurn {
+    fn drop(&mut self) {
+        self.guard.take();
+        let mut turns = START_TURNS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if turns
+            .get(&self.root)
+            .is_some_and(|lock| Arc::strong_count(lock) == 1)
+        {
+            turns.remove(&self.root);
+        }
+    }
+}
+
+async fn take_start_turn(root: &Path) -> StartTurn {
+    let lock = START_TURNS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .entry(root.to_path_buf())
+        .or_default()
+        .clone();
+    StartTurn {
+        root: root.to_path_buf(),
+        guard: Some(lock.lock_owned().await),
+    }
+}
+
 /// How long after a session's own end its claim may still be handed over:
 /// on `/clear` the old session's end arrives just before the new start.
 pub const HANDOVER_GRACE_SECS: i64 = 60;
@@ -554,6 +596,14 @@ pub(crate) async fn handle_session_event_at(
     }
     match kind {
         SessionEventKind::Start => {
+            // One start at a time per folder reads the rules and writes them:
+            // a start that read them earlier must not overwrite the newer
+            // rules a later start already wrote.
+            let _turn = take_start_turn(&root).await;
+            // One read of the Golden Rules serves every session-file write of
+            // this start: a second read could succeed where the first failed
+            // and rewrite a file the handover chose to leave alone.
+            let golden = super::try_collect_golden_rules_public(&store, &namespace).await;
             if let Some(old) = ev
                 .replaces
                 .as_deref()
@@ -585,9 +635,38 @@ pub(crate) async fn handle_session_event_at(
                     }
                 }
                 replace_session(
-                    &store, &namespace, &root, old, session, &reason, principal, &ev, now, &mut did,
+                    &store,
+                    &namespace,
+                    &root,
+                    old,
+                    session,
+                    &reason,
+                    principal,
+                    golden.as_deref().ok(),
+                    now,
+                    &mut did,
                 )
                 .await;
+            }
+            // The hooks render this start from the folder's session file, which
+            // nothing else rewrites when a rule is pinned or corrected: write the
+            // current Golden Rules into it before replying. A failed read leaves
+            // the file as it is rather than emptying its rules.
+            match &golden {
+                Ok(golden) => {
+                    super::refresh_active_session_file(
+                        &store, &root, &namespace, golden, None, None,
+                    )
+                    .await
+                }
+                // The start itself was taken: a report marked failed would be
+                // sent again, so this is only logged.
+                Err(e) => tracing::warn!(
+                    operation = "session_start_rules",
+                    namespace = %namespace,
+                    error = %e,
+                    "could not read the Golden Rules; leaving the session file as it is"
+                ),
             }
             // The start frame shows where this session's work stopped.
             let rows = match in_progress_tasks(&store, &namespace, now).await {
@@ -655,7 +734,7 @@ async fn replace_session(
     new: &str,
     reason: &str,
     principal: &str,
-    _ev: &SessionEvent,
+    golden: Option<&[SearchResult]>,
     now: i64,
     did: &mut Outcome,
 ) {
@@ -666,16 +745,16 @@ async fn replace_session(
     if moved.is_empty() && elsewhere.is_empty() {
         return;
     }
-    let golden = match super::try_collect_golden_rules_public(store, namespace).await {
-        Ok(g) => g,
-        Err(err) => {
-            tracing::warn!(
-                operation = "handover_sweep",
-                error = %err,
-                "could not read Golden Rules; leaving session files unchanged"
-            );
-            return;
-        }
+    // The session files' rules are replaced with these, so a failed read must
+    // not pass for an empty list. The claims moved in the store either way;
+    // the next claim or snapshot in each folder writes them to its file.
+    let Some(golden) = golden else {
+        tracing::warn!(
+            operation = "session_handover_rules",
+            namespace = %namespace,
+            "could not read the Golden Rules; leaving the session files as they are"
+        );
+        return;
     };
     // Another folder's session file may still map `old` to a claim that
     // moved: a refresh there drops that stale entry. It adds none for `new`,
@@ -712,7 +791,7 @@ async fn replace_session(
             );
             continue;
         }
-        super::refresh_active_session_file(store, &other, namespace, &golden, None, None).await;
+        super::refresh_active_session_file(store, &other, namespace, golden, None, None).await;
     }
     if moved.is_empty() {
         return;
@@ -734,7 +813,7 @@ async fn replace_session(
             store,
             root,
             namespace,
-            &golden,
+            golden,
             Some((&row.id, &row.payload)),
             None,
         )
@@ -2180,6 +2259,23 @@ mod tests {
         fail_writes: AtomicBool,
         fail_list: AtomicBool,
         fail_write_id: std::sync::Mutex<Option<String>>,
+        /// With a namespace set, only listings of that namespace fail.
+        fail_list_in: std::sync::Mutex<Option<String>>,
+        /// With `fail_list_in`, only its first listing fails.
+        fail_list_once: AtomicBool,
+        /// The first read of this id waits: it says when it is reached, then
+        /// waits to be let go.
+        hold_get: std::sync::Mutex<Option<HeldGet>>,
+        /// Fail every read of this id.
+        fail_get_id: std::sync::Mutex<Option<String>>,
+    }
+
+    struct HeldGet {
+        id: String,
+        /// Reads of `id` to let through before the one that waits.
+        skip: usize,
+        reached: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
     }
 
     impl crate::traits::AsAny for FlakyStore {
@@ -2304,7 +2400,17 @@ mod tests {
             user_id: Option<&str>,
             memory_type: Option<&str>,
         ) -> anyhow::Result<Vec<crate::traits::SearchResult>> {
-            if self.fail_list.load(Ordering::SeqCst) {
+            let this_namespace = self
+                .fail_list_in
+                .lock()
+                .map(|held| held.as_deref() == Some(namespace))
+                .unwrap_or(false);
+            if this_namespace && self.fail_list_once.load(Ordering::SeqCst) {
+                if let Ok(mut held) = self.fail_list_in.lock() {
+                    *held = None;
+                }
+            }
+            if self.fail_list.load(Ordering::SeqCst) || this_namespace {
                 anyhow::bail!("injected list failure");
             }
             self.inner.list(namespace, user_id, memory_type).await
@@ -2323,6 +2429,29 @@ mod tests {
             namespace: &str,
             id: &str,
         ) -> anyhow::Result<Option<(Vec<f32>, crate::traits::MemoryPayload)>> {
+            let held = {
+                let mut slot = self.hold_get.lock().unwrap();
+                match slot.as_mut() {
+                    Some(h) if h.id == id && h.skip > 0 => {
+                        h.skip -= 1;
+                        None
+                    }
+                    Some(h) if h.id == id => slot.take(),
+                    _ => None,
+                }
+            };
+            if let Some(h) = held {
+                h.reached.notify_one();
+                h.release.notified().await;
+            }
+            let fails = self
+                .fail_get_id
+                .lock()
+                .map(|f| f.as_deref() == Some(id))
+                .unwrap_or(false);
+            if fails {
+                anyhow::bail!("injected read failure for {id}");
+            }
             self.inner.get(namespace, id).await
         }
 
@@ -2367,6 +2496,489 @@ mod tests {
         async fn checkpoint(&self) -> anyhow::Result<()> {
             self.inner.checkpoint().await
         }
+    }
+
+    /// A start rewrites the folder's session file with the current Golden
+    /// Rules: a project's first session gets a pinned rule, and after the rule
+    /// is corrected the next start carries the new text, not the old one.
+    #[tokio::test]
+    async fn a_start_writes_the_current_golden_rules_into_the_session_file() {
+        let f = fixture().await;
+        let pin = |text: &str, metadata: Value| MemoryPayload {
+            content: text.to_string(),
+            user_id: "owner".to_string(),
+            memory_type: "rule".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata,
+        };
+        let old = "Run the parser tests before a push.";
+        let new = "Run the parser and store tests before a push.";
+        let old_id = uuid::Uuid::new_v4().to_string();
+        let vector = StubEmbedder.embed(old).await.unwrap();
+        f.store
+            .upsert(
+                NS,
+                &old_id,
+                vector.clone(),
+                pin(old, json!({ "pinned": true })),
+            )
+            .await
+            .unwrap();
+        let rules = || {
+            let path = active_session_path(f.repo.path());
+            std::fs::read_to_string(&path)
+                .ok()
+                .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+                .map(|v| v["golden_rules"].to_string())
+                .unwrap_or_default()
+        };
+        assert!(rules().is_empty(), "no session file before the first start");
+        send(&f, "admin", event("start", "ses-1", &f.root()), NOW).await;
+        assert!(rules().contains(old), "first start: {}", rules());
+
+        let new_id = uuid::Uuid::new_v4().to_string();
+        f.store
+            .upsert(
+                NS,
+                &new_id,
+                vector.clone(),
+                pin(new, json!({ "pinned": true })),
+            )
+            .await
+            .unwrap();
+        f.store
+            .upsert(
+                NS,
+                &old_id,
+                vector,
+                pin(
+                    old,
+                    json!({ "pinned": true, "superseded_by": new_id, "valid_to": 1 }),
+                ),
+            )
+            .await
+            .unwrap();
+        send(&f, "admin", event("start", "ses-2", &f.root()), NOW + 60).await;
+        let after = rules();
+        assert!(
+            after.contains(new) && !after.contains(old),
+            "after the correction: {after}"
+        );
+    }
+
+    const GLOBAL_RULE: &str = "Keep secrets out of commit messages.";
+
+    /// A rule in the machine-wide namespace, which every project's Golden
+    /// Rules include: a failed global listing would drop it.
+    async fn seed_global_rule(store: &Arc<dyn VectorStore>) {
+        store.init("global").await.unwrap();
+        store
+            .upsert(
+                "global",
+                &uuid::Uuid::new_v4().to_string(),
+                StubEmbedder.embed(GLOBAL_RULE).await.unwrap(),
+                MemoryPayload {
+                    content: GLOBAL_RULE.to_string(),
+                    user_id: "owner".to_string(),
+                    memory_type: "rule".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: json!({}),
+                },
+            )
+            .await
+            .unwrap();
+    }
+
+    fn pinned_rule(text: &str, metadata: Value) -> MemoryPayload {
+        MemoryPayload {
+            content: text.to_string(),
+            user_id: "owner".to_string(),
+            memory_type: "rule".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata,
+        }
+    }
+
+    fn flaky_over(inner: Arc<dyn VectorStore>) -> FlakyStore {
+        FlakyStore {
+            inner,
+            fail_writes: AtomicBool::new(false),
+            fail_list: AtomicBool::new(false),
+            fail_write_id: std::sync::Mutex::new(None),
+            fail_list_in: std::sync::Mutex::new(None),
+            fail_list_once: AtomicBool::new(false),
+            hold_get: std::sync::Mutex::new(None),
+            fail_get_id: std::sync::Mutex::new(None),
+        }
+    }
+
+    /// Two starts in one folder: the first reads the rules, then waits; the
+    /// rule is corrected and the second start runs. The second start's newer
+    /// rules are what the session file keeps.
+    #[tokio::test]
+    async fn an_older_start_never_overwrites_a_newer_starts_rules() {
+        let f = fixture().await;
+        let old = "Run the parser tests before a push.";
+        let new = "Run the parser and store tests before a push.";
+        let old_id = uuid::Uuid::new_v4().to_string();
+        let vector = StubEmbedder.embed(old).await.unwrap();
+        f.store
+            .upsert(
+                NS,
+                &old_id,
+                vector.clone(),
+                pinned_rule(old, json!({ "pinned": true })),
+            )
+            .await
+            .unwrap();
+        let reached = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let flaky = flaky_over(f.store.clone());
+        *flaky.hold_get.lock().unwrap() = Some(HeldGet {
+            id: crate::registry::registry_row_id(NS),
+            skip: 1,
+            reached: reached.clone(),
+            release: release.clone(),
+        });
+        let store: Arc<dyn VectorStore> = Arc::new(flaky);
+        let first = handle_session_event_at(
+            SessionEvent::from_json(&event("start", "ses-a", &f.root())),
+            store.clone(),
+            "admin",
+            NOW,
+        );
+        let second = async {
+            reached.notified().await;
+            let new_id = uuid::Uuid::new_v4().to_string();
+            f.store
+                .upsert(
+                    NS,
+                    &new_id,
+                    vector.clone(),
+                    pinned_rule(new, json!({ "pinned": true })),
+                )
+                .await
+                .unwrap();
+            f.store
+                .upsert(
+                    NS,
+                    &old_id,
+                    vector.clone(),
+                    pinned_rule(
+                        old,
+                        json!({ "pinned": true, "superseded_by": new_id, "valid_to": 1 }),
+                    ),
+                )
+                .await
+                .unwrap();
+            let later = handle_session_event_at(
+                SessionEvent::from_json(&event("start", "ses-b", &f.root())),
+                store.clone(),
+                "admin",
+                NOW + 60,
+            );
+            let let_go = async {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                release.notify_one();
+            };
+            tokio::join!(later, let_go).0
+        };
+        let (a, b) = tokio::join!(first, second);
+        assert_eq!(a["ok"], json!(true), "{a}");
+        assert_eq!(b["ok"], json!(true), "{b}");
+        let rules = session_file(f.repo.path())["golden_rules"].to_string();
+        assert!(rules.contains(new) && !rules.contains(old), "{rules}");
+    }
+
+    /// A start whose rules read works but whose named task cannot be read
+    /// still writes the current rules, and keeps what the file says about
+    /// the task.
+    #[tokio::test]
+    async fn a_start_that_cannot_read_the_files_task_still_writes_the_rules() {
+        let f = fixture().await;
+        let old = "Run the parser tests before a push.";
+        let new = "Run the parser and store tests before a push.";
+        let vector = StubEmbedder.embed(old).await.unwrap();
+        let old_id = uuid::Uuid::new_v4().to_string();
+        f.store
+            .upsert(
+                NS,
+                &old_id,
+                vector.clone(),
+                pinned_rule(old, json!({ "pinned": true })),
+            )
+            .await
+            .unwrap();
+        send(&f, "admin", event("start", "ses-1", &f.root()), NOW).await;
+        let path = active_session_path(f.repo.path());
+        let mut file = session_file(f.repo.path());
+        file["task_id"] = json!("task-unreadable");
+        file["session_id"] = json!("ses-1");
+        file["status"] = json!("in_progress");
+        std::fs::write(&path, serde_json::to_string_pretty(&file).unwrap()).unwrap();
+
+        let new_id = uuid::Uuid::new_v4().to_string();
+        f.store
+            .upsert(
+                NS,
+                &new_id,
+                vector.clone(),
+                pinned_rule(new, json!({ "pinned": true })),
+            )
+            .await
+            .unwrap();
+        f.store
+            .upsert(
+                NS,
+                &old_id,
+                vector,
+                pinned_rule(
+                    old,
+                    json!({ "pinned": true, "superseded_by": new_id, "valid_to": 1 }),
+                ),
+            )
+            .await
+            .unwrap();
+        let flaky = flaky_over(f.store.clone());
+        *flaky.fail_get_id.lock().unwrap() = Some("task-unreadable".to_string());
+        let store: Arc<dyn VectorStore> = Arc::new(flaky);
+        let reply = handle_session_event_at(
+            SessionEvent::from_json(&event("start", "ses-2", &f.root())),
+            store,
+            "admin",
+            NOW + 60,
+        )
+        .await;
+        assert_eq!(reply["ok"], json!(true), "{reply}");
+        let after = session_file(f.repo.path());
+        let rules = after["golden_rules"].to_string();
+        assert!(rules.contains(new) && !rules.contains(old), "{rules}");
+        assert_eq!(after["task_id"], json!("task-unreadable"), "{after}");
+        assert_eq!(after["session_id"], json!("ses-1"), "{after}");
+    }
+
+    /// The rules-only write takes the session file's lock: a hook that holds
+    /// it and writes a queued report keeps that report, and the start's rules
+    /// still land.
+    #[tokio::test]
+    async fn the_rules_only_write_waits_for_a_hook_holding_the_file_lock() {
+        let f = fixture().await;
+        let old = "Run the parser tests before a push.";
+        let new = "Run the parser and store tests before a push.";
+        let vector = StubEmbedder.embed(old).await.unwrap();
+        let old_id = uuid::Uuid::new_v4().to_string();
+        f.store
+            .upsert(
+                NS,
+                &old_id,
+                vector.clone(),
+                pinned_rule(old, json!({ "pinned": true })),
+            )
+            .await
+            .unwrap();
+        send(&f, "admin", event("start", "ses-1", &f.root()), NOW).await;
+        let path = active_session_path(f.repo.path());
+        let mut file = session_file(f.repo.path());
+        file["task_id"] = json!("task-unreadable");
+        file["session_id"] = json!("ses-1");
+        file["status"] = json!("in_progress");
+        std::fs::write(&path, serde_json::to_string_pretty(&file).unwrap()).unwrap();
+        let new_id = uuid::Uuid::new_v4().to_string();
+        f.store
+            .upsert(
+                NS,
+                &new_id,
+                vector.clone(),
+                pinned_rule(new, json!({ "pinned": true })),
+            )
+            .await
+            .unwrap();
+        f.store
+            .upsert(
+                NS,
+                &old_id,
+                vector,
+                pinned_rule(
+                    old,
+                    json!({ "pinned": true, "superseded_by": new_id, "valid_to": 1 }),
+                ),
+            )
+            .await
+            .unwrap();
+
+        // A hook takes the file lock, reads the file, and writes it back with
+        // a queued report a little later.
+        let (locked_tx, locked_rx) = tokio::sync::oneshot::channel();
+        let hook_path = path.clone();
+        let hook = std::thread::spawn(move || {
+            let lock = super::super::SessionFileLock::acquire_blocking(&hook_path).unwrap();
+            let mut seen: Value =
+                serde_json::from_str(&std::fs::read_to_string(&hook_path).unwrap()).unwrap();
+            locked_tx.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            seen["pending_events"] = json!([{ "id": "queued-by-hook" }]);
+            std::fs::write(&hook_path, serde_json::to_string_pretty(&seen).unwrap()).unwrap();
+            drop(lock);
+        });
+        locked_rx.await.unwrap();
+        let flaky = flaky_over(f.store.clone());
+        *flaky.fail_get_id.lock().unwrap() = Some("task-unreadable".to_string());
+        let store: Arc<dyn VectorStore> = Arc::new(flaky);
+        let reply = handle_session_event_at(
+            SessionEvent::from_json(&event("start", "ses-2", &f.root())),
+            store,
+            "admin",
+            NOW + 60,
+        )
+        .await;
+        hook.join().unwrap();
+        assert_eq!(reply["ok"], json!(true), "{reply}");
+        let after = session_file(f.repo.path());
+        let rules = after["golden_rules"].to_string();
+        assert!(rules.contains(new), "the start's rules landed: {rules}");
+        assert_eq!(
+            after["pending_events"][0]["id"],
+            json!("queued-by-hook"),
+            "{after}"
+        );
+    }
+
+    /// A start whose Golden Rules cannot be read leaves the session file's
+    /// rules as they are and still takes the start: a start reported as
+    /// failed would be sent again.
+    #[tokio::test]
+    async fn a_start_that_cannot_read_the_rules_keeps_the_file_and_the_start() {
+        let f = fixture().await;
+        let rule = "Run the parser tests before a push.";
+        f.store
+            .upsert(
+                NS,
+                &uuid::Uuid::new_v4().to_string(),
+                StubEmbedder.embed(rule).await.unwrap(),
+                MemoryPayload {
+                    content: rule.to_string(),
+                    user_id: "owner".to_string(),
+                    memory_type: "rule".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: json!({ "pinned": true }),
+                },
+            )
+            .await
+            .unwrap();
+        seed_global_rule(&f.store).await;
+        send(&f, "admin", event("start", "ses-1", &f.root()), NOW).await;
+        let before = session_file(f.repo.path())["golden_rules"].clone();
+        assert!(before.to_string().contains(rule), "{before}");
+        assert!(before.to_string().contains(GLOBAL_RULE), "{before}");
+
+        let flaky = Arc::new(FlakyStore {
+            inner: f.store.clone(),
+            fail_writes: AtomicBool::new(false),
+            fail_list: AtomicBool::new(false),
+            fail_write_id: std::sync::Mutex::new(None),
+            fail_list_in: std::sync::Mutex::new(Some("global".to_string())),
+            fail_list_once: AtomicBool::new(false),
+            hold_get: std::sync::Mutex::new(None),
+            fail_get_id: std::sync::Mutex::new(None),
+        });
+        let store: Arc<dyn VectorStore> = flaky;
+        let start = SessionEvent::from_json(&event("start", "ses-2", &f.root()));
+        let reply = handle_session_event_at(start, store, "admin", NOW + 60).await;
+        assert_eq!(reply["ok"], json!(true), "{reply}");
+        assert_eq!(http_status(&reply), 200, "{reply}");
+        assert_eq!(session_file(f.repo.path())["golden_rules"], before);
+    }
+
+    /// A `/clear` start that hands a claim over while the Golden Rules cannot
+    /// be read leaves the session file's rules as they are, and still moves
+    /// the claim.
+    #[tokio::test]
+    async fn a_handover_that_cannot_read_the_rules_keeps_the_files_rules() {
+        let f = fixture().await;
+        let rule = "Run the parser tests before a push.";
+        f.store
+            .upsert(
+                NS,
+                &uuid::Uuid::new_v4().to_string(),
+                StubEmbedder.embed(rule).await.unwrap(),
+                MemoryPayload {
+                    content: rule.to_string(),
+                    user_id: "owner".to_string(),
+                    memory_type: "rule".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: json!({ "pinned": true }),
+                },
+            )
+            .await
+            .unwrap();
+        seed_global_rule(&f.store).await;
+        send(&f, "admin", event("start", "ses-0", &f.root()), NOW).await;
+        let before = session_file(f.repo.path())["golden_rules"].clone();
+        assert!(before.to_string().contains(rule), "{before}");
+        assert!(before.to_string().contains(GLOBAL_RULE), "{before}");
+        seed(&f.store, "t-1", ("ses-a", None), &f.root(), NOW).await;
+        send(&f, "admin", event("end", "ses-a", &f.root()), NOW + 5).await;
+
+        let flaky = Arc::new(FlakyStore {
+            inner: f.store.clone(),
+            fail_writes: AtomicBool::new(false),
+            fail_list: AtomicBool::new(false),
+            fail_write_id: std::sync::Mutex::new(None),
+            fail_list_in: std::sync::Mutex::new(Some("global".to_string())),
+            fail_list_once: AtomicBool::new(false),
+            hold_get: std::sync::Mutex::new(None),
+            fail_get_id: std::sync::Mutex::new(None),
+        });
+        let store: Arc<dyn VectorStore> = flaky;
+        let mut start = event("start", "ses-c", &f.root());
+        start["replaces"] = json!("ses-a");
+        let reply =
+            handle_session_event_at(SessionEvent::from_json(&start), store, "admin", NOW + 7).await;
+        assert_eq!(reply["ok"], json!(true), "{reply}");
+        assert_eq!(claim_of(&f.store, "t-1").await.holder.session_id, "ses-c");
+        assert_eq!(session_file(f.repo.path())["golden_rules"], before);
+    }
+
+    /// A handover whose rules read fails leaves the session file alone, even
+    /// when a later read in the same start would succeed.
+    #[tokio::test]
+    async fn a_handover_whose_one_rules_read_fails_leaves_the_file_untouched() {
+        let f = fixture().await;
+        seed_global_rule(&f.store).await;
+        send(&f, "admin", event("start", "ses-0", &f.root()), NOW).await;
+        seed(&f.store, "t-1", ("ses-a", None), &f.root(), NOW).await;
+        send(&f, "admin", event("end", "ses-a", &f.root()), NOW + 5).await;
+        let path = active_session_path(f.repo.path());
+        let before = std::fs::read(&path).unwrap();
+
+        let flaky = Arc::new(FlakyStore {
+            inner: f.store.clone(),
+            fail_writes: AtomicBool::new(false),
+            fail_list: AtomicBool::new(false),
+            fail_write_id: std::sync::Mutex::new(None),
+            fail_list_in: std::sync::Mutex::new(Some("global".to_string())),
+            fail_list_once: AtomicBool::new(true),
+            hold_get: std::sync::Mutex::new(None),
+            fail_get_id: std::sync::Mutex::new(None),
+        });
+        let store: Arc<dyn VectorStore> = flaky;
+        let mut start = event("start", "ses-c", &f.root());
+        start["replaces"] = json!("ses-a");
+        let reply =
+            handle_session_event_at(SessionEvent::from_json(&start), store, "admin", NOW + 7).await;
+        assert_eq!(reply["ok"], json!(true), "{reply}");
+        assert_eq!(claim_of(&f.store, "t-1").await.holder.session_id, "ses-c");
+        assert_eq!(std::fs::read(&path).unwrap(), before);
     }
 
     /// A start's word that it replaces a session is no proof: without the
@@ -2426,6 +3038,10 @@ mod tests {
             fail_writes: AtomicBool::new(true),
             fail_list: AtomicBool::new(false),
             fail_write_id: std::sync::Mutex::new(None),
+            fail_list_in: std::sync::Mutex::new(None),
+            fail_list_once: AtomicBool::new(false),
+            hold_get: std::sync::Mutex::new(None),
+            fail_get_id: std::sync::Mutex::new(None),
         });
         let store: Arc<dyn VectorStore> = flaky.clone();
         let end = SessionEvent::from_json(&event("end", "ses-a", &f.root()));
@@ -5335,6 +5951,10 @@ mod tests {
             fail_writes: AtomicBool::new(false),
             fail_list: AtomicBool::new(false),
             fail_write_id: std::sync::Mutex::new(Some("t-2".to_string())),
+            fail_list_in: std::sync::Mutex::new(None),
+            fail_list_once: AtomicBool::new(false),
+            hold_get: std::sync::Mutex::new(None),
+            fail_get_id: std::sync::Mutex::new(None),
         });
         let store: Arc<dyn VectorStore> = flaky.clone();
         let end = SessionEvent::from_json(&event("end", "ses-a", &f.root()));
@@ -5375,6 +5995,10 @@ mod tests {
             fail_writes: AtomicBool::new(false),
             fail_list: AtomicBool::new(false),
             fail_write_id: std::sync::Mutex::new(Some("t-2".to_string())),
+            fail_list_in: std::sync::Mutex::new(None),
+            fail_list_once: AtomicBool::new(false),
+            hold_get: std::sync::Mutex::new(None),
+            fail_get_id: std::sync::Mutex::new(None),
         });
         let store: Arc<dyn VectorStore> = flaky.clone();
         let end = SessionEvent::from_json(&event("end", "ses-a", &f.root()));

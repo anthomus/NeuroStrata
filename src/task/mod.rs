@@ -5928,7 +5928,10 @@ pub(crate) async fn refresh_active_session_file(
                 break;
             }
             Ok(_) => {}
-            Err(()) => return,
+            Err(()) => {
+                rewrite_session_file_rules_async(project_root, golden_rules).await;
+                return;
+            }
         }
     }
     // Re-read after filtering: a completion that landed in between must clear
@@ -5960,7 +5963,10 @@ pub(crate) async fn refresh_active_session_file(
         (RefreshWrite::Payload(payload), Some(id)) => Some((id, payload)),
         (RefreshWrite::Payload(_), None) => None,
         (RefreshWrite::Clear, _) => None,
-        (RefreshWrite::Leave, _) => return,
+        (RefreshWrite::Leave, _) => {
+            rewrite_session_file_rules_async(project_root, golden_rules).await;
+            return;
+        }
     };
     // The task selected as the file's active top-level is live by construction
     // (revalidated above). Its holder must be attestable even if the pre-lock
@@ -5979,6 +5985,76 @@ pub(crate) async fn refresh_active_session_file(
         stale_observed_at,
     )
     .await;
+}
+
+/// A task row could not be read, so the file keeps everything it says about
+/// its task, its sessions and their attestations; only its Golden Rules (and
+/// the handoff note they share a budget with) are brought up to date. A
+/// missing or unreadable file is left alone. Called under
+/// [`SESSION_FILE_LOCK`], after the root checks.
+async fn rewrite_session_file_rules_async(
+    project_root: &std::path::Path,
+    golden_rules: &[SearchResult],
+) {
+    let root = project_root.to_path_buf();
+    let rules = golden_rules.to_vec();
+    if let Err(err) =
+        tokio::task::spawn_blocking(move || rewrite_session_file_rules(&root, &rules)).await
+    {
+        tracing::warn!(
+            operation = "session_file_rules",
+            error = %err,
+            "could not rewrite the session file's Golden Rules"
+        );
+    }
+}
+
+fn rewrite_session_file_rules(project_root: &std::path::Path, golden_rules: &[SearchResult]) {
+    let session_path = session_events::active_session_path(project_root);
+    if !session_path.exists() {
+        return;
+    }
+    // The hooks write this file too (queued reports, ending sessions), under
+    // the same file lock: read and write inside it, or their write is lost.
+    let _file_lock = match SessionFileLock::acquire_blocking(&session_path) {
+        Ok(lock) => lock,
+        Err(err) => {
+            tracing::warn!(
+                operation = "session_file_rules",
+                path = %session_path.display(),
+                error = %err,
+                "could not lock the session file; skipping this write"
+            );
+            return;
+        }
+    };
+    let Some(mut active) = read_session_object(&session_path) else {
+        return;
+    };
+    let handoff = active
+        .get("handoff_note")
+        .and_then(Value::as_str)
+        .map(String::from);
+    let (handoff_note, golden_strings) = session_start_sections(handoff.as_deref(), golden_rules);
+    match handoff_note {
+        Some(note) => {
+            active.insert("handoff_note".to_string(), json!(note));
+        }
+        None => {
+            active.remove("handoff_note");
+        }
+    }
+    active.insert("golden_rules".to_string(), json!(golden_strings));
+    if let Ok(serialized) = serde_json::to_string_pretty(&Value::Object(active)) {
+        if let Err(err) = harness_plugins::write_atomically(&session_path, &serialized) {
+            tracing::warn!(
+                operation = "session_file_rules",
+                path = %session_path.display(),
+                error = %err,
+                "could not write the session file"
+            );
+        }
+    }
 }
 
 /// After a note is saved on `task`: refresh each session file whose top level

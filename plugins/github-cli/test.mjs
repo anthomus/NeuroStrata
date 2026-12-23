@@ -643,6 +643,85 @@ test('working-set GC postToolUse parses JSON-string toolArgs (#830)', () => {
   }
 })
 
+/** Runs the hook runner without blocking this process, against a daemon
+ *  stand-in that rewrites the session file's Golden Rules while it takes a
+ *  start (as the daemon does), and returns the runner's reply. */
+async function startWithRuleRewrite(runner, root, event, env, newRules) {
+  const { spawn } = await import('node:child_process')
+  const http = (await import('node:http')).default
+  const server = http.createServer((req, res) => {
+    let body = ''
+    req.on('data', (c) => (body += c))
+    req.on('end', () => {
+      if (req.url !== '/session/event') {
+        res.writeHead(503)
+        res.end()
+        return
+      }
+      if (JSON.parse(body).kind === 'start') {
+        const file = join(root, '.NeuroStrata', 'active_session.json')
+        const current = JSON.parse(readFileSync(file, 'utf8'))
+        writeFileSync(
+          file,
+          JSON.stringify({ ...current, golden_rules: newRules })
+        )
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(
+        JSON.stringify({ ok: true, did: [], skipped: null, handoffs: [] })
+      )
+    })
+  })
+  await new Promise((done) => server.listen(0, '127.0.0.1', done))
+  writeFileSync(
+    join(root, '.NeuroStrata', 'neurostrata-plugin.json'),
+    JSON.stringify({
+      endpoint: `http://127.0.0.1:${server.address().port}/mcp`,
+      requestTimeoutMs: 1000
+    })
+  )
+  try {
+    return await new Promise((done) => {
+      const child = spawn(process.execPath, [runner], { cwd: root, env })
+      let stdout = ''
+      let stderr = ''
+      child.stdout.on('data', (c) => (stdout += c))
+      child.stderr.on('data', (c) => (stderr += c))
+      child.on('close', (status) => done({ status, stdout, stderr }))
+      child.stdin.end(JSON.stringify(event))
+    })
+  } finally {
+    server.closeAllConnections?.()
+    server.close()
+  }
+}
+
+test('a session start frame shows the rule the daemon wrote while taking the start', async () => {
+  const root = canonicalTempDir('ns-github-start-rules-')
+  try {
+    writeGithubWorkingSetParent(root)
+    const env = {
+      ...process.env,
+      ...{ NEUROSTRATA_HOOK_EVENT: 'sessionStart' }
+    }
+    delete env.NEUROSTRATA_NAMESPACE
+    delete env.CLAUDE_PROJECT_DIR
+    const run = await startWithRuleRewrite(
+      GITHUB_RUNNER,
+      root,
+      { sessionId: 'ses-github-gc' },
+      env,
+      ['[rule] r2: Run the parser and store tests before a push.']
+    )
+    assert.equal(run.status, 0, run.stderr)
+    assert.ok(run.stdout.includes('Run the parser and store tests'), run.stdout)
+    assert.ok(!run.stdout.includes('claim before editing'), run.stdout)
+  } finally {
+    resetModuleState()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
 test('Golden Rules go out once per session start, not on every tool call', () => {
   const root = canonicalTempDir('ns-github-gr-once-')
   try {
