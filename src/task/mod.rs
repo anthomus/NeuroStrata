@@ -5991,7 +5991,7 @@ async fn write_session_proof(
     }
     // Rules that cannot be read are left as the file has them: the proof
     // is still written, and this folder's rules are not emptied.
-    let (golden, keep_rules) = match try_collect_golden_rules(store, namespace).await {
+    let (golden, keep_rules) = match try_collect_golden_rules_public(store, namespace).await {
         Ok(rules) => (rules, false),
         Err(e) => {
             tracing::warn!(namespace = %namespace, error = %e, "could not read the Golden Rules; the session proof keeps the folder's rules");
