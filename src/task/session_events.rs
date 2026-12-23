@@ -5454,6 +5454,49 @@ mod tests {
         assert!(notes(&task_of(&f.store, &id).await)
             .iter()
             .any(|n| n.starts_with("handoff (compact")));
+        // The update recorded its principal: a repeat claim under it writes
+        // the proof again once it is gone.
+        let path = active_session_path(f.repo.path());
+        let mut file = session_file(f.repo.path());
+        file["sessions"].as_object_mut().unwrap().remove("ses-a");
+        std::fs::write(&path, file.to_string()).unwrap();
+        let reply = super::super::handle_task_claim(
+            json!({
+                "namespace": NS, "id": id, "session_id": "ses-a",
+                "worktree": wt, "cwd": f.root(),
+            }),
+            f.store.clone(),
+        )
+        .await;
+        assert!(!reply.starts_with("ERROR"), "{reply}");
+        let file = session_file(f.repo.path());
+        assert!(
+            file["sessions"]["ses-a"]["attestation"].is_string(),
+            "{file}"
+        );
+    }
+
+    /// An unreadable verify key keeps only a taskless proof: an entry that
+    /// names a task the session no longer holds still loses it.
+    #[tokio::test]
+    async fn an_unreadable_verify_key_drops_a_task_no_longer_held() {
+        let f = fixture().await;
+        let wt = side_worktree(&f);
+        claim_for_worktree(&f, "ses-a", &wt).await;
+        let path = active_session_path(f.repo.path());
+        let mut file = session_file(f.repo.path());
+        file["sessions"]["ses-a"]["task_id"] = json!("nsx-gone");
+        std::fs::write(&path, file.to_string()).unwrap();
+        let root = std::path::PathBuf::from(f.root());
+        super::super::VERIFY_KEY_UNREADABLE.with(|c| c.set(true));
+        super::super::refresh_active_session_file(&f.store, &root, NS, &[], None, None).await;
+        super::super::VERIFY_KEY_UNREADABLE.with(|c| c.set(false));
+        let file = session_file(f.repo.path());
+        assert_ne!(
+            file["sessions"]["ses-a"]["task_id"],
+            json!("nsx-gone"),
+            "{file}"
+        );
     }
 
     /// The proof names no task, so the folder the claim came from shows

@@ -3685,26 +3685,29 @@ pub(super) fn verify_session_attestation_at(
 /// fresh: only [`verify_session_attestation`] authorizes a report. A refresh
 /// uses this to renew the daemon's own taskless proof past its TTL while the
 /// session holds a claim, as it renews an entry that names a held task.
+/// `None` when the verify key cannot be read: no evidence either way. The key
+/// is read once, so a failed read is never mistaken for a forged MAC.
 pub(super) fn session_attestation_authentic(
     namespace: &str,
     session: &str,
     canonical_root: &str,
     presented: &str,
-) -> bool {
+) -> Option<bool> {
+    let key = session_attestation_key_verify()?;
     let Some((issued_at, _)) = presented.trim().split_once('.') else {
-        return false;
+        return Some(false);
     };
     let Ok(issued_at) = issued_at.parse::<i64>() else {
-        return false;
+        return Some(false);
     };
     if issued_at > chrono::Utc::now().timestamp().saturating_add(60) {
-        return false;
+        return Some(false);
     }
-    let Some(key) = session_attestation_key_verify() else {
-        return false;
-    };
     let expected = session_attestation_tag(&key, namespace, session, canonical_root, issued_at);
-    constant_time_eq(expected.as_bytes(), presented.trim().as_bytes())
+    Some(constant_time_eq(
+        expected.as_bytes(),
+        presented.trim().as_bytes(),
+    ))
 }
 
 pub(super) fn verify_session_attestation(
@@ -3814,6 +3817,13 @@ fn persist_session_file_classified(
                 .filter(|o| {
                     o.get(SESSION_CLAIMS_KEY)
                         .is_none_or(|m| m.is_object() || m.is_null())
+                })
+                // Checked again under the lock: another namespace's file may
+                // have landed since the folder check.
+                .filter(|o| {
+                    o.get("namespace")
+                        .and_then(Value::as_str)
+                        .is_none_or(|n| n == namespace)
                 }),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(Map::new()),
             Err(_) => None,
@@ -6243,13 +6253,7 @@ fn entry_signed(
     let Some(att) = entry.get("attestation").and_then(Value::as_str) else {
         return Some(false);
     };
-    session_attestation_key_verify()?;
-    Some(session_attestation_authentic(
-        namespace,
-        session,
-        canonical_root,
-        att,
-    ))
+    session_attestation_authentic(namespace, session, canonical_root, att)
 }
 
 /// Classify `(session, task, signed)` entries as stale or verified-live. An
@@ -6288,7 +6292,9 @@ async fn classify_session_claims(
             Ok(true) => {
                 verified_live.insert(session);
             }
-            Ok(false) if signed.is_none() => {
+            // Only a taskless entry is kept on an unreadable key: one naming
+            // a task that is no longer the session's claim still loses it.
+            Ok(false) if signed.is_none() && task_id.is_empty() => {
                 unverified.insert(session);
             }
             Ok(false) if signed == Some(true) => {
@@ -10862,7 +10868,22 @@ pub async fn handle_task_update(
                             };
                         }
                     }
-                    Ok(ClaimOutcome::Claimed { .. }) => {}
+                    // As on task_claim: a later repeat of this claim may sign
+                    // a new folder for its session only as this principal.
+                    Ok(ClaimOutcome::Claimed { .. }) => {
+                        let claimed = task
+                            .payload
+                            .metadata
+                            .get("task")
+                            .cloned()
+                            .unwrap_or(Value::Null);
+                        let record = claim_principal_record(
+                            &crate::server::current_authenticated_principal(),
+                            &claimed,
+                        );
+                        task_obj_mut(&mut task.payload)
+                            .insert(CLAIM_PRINCIPAL_KEY.to_string(), record);
+                    }
                 }
             } else {
                 // The machine releases the holder's marks with the move.
