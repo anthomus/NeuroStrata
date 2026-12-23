@@ -1980,21 +1980,6 @@ function ensureSessionParentsLoaded(folder) {
     loadSessionParents(folder);
 }
 /**
- * The session record in a host lookup answer, top level or under `data`, only
- * when it carries no error and its `id` is `expectedId`; otherwise null.
- */
-function hostSessionAnswer(info, expectedId) {
-    if (info === null || typeof info !== 'object')
-        return null;
-    const answer = asRecord(info);
-    if (answer.error !== undefined)
-        return null;
-    const session = answer.data && typeof answer.data === 'object'
-        ? asRecord(answer.data)
-        : answer;
-    return asString(session.id) === expectedId ? session : null;
-}
-/**
  * Learn `sessionId`'s ancestors from the host when the event stream has not
  * recorded them. Fail-soft: a failed lookup marks the session unresolved, and
  * the working-set writers treat that as not a root, so a stale child can
@@ -2026,15 +2011,7 @@ export async function resolveSessionParent(sessionId, folder) {
         boundSessionParentCache(unresolvedSessionLookups);
         return;
     }
-    // Only an answer that names this session (top level or under `data`) places
-    // it; anything else leaves it unknown, never a root.
-    const session = hostSessionAnswer(info, sessionId);
-    if (session === null) {
-        unresolvedSessionLookups.add(sessionId);
-        boundSessionParentCache(unresolvedSessionLookups);
-        return;
-    }
-    const parent = asString(session.parentID);
+    const parent = asString(asRecord(info).parentID);
     if (!parent || parent === sessionId) {
         resolvedSessionRoots.add(sessionId);
         boundSessionParentCache(resolvedSessionRoots);
@@ -2054,11 +2031,7 @@ export async function resolveSessionParent(sessionId, folder) {
         catch {
             return;
         }
-        // An ancestor answer that does not name it stops the walk unmarked.
-        const ancestorSession = hostSessionAnswer(ancestorInfo, current);
-        if (ancestorSession === null)
-            return;
-        const ancestor = asString(ancestorSession.parentID);
+        const ancestor = asString(asRecord(ancestorInfo).parentID);
         if (!ancestor || ancestor === current) {
             resolvedSessionRoots.add(current);
             boundSessionParentCache(resolvedSessionRoots);
@@ -9144,7 +9117,7 @@ export async function sessionCompactionHandler(event, config) {
     incrementSessionEpoch(sessionId);
     if (sessionId &&
         sessionParentLookupNeeded(sessionId, effectiveProjectRoot(config)))
-        await resolveSessionParentBounded(sessionId, effectiveProjectRoot(config));
+        await resolveSessionParent(sessionId, effectiveProjectRoot(config));
     // The event stream reports the compaction (session.compaction.ended),
     // which starts the daemon's recall epoch over; without a stream this
     // hook reports it instead.
@@ -9599,7 +9572,7 @@ const executeAfterHandler = async (output, secondArg) => {
     const sessionId = asString(event?.sessionID ?? event?.session_id ?? meta?.sessionID ?? meta?.session_id);
     if (sessionId &&
         sessionParentLookupNeeded(sessionId, effectiveProjectRoot(config)))
-        await resolveSessionParentBounded(sessionId, effectiveProjectRoot(config));
+        await resolveSessionParent(sessionId, effectiveProjectRoot(config));
     const epoch = currentSessionEpoch(sessionId);
     const scope = workingSetHookScope(config, sessionId);
     const resultContent = event?.result?.content;
@@ -9891,7 +9864,7 @@ const executeBeforeHandler = async (input) => {
         const sessionId = hostSessionId ?? activeSessionId;
         if (sessionId &&
             sessionParentLookupNeeded(sessionId, effectiveProjectRoot(config)))
-            await resolveSessionParentBounded(sessionId, effectiveProjectRoot(config));
+            await resolveSessionParent(sessionId, effectiveProjectRoot(config));
         const agentId = sessionId ? callerSession(sessionId).agentId : undefined;
         // The daemon scopes a subagent's context by (top-level session, agent): a
         // parent lifecycle reset must clear its child's ledger.
@@ -9963,7 +9936,7 @@ const executeBeforeHandler = async (input) => {
         const guardSessionId = hostSessionId ?? activeSessionId ?? undefined;
         if (guardSessionId &&
             sessionParentLookupNeeded(guardSessionId, projectRoot))
-            await resolveSessionParentBounded(guardSessionId, projectRoot);
+            await resolveSessionParent(guardSessionId, projectRoot);
         const caller = guardSessionId ? callerSession(guardSessionId) : undefined;
         const session_id = caller?.sessionId;
         const active_task_id = asString(args.active_task_id) ?? activeTaskId;
@@ -10166,7 +10139,7 @@ export async function handleHookEvent(event) {
     };
     if (eventSessionId &&
         sessionParentLookupNeeded(eventSessionId, effectiveProjectRoot(config)))
-        await resolveSessionParentBounded(eventSessionId, effectiveProjectRoot(config));
+        await resolveSessionParent(eventSessionId, effectiveProjectRoot(config));
     if (hookEventName === 'PreToolUse') {
         // The agent's own NeuroStrata call goes straight to the daemon, so a
         // pending lifecycle report (a handover first of all) is sent before it.

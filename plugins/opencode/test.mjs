@@ -1945,62 +1945,6 @@ test('opencode: a first context places a session the stream had not, so its end 
   }
 })
 
-for (const [label, answer] of [
-  ['no answer', null],
-  ['an error', { error: { message: 'not found' } }],
-  ['another session', { id: 'ses_other' }],
-  ['an empty object', {}],
-  ['a null data field', { data: null }]
-]) {
-  test(`opencode: a host lookup that returns ${label} starts nothing`, async () => {
-    const daemon = await recordingDaemon(5)
-    const { root, hooks } = await setupOpenCode(
-      daemon,
-      'ns-opencode-bad-answer-',
-      {
-        session: { get: async () => answer },
-        event: { subscribe: () => stream([]) }
-      }
-    )
-    try {
-      await hooks.context(ctxFor('ses_b'))
-      await new Promise((r) => setTimeout(r, 30))
-      assert.deepEqual(daemon.reports, [])
-    } finally {
-      daemon.close()
-      resetModuleState()
-      rmSync(root, { recursive: true, force: true })
-    }
-  })
-}
-
-test('opencode: a parent whose lookup fails is not taken as a root', async () => {
-  const daemon = await recordingDaemon(5)
-  const { root, hooks } = await setupOpenCode(
-    daemon,
-    'ns-opencode-bad-parent-',
-    {
-      session: {
-        get: async ({ sessionID }) =>
-          sessionID === 'ses_kid2'
-            ? { id: sessionID, parentID: 'ses_par2' }
-            : { error: { message: 'not found' } }
-      },
-      event: { subscribe: () => stream([]) }
-    }
-  )
-  try {
-    await hooks.context(ctxFor('ses_kid2'))
-    await hooks.context(ctxFor('ses_par2'))
-    await new Promise((r) => setTimeout(r, 30))
-    assert.deepEqual(daemon.reports, [], 'neither the child nor the parent')
-  } finally {
-    daemon.close()
-    resetModuleState()
-    rmSync(root, { recursive: true, force: true })
-  }
-})
-
 test('opencode: a location-less creation keeps the root the host confirmed', async () => {
   const daemon = await recordingDaemon(5)
   let release
@@ -2099,35 +2043,6 @@ test('opencode: a deleted session that is created again gets a fresh host lookup
     await new Promise((r) => setTimeout(r, 30))
     await hooks.context(ctxFor('ses_rl'))
     assert.equal(asked, 2, 'the re-created session is asked about again')
-  } finally {
-    daemon.close()
-    resetModuleState()
-    rmSync(root, { recursive: true, force: true })
-  }
-})
-
-test('opencode: a host lookup that answers under data places the session', async () => {
-  const daemon = await recordingDaemon(5)
-  const { root, hooks } = await setupOpenCode(
-    daemon,
-    'ns-opencode-data-answer-',
-    {
-      session: {
-        get: async ({ sessionID }) =>
-          sessionID === 'ses_kid'
-            ? { data: { id: sessionID, parentID: 'ses_top' } }
-            : { data: { id: sessionID } }
-      },
-      event: { subscribe: () => stream([]) }
-    }
-  )
-  try {
-    await hooks.context(ctxFor('ses_kid'))
-    await hooks.context(ctxFor('ses_top'))
-    assert.deepEqual(
-      daemon.reports.map((r) => [r.kind, r.session_id]),
-      [['start', 'ses_top']]
-    )
   } finally {
     daemon.close()
     resetModuleState()
