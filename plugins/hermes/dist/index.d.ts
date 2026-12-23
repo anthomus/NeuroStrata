@@ -233,8 +233,12 @@ export declare function addSessionWorktree(toolName: string, args: Record<string
  * true when it did.
  */
 export declare function stampHarnessSessionId(toolName: string, args: Record<string, unknown>, hostSessionId: string | undefined, hostAgentId?: string): boolean;
-/** Records that `child` is a subagent session of `parent`. */
-export declare function recordSessionParent(child: string, parent: string): void;
+/**
+ * Records that `child` is a subagent session of `parent`. Refuses (returns
+ * false) a link that would close a cycle, so the map never holds one and a
+ * session in a cycle stays unplaced rather than taking a member as its top.
+ */
+export declare function recordSessionParent(child: string, parent: string): boolean;
 /** Reads the map an earlier load of the plugin kept for `folder`. */
 export declare function loadSessionParents(folder: string): void;
 /**

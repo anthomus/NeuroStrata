@@ -2186,12 +2186,23 @@ export function stampHarnessSessionId(
  */
 const sessionParents: Map<string, string> = new Map()
 
-/** Records that `child` is a subagent session of `parent`. */
-export function recordSessionParent(child: string, parent: string): void {
-  if (!child || !parent || child === parent) return
+/**
+ * Records that `child` is a subagent session of `parent`. Refuses (returns
+ * false) a link that would close a cycle, so the map never holds one and a
+ * session in a cycle stays unplaced rather than taking a member as its top.
+ */
+export function recordSessionParent(child: string, parent: string): boolean {
+  if (!child || !parent || child === parent) return false
+  for (
+    let up: string | undefined = parent, steps = 0;
+    up !== undefined && steps <= sessionParents.size;
+    up = sessionParents.get(up), steps++
+  )
+    if (up === child) return false
   sessionParents.set(child, parent)
   resolvedSessionRoots.delete(child)
   unresolvedSessionLookups.delete(child)
+  return true
 }
 
 /**
@@ -2296,9 +2307,12 @@ function hostSessionAnswer(
  */
 const sessionLookupGenerations = new Map<string, number>()
 let sessionLookupGenerationNext = 0
+// The newest generation evicted from the bounded map: every id the map no
+// longer holds reads as this, so an evicted id never reads as an earlier life.
+let sessionLookupGenerationFloor = 0
 
 function sessionLookupGeneration(sessionId: string): number {
-  return sessionLookupGenerations.get(sessionId) ?? 0
+  return sessionLookupGenerations.get(sessionId) ?? sessionLookupGenerationFloor
 }
 
 function bumpSessionLookupGeneration(sessionId: string): void {
@@ -2307,6 +2321,10 @@ function bumpSessionLookupGeneration(sessionId: string): void {
   while (sessionLookupGenerations.size > SESSION_PARENT_CACHE_MAX) {
     const oldest = sessionLookupGenerations.keys().next().value
     if (oldest === undefined) break
+    sessionLookupGenerationFloor = Math.max(
+      sessionLookupGenerationFloor,
+      sessionLookupGenerations.get(oldest) ?? 0
+    )
     sessionLookupGenerations.delete(oldest)
   }
 }
@@ -2380,7 +2398,11 @@ export async function resolveSessionParent(
     boundSessionParentCache(resolvedSessionRoots)
     return
   }
-  recordSessionParent(sessionId, parent)
+  if (!recordSessionParent(sessionId, parent)) {
+    unresolvedSessionLookups.add(sessionId)
+    boundSessionParentCache(unresolvedSessionLookups)
+    return
+  }
   keepSessionParent(root, sessionId, parent)
   const seen = new Set<string>([sessionId, parent])
   let current = parent
@@ -2408,7 +2430,7 @@ export async function resolveSessionParent(
     }
     if (seen.has(ancestor)) return
     seen.add(ancestor)
-    recordSessionParent(current, ancestor)
+    if (!recordSessionParent(current, ancestor)) return
     keepSessionParent(root, current, ancestor)
     current = ancestor
   }
@@ -2822,6 +2844,21 @@ const START_LOOKUP_RETRIES = 3
  *  wait. */
 const parentLookupsInFlight = new Map<string, Promise<void>>()
 const parentLookupsOverdue = new Set<string>()
+/** Each lookup in flight has one deadline, the per-call limit from its start:
+ *  every identity hook that joins it waits at most until then, and once it
+ *  passes the lookup counts as failed until a later tool call asks again. */
+const parentLookupDeadlines = new Map<string, number>()
+
+function forgetParentLookup(sessionId: string): void {
+  parentLookupsInFlight.delete(sessionId)
+  parentLookupsOverdue.delete(sessionId)
+  parentLookupDeadlines.delete(sessionId)
+}
+
+function parentLookupPastDeadline(sessionId: string): boolean {
+  const deadline = parentLookupDeadlines.get(sessionId)
+  return deadline !== undefined && Date.now() >= deadline
+}
 
 /** The host's parent lookup for a session: the one still out, else a new one. */
 function sessionParentLookup(
@@ -2833,12 +2870,11 @@ function sessionParentLookup(
   const started = resolveSessionParent(sessionId, folder)
     .catch(() => undefined)
     .finally(() => {
-      if (parentLookupsInFlight.get(sessionId) === started) {
-        parentLookupsInFlight.delete(sessionId)
-        parentLookupsOverdue.delete(sessionId)
-      }
+      if (parentLookupsInFlight.get(sessionId) === started)
+        forgetParentLookup(sessionId)
     })
   parentLookupsInFlight.set(sessionId, started)
+  parentLookupDeadlines.set(sessionId, Date.now() + config.requestTimeoutMs)
   return started
 }
 
@@ -2854,7 +2890,7 @@ async function resolveSessionParentBounded(
   if (!sessionId) return
   if (
     parentLookupsInFlight.has(sessionId) &&
-    parentLookupsOverdue.has(sessionId)
+    (parentLookupsOverdue.has(sessionId) || parentLookupPastDeadline(sessionId))
   )
     return
   const lookup = sessionParentLookup(sessionId, folder)
@@ -2878,26 +2914,51 @@ async function resolveSessionParentBounded(
  * For hooks that send the session's identity (task calls, the edit guard,
  * file recall): places the session's whole chain, up to a session the host
  * confirmed as a root, joining lookups still out, also a known parent's own.
- * Waits at most the plugin's per-call limit (`requestTimeoutMs`). Returns
- * false when the host has not answered by then, or its lookup failed (an
- * error, an answer that does not name the session, a malformed parent): the
- * caller then sends no identity at all, never the session under its own id,
- * since an OpenCode subagent's own id never holds its parent's claim. A late
- * or failed lookup is let go, so the next identity call asks the host again.
+ * Returns false when the host has not answered by the lookup's deadline (the
+ * per-call limit, `requestTimeoutMs`, from when the lookup started), its
+ * lookup failed (an error, an answer that does not name the session, a
+ * malformed or cyclic parent), or the session, or its top, was deleted while
+ * the call waited: the caller then sends no identity at all, never the
+ * session under its own id, since an OpenCode subagent's own id never holds
+ * its parent's claim. A failed or timed-out lookup is asked again only by
+ * `fresh` callers, the first identity step of a tool call, so a host that
+ * never answers costs one limit per tool call, not one per step.
  */
 async function resolveCallerSessionParent(
   sessionId: string | undefined,
-  folder: string
+  folder: string,
+  fresh: boolean
 ): Promise<boolean> {
   if (!sessionId) return true
-  const deadline = Date.now() + config.requestTimeoutMs
+  const callDeadline = Date.now() + config.requestTimeoutMs
+  // Each session's life when the call first saw it: a deletion while the
+  // call waits leaves it unplaced, never placed as the id's next life.
+  const lives = new Map<string, number>()
+  const seeLife = (id: string) => {
+    if (!lives.has(id)) lives.set(id, sessionLookupGeneration(id))
+  }
+  const sameLives = () =>
+    [...lives].every(([id, life]) => sessionLookupGeneration(id) === life)
+  seeLife(sessionId)
   for (let depth = 0; depth <= SESSION_PARENT_MAX_DEPTH; depth++) {
     const top = rootSessionOf(sessionId)
-    // A lookup that failed before is asked again rather than trusted.
-    if (unresolvedSessionLookups.has(top) && hostSessionGet() !== null)
-      unresolvedSessionLookups.delete(top)
+    seeLife(top)
+    if (hostSessionGet() !== null) {
+      if (unresolvedSessionLookups.has(top)) {
+        if (!fresh) return false
+        unresolvedSessionLookups.delete(top)
+      }
+      if (parentLookupPastDeadline(top)) {
+        if (!fresh) return false
+        forgetParentLookup(top)
+      }
+    }
     if (!sessionParentLookupNeeded(top, folder)) return true
     const lookup = sessionParentLookup(top, folder)
+    const deadline = Math.min(
+      callDeadline,
+      parentLookupDeadlines.get(top) ?? callDeadline
+    )
     let timer: ReturnType<typeof setTimeout> | undefined
     const answered = await Promise.race([
       lookup.then(() => true),
@@ -2909,11 +2970,11 @@ async function resolveCallerSessionParent(
       })
     ])
     if (timer) clearTimeout(timer)
+    if (!sameLives()) return false
     if (!answered) {
-      if (parentLookupsInFlight.get(top) === lookup) {
-        parentLookupsInFlight.delete(top)
-        parentLookupsOverdue.delete(top)
-      }
+      // Context hooks no longer wait on it either.
+      if (parentLookupsInFlight.get(top) === lookup)
+        parentLookupsOverdue.add(top)
       return false
     }
     if (unresolvedSessionLookups.has(top)) return false
@@ -2927,7 +2988,8 @@ function unplacedSessionMessage(sessionId: string): string {
     return (
       `NeuroStrata: OpenCode's lookup of session ${sessionId} failed, so ` +
       `whether it is a subagent is unknown and this call was not sent under ` +
-      `a guessed session. Try it again.`
+      `a guessed session. Try it again; while OpenCode cannot place the ` +
+      `session, its NeuroStrata calls stay refused.`
     )
   return (
     `NeuroStrata: OpenCode did not say within ${config.requestTimeoutMs} ms ` +
@@ -10947,7 +11009,9 @@ export function resetClientForTesting(): void {
   startLookupRetries.clear()
   parentLookupsInFlight.clear()
   parentLookupsOverdue.clear()
+  parentLookupDeadlines.clear()
   sessionLookupGenerations.clear()
+  sessionLookupGenerationFloor = 0
   pluginCtx = null
   resetState()
 }
@@ -11950,10 +12014,12 @@ const executeAfterHandler = async (
     event?.sessionID ?? event?.session_id ?? meta?.sessionID ?? meta?.session_id
   )
   // A session the host has not placed in time recalls with no session (a
-  // stateless call), never as a guessed top-level session.
+  // stateless call), never as a guessed top-level session. The call's before
+  // step already asked the host, so this step only joins or reads.
   const placed = await resolveCallerSessionParent(
     sessionId,
-    effectiveProjectRoot(config)
+    effectiveProjectRoot(config),
+    false
   )
   const recallSessionId = placed ? sessionId : undefined
   const epoch = currentSessionEpoch(sessionId)
@@ -12205,13 +12271,26 @@ const executeBeforeHandler = async (input: any): Promise<any> => {
   addSessionWorktree(toolName, args, effectiveProjectRoot(config))
   const hostSessionId =
     asString(input?.sessionID) ?? asString(input?.session_id)
+  // One placement per session for the whole call: stamping, file recall and
+  // the guard share it, so the call waits on the host at most once.
+  const placements = new Map<string, Promise<boolean>>()
+  const placeCaller = (id: string | undefined): Promise<boolean> => {
+    if (!id) return Promise.resolve(true)
+    let placed = placements.get(id)
+    if (!placed) {
+      placed = resolveCallerSessionParent(
+        id,
+        effectiveProjectRoot(config),
+        true
+      )
+      placements.set(id, placed)
+    }
+    return placed
+  }
   if (
     SESSION_STAMPED_TOOLS.includes(toolName) &&
     hostSessionId &&
-    !(await resolveCallerSessionParent(
-      hostSessionId,
-      effectiveProjectRoot(config)
-    ))
+    !(await placeCaller(hostSessionId))
   )
     throw new Error(unplacedSessionMessage(hostSessionId))
   for (const target of new Set([args, altArgs]))
@@ -12308,10 +12387,7 @@ const executeBeforeHandler = async (input: any): Promise<any> => {
     )
     const hookSessionId = hostSessionId ?? activeSessionId ?? undefined
     // Unplaced in time: a stateless recall, never a guessed top session.
-    const sessionId = (await resolveCallerSessionParent(
-      hookSessionId,
-      effectiveProjectRoot(config)
-    ))
+    const sessionId = (await placeCaller(hookSessionId))
       ? hookSessionId
       : undefined
     const agentId = sessionId ? callerSession(sessionId).agentId : undefined
@@ -12392,10 +12468,7 @@ const executeBeforeHandler = async (input: any): Promise<any> => {
     // A subagent's child session is checked, and counts its edits, as its
     // top session's: the task it works on is the parent's claim.
     const hookGuardSessionId = hostSessionId ?? activeSessionId ?? undefined
-    const guardPlaced = await resolveCallerSessionParent(
-      hookGuardSessionId,
-      projectRoot
-    )
+    const guardPlaced = await placeCaller(hookGuardSessionId)
     // A session the host has not placed in time is never checked as a
     // guessed top-level session: the strict guard refuses the call.
     if (!guardPlaced && hookGuardSessionId && config.strictMode) {
@@ -12663,7 +12736,8 @@ export async function handleHookEvent(
     eventSessionId &&
     !(await resolveCallerSessionParent(
       eventSessionId,
-      effectiveProjectRoot(config)
+      effectiveProjectRoot(config),
+      hookEventName === 'PreToolUse'
     ))
   ) {
     const reason = unplacedSessionMessage(eventSessionId)
@@ -13353,8 +13427,7 @@ export function openCodeSessionReport(
       unresolvedSessionLookups.delete(session)
       // A lookup still pending or overdue must not stand in for the fresh
       // one a re-created session needs, and its late answer writes nothing.
-      parentLookupsInFlight.delete(session)
-      parentLookupsOverdue.delete(session)
+      forgetParentLookup(session)
       bumpSessionLookupGeneration(session)
       if (!elsewhere && sessionParents.delete(session))
         keepSessionParent(folder, session, null)

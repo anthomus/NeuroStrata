@@ -2670,12 +2670,19 @@ async function allowingDaemon() {
 }
 
 /** The plugin set up in strict mode with a short per-call limit, its
- *  execute.before handler and its session hooks. */
-async function setupIdentityPlugin(daemon, prefix, session, event) {
+ *  execute.before and execute.after handlers and its session hooks; `state`
+ *  seeds the folder's active_session.json. */
+async function setupIdentityPlugin(daemon, prefix, session, event, state) {
   const root = canonicalTempDir(prefix)
   mkdirSync(join(root, '.git'))
   mkdirSync(join(root, '.NeuroStrata'))
+  if (state)
+    writeFileSync(
+      join(root, '.NeuroStrata', 'active_session.json'),
+      JSON.stringify(state)
+    )
   let before
+  let after
   const hooks = {}
   await plugin.setup({
     directory: root,
@@ -2690,11 +2697,17 @@ async function setupIdentityPlugin(daemon, prefix, session, event) {
     tool: {
       hook: async (name, cb) => {
         if (name === 'execute.before') before = cb
+        if (name === 'execute.after') after = cb
       }
     },
     event: event ?? { subscribe: () => stream([]) }
   })
-  return { root, hooks, before: (input) => before(input) }
+  return {
+    root,
+    hooks,
+    before: (input) => before(input),
+    after: (input) => after(input)
+  }
 }
 
 test('a task call or guard whose host never places the session is refused, not sent as a root', async () => {
@@ -2891,6 +2904,199 @@ test('a late host answer about a deleted session does not place its new life', a
     await new Promise((r) => setTimeout(r, 20))
     const later = await call()
     assert.equal(later.session_id, 'ses_lf', 'the old answer wrote nothing')
+    assert.equal(later.agent_id, undefined)
+  } finally {
+    daemon.close()
+    resetModuleState()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test("a deleted session's pending task call does not take its new life's parent", async () => {
+  const daemon = await allowingDaemon()
+  let releaseOld
+  let streamGo
+  const go = new Promise((r) => (streamGo = r))
+  let streamDone
+  const streamed = new Promise((r) => (streamDone = r))
+  const { root, before } = await setupIdentityPlugin(
+    daemon,
+    'ns-opencode-pending-recreated-',
+    {
+      get: ({ sessionID }) => {
+        if (sessionID === 'ses_pc')
+          return new Promise((r) => (releaseOld = () => r({ id: sessionID })))
+        return Promise.resolve({ id: sessionID })
+      }
+    },
+    {
+      subscribe: () => ({
+        async *[Symbol.asyncIterator]() {
+          await go
+          yield { type: 'session.deleted', data: { sessionID: 'ses_pc' } }
+          yield {
+            type: 'session.created',
+            data: { sessionID: 'ses_pc', parentID: 'ses_newp' }
+          }
+          streamDone()
+          await new Promise(() => {})
+        }
+      })
+    }
+  )
+  try {
+    const args = { id: 'task-p', namespace: 'IdentityNs', status: 'blocked' }
+    const pending = before({
+      tool: 'neurostrata_task_update',
+      args,
+      sessionID: 'ses_pc'
+    })
+    await new Promise((r) => setTimeout(r, 20))
+    streamGo()
+    await streamed
+    releaseOld()
+    await assert.rejects(pending, /was not sent under a guessed session/)
+    assert.equal(args.session_id, undefined, 'no identity of the new life')
+    assert.equal(args.agent_id, undefined)
+  } finally {
+    daemon.close()
+    resetModuleState()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('a cycle in the kept or host-given parents places no session', async () => {
+  const daemon = await allowingDaemon()
+  const { root, before } = await setupIdentityPlugin(
+    daemon,
+    'ns-opencode-cycle-',
+    {
+      get: async ({ sessionID }) => {
+        if (sessionID === 'ses_cb') return { id: sessionID, parentID: 'ses_ca' }
+        if (sessionID === 'ses_hx') return { id: sessionID, parentID: 'ses_hy' }
+        if (sessionID === 'ses_hy') return { id: sessionID, parentID: 'ses_hx' }
+        return { id: sessionID }
+      }
+    },
+    undefined,
+    { session_parents: { ses_ca: 'ses_cb', ses_cb: 'ses_ca' } }
+  )
+  try {
+    for (const sessionID of ['ses_ca', 'ses_hx']) {
+      const args = { id: 'task-c', namespace: 'IdentityNs', status: 'blocked' }
+      await assert.rejects(
+        before({ tool: 'neurostrata_task_update', args, sessionID }),
+        /was not sent under a guessed session/
+      )
+      assert.equal(args.session_id, undefined, `${sessionID}: nothing stamped`)
+    }
+  } finally {
+    daemon.close()
+    resetModuleState()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('a host that never answers costs one wait per tool call, not one per step', async () => {
+  const daemon = await allowingDaemon()
+  let asked = 0
+  const { root, hooks, before, after } = await setupIdentityPlugin(
+    daemon,
+    'ns-opencode-one-wait-',
+    {
+      get: () => {
+        asked++
+        return new Promise(() => {})
+      }
+    }
+  )
+  try {
+    const filePath = join(root, 'a.txt')
+    writeFileSync(filePath, 'old\n')
+    const call = {
+      tool: 'edit',
+      args: { filePath, oldString: 'old', newString: 'new' },
+      sessionID: 'ses_slow',
+      callID: 'call-1'
+    }
+    let t0 = Date.now()
+    await assert.rejects(before(call), /did not say within 300 ms/)
+    const beforeMs = Date.now() - t0
+    assert.ok(beforeMs < 500, `the edit waits one limit, took ${beforeMs} ms`)
+    assert.equal(asked, 1, 'recall and guard share one host lookup')
+    t0 = Date.now()
+    await after({ ...call, output: 'ok', result: { output: 'ok' } })
+    const afterMs = Date.now() - t0
+    assert.ok(afterMs < 200, `the same call's after waits again: ${afterMs} ms`)
+    t0 = Date.now()
+    await hooks.context(ctxFor('ses_slow'))
+    const contextMs = Date.now() - t0
+    assert.ok(contextMs < 1000, `a context waits again: ${contextMs} ms`)
+    assert.equal(asked, 1, 'no step of the same call asks the host again')
+    await assert.rejects(
+      before({ ...call, callID: 'call-2' }),
+      /did not say within 300 ms/
+    )
+    assert.equal(asked, 2, 'the next tool call asks the host again')
+  } finally {
+    daemon.close()
+    resetModuleState()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('a late answer from before a deletion stays void after many other deletions', async () => {
+  const daemon = await allowingDaemon()
+  let releaseOld
+  let asked = 0
+  let streamGo
+  const go = new Promise((r) => (streamGo = r))
+  let streamDone
+  const streamed = new Promise((r) => (streamDone = r))
+  const { root, before } = await setupIdentityPlugin(
+    daemon,
+    'ns-opencode-evicted-life-',
+    {
+      get: ({ sessionID }) => {
+        asked++
+        if (asked === 1)
+          return new Promise(
+            (r) =>
+              (releaseOld = () => r({ id: sessionID, parentID: 'ses_stale' }))
+          )
+        return Promise.resolve({ id: sessionID })
+      }
+    },
+    {
+      subscribe: () => ({
+        async *[Symbol.asyncIterator]() {
+          await go
+          yield { type: 'session.deleted', data: { sessionID: 'ses_ev' } }
+          yield { type: 'session.created', data: { sessionID: 'ses_ev' } }
+          for (let i = 0; i < 600; i++)
+            yield { type: 'session.deleted', data: { sessionID: `ses_o${i}` } }
+          streamDone()
+          await new Promise(() => {})
+        }
+      })
+    }
+  )
+  try {
+    const call = () => {
+      const args = { id: 'task-e', namespace: 'IdentityNs', status: 'blocked' }
+      return before({
+        tool: 'neurostrata_task_update',
+        args,
+        sessionID: 'ses_ev'
+      }).then(() => args)
+    }
+    await assert.rejects(call(), /did not say within/)
+    streamGo()
+    await streamed
+    releaseOld()
+    await new Promise((r) => setTimeout(r, 20))
+    const later = await call()
+    assert.equal(later.session_id, 'ses_ev', 'the old answer wrote nothing')
     assert.equal(later.agent_id, undefined)
   } finally {
     daemon.close()
