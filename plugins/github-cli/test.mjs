@@ -997,11 +997,11 @@ test('hook runner replies in the shape of the failing event (#400)', async () =>
     const reply = JSON.parse(pre.stdout)
     assert.equal(reply.hookSpecificOutput.hookEventName, 'PreToolUse')
     assert.equal(reply.hookSpecificOutput.permissionDecision, 'deny')
-    // A subagent launch is never refused, even when the hook fails; another
-    // MCP server's tool of the same name is no launch.
+    // A failed hook denies a subagent launch too: it would start without
+    // its Golden Rules.
     for (const [tool_name, want] of [
-      ['task', 'allow'],
-      ['Task', 'allow'],
+      ['task', 'deny'],
+      ['Task', 'deny'],
       ['mcp__harness__Task', 'deny'],
       ['mcp__jira__create_task', 'deny']
     ]) {
@@ -1032,7 +1032,6 @@ test('hook runner replies in the shape of the failing event (#400)', async () =>
     for (const name of [
       'sessionStart',
       'postToolUse',
-      'subagentStart',
       'sessionEnd',
       'preCompact'
     ]) {
@@ -1040,10 +1039,18 @@ test('hook runner replies in the shape of the failing event (#400)', async () =>
       assert.equal(quiet.status, 0, name)
       assert.deepEqual(JSON.parse(quiet.stdout), {}, name)
     }
+    // A subagent's start cannot be stopped: its top-level context says why
+    // the task context is missing.
+    const start = JSON.parse(copilot('subagentStart').stdout)
+    assert.deepEqual(Object.keys(start), ['additionalContext'])
+    assert.match(
+      start.additionalContext,
+      /^NeuroStrata: task context unavailable for subagent \(the hook runner failed: /
+    )
     const copilotPre = JSON.parse(copilot('preToolUse').stdout)
     assert.equal(copilotPre.permissionDecision, 'deny')
     assert.equal(copilotPre.hookSpecificOutput, undefined)
-    // Copilot's own launch tool is allowed in Copilot's top-level shape.
+    // Copilot's own launch tool is denied too, in Copilot's top-level shape.
     const launch = spawnSync(process.execPath, [runner], {
       input: JSON.stringify({
         cwd: base,
@@ -1056,7 +1063,7 @@ test('hook runner replies in the shape of the failing event (#400)', async () =>
       timeout: 30000
     })
     const copilotLaunch = JSON.parse(launch.stdout)
-    assert.equal(copilotLaunch.permissionDecision, 'allow')
+    assert.equal(copilotLaunch.permissionDecision, 'deny')
     assert.equal(copilotLaunch.hookSpecificOutput, undefined)
   } finally {
     rmSync(base, { recursive: true, force: true })

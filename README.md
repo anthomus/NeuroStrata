@@ -71,7 +71,7 @@ Prompts get rationalized away; binary locks do not. NeuroStrata's **Central Exec
 When an orchestrator delegates to a subagent (`worker`, `checker`, `craftsman`, `Task`), context normally evaporates. NeuroStrata makes context propagation automatic:
 
 - **Auto-Retrieved Subagent Injection (`subagent_prompt_injection`):** Creating or claiming a task automatically runs a hybrid vector + 1-hop graph search and returns a ready-to-paste `subagent_prompt_injection` block containing the active Goal, governing `[rule]` constraints, and AST neighbors.
-- **Zero-Dependency Harness Interception:** Embedded plugins for **OpenCode**, **Claude Code**, **Hermes Agent**, **OpenAI Codex CLI**, **GitHub Copilot CLI**, and **OpenClaw** automatically give a spawned subagent its session's task block: in front of its prompt, or on Codex and Copilot CLI when it starts (Copilot's general-purpose agent gets none). Without a task the subagent's header says so.
+- **Zero-Dependency Harness Interception:** Embedded plugins for **OpenCode**, **Claude Code**, **Hermes Agent**, **OpenAI Codex CLI**, **GitHub Copilot CLI**, and **OpenClaw** automatically give a spawned subagent its session's task block: in front of its prompt, or on Claude Code, Codex and Copilot CLI when it starts (Copilot's general-purpose agent may not fire that hook). Without a task the subagent gets the Golden Rules alone.
 - **Brokerless Team Sync (`SynapticMesh`):** Share approved rules and procedures across machines and teammates over standard `git push` and `git pull --ff-only` while keeping private memories sovereign on your disk.
 
 ![Zero-Touch Setup, Subagent Injection & SynapticMesh](docs/assets/infographics/05-zero-touch-subagent-mesh.svg)

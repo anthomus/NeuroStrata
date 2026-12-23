@@ -1182,11 +1182,17 @@ export declare function enrichAndInjectSubagentPrompt(target: Record<string, unk
  *  determined (its holder record is damaged, or the host could not say whose
  *  subagent this is), so the launch has the rules and no task. */
 export type SubagentPromptInjectionResult = {
-    ok: boolean;
-    reason?: string;
+    ok: true;
+    reason?: undefined;
     taskId: string | null;
-    injection: string | null;
+    injection: string;
     failed: boolean;
+} | {
+    ok: false;
+    reason: string;
+    taskId: null;
+    injection: null;
+    failed: false;
 };
 /**
  * The task a subagent launch belongs to, and its prompt block. With a session
@@ -1204,17 +1210,20 @@ export declare function resolveSubagentPromptInjection(namespace: string, knownT
  * Give every prompt target the launch's task, its block and the memories of
  * the files it names, or refuse the launch. Used by every subagent launch
  * path (core hooks and the harness shims). A launch is refused when it has no
- * prompt, when the daemon cannot answer (down, busy past the limit, a
- * malformed reply or no Golden Rules), and when a prompt carries the marker
- * but not the current block.
+ * prompt (a blank one included; `startHook` lets a start hook pass the empty
+ * prompt it builds the context in), when the daemon cannot answer (down,
+ * busy past the limit, a malformed reply or no Golden Rules), and when a
+ * prompt carries the marker but not the current block.
  */
 export declare function guardSubagentPromptInjection(targets: Record<string, unknown>[], namespace: string, taskId?: string | null, sessionId?: string | null, agentId?: string, options?: {
     deadline?: number;
     unknownParent?: boolean;
-}): Promise<{
+    startHook?: boolean;
+}): Promise<GuardVerdict>;
+type GuardVerdict = {
     ok: boolean;
     reason?: string;
-}>;
+};
 export declare let activeSessionId: string | null;
 export declare let activeTaskId: string | null;
 export declare let mutationsSinceNote: number;

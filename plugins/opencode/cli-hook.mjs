@@ -4,7 +4,7 @@ import { readFileSync, realpathSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 // The bundle loads inside a guard: a missing or broken bundle still gets
-// a reply in the event's shape, and a subagent launch is still allowed.
+// a reply in the event's shape (a deny on PreToolUse).
 let mod = {}
 let bundleError = null
 try {
@@ -21,18 +21,6 @@ const {
   resolveHookProjectDir,
   usableNamespace
 } = mod
-// A launch's bare names, for a runner whose bundle did not load (core's
-// SUBAGENT_TOOLS; a test keeps the two equal).
-const BARE_LAUNCH_TOOLS = [
-  'subagent',
-  'Agent',
-  'Task',
-  'task',
-  'dispatch_agent',
-  'spawn_agent',
-  'agent',
-  'delegate_task'
-]
 
 const HARNESS = 'opencode'
 const RUNNER_DIR = dirname(fileURLToPath(import.meta.url))
@@ -50,8 +38,6 @@ const NO_DECISION_EVENTS = {
 const hasWorkingSet = typeof mod.WORKING_SET_FRAME_OPEN === 'string'
 // The event name for a failure reply, in the harness's own spelling.
 let failedEventName
-// The tool of the failed event: a subagent launch is never refused.
-let failedToolName
 // The event being handled, so the catch can reply in the right hook shape.
 let currentEvent = null
 
@@ -291,9 +277,6 @@ async function main() {
     event.eventName,
     process.env.NEUROSTRATA_HOOK_EVENT
   ].find((name) => typeof name === 'string' && name)
-  failedToolName = [event.tool_name, event.toolName].find(
-    (name) => typeof name === 'string' && name
-  )
   if (bundleError) throw bundleError
   const noDecisionEvent = failedEventName
     ? NO_DECISION_EVENTS[failedEventName.toLowerCase()]
@@ -405,30 +388,26 @@ main().catch(async (err) => {
   // Only PreToolUse takes a permission decision. Every other event (the
   // session events, PostToolUse, each Copilot event but preToolUse) answers
   // `{}`, so the session and the tool result go on.
-  if (failed !== 'pretooluse') {
-    await writeStdout('{}')
-    return
-  }
-  // A subagent launch is never refused: it goes ahead without the task
-  // context the failed hook could not add.
-  if (
-    typeof failedToolName === 'string' &&
-    (typeof mod.launchToolName === 'function'
-      ? mod.launchToolName(failedToolName) !== null
-      : BARE_LAUNCH_TOOLS.includes(failedToolName.replace(/^functions\./, '')))
-  ) {
+  // A subagent's start cannot be stopped: its context says why the task
+  // context is missing (Copilot reads a top-level additionalContext).
+  if (failed === 'subagentstart') {
+    const context = `NeuroStrata: task context unavailable for subagent (the hook runner failed: ${reason}). Refresh task context before relying on this subagent.`
     await writeStdout(
       JSON.stringify(
         process.env.NEUROSTRATA_HOOK_EVENT
-          ? { permissionDecision: 'allow' }
+          ? { additionalContext: context }
           : {
               hookSpecificOutput: {
-                hookEventName: 'PreToolUse',
-                permissionDecision: 'allow'
+                hookEventName: 'SubagentStart',
+                additionalContext: context
               }
             }
       )
     )
+    return
+  }
+  if (failed !== 'pretooluse') {
+    await writeStdout('{}')
     return
   }
   // Copilot CLI (its hooks file sets NEUROSTRATA_HOOK_EVENT) reads a

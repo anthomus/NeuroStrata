@@ -1116,6 +1116,25 @@ mod session_start_section_tests {
     }
 
     #[test]
+    fn subagent_golden_rules_prompt_sends_every_rule_whole_and_no_snapshot_call() {
+        let rules: Vec<SearchResult> = (0..80)
+            .map(|i| rule(&format!("r{i:02}"), &"word ".repeat(300)))
+            .collect();
+        let prompt = subagent_golden_rules_prompt(&rules);
+        assert!(prompt.len() > SESSION_START_SECTION_MAX_BYTES);
+        for r in &rules {
+            assert!(
+                prompt.contains(&format!("`{}`: ", r.id)),
+                "{} missing",
+                r.id
+            );
+        }
+        assert!(!prompt.contains("neurostrata_get_snapshot"));
+        assert!(!prompt.contains("more Golden Rules"));
+        assert!(subagent_golden_rules_prompt(&[]).ends_with("(no Golden Rules configured)"));
+    }
+
+    #[test]
     fn format_golden_rules_section_reports_rules_left_out() {
         let rules = [rule("a", &"x".repeat(3850)), rule("b", &"y".repeat(2000))];
         let section = format_golden_rules_section(&rules);
@@ -4401,6 +4420,17 @@ fn render_subagent_prompt(
         bridges_prompt,
         taxonomy_prompt
     )
+}
+
+/// The Golden Rules a subagent with no task of its own starts with, each rule
+/// whole as in a task's block: the subagent has no other copy, and its prompt
+/// never sends it to `neurostrata_get_snapshot`.
+fn subagent_golden_rules_prompt(golden_rules: &[SearchResult]) -> String {
+    let header = "### Golden Rules (Global & Pinned — ALWAYS ENFORCED):";
+    if golden_rules.is_empty() {
+        return format!("{header}\n  - (no Golden Rules configured)");
+    }
+    format!("{header}\n{}", golden_prompt_lines(golden_rules).join("\n"))
 }
 
 /// The Golden Rule prompt lines, each rule whole: the block is pasted into a
@@ -11923,13 +11953,7 @@ async fn task_list_with_warnings(
         "tasks": summaries,
     });
     if include_prompt_injection {
-        let section = format_golden_rules_section(&golden_rules);
-        let golden_rules_prompt = if section.is_empty() {
-            "### Golden Rules (Global & Pinned — ALWAYS ENFORCED):\n  - (no Golden Rules configured)".to_string()
-        } else {
-            section
-        };
-        out["golden_rules_prompt"] = json!(golden_rules_prompt);
+        out["golden_rules_prompt"] = json!(subagent_golden_rules_prompt(&golden_rules));
     }
     out.to_string()
 }
