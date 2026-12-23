@@ -329,10 +329,17 @@ async function main() {
     PreCompact: typeof mod.writeSessionHandoff === 'function' || hasWorkingSet,
     PostToolUse:
       typeof mod.handlePostToolUseEvent === 'function' || hasWorkingSet,
-    SubagentStart:
-      typeof plugin?.handleHookEvent === 'function' ||
-      typeof plugin?.handleClaudeHookEvent === 'function'
+    SubagentStart: [
+      mod.handleHookEvent,
+      plugin?.handleHookEvent,
+      mod.handleClaudeHookEvent,
+      plugin?.handleClaudeHookEvent
+    ].some((handler) => typeof handler === 'function')
   }[noDecisionEvent]
+  // A subagent's start without a handler is a failed hook: its context says
+  // the task context is missing.
+  if (noDecisionEvent === 'SubagentStart' && !handled)
+    throw new Error('the plugin bundle has no subagent start handler')
   if (noDecisionEvent && !handled) {
     await writeStdout('{}')
     return

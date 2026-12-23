@@ -203,8 +203,12 @@ async function main() {
     SessionEnd: typeof mod.writeSessionHandoff === "function" || hasWorkingSet,
     PreCompact: typeof mod.writeSessionHandoff === "function" || hasWorkingSet,
     PostToolUse: typeof mod.handlePostToolUseEvent === "function" || hasWorkingSet,
-    SubagentStart: typeof plugin?.handleHookEvent === "function" || typeof plugin?.handleClaudeHookEvent === "function"
+    SubagentStart: [mod.handleHookEvent, plugin?.handleHookEvent, mod.handleClaudeHookEvent, plugin?.handleClaudeHookEvent]
+      .some((handler) => typeof handler === "function")
   }[noDecisionEvent];
+  // A subagent's start without a handler is a failed hook: its context says
+  // the task context is missing.
+  if (noDecisionEvent === "SubagentStart" && !handled) throw new Error("the plugin bundle has no subagent start handler");
   if (noDecisionEvent && !handled) {
     await writeStdout("{}");
     return;
@@ -7133,10 +7137,11 @@ export default on("DEFAULT_HOOK") ? { handleHookEvent } : {};
         }
         // A subagent's start cannot be stopped: a failed hook tells the
         // subagent its context is missing, in the event's shape.
-        let failures: [&[&str]; 3] = [
+        let failures: [&[&str]; 4] = [
             &["NO_BUNDLE"],
             &["BROKEN_BUNDLE"],
             &["THROW", "DEFAULT_HOOK"],
+            &["THROW"],
         ];
         for failure in failures {
             let unavailable = |context: &Value| {
