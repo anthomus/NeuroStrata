@@ -1286,7 +1286,14 @@ export declare function sessionPromptHandler(event: any, config: ResolvedConfig)
  */
 export declare function sessionCompactionHandler(event: any, config: ResolvedConfig): Promise<void>;
 export declare const pendingRecallBlocks: string[];
-export declare const pendingRecallByCall: Map<string, string>;
+/** Each caller's pending blocks, oldest first, by caller key or by call key
+ *  (a call id scoped to its caller). */
+export declare const pendingRecallByCall: Map<string, string[]>;
+declare function enqueuePendingRecall(block: string, outerInput?: Record<string, unknown>, innerArgs?: Record<string, unknown>): void;
+/** Test handle: queue a block as a before event would. */
+export declare const __pendingRecallTest: {
+    enqueue: typeof enqueuePendingRecall;
+};
 /** The files a tool call touches: its one path field, else every file its
  *  patch text names. */
 export declare function extractFilePaths(args: Record<string, unknown>, altArgs?: Record<string, unknown>, rawPatch?: unknown): string[];
