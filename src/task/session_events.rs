@@ -5596,6 +5596,48 @@ mod tests {
         );
     }
 
+    /// A holder that moves its blocked task back to `in_progress` for another
+    /// worktree claims it again: the folder it runs in gets the proof, a
+    /// compaction from there passes, and the principal record names the new
+    /// claim cycle.
+    #[tokio::test]
+    async fn a_blocked_task_moved_back_for_another_worktree_signs_its_own_folder() {
+        let f = fixture().await;
+        let wt = side_worktree(&f);
+        let id = claim_for_worktree(&f, "ses-a", &wt).await;
+        let emb: Arc<dyn Embedder> = Arc::new(StubEmbedder);
+        let update = |status: &str| json!({ "namespace": NS, "id": id, "status": status, "session_id": "ses-a", "worktree": wt, "cwd": f.root() });
+        let mut block = update("blocked");
+        block["note"] = json!("waits on a review");
+        let blocked = super::super::handle_task_update(block, emb.clone(), f.store.clone()).await;
+        assert!(!blocked.starts_with("ERROR"), "{blocked}");
+        // No proof is left over from the first claim.
+        let path = active_session_path(f.repo.path());
+        let mut file = session_file(f.repo.path());
+        if let Some(sessions) = file["sessions"].as_object_mut() {
+            sessions.remove("ses-a");
+        }
+        std::fs::write(&path, file.to_string()).unwrap();
+        let mut resume = update("in_progress");
+        resume["note"] = json!("the review is in");
+        let back = super::super::handle_task_update(resume, emb, f.store.clone()).await;
+        assert!(!back.starts_with("ERROR"), "{back}");
+        let file = session_file(f.repo.path());
+        let entry = &file["sessions"]["ses-a"];
+        assert!(
+            entry.get("task_id").is_none() && entry["attestation"].is_string(),
+            "{file}"
+        );
+        let task = task_of(&f.store, &id).await;
+        let c = claim::read_claim(&task).expect("claim");
+        let record = &task[super::super::CLAIM_PRINCIPAL_KEY];
+        assert_eq!(record["session"], json!("ses-a"), "{record}");
+        assert_eq!(record["claimed_at"], json!(c.claimed_at), "{record}");
+        let now = chrono::Utc::now().timestamp();
+        let reply = send(&f, "local-user", event("compact", "ses-a", &f.root()), now).await;
+        assert_eq!(reply["skipped"], Value::Null, "{reply}");
+    }
+
     /// The proof names no task, so the folder the claim came from shows
     /// none of the other worktree's work, also after a refresh there; the
     /// refresh signs the proof again while the claim is held and drops it
