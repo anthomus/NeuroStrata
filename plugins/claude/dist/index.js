@@ -10132,7 +10132,20 @@ export async function handleHookEvent(event) {
         // Mutating tools: resolve active task from daemon if unset, run guard_validate,
         // deny on reject or on guard-unavailable errors.
         if (isMutatingTool(toolNameRaw)) {
-            if (!activeTaskId) {
+            const callArgs = firstRecord(toolInput);
+            const session_id = asString(callArgs.session_id) ??
+                eventSessionId ??
+                activeSessionId ??
+                undefined;
+            // With a session the guard resolves the session's task itself. This
+            // listing runs without a session, so it can only name a task no session
+            // holds, and the guard takes that one only when its own resolver picks
+            // it: the listing adds a daemon call, never a different task. "unknown"
+            // is no session to the guard.
+            const guardResolvesTask = session_id !== undefined &&
+                session_id.trim() !== '' &&
+                session_id.trim() !== 'unknown';
+            if (!activeTaskId && !guardResolvesTask) {
                 try {
                     await resolveActiveTaskFromDaemon(config.namespace, null, false);
                 }
@@ -10140,7 +10153,6 @@ export async function handleHookEvent(event) {
                     // fail-soft
                 }
             }
-            const callArgs = firstRecord(toolInput);
             const payload = JSON.stringify(callArgs);
             // A raw-string tool input (Codex apply_patch) is discarded by
             // firstRecord; forward the text itself so the daemon can scan the
@@ -10156,10 +10168,6 @@ export async function handleHookEvent(event) {
                 asString(event.directory) ??
                 asString(event.worktree) ??
                 projectRoot;
-            const session_id = asString(callArgs.session_id) ??
-                eventSessionId ??
-                activeSessionId ??
-                undefined;
             const active_task_id = asString(callArgs.active_task_id) ?? activeTaskId;
             const targetFilePath = extractFilePaths(toolInput, undefined, toolInputRaw)[0];
             // A touched file resolves against the hook's cwd, as its recall did.
