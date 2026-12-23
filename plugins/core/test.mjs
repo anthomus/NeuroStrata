@@ -2776,6 +2776,19 @@ describe("a subagent launch gets only the launching session's own task", () => {
     assert.equal(none.failed, false)
   })
 
+  it('a PreToolUse launch from an OpenCode child whose parent lookup fails gets no task', async () => {
+    const { prompt } = await launch(listing([row('task-x', 'sub-1')]), {
+      event: { session_id: 'sub-1' },
+      session: {
+        get: async () => {
+          throw new Error('host is down')
+        }
+      }
+    })
+    assert.match(prompt, LOST)
+    assert.ok(!prompt.includes('task-x'), prompt)
+  })
+
   it('an OpenCode child whose parent the host cannot name in time is refused', async () => {
     // The host's silence spends the whole limit, so the Golden Rules cannot
     // be asked for in time.
@@ -2913,24 +2926,31 @@ describe("a subagent launch gets only the launching session's own task", () => {
     assert.ok(!target.prompt.includes('task-a'), target.prompt)
   })
 
-  it('a second run of the guard on one target adds no header, even when its context differs', async () => {
-    let target
+  it('a later run of the guard on one target checks it again and adds no header', async () => {
+    let target, second, later
     await launch(listing([row('task-mine', 'mine')]), {
       before: async () => {
         target = { prompt: 'do the work' }
         await guardSubagentPromptInjection([target], 'ns', null, 'mine')
-        await guardSubagentPromptInjection(
+        const once = target.prompt
+        // A rerun that cannot ask in time is refused and changes nothing.
+        second = await guardSubagentPromptInjection(
           [target],
           'ns',
           null,
           'mine',
           undefined,
-          {
-            deadline: Date.now() - 1
-          }
+          { deadline: Date.now() - 1 }
         )
+        assert.equal(target.prompt, once)
+        // A rerun that can ask finds the current block and leaves it as is.
+        later = await guardSubagentPromptInjection([target], 'ns', null, 'mine')
+        assert.equal(target.prompt, once)
       }
     })
+    assert.equal(second.ok, false)
+    assert.equal(typeof second.reason, 'string')
+    assert.equal(later.ok, true)
     assert.equal(target.prompt.split(HEADER).length, 2, target.prompt)
   })
 
