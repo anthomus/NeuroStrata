@@ -251,7 +251,8 @@ item on that list is a test below.
 - [ ] **Step 3: Implement `RunManifest`, then wire it into
   `smoke-test.mjs`**
   - `planned` is built at start from the same calls the main flow makes,
-    minus `--skip` entries.
+    minus `--skip` entries. `run.json` also records `options`: every
+    `--skip` value and any harness filter given.
   - The `exit`, `uncaughtException` and signal handlers call
     `end('interrupted')`. Only the normal finish calls `end('complete')`.
 - [ ] **Step 4: Run all script tests and a syntax check**
@@ -295,6 +296,8 @@ item on that list is a test below.
   - `refuses failed to run`, and `refuses capture_incomplete`. Both load
     with `partial`.
   - `refuses oversize`: a 6 MB line.
+  - `refuses a run with skips`: `options.skip` is `["handoff"]`; the error
+    names the skip. With `partial` it loads.
 - [ ] **Step 2: Run them, and see them fail**
   - Run: `node --test scripts/harness-pages.test.mjs`
   - Expected: FAIL.
@@ -353,8 +356,14 @@ item on that list is a test below.
   - `export function render(run) → Map<filename, markdown>`. The four page
     names are listed under Global Constraints. Each page has these
     sections:
-    - a header from the manifest, marked "Partial run" when
-      `missing.length`;
+    - a header from the manifest: harness, version, mode and NeuroStrata
+      version, with no date; marked "Partial run" when `missing.length`
+      or any skip;
+    - cache keys as aliases `key A`, `key B`, in order of first use per
+      page, never hashes; sizes measured after placeholders are applied;
+    - the Codex driver's own wait call (a `sleep` shell call the driver
+      makes while a child finishes) shown once as "the driver waited for
+      the child", with no count;
     - one section per scenario, in `planned` order;
     - per request: the route label, the instructions' place and size, the
       tools (the full list on a session's first request, only changes
@@ -410,6 +419,10 @@ item on that list is a test below.
     `rule#2`.
   - `marker-only rerun is equal`: two fixture runs that are identical
     except for their marker values render byte-identical pages.
+  - `two runs of the same versions give the same page`: two fixture runs
+    that differ only in date, cache keys, markers, temporary paths, ids
+    and whether the Codex driver's wait call ran; `render` gives
+    byte-identical pages.
   - `reordered tools`: `normalized` is `tools`.
   - `shortened history`: `normalized` is `message[n]`, at the first
     removed index.
@@ -463,8 +476,9 @@ item on that list is a test below.
   - Run, from Git Bash on this machine (Docker Desktop is allowed here;
     committed docs say podman):
     `MSYS_NO_PATHCONV=1 docker run --rm --init --memory 2g --memory-swap 2g --cpus 2 --pids-limit 512 --oom-score-adj 1000 -v "<scripts>:/scripts:ro" -v "<new>:/new:ro" -v "<old>:/old:ro" -v "<logs>:/logs" -v ns-smoke-trial-models:/models ns-smoke-trial:1 node /scripts/smoke-test.mjs --binary /new/neurostrata-mcp --old-binary /old/neurostrata-mcp --model-cache /models --logs /logs --keep`
-  - Expected: the same PASS and FAIL set as `results/more5-143239`
-    (69/23), and `run.json` with `state: complete` and
+  - Expected: the same PASS and FAIL set as the smoke suite PR's last
+    run on the same build (`results/more5-143239`, 69/23, was before
+    upstream #927), and `run.json` with `state: complete` and
     `capture_incomplete: false`.
   - If the set differs, stop and use superpowers:systematic-debugging.
     The change must not alter verdicts.
@@ -480,6 +494,14 @@ item on that list is a test below.
   - Run: `node scripts/harness-pages.mjs --run <same> --out <tmp>`, then
     `diff -r`.
   - Expected: no difference.
+- [ ] **Step 4b: A second, independent smoke run of the same binaries.**
+  Run Step 1 again into a new logs folder, generate pages into `<tmp2>`,
+  then `diff -r` against Step 2's pages.
+  - Expected: no difference. If something differs, name what varies
+    (marker, path, time, id, request order), make `render` replace it with
+    a placeholder or a stable sort, add that value to the test
+    `two runs of the same versions give the same page`, and repeat this
+    step.
 - [ ] **Step 5: Add trimmed fixtures from this run.** Re-run
   `node --test scripts/*.test.mjs`.
   - Expected: PASS, including `fixtures are clean`.

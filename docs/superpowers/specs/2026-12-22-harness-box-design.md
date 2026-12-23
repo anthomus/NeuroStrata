@@ -9,8 +9,9 @@ The maintainer wants each harness's "token model" written down, so that a
 context change made for one harness can be checked against the others.
 
 The smoke test already runs Claude Code, Codex and OpenCode (plain and in
-Code Mode) for real, against a scripted model. That model writes every
-request a harness sends to `logs/<agent>-requests.jsonl`, but nothing turns
+Code Mode) for real, against a scripted model. That model writes each
+inference request it accepts to `logs/<agent>-requests.jsonl` (token counts,
+unserved routes and over-limit requests are not written), but nothing turns
 those logs into something a person can read. This adds that, and the small
 amount of extra recording that it needs.
 
@@ -30,7 +31,24 @@ amount of extra recording that it needs.
 - Splitting the smoke script into a library.
 - A check that fails when a page changes. The PR diff is the review.
 - New harnesses (Copilot CLI, OpenClaw) and a real-model mode. Those are
-  task neurostrata-b5wm.
+  task neurostrata-b5wm. When the real-model mode comes, the committed
+  pages still come from the scripted model: its replies are fixed, and
+  the page script replaces what varies between runs (markers, temporary
+  paths, times, ids) with placeholders, so two runs of the same versions
+  give the same pages and a diff means something changed. Run dates stay
+  in `run.json` and never reach a page. Requests are listed per session
+  in arrival order; child sessions follow the parent call that spawned
+  them, so a different schedule between runs does not reorder a page.
+  The last step of the plan checks this with two independent runs.
+  A call the driver itself makes only on some schedules (the Codex
+  driver's wait while a child finishes) is shown once, as "the driver
+  waited for the child", with no count, so whether it ran does not
+  change the page.
+  A real-model run goes through the same
+  page script, marked "real model", is not committed, and is compared
+  with the committed pages. A difference in where NeuroStrata's text sits
+  or what is sent, not in reply wording, means the scripted replies need
+  updating.
 - Billed tokens, cache hits and tokenizing. A scripted model can't show
   them, and each page says so.
 
@@ -121,7 +139,11 @@ node scripts/harness-pages.mjs --run DIR/neurostrata-smoke-XXXXXX \
 
 - `--keep` matters, because a passing run deletes its logs.
 - `--run` takes the exact run folder that smoke printed. There's no
-  guessing among several runs. The page script
+  guessing among several runs. In a container smoke prints the container
+  path (`/logs/neurostrata-smoke-XXXXXX`); pass the same folder as the host
+  sees it, under the folder mounted at `/logs`. If the copy to `--logs`
+  failed, the logs were inside the container and are gone; smoke says so
+  and there is nothing to read. The page script
 needs no container, network or binary. It writes one page per harness and
 mode: `claude.md`, `codex.md`, `opencode.md`, `opencode-code.md`.
 
@@ -129,16 +151,19 @@ mode: `claude.md`, `codex.md`, `opencode.md`, `opencode-code.md`.
 - a run without `run.json`;
 - a run with an older or newer `log_schema`;
 - a run with malformed or cut-off lines;
-- an `interrupted` run, or one where a scenario `failed to run`, unless
-  `--partial` is given. With `--partial`, each page says "partial run" at
+- an `interrupted` run, one where a scenario `failed to run`, or one
+  started with any `--skip` or harness filter, unless `--partial` is
+  given. Committed pages come only from a full run with no skips, so a
+  scenario's outcome never depends on which options were left out. With `--partial`, each page says "partial run" at
   the top and lists what is missing.
 
 It writes every page to a temporary folder, checks them all, then moves
 them into place, so a failed or competing run never leaves a mix.
 
 **Each page has:**
-- **Header:** the harness, its version and mode, the NeuroStrata version,
-  and the run date, all taken from `run.json`.
+- **Header:** the harness, its version and mode, and the NeuroStrata
+  version, taken from `run.json`. No date: two runs of the same versions
+  must give the same page.
 - **Sessions:** one section per scenario in run order (first, next, live,
   clear, child, upgraded, and so on). Upgrade sessions get a section of
   their own, labeled.
@@ -190,13 +215,20 @@ them into place, so a failed or competing run never leaves a mix.
 - **Not seen:** each fact the run couldn't show, with the reason:
   - Codex encrypts the child's task;
   - the Codex driver sends one prompt per run;
-  - billed tokens, cache hits and tokenizing.
+  - billed tokens, cache hits and tokenizing;
+  - each scenario the smoke suite does not run in this harness and mode
+    (for example Code Mode has no subagent, worktree, edit-gate,
+    two-session or automatic-compaction case, and only Claude Code runs
+    the upgrade), told apart from a scenario that was skipped or failed.
 
 ### Privacy
 
 - Pages are built from an allowlist of fields: routes, tool names, part
-  names, sizes, and hashes of placeholders and keys. No text from a
-  request is copied onto a page.
+  names, sizes, and placeholders. Cache keys appear as stable aliases
+  (`key A`, `key B`, in order of first use), never as hashes, so a key
+  that changes every run does not change the page. Sizes are measured
+  after placeholders replace markers, paths, times and ids. No text from
+  a request is copied onto a page.
 - Routes appear only as their fixed labels, and tool
   names must match `[A-Za-z0-9_.:-]+`. Both are escaped for Markdown.
 - Before writing a page or a test fixture, the script scans the rest of
