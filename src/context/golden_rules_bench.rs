@@ -478,10 +478,10 @@ async fn golden_rules_latency_bench() {
                             s,
                             json!({"request_id": long_id(workload, i * 8 + c)}),
                         );
-                        tokio::spawn(async move {
+                        tokio::spawn(crate::store::ladybug::as_current_caller(async move {
                             b.wait().await;
                             d.call("neurostrata_context_plan", args).await
-                        })
+                        }))
                     })
                     .collect();
                 for (c, h) in handles.into_iter().enumerate() {
@@ -621,15 +621,17 @@ async fn golden_rules_latency_bench() {
                 for (c, s) in claim_sessions.iter().enumerate() {
                     let (dd, b) = (d.clone(), barrier.clone());
                     let args = json!({"namespace": SYNTH_NS, "id": task_ids[c], "assignee": format!("bench-claim-{c}"), "session_id": s});
-                    handles.push(tokio::spawn(async move {
-                        b.wait().await;
-                        (
-                            "claim",
-                            c,
-                            dd.call("neurostrata_task_claim", args).await,
-                            String::new(),
-                        )
-                    }));
+                    handles.push(tokio::spawn(crate::store::ladybug::as_current_caller(
+                        async move {
+                            b.wait().await;
+                            (
+                                "claim",
+                                c,
+                                dd.call("neurostrata_task_claim", args).await,
+                                String::new(),
+                            )
+                        },
+                    )));
                 }
                 if with_trigger {
                     for (c, s) in trigger_sessions.iter().enumerate() {
@@ -644,15 +646,17 @@ async fn golden_rules_latency_bench() {
                         }
                         prev[c] = Some(request.clone());
                         let args = trigger_args(SYNTH_NS, s, extra);
-                        handles.push(tokio::spawn(async move {
-                            b.wait().await;
-                            (
-                                "trigger",
-                                c,
-                                dd.call("neurostrata_context_plan", args).await,
-                                request,
-                            )
-                        }));
+                        handles.push(tokio::spawn(crate::store::ladybug::as_current_caller(
+                            async move {
+                                b.wait().await;
+                                (
+                                    "trigger",
+                                    c,
+                                    dd.call("neurostrata_context_plan", args).await,
+                                    request,
+                                )
+                            },
+                        )));
                     }
                 }
                 for h in handles {
