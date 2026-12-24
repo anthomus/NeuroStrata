@@ -2034,7 +2034,9 @@ const liveChecks = {
       s.ruleInFile === true,
       'the session file did not hold the corrected rule within 20 s'
     )
-    // The first request after the file changed must carry the rule.
+    // This turn runs inside the server's answer to request `at`, before any
+    // reply byte is sent, and each agent sends one request at a time. So
+    // request `at + 1` is the first one built after the file held the rule.
     judge(
       s,
       s.model.work.length > at + 1 && s.model.added(at + 1, p.liveRule) > 0,
