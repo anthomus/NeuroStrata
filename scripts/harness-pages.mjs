@@ -196,6 +196,7 @@ const VARYING = [
     /\b(?:liverule|newrule|rule|fact|look|note|label|edit)[0-9a-f]{12}\b/g,
     (v) => markerKind(v) ?? 'marker'
   ],
+  [/\b[0-9a-f]{32,}\b/g, () => 'hash'],
   [/\b(?:call|msg|fc|ctc|resp|chat)_smoke\d+\b/g, () => 'call'],
   [/\b(?:toolu|ses|prt|msg|call|thread)_[A-Za-z0-9]{8,}\b/g, () => 'id'],
   [
@@ -206,7 +207,7 @@ const VARYING = [
     /\d{4}-\d\d-\d\d(?:[T ]\d\d:\d\d(?::\d\d(?:\.\d+)?)?(?:Z|[+-]\d\d:?\d\d)?)?/g,
     () => 'time'
   ],
-  [/(?:[A-Za-z]:)?(?:[\\/][\w.@~-]+){2,}[\\/]?/g, () => 'path']
+  [/(?:\b[A-Za-z]:)?(?:[\\/][\w.@~-]+){2,}[\\/]?/g, () => 'path']
 ]
 
 /** `text` with each varying value replaced by its placeholder. */
@@ -262,6 +263,12 @@ export function attribution(request, run) {
   const text =
     JSON.stringify(request.body) + JSON.stringify(request.headers ?? {})
   if (childIds.some((id) => text.includes(id))) return 'seen'
+  // Only a session that spawns a subagent has requests that are not its
+  // own; elsewhere (a compaction drops the first prompt) all are.
+  const spawns =
+    scenario?.scenario === 'child' ||
+    (scenario?.events ?? []).some((e) => e.name === 'subagent-spawn')
+  if (!spawns) return 'own'
   const said = (request.body.messages ?? request.body.input ?? [])
     .filter((m) => m.role === 'user')
     .map((m) => JSON.stringify(m.content ?? ''))
@@ -530,7 +537,7 @@ export function render(run) {
         const session =
           who === 'own' ? esc(r.session) : `${esc(r.session)} (${who})`
         out.push(
-          `| ${i + 1} | ${session} | ${r.route} (${api}) | ${instructionsOf(r.body, api, ph)} | ${toolText} | ${pieceText} | ${change} | ${key} |`
+          `| ${i + 1} | ${session} | ${r.route} (${api}${r.kind === 'summary' ? ', summary' : ''}) | ${instructionsOf(r.body, api, ph)} | ${toolText} | ${pieceText} | ${change} | ${key} |`
         )
         if (compared) last.set(sessionKey, r)
         if (api === 'anthropic')

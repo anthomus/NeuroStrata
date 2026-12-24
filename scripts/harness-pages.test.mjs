@@ -776,3 +776,96 @@ test('fixtures are clean', () => {
       f
     )
 })
+
+test('a compacted session stays its own', () => {
+  const run = fakeRun({
+    scenarios: [
+      {
+        key: 'claude/plain/first',
+        requests: [
+          { body: anthropic('s', [user('Please start.')]) },
+          {
+            body: anthropic('s', [
+              user('<summary>Some files were read.</summary>'),
+              user('Please go on.')
+            ])
+          }
+        ]
+      }
+    ]
+  })
+  const reqs = run.scenarios.get('claude/plain/first').requests
+  assert.equal(attribution(reqs[1], run), 'own')
+})
+
+test('a compaction request is labelled', () => {
+  const run = fakeRun({
+    scenarios: [
+      {
+        key: 'claude/plain/first',
+        requests: [
+          { body: anthropic('s', [user('Please start.')]) },
+          {
+            kind: 'summary',
+            body: { model: 'm', system: 's', messages: [user('Summarize.')] }
+          }
+        ]
+      }
+    ]
+  })
+  assert.match(
+    render(run).get('claude.md'),
+    /\| 2 \| main \| messages \(anthropic, summary\) \|/
+  )
+})
+
+test('a path after a scheme keeps the scheme', async () => {
+  const { normalize } = await import('./harness-pages.mjs')
+  assert.equal(
+    normalize('file:/tmp/a/b and C:\\x\\y', new Map()),
+    'file:path#1 and path#2'
+  )
+})
+
+test('long hashes get a placeholder', async () => {
+  const { normalize } = await import('./harness-pages.mjs')
+  assert.equal(
+    normalize(`rule:${'ab'.repeat(32)} x`, new Map()),
+    'rule:hash#1 x'
+  )
+})
+
+test('real request shapes', () => {
+  const dir = path.join(
+    path.dirname(fileURLToPath(import.meta.url)),
+    'fixtures',
+    'harness-pages'
+  )
+  const load = (f) => JSON.parse(fs.readFileSync(path.join(dir, f), 'utf8'))
+  for (const [file, harness, route] of [
+    ['claude-first-request.json', 'claude', 'messages'],
+    ['codex-first-request.json', 'codex', 'responses']
+  ]) {
+    const run = fakeRun({
+      harness,
+      scenarios: [
+        {
+          key: `${harness}/plain/first`,
+          requests: [{ route, body: load(file) }]
+        }
+      ]
+    })
+    const found = pieces(
+      run.scenarios.get(`${harness}/plain/first`).requests[0],
+      run
+    )
+    assert.ok(
+      found.some(
+        (p) => p.kind === 'frame' && p.exact && p.where.startsWith('message[')
+      ),
+      `${file}: ${JSON.stringify(found)}`
+    )
+    const page = render(run).get(`${harness}.md`)
+    assert.deepEqual(privacyProblems(page, run), [])
+  }
+})
