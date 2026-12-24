@@ -17,6 +17,10 @@ import {
   under,
   writeMarker
 } from '../../tests/fixtures/root-marker-layout.mjs'
+import {
+  assertLeanPreToolUse,
+  runHookAgainstRecordingDaemon
+} from '../../tests/fixtures/hook-runner-daemon.mjs'
 import plugin, {
   detectTaskIntentsLocal,
   parseGuardValidate,
@@ -2024,4 +2028,20 @@ test('a subagent gets its own task context through the runner, at start and at l
     server.close()
     rmSync(base, { recursive: true, force: true })
   }
+})
+
+test('a PreToolUse through the runner, in the Claude Code spelling, skips the task listing and the capability probe', async () => {
+  // One process per event: the guard resolves the session's task itself.
+  const run = await runHookAgainstRecordingDaemon({
+    runner: RUNNER,
+    event: (root) => ({
+      hook_event_name: 'PreToolUse',
+      session_id: 'ses-claude-lean',
+      cwd: root,
+      tool_name: 'Bash',
+      tool_input: { command: 'cargo build' }
+    }),
+    env: (root) => ({ CLAUDE_PROJECT_DIR: root })
+  })
+  assertLeanPreToolUse(assert, run, 'ses-claude-lean')
 })

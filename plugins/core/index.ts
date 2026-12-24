@@ -3087,6 +3087,13 @@ export class NeuroStrataMCPClient {
     return advisory
   }
 
+  /** Sends the reports still queued for the watched folder, if any.
+   *  False when one is still queued afterwards (the daemon is away). */
+  async flushWatchedSessionEvents(deadline?: number): Promise<boolean> {
+    if (this.pendingRoot === null) return true
+    return this.flushSessionEvents(this.pendingRoot, undefined, deadline)
+  }
+
   /** `deadline` (epoch ms) replaces the client's own request limit; reports
    *  waiting to go out first count against it. */
   async callTool(
@@ -3094,12 +3101,9 @@ export class NeuroStrataMCPClient {
     args: unknown,
     deadline?: number
   ): Promise<string> {
-    if (this.pendingRoot !== null)
-      await this.flushSessionEvents(
-        this.pendingRoot,
-        undefined,
-        deadline && Math.min(deadline, Date.now() + SESSION_EVENT_TIMEOUT_MS)
-      )
+    await this.flushWatchedSessionEvents(
+      deadline && Math.min(deadline, Date.now() + SESSION_EVENT_TIMEOUT_MS)
+    )
     const left = deadline && deadline - Date.now()
     if (left !== undefined && left <= 0)
       throw new Error(`${name} was not sent: its time limit has passed`)
@@ -3168,8 +3172,7 @@ export class NeuroStrataMCPClient {
    * of the old epoch.
    */
   async recallEpochUnsure(): Promise<boolean> {
-    if (this.pendingRoot !== null)
-      await this.flushSessionEvents(this.pendingRoot)
+    await this.flushWatchedSessionEvents()
     return this.pendingRoot !== null || this.reportsInFlight > 0
   }
 
@@ -11907,6 +11910,9 @@ function patchMarkerPath(line: string): string | null {
   )
     return null
   const secondStart = skipPatchSpaces(line, i)
+  // No separator between the two words (`*** UpdateFile:`) is malformed:
+  // the second token must start strictly after the first one ends.
+  if (secondStart === i) return null
   i = secondStart
   while (i < line.length && !isPatchSpace(line[i]) && line[i] !== ':') i++
   const second = line.slice(secondStart, i)
@@ -11971,7 +11977,7 @@ function isDiffSimilarityLine(line: string): boolean {
   return /^(?:similarity|dissimilarity) index (?:100|[1-9]?\d)%$/.test(line)
 }
 function isDiffNameStatusLine(line: string): boolean {
-  return /^(?:(?:rename|copy) (?:from|to) \S.+)$/.test(line)
+  return /^(?:(?:rename|copy) (?:from|to) \S.*)$/.test(line)
 }
 function hasPatchStructure(lines: string[]): boolean {
   return lines.some(
@@ -12792,6 +12798,13 @@ const executeBeforeHandler = async (input: any): Promise<any> => {
 
 let initializeResolveGuard = false
 
+/** Whether this process handles one hook event and exits (a CLI hook
+ *  runner passes `perEventProcess: true`). Its in-memory task and Breath
+ *  state then starts empty on every event. */
+function perEventProcess(): boolean {
+  return pluginCtx?.perEventProcess === true
+}
+
 export async function initialize(ctx: any): Promise<void> {
   pluginCtx = ctx
   const projectRoot = resolveProjectRoot(ctx)
@@ -12896,6 +12909,18 @@ export async function initialize(ctx: any): Promise<void> {
     await ctx.hooks.onTurnEnd(onTurnEnd)
   }
 
+  // A CLI hook runner starts one process per hook event, and only the log
+  // line below reads the probe's result, so it skips the tools/list round
+  // trip. Long-lived hosts keep it.
+  if (perEventProcess()) {
+    console.error('[NeuroStrata] plugin initialized', {
+      namespace: config.namespace,
+      endpoint: config.endpoint,
+      authenticated: status.authenticated,
+      capabilityProbe: 'skipped (one process per hook event)'
+    })
+    return
+  }
   await negotiateCapabilities()
 
   console.error('[NeuroStrata] plugin initialized', {
@@ -13164,14 +13189,40 @@ export async function handleHookEvent(
     // Mutating tools: resolve active task from daemon if unset, run guard_validate,
     // deny on reject or on guard-unavailable errors.
     if (isMutatingTool(toolNameRaw)) {
-      if (!activeTaskId) {
+      const callArgs = firstRecord(toolInput)
+      // The host's session wins over one in the tool's input (#790).
+      const session_id =
+        eventSessionId ??
+        asString(callArgs.session_id) ??
+        activeSessionId ??
+        undefined
+      // In a process that handles one event, the guard resolves the event's
+      // session's task itself, and the Breath count starts at zero whichever
+      // task keys it, so the listing would only add a daemon call. "unknown"
+      // is no session to the guard. A long-lived host keeps the listing: it
+      // recovers the session's task after a completion, and the Breath count
+      // is keyed by that task.
+      const guardResolvesTask =
+        perEventProcess() &&
+        session_id !== undefined &&
+        session_id.trim() !== '' &&
+        session_id.trim() !== 'unknown'
+      if (!activeTaskId && guardResolvesTask) {
+        // The listing's call sent a queued handover before the guard's call
+        // retried it; keep that first attempt so one failed send does not
+        // leave the guard reading the replaced session's claim.
+        try {
+          await mcpClient?.flushWatchedSessionEvents()
+        } catch {
+          // fail-soft: the guard's call tries again
+        }
+      } else if (!activeTaskId) {
         try {
           await resolveActiveTaskFromDaemon(config.namespace, null, false)
         } catch {
           // fail-soft
         }
       }
-      const callArgs = firstRecord(toolInput)
       const payload = JSON.stringify(callArgs)
       // A raw-string tool input (Codex apply_patch) is discarded by
       // firstRecord; forward the text itself so the daemon can scan the
@@ -13189,12 +13240,6 @@ export async function handleHookEvent(
         asString(event.directory) ??
         asString(event.worktree) ??
         projectRoot
-      // The host's session wins over one in the tool's input (#790).
-      const session_id =
-        eventSessionId ??
-        asString(callArgs.session_id) ??
-        activeSessionId ??
-        undefined
       const active_task_id = asString(callArgs.active_task_id) ?? activeTaskId
       const targetFilePath = extractFilePaths(
         toolInput,
@@ -13229,7 +13274,9 @@ export async function handleHookEvent(
             ...(touchSession.agentId && session_id === eventSessionId
               ? { agent_id: touchSession.agentId }
               : {}),
-            active_task_id,
+            // Omitted, not null, when no task is known: the schema declares
+            // an optional string.
+            ...(active_task_id != null ? { active_task_id } : {}),
             worktree,
             action_type: toolNameRaw,
             payload: guardPayload,
