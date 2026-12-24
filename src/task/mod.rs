@@ -1795,8 +1795,9 @@ async fn activate_staged_follow_up(
     };
     // Only a row still parked at done is opened. A row someone already moved
     // on (open, in progress, blocked) keeps its status and holder: the flag
-    // is all that goes.
-    if task.status() == Status::Done {
+    // is all that goes, and the row is not reported as opened.
+    let opened = task.status() == Status::Done;
+    if opened {
         let ctx = Ctx {
             reason: FOLLOW_UP_ACTIVATED_NOTE.to_string(),
             extraction_edge_exists: false,
@@ -1810,7 +1811,7 @@ async fn activate_staged_follow_up(
     store
         .upsert(namespace, id, vector, payload)
         .await
-        .map(|_| true)
+        .map(|_| opened)
         .map_err(|e| format!("could not write follow-up {}: {}", id, e))
 }
 
@@ -8235,7 +8236,7 @@ pub(crate) async fn credit_graph_query(
     if gate::is_retired(&payload.metadata, chrono::Utc::now().timestamp()) {
         return;
     }
-    if claim_holder_session(&payload) != claim_holder_session(&picked.payload) {
+    if holder_identity(&payload) != holder_identity(&picked.payload) {
         return;
     }
     let obj = task_obj_mut(&mut payload);
@@ -8274,6 +8275,18 @@ pub(crate) async fn credit_graph_query(
 fn claim_holder_session(payload: &MemoryPayload) -> Option<String> {
     claim::read_claim(payload.metadata.get("task").unwrap_or(&Value::Null))
         .map(|c| c.holder.session_id)
+}
+
+/// Who holds a task, for the graph-credit check: the claim's session, and
+/// the legacy `assignee` and `session_id` fields, so a change between two
+/// holders that only an older build recorded is seen too.
+fn holder_identity(payload: &MemoryPayload) -> (Option<String>, Option<String>, Option<String>) {
+    let view = claim::legacy_view_of(payload.metadata.get("task"));
+    (
+        claim_holder_session(payload),
+        view.assignee.map(String::from),
+        view.session_id.map(String::from),
+    )
 }
 
 pub async fn record_graph_query(
@@ -10183,8 +10196,10 @@ pub async fn task_claim_with_delivery(
             staged_parent_phrase(&task.payload)
         );
     }
-    // Committed work that this call moves on is no longer parked: the flag
-    // goes with this write, so recovery never reopens it under its holder.
+    // Committed work that this claim takes up is no longer parked: the flag
+    // goes with this write, even a repeat claim that changes nothing else,
+    // so recovery never reopens it under its holder.
+    let unparked = follow_up_is_staged(&task.payload);
     clear_staged_flag(&mut task.payload);
     let from = task.status();
     let ctx = Ctx {
@@ -10219,7 +10234,7 @@ pub async fn task_claim_with_delivery(
     {
         Err(e) | Ok(ClaimOutcome::Refused(e)) => return e,
         Ok(ClaimOutcome::Held { wrote, scope }) => {
-            if wrote {
+            if wrote || unparked {
                 if let Err(e) = save_task(
                     &store,
                     &namespace,
@@ -10864,9 +10879,6 @@ pub async fn handle_task_update(
             staged_parent_phrase(&task.payload)
         );
     }
-    // Committed work that this call moves on is no longer parked: the flag
-    // goes with this write, so recovery never reopens it under its holder.
-    clear_staged_flag(&mut task.payload);
     let precomputed_title_vector = match precomputed_title_vector {
         Some(Err(e)) => return e,
         Some(Ok(vector)) => Some(vector),
@@ -11255,6 +11267,13 @@ pub async fn handle_task_update(
         }
     }
 
+    // Committed work this update moves off done is no longer parked: the
+    // flag goes with this write, so recovery never reopens it under its
+    // holder. A row left at done (a note, a field) stays parked for
+    // recovery to open.
+    if task.status() != Status::Done {
+        clear_staged_flag(&mut task.payload);
+    }
     if let Err(e) = save_task(&store, &namespace, &id, vector, task.payload.clone()).await {
         return e;
     }
@@ -40420,6 +40439,21 @@ exit 0
         credit_graph_query(&store, "MyProj", &picked, "neurostrata_locate:q").await;
         let (_, after) = store.get("MyProj", &taken).await.unwrap().unwrap();
         assert_eq!(after.metadata["task"]["graph_queries_count"], json!(1));
+
+        // A holder change that only the legacy fields record is seen too.
+        let legacy = create_task(&store, "MyProj", "legacy held", 2).await;
+        let (vector, mut row) = store.get("MyProj", &legacy).await.unwrap().unwrap();
+        row.metadata["task"]["status"] = json!("in_progress");
+        row.metadata["task"]["assignee"] = json!("agent-a");
+        store.upsert("MyProj", &legacy, vector, row).await.unwrap();
+        let picked = listed(store.clone(), legacy.clone()).await;
+        let (vector, mut row) = store.get("MyProj", &legacy).await.unwrap().unwrap();
+        row.metadata["task"]["assignee"] = json!("agent-b");
+        store.upsert("MyProj", &legacy, vector, row).await.unwrap();
+        let (_, before) = store.get("MyProj", &legacy).await.unwrap().unwrap();
+        credit_graph_query(&store, "MyProj", &picked, "neurostrata_locate:q").await;
+        let (_, after) = store.get("MyProj", &legacy).await.unwrap().unwrap();
+        assert_eq!(after.metadata, before.metadata);
     }
 
     /// A replaced follow-up is closed: activation leaves it as history, and
@@ -47425,7 +47459,11 @@ exit 0
         let (vector, mut row) = store.get("MyProj", &child).await.unwrap().unwrap();
         row.metadata["task"]["follow_up_staged"] = json!(true);
         store.upsert("MyProj", &child, vector, row).await.unwrap();
-        activate_legacy_staged_follow_ups(&store).await;
+        let pass = activate_legacy_staged_follow_ups(&store).await;
+        assert!(
+            !pass.activated.contains(&child),
+            "a flag-only repair opens nothing"
+        );
         let (_, after) = store.get("MyProj", &child).await.unwrap().unwrap();
         assert_eq!(after.metadata["task"]["status"], json!("in_progress"));
         assert!(after.metadata["task"].get("follow_up_staged").is_none());
@@ -47434,6 +47472,56 @@ exit 0
             claim_holder_session(&held),
             "the holder survives recovery"
         );
+
+        // A repeat claim by the holder that changes nothing else still drops
+        // a flag an older build left.
+        let (vector, mut row) = store.get("MyProj", &child).await.unwrap().unwrap();
+        row.metadata["task"]["follow_up_staged"] = json!(true);
+        store.upsert("MyProj", &child, vector, row).await.unwrap();
+        claim(&store, &child).await;
+        let (_, after) = store.get("MyProj", &child).await.unwrap().unwrap();
+        assert!(after.metadata["task"].get("follow_up_staged").is_none());
+    }
+
+    /// A note or field change on a committed child still parked at done
+    /// keeps it parked, so recovery opens it and it can be claimed.
+    #[tokio::test]
+    async fn a_note_leaves_a_committed_child_parked_for_recovery() {
+        let store = store_with_namespace("MyProj").await;
+        let parent = create_task(&store, "MyProj", "parent", 2).await;
+        let mut task_meta = Map::new();
+        task_meta.insert("spawned_from".to_string(), json!(parent));
+        task_meta.insert("follow_up_staged".to_string(), json!(true));
+        task_meta.insert("status".to_string(), json!("done"));
+        let (child, _) = store_new_task(TaskWrite {
+            store: &store,
+            emb: &emb(),
+            namespace: "MyProj",
+            content: "parked child",
+            user_id: "unknown",
+            agent_name: None,
+            task_meta,
+            top_level: Map::new(),
+            surface: "test_follow_up",
+        })
+        .await
+        .expect("a staged child");
+        let (pvec, mut prow) = store.get("MyProj", &parent).await.unwrap().unwrap();
+        prow.metadata["task"]["committed_follow_ups"] = json!([child]);
+        store.upsert("MyProj", &parent, pvec, prow).await.unwrap();
+        let reply = handle_task_update(
+            json!({ "namespace": "MyProj", "id": child, "note": "a note", "priority": 1 }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        assert!(!reply.starts_with("ERROR"), "{reply}");
+        let (_, noted) = store.get("MyProj", &child).await.unwrap().unwrap();
+        assert_eq!(noted.metadata["task"]["follow_up_staged"], json!(true));
+        let pass = activate_legacy_staged_follow_ups(&store).await;
+        assert!(pass.activated.contains(&child), "{:?}", pass.activated);
+        assert_eq!(status_of(&store, "MyProj", &child).await, Status::Open);
+        claim(&store, &child).await;
     }
 
     /// A staged row that names no parent is parked: no update reaches it.
