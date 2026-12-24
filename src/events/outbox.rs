@@ -2024,6 +2024,55 @@ mod tests {
             .expect("the lock is free again");
     }
 
+    /// The gate and the OS lock share one deadline: time spent waiting for
+    /// the gate is not given back when the OS lock is contended too.
+    #[test]
+    fn the_gate_and_the_os_lock_share_one_deadline() {
+        let dir = scratch("lock-shared-deadline");
+        let outbox = std::sync::Arc::new(EventOutbox::open(&dir).expect("the outbox opens"));
+        let other = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(dir.join(INSTANCE_LOCK_FILE_NAME))
+            .expect("lock file");
+        fs2::FileExt::lock_exclusive(&other).expect("another handle holds the OS lock");
+        let turn = outbox.op_lock.lock().expect("hold the gate");
+
+        let limit = std::time::Duration::from_secs(1);
+        let gate_hold = std::time::Duration::from_millis(800);
+        let (waited, waiter_done) = std::sync::mpsc::channel();
+        let waiter = {
+            let outbox = outbox.clone();
+            std::thread::spawn(move || {
+                let started = std::time::Instant::now();
+                let outcome = outbox.with_instance_lock_within(limit, || Ok(()));
+                waited
+                    .send((outcome, started.elapsed()))
+                    .expect("report the outcome");
+            })
+        };
+        std::thread::sleep(gate_hold);
+        drop(turn);
+        let outcome = waiter_done.recv_timeout(std::time::Duration::from_secs(10));
+        fs2::FileExt::unlock(&other).expect("release the OS lock");
+        let (outcome, elapsed) = outcome.expect("the waiter must give up, not hang");
+        waiter.join().expect("waiter thread");
+        let err = outcome.expect_err("the OS lock stays held past the deadline");
+        assert!(
+            matches!(err, EventOutboxError::Io(ref e) if e.kind() == std::io::ErrorKind::TimedOut),
+            "the timeout is a clear error: {err:?}"
+        );
+        assert!(
+            elapsed >= limit,
+            "the caller used its whole limit: {elapsed:?}"
+        );
+        // A fresh limit for the OS lock would end near gate_hold + limit.
+        assert!(
+            elapsed < limit + gate_hold / 2,
+            "the OS lock did not get a fresh limit: {elapsed:?}"
+        );
+    }
+
     #[test]
     fn a_torn_tail_is_repaired_at_open() {
         let dir = scratch("torn-tail");
