@@ -1868,6 +1868,74 @@ test('opencode: a stream that breaks before the compaction event still brings th
   }
 })
 
+test('opencode: a stream that closes during the compaction hook reports once, and only its own folder', async () => {
+  const daemon = await handoffDaemon()
+  const root = canonicalTempDir('ns-opencode-compact-once-')
+  mkdirSync(join(root, '.git'))
+  mkdirSync(join(root, '.NeuroStrata'))
+  try {
+    let answer
+    const placed = new Promise((r) => (answer = r))
+    const oc = await openStreamSession(daemon, root, {
+      get: async ({ sessionID }) => {
+        if (sessionID === 'ses_h') await placed
+        return { id: sessionID }
+      }
+    })
+    oc.send('session.created', {
+      sessionID: 'ses_x',
+      location: { directory: tmpdir() }
+    })
+    await oc.compacting('ses_x')
+    const hook = oc.compacting('ses_h')
+    await oc.close()
+    answer()
+    await hook
+    await settle(daemon.reports, 2)
+    await new Promise((r) => setTimeout(r, 200))
+    assert.deepEqual(
+      daemon.reports.map((r) => [r.kind, r.session_id]),
+      [
+        ['compact', 'ses_h'],
+        ['start', 'ses_h']
+      ]
+    )
+  } finally {
+    daemon.close()
+    resetModuleState()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('opencode: a slow first start does not bring the old handoff back', async () => {
+  const daemon = await handoffDaemon({ delay: 1100 })
+  const root = canonicalTempDir('ns-opencode-compact-slow-')
+  mkdirSync(join(root, '.git'))
+  mkdirSync(join(root, '.NeuroStrata'))
+  let oc
+  try {
+    oc = await openStreamSession(daemon, root)
+    for (const sessionID of ['ses_h', 'ses_a', 'ses_b'])
+      oc.send('session.created', { sessionID })
+    oc.send('session.compaction.ended', { sessionID: 'ses_h' })
+    await new Promise((r) => setTimeout(r, 50))
+    // The first start is answered during this wait, which then runs out.
+    assert.doesNotMatch(await oc.context('ses_h'), /BEFORE/)
+    let system = ''
+    for (let i = 0; i < 60 && !system.includes('AFTER'); i++) {
+      await new Promise((r) => setTimeout(r, 100))
+      system = await oc.context('ses_h')
+      assert.doesNotMatch(system, /BEFORE/)
+    }
+    assert.match(system, /AFTER/)
+  } finally {
+    daemon.close()
+    await oc?.close()
+    resetModuleState()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
 test('opencode: a compaction while the closed stream still sends is reported by the hook', async () => {
   const daemon = await handoffDaemon({ delay: 300 })
   const root = canonicalTempDir('ns-opencode-compact-closed-')

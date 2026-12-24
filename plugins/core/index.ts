@@ -2712,12 +2712,15 @@ function rememberStartHandoffs(
 }
 
 /** OpenCode: compactions being reported, by session id, until the start sent
- *  after each is answered. */
-const compactionReports = new Map<string, Promise<unknown>>()
+ *  after each is answered. Until then the handoffs held may be old and are
+ *  not shown. `waited`: a context waited for it as long as one may. */
+const compactionReports = new Map<
+  string,
+  { report: Promise<unknown>; waited: boolean }
+>()
 
 /** OpenCode: compactions whose outcome the stream has not told yet, by
- *  session id, with what ends the wait [expectCompactionEvent] began. Until
- *  it is told, the handoffs held may be old and are not shown. */
+ *  session id, with what ends the hold [expectCompactionEvent] began. */
 const expectedCompactions = new Map<
   string,
   (report?: Promise<unknown>) => void
@@ -2725,9 +2728,9 @@ const expectedCompactions = new Map<
 
 /** Makes a session's next context wait for `report`. */
 function holdContextFor(sessionId: string, report: Promise<unknown>): void {
-  compactionReports.set(sessionId, report)
+  compactionReports.set(sessionId, { report, waited: false })
   const done = () => {
-    if (compactionReports.get(sessionId) === report)
+    if (compactionReports.get(sessionId)?.report === report)
       compactionReports.delete(sessionId)
   }
   report.then(done, done)
@@ -2768,18 +2771,17 @@ function trackCompactionReport(
 /** Waits for a session's compaction report and the start after it, at most
  *  the time both may take; a late answer shows on a later call. */
 async function awaitCompactionReport(sessionId: string): Promise<void> {
-  const report = compactionReports.get(sessionId)
-  if (!report) return
+  const held = compactionReports.get(sessionId)
+  if (!held || held.waited) return
   let timer: ReturnType<typeof setTimeout> | undefined
   await Promise.race([
-    report.catch(() => undefined),
+    held.report.catch(() => undefined),
     new Promise((resolve) => {
       timer = setTimeout(resolve, 2 * SESSION_EVENT_TIMEOUT_MS)
     })
   ])
   clearTimeout(timer)
-  if (compactionReports.get(sessionId) === report)
-    compactionReports.delete(sessionId)
+  held.waited = true
 }
 
 /**
@@ -11190,7 +11192,7 @@ export async function sessionContextHandler(
   const sessionId = asString(event?.sessionID ?? event?.session_id)
   if (sessionId && compactionReports.has(sessionId))
     await awaitCompactionReport(sessionId)
-  if (!sessionId || !expectedCompactions.has(sessionId))
+  if (!sessionId || !compactionReports.has(sessionId))
     injectStartHandoffs(event, sessionId)
   if (
     sessionId &&
@@ -11345,7 +11347,10 @@ export async function sessionCompactionHandler(
 ): Promise<void> {
   const sessionId = asString(event?.sessionID ?? event?.session_id)
   incrementSessionEpoch(sessionId)
-  if (openCodeSessionStream && sessionId) expectCompactionEvent(sessionId)
+  // Asked before the lookup below: a stream that closes during it reports the
+  // compaction itself.
+  const streamed = openCodeSessionStream
+  if (streamed && sessionId) expectCompactionEvent(sessionId)
   if (
     sessionId &&
     sessionParentLookupNeeded(sessionId, effectiveProjectRoot(config))
@@ -11354,7 +11359,7 @@ export async function sessionCompactionHandler(
   // The event stream reports the compaction (session.compaction.ended),
   // which starts the daemon's recall epoch over; without a stream this
   // hook reports it instead.
-  if (!openCodeSessionStream && sessionId && mcpClient && config.namespace) {
+  if (!streamed && sessionId && mcpClient && config.namespace) {
     const report = sendOpenCodeReport(
       mcpClient,
       {
@@ -13365,18 +13370,21 @@ export async function watchOpenCodeSessions(
   for (const session of [...expectedCompactions.keys()]) {
     const client = mcpClient
     const namespace = config.namespace
-    if (!client || !namespace) {
+    if (!client || !namespace || notOurs.has(session)) {
       settleExpectedCompaction(session)
       continue
     }
     sending = sending
-      .then(() =>
-        sendOpenCodeReport(
+      .then(async () => {
+        // The hook's own lookup may still be out.
+        if (sessionParentLookupNeeded(session, folder))
+          await resolveSessionParent(session, folder)
+        await sendOpenCodeReport(
           client,
           { namespace, session_id: session, folder, kind: 'compact' },
           sessionOwnsRootSlot(session)
         )
-      )
+      })
       .catch(() => undefined)
     trackCompactionReport(session, sending)
   }
