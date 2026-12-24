@@ -1,0 +1,1829 @@
+//! Keeps the Golden Rules in every known folder's session file current.
+//!
+//! A running session reads its Golden Rules from its folder's
+//! `.NeuroStrata/active_session.json` on every hook, but the daemon only
+//! rewrites that file when the session itself snapshots, claims or updates. A
+//! rule corrected elsewhere therefore never reached a session that was already
+//! running. One sweep compares the current rules with each known folder's file
+//! and rewrites `golden_rules` where they differ; nothing else in the file
+//! changes.
+
+use super::session_events::active_session_path;
+use super::{
+    gate, harness_plugins, registry_project_root, resolve_session_root_dir, session_home_dirs,
+    session_root_authorized, session_root_denied, session_start_sections, session_state_is_safe,
+    SessionFileLock, Status, SESSION_FILE_LOCK,
+};
+use crate::traits::{SearchResult, VectorStore};
+use serde_json::{json, Map, Value};
+use std::collections::{BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant};
+
+/// How long one sweep waits for each of a folder's two locks. A busy folder
+/// is left for the next sweep rather than holding up the others.
+const LOCK_ATTEMPT: Duration = Duration::from_millis(200);
+
+/// A slow or hung `git` must not stall the sweep.
+const WORKTREE_LIST_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Worktree lists and folder verdicts are kept this long, so a sweep every few
+/// seconds does not run `git` for every folder each time. A new worktree is
+/// therefore found within this window.
+const DISCOVERY_TTL: Duration = Duration::from_secs(60);
+
+/// The plugins refuse a session file larger than this
+/// (`WORKING_SET_MAX_ACTIVE_SESSION_BYTES` in plugins/core/index.ts), so the
+/// sweep neither reads past it nor writes a file that would cross it.
+const SESSION_FILE_MAX_BYTES: usize = 1_048_576;
+
+/// What one sweep did, counted per folder.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct SyncReport {
+    pub written: usize,
+    pub unchanged: usize,
+    pub skipped: usize,
+    pub failed: usize,
+    pub elapsed: Duration,
+}
+
+impl SyncReport {
+    fn add(&mut self, other: &SyncReport) {
+        self.written += other.written;
+        self.unchanged += other.unchanged;
+        self.skipped += other.skipped;
+        self.failed += other.failed;
+    }
+}
+
+/// Folders the daemon wrote a session file to since it started, by lowercased
+/// namespace (with the namespace as it was spelled). An independent checkout
+/// with no registry row and no in-progress task is only known this way.
+static RECORDED_FOLDERS: LazyLock<Mutex<HashMap<String, (String, BTreeSet<PathBuf>)>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Remember that `namespace`'s session file lives in `root`, so later sweeps
+/// keep its rules current. In memory only; de-duplicated by canonical path.
+pub(crate) fn record_session_folder(namespace: &str, root: &Path) {
+    let canonical = dunce::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let mut recorded = RECORDED_FOLDERS.lock().unwrap_or_else(|p| p.into_inner());
+    recorded
+        .entry(namespace.to_ascii_lowercase())
+        .or_insert_with(|| (namespace.to_string(), BTreeSet::new()))
+        .1
+        .insert(canonical);
+}
+
+fn recorded_folders(namespace: &str) -> Vec<PathBuf> {
+    RECORDED_FOLDERS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(&namespace.to_ascii_lowercase())
+        .map(|(_, folders)| folders.iter().cloned().collect())
+        .unwrap_or_default()
+}
+
+fn recorded_namespaces() -> Vec<String> {
+    RECORDED_FOLDERS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .values()
+        .map(|(spelled, _)| spelled.clone())
+        .collect()
+}
+
+/// Each checkout's `git worktree list`, with when it was read.
+static WORKTREE_LISTS: LazyLock<Mutex<HashMap<PathBuf, (Instant, Vec<PathBuf>)>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Key: namespace (lowercased), candidate folder as found, registry root.
+type VerdictKey = (String, PathBuf, Option<PathBuf>);
+
+/// Each candidate folder's resolved, authorized form (`None`: not to be
+/// written), with when it was decided. The checks behind it call `git`.
+static FOLDER_VERDICTS: LazyLock<Mutex<HashMap<VerdictKey, (Instant, Option<PathBuf>)>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// One sweep over every known namespace. The daemon runs it on a timer.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) async fn sync_golden_rules_once(store: &Arc<dyn VectorStore>) -> SyncReport {
+    sweep(store, None).await
+}
+
+/// The sweep, limited to `only` when given. Tests share one process-wide
+/// folder record, so each limits the sweep to its own namespaces.
+async fn sweep(store: &Arc<dyn VectorStore>, only: Option<&[&str]>) -> SyncReport {
+    let started = Instant::now();
+    let mut namespaces: Vec<String> = match store.list_namespaces().await {
+        Ok(found) => found,
+        Err(err) => {
+            tracing::warn!(
+                operation = "rules_sync",
+                error = %err,
+                "could not list namespaces; checking only recorded folders"
+            );
+            Vec::new()
+        }
+    };
+    for spelled in recorded_namespaces() {
+        if !namespaces.iter().any(|n| n.eq_ignore_ascii_case(&spelled)) {
+            namespaces.push(spelled);
+        }
+    }
+    if let Some(only) = only {
+        namespaces.retain(|n| only.iter().any(|o| o.eq_ignore_ascii_case(n)));
+    }
+    let mut report = SyncReport::default();
+    let mut folders_seen = 0usize;
+    let mut global = None;
+    for namespace in &namespaces {
+        let folders = namespace_folders(store, namespace).await;
+        if folders.is_empty() {
+            continue;
+        }
+        folders_seen += folders.len();
+        report.add(&sync_namespace(store, namespace, &folders, &mut global).await);
+    }
+    report.elapsed = started.elapsed();
+    if report.written > 0 || report.failed > 0 {
+        tracing::info!(
+            operation = "rules_sync",
+            namespaces = namespaces.len(),
+            folders = folders_seen,
+            written = report.written,
+            unchanged = report.unchanged,
+            skipped = report.skipped,
+            failed = report.failed,
+            elapsed_ms = report.elapsed.as_millis() as u64,
+            "brought session-file Golden Rules up to date"
+        );
+    } else {
+        tracing::debug!(
+            operation = "rules_sync",
+            namespaces = namespaces.len(),
+            folders = folders_seen,
+            unchanged = report.unchanged,
+            skipped = report.skipped,
+            elapsed_ms = report.elapsed.as_millis() as u64,
+            "session-file Golden Rules already up to date"
+        );
+    }
+    report
+}
+
+/// The folders whose session file may receive `namespace`'s rules: the
+/// registry root and its checkout's worktrees, the recorded folders, and the
+/// worktrees of in-progress tasks, each with positive proof that it belongs to
+/// the namespace. A registry read that fails or is ambiguous gives none, as
+/// for the handover sweep; any other source that fails is logged and the rest
+/// are still used.
+async fn namespace_folders(store: &Arc<dyn VectorStore>, namespace: &str) -> Vec<PathBuf> {
+    let registry_root = match registry_project_root(store, namespace).await {
+        Ok(root) => root,
+        Err(err) => {
+            let msg = crate::registry::registry_error_message(namespace, &err);
+            tracing::warn!(
+                operation = "rules_sync",
+                namespace = %namespace,
+                error = %msg,
+                "registry root ambiguous or unreadable; skipping this namespace"
+            );
+            return Vec::new();
+        }
+    };
+    // (candidate, whether it is a stored claim field that needs resolving)
+    let mut candidates: Vec<(PathBuf, bool)> = Vec::new();
+    if let Some(root) = &registry_root {
+        candidates.push((root.clone(), false));
+        for worktree in checkout_worktrees(root).await {
+            candidates.push((worktree, false));
+        }
+    }
+    for folder in recorded_folders(namespace) {
+        candidates.push((folder, false));
+    }
+    for worktree in in_progress_worktrees(store, namespace).await {
+        candidates.push((PathBuf::from(worktree), true));
+    }
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+    let namespace = namespace.to_string();
+    match tokio::task::spawn_blocking(move || {
+        authorized_folders(&namespace, registry_root.as_deref(), candidates)
+    })
+    .await
+    {
+        Ok(folders) => folders,
+        Err(err) => {
+            tracing::warn!(
+                operation = "rules_sync",
+                error = %err,
+                "the blocking folder check failed"
+            );
+            Vec::new()
+        }
+    }
+}
+
+/// The candidates that resolve to a folder of `namespace`, de-duplicated by
+/// canonical path, through the verdict cache.
+fn authorized_folders(
+    namespace: &str,
+    registry_root: Option<&Path>,
+    candidates: Vec<(PathBuf, bool)>,
+) -> Vec<PathBuf> {
+    let homes = session_home_dirs();
+    let now = Instant::now();
+    let ns_key = namespace.to_ascii_lowercase();
+    let mut out: Vec<PathBuf> = Vec::new();
+    for (candidate, stored) in candidates {
+        let key: VerdictKey = (
+            ns_key.clone(),
+            candidate.clone(),
+            registry_root.map(Path::to_path_buf),
+        );
+        let cached = FOLDER_VERDICTS
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&key)
+            .filter(|(at, _)| now.duration_since(*at) < DISCOVERY_TTL)
+            .map(|(_, verdict)| verdict.clone());
+        let verdict = match cached {
+            Some(verdict) => verdict,
+            None => {
+                let verdict = check_folder(&candidate, stored, namespace, registry_root, &homes);
+                let mut verdicts = FOLDER_VERDICTS.lock().unwrap_or_else(|p| p.into_inner());
+                verdicts.retain(|_, (at, _)| now.duration_since(*at) < DISCOVERY_TTL);
+                verdicts.insert(key, (now, verdict.clone()));
+                verdict
+            }
+        };
+        if let Some(folder) = verdict {
+            if !out.contains(&folder) {
+                out.push(folder);
+            }
+        }
+    }
+    out
+}
+
+/// `candidate` resolved and canonical when it may receive `namespace`'s
+/// session file: the negative guards pass and there is positive proof (a
+/// marker for this namespace, or the registry's checkout), as the handover
+/// sweep requires for folders it did not get from the caller.
+fn check_folder(
+    candidate: &Path,
+    stored: bool,
+    namespace: &str,
+    registry_root: Option<&Path>,
+    homes: &[PathBuf],
+) -> Option<PathBuf> {
+    // A claim's worktree is stored data, not a checked path: resolve it the
+    // way the handover sweep does before trusting it.
+    let resolved = if stored {
+        resolve_session_root_dir(candidate)
+    } else {
+        candidate.to_path_buf()
+    };
+    let folder = dunce::canonicalize(&resolved).ok()?;
+    if !folder.is_dir() {
+        return None;
+    }
+    if let Some(reason) = session_root_denied(&folder, namespace, registry_root, homes) {
+        tracing::debug!(
+            operation = "rules_sync",
+            folder = %folder.display(),
+            namespace = %namespace,
+            reason = %reason,
+            "not writing session-file rules into a folder that is not this namespace's"
+        );
+        return None;
+    }
+    if !session_root_authorized(&folder, namespace, registry_root, false) {
+        tracing::debug!(
+            operation = "rules_sync",
+            folder = %folder.display(),
+            namespace = %namespace,
+            "not writing session-file rules into a folder with no proof it is this namespace's"
+        );
+        return None;
+    }
+    Some(folder)
+}
+
+/// The worktrees `git worktree list` reports for the checkout at `root`,
+/// cached for [`DISCOVERY_TTL`]. A failure or timeout gives none and is
+/// cached too, so a broken checkout does not cost a `git` run every sweep.
+async fn checkout_worktrees(root: &Path) -> Vec<PathBuf> {
+    let now = Instant::now();
+    if let Some((at, list)) = WORKTREE_LISTS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(root)
+    {
+        if now.duration_since(*at) < DISCOVERY_TTL {
+            return list.clone();
+        }
+    }
+    let run = tokio::process::Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["worktree", "list", "--porcelain"])
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .output();
+    let list = match tokio::time::timeout(WORKTREE_LIST_TIMEOUT, run).await {
+        Ok(Ok(out)) if out.status.success() => String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter_map(|line| line.strip_prefix("worktree "))
+            .map(|path| PathBuf::from(path.trim()))
+            .collect(),
+        Ok(Ok(out)) => {
+            tracing::debug!(
+                operation = "rules_sync",
+                root = %root.display(),
+                status = %out.status,
+                "git worktree list failed; using the other folder sources"
+            );
+            Vec::new()
+        }
+        Ok(Err(err)) => {
+            tracing::debug!(
+                operation = "rules_sync",
+                root = %root.display(),
+                error = %err,
+                "could not run git worktree list; using the other folder sources"
+            );
+            Vec::new()
+        }
+        Err(_) => {
+            tracing::warn!(
+                operation = "rules_sync",
+                root = %root.display(),
+                "git worktree list took longer than 2 s; using the other folder sources"
+            );
+            Vec::new()
+        }
+    };
+    let mut lists = WORKTREE_LISTS.lock().unwrap_or_else(|p| p.into_inner());
+    lists.retain(|_, (at, _)| now.duration_since(*at) < DISCOVERY_TTL);
+    lists.insert(root.to_path_buf(), (now, list.clone()));
+    list
+}
+
+/// Each namespace's in-progress task worktrees, with when they were read.
+static TASK_WORKTREES: LazyLock<Mutex<HashMap<String, (Instant, Vec<String>)>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// The worktrees the namespace's in-progress tasks recorded, kept for
+/// [`DISCOVERY_TTL`]: listing every task of every namespace is the largest
+/// store cost of a sweep, and a claim's own session-file write already records
+/// its folder, so this source matters mainly after a daemon restart. A failed
+/// listing gives none and is not kept, so the next sweep tries again.
+async fn in_progress_worktrees(store: &Arc<dyn VectorStore>, namespace: &str) -> Vec<String> {
+    let now = Instant::now();
+    let key = namespace.to_ascii_lowercase();
+    if let Some((at, list)) = TASK_WORKTREES
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(&key)
+    {
+        if now.duration_since(*at) < DISCOVERY_TTL {
+            return list.clone();
+        }
+    }
+    let rows = match store.list(namespace, None, Some("task")).await {
+        Ok(rows) => rows,
+        Err(err) => {
+            tracing::debug!(
+                operation = "rules_sync",
+                namespace = %namespace,
+                error = %err,
+                "could not list the namespace's tasks; using the other folder sources"
+            );
+            return Vec::new();
+        }
+    };
+    let now_ts = chrono::Utc::now().timestamp();
+    let list: Vec<String> = rows
+        .iter()
+        .filter(|row| {
+            gate::is_task(row)
+                && !gate::is_retired(&row.payload.metadata, now_ts)
+                && gate::task_status(row) == Status::InProgress
+        })
+        .filter_map(gate::task_worktree)
+        .collect();
+    let mut cached = TASK_WORKTREES.lock().unwrap_or_else(|p| p.into_inner());
+    cached.retain(|_, (at, _)| now.duration_since(*at) < DISCOVERY_TTL);
+    cached.insert(key, (now, list.clone()));
+    list
+}
+
+/// The `global` rows a sweep has read, shared by every namespace it checks.
+type GlobalRows = Option<Result<Vec<SearchResult>, String>>;
+
+/// `namespace`'s public Golden Rules, as [`super::try_collect_golden_rules_public`]
+/// reads them, except that the `global` listing every namespace shares is
+/// read at most once per sweep. A failed read is an error, never "no rules".
+async fn public_golden_rules(
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+    global: &mut GlobalRows,
+) -> anyhow::Result<Vec<SearchResult>> {
+    if global.is_none() {
+        *global = Some(
+            store
+                .list("global", None, None)
+                .await
+                .map_err(|e| e.to_string()),
+        );
+    }
+    let global_rows = match global {
+        Some(Ok(rows)) => rows.clone(),
+        Some(Err(err)) => anyhow::bail!("{err}"),
+        None => Vec::new(),
+    };
+    let project_rows = if namespace == "global" {
+        Vec::new()
+    } else {
+        store.list_pinned(namespace).await?
+    };
+    Ok(super::golden_rules_among_public(global_rows, project_rows))
+}
+
+/// Read `namespace`'s public Golden Rules once, before any lock (no store read
+/// may run under the session-file lock), then bring each folder's file up to
+/// date. A failed read leaves every file as it is: a file must never lose its
+/// rules because the store could not be read.
+async fn sync_namespace(
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+    folders: &[PathBuf],
+    global: &mut GlobalRows,
+) -> SyncReport {
+    let mut report = SyncReport::default();
+    let rules = match public_golden_rules(store, namespace, global).await {
+        Ok(rules) => rules,
+        Err(err) => {
+            tracing::warn!(
+                operation = "rules_sync",
+                namespace = %namespace,
+                error = %err,
+                "could not read Golden Rules; leaving this namespace's session files as they are"
+            );
+            report.failed += folders.len();
+            return report;
+        }
+    };
+    let rules = Arc::new(rules);
+    for folder in folders {
+        let outcome = sync_folder(namespace, folder, &rules).await;
+        match outcome {
+            FolderOutcome::Written => report.written += 1,
+            FolderOutcome::Unchanged => report.unchanged += 1,
+            FolderOutcome::Skipped(reason) => {
+                tracing::debug!(
+                    operation = "rules_sync",
+                    folder = %folder.display(),
+                    namespace = %namespace,
+                    reason = %reason,
+                    "skipped a session file"
+                );
+                report.skipped += 1;
+            }
+            FolderOutcome::Failed(cause) => {
+                tracing::warn!(
+                    operation = "rules_sync",
+                    folder = %folder.display(),
+                    namespace = %namespace,
+                    error = %cause,
+                    "could not bring the session file's Golden Rules up to date"
+                );
+                report.failed += 1;
+            }
+        }
+    }
+    report
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum FolderOutcome {
+    Written,
+    Unchanged,
+    Skipped(String),
+    Failed(String),
+}
+
+/// One folder, under both session-file locks in the documented order. Either
+/// lock that is busy past [`LOCK_ATTEMPT`] skips the folder until the next
+/// sweep.
+async fn sync_folder(
+    namespace: &str,
+    folder: &Path,
+    rules: &Arc<Vec<SearchResult>>,
+) -> FolderOutcome {
+    let Ok(_session_guard) = tokio::time::timeout(LOCK_ATTEMPT, SESSION_FILE_LOCK.lock()).await
+    else {
+        return FolderOutcome::Skipped("the session-file lock is busy".to_string());
+    };
+    let namespace = namespace.to_string();
+    let folder = folder.to_path_buf();
+    let rules = Arc::clone(rules);
+    match tokio::task::spawn_blocking(move || rewrite_rules(&namespace, &folder, &rules)).await {
+        Ok(outcome) => outcome,
+        Err(err) => FolderOutcome::Failed(format!("the blocking session-file task failed: {err}")),
+    }
+}
+
+/// Replace only `golden_rules` in the session file at `folder` when the
+/// current rules, packed against the file's own handoff note, differ from it.
+/// Caller holds [`SESSION_FILE_LOCK`].
+fn rewrite_rules(namespace: &str, folder: &Path, rules: &[SearchResult]) -> FolderOutcome {
+    let ns_dir = folder.join(".NeuroStrata");
+    let path = active_session_path(folder);
+    match std::fs::symlink_metadata(&path) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+            return FolderOutcome::Skipped("not a regular session file".to_string());
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return FolderOutcome::Skipped("no session file".to_string());
+        }
+        Err(err) => {
+            return FolderOutcome::Failed(format!("could not stat the session file: {err}"))
+        }
+    }
+    if let Err(err) = session_state_is_safe(&ns_dir, &path) {
+        return FolderOutcome::Skipped(format!("an unsafe session path ({err})"));
+    }
+    // The folder verdict is cached; a marker that changed since must still
+    // keep another namespace's folder out.
+    if let Ok(Some(found)) = crate::root_marker::find_root_marker(folder) {
+        if !found.config.namespace.eq_ignore_ascii_case(namespace) {
+            return FolderOutcome::Skipped(format!(
+                "a root marker for namespace '{}'",
+                found.config.namespace
+            ));
+        }
+    }
+    let _file_lock = match SessionFileLock::acquire_blocking_within(&path, LOCK_ATTEMPT) {
+        Ok(lock) => lock,
+        Err(err) if err.kind() == std::io::ErrorKind::TimedOut => {
+            return FolderOutcome::Skipped(
+                "the session file is locked by another writer".to_string(),
+            );
+        }
+        Err(err) => {
+            return FolderOutcome::Failed(format!("could not lock the session file: {err}"))
+        }
+    };
+    let text = match read_bounded(&path) {
+        Ok(Some(text)) => text,
+        Ok(None) => {
+            return FolderOutcome::Skipped(
+                "the session file is past the plugins' size limit".to_string(),
+            );
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return FolderOutcome::Skipped("no session file".to_string());
+        }
+        Err(err) => {
+            return FolderOutcome::Failed(format!("could not read the session file: {err}"))
+        }
+    };
+    let Some(mut active) = serde_json::from_str::<Value>(&text)
+        .ok()
+        .and_then(|v| match v {
+            Value::Object(map) => Some(map),
+            _ => None,
+        })
+    else {
+        return FolderOutcome::Skipped("not a JSON object".to_string());
+    };
+    // An absent namespace comes from older writers; the folder already has
+    // positive proof that it is this namespace's.
+    match active.get("namespace") {
+        None => {}
+        Some(Value::String(existing))
+            if existing.trim().is_empty() || existing.trim().eq_ignore_ascii_case(namespace) => {}
+        Some(other) => {
+            return FolderOutcome::Skipped(format!("the file names namespace {other}"));
+        }
+    }
+    let handoff = match active.get("handoff_note") {
+        None => None,
+        Some(Value::String(note)) => Some(note.clone()),
+        Some(_) => {
+            return FolderOutcome::Skipped("a handoff note that is not a string".to_string())
+        }
+    };
+    let (_, lines) = session_start_sections(handoff.as_deref(), rules);
+    if rules_match(&active, &lines) {
+        return FolderOutcome::Unchanged;
+    }
+    active.insert("golden_rules".to_string(), json!(lines));
+    let serialized = match serde_json::to_string_pretty(&Value::Object(active)) {
+        Ok(text) => text,
+        Err(err) => {
+            return FolderOutcome::Failed(format!("could not encode the session file: {err}"))
+        }
+    };
+    if serialized.len() > SESSION_FILE_MAX_BYTES {
+        return FolderOutcome::Skipped(
+            "the rewritten file would pass the plugins' size limit".to_string(),
+        );
+    }
+    match harness_plugins::write_atomically(&path, &serialized) {
+        Ok(()) => FolderOutcome::Written,
+        Err(err) => FolderOutcome::Failed(format!("could not write the session file: {err}")),
+    }
+}
+
+/// Whether the file already carries exactly these rule lines. A file with no
+/// `golden_rules` at all already says "no rules".
+fn rules_match(active: &Map<String, Value>, lines: &[String]) -> bool {
+    match active.get("golden_rules") {
+        None => lines.is_empty(),
+        Some(Value::Array(current)) => {
+            current.len() == lines.len()
+                && current
+                    .iter()
+                    .zip(lines)
+                    .all(|(have, want)| have.as_str() == Some(want.as_str()))
+        }
+        Some(_) => false,
+    }
+}
+
+/// The file's text, or `None` when it is larger than the plugins accept.
+fn read_bounded(path: &Path) -> std::io::Result<Option<String>> {
+    use std::io::Read;
+    let file = std::fs::File::open(path)?;
+    let mut bytes = Vec::new();
+    file.take(SESSION_FILE_MAX_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > SESSION_FILE_MAX_BYTES {
+        return Ok(None);
+    }
+    // Not UTF-8 cannot be a JSON object; the caller skips it as such.
+    Ok(Some(String::from_utf8(bytes).unwrap_or_default()))
+}
+
+#[cfg(test)]
+fn forget_recorded_folders(namespace: &str) {
+    RECORDED_FOLDERS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .remove(&namespace.to_ascii_lowercase());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::task::try_collect_golden_rules_public;
+    use crate::traits::{Embedder, MemoryPayload};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    async fn temp_store() -> Arc<dyn VectorStore> {
+        let dir = std::env::temp_dir().join(format!("ns-rules-sync-{}", uuid::Uuid::new_v4()));
+        let store: Arc<dyn VectorStore> = Arc::new(
+            crate::store::ladybug::LadybugStore::for_testing(&dir, 4).expect("open temp database"),
+        );
+        store.init("global").await.expect("create the schema");
+        store
+    }
+
+    fn emb() -> Arc<dyn Embedder> {
+        Arc::new(crate::guard::testkit::StubEmbedder)
+    }
+
+    fn unique_ns() -> String {
+        format!("Rs{}", &uuid::Uuid::new_v4().simple().to_string()[..10])
+    }
+
+    fn new_id() -> String {
+        uuid::Uuid::new_v4().to_string()
+    }
+
+    async fn put(
+        store: &Arc<dyn VectorStore>,
+        ns: &str,
+        id: &str,
+        kind: &str,
+        content: &str,
+        metadata: Value,
+    ) {
+        let vector = emb().embed(content).await.unwrap();
+        store
+            .upsert(
+                ns,
+                id,
+                vector,
+                MemoryPayload {
+                    content: content.to_string(),
+                    user_id: "tester".to_string(),
+                    memory_type: kind.to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata,
+                },
+            )
+            .await
+            .expect("seed a row");
+    }
+
+    async fn payload(store: &Arc<dyn VectorStore>, ns: &str, id: &str) -> MemoryPayload {
+        store.get(ns, id).await.unwrap().expect("row exists").1
+    }
+
+    /// Rewrite row `id` with `edit` applied to its metadata.
+    async fn edit_meta(
+        store: &Arc<dyn VectorStore>,
+        ns: &str,
+        id: &str,
+        edit: impl FnOnce(&mut Map<String, Value>),
+    ) {
+        let mut row = payload(store, ns, id).await;
+        edit(row.metadata.as_object_mut().expect("object metadata"));
+        let vector = emb().embed(&row.content).await.unwrap();
+        store
+            .upsert(ns, id, vector, row)
+            .await
+            .expect("rewrite the row");
+    }
+
+    /// Replace pinned rule `old_id` by a new pinned row, as a supersession does.
+    async fn correct_rule(store: &Arc<dyn VectorStore>, ns: &str, old_id: &str, new_text: &str) {
+        let new_id = new_id();
+        put(
+            store,
+            ns,
+            &new_id,
+            "rule",
+            new_text,
+            json!({ "pinned": true, "supersedes": [old_id] }),
+        )
+        .await;
+        let now = chrono::Utc::now().timestamp();
+        edit_meta(store, ns, old_id, move |m| {
+            m.insert("superseded_by".into(), json!(new_id));
+            m.insert("valid_to".into(), json!(now));
+        })
+        .await;
+    }
+
+    fn git(dir: &Path, args: &[&str]) {
+        let ok = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "user.email=test@example.com", "-c", "user.name=test"])
+            .args(args)
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok, "git {args:?} in {}", dir.display());
+    }
+
+    fn git_repo() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        git(dir.path(), &["init", "-q"]);
+        git(dir.path(), &["commit", "-q", "--allow-empty", "-m", "init"]);
+        dir
+    }
+
+    fn mark_root(root: &Path, ns: &str) {
+        crate::root_marker::write_new_marker(root, &crate::root_marker::RootConfig::new(ns))
+            .expect("write the root marker");
+    }
+
+    fn write_session(root: &Path, body: &str) {
+        std::fs::create_dir_all(root.join(".NeuroStrata")).unwrap();
+        std::fs::write(active_session_path(root), body).unwrap();
+    }
+
+    /// A marked folder (no git), holding `body` as its session file if given.
+    fn marked_folder(ns: &str, body: Option<&str>) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        mark_root(dir.path(), ns);
+        if let Some(body) = body {
+            write_session(dir.path(), body);
+        }
+        dir
+    }
+
+    fn session_bytes(root: &Path) -> Vec<u8> {
+        std::fs::read(active_session_path(root)).unwrap_or_default()
+    }
+
+    fn session(root: &Path) -> Value {
+        serde_json::from_slice(&session_bytes(root)).unwrap_or_else(|_| json!({}))
+    }
+
+    fn has_rule(root: &Path, text: &str) -> bool {
+        session(root)["golden_rules"].as_array().is_some_and(|a| {
+            a.iter()
+                .any(|v| v.as_str().is_some_and(|l| l.contains(text)))
+        })
+    }
+
+    async fn create_task(store: &Arc<dyn VectorStore>, ns: &str, title: &str) -> String {
+        let reply = super::super::handle_task_create(
+            json!({ "namespace": ns, "title": title, "priority": 2 }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        let parsed: Value = serde_json::from_str(&reply)
+            .unwrap_or_else(|e| panic!("create failed: {reply} -- {e}"));
+        parsed["id"].as_str().expect("id").to_string()
+    }
+
+    /// Claim a new task from `folder` through the real claim path, which
+    /// writes that folder's session file when the folder may have it.
+    async fn claim_in(
+        store: &Arc<dyn VectorStore>,
+        ns: &str,
+        folder: &Path,
+        session_id: &str,
+    ) -> String {
+        let id = create_task(store, ns, &format!("work in {session_id}")).await;
+        let reply = super::super::handle_task_claim(
+            json!({
+                "namespace": ns, "id": id, "assignee": "agent",
+                "session_id": session_id, "worktree": folder.to_string_lossy()
+            }),
+            store.clone(),
+        )
+        .await;
+        assert!(
+            !reply.starts_with("ERROR") && !reply.starts_with("BLOCKED"),
+            "{reply}"
+        );
+        id
+    }
+
+    async fn sweep_only(store: &Arc<dyn VectorStore>, namespaces: &[&str]) -> SyncReport {
+        sweep(store, Some(namespaces)).await
+    }
+
+    /// A git project for a fresh namespace: a marked registry checkout and a
+    /// linked worktree beside it, each with a session file a real claim wrote.
+    struct Project {
+        store: Arc<dyn VectorStore>,
+        ns: String,
+        repo: tempfile::TempDir,
+        _worktree_parent: tempfile::TempDir,
+        worktree: PathBuf,
+    }
+
+    impl Project {
+        fn folders(&self) -> [&Path; 2] {
+            [self.repo.path(), self.worktree.as_path()]
+        }
+    }
+
+    type Row = (String, &'static str, String, Value);
+
+    fn pinned_rule(id: &str, text: &str) -> Row {
+        (
+            id.to_string(),
+            "rule",
+            text.to_string(),
+            json!({ "pinned": true }),
+        )
+    }
+
+    /// `rows` are seeded in the project namespace before the claims write
+    /// the files.
+    async fn project_on(store: Arc<dyn VectorStore>, rows: &[Row]) -> Project {
+        let ns = unique_ns();
+        store.init(&ns).await.unwrap();
+        put(
+            &store,
+            &ns,
+            &new_id(),
+            "fact",
+            "the namespace exists",
+            json!({}),
+        )
+        .await;
+        for (id, kind, content, meta) in rows {
+            put(&store, &ns, id, kind, content, meta.clone()).await;
+        }
+        let repo = git_repo();
+        mark_root(repo.path(), &ns);
+        crate::registry::cache_project_root(
+            &store,
+            Some(&emb()),
+            &ns,
+            repo.path().to_str().unwrap(),
+        )
+        .await;
+        let parent = tempfile::tempdir().unwrap();
+        let worktree = parent.path().join("wt");
+        git(
+            repo.path(),
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "side",
+                worktree.to_str().unwrap(),
+            ],
+        );
+        let worktree = dunce::canonicalize(&worktree).unwrap();
+        claim_in(&store, &ns, repo.path(), "ses_main").await;
+        claim_in(&store, &ns, &worktree, "ses_wt").await;
+        let project = Project {
+            store,
+            ns,
+            repo,
+            _worktree_parent: parent,
+            worktree,
+        };
+        for folder in project.folders() {
+            assert!(
+                active_session_path(folder).is_file(),
+                "the claim wrote {}",
+                folder.display()
+            );
+        }
+        project
+    }
+
+    async fn project(rows: &[Row]) -> Project {
+        project_on(temp_store().await, rows).await
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn correcting_a_rule_rewrites_both_folders() {
+        let _env = crate::daemon::project_root_env_test_lock();
+        let rule = new_id();
+        let p = project(&[pinned_rule(&rule, "Project Rule: podman-old-text")]).await;
+        for folder in p.folders() {
+            assert!(has_rule(folder, "podman-old-text"), "{}", session(folder));
+        }
+        correct_rule(&p.store, &p.ns, &rule, "Project Rule: podman-new-text").await;
+
+        let report = sweep_only(&p.store, &[&p.ns]).await;
+        assert_eq!(report.written, 2, "{report:?}");
+        for folder in p.folders() {
+            assert!(has_rule(folder, "podman-new-text"), "{}", session(folder));
+            assert!(!has_rule(folder, "podman-old-text"), "{}", session(folder));
+        }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn archive_delete_move_remove_the_rule() {
+        let _env = crate::daemon::project_root_env_test_lock();
+        let (a, b, c) = (new_id(), new_id(), new_id());
+        let texts = ["rule-to-archive", "rule-to-delete", "rule-to-move"];
+        let p = project(&[
+            pinned_rule(&a, texts[0]),
+            pinned_rule(&b, texts[1]),
+            pinned_rule(&c, texts[2]),
+        ])
+        .await;
+        for folder in p.folders() {
+            for text in texts {
+                assert!(has_rule(folder, text), "{text}: {}", session(folder));
+            }
+        }
+        edit_meta(&p.store, &p.ns, &a, |m| {
+            m.insert("archived".into(), json!(true));
+        })
+        .await;
+        p.store.delete(&p.ns, &b).await.unwrap();
+        let elsewhere = unique_ns();
+        p.store.init(&elsewhere).await.unwrap();
+        p.store.relocate(&c, &p.ns, &elsewhere).await.unwrap();
+
+        let report = sweep_only(&p.store, &[&p.ns]).await;
+        assert_eq!(report.written, 2, "{report:?}");
+        for folder in p.folders() {
+            for text in texts {
+                assert!(!has_rule(folder, text), "{text}: {}", session(folder));
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn adding_and_pinning_add_it() {
+        let _env = crate::daemon::project_root_env_test_lock();
+        let plain = new_id();
+        let p = project(&[(plain.clone(), "fact", "fact-to-pin".into(), json!({}))]).await;
+        for folder in p.folders() {
+            assert!(!has_rule(folder, "fact-to-pin"), "{}", session(folder));
+        }
+        put(
+            &p.store,
+            &p.ns,
+            &new_id(),
+            "rule",
+            "rule-just-added",
+            json!({ "pinned": true }),
+        )
+        .await;
+        edit_meta(&p.store, &p.ns, &plain, |m| {
+            m.insert("pinned".into(), json!(true));
+        })
+        .await;
+
+        let report = sweep_only(&p.store, &[&p.ns]).await;
+        assert_eq!(report.written, 2, "{report:?}");
+        for folder in p.folders() {
+            assert!(has_rule(folder, "rule-just-added"), "{}", session(folder));
+            assert!(has_rule(folder, "fact-to-pin"), "{}", session(folder));
+        }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn unpin_removes_only_pin_only_rules() {
+        let _env = crate::daemon::project_root_env_test_lock();
+        let store = temp_store().await;
+        let global_rule = new_id();
+        let global_text = format!("global-rule-also-pinned-{global_rule}");
+        put(
+            &store,
+            "global",
+            &global_rule,
+            "rule",
+            &global_text,
+            json!({ "pinned": true }),
+        )
+        .await;
+        let pinned_fact = new_id();
+        let p = project_on(
+            store,
+            &[(
+                pinned_fact.clone(),
+                "fact",
+                "project-fact-pinned-only".into(),
+                json!({ "pinned": true }),
+            )],
+        )
+        .await;
+        for folder in p.folders() {
+            assert!(has_rule(folder, &global_text), "{}", session(folder));
+            assert!(
+                has_rule(folder, "project-fact-pinned-only"),
+                "{}",
+                session(folder)
+            );
+        }
+        edit_meta(&p.store, &p.ns, &pinned_fact, |m| {
+            m.insert("pinned".into(), json!(false));
+        })
+        .await;
+        edit_meta(&p.store, "global", &global_rule, |m| {
+            m.insert("pinned".into(), json!(false));
+        })
+        .await;
+
+        sweep_only(&p.store, &[&p.ns]).await;
+        for folder in p.folders() {
+            assert!(
+                !has_rule(folder, "project-fact-pinned-only"),
+                "{}",
+                session(folder)
+            );
+            assert!(has_rule(folder, &global_text), "{}", session(folder));
+        }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn global_change_reaches_two_namespaces() {
+        let _env = crate::daemon::project_root_env_test_lock();
+        let p = project(&[]).await;
+        let other = unique_ns();
+        p.store.init(&other).await.unwrap();
+        let body = json!({ "namespace": other, "golden_rules": [] }).to_string();
+        let only_recorded = marked_folder(&other, Some(&body));
+        record_session_folder(&other, only_recorded.path());
+
+        let text = format!("RULE: global-rule-for-everyone-{}", new_id());
+        put(&p.store, "global", &new_id(), "rule", &text, json!({})).await;
+        let report = sweep_only(&p.store, &[&p.ns, &other]).await;
+        assert_eq!(report.written, 3, "{report:?}");
+        for folder in p.folders().into_iter().chain([only_recorded.path()]) {
+            assert!(has_rule(folder, &text), "{}", session(folder));
+        }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn unchanged_rules_write_nothing() {
+        let _env = crate::daemon::project_root_env_test_lock();
+        let p = project(&[pinned_rule(&new_id(), "steady-rule")]).await;
+        sweep_only(&p.store, &[&p.ns]).await;
+        let stamp = |f: &Path| {
+            let path = active_session_path(f);
+            (
+                std::fs::read(&path).unwrap(),
+                std::fs::metadata(&path).unwrap().modified().unwrap(),
+            )
+        };
+        let before: Vec<_> = p.folders().iter().map(|f| stamp(f)).collect();
+        std::thread::sleep(Duration::from_millis(20));
+
+        let report = sweep_only(&p.store, &[&p.ns]).await;
+        assert_eq!(
+            (report.written, report.unchanged, report.failed),
+            (0, 2, 0),
+            "{report:?}"
+        );
+        for (folder, was) in p.folders().iter().zip(before) {
+            assert_eq!(stamp(folder), was, "{}", folder.display());
+        }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn stale_snapshot_is_fixed_by_next_sweep() {
+        let _env = crate::daemon::project_root_env_test_lock();
+        let rule = new_id();
+        let p = project(&[pinned_rule(&rule, "snapshot-old-rule")]).await;
+        let old_rules = try_collect_golden_rules_public(&p.store, &p.ns)
+            .await
+            .unwrap();
+        correct_rule(&p.store, &p.ns, &rule, "snapshot-new-rule").await;
+        // A slower snapshot that collected the rules before the correction
+        // writes them after it, through the real refresh path.
+        super::super::refresh_active_session_file(
+            &p.store,
+            p.repo.path(),
+            &p.ns,
+            &old_rules,
+            None,
+            None,
+        )
+        .await;
+        assert!(
+            has_rule(p.repo.path(), "snapshot-old-rule"),
+            "{}",
+            session(p.repo.path())
+        );
+
+        sweep_only(&p.store, &[&p.ns]).await;
+        for folder in p.folders() {
+            assert!(has_rule(folder, "snapshot-new-rule"), "{}", session(folder));
+            assert!(
+                !has_rule(folder, "snapshot-old-rule"),
+                "{}",
+                session(folder)
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn failed_rules_read_leaves_files_as_is() {
+        let _env = crate::daemon::project_root_env_test_lock();
+        let rule = new_id();
+        let p = project(&[pinned_rule(&rule, "kept-on-failure")]).await;
+        correct_rule(&p.store, &p.ns, &rule, "never-written-on-failure").await;
+        let before: Vec<Vec<u8>> = p.folders().iter().map(|f| session_bytes(f)).collect();
+        let failing: Arc<dyn VectorStore> = Arc::new(ProbeStore::new(p.store.clone(), true));
+
+        let report = sweep_only(&failing, &[&p.ns]).await;
+        assert_eq!((report.written, report.failed), (0, 2), "{report:?}");
+        for (folder, bytes) in p.folders().iter().zip(before) {
+            assert_eq!(session_bytes(folder), bytes, "{}", folder.display());
+        }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn empty_rules_result_clears_rules() {
+        let _env = crate::daemon::project_root_env_test_lock();
+        let rule = new_id();
+        let p = project(&[pinned_rule(&rule, "the-last-rule")]).await;
+        for folder in p.folders() {
+            assert!(has_rule(folder, "the-last-rule"), "{}", session(folder));
+        }
+        p.store.delete(&p.ns, &rule).await.unwrap();
+
+        let report = sweep_only(&p.store, &[&p.ns]).await;
+        assert_eq!(report.written, 2, "{report:?}");
+        for folder in p.folders() {
+            assert_eq!(
+                session(folder)["golden_rules"],
+                json!([]),
+                "{}",
+                session(folder)
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn other_fields_keep_their_values() {
+        let _env = crate::daemon::project_root_env_test_lock();
+        let p = project(&[pinned_rule(&new_id(), "fresh-rule-text")]).await;
+        // Compact, oddly ordered and spaced: the rewrite may re-serialize it,
+        // but every value other than the rules must survive.
+        let body = format!(
+            concat!(
+                "{{\"zeta\":{{\"nested\":[1,2.5,{{\"y\":null}}],\"flag\":true}},  ",
+                "\"golden_rules\":[\"[rule] gone: stale\"],\"namespace\":\"{ns}\",",
+                "\"handoff_note\":\"pick up where we left off\",\"task_id\":\"t-1\",",
+                "\"session_id\":\"ses_a\",\"updated_at\":1700000000123,\"sessions\":{{",
+                "\"ses_a\":{{\"task_id\":\"t-1\",\"task_ids\":[\"t-1\",\"t-2\"],",
+                "\"status\":\"in_progress\",\"updated_at\":5}},",
+                "\"ses_b\":{{\"task_id\":\"t-3\",\"status\":\"in_progress\",",
+                "\"attestation\":\"opaque\"}}}}}}"
+            ),
+            ns = p.ns
+        );
+        write_session(p.repo.path(), &body);
+        let before: Value = serde_json::from_str(&body).unwrap();
+
+        sweep_only(&p.store, &[&p.ns]).await;
+        let after = session(p.repo.path());
+        let (before, after) = (before.as_object().unwrap(), after.as_object().unwrap());
+        let keys = |m: &Map<String, Value>| m.keys().cloned().collect::<BTreeSet<_>>();
+        assert_eq!(keys(before), keys(after));
+        for (key, value) in before {
+            if key != "golden_rules" {
+                assert_eq!(&after[key], value, "{key}");
+            }
+        }
+        assert!(has_rule(p.repo.path(), "fresh-rule-text"), "{after:?}");
+        assert!(!has_rule(p.repo.path(), "stale"), "{after:?}");
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn skips_missing_nonobject_foreign_and_bad_handoff() {
+        let _env = crate::daemon::project_root_env_test_lock();
+        let store = temp_store().await;
+        let ns = unique_ns();
+        store.init(&ns).await.unwrap();
+        put(
+            &store,
+            &ns,
+            &new_id(),
+            "rule",
+            "skip-test-rule",
+            json!({ "pinned": true }),
+        )
+        .await;
+        let stale = |extra: Value| {
+            let mut body = json!({ "golden_rules": ["[rule] old: stale"] });
+            body.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            body.to_string()
+        };
+        let missing = marked_folder(&ns, None);
+        let non_object = marked_folder(&ns, Some("[]"));
+        let foreign = marked_folder(&ns, Some(&stale(json!({ "namespace": "SomeoneElse" }))));
+        let bad_handoff = marked_folder(
+            &ns,
+            Some(&stale(json!({ "namespace": ns, "handoff_note": 5 }))),
+        );
+        let no_handoff = marked_folder(&ns, Some(&stale(json!({ "namespace": ns }))));
+        let no_namespace = marked_folder(&ns, Some(&stale(json!({}))));
+        let kept = [&non_object, &foreign, &bad_handoff];
+        for dir in [&missing, &no_handoff, &no_namespace]
+            .iter()
+            .chain(kept.iter())
+        {
+            record_session_folder(&ns, dir.path());
+        }
+        let before: Vec<Vec<u8>> = kept.iter().map(|d| session_bytes(d.path())).collect();
+
+        let report = sweep_only(&store, &[&ns]).await;
+        assert_eq!((report.written, report.failed), (2, 0), "{report:?}");
+        assert!(
+            !active_session_path(missing.path()).exists(),
+            "a missing file is not created"
+        );
+        for (dir, bytes) in kept.iter().zip(before) {
+            assert_eq!(session_bytes(dir.path()), bytes, "{}", dir.path().display());
+        }
+        for dir in [&no_handoff, &no_namespace] {
+            assert!(
+                has_rule(dir.path(), "skip-test-rule"),
+                "{}",
+                session(dir.path())
+            );
+            assert!(!has_rule(dir.path(), "stale"), "{}", session(dir.path()));
+        }
+        assert_eq!(
+            session(no_namespace.path()).get("namespace"),
+            None,
+            "no field is added"
+        );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn oversize_result_is_skipped() {
+        let _env = crate::daemon::project_root_env_test_lock();
+        let store = temp_store().await;
+        let ns = unique_ns();
+        store.init(&ns).await.unwrap();
+        put(
+            &store,
+            &ns,
+            &new_id(),
+            "rule",
+            "a rule long enough to push the file over its limit",
+            json!({ "pinned": true }),
+        )
+        .await;
+        // Just under the limit until the rule line is added.
+        let base = json!({ "namespace": ns, "golden_rules": [], "pad": "" });
+        let base_len = serde_json::to_string_pretty(&base).unwrap().len();
+        let mut near = base.clone();
+        near["pad"] = json!("x".repeat(SESSION_FILE_MAX_BYTES - base_len - 8));
+        let near_body = serde_json::to_string_pretty(&near).unwrap();
+        assert!(near_body.len() <= SESSION_FILE_MAX_BYTES);
+        let mut over = base;
+        over["pad"] = json!("x".repeat(SESSION_FILE_MAX_BYTES));
+        let over_body = serde_json::to_string_pretty(&over).unwrap();
+        let near_dir = marked_folder(&ns, Some(&near_body));
+        let over_dir = marked_folder(&ns, Some(&over_body));
+        record_session_folder(&ns, near_dir.path());
+        record_session_folder(&ns, over_dir.path());
+
+        let report = sweep_only(&store, &[&ns]).await;
+        assert_eq!(
+            (report.written, report.skipped, report.failed),
+            (0, 2, 0),
+            "{report:?}"
+        );
+        assert_eq!(session_bytes(near_dir.path()), near_body.as_bytes());
+        assert_eq!(session_bytes(over_dir.path()), over_body.as_bytes());
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn unauthorized_folder_is_not_written() {
+        let _env = crate::daemon::project_root_env_test_lock();
+        let p = project(&[pinned_rule(&new_id(), "authorized-only-rule")]).await;
+        let stale = json!({ "namespace": p.ns, "golden_rules": ["[rule] old: stale"] }).to_string();
+        // From the record: a markerless folder outside the registry checkout.
+        let recorded = tempfile::tempdir().unwrap();
+        write_session(recorded.path(), &stale);
+        record_session_folder(&p.ns, recorded.path());
+        // An older writer's file without a namespace proves nothing either.
+        let unnamed = tempfile::tempdir().unwrap();
+        let unnamed_body = json!({ "golden_rules": ["[rule] old: stale"] }).to_string();
+        write_session(unnamed.path(), &unnamed_body);
+        record_session_folder(&p.ns, unnamed.path());
+        // From a claim: another git checkout with no marker. The claim itself
+        // refuses to write there, so the file is put in place by hand.
+        let foreign_repo = git_repo();
+        let foreign_task = claim_in(&p.store, &p.ns, foreign_repo.path(), "ses_foreign").await;
+        let row = SearchResult {
+            id: foreign_task.clone(),
+            score: 0.0,
+            payload: payload(&p.store, &p.ns, &foreign_task).await,
+            evidence: None,
+        };
+        let claimed_in = gate::task_worktree(&row).expect("the claim records its worktree");
+        assert!(
+            crate::paths::same_location(&claimed_in, &foreign_repo.path().to_string_lossy()),
+            "{claimed_in}"
+        );
+        write_session(foreign_repo.path(), &stale);
+
+        sweep_only(&p.store, &[&p.ns]).await;
+        assert_eq!(session_bytes(recorded.path()), stale.as_bytes());
+        assert_eq!(session_bytes(unnamed.path()), unnamed_body.as_bytes());
+        assert_eq!(session_bytes(foreign_repo.path()), stale.as_bytes());
+        assert!(has_rule(p.repo.path(), "authorized-only-rule"));
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn busy_folder_does_not_stop_others() {
+        let _env = crate::daemon::project_root_env_test_lock();
+        let rule = new_id();
+        let p = project(&[pinned_rule(&rule, "busy-old-rule")]).await;
+        correct_rule(&p.store, &p.ns, &rule, "busy-new-rule").await;
+        let held = SessionFileLock::acquire_blocking(&active_session_path(p.repo.path()))
+            .expect("hold the cross-process lock");
+
+        let report = sweep_only(&p.store, &[&p.ns]).await;
+        assert_eq!((report.written, report.skipped), (1, 1), "{report:?}");
+        assert!(
+            has_rule(&p.worktree, "busy-new-rule"),
+            "{}",
+            session(&p.worktree)
+        );
+        assert!(
+            has_rule(p.repo.path(), "busy-old-rule"),
+            "{}",
+            session(p.repo.path())
+        );
+
+        drop(held);
+        let report = sweep_only(&p.store, &[&p.ns]).await;
+        assert_eq!(report.written, 1, "{report:?}");
+        assert!(
+            has_rule(p.repo.path(), "busy-new-rule"),
+            "{}",
+            session(p.repo.path())
+        );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn claim_worktree_without_registry_row_is_checked() {
+        let _env = crate::daemon::project_root_env_test_lock();
+        let store = temp_store().await;
+        let ns = unique_ns();
+        store.init(&ns).await.unwrap();
+        let rule = new_id();
+        put(
+            &store,
+            &ns,
+            &rule,
+            "rule",
+            "no-registry-old",
+            json!({ "pinned": true }),
+        )
+        .await;
+        let repo = git_repo();
+        mark_root(repo.path(), &ns);
+        claim_in(&store, &ns, repo.path(), "ses_noreg").await;
+        assert!(registry_project_root(&store, &ns).await.unwrap().is_none());
+        assert!(
+            has_rule(repo.path(), "no-registry-old"),
+            "{}",
+            session(repo.path())
+        );
+        // Only the claim's worktree can lead the sweep here.
+        forget_recorded_folders(&ns);
+        correct_rule(&store, &ns, &rule, "no-registry-new").await;
+
+        let report = sweep_only(&store, &[&ns]).await;
+        assert_eq!(report.written, 1, "{report:?}");
+        assert!(
+            has_rule(repo.path(), "no-registry-new"),
+            "{}",
+            session(repo.path())
+        );
+    }
+
+    /// The sweep shares one `global` read across namespaces; each namespace
+    /// still gets exactly the rules the claim and snapshot paths read.
+    #[tokio::test]
+    async fn shared_global_read_matches_the_rules_read() {
+        let store = temp_store().await;
+        put(
+            &store,
+            "global",
+            &new_id(),
+            "rule",
+            "a global rule",
+            json!({}),
+        )
+        .await;
+        let (a, b) = (unique_ns(), unique_ns());
+        for (ns, text) in [(&a, "rule of a"), (&b, "rule of b")] {
+            store.init(ns).await.unwrap();
+            put(
+                &store,
+                ns,
+                &new_id(),
+                "fact",
+                text,
+                json!({ "pinned": true }),
+            )
+            .await;
+        }
+        let ids = |rows: Vec<SearchResult>| rows.into_iter().map(|r| r.id).collect::<Vec<_>>();
+        let mut global = None;
+        for ns in [&a, &b] {
+            let shared = public_golden_rules(&store, ns, &mut global).await.unwrap();
+            let direct = try_collect_golden_rules_public(&store, ns).await.unwrap();
+            assert_eq!(shared.len(), 2, "{ns}");
+            assert_eq!(ids(shared), ids(direct), "{ns}");
+        }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_claim_write_records_its_folder() {
+        let _env = crate::daemon::project_root_env_test_lock();
+        let p = project(&[]).await;
+        let recorded = recorded_folders(&p.ns);
+        for folder in p.folders() {
+            let canonical = dunce::canonicalize(folder).unwrap();
+            assert!(
+                recorded.contains(&canonical),
+                "{} in {recorded:?}",
+                canonical.display()
+            );
+        }
+    }
+
+    /// The cost of one sweep over a COPY of a real store. Set
+    /// NEUROSTRATA_RULES_SYNC_STORE_COPY to the copied `ladybug.db` and
+    /// NEUROSTRATA_RULES_SYNC_DIMS to its embedding size (default 768). Never
+    /// point it at a live daemon's database.
+    #[ignore = "needs a copied store: NEUROSTRATA_RULES_SYNC_STORE_COPY"]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn sweep_cost_on_a_store_copy() {
+        let db = std::env::var("NEUROSTRATA_RULES_SYNC_STORE_COPY")
+            .expect("set NEUROSTRATA_RULES_SYNC_STORE_COPY to a copied ladybug.db");
+        let dims = std::env::var("NEUROSTRATA_RULES_SYNC_DIMS")
+            .ok()
+            .and_then(|d| d.parse().ok())
+            .unwrap_or(768);
+        let inner: Arc<dyn VectorStore> =
+            Arc::new(crate::store::LadybugStore::new(&db, dims).expect("open store copy"));
+        let probe = Arc::new(ProbeStore::new(inner, false));
+        let store: Arc<dyn VectorStore> = probe.clone();
+        for round in ["cold", "warm"] {
+            probe.reset();
+            let report = sync_golden_rules_once(&store).await;
+            println!(
+                "rules_sync cost ({round}): written={} unchanged={} skipped={} failed={} \
+                 store_reads={} rows={} elapsed_ms={}",
+                report.written,
+                report.unchanged,
+                report.skipped,
+                report.failed,
+                probe.reads.load(Ordering::SeqCst),
+                probe.rows.load(Ordering::SeqCst),
+                report.elapsed.as_millis()
+            );
+            println!("  by read: {}", probe.breakdown());
+        }
+        // The folders a copy names may not exist on this machine, so the sweep
+        // above can skip every rules read. This is the store side of a sweep
+        // in which every namespace it knows has a folder to check.
+        // Which namespaces would have a folder: a registry root or a task in
+        // progress. Decided before the counters start.
+        let names = store.list_namespaces().await.unwrap();
+        let mut known = Vec::new();
+        for ns in &names {
+            let registry = registry_project_root(&store, ns).await.ok().flatten();
+            let tasks = store.list(ns, None, Some("task")).await.unwrap_or_default();
+            let working = tasks
+                .iter()
+                .any(|r| gate::task_status(r) == Status::InProgress);
+            if registry.is_some() || working {
+                known.push(ns.clone());
+            }
+        }
+        probe.reset();
+        let started = Instant::now();
+        let mut global = None;
+        let mut rules = 0usize;
+        for ns in store.list_namespaces().await.unwrap() {
+            namespace_folders(&store, &ns).await;
+            if known.contains(&ns) {
+                rules += public_golden_rules(&store, &ns, &mut global)
+                    .await
+                    .map(|r| r.len())
+                    .unwrap_or(0);
+            }
+        }
+        let known = known.len();
+        println!(
+            "rules_sync store side: namespaces={} known={known} golden_rules={rules} \
+             store_reads={} rows={} elapsed_ms={}",
+            names.len(),
+            probe.reads.load(Ordering::SeqCst),
+            probe.rows.load(Ordering::SeqCst),
+            started.elapsed().as_millis()
+        );
+        println!("  by read: {}", probe.breakdown());
+    }
+
+    /// Delegates to a real store, counting reads and rows, and can fail the
+    /// two reads behind the Golden Rules.
+    struct ProbeStore {
+        inner: Arc<dyn VectorStore>,
+        fail_rules: AtomicBool,
+        reads: AtomicUsize,
+        rows: AtomicUsize,
+        /// Per read kind: calls, rows and time spent.
+        spent: Mutex<std::collections::BTreeMap<String, (usize, usize, Duration)>>,
+    }
+
+    impl ProbeStore {
+        fn new(inner: Arc<dyn VectorStore>, fail_rules: bool) -> Self {
+            Self {
+                inner,
+                fail_rules: AtomicBool::new(fail_rules),
+                reads: AtomicUsize::new(0),
+                rows: AtomicUsize::new(0),
+                spent: Mutex::new(std::collections::BTreeMap::new()),
+            }
+        }
+
+        fn count<T>(&self, kind: &str, rows: &anyhow::Result<Vec<T>>, took: Duration) {
+            let n = rows.as_ref().map(Vec::len).unwrap_or(0);
+            self.tally(kind, n, took);
+        }
+
+        fn tally(&self, kind: &str, n: usize, took: Duration) {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            self.rows.fetch_add(n, Ordering::SeqCst);
+            let mut spent = self.spent.lock().unwrap();
+            let entry = spent.entry(kind.to_string()).or_default();
+            entry.0 += 1;
+            entry.1 += n;
+            entry.2 += took;
+        }
+
+        fn reset(&self) {
+            self.reads.store(0, Ordering::SeqCst);
+            self.rows.store(0, Ordering::SeqCst);
+            self.spent.lock().unwrap().clear();
+        }
+
+        fn breakdown(&self) -> String {
+            self.spent
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(k, (calls, rows, took))| {
+                    format!("{k}: calls={calls} rows={rows} ms={}", took.as_millis())
+                })
+                .collect::<Vec<_>>()
+                .join("; ")
+        }
+    }
+
+    impl crate::traits::AsAny for ProbeStore {
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl VectorStore for ProbeStore {
+        async fn init(&self, namespace: &str) -> anyhow::Result<()> {
+            self.inner.init(namespace).await
+        }
+
+        async fn active_generation_snapshot(
+            &self,
+            namespace: &str,
+        ) -> anyhow::Result<Vec<(String, u64, u64)>> {
+            self.inner.active_generation_snapshot(namespace).await
+        }
+
+        async fn upsert(
+            &self,
+            namespace: &str,
+            id: &str,
+            vector: Vec<f32>,
+            payload: MemoryPayload,
+        ) -> anyhow::Result<crate::traits::UpsertReport> {
+            self.inner.upsert(namespace, id, vector, payload).await
+        }
+
+        async fn search(
+            &self,
+            namespace: &str,
+            vector: Vec<f32>,
+            limit: usize,
+            include_tasks: bool,
+            include_archived: bool,
+        ) -> anyhow::Result<Vec<SearchResult>> {
+            self.inner
+                .search(namespace, vector, limit, include_tasks, include_archived)
+                .await
+        }
+
+        async fn delete(&self, namespace: &str, id: &str) -> anyhow::Result<()> {
+            self.inner.delete(namespace, id).await
+        }
+
+        async fn clear_ingested(&self, namespace: &str) -> anyhow::Result<()> {
+            self.inner.clear_ingested(namespace).await
+        }
+
+        async fn relink_edges(&self, namespace: &str, source_key: &str) -> anyhow::Result<usize> {
+            self.inner.relink_edges(namespace, source_key).await
+        }
+
+        async fn list(
+            &self,
+            namespace: &str,
+            user_id: Option<&str>,
+            memory_type: Option<&str>,
+        ) -> anyhow::Result<Vec<SearchResult>> {
+            if namespace == "global" && self.fail_rules.load(Ordering::SeqCst) {
+                anyhow::bail!("injected rules read failure");
+            }
+            let started = Instant::now();
+            let out = self.inner.list(namespace, user_id, memory_type).await;
+            let kind = match (namespace, memory_type) {
+                ("global", _) => "list global",
+                (_, Some("task")) => "list tasks",
+                _ => "list other",
+            };
+            self.count(kind, &out, started.elapsed());
+            out
+        }
+
+        async fn list_pinned(&self, namespace: &str) -> anyhow::Result<Vec<SearchResult>> {
+            if self.fail_rules.load(Ordering::SeqCst) {
+                anyhow::bail!("injected rules read failure");
+            }
+            let started = Instant::now();
+            let out = self.inner.list_pinned(namespace).await;
+            self.count("list_pinned", &out, started.elapsed());
+            out
+        }
+
+        async fn list_metadata_containing(
+            &self,
+            namespace: &str,
+            needle: &str,
+        ) -> anyhow::Result<Vec<SearchResult>> {
+            let started = Instant::now();
+            let out = self.inner.list_metadata_containing(namespace, needle).await;
+            self.count("list_metadata_containing", &out, started.elapsed());
+            out
+        }
+
+        async fn list_marked_registry_rows(
+            &self,
+            namespace: &str,
+            limit: usize,
+        ) -> anyhow::Result<Vec<SearchResult>> {
+            let started = Instant::now();
+            let out = self.inner.list_marked_registry_rows(namespace, limit).await;
+            self.count("list_marked_registry_rows", &out, started.elapsed());
+            out
+        }
+
+        async fn get(
+            &self,
+            namespace: &str,
+            id: &str,
+        ) -> anyhow::Result<Option<(Vec<f32>, MemoryPayload)>> {
+            let started = Instant::now();
+            let out = self.inner.get(namespace, id).await;
+            let n = usize::from(matches!(&out, Ok(Some(_))));
+            self.tally("get", n, started.elapsed());
+            out
+        }
+
+        async fn relocate(
+            &self,
+            id: &str,
+            from: &str,
+            to: &str,
+        ) -> anyhow::Result<crate::traits::RelocateOutcome> {
+            self.inner.relocate(id, from, to).await
+        }
+
+        async fn list_namespaces(&self) -> anyhow::Result<Vec<String>> {
+            let started = Instant::now();
+            let out = self.inner.list_namespaces().await;
+            self.count("list_namespaces", &out, started.elapsed());
+            out
+        }
+
+        async fn export_graph(
+            &self,
+            include_retired: bool,
+            include_archived: bool,
+            project_contexts: &HashMap<String, PathBuf>,
+            anchor_override: Option<&crate::source_context::ScopedAnchorOverride>,
+        ) -> anyhow::Result<Value> {
+            self.inner
+                .export_graph(
+                    include_retired,
+                    include_archived,
+                    project_contexts,
+                    anchor_override,
+                )
+                .await
+        }
+
+        async fn increment_access_count(&self, namespace: &str, id: &str) -> anyhow::Result<()> {
+            self.inner.increment_access_count(namespace, id).await
+        }
+
+        async fn export_database(&self, dir: &str) -> anyhow::Result<()> {
+            self.inner.export_database(dir).await
+        }
+
+        async fn checkpoint(&self) -> anyhow::Result<()> {
+            self.inner.checkpoint().await
+        }
+    }
+}
