@@ -40294,6 +40294,23 @@ mod context_plan_tests {
         );
         assert_eq!(schema["required"], json!(["namespace"]), "{schema}");
     }
+
+    /// An explicit `"id": null` is a request, not a notification: it is
+    /// answered and records what it sent.
+    #[tokio::test]
+    async fn golden_rules_null_id_answered() {
+        let (_tmp, store) = golden_fixture("ns").await;
+        let ledger = crate::context::delivered::DeliveredLedger::default();
+        golden_started(&ledger, "alice", "ns", "s1");
+        let tracked =
+            |request: &str| json!({"namespace": "ns", "session_id": "s1", "request_id": request});
+        let response =
+            golden_call_with_id(&store, &ledger, "alice", Some(Value::Null), tracked("r1")).await;
+        assert!(response.get("id").is_some_and(Value::is_null), "{response}");
+        assert_eq!(golden_ids(&golden_reply(&response)), BOTH_GOLDEN);
+        let next = golden_reply(&golden_call(&store, &ledger, "alice", tracked("r2")).await);
+        assert!(golden_ids(&next).is_empty(), "recorded: {next}");
+    }
 }
 
 #[cfg(test)]
