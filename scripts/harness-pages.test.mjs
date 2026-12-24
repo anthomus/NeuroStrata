@@ -1162,11 +1162,12 @@ test('a marker-less call result is a result', () => {
 test('publish recovers an interrupted swap and keeps unrelated folders', async () => {
   const parent = tmp()
   const out = path.join(parent, 'pages')
-  // A crash left the old pages in .old-<pid>, with no output folder and a lock
-  // held by a process that is gone.
+  // A crash left the old pages in the staging folder, with no output folder.
   fs.mkdirSync(out + '.harness-pages-old-999999')
-  fs.writeFileSync(path.join(out + '.harness-pages-old-999999', 'hand.md'), 'by hand')
-  fs.writeFileSync(out + '.lock', '999999')
+  fs.writeFileSync(
+    path.join(out + '.harness-pages-old-999999', 'hand.md'),
+    'by hand'
+  )
   fs.mkdirSync(out + '.old-backup')
   await publish(new Map([['claude.md', 'new']]), out + path.sep)
   assert.equal(fs.readFileSync(path.join(out, 'hand.md'), 'utf8'), 'by hand')
@@ -1289,21 +1290,50 @@ test('a session that ran in part is not called not run', async () => {
   assert.ok(!/Not run: first/.test(page))
 })
 
-test('two publishers never both take over a dead lock', async () => {
+test('a lock left by a dead process stops publish and names the file', async () => {
   const out = path.join(tmp(), 'pages')
   fs.writeFileSync(out + '.lock', '999999')
-  const results = await Promise.allSettled([
-    publish(new Map([['a.md', 'one']]), out, { waitMs: 3000 }),
-    publish(new Map([['a.md', 'two']]), out, { waitMs: 3000 })
-  ])
-  assert.ok(
-    results.every((r) => r.status === 'fulfilled'),
-    JSON.stringify(results)
+  await assert.rejects(
+    publish(new Map([['a.md', 'x']]), out, { waitMs: 200 }),
+    (e) => /999999/.test(e.message) && e.message.includes(out + '.lock')
   )
-  assert.ok(
-    ['one', 'two'].includes(fs.readFileSync(path.join(out, 'a.md'), 'utf8'))
+  assert.ok(fs.existsSync(out + '.lock'))
+})
+
+test('refuses a served request without a body reference', async () => {
+  const dir = writeRun(tmp(), {
+    capture: [
+      {
+        t: 'request',
+        id: 0,
+        model: 'claude',
+        scenario: 'claude/plain/first',
+        session: 'main',
+        route: 'messages',
+        kind: 'work',
+        headers: {},
+        bytes: 1
+      }
+    ]
+  })
+  await refuses(dir, 'no body reference')
+})
+
+test('a session that ran in part shows its requests', async () => {
+  const dir = writeRun(tmp(), {
+    manifest: { outcomes: { 'claude/plain/first': 'ran with trouble' } }
+  })
+  const page = render(await loadRun(dir, { partial: true })).get(
+    'claude-code.md'
   )
-  assert.deepEqual(fs.readdirSync(path.dirname(out)), ['pages'])
+  const section = page.split('## first')[1].split('## Caching')[0]
+  assert.match(section, /Ran in part/)
+  assert.match(section, /^\| 1 \| main \|/m)
+})
+
+test('a private name before punctuation is found', () => {
+  const run = fakeRun({ scenarios: [], names: ['dev_user'] })
+  assert.ok(privacyProblems('Started with --skip dev\\_user.', run).length > 0)
 })
 
 test('a numbered backup beside the pages is kept', async () => {

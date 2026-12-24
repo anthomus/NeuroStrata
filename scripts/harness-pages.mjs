@@ -141,6 +141,14 @@ export async function loadRun(dir, { partial = false } = {}) {
     if (line.t === 'request') {
       scenarioOf.set(line.model, line.scenario)
       const request = { ...line }
+      if (
+        line.line === undefined &&
+        ['work', 'summary', 'other'].includes(line.kind)
+      ) {
+        const none = `request ${line.id} has no body reference`
+        if (!partial) throw new Refused(`${dir}: ${none}`)
+        if (!problems.includes(none)) problems.push(none)
+      }
       if (line.line !== undefined) {
         const stored = await bodyOf(line.model, line.line)
         const body = stored?.body
@@ -498,7 +506,12 @@ export function render(run) {
         events: []
       }
       out.push(`## ${esc(p.scenario)}`, '')
-      if (m.outcomes?.[p.key] !== 'ran') {
+      if (m.outcomes?.[p.key] === 'ran with trouble')
+        out.push(
+          'Ran in part: its driver stopped early, so later requests are missing.',
+          ''
+        )
+      else if (m.outcomes?.[p.key] !== 'ran') {
         out.push(
           `Not run in this smoke run (${esc(m.outcomes?.[p.key] ?? 'no outcome')}).`,
           ''
@@ -688,7 +701,12 @@ export function privacyProblems(text, run) {
       const shown = what.includes('key') ? `${found.slice(0, 6)}…` : found
       problems.push(`${at}: ${what}: ${shown}`)
     }
-    for (const word of line.match(/[A-Za-z0-9._-]+/g) ?? [])
+    // Each token, and its pieces between dots or dashes, so a name next to
+    // punctuation is still found.
+    for (const word of (line.match(/[A-Za-z0-9._-]+/g) ?? []).flatMap((w) => [
+      w,
+      ...w.split(/[.-]+/)
+    ]))
       if (hashes.has(createHash('sha256').update(word).digest('hex'))) {
         problems.push(`${at}: a private name from the run's machine`)
         break
@@ -734,18 +752,12 @@ export async function publish(
       try {
         holder = Number(fs.readFileSync(lock, 'utf8'))
       } catch {}
-      if (holder && !alive(holder)) {
-        // Only one taker wins the rename; the others see the lock gone or
-        // held by the winner on their next try.
-        const stale = `${lock}.stale-${process.pid}`
-        try {
-          fs.renameSync(lock, stale)
-          const again = Number(fs.readFileSync(stale, 'utf8'))
-          if (again === holder) fs.rmSync(stale, { force: true })
-          else fs.renameSync(stale, lock)
-        } catch {}
-        continue
-      }
+      // A lock whose process is gone is left for a person to remove:
+      // taking it over automatically can let two runs in at once.
+      if (holder && !alive(holder))
+        throw new Error(
+          `${lock} was left by process ${holder}, which is gone; delete it and run again`
+        )
       if (Date.now() > until)
         throw new Error(`${outDir} is locked by another run (${lock})`)
       await new Promise((ok) => setTimeout(ok, 100))
