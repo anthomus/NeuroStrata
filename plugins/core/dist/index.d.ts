@@ -392,6 +392,9 @@ export declare class NeuroStrataMCPClient {
     });
     /** Drain the advisory captured by the last errored callTool, if any. */
     flushPendingAdvisory(): string | null;
+    /** Sends the reports still queued for the watched folder, if any.
+     *  False when one is still queued afterwards (the daemon is away). */
+    flushWatchedSessionEvents(deadline?: number): Promise<boolean>;
     /** `deadline` (epoch ms) replaces the client's own request limit; reports
      *  waiting to go out first count against it. */
     callTool(name: string, args: unknown, deadline?: number): Promise<string>;
