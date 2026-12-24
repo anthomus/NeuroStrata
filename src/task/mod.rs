@@ -3471,6 +3471,13 @@ pub(crate) async fn task_payload_without_retired_entries(
     let retired_golden = retired_by(&rows, |row| {
         is_active_golden_payload(row) && !crate::rebac::is_restricted(&row.metadata)
     });
+    // A line does not say which namespace its row came from, so a public
+    // row with the same id elsewhere must not keep a restricted one's text.
+    let restricted: HashSet<&str> = rows
+        .iter()
+        .filter(|(_, row)| crate::rebac::is_restricted(&row.metadata))
+        .map(|(id, _)| id.as_str())
+        .collect();
     let kept: Vec<&TaskBlockPart> = parts
         .iter()
         .filter(|p| {
@@ -3482,7 +3489,9 @@ pub(crate) async fn task_payload_without_retired_entries(
             } else {
                 &retired
             };
-            !p.ids.iter().any(|id| gone.contains(id))
+            !p.ids
+                .iter()
+                .any(|id| gone.contains(id) || restricted.contains(id))
         })
         .collect();
     if kept.len() == parts.len() {
@@ -3681,6 +3690,9 @@ fn task_block_bridge_ids(entry: &str) -> Option<Vec<&str>> {
         ids.push(id);
         if after.is_empty() {
             break;
+        }
+        if ids.len() == 3 {
+            return None;
         }
         rest = after.strip_prefix(" -> ")?;
     }
@@ -17157,12 +17169,19 @@ mod tests {
             ("probe::s ", "fact", secret()),
             ("seed", "fact", json!({})),
             ("target", "fact", json!({})),
+            ("twin", "fact", secret()),
         ] {
             store
                 .upsert("probe", id, vec![0.1; 4], row(memory_type, metadata))
                 .await
                 .unwrap();
         }
+        // A public row with the same id in `global` does not keep the
+        // restricted project row's line.
+        store
+            .upsert("global", "twin", vec![0.1; 4], row("fact", json!({})))
+            .await
+            .unwrap();
         let golden = |id: &str, text: &str| {
             format!("  - [GOLDEN rule] {}: {text}", task_block_id(id, false))
         };
@@ -17188,6 +17207,7 @@ mod tests {
             golden("probe::e``", "Only alice may read this either."),
             kept[1].clone(),
             "  - [GOLDEN note] `probe::n1` (memory): A hit with an odd type.".to_string(),
+            "  - [fact] `twin` (memory): Only alice may read this one.".to_string(),
             // Saved before ids were fenced: the id cannot be read exactly.
             "  - [GOLDEN rule] `probe::c`d`: An unfenced line.".to_string(),
             TASK_BLOCK_BRIDGES_HEADER.to_string(),
