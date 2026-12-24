@@ -66,8 +66,20 @@ export async function loadRun(dir, { partial = false } = {}) {
     throw new Refused(
       `${dir}: log_schema ${manifest.log_schema} is not the version this script reads (1)`
     )
-  const planned = manifest.planned ?? []
+  // Pages are built from the plan, so a run without one would render empty.
+  if (!Array.isArray(manifest.planned) || !manifest.planned.length)
+    throw new Refused(`${dir}: run.json has no session plan`)
+  const planned = manifest.planned
   const outcomes = manifest.outcomes ?? {}
+  const keys = new Set(planned.map((p) => p.key))
+  const unplanned = Object.keys(outcomes).filter((k) => !keys.has(k))
+  if (unplanned.length)
+    throw new Refused(
+      `${dir}: outcomes ${unplanned.join(', ')} are not in the plan`
+    )
+  for (const h of manifest.harnesses ?? [])
+    if (!planned.some((p) => p.harness === h.name && p.mode === h.mode))
+      throw new Refused(`${dir}: ${h.name} ${h.mode} has no planned session`)
   const skipped = manifest.options?.skip ?? []
   const missing = planned.map((p) => p.key).filter((k) => outcomes[k] !== 'ran')
   const problems = []
@@ -178,7 +190,7 @@ export async function loadRun(dir, { partial = false } = {}) {
   for (const p of planned)
     if (
       outcomes[p.key] === 'ran' &&
-      !scenarios.get(p.key)?.requests.some((r) => r.body)
+      !scenarios.get(p.key)?.requests.some(isServed)
     ) {
       const none = `${p.key}: no request reached the model`
       if (!partial) throw new Refused(`${dir}: ${none}`)
@@ -188,6 +200,10 @@ export async function loadRun(dir, { partial = false } = {}) {
 }
 
 // ------------------------------------------------------------ analysis
+
+/** A request the model answered, with its body: what a page shows. */
+const isServed = (r) =>
+  !!r.body && !['count_tokens', 'unserved', 'refused'].includes(r.kind)
 
 const API = { messages: 'anthropic', responses: 'responses', chat: 'chat' }
 const TITLES = {
@@ -544,10 +560,7 @@ export function render(run) {
         const last = (r.body?.input ?? r.body?.messages ?? []).at(-1)
         return !!last && !last.name && waits.has(callIdOf(last))
       }
-      const served = s.requests.filter(
-        (r) =>
-          r.body && !['count_tokens', 'unserved', 'refused'].includes(r.kind)
-      )
+      const served = s.requests.filter(isServed)
       const work = served.filter((r) => !carriesWait(r))
       // Parents' requests first, then each child's: their interleaving
       // depends on timing, not on the harness.
@@ -718,19 +731,27 @@ export function privacyProblems(text, run) {
       const shown = what.includes('key') ? `${found.slice(0, 6)}…` : found
       problems.push(`${at}: ${what}: ${shown}`)
     }
-    // Each token, and its pieces between dots or dashes, so a name next to
-    // punctuation is still found.
-    for (const word of (line.match(/[A-Za-z0-9._-]+/g) ?? []).flatMap((w) => [
-      w,
-      w.replace(/[._-]+$/, ''),
-      ...w.split(/[.-]+/)
-    ]))
+    // Each token, and every run of its pieces between dots, dashes and
+    // underscores, so a name joined to other words is still found.
+    for (const word of (line.match(/[A-Za-z0-9._-]+/g) ?? []).flatMap(spans))
       if (hashes.has(createHash('sha256').update(word).digest('hex'))) {
         problems.push(`${at}: a private name from the run's machine`)
         break
       }
   })
   return problems
+}
+
+/** A token and each run of neighboring pieces, joined as written. */
+function spans(token) {
+  const parts = token.split(/([._-]+)/)
+  const out = [token]
+  for (let i = 0; i < parts.length; i += 2)
+    for (let j = i; j < parts.length; j += 2) {
+      const span = parts.slice(i, j + 1).join('')
+      if (span) out.push(span)
+    }
+  return out
 }
 
 const MAX_PAGE = 200 * 1024
@@ -755,7 +776,8 @@ export async function publish(
     run,
     writeFile = fs.writeFileSync,
     waitMs = 10_000,
-    removeOld = (dir) => fs.rmSync(dir, { recursive: true, force: true })
+    removeOld = (dir) => fs.rmSync(dir, { recursive: true, force: true }),
+    removeLock = (file) => fs.rmSync(file, { force: true })
   } = {}
 ) {
   outDir = path.resolve(outDir)
@@ -850,7 +872,12 @@ export async function publish(
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true })
     fs.closeSync(fd)
-    fs.rmSync(lock, { force: true })
+    // Whatever happened above stands; a lock left behind is only noted.
+    try {
+      removeLock(lock)
+    } catch (e) {
+      console.error(`left ${lock} behind: ${e.message}`)
+    }
   }
 }
 

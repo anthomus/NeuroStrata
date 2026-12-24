@@ -1402,3 +1402,83 @@ test('a failed cleanup after the swap still publishes', async () => {
   await publish(new Map([['a.md', 'new']]), out, { removeOld })
   assert.equal(fs.readFileSync(path.join(out, 'a.md'), 'utf8'), 'new')
 })
+
+// ------------------------------------------------------------ panel round 5 fixes
+
+test('a request that is not served does not count for its session', async () => {
+  const dir = writeRun(tmp(), {
+    capture: [
+      {
+        t: 'request',
+        id: 0,
+        model: 'claude',
+        scenario: 'claude/plain/first',
+        session: 'main',
+        route: 'messages',
+        kind: 'count_tokens',
+        headers: {},
+        bytes: 10,
+        line: 0
+      }
+    ]
+  })
+  await refuses(dir, 'no request reached the model')
+})
+
+test('refuses a run with no session plan', async () => {
+  await refuses(
+    writeRun(tmp(), { manifest: { planned: undefined } }),
+    'no session plan'
+  )
+  await refuses(
+    writeRun(tmp(), { manifest: { planned: [] } }),
+    'no session plan'
+  )
+})
+
+test('refuses an outcome or harness the plan does not cover', async () => {
+  await refuses(
+    writeRun(tmp(), {
+      manifest: {
+        outcomes: { 'claude/plain/first': 'ran', 'claude/plain/other': 'ran' }
+      }
+    }),
+    'not in the plan'
+  )
+  await refuses(
+    writeRun(tmp(), {
+      manifest: {
+        harnesses: [
+          { name: 'claude', package: 'p', version: '1', mode: 'plain' },
+          { name: 'codex', package: 'p', version: '1', mode: 'plain' }
+        ]
+      }
+    }),
+    'no planned session'
+  )
+})
+
+test('a private name joined to other words is found', () => {
+  const run = fakeRun({ scenarios: [], names: ['dev-user', 'j.smith'] })
+  for (const text of [
+    'dev-user.local',
+    'x.dev-user',
+    '--dev-user',
+    'mcp__dev-user__read',
+    'j.smith-laptop'
+  ])
+    assert.ok(privacyProblems(text, run).length > 0, text)
+  assert.deepEqual(privacyProblems('dev-users.local j.smiths', run), [])
+})
+
+test('a failed lock removal after the swap still publishes', async () => {
+  const out = path.join(tmp(), 'pages')
+  let tried = false
+  const removeLock = () => {
+    tried = true
+    throw new Error('denied')
+  }
+  await publish(new Map([['a.md', 'new']]), out, { removeLock })
+  assert.ok(tried)
+  assert.equal(fs.readFileSync(path.join(out, 'a.md'), 'utf8'), 'new')
+})
