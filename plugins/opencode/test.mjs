@@ -1878,9 +1878,13 @@ test('opencode: a stream that closes during the compaction hook reports once, an
   try {
     let answer
     const placed = new Promise((r) => (answer = r))
+    let lookups = 0
     const oc = await openStreamSession(daemon, root, {
       get: async ({ sessionID }) => {
-        if (sessionID === 'ses_h') await placed
+        if (sessionID === 'ses_h') {
+          lookups++
+          await placed
+        }
         return { id: sessionID }
       }
     })
@@ -1895,6 +1899,7 @@ test('opencode: a stream that closes during the compaction hook reports once, an
     await hook
     await settle(daemon.reports, 2)
     await new Promise((r) => setTimeout(r, 200))
+    assert.equal(lookups, 1)
     assert.deepEqual(
       daemon.reports.map((r) => [r.kind, r.session_id]),
       [

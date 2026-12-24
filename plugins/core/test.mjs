@@ -19602,6 +19602,63 @@ describe('session start, end and compaction reports', () => {
     }
   })
 
+  it('a queued start answered after a later compaction leaves no old handoffs to show', async () => {
+    const state = { status: 503, delay: 0 }
+    const server = http.createServer((req, res) => {
+      let text = ''
+      req.on('data', (c) => (text += c))
+      req.on('end', async () => {
+        const report = req.url === '/session/event' ? JSON.parse(text) : null
+        const { status, delay } = state
+        if (report && delay) {
+          state.delay = 0
+          await new Promise((r) => setTimeout(r, delay))
+        }
+        const handoffs =
+          report?.kind === 'start' ? [{ task_id: 'task-h', note: 'OLD' }] : []
+        res.writeHead(report ? status : 200, {
+          'Content-Type': 'application/json'
+        })
+        res.end(
+          JSON.stringify(
+            report
+              ? { ok: status === 200, did: [], skipped: null, handoffs }
+              : { jsonrpc: '2.0', id: 1, result: {} }
+          )
+        )
+      })
+    })
+    await new Promise((done) => server.listen(0, '127.0.0.1', done))
+    const root = await project(`http://127.0.0.1:${server.address().port}/mcp`)
+    const search = (session) =>
+      handleHookEvent({
+        hook_event_name: 'PreToolUse',
+        tool_name: 'mcp__neurostrata__neurostrata_search_memory',
+        session_id: session,
+        tool_input: { namespace: 'LifecycleNs', query: 'parser' }
+      })
+    try {
+      const event = { session_id: 'ses-b', source: 'startup' }
+      assert.equal((await reportSessionStart(event, {})).ok, false)
+      // Another session's call sends the queued start; its answer is slow.
+      Object.assign(state, { status: 200, delay: 600 })
+      const other = search('ses-c')
+      while (state.delay) await new Promise((r) => setTimeout(r, 5))
+      await writeSessionHandoff({
+        hook_event_name: 'PreCompact',
+        session_id: 'ses-b',
+        trigger: 'auto'
+      })
+      await other
+      assert.doesNotMatch(JSON.stringify(await search('ses-b')), /OLD/)
+    } finally {
+      server.closeAllConnections?.()
+      server.close()
+      lifecycleReset()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
   it('a per-event hook sends a queued handover twice before the guard, as the task listing did', async () => {
     // A clear queues the end of ses-a and the start of ses-b. In the next
     // hook process the first send fails once; the guard must still see ses-b,

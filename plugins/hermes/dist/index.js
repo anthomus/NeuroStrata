@@ -1990,6 +1990,22 @@ function ensureSessionParentsLoaded(folder) {
 export async function resolveSessionParent(sessionId, folder) {
     if (!sessionId)
         return;
+    let lookup = sessionParentLookups.get(sessionId);
+    if (!lookup) {
+        lookup = lookUpSessionParent(sessionId, folder);
+        sessionParentLookups.set(sessionId, lookup);
+    }
+    try {
+        await lookup;
+    }
+    finally {
+        if (sessionParentLookups.get(sessionId) === lookup)
+            sessionParentLookups.delete(sessionId);
+    }
+}
+/** The lookups still out, by session id; a second caller waits for the same. */
+const sessionParentLookups = new Map();
+async function lookUpSessionParent(sessionId, folder) {
     if (sessionParents.has(sessionId))
         return;
     if (resolvedSessionRoots.has(sessionId) ||
@@ -2304,11 +2320,15 @@ const SESSION_HANDOFFS_OPEN = '[NeuroStrata Handoffs]';
  *  by session id: OpenCode has no start frame, and a start sent again from
  *  the pending queue is answered after its frame went out. */
 const startHandoffsToShow = new Map();
+/** How often a session's handoffs became history, by session id: a queued
+ *  start answered after that brings none back. */
+const startHandoffsDropped = new Map();
 /** Keeps the handoffs a delivered start named until its session is shown
  *  them; after a compaction or an end they are history. */
 function rememberStartHandoffs(body, result) {
     if (body.kind !== 'start') {
         startHandoffsToShow.delete(body.session_id);
+        startHandoffsDropped.set(body.session_id, (startHandoffsDropped.get(body.session_id) ?? 0) + 1);
         return;
     }
     if (!result.ok)
@@ -2845,13 +2865,16 @@ export class NeuroStrataMCPClient {
                 continue;
             if (!sessionEventOwned(e, binding, !this.token))
                 continue;
+            const dropped = startHandoffsDropped.get(e.body.session_id);
             const result = await this.postSessionEvent(pendingBody(e));
             if (!result.ok && sessionEventRetriable(result.status)) {
                 this.pendingRoot = projectRoot;
                 return false;
             }
             dropPendingSessionEvent(projectRoot, e.id, now, owned);
-            rememberStartHandoffs(e.body, result);
+            if (e.body.kind !== 'start' ||
+                dropped === startHandoffsDropped.get(e.body.session_id))
+                rememberStartHandoffs(e.body, result);
         }
         return true;
     }
@@ -8717,6 +8740,7 @@ export function resetState() {
     sessionParents.clear();
     resolvedSessionRoots.clear();
     unresolvedSessionLookups.clear();
+    sessionParentLookups.clear();
     sessionParentFolders.clear();
     endedSessions.clear();
     resetAllSessionEpochs();
@@ -8724,6 +8748,7 @@ export function resetState() {
 export function resetClientForTesting() {
     mcpClient = undefined;
     startHandoffsToShow.clear();
+    startHandoffsDropped.clear();
     compactionReports.clear();
     expectedCompactions.clear();
     openCodeReports = Promise.resolve();
