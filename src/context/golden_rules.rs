@@ -6,6 +6,9 @@
 
 use serde_json::Value;
 
+// Largest `max_bytes` a caller may ask for: claim's Golden Rule budget.
+use crate::task::TASK_GOLDEN_RULE_MAX_BYTES;
+
 /// Most entries `forget_request` or `settled` may carry.
 #[cfg_attr(not(test), allow(dead_code))] // Wired in by the trigger's dispatch.
 pub const GOLDEN_RULES_MAX_CONTROLS: usize = 64;
@@ -13,10 +16,6 @@ pub const GOLDEN_RULES_MAX_CONTROLS: usize = 64;
 /// Longest `request_id` or give-back entry, in bytes, after trimming.
 #[cfg_attr(not(test), allow(dead_code))] // Wired in by the trigger's dispatch.
 pub const GOLDEN_RULES_MAX_ID_BYTES: usize = 128;
-
-/// Largest `max_bytes` a caller may ask for: claim's Golden Rule budget
-/// (`TASK_GOLDEN_RULE_MAX_BYTES` in `src/task/mod.rs`, private there).
-const GOLDEN_RULES_MAX_BYTES: usize = 6500;
 
 /// Arguments that passed validation.
 #[cfg_attr(not(test), allow(dead_code))] // Wired in by the trigger's dispatch.
@@ -64,11 +63,11 @@ pub fn validate_golden_args(raw: &Value) -> Result<GoldenArgs, String> {
     let max_bytes = match object.get("max_bytes") {
         None => None,
         Some(v) => match v.as_u64() {
-            Some(n) if (1..=GOLDEN_RULES_MAX_BYTES as u64).contains(&n) => Some(n as usize),
+            Some(n) if (1..=TASK_GOLDEN_RULE_MAX_BYTES as u64).contains(&n) => Some(n as usize),
             _ => {
                 return Err(format!(
                     "max_bytes must be an integer from 1 to {}",
-                    GOLDEN_RULES_MAX_BYTES
+                    TASK_GOLDEN_RULE_MAX_BYTES
                 ))
             }
         },
