@@ -44,6 +44,15 @@ async function readLines(file, where, budget) {
   return out
 }
 
+const KINDS = [
+  'work',
+  'summary',
+  'other',
+  'count_tokens',
+  'unserved',
+  'refused'
+]
+
 /** Loads the run in `dir` (the folder holding run.json, or one whose logs/
  *  holds it). Refuses a run that is not whole unless `partial`. */
 export async function loadRun(dir, { partial = false } = {}) {
@@ -80,6 +89,15 @@ export async function loadRun(dir, { partial = false } = {}) {
   for (const h of manifest.harnesses ?? [])
     if (!planned.some((p) => p.harness === h.name && p.mode === h.mode))
       throw new Refused(`${dir}: ${h.name} ${h.mode} has no planned session`)
+  // A page is made per harness entry; a planned one without an entry would
+  // leave the last run's page in place.
+  for (const p of planned)
+    if (
+      !(manifest.harnesses ?? []).some(
+        (h) => h.name === p.harness && h.mode === p.mode
+      )
+    )
+      throw new Refused(`${dir}: ${p.key} has no harness entry`)
   const skipped = manifest.options?.skip ?? []
   const missing = planned.map((p) => p.key).filter((k) => outcomes[k] !== 'ran')
   const problems = []
@@ -153,7 +171,12 @@ export async function loadRun(dir, { partial = false } = {}) {
   for (const line of capture) {
     if (line.t === 'request') {
       scenarioOf.set(line.model, line.scenario)
-      const request = { ...line }
+      if (!KINDS.includes(line.kind))
+        throw new Refused(
+          `${dir}: request ${line.id} has kind ${line.kind}, which this script does not know`
+        )
+      // Bodies come only from the requests file the capture points at.
+      const { body: _inline, ...request } = line
       if (
         line.line === undefined &&
         ['work', 'summary', 'other'].includes(line.kind)
@@ -742,16 +765,25 @@ export function privacyProblems(text, run) {
   return problems
 }
 
-/** A token and each run of neighboring pieces, joined as written. */
+// A name from the run's machine (a user or folder name) has few pieces and
+// fits a file name, so longer spans are not checked; the whole token is.
+const MAX_SPAN_PIECES = 8
+const MAX_SPAN = 255
+
+/** A token and each run of up to 8 neighboring pieces, joined as written.
+ *  Each separator splits, so a name that starts or ends with one is found. */
 function spans(token) {
-  const parts = token.split(/([._-]+)/)
-  const out = [token]
-  for (let i = 0; i < parts.length; i += 2)
-    for (let j = i; j < parts.length; j += 2) {
-      const span = parts.slice(i, j + 1).join('')
-      if (span) out.push(span)
+  const parts = token.split(/([._-])/)
+  const out = new Set([token])
+  for (let i = 0; i < parts.length; i += 2) {
+    let span = ''
+    for (let j = i; j < parts.length && j < i + 2 * MAX_SPAN_PIECES; j += 2) {
+      span += (j > i ? parts[j - 1] : '') + parts[j]
+      if (span.length > MAX_SPAN) break
+      if (span) out.add(span)
     }
-  return out
+  }
+  return [...out]
 }
 
 const MAX_PAGE = 200 * 1024

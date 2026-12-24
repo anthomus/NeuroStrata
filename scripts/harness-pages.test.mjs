@@ -1482,3 +1482,65 @@ test('a failed lock removal after the swap still publishes', async () => {
   assert.ok(tried)
   assert.equal(fs.readFileSync(path.join(out, 'a.md'), 'utf8'), 'new')
 })
+
+// ------------------------------------------------------------ panel round 6 fixes
+
+test('refuses a planned harness with no harness entry', async () => {
+  const two = {
+    planned: [
+      {
+        key: 'claude/plain/first',
+        harness: 'claude',
+        mode: 'plain',
+        scenario: 'first'
+      },
+      {
+        key: 'codex/plain/first',
+        harness: 'codex',
+        mode: 'plain',
+        scenario: 'first'
+      }
+    ],
+    outcomes: { 'claude/plain/first': 'ran', 'codex/plain/first': 'skipped' }
+  }
+  await refuses(writeRun(tmp(), { manifest: two }), 'no harness entry', {
+    partial: true
+  })
+  await refuses(
+    writeRun(tmp(), { manifest: { harnesses: [] } }),
+    'no harness entry',
+    { partial: true }
+  )
+})
+
+test('a body written in the capture itself is not used', async () => {
+  const dir = writeRun(tmp(), {
+    capture: [
+      {
+        t: 'request',
+        id: 0,
+        model: 'claude',
+        scenario: 'claude/plain/first',
+        session: 'main',
+        route: 'messages',
+        headers: {},
+        bytes: 1,
+        body: {}
+      }
+    ]
+  })
+  await refuses(dir, 'kind')
+})
+
+test('a private name that starts or ends with a separator is found', () => {
+  const run = fakeRun({ scenarios: [], names: ['_dev', 'dev_'] })
+  assert.ok(privacyProblems('mcp___dev__read', run).length > 0)
+  assert.ok(privacyProblems('x.dev_.y', run).length > 0)
+})
+
+test('a long token full of separators is checked quickly', () => {
+  const run = fakeRun({ scenarios: [], names: ['dev-user'] })
+  const started = Date.now()
+  assert.ok(privacyProblems('a-'.repeat(2000) + 'dev-user', run).length > 0)
+  assert.ok(Date.now() - started < 2000)
+})
