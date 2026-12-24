@@ -134,6 +134,212 @@ fn trimmed_ids(entries: &[Value], field: &str) -> Result<Value, String> {
         .map(Value::Array)
 }
 
+/// The trigger's reply: owed rules whole, the owed ids left out, and whether
+/// the call's give-backs were applied. The daemon renders and escapes nothing.
+#[cfg_attr(not(test), allow(dead_code))] // Wired in by the trigger's dispatch.
+fn plan_reply(golden_rules: Vec<Value>, not_shown: Vec<Value>, applied: bool) -> String {
+    serde_json::json!({
+        "ok": true,
+        "golden_rules": golden_rules,
+        "not_shown": not_shown,
+        "give_backs_applied": applied,
+        "trigger": "golden_rules",
+    })
+    .to_string()
+}
+
+#[cfg_attr(not(test), allow(dead_code))] // Wired in by the trigger's dispatch.
+fn plan_error(error: &str, applied: bool) -> String {
+    serde_json::json!({
+        "ok": false,
+        "error": error,
+        "give_backs_applied": applied,
+        "trigger": "golden_rules",
+    })
+    .to_string()
+}
+
+/// `neurostrata_context_plan` with `trigger: "golden_rules"`: the Golden
+/// Rules this context does not hold, each whole. Tracked calls share claim's
+/// delivery record (its metadata key) and file touch's (the text key).
+///
+/// `has_request_id` is false for a JSON-RPC notification, which is never
+/// answered: it then reads, applies and records nothing.
+#[cfg_attr(not(test), allow(dead_code))] // Wired in by the trigger's dispatch.
+pub async fn golden_rules_plan(
+    arguments: &Value,
+    store: &std::sync::Arc<dyn crate::traits::VectorStore>,
+    delivered: &crate::context::delivered::DeliveredLedger,
+    has_request_id: bool,
+) -> String {
+    use crate::context::delivered::delivery_key;
+    use crate::task::{golden_rule_entry, golden_rule_meta_key, select_golden_rules};
+
+    if !has_request_id {
+        return plan_reply(Vec::new(), Vec::new(), false);
+    }
+    let golden = match validate_golden_args(arguments) {
+        Ok(g) => g,
+        Err(e) => return plan_error(&e, false),
+    };
+    // Opened before any await, on the caller's spelling (a scope folds
+    // case), so a compaction during resolution or the read ends this epoch.
+    let reply = match delivered.open_reply(&golden.args, &golden.namespace) {
+        Ok(r) => r,
+        Err(e) => return plan_error(&e, false),
+    };
+    let applied = reply.is_some();
+    if golden.give_back_only {
+        return plan_reply(Vec::new(), Vec::new(), applied);
+    }
+    let namespace = crate::server::resolve_namespace(store, &golden.namespace).await;
+    // The access-checked collector the session file uses: a restricted rule
+    // reaches no caller here. Its error is logged, never returned, so it
+    // cannot carry a restricted rule's id or text.
+    let rules = match crate::task::try_collect_golden_rules_public(store, &namespace).await {
+        Ok(rules) => rules,
+        Err(e) => {
+            tracing::warn!(operation = "golden_rules", error = %e, "could not read Golden Rules");
+            return plan_error("Golden Rules could not be read", applied);
+        }
+    };
+    let entries: Vec<Value> = rules.iter().map(|r| golden_rule_entry(r, false)).collect();
+    let text = |entry: &Value| -> String {
+        entry
+            .get("snippet")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string()
+    };
+    let id_of = |entry: &Value| -> String {
+        entry
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string()
+    };
+    // Without max_bytes, claim's budget and oversized-first exception; with
+    // it, a hard limit charging the id and the frame's per-rule framing too.
+    let select = |is_held: &dyn Fn(&Value) -> bool| match golden.max_bytes {
+        None => select_golden_rules(
+            &entries,
+            is_held,
+            |e| text(e).len(),
+            TASK_GOLDEN_RULE_MAX_BYTES,
+            true,
+        ),
+        Some(max) => select_golden_rules(
+            &entries,
+            is_held,
+            |e| id_of(e).len() + text(e).len() + 8,
+            max,
+            false,
+        ),
+    };
+    let selection = match &reply {
+        None => select(&|_| false),
+        Some(rc) => {
+            // Held from the held check through the record, never across an
+            // await, so two calls for one scope never pick the same rules.
+            let _turn = delivered.reply_turn();
+            let chosen = select(&|e| delivered.is_delivered(&rc.scope, &golden_rule_meta_key(e)));
+            if delivered.epoch(&rc.scope) != rc.epoch {
+                // A new context holds nothing: send as untracked, record nothing.
+                select(&|_| false)
+            } else {
+                if !chosen.shown.is_empty() {
+                    let keys: Vec<String> = chosen
+                        .shown
+                        .iter()
+                        .flat_map(|&i| {
+                            let entry = &entries[i];
+                            [
+                                golden_rule_meta_key(entry),
+                                delivery_key(&id_of(entry), &text(entry)),
+                            ]
+                        })
+                        .collect();
+                    #[cfg(test)]
+                    if let Some(hook) = take_before_record_hook() {
+                        hook();
+                    }
+                    // A compaction or give-back landing after the epoch check
+                    // makes the ledger drop these keys; the reply still
+                    // carries this batch and the next call sends the rest.
+                    let _ = delivered.record_with_generation(
+                        &rc.scope,
+                        Some(rc.epoch),
+                        Some(rc.generation),
+                        rc.request.as_deref(),
+                        rc.pending,
+                        &keys,
+                    );
+                }
+                chosen
+            }
+        }
+    };
+    let golden_rules = selection
+        .shown
+        .iter()
+        .map(|&i| {
+            let entry = &entries[i];
+            let (id, text) = (id_of(entry), text(entry));
+            serde_json::json!({
+                "id": id,
+                "memory_type": entry.get("memory_type").cloned().unwrap_or(Value::Null),
+                "delivery_key": delivery_key(&id, &text),
+                "text": text,
+            })
+        })
+        .collect();
+    let not_shown = selection
+        .deferred
+        .iter()
+        .map(|&i| serde_json::json!({"id": id_of(&entries[i])}))
+        .collect();
+    plan_reply(golden_rules, not_shown, applied)
+}
+
+/// Test-only hook run after the final epoch check, before `record`. Keyed by
+/// the Tokio runtime that set it, so tests running in parallel never see each
+/// other's hook.
+#[cfg(test)]
+type BeforeRecordHooks = Vec<(tokio::runtime::Id, Box<dyn FnOnce() + Send>)>;
+
+#[cfg(test)]
+pub(crate) static BEFORE_RECORD: std::sync::Mutex<BeforeRecordHooks> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Removes this runtime's unused hook on drop.
+#[cfg(test)]
+pub(crate) struct BeforeRecordGuard(tokio::runtime::Id);
+
+#[cfg(test)]
+impl Drop for BeforeRecordGuard {
+    fn drop(&mut self) {
+        let mut hooks = BEFORE_RECORD.lock().unwrap_or_else(|e| e.into_inner());
+        hooks.retain(|(owner, _)| *owner != self.0);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn set_before_record_hook(f: impl FnOnce() + Send + 'static) -> BeforeRecordGuard {
+    let runtime = tokio::runtime::Handle::current().id();
+    let mut hooks = BEFORE_RECORD.lock().unwrap_or_else(|e| e.into_inner());
+    hooks.retain(|(owner, _)| *owner != runtime);
+    hooks.push((runtime, Box::new(f)));
+    BeforeRecordGuard(runtime)
+}
+
+#[cfg(test)]
+fn take_before_record_hook() -> Option<Box<dyn FnOnce() + Send>> {
+    let runtime = tokio::runtime::Handle::current().id();
+    let mut hooks = BEFORE_RECORD.lock().unwrap_or_else(|e| e.into_inner());
+    let index = hooks.iter().position(|(owner, _)| *owner == runtime)?;
+    Some(hooks.remove(index).1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -393,5 +599,1386 @@ mod tests {
         assert_refused_naming(with("request_id", json!("r\u{7f}")), "request_id");
         assert_refused_naming(with("settled", json!(["r\u{0}"])), "settled");
         assert_refused_naming(with("forget_request", json!("\rr1")), "forget_request");
+    }
+}
+
+#[cfg(test)]
+mod plan_tests {
+    //! The handler, called directly with one shared ledger across calls.
+
+    use super::*;
+    use crate::context::delivered::{delivery_key, DeliveredLedger, EpochStart, SessionScope};
+    use crate::task::{golden_rule_entry, golden_rule_meta_key};
+    use crate::traits::{MemoryPayload, SearchResult, VectorStore};
+    use serde_json::json;
+    use std::collections::{HashMap, HashSet};
+    use std::path::PathBuf;
+    use std::sync::{Arc, Mutex};
+
+    const NS: &str = "GrNs";
+    const BANNER_META: &str = "not for production";
+
+    async fn temp_store() -> (tempfile::TempDir, Arc<dyn VectorStore>) {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store: Arc<dyn VectorStore> = Arc::new(
+            crate::store::LadybugStore::for_testing(tmp.path().join("db"), 4).expect("open"),
+        );
+        store.init("global").await.expect("init global");
+        store.init(NS).await.expect("init ns");
+        (tmp, store)
+    }
+
+    async fn put(
+        store: &Arc<dyn VectorStore>,
+        ns: &str,
+        id: &str,
+        kind: &str,
+        content: &str,
+        metadata: Value,
+    ) {
+        let payload = MemoryPayload {
+            content: content.to_string(),
+            user_id: "owner".to_string(),
+            memory_type: kind.to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata,
+        };
+        store
+            .upsert(ns, id, vec![0.5f32; 4], payload)
+            .await
+            .expect("seed row");
+    }
+
+    /// A project Golden Rule: pinned in `NS`.
+    async fn pinned(store: &Arc<dyn VectorStore>, id: &str, content: &str) {
+        put(store, NS, id, "rule", content, json!({"pinned": true})).await;
+    }
+
+    async fn global_rule(store: &Arc<dyn VectorStore>, id: &str, content: &str) {
+        put(store, "global", id, "rule", content, json!({})).await;
+    }
+
+    /// Content of exactly `n` bytes starting with `tag`.
+    fn sized(tag: &str, n: usize) -> String {
+        format!("{tag}{}", "x".repeat(n - tag.len()))
+    }
+
+    fn scope() -> SessionScope {
+        SessionScope::new(NS, "s1", None)
+    }
+
+    /// A ledger that heard session `s1` start.
+    fn started() -> DeliveredLedger {
+        let ledger = DeliveredLedger::default();
+        ledger.begin_session_epoch(&scope(), EpochStart::Startup);
+        ledger
+    }
+
+    fn merged(mut args: Value, extra: Value) -> Value {
+        for (k, v) in extra.as_object().expect("object") {
+            args[k] = v.clone();
+        }
+        args
+    }
+
+    fn args_with(extra: Value) -> Value {
+        merged(json!({"trigger": "golden_rules", "namespace": NS}), extra)
+    }
+
+    async fn call(store: &Arc<dyn VectorStore>, ledger: &DeliveredLedger, extra: Value) -> Value {
+        let reply = golden_rules_plan(&args_with(extra), store, ledger, true).await;
+        serde_json::from_str(&reply).unwrap_or_else(|_| panic!("not JSON: {reply}"))
+    }
+
+    /// A tracked call on session `s1` with a fresh request id.
+    fn tracked(request: &str) -> Value {
+        json!({"session_id": "s1", "request_id": request})
+    }
+
+    fn ids(reply: &Value, field: &str) -> Vec<String> {
+        reply[field]
+            .as_array()
+            .unwrap_or_else(|| panic!("{field} missing: {reply}"))
+            .iter()
+            .map(|e| e["id"].as_str().expect("id").to_string())
+            .collect()
+    }
+
+    fn shown(reply: &Value) -> Vec<String> {
+        ids(reply, "golden_rules")
+    }
+
+    fn not_shown(reply: &Value) -> Vec<String> {
+        ids(reply, "not_shown")
+    }
+
+    fn assert_ok(reply: &Value, applied: bool) {
+        assert_eq!(reply["ok"], json!(true), "{reply}");
+        assert_eq!(reply["trigger"], json!("golden_rules"), "{reply}");
+        assert_eq!(reply["give_backs_applied"], json!(applied), "{reply}");
+    }
+
+    async fn rows(store: &Arc<dyn VectorStore>) -> Vec<SearchResult> {
+        crate::task::try_collect_golden_rules_public(store, NS)
+            .await
+            .expect("collect")
+    }
+
+    async fn row(store: &Arc<dyn VectorStore>, id: &str) -> SearchResult {
+        rows(store)
+            .await
+            .into_iter()
+            .find(|r| r.id == id)
+            .unwrap_or_else(|| panic!("{id} is not a Golden Rule"))
+    }
+
+    /// Claim's untracked Golden Rule batch: shown ids and omitted ids.
+    async fn claim_batch(store: &Arc<dyn VectorStore>) -> (Vec<String>, Vec<String>) {
+        let payload = MemoryPayload {
+            content: "implement feature".to_string(),
+            user_id: "owner".to_string(),
+            memory_type: "task".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({}),
+        };
+        let (ctx, _) =
+            crate::task::build_task_graph_context(store, NS, "task-1", &[0.1f32; 4], &payload)
+                .await;
+        let shown = ctx["golden_rules"]
+            .as_array()
+            .expect("golden_rules")
+            .iter()
+            .map(|g| g["id"].as_str().unwrap().to_string())
+            .collect();
+        let omitted = ctx["golden_rules_omitted"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|v| v.as_str().unwrap().to_string())
+            .collect();
+        (shown, omitted)
+    }
+
+    fn strings(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// A store wrapper that fails chosen reads and can run a hook during the
+    /// project read.
+    struct FailStore {
+        inner: Arc<dyn VectorStore>,
+        fail_namespaces: bool,
+        fail_list: Mutex<HashSet<String>>,
+        fail_pinned: Mutex<HashSet<String>>,
+        on_pinned: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    }
+
+    impl FailStore {
+        fn wrap(inner: Arc<dyn VectorStore>) -> Self {
+            Self {
+                inner,
+                fail_namespaces: false,
+                fail_list: Mutex::default(),
+                fail_pinned: Mutex::default(),
+                on_pinned: Mutex::default(),
+            }
+        }
+    }
+
+    impl crate::traits::AsAny for FailStore {
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl VectorStore for FailStore {
+        async fn active_generation_snapshot(
+            &self,
+            namespace: &str,
+        ) -> anyhow::Result<Vec<(String, u64, u64)>> {
+            self.inner.active_generation_snapshot(namespace).await
+        }
+        async fn delete(&self, namespace: &str, id: &str) -> anyhow::Result<()> {
+            self.inner.delete(namespace, id).await
+        }
+        async fn clear_ingested(&self, namespace: &str) -> anyhow::Result<()> {
+            self.inner.clear_ingested(namespace).await
+        }
+        async fn relink_edges(&self, namespace: &str, source_key: &str) -> anyhow::Result<usize> {
+            self.inner.relink_edges(namespace, source_key).await
+        }
+        async fn get(
+            &self,
+            namespace: &str,
+            id: &str,
+        ) -> anyhow::Result<Option<(Vec<f32>, MemoryPayload)>> {
+            self.inner.get(namespace, id).await
+        }
+        async fn relocate(
+            &self,
+            id: &str,
+            from: &str,
+            to: &str,
+        ) -> anyhow::Result<crate::traits::RelocateOutcome> {
+            self.inner.relocate(id, from, to).await
+        }
+        async fn list_namespaces(&self) -> anyhow::Result<Vec<String>> {
+            if self.fail_namespaces {
+                anyhow::bail!("injected catalog failure");
+            }
+            self.inner.list_namespaces().await
+        }
+        async fn increment_access_count(&self, namespace: &str, id: &str) -> anyhow::Result<()> {
+            self.inner.increment_access_count(namespace, id).await
+        }
+        async fn export_database(&self, dir: &str) -> anyhow::Result<()> {
+            self.inner.export_database(dir).await
+        }
+        async fn checkpoint(&self) -> anyhow::Result<()> {
+            self.inner.checkpoint().await
+        }
+        async fn init(&self, namespace: &str) -> anyhow::Result<()> {
+            self.inner.init(namespace).await
+        }
+        async fn upsert(
+            &self,
+            namespace: &str,
+            id: &str,
+            vector: Vec<f32>,
+            payload: MemoryPayload,
+        ) -> anyhow::Result<crate::traits::UpsertReport> {
+            self.inner.upsert(namespace, id, vector, payload).await
+        }
+        async fn search(
+            &self,
+            namespace: &str,
+            vector: Vec<f32>,
+            limit: usize,
+            include_tasks: bool,
+            include_archived: bool,
+        ) -> anyhow::Result<Vec<SearchResult>> {
+            self.inner
+                .search(namespace, vector, limit, include_tasks, include_archived)
+                .await
+        }
+        async fn list(
+            &self,
+            namespace: &str,
+            user_id: Option<&str>,
+            memory_type: Option<&str>,
+        ) -> anyhow::Result<Vec<SearchResult>> {
+            if self.fail_list.lock().unwrap().contains(namespace) {
+                anyhow::bail!("injected list failure for {namespace}");
+            }
+            self.inner.list(namespace, user_id, memory_type).await
+        }
+        async fn list_pinned(&self, namespace: &str) -> anyhow::Result<Vec<SearchResult>> {
+            let hook = self.on_pinned.lock().unwrap().take();
+            if let Some(hook) = hook {
+                hook();
+            }
+            if self.fail_pinned.lock().unwrap().contains(namespace) {
+                anyhow::bail!("injected pinned-list failure for {namespace}");
+            }
+            self.inner.list_pinned(namespace).await
+        }
+        async fn export_graph(
+            &self,
+            include_retired: bool,
+            include_archived: bool,
+            project_contexts: &HashMap<String, PathBuf>,
+            anchor_override: Option<&crate::source_context::ScopedAnchorOverride>,
+        ) -> anyhow::Result<Value> {
+            self.inner
+                .export_graph(
+                    include_retired,
+                    include_archived,
+                    project_contexts,
+                    anchor_override,
+                )
+                .await
+        }
+    }
+
+    // ── Selection and reply ───────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn golden_rules_whole_in_claim_order() {
+        let (_tmp, store) = temp_store().await;
+        let multi = "R\u{e8}gle \u{fc}n\u{ef}code \u{1f600}\nline two\r\nend";
+        pinned(&store, "gr-2", "plain two").await;
+        pinned(&store, "gr-1", multi).await;
+        global_rule(&store, "g-1", "RULE: global one").await;
+        let reply = call(&store, &DeliveredLedger::default(), json!({})).await;
+        assert_ok(&reply, false);
+        assert_eq!(shown(&reply), strings(&["gr-1", "gr-2", "g-1"]));
+        assert!(not_shown(&reply).is_empty(), "{reply}");
+        let first = &reply["golden_rules"][0];
+        assert_eq!(first["text"], json!(multi));
+        assert_eq!(first["memory_type"], json!("rule"));
+        assert_eq!(first["delivery_key"], json!(delivery_key("gr-1", multi)));
+        let (claim_shown, claim_omitted) = claim_batch(&store).await;
+        assert_eq!(shown(&reply), claim_shown);
+        assert!(claim_omitted.is_empty());
+    }
+
+    #[tokio::test]
+    async fn golden_rules_budget_skip_and_continue() {
+        let (_tmp, store) = temp_store().await;
+        pinned(&store, "gr-1", &sized("a", 4000)).await;
+        pinned(&store, "gr-2", &sized("b", 4000)).await;
+        pinned(&store, "gr-3", &sized("c", 1000)).await;
+        let reply = call(&store, &DeliveredLedger::default(), json!({})).await;
+        assert_eq!(shown(&reply), strings(&["gr-1", "gr-3"]));
+        assert_eq!(not_shown(&reply), strings(&["gr-2"]));
+    }
+
+    #[tokio::test]
+    async fn golden_rules_oversized_first_default() {
+        let (_tmp, store) = temp_store().await;
+        pinned(&store, "gr-1", &sized("a", 9000)).await;
+        pinned(&store, "gr-2", &sized("b", 100)).await;
+        let reply = call(&store, &DeliveredLedger::default(), json!({})).await;
+        assert_eq!(shown(&reply), strings(&["gr-1"]));
+        assert_eq!(
+            reply["golden_rules"][0]["text"].as_str().unwrap().len(),
+            9000
+        );
+        assert_eq!(not_shown(&reply), strings(&["gr-2"]));
+    }
+
+    #[tokio::test]
+    async fn golden_rules_max_bytes_hard_limit() {
+        let (_tmp, store) = temp_store().await;
+        pinned(&store, "gr-1", &sized("a", 9000)).await;
+        pinned(&store, "gr-2", &sized("b", 100)).await;
+        let ledger = DeliveredLedger::default();
+        let reply = call(&store, &ledger, json!({"max_bytes": 6500})).await;
+        assert_eq!(shown(&reply), strings(&["gr-2"]));
+        assert_eq!(not_shown(&reply), strings(&["gr-1"]));
+        for bad in [json!(0), json!(6501), json!("100"), json!(1.5)] {
+            let refused = call(&store, &ledger, json!({"max_bytes": bad})).await;
+            assert_eq!(refused["ok"], json!(false), "{refused}");
+            assert_eq!(refused["give_backs_applied"], json!(false));
+            assert_eq!(refused["trigger"], json!("golden_rules"));
+            assert!(refused["error"].as_str().unwrap().contains("max_bytes"));
+        }
+    }
+
+    #[tokio::test]
+    async fn golden_rules_max_bytes_counts_id() {
+        let (_tmp, store) = temp_store().await;
+        // The longest id the store accepts.
+        let long_id = format!("a{}", "x".repeat(127));
+        pinned(&store, &long_id, &sized("L", 60)).await;
+        pinned(&store, "b-2", &sized("S", 60)).await;
+        let ledger = started();
+        // Untracked, every call: the huge id does not fit, the next rule does.
+        for _ in 0..2 {
+            let reply = call(&store, &ledger, json!({"max_bytes": 150})).await;
+            assert_eq!(shown(&reply), strings(&["b-2"]));
+            assert_eq!(not_shown(&reply), vec![long_id.clone()]);
+        }
+        // Tracked: sent once; the huge-id rule stays deferred every call.
+        let first = merged(tracked("r1"), json!({"max_bytes": 150}));
+        assert_eq!(
+            shown(&call(&store, &ledger, first).await),
+            strings(&["b-2"])
+        );
+        let second = merged(tracked("r2"), json!({"max_bytes": 150}));
+        let reply = call(&store, &ledger, second).await;
+        assert!(shown(&reply).is_empty(), "{reply}");
+        assert_eq!(not_shown(&reply), vec![long_id.clone()]);
+        // Exactly id + text + 8 fits; one byte less does not.
+        let fresh = DeliveredLedger::default();
+        let reply = call(&store, &fresh, json!({"max_bytes": 196})).await;
+        assert_eq!(shown(&reply), vec![long_id.clone()]);
+        assert_eq!(not_shown(&reply), strings(&["b-2"]));
+        let reply = call(&store, &fresh, json!({"max_bytes": 195})).await;
+        assert_eq!(shown(&reply), strings(&["b-2"]));
+    }
+
+    #[tokio::test]
+    async fn golden_rules_untracked_matches_claim_without_banners() {
+        let (_tmp, store) = temp_store().await;
+        pinned(&store, "gr-1", &sized("a", 4000)).await;
+        pinned(&store, "gr-2", &sized("b", 4000)).await;
+        pinned(&store, "gr-3", &sized("c", 1000)).await;
+        pinned(&store, "gr-4", "short four").await;
+        let reply = call(&store, &DeliveredLedger::default(), json!({})).await;
+        let (claim_shown, claim_omitted) = claim_batch(&store).await;
+        assert_eq!(shown(&reply), claim_shown);
+        assert_eq!(not_shown(&reply), claim_omitted);
+        assert_eq!(claim_shown.len(), 3);
+        // A tracked call records the very metadata key claim checks.
+        let ledger = started();
+        call(&store, &ledger, tracked("r1")).await;
+        for id in &claim_shown {
+            let key = golden_rule_meta_key(&golden_rule_entry(&row(&store, id).await, true));
+            assert!(ledger.is_delivered(&scope(), &key), "{id} held for claim");
+        }
+    }
+
+    #[tokio::test]
+    async fn golden_rules_banner_rule_edge_differs_from_claim() {
+        let (_tmp, store) = temp_store().await;
+        let meta = json!({"pinned": true, "not_definition": BANNER_META});
+        put(&store, NS, "gr-1", "rule", &sized("a", 6355), meta).await;
+        pinned(&store, "gr-2", &sized("b", 100)).await;
+        let reply = call(&store, &DeliveredLedger::default(), json!({})).await;
+        assert_eq!(shown(&reply), strings(&["gr-1", "gr-2"]));
+        let text = reply["golden_rules"][0]["text"].as_str().unwrap();
+        assert_eq!(text.matches("NOT DEFINITION").count(), 1, "banner once");
+        let (claim_shown, claim_omitted) = claim_batch(&store).await;
+        assert_eq!(claim_shown, strings(&["gr-1"]));
+        assert_eq!(claim_omitted, strings(&["gr-2"]));
+        // One fingerprint for both presentations: claim still sees it held.
+        let r = row(&store, "gr-1").await;
+        assert_eq!(
+            golden_rule_meta_key(&golden_rule_entry(&r, true)),
+            golden_rule_meta_key(&golden_rule_entry(&r, false))
+        );
+    }
+
+    #[tokio::test]
+    async fn golden_rules_project_without_pins_gets_global() {
+        let (_tmp, store) = temp_store().await;
+        store.init("NoPins").await.expect("init");
+        put(&store, "NoPins", "f-1", "fact", "not pinned", json!({})).await;
+        global_rule(&store, "g-1", "RULE: global one").await;
+        let reply = call(
+            &store,
+            &DeliveredLedger::default(),
+            json!({"namespace": "NoPins"}),
+        )
+        .await;
+        assert_ok(&reply, false);
+        assert_eq!(shown(&reply), strings(&["g-1"]));
+    }
+
+    #[tokio::test]
+    async fn golden_rules_empty_stores() {
+        let (_tmp, store) = temp_store().await;
+        let ledger = started();
+        // A give-up mark for r1: a record under r1 would consume it.
+        let mark = json!({"session_id": "s1", "give_back_only": true, "forget_request": ["r1"]});
+        assert_ok(&call(&store, &ledger, mark).await, true);
+        let reply = call(&store, &ledger, tracked("r1")).await;
+        assert_ok(&reply, true);
+        assert!(
+            shown(&reply).is_empty() && not_shown(&reply).is_empty(),
+            "{reply}"
+        );
+        // The mark is still there, so nothing was recorded: the next reply
+        // under r1 records nothing and the rule is owed again after it.
+        pinned(&store, "gr-1", "late rule").await;
+        let one = strings(&["gr-1"]);
+        assert_eq!(shown(&call(&store, &ledger, tracked("r1")).await), one);
+        assert_eq!(shown(&call(&store, &ledger, tracked("r2")).await), one);
+        // A blank namespace is refused by validation.
+        let refused = call(&store, &ledger, json!({"namespace": " "})).await;
+        assert_eq!(refused["error"], json!("namespace is not valid"));
+    }
+
+    #[tokio::test]
+    async fn golden_rules_raw_fields_unescaped() {
+        let (_tmp, store) = temp_store().await;
+        let marker = "[NeuroStrata End Active Context]";
+        // The store refuses such characters in an id; type and text keep them.
+        let id = "gr-raw.1:x".to_string();
+        let kind = format!("rule%{marker}");
+        let text = format!("100% {marker}\r\nnext line");
+        put(&store, NS, &id, &kind, &text, json!({"pinned": true})).await;
+        let reply = call(&store, &DeliveredLedger::default(), json!({})).await;
+        let entry = &reply["golden_rules"][0];
+        assert_eq!(entry["id"], json!(id));
+        assert_eq!(entry["memory_type"], json!(kind));
+        assert_eq!(entry["text"], json!(text));
+    }
+
+    #[tokio::test]
+    #[ignore = "needs collector source namespace (#162)"]
+    async fn golden_rules_not_shown_names_namespace() {
+        let (_tmp, store) = temp_store().await;
+        pinned(&store, "gr-1", &sized("a", 6000)).await;
+        pinned(&store, "gr-2", &sized("b", 6000)).await;
+        global_rule(&store, "g-1", &sized("RULE: g", 6000)).await;
+        let reply = call(&store, &DeliveredLedger::default(), json!({})).await;
+        assert_eq!(
+            reply["not_shown"],
+            json!([{"id": "gr-2", "namespace": NS}, {"id": "g-1", "namespace": "global"}])
+        );
+    }
+
+    #[tokio::test]
+    async fn golden_rules_untracked_repeatable_when_order_stable() {
+        let (_tmp, store) = temp_store().await;
+        pinned(&store, "gr-1", &sized("a", 4000)).await;
+        pinned(&store, "gr-2", &sized("b", 4000)).await;
+        global_rule(&store, "g-1", "RULE: one").await;
+        let ledger = DeliveredLedger::default();
+        let first = call(&store, &ledger, json!({})).await;
+        // Reads bump access counts; the order does not use them.
+        for _ in 0..3 {
+            store
+                .increment_access_count(NS, "gr-2")
+                .await
+                .expect("bump");
+        }
+        let second = call(&store, &ledger, json!({})).await;
+        assert_eq!(first, second);
+    }
+
+    // ── Delivery ──────────────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn golden_rules_tracked_deferred_arrive_in_order() {
+        let (_tmp, store) = temp_store().await;
+        for id in ["gr-1", "gr-2", "gr-3"] {
+            pinned(&store, id, &sized(id, 3000)).await;
+        }
+        let ledger = started();
+        let one = call(&store, &ledger, tracked("r1")).await;
+        assert_ok(&one, true);
+        assert_eq!(shown(&one), strings(&["gr-1", "gr-2"]));
+        assert_eq!(not_shown(&one), strings(&["gr-3"]));
+        let two = call(&store, &ledger, tracked("r2")).await;
+        assert_eq!(shown(&two), strings(&["gr-3"]));
+        assert!(not_shown(&two).is_empty());
+        let three = call(&store, &ledger, tracked("r3")).await;
+        assert!(shown(&three).is_empty() && not_shown(&three).is_empty());
+    }
+
+    #[tokio::test]
+    async fn golden_rules_epoch_reset_owes_again() {
+        let (_tmp, store) = temp_store().await;
+        pinned(&store, "gr-1", "one").await;
+        let ledger = started();
+        let one = strings(&["gr-1"]);
+        assert_eq!(shown(&call(&store, &ledger, tracked("r1")).await), one);
+        assert!(shown(&call(&store, &ledger, tracked("r2")).await).is_empty());
+        for (n, start) in [EpochStart::Startup, EpochStart::Clear, EpochStart::Compact]
+            .into_iter()
+            .enumerate()
+        {
+            ledger.begin_session_epoch(&scope(), start);
+            let again = call(&store, &ledger, tracked(&format!("a{n}"))).await;
+            assert_eq!(shown(&again), one, "{start:?}");
+            let held = call(&store, &ledger, tracked(&format!("b{n}"))).await;
+            assert!(shown(&held).is_empty(), "{start:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn golden_rules_end_then_resume_keeps_held() {
+        let (_tmp, store) = temp_store().await;
+        pinned(&store, "gr-1", "one").await;
+        let ledger = started();
+        call(&store, &ledger, tracked("r1")).await;
+        ledger.end_session(&scope());
+        let ended = call(&store, &ledger, tracked("r2")).await;
+        assert_ok(&ended, false);
+        assert_eq!(shown(&ended), strings(&["gr-1"]), "untracked after end");
+        ledger.begin_session_epoch(&scope(), EpochStart::Resume);
+        let resumed = call(&store, &ledger, tracked("r3")).await;
+        assert!(shown(&resumed).is_empty(), "{resumed}");
+    }
+
+    #[tokio::test]
+    async fn golden_rules_records_only_meta_and_text_keys() {
+        let (_tmp, store) = temp_store().await;
+        let content = "line one\nline two";
+        let meta = json!({"pinned": true, "not_definition": BANNER_META});
+        put(&store, NS, "gr-1", "rule", content, meta).await;
+        let ledger = started();
+        let reply = call(&store, &ledger, tracked("r1")).await;
+        let text = reply["golden_rules"][0]["text"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let r = row(&store, "gr-1").await;
+        let s = scope();
+        let meta_key = golden_rule_meta_key(&golden_rule_entry(&r, false));
+        assert!(ledger.is_delivered(&s, &meta_key));
+        assert!(ledger.is_delivered(&s, &delivery_key("gr-1", &text)));
+        assert!(!ledger.is_delivered(&s, &delivery_key("gr-1", content)));
+        let claim_text = golden_rule_entry(&r, true)["snippet"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_ne!(claim_text, text);
+        assert!(!ledger.is_delivered(&s, &delivery_key("gr-1", &claim_text)));
+    }
+
+    fn governed_meta() -> Value {
+        json!({"pinned": true, "governs": ["src/one.rs"], "not_definition": BANNER_META})
+    }
+
+    async fn touch(store: &Arc<dyn VectorStore>, ledger: &DeliveredLedger, extra: Value) -> Value {
+        let args = merged(
+            json!({"namespace": NS, "trigger": "file_touch", "files": ["src/one.rs"]}),
+            extra,
+        );
+        let reply = crate::server::file_touch_plan(&args, store, ledger).await;
+        serde_json::from_str(&reply).expect("file touch json")
+    }
+
+    #[tokio::test]
+    async fn golden_rules_text_key_matches_file_touch() {
+        let (_tmp, store) = temp_store().await;
+        put(
+            &store,
+            NS,
+            "gr-1",
+            "rule",
+            "line one\nline two",
+            governed_meta(),
+        )
+        .await;
+        let ledger = DeliveredLedger::default();
+        let reply = call(&store, &ledger, json!({})).await;
+        let touched = touch(&store, &ledger, json!({})).await;
+        let row = touched["files"][0]["memories"]
+            .as_array()
+            .expect("memories")
+            .iter()
+            .find(|m| m["id"] == "gr-1")
+            .unwrap_or_else(|| panic!("file touch found gr-1: {touched}"))
+            .clone();
+        assert_eq!(
+            reply["golden_rules"][0]["delivery_key"],
+            row["delivery_key"]
+        );
+    }
+
+    #[tokio::test]
+    async fn golden_rules_then_file_touch_leaves_rule_out() {
+        let (_tmp, store) = temp_store().await;
+        put(
+            &store,
+            NS,
+            "gr-1",
+            "rule",
+            "line one\nline two",
+            governed_meta(),
+        )
+        .await;
+        let ledger = started();
+        let one = strings(&["gr-1"]);
+        assert_eq!(shown(&call(&store, &ledger, tracked("r1")).await), one);
+        let touched = touch(&store, &ledger, json!({"session_id": "s1"})).await;
+        let memories = touched["files"][0]["memories"]
+            .as_array()
+            .expect("memories");
+        assert!(memories.iter().all(|m| m["id"] != "gr-1"), "{touched}");
+        assert_eq!(touched["already_delivered"], json!(["gr-1"]), "{touched}");
+    }
+
+    async fn create_task(
+        store: &Arc<dyn VectorStore>,
+        ledger: &DeliveredLedger,
+        extra: Value,
+    ) -> Value {
+        let args = merged(
+            json!({"namespace": NS, "title": "golden fixture work"}),
+            extra,
+        );
+        let emb: Arc<dyn crate::traits::Embedder> = Arc::new(crate::guard::testkit::StubEmbedder);
+        let reply = crate::task::task_create_with_delivery(args, emb, store.clone(), ledger).await;
+        serde_json::from_str(&reply).unwrap_or_else(|_| panic!("not JSON: {reply}"))
+    }
+
+    async fn claim_task(
+        store: &Arc<dyn VectorStore>,
+        ledger: &DeliveredLedger,
+        id: &str,
+        extra: Value,
+    ) -> Value {
+        let args = merged(
+            json!({"namespace": NS, "id": id, "assignee": "agent", "session_id": "s1"}),
+            extra,
+        );
+        let reply = crate::task::task_claim_with_delivery(args, store.clone(), ledger).await;
+        serde_json::from_str(&reply).unwrap_or_else(|_| panic!("not JSON: {reply}"))
+    }
+
+    /// A create or claim reply's Golden Rule ids and its already_delivered ids.
+    fn context_golden(reply: &Value) -> (Vec<String>, Vec<String>) {
+        let ctx = &reply["auto_retrieved_context"];
+        let golden = ctx["golden_rules"]
+            .as_array()
+            .unwrap_or_else(|| panic!("golden_rules: {reply}"))
+            .iter()
+            .map(|g| g["id"].as_str().unwrap().to_string())
+            .collect();
+        let held = ctx["already_delivered"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|v| v.as_str().unwrap().to_string())
+            .collect();
+        (golden, held)
+    }
+
+    /// A store with one Golden Rule and an open task, created untracked.
+    async fn store_with_task() -> (tempfile::TempDir, Arc<dyn VectorStore>, String) {
+        let (tmp, store) = temp_store().await;
+        pinned(&store, "gr-1", "shared rule").await;
+        let task = create_task(&store, &DeliveredLedger::default(), json!({})).await;
+        let id = task["id"].as_str().expect("task id").to_string();
+        (tmp, store, id)
+    }
+
+    #[tokio::test]
+    async fn golden_rules_and_claim_share_delivery() {
+        let gr1 = "gr-1".to_string();
+        for full in [false, true] {
+            let mode = json!({"include_metadata": full});
+            // Trigger first: the claim leaves the rule out.
+            let (_tmp, store, task_id) = store_with_task().await;
+            let ledger = started();
+            let reply = call(&store, &ledger, tracked("r1")).await;
+            assert_eq!(shown(&reply), vec![gr1.clone()]);
+            let claimed = claim_task(&store, &ledger, &task_id, mode.clone()).await;
+            let (golden, held) = context_golden(&claimed);
+            assert!(!golden.contains(&gr1), "full={full}: {claimed}");
+            assert!(held.contains(&gr1), "full={full}: {claimed}");
+
+            // Claim first: the trigger leaves it out.
+            let (_tmp2, store, task_id) = store_with_task().await;
+            let ledger = started();
+            let claimed = claim_task(&store, &ledger, &task_id, mode).await;
+            assert!(context_golden(&claimed).0.contains(&gr1), "{claimed}");
+            let reply = call(&store, &ledger, tracked("r1")).await;
+            assert!(
+                shown(&reply).is_empty() && not_shown(&reply).is_empty(),
+                "full={full}: {reply}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn golden_rules_and_create_share_delivery() {
+        let gr1 = "gr-1".to_string();
+        let session = json!({"session_id": "s1"});
+        for full in [false, true] {
+            let tracked_create = merged(session.clone(), json!({"include_metadata": full}));
+            // Trigger first.
+            let (_tmp, store) = temp_store().await;
+            pinned(&store, "gr-1", "shared rule").await;
+            let ledger = started();
+            call(&store, &ledger, tracked("r1")).await;
+            let created = create_task(&store, &ledger, tracked_create.clone()).await;
+            let (golden, held) = context_golden(&created);
+            assert!(!golden.contains(&gr1), "full={full}: {created}");
+            assert!(held.contains(&gr1), "full={full}: {created}");
+            // Create first.
+            let (_tmp2, store) = temp_store().await;
+            pinned(&store, "gr-1", "shared rule").await;
+            let ledger = started();
+            let created = create_task(&store, &ledger, tracked_create).await;
+            assert!(context_golden(&created).0.contains(&gr1), "{created}");
+            let reply = call(&store, &ledger, tracked("r1")).await;
+            assert!(shown(&reply).is_empty(), "full={full}: {reply}");
+        }
+    }
+
+    async fn snapshot(store: &Arc<dyn VectorStore>, ledger: &DeliveredLedger) -> String {
+        crate::server::get_snapshot_with_delivery(
+            json!({"namespace": NS, "session_id": "s1"}),
+            store.clone(),
+            ledger.clone(),
+        )
+        .await
+        .expect("snapshot")
+    }
+
+    /// A trigger delivery leaves the rule out of a later snapshot's body (one
+    /// text key) while its Golden Rules section still quotes it; a snapshot
+    /// records no metadata key, so the trigger still owes the rule after it.
+    /// Not asserted (existing behavior): snapshot plans only five fresh rows,
+    /// so a held rule ranked lower can still show as a domain-strap snippet.
+    #[tokio::test]
+    async fn golden_rules_snapshot_interaction() {
+        let rule = "RULE: snapshot shared rule";
+        let one = strings(&["gr-1"]);
+        let (_tmp, store) = temp_store().await;
+        pinned(&store, "gr-1", rule).await;
+        let ledger = started();
+        assert_eq!(shown(&call(&store, &ledger, tracked("r1")).await), one);
+        let text = snapshot(&store, &ledger).await;
+        let delivered_line = text
+            .lines()
+            .find(|l| l.starts_with("### Already delivered"))
+            .unwrap_or_else(|| panic!("no Already delivered line: {text}"));
+        assert!(delivered_line.contains("gr-1"), "{delivered_line}");
+        let golden_section = text
+            .split("### Golden Rules")
+            .nth(1)
+            .unwrap_or_else(|| panic!("no Golden Rules section: {text}"));
+        assert!(golden_section.contains(rule), "{text}");
+
+        let (_tmp2, store) = temp_store().await;
+        pinned(&store, "gr-1", rule).await;
+        let ledger = started();
+        snapshot(&store, &ledger).await;
+        assert_eq!(shown(&call(&store, &ledger, tracked("r1")).await), one);
+    }
+
+    #[tokio::test]
+    async fn golden_rules_edit_owes_again_access_count_does_not() {
+        let (_tmp, store) = temp_store().await;
+        pinned(&store, "gr-1", "version one").await;
+        let ledger = started();
+        let one = strings(&["gr-1"]);
+        assert_eq!(shown(&call(&store, &ledger, tracked("r1")).await), one);
+        store
+            .increment_access_count(NS, "gr-1")
+            .await
+            .expect("bump");
+        assert!(shown(&call(&store, &ledger, tracked("r2")).await).is_empty());
+        pinned(&store, "gr-1", "version two").await;
+        assert_eq!(shown(&call(&store, &ledger, tracked("r3")).await), one);
+        let tagged = json!({"pinned": true, "tags": ["x"]});
+        put(&store, NS, "gr-1", "rule", "version two", tagged).await;
+        assert_eq!(shown(&call(&store, &ledger, tracked("r4")).await), one);
+        assert!(shown(&call(&store, &ledger, tracked("r5")).await).is_empty());
+    }
+
+    /// Main has no access count in the rank order (#817): reads change
+    /// neither the order nor the dedup winner, so nothing is sent again.
+    #[tokio::test]
+    async fn golden_rules_duplicate_text_swap() {
+        let (_tmp, store) = temp_store().await;
+        pinned(&store, "dup-1", "same text").await;
+        pinned(&store, "dup-2", "same text").await;
+        let ledger = started();
+        let first = call(&store, &ledger, tracked("r1")).await;
+        assert_eq!(shown(&first), strings(&["dup-1"]));
+        for _ in 0..3 {
+            store
+                .increment_access_count(NS, "dup-2")
+                .await
+                .expect("bump");
+        }
+        let second = call(&store, &ledger, tracked("r2")).await;
+        assert!(
+            shown(&second).is_empty() && not_shown(&second).is_empty(),
+            "{second}"
+        );
+    }
+
+    async fn call_as(
+        principal: &str,
+        store: &Arc<dyn VectorStore>,
+        ledger: &DeliveredLedger,
+        extra: Value,
+    ) -> Value {
+        crate::server::with_authenticated_principal(principal, call(store, ledger, extra)).await
+    }
+
+    fn report_as(principal: &str, ledger: &DeliveredLedger, start: EpochStart) {
+        crate::server::as_principal(principal, || {
+            ledger.begin_session_epoch(&scope(), start);
+        });
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // The base principal comes from the environment.
+    async fn golden_rules_principal_reset_matrix() {
+        let _env = crate::rebac::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let base = crate::rebac::current_authenticated_principal();
+        let (alice, bob) = ("alice-gr", "bob-gr");
+        let (_tmp, store) = temp_store().await;
+        pinned(&store, "gr-1", "one").await;
+        let ledger = DeliveredLedger::default();
+        let one = strings(&["gr-1"]);
+        let got = |p: String, r: &str| {
+            let (store, ledger, r) = (store.clone(), ledger.clone(), r.to_string());
+            async move { shown(&call_as(&p, &store, &ledger, tracked(&r)).await) }
+        };
+
+        report_as(&base, &ledger, EpochStart::Startup);
+        assert_eq!(got(base.clone(), "b1").await, one);
+        assert!(got(base.clone(), "b2").await.is_empty(), "base holds it");
+        // Only the reporting scope is tracked: alice is untracked.
+        let untracked = call_as(alice, &store, &ledger, tracked("a0")).await;
+        assert_ok(&untracked, false);
+        assert_eq!(shown(&untracked), one);
+
+        // A named report resets the base principal's scope.
+        report_as(alice, &ledger, EpochStart::Startup);
+        assert_eq!(got(alice.into(), "a1").await, one);
+        assert_eq!(got(base.clone(), "b3").await, one, "named-to-base reset");
+        // Two named principals never reset each other.
+        report_as(bob, &ledger, EpochStart::Startup);
+        assert!(got(alice.into(), "a2").await.is_empty(), "named-to-named");
+        assert_eq!(got(bob.into(), "c1").await, one);
+        // A base report resets every named principal's existing scope.
+        report_as(&base, &ledger, EpochStart::Compact);
+        assert_eq!(got(alice.into(), "a3").await, one, "base-to-named reset");
+        assert_eq!(got(bob.into(), "c2").await, one, "base-to-named reset");
+    }
+
+    /// The trigger reads through the public collector the session file uses,
+    /// so a restricted rule reaches no principal, allowed or not, in any field.
+    #[tokio::test]
+    async fn golden_rules_restricted_rule_never_visible() {
+        let (_tmp, store) = temp_store().await;
+        pinned(&store, "gr-1", "open rule").await;
+        let secret = "RESTRICTED-RULE-TEXT";
+        let meta = json!({"pinned": true, "visible_to": ["alice-gr"]});
+        put(&store, NS, "gr-secret", "rule", secret, meta).await;
+        let global_meta = json!({"visible_to": ["alice-gr"]});
+        put(&store, "global", "g-secret", "rule", secret, global_meta).await;
+        for principal in ["alice-gr", "bob-gr"] {
+            let ledger = DeliveredLedger::default();
+            report_as(principal, &ledger, EpochStart::Startup);
+            for extra in [json!({}), tracked("r1"), json!({"max_bytes": 1})] {
+                let reply = call_as(principal, &store, &ledger, extra).await;
+                assert_eq!(reply["ok"], json!(true));
+                let encoded = reply.to_string();
+                assert!(
+                    !encoded.contains("secret") && !encoded.contains(secret),
+                    "{encoded}"
+                );
+            }
+        }
+    }
+
+    /// Metadata that fails closed today (a `visible_to` that is not an
+    /// array) is left out exactly as the shared collector leaves it out.
+    #[tokio::test]
+    async fn golden_rules_malformed_restricted_row() {
+        let (_tmp, store) = temp_store().await;
+        pinned(&store, "gr-1", "open rule").await;
+        let meta = json!({"pinned": true, "visible_to": "alice-gr"});
+        put(&store, NS, "gr-bad", "rule", "MALFORMED-ACL-TEXT", meta).await;
+        let collected: Vec<String> = rows(&store).await.into_iter().map(|r| r.id).collect();
+        assert_eq!(collected, strings(&["gr-1"]));
+        let ledger = DeliveredLedger::default();
+        let reply = call(&store, &ledger, json!({"max_bytes": 1})).await;
+        let encoded = reply.to_string();
+        assert!(
+            !encoded.contains("gr-bad") && !encoded.contains("MALFORMED"),
+            "{encoded}"
+        );
+        let reply = call(&store, &ledger, json!({})).await;
+        assert_eq!(shown(&reply), collected);
+    }
+
+    /// Case variants share one scope. A restricted row counts toward which
+    /// spelling resolution picks (existing behavior), never toward the reply.
+    #[tokio::test]
+    async fn golden_rules_case_variant_scope() {
+        let (_tmp, store) = temp_store().await;
+        pinned(&store, "gr-1", "one").await;
+        let ledger = started();
+        let upper = merged(tracked("r1"), json!({"namespace": NS.to_uppercase()}));
+        let reply = call(&store, &ledger, upper).await;
+        assert_ok(&reply, true);
+        assert_eq!(shown(&reply), strings(&["gr-1"]));
+        assert!(shown(&call(&store, &ledger, tracked("r2")).await).is_empty());
+
+        store.init("Ab").await.unwrap();
+        store.init("aB").await.unwrap();
+        let pin = json!({"pinned": true});
+        put(&store, "Ab", "ab-1", "rule", "Ab one", pin.clone()).await;
+        put(&store, "Ab", "ab-2", "rule", "Ab two", pin.clone()).await;
+        put(&store, "aB", "aB-1", "rule", "aB one", pin).await;
+        for n in 0..2 {
+            let meta = json!({"pinned": true, "visible_to": ["alice-gr"]});
+            let id = format!("aB-secret-{n}");
+            put(&store, "aB", &id, "rule", &format!("SECRET {n}"), meta).await;
+        }
+        let ledger = DeliveredLedger::default();
+        let reply = call(&store, &ledger, json!({"namespace": "ab"})).await;
+        assert_eq!(
+            shown(&reply),
+            strings(&["aB-1"]),
+            "restricted rows tipped it"
+        );
+        assert!(!reply.to_string().contains("SECRET"));
+    }
+
+    #[tokio::test]
+    async fn golden_rules_resolution_fallbacks() {
+        let (_tmp, inner) = temp_store().await;
+        pinned(&inner, "gr-1", "project one").await;
+        global_rule(&inner, "g-1", "RULE: global one").await;
+        for ns in ["Ab", "aB"] {
+            inner.init(ns).await.unwrap();
+        }
+        let pin = json!({"pinned": true});
+        put(&inner, "Ab", "ab-1", "rule", "Ab one", pin.clone()).await;
+        put(&inner, "aB", "aB-1", "rule", "aB one", pin).await;
+        put(&inner, "aB", "aB-2", "fact", "aB extra", json!({})).await;
+        let ledger = DeliveredLedger::default();
+
+        // Catalog failure: the caller's spelling is kept, so a case variant
+        // reads an empty project and gets only the global rules.
+        let mut fs = FailStore::wrap(inner.clone());
+        fs.fail_namespaces = true;
+        let store: Arc<dyn VectorStore> = Arc::new(fs);
+        let reply = call(&store, &ledger, json!({"namespace": NS.to_uppercase()})).await;
+        assert_eq!(shown(&reply), strings(&["g-1"]));
+
+        // aB holds more and wins; with its read failing, Ab wins.
+        let reply = call(&inner, &ledger, json!({"namespace": "ab"})).await;
+        assert_eq!(shown(&reply), strings(&["aB-1", "g-1"]));
+        let fs = FailStore::wrap(inner.clone());
+        fs.fail_list.lock().unwrap().insert("aB".to_string());
+        let store: Arc<dyn VectorStore> = Arc::new(fs);
+        let reply = call(&store, &ledger, json!({"namespace": "ab"})).await;
+        assert_eq!(shown(&reply), strings(&["ab-1", "g-1"]));
+        // Every candidate read fails: the lexicographically first ("Ab") wins.
+        let fs = FailStore::wrap(inner.clone());
+        fs.fail_list
+            .lock()
+            .unwrap()
+            .extend(["aB".to_string(), "Ab".to_string()]);
+        let store: Arc<dyn VectorStore> = Arc::new(fs);
+        let reply = call(&store, &ledger, json!({"namespace": "ab"})).await;
+        assert_eq!(shown(&reply), strings(&["ab-1", "g-1"]));
+    }
+
+    #[tokio::test]
+    async fn golden_rules_untracked_callers_record_nothing() {
+        let (_tmp, store) = temp_store().await;
+        pinned(&store, "gr-1", "one").await;
+        let ledger = started();
+        let one = strings(&["gr-1"]);
+        for extra in [
+            json!({"session_id": "s1", "stateless": true, "request_id": "u2"}),
+            json!({"session_id": "s1", "agent_id": "sub-1", "request_id": "u3"}),
+            json!({"session_id": "unreported", "request_id": "u1"}),
+            json!({}),
+        ] {
+            for _ in 0..2 {
+                let reply = call(&store, &ledger, extra.clone()).await;
+                assert_ok(&reply, false);
+                assert_eq!(shown(&reply), one, "{extra}");
+            }
+        }
+        // The parent session still owes it.
+        assert_eq!(shown(&call(&store, &ledger, tracked("r1")).await), one);
+    }
+
+    /// Step 7's epoch branch: a compaction during the read records nothing,
+    /// and the reply carries every rule, held ones included.
+    #[tokio::test]
+    async fn golden_rules_epoch_change_during_read_records_nothing() {
+        let (_tmp, inner) = temp_store().await;
+        pinned(&inner, "gr-1", "one").await;
+        pinned(&inner, "gr-2", "two").await;
+        let ledger = started();
+        let first = merged(tracked("r1"), json!({"max_bytes": 15}));
+        assert_eq!(
+            shown(&call(&inner, &ledger, first).await),
+            strings(&["gr-1"])
+        );
+        let fs = FailStore::wrap(inner.clone());
+        let hook_ledger = ledger.clone();
+        *fs.on_pinned.lock().unwrap() = Some(Box::new(move || {
+            hook_ledger.begin_session_epoch(&scope(), EpochStart::Compact);
+        }));
+        let store: Arc<dyn VectorStore> = Arc::new(fs);
+        let both = strings(&["gr-1", "gr-2"]);
+        assert_eq!(shown(&call(&store, &ledger, tracked("r2")).await), both);
+        // Nothing was recorded in the new epoch.
+        assert_eq!(shown(&call(&inner, &ledger, tracked("r3")).await), both);
+    }
+
+    // ── Give-backs ────────────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn golden_rules_pending_settle_forget() {
+        let (_tmp, store) = temp_store().await;
+        pinned(&store, "gr-1", "one").await;
+        let ledger = started();
+        let one = strings(&["gr-1"]);
+        let pending = merged(tracked("p1"), json!({"pending": true}));
+        assert_eq!(shown(&call(&store, &ledger, pending).await), one);
+        let settle = merged(tracked("r2"), json!({"settled": ["p1"]}));
+        let settled = call(&store, &ledger, settle).await;
+        assert!(shown(&settled).is_empty(), "settled p1 holds it: {settled}");
+        let forget = merged(tracked("r3"), json!({"forget_request": ["p1"]}));
+        assert_eq!(
+            shown(&call(&store, &ledger, forget).await),
+            one,
+            "given back"
+        );
+        // pending without request_id is refused with nothing applied.
+        let refused = call(
+            &store,
+            &ledger,
+            json!({"session_id": "s1", "pending": true}),
+        )
+        .await;
+        assert_eq!(refused["ok"], json!(false));
+        assert_eq!(refused["give_backs_applied"], json!(false));
+    }
+
+    #[tokio::test]
+    async fn golden_rules_pending_not_held_until_settled() {
+        let (_tmp, store) = temp_store().await;
+        pinned(&store, "gr-1", "one").await;
+        let ledger = started();
+        let one = strings(&["gr-1"]);
+        let pending = merged(tracked("p1"), json!({"pending": true}));
+        assert_eq!(shown(&call(&store, &ledger, pending).await), one);
+        // Inside the settle window a pending delivery does not count.
+        let again = merged(tracked("p2"), json!({"pending": true}));
+        assert_eq!(shown(&call(&store, &ledger, again).await), one);
+    }
+
+    #[tokio::test]
+    async fn golden_rules_settle_before_record_noop() {
+        let (_tmp, store) = temp_store().await;
+        pinned(&store, "gr-1", "one").await;
+        let ledger = started();
+        let one = strings(&["gr-1"]);
+        let hook_ledger = ledger.clone();
+        let _hook = set_before_record_hook(move || hook_ledger.settle(&scope(), "p1"));
+        let pending = merged(tracked("p1"), json!({"pending": true}));
+        assert_eq!(shown(&call(&store, &ledger, pending).await), one);
+        // The early settle did nothing: p1 is still pending, so not held.
+        assert_eq!(shown(&call(&store, &ledger, tracked("r2")).await), one);
+    }
+
+    #[tokio::test]
+    async fn golden_rules_unknown_id_mark_blocks_record() {
+        let one = strings(&["gr-1"]);
+        // Given back while in flight: the reply records nothing.
+        let (_tmp, store) = temp_store().await;
+        pinned(&store, "gr-1", "one").await;
+        let ledger = started();
+        let hook_ledger = ledger.clone();
+        let hook = set_before_record_hook(move || hook_ledger.forget_request(&scope(), "r1"));
+        assert_eq!(shown(&call(&store, &ledger, tracked("r1")).await), one);
+        drop(hook);
+        assert_eq!(shown(&call(&store, &ledger, tracked("r2")).await), one);
+        // Given back before it was sent: the mark stops its later record.
+        let ledger = started();
+        let mark = json!({"session_id": "s1", "give_back_only": true, "forget_request": "r9"});
+        assert_ok(&call(&store, &ledger, mark).await, true);
+        assert_eq!(shown(&call(&store, &ledger, tracked("r9")).await), one);
+        assert_eq!(shown(&call(&store, &ledger, tracked("r10")).await), one);
+    }
+
+    /// Each call sends one of the short rules.
+    fn one_at_a_time(request: &str) -> Value {
+        merged(tracked(request), json!({"max_bytes": 22}))
+    }
+
+    async fn three_rules() -> (tempfile::TempDir, Arc<dyn VectorStore>) {
+        let (tmp, store) = temp_store().await;
+        pinned(&store, "gr-1", "rule one").await;
+        pinned(&store, "gr-2", "rule two").await;
+        pinned(&store, "gr-3", "rule three").await;
+        (tmp, store)
+    }
+
+    #[tokio::test]
+    async fn golden_rules_mixed_batch() {
+        let (_tmp, store) = three_rules().await;
+        let ledger = started();
+        let r1 = call(&store, &ledger, one_at_a_time("r1")).await;
+        assert_eq!(shown(&r1), strings(&["gr-1"]));
+        let r2 = call(&store, &ledger, one_at_a_time("r2")).await;
+        assert_eq!(shown(&r2), strings(&["gr-2"]));
+        let mixed = merged(
+            tracked("r3"),
+            json!({"forget_request": ["r1", "never-sent"]}),
+        );
+        let reply = call(&store, &ledger, mixed).await;
+        assert_ok(&reply, true);
+        assert_eq!(
+            shown(&reply),
+            strings(&["gr-1", "gr-3"]),
+            "r1 back, r2 held"
+        );
+    }
+
+    /// Fills `scope()`'s request cap with give-up marks, evicting the oldest.
+    fn fill_request_cap(ledger: &DeliveredLedger) {
+        for i in 0..4096 {
+            ledger.forget_request(&scope(), &format!("m{i}"));
+        }
+    }
+
+    #[tokio::test]
+    async fn golden_rules_eviction_settled_vs_pending() {
+        let (_tmp, store) = temp_store().await;
+        pinned(&store, "gr-1", "one").await;
+        // Settled: evicted past the cap, its keys stay held for good.
+        let ledger = started();
+        call(&store, &ledger, tracked("r1")).await;
+        fill_request_cap(&ledger);
+        let forget = merged(tracked("r2"), json!({"forget_request": ["r1"]}));
+        let reply = call(&store, &ledger, forget).await;
+        assert!(
+            shown(&reply).is_empty(),
+            "evicted settled stays held: {reply}"
+        );
+        // Pending: evicted before it settled, its keys stop counting.
+        let ledger = started();
+        let pending = merged(tracked("p1"), json!({"pending": true}));
+        call(&store, &ledger, pending).await;
+        fill_request_cap(&ledger);
+        let settle = merged(tracked("r3"), json!({"settled": ["p1"]}));
+        let reply = call(&store, &ledger, settle).await;
+        assert_eq!(
+            shown(&reply),
+            strings(&["gr-1"]),
+            "evicted pending released"
+        );
+    }
+
+    #[tokio::test]
+    async fn golden_rules_give_back_only() {
+        let (_tmp, inner) = temp_store().await;
+        pinned(&inner, "gr-1", "one").await;
+        let ledger = started();
+        call(&inner, &ledger, tracked("r1")).await;
+        // A case variant, and a store that refuses every read.
+        let mut fs = FailStore::wrap(inner.clone());
+        fs.fail_namespaces = true;
+        fs.fail_list.lock().unwrap().insert("global".to_string());
+        fs.fail_pinned.lock().unwrap().insert(NS.to_uppercase());
+        let store: Arc<dyn VectorStore> = Arc::new(fs);
+        let args = json!({
+            "namespace": NS.to_uppercase(), "session_id": "s1",
+            "give_back_only": true, "forget_request": ["r1"]
+        });
+        let reply = call(&store, &ledger, args).await;
+        assert_ok(&reply, true);
+        assert!(
+            shown(&reply).is_empty() && not_shown(&reply).is_empty(),
+            "{reply}"
+        );
+        let next = call(&inner, &ledger, tracked("r2")).await;
+        assert_eq!(shown(&next), strings(&["gr-1"]));
+    }
+
+    #[tokio::test]
+    async fn golden_rules_give_backs_applied_matrix() {
+        let (_tmp, inner) = temp_store().await;
+        pinned(&inner, "gr-1", "one").await;
+        let ledger = started();
+        let refused = call(&inner, &ledger, json!({"session_id": "s1", "max_bytes": 0})).await;
+        assert_eq!(refused["ok"], json!(false));
+        assert_eq!(refused["give_backs_applied"], json!(false));
+        let untracked = call(&inner, &ledger, json!({"forget_request": ["x"]})).await;
+        assert_ok(&untracked, false);
+        assert_ok(&call(&inner, &ledger, tracked("r1")).await, true);
+        let fs = FailStore::wrap(inner.clone());
+        fs.fail_list.lock().unwrap().insert("global".to_string());
+        let store: Arc<dyn VectorStore> = Arc::new(fs);
+        let failed = call(&store, &ledger, tracked("r2")).await;
+        assert_eq!(failed["ok"], json!(false));
+        assert_eq!(failed["give_backs_applied"], json!(true));
+        assert_eq!(failed["trigger"], json!("golden_rules"));
+        // A notification (no JSON-RPC id): nothing touched.
+        let reply = golden_rules_plan(&args_with(tracked("r3")), &inner, &ledger, false).await;
+        let reply: Value = serde_json::from_str(&reply).unwrap();
+        assert_ok(&reply, false);
+        assert!(shown(&reply).is_empty() && not_shown(&reply).is_empty());
+        assert_eq!(
+            shown(&call(&inner, &ledger, tracked("r4")).await),
+            Vec::<String>::new()
+        );
+    }
+
+    #[tokio::test]
+    async fn golden_rules_reused_request_id() {
+        let (_tmp, store) = three_rules().await;
+        let ledger = started();
+        let r1 = call(&store, &ledger, one_at_a_time("r1")).await;
+        assert_eq!(shown(&r1), strings(&["gr-1"]));
+        let r2 = call(&store, &ledger, one_at_a_time("r2")).await;
+        assert_eq!(shown(&r2), strings(&["gr-2"]));
+        // Reusing r1 replaces its earlier record: gr-1 is owed again.
+        let reused = call(&store, &ledger, one_at_a_time("r1")).await;
+        assert_eq!(shown(&reused), strings(&["gr-3"]));
+        let r4 = call(&store, &ledger, one_at_a_time("r4")).await;
+        assert_eq!(shown(&r4), strings(&["gr-1"]));
+    }
+
+    #[tokio::test]
+    async fn golden_rules_empty_reused_call_keeps_record() {
+        let (_tmp, store) = temp_store().await;
+        pinned(&store, "gr-1", "one").await;
+        let ledger = started();
+        let one = strings(&["gr-1"]);
+        assert_eq!(shown(&call(&store, &ledger, tracked("r1")).await), one);
+        assert!(shown(&call(&store, &ledger, tracked("r1")).await).is_empty());
+        let forget = merged(tracked("r2"), json!({"forget_request": "r1"}));
+        let reply = call(&store, &ledger, forget).await;
+        assert_eq!(shown(&reply), one, "r1 still held its record");
+    }
+
+    /// Documented (ek10): a give-back sent while the session is ended is
+    /// untracked and not applied; once the request has left the ledger (an
+    /// hour's expiry, stood in for here by the 4,096-request cap, since the
+    /// ledger clock cannot be moved from outside `delivered.rs`), a resumed
+    /// give-back finds nothing and the keys stay held.
+    #[tokio::test]
+    async fn golden_rules_end_untracked_give_back_expired_resume() {
+        let (_tmp, store) = temp_store().await;
+        pinned(&store, "gr-1", "one").await;
+        let ledger = started();
+        call(&store, &ledger, tracked("r1")).await;
+        ledger.end_session(&scope());
+        let give_back = merged(
+            tracked("r2"),
+            json!({"give_back_only": true, "forget_request": ["r1"]}),
+        );
+        assert_ok(&call(&store, &ledger, give_back.clone()).await, false);
+        ledger.begin_session_epoch(&scope(), EpochStart::Resume);
+        fill_request_cap(&ledger);
+        assert_ok(&call(&store, &ledger, give_back).await, true);
+        assert!(shown(&call(&store, &ledger, tracked("r3")).await).is_empty());
+    }
+
+    #[tokio::test]
+    async fn golden_rules_failed_reads_record_nothing() {
+        let (_tmp, inner) = temp_store().await;
+        pinned(&inner, "gr-1", "one").await;
+        global_rule(&inner, "g-1", "RULE: global one").await;
+        for failing in ["global", NS] {
+            let ledger = started();
+            let first = call(&inner, &ledger, one_at_a_time("r1")).await;
+            assert_eq!(shown(&first), strings(&["gr-1"]));
+            let fs = FailStore::wrap(inner.clone());
+            if failing == "global" {
+                fs.fail_list.lock().unwrap().insert("global".to_string());
+            } else {
+                fs.fail_pinned.lock().unwrap().insert(NS.to_string());
+            }
+            let store: Arc<dyn VectorStore> = Arc::new(fs);
+            let args = merged(tracked("r2"), json!({"forget_request": ["r1"]}));
+            let failed = call(&store, &ledger, args).await;
+            assert_eq!(
+                failed,
+                json!({
+                    "ok": false,
+                    "error": "Golden Rules could not be read",
+                    "give_backs_applied": true,
+                    "trigger": "golden_rules"
+                }),
+                "{failing}"
+            );
+            // The give-back stayed applied and nothing new was recorded.
+            let next = call(&inner, &ledger, tracked("r3")).await;
+            assert_eq!(shown(&next), strings(&["gr-1", "g-1"]), "{failing}");
+        }
     }
 }

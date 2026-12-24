@@ -3423,7 +3423,7 @@ fn file_touch_path_key(path: &str) -> String {
 /// memories are dealt in turns, every file's first before any file's
 /// second, whole within `max_bytes` characters or as pointers. Each file's
 /// entry has the shape of a `neurostrata_memories_for_file` reply.
-async fn file_touch_plan(
+pub(crate) async fn file_touch_plan(
     arguments: &Value,
     store: &Arc<dyn VectorStore>,
     delivered: &crate::context::delivered::DeliveredLedger,
@@ -8093,7 +8093,7 @@ async fn handle_get_snapshot(
     .await
 }
 
-async fn get_snapshot_with_delivery(
+pub(crate) async fn get_snapshot_with_delivery(
     arguments: Value,
     store: Arc<dyn VectorStore>,
     delivered: crate::context::delivered::DeliveredLedger,
