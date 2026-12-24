@@ -104,13 +104,15 @@ pub const OUTBOX_FILE_NAME: &str = "event-outbox.jsonl";
 /// The per-class offsets file, sibling of [`OUTBOX_FILE_NAME`].
 pub const OFFSETS_FILE_NAME: &str = "event-outbox.offsets.json";
 
-/// Advisory exclusive lock held by an open outbox instance for its whole
-/// lifetime. `self.inner` serialises threads inside one instance; this file
-/// serialises independent handles and daemon processes against the same
-/// directory, so only one of them can allocate sequences and rewrite offsets.
+/// Advisory exclusive lock taken for each outbox operation, never for an
+/// instance's lifetime. It serialises independent handles and daemon
+/// processes against the same directory, so only one of them at a time can
+/// allocate sequences and rewrite offsets. Threads on one handle take turns
+/// through the handle's own gate first (`EventOutbox::op_lock`).
 pub const INSTANCE_LOCK_FILE_NAME: &str = "event-outbox.instance.lock";
 
-/// How long a caller waits for [`INSTANCE_LOCK_FILE_NAME`] before failing.
+/// How long a caller waits for its turn and [`INSTANCE_LOCK_FILE_NAME`]
+/// together before failing.
 /// A live holder releases the lock per operation; a wedged holder must fail
 /// the caller with a clear timeout instead of hanging it forever.
 #[cfg(not(test))]
@@ -581,8 +583,8 @@ pub struct EventOutbox {
     /// it.
     max_pending: usize,
     inner: Mutex<Inner>,
-    /// Process-wide advisory lock. Dropped with the outbox, which releases
-    /// the lock and lets a later handle take over (#8).
+    /// The file that carries the advisory lock, taken per operation by
+    /// [`Self::with_instance_lock`] (#8).
     instance_lock: std::fs::File,
     /// Lets one thread at a time into [`Self::with_instance_lock`]. On Linux
     /// the OS lock belongs to the open file, so two threads on this handle
@@ -885,13 +887,31 @@ impl EventOutbox {
         &self,
         f: impl FnOnce() -> Result<T, EventOutboxError>,
     ) -> Result<T, EventOutboxError> {
-        // The gate guards no data, so a panic that poisoned it leaves nothing
-        // to distrust: take it anyway. Lock order: gate, OS lock, `inner`.
-        let _turn = self
-            .op_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        lock_instance(&self.instance_lock)?;
+        // Lock order: gate, OS lock, `inner`. One deadline covers the gate and
+        // the OS lock, so a thread behind a wedged holder on this handle times
+        // out like one behind another handle.
+        let deadline = std::time::Instant::now() + INSTANCE_LOCK_TIMEOUT;
+        let _turn = loop {
+            match self.op_lock.try_lock() {
+                Ok(turn) => break turn,
+                // The gate guards no data, so a panic that poisoned it leaves
+                // nothing to distrust.
+                Err(std::sync::TryLockError::Poisoned(poisoned)) => break poisoned.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    if std::time::Instant::now() >= deadline {
+                        return Err(EventOutboxError::Io(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            format!(
+                                "outbox advisory lock: another thread on this handle still held it after {INSTANCE_LOCK_TIMEOUT:?}"
+                            ),
+                        )));
+                    }
+                    std::thread::sleep(INSTANCE_LOCK_RETRY);
+                }
+            }
+        };
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        lock_instance_within(&self.instance_lock, left)?;
         let _unlock = InstanceLockGuard(&self.instance_lock);
         f()
     }
@@ -1889,9 +1909,11 @@ mod tests {
 
         let (second_in, second_entered) = std::sync::mpsc::channel();
         let (let_second_go, second_may_leave) = std::sync::mpsc::channel::<()>();
+        let (second_starts, second_started) = std::sync::mpsc::channel();
         let second = {
             let outbox = outbox.clone();
             std::thread::spawn(move || {
+                second_starts.send(()).expect("report the attempt");
                 outbox.with_instance_lock(|| {
                     second_in.send(()).expect("report entry");
                     second_may_leave.recv().expect("wait to leave");
@@ -1899,6 +1921,9 @@ mod tests {
                 })
             })
         };
+        // The second thread is about to ask for the lock; give it time to
+        // reach the gate before the first thread leaves.
+        second_started.recv().expect("the second thread starts");
         std::thread::sleep(std::time::Duration::from_millis(50));
         assert!(
             second_entered.try_recv().is_err(),
@@ -1924,6 +1949,50 @@ mod tests {
             .expect("second section");
         fs2::FileExt::try_lock_exclusive(&other).expect("the lock is free afterwards");
         fs2::FileExt::unlock(&other).expect("release");
+    }
+
+    /// A thread behind a wedged holder on the same handle fails with the
+    /// same clear timeout as one behind another handle, instead of hanging.
+    #[test]
+    fn a_thread_behind_a_wedged_holder_on_its_handle_times_out() {
+        let dir = scratch("lock-thread-timeout");
+        let outbox = std::sync::Arc::new(EventOutbox::open(&dir).expect("the outbox opens"));
+        let (holder_in, holder_entered) = std::sync::mpsc::channel();
+        let (let_holder_go, holder_may_leave) = std::sync::mpsc::channel::<()>();
+        let holder = {
+            let outbox = outbox.clone();
+            std::thread::spawn(move || {
+                outbox.with_instance_lock(|| {
+                    holder_in.send(()).expect("report entry");
+                    holder_may_leave.recv().expect("wait to leave");
+                    Ok(())
+                })
+            })
+        };
+        holder_entered.recv().expect("the holder enters");
+
+        let started = std::time::Instant::now();
+        let err = outbox
+            .with_instance_lock(|| Ok(()))
+            .expect_err("a wedged holder must not be waited on forever");
+        assert!(
+            matches!(err, EventOutboxError::Io(ref e) if e.kind() == std::io::ErrorKind::TimedOut),
+            "the timeout is a clear error: {err:?}"
+        );
+        assert!(
+            started.elapsed() >= INSTANCE_LOCK_TIMEOUT,
+            "the caller waited before giving up: {:?}",
+            started.elapsed()
+        );
+
+        let_holder_go.send(()).expect("release the holder");
+        holder
+            .join()
+            .expect("holder thread")
+            .expect("holder section");
+        outbox
+            .with_instance_lock(|| Ok(()))
+            .expect("the lock is free again");
     }
 
     #[test]
