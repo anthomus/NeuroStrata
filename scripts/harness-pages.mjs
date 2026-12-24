@@ -98,11 +98,11 @@ export async function loadRun(dir, { partial = false } = {}) {
     throw new Refused(`${dir}: capture.jsonl is missing or empty`)
   // run.json counts the lines the capture wrote; a copy that lost whole
   // lines no longer matches.
-  if (
-    manifest.capture_lines !== undefined &&
-    capture.length !== manifest.capture_lines
-  ) {
-    const lost = `capture has ${capture.length} lines, run.json says ${manifest.capture_lines}`
+  if (capture.length !== manifest.capture_lines) {
+    const lost =
+      manifest.capture_lines === undefined
+        ? 'run.json has no capture line count'
+        : `capture has ${capture.length} lines, run.json says ${manifest.capture_lines}`
     if (!partial) throw new Refused(`${dir}: ${lost}`)
     problems.push(lost)
   }
@@ -143,11 +143,12 @@ export async function loadRun(dir, { partial = false } = {}) {
       const request = { ...line }
       if (line.line !== undefined) {
         const stored = await bodyOf(line.model, line.line)
-        if ((!stored || typeof stored.body !== 'object') && !partial)
-          throw new Refused(
-            `${dir}: request ${line.id} has no body in ${line.model}-requests.jsonl`
-          )
-        request.body = stored?.body
+        const body = stored?.body
+        if (!body || typeof body !== 'object' || Array.isArray(body)) {
+          const none = `request ${line.id} has no body in ${line.model}-requests.jsonl`
+          if (!partial) throw new Refused(`${dir}: ${none}`)
+          if (!problems.includes(none)) problems.push(none)
+        } else request.body = body
       }
       bucket(line.scenario)?.requests.push(request)
     } else if (line.t === 'event') {
@@ -350,6 +351,11 @@ export function pieces(request, run, prev) {
         })
         rest = rest.replace(m[0], '')
       }
+    const looseSig = (kind) =>
+      markers
+        .filter((v) => rest.includes(v) && (markerKind(v) ?? 'task') === kind)
+        .sort()
+        .join(' ')
     const kinds = new Set()
     for (const v of markers)
       if (rest.includes(v)) kinds.add(markerKind(v) ?? 'task')
@@ -359,8 +365,10 @@ export function pieces(request, run, prev) {
         where,
         bytes: sized(text),
         exact: false,
-        delivery: delivery(where, part, kind, text),
-        sig: digest(text)
+        // A loose marker is the same piece when the same markers stand there,
+        // whatever prose is around them.
+        delivery: delivery(where, part, kind, looseSig(kind)),
+        sig: digest(looseSig(kind))
       })
   }
   const walk = (v, where, part) => {
@@ -412,15 +420,20 @@ function instructionsOf(body, api, placeholders) {
     )
   if (api === 'anthropic' && body.system)
     return `system, ${size(body.system)} B`
-  if (api === 'responses' && body.instructions)
-    return `instructions, ${size(body.instructions)} B`
   if (api === 'responses') {
-    // Codex sends its instructions as developer messages in the input.
-    const told = (body.input ?? []).filter((m) =>
-      /^(system|developer)$/.test(m.role)
-    )
-    if (told.length)
-      return `developer message${told.length > 1 ? `s ×${told.length}` : ''}, ${size(told)} B`
+    // Codex sends its instructions as developer messages in the input,
+    // beside or instead of the top-level field.
+    const places = []
+    if (body.instructions)
+      places.push(`instructions, ${size(body.instructions)} B`)
+    for (const role of ['system', 'developer']) {
+      const told = (body.input ?? []).filter((m) => m.role === role)
+      if (told.length)
+        places.push(
+          `${role} message${told.length > 1 ? `s ×${told.length}` : ''}, ${size(told)} B`
+        )
+    }
+    if (places.length) return places.join(', and ')
   }
   if (api === 'chat') {
     const told = (body.messages ?? []).filter((m) =>
@@ -437,7 +450,9 @@ export function render(run) {
   const pages = new Map()
   const m = run.manifest
   for (const h of m.harnesses ?? []) {
-    const file = `${h.name}${h.mode === 'code' ? '-code' : ''}.md`
+    // claude-code.md, not claude.md: on a case-insensitive file system
+    // Claude Code would read claude.md as a CLAUDE.md instructions file.
+    const file = `${h.name === 'claude' ? 'claude-code' : h.name}${h.mode === 'code' ? '-code' : ''}.md`
     const title = `${TITLES[h.name] ?? h.name}${h.mode === 'code' ? ' in Code Mode' : ''}`
     const keys = new Map()
     const alias = (k) => {
@@ -464,10 +479,11 @@ export function render(run) {
       const mine = run.missing.filter((k) =>
         k.startsWith(`${h.name}/${h.mode}/`)
       )
-      if (mine.length)
-        out.push(
-          `> Not run: ${mine.map((k) => esc(k.split('/')[2])).join(', ')}.`
-        )
+      const inPart = mine.filter((k) => m.outcomes?.[k] === 'ran with trouble')
+      const notRun = mine.filter((k) => !inPart.includes(k))
+      const names = (list) => list.map((k) => esc(k.split('/')[2])).join(', ')
+      if (inPart.length) out.push(`> Ran in part: ${names(inPart)}.`)
+      if (notRun.length) out.push(`> Not run: ${names(notRun)}.`)
       out.push('')
     }
     const planned = (m.planned ?? []).filter(
@@ -659,7 +675,9 @@ export function privacyProblems(text, run) {
     ]
   ]
   let section = 'the header'
-  lines.forEach((line, i) => {
+  lines.forEach((raw, i) => {
+    // Checked as a reader sees it, with markdown escapes removed.
+    const line = raw.replace(/\\([\\`*_{}[\]()#+.!|<>-])/g, '$1')
     section = /^## (.+)$/.exec(line)?.[1] ?? section
     const at = `line ${i + 1}, section "${section}"`
     for (const [pattern, what] of checks) {
@@ -712,9 +730,20 @@ export async function publish(
     } catch (e) {
       if (e.code !== 'EEXIST') throw e
       // A lock whose process is gone (a crash) is taken over.
-      const holder = Number(fs.readFileSync(lock, 'utf8'))
+      let holder = 0
+      try {
+        holder = Number(fs.readFileSync(lock, 'utf8'))
+      } catch {}
       if (holder && !alive(holder)) {
-        fs.rmSync(lock, { force: true })
+        // Only one taker wins the rename; the others see the lock gone or
+        // held by the winner on their next try.
+        const stale = `${lock}.stale-${process.pid}`
+        try {
+          fs.renameSync(lock, stale)
+          const again = Number(fs.readFileSync(stale, 'utf8'))
+          if (again === holder) fs.rmSync(stale, { force: true })
+          else fs.renameSync(stale, lock)
+        } catch {}
         continue
       }
       if (Date.now() > until)
@@ -724,15 +753,18 @@ export async function publish(
   }
   const parent = path.dirname(outDir)
   const base = path.basename(outDir)
-  const tmp = `${outDir}.tmp-${process.pid}`
-  const old = `${outDir}.old-${process.pid}`
+  // Staging names no person would pick, so cleanup never touches theirs.
+  const tmp = `${outDir}.harness-pages-tmp-${process.pid}`
+  const old = `${outDir}.harness-pages-old-${process.pid}`
   try {
     // Leftovers of a crashed run: its old pages come back if the output
     // folder is gone; only folders this script names are touched.
     const ours = (kind) =>
       fs
         .readdirSync(parent)
-        .filter((f) => new RegExp(`^${escapeRe(base)}\\.${kind}-\\d+$`).test(f))
+        .filter((f) =>
+          new RegExp(`^${escapeRe(base)}\\.harness-pages-${kind}-\\d+$`).test(f)
+        )
     const olds = ours('old')
     if (!fs.existsSync(outDir) && olds.length === 1)
       fs.renameSync(path.join(parent, olds[0]), outDir)

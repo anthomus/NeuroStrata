@@ -1226,11 +1226,13 @@ async function runSession(
   // A session whose driver threw after reaching the model ran only in part.
   manifest.ran(
     key,
-    ranOk
-      ? 'ran'
-      : model.requests.length > 0
-        ? 'ran with trouble'
-        : 'failed to run'
+    // No request reached the model: the session did not run, however its
+    // driver ended.
+    model.requests.length === 0
+      ? 'failed to run'
+      : ranOk
+        ? 'ran'
+        : 'ran with trouble'
   )
   if (model.failure)
     session.trouble = `${model.failure.message}${session.trouble ? ` (${session.trouble})` : ''}`

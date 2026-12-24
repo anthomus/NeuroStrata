@@ -163,7 +163,7 @@ A run that passes deletes its logs unless `--keep` is given.
 ## Harness pages
 
 `docs/features-api/harness-specs/` holds one page per harness and mode
-(`claude.md`, `codex.md`, `opencode.md`, `opencode-code.md`). Each page
+(`claude-code.md`, `codex.md`, `opencode.md`, `opencode-code.md`). Each page
 says, per session, what reached the model: where the harness puts its own
 instructions, the tools it offers, each piece of NeuroStrata text with where
 it landed and its size, and what changed between requests. To make them:

@@ -33,7 +33,7 @@ function writeRun(dir, { manifest = {}, capture, requests = {} } = {}) {
     state: 'complete',
     ...manifest
   }
-  fs.writeFileSync(path.join(dir, 'run.json'), JSON.stringify(run))
+  const countOf = (l) => l.length
   const lines = capture ?? [
     {
       t: 'request',
@@ -56,6 +56,8 @@ function writeRun(dir, { manifest = {}, capture, requests = {} } = {}) {
       how: 'requested'
     }
   ]
+  if (!('capture_lines' in manifest)) run.capture_lines = countOf(lines)
+  fs.writeFileSync(path.join(dir, 'run.json'), JSON.stringify(run))
   fs.writeFileSync(
     path.join(dir, 'capture.jsonl'),
     lines
@@ -397,7 +399,7 @@ test('clear has no request', () => {
       }
     ]
   })
-  const page = render(run).get('claude.md')
+  const page = render(run).get('claude-code.md')
   const events = page.split('#### Events')[1]
   assert.match(events, /`\/clear` \(requested, before-clear\)/)
   assert.ok(!/\/clear[^\n]*\| 1 \|/.test(page))
@@ -515,7 +517,7 @@ test('unknown child is not compared', () => {
   const reqs = run.scenarios.get('claude/plain/child').requests
   assert.equal(attribution(reqs[1], run), 'unknown')
   assert.equal(attribution(reqs[0], run), 'own')
-  const page = render(run).get('claude.md')
+  const page = render(run).get('claude-code.md')
   // The session's own requests come first, then the unknown one, unpaired.
   assert.match(page, /\| 2 \| main \|[^\n]*\| key A, same \|/)
   assert.match(
@@ -536,7 +538,7 @@ test('missing keys', () => {
       }
     ]
   })
-  const page = render(run).get('claude.md')
+  const page = render(run).get('claude-code.md')
   assert.match(page, /no cache key/)
   assert.ok(!/\bequal\b/.test(page))
 })
@@ -559,7 +561,7 @@ test('each section kind', () => {
       }
     ]
   })
-  const page = render(run).get('claude.md')
+  const page = render(run).get('claude-code.md')
   for (const heading of [
     '# ',
     '## first',
@@ -635,7 +637,7 @@ test('two runs of the same versions give the same page', () => {
       '2026-02-03T11:12:13.456Z'
     )
   )
-  assert.equal(a.get('claude.md'), b.get('claude.md'))
+  assert.equal(a.get('claude-code.md'), b.get('claude-code.md'))
 })
 
 test('codex wait is left out and noted', () => {
@@ -818,7 +820,7 @@ test('a compaction request is labelled', () => {
     ]
   })
   assert.match(
-    render(run).get('claude.md'),
+    render(run).get('claude-code.md'),
     /\| 2 \| main \| messages \(anthropic, summary\) \|/
   )
 })
@@ -943,7 +945,7 @@ test('piece sizes are measured after placeholders', () => {
       ]
     })
     return /frame in message\[0\] \((\d+) B/.exec(
-      render(run).get('claude.md')
+      render(run).get('claude-code.md')
     )[1]
   }
   assert.equal(size(long), size(short))
@@ -982,7 +984,7 @@ test('caching lines are readable', () => {
     scenarios: [{ key: 'claude/plain/first', requests: [{ body }] }]
   })
   const caching = render(run)
-    .get('claude.md')
+    .get('claude-code.md')
     .split('## Caching')[1]
     .split('## Not seen')[0]
   assert.ok(!caching.includes('\\_'), caching)
@@ -1007,7 +1009,7 @@ test('partial pages name every reason', async () => {
   const dir = writeRun(tmp(), { manifest: { capture_incomplete: true } })
   const run = await loadRun(dir, { partial: true })
   assert.match(
-    render(run).get('claude.md'),
+    render(run).get('claude-code.md'),
     /Partial run[\s\S]*capture is incomplete/
   )
 })
@@ -1121,7 +1123,11 @@ test('only the wait exchange is left out', () => {
     ]
   })
   const page = render(run).get('codex.md')
-  assert.match(page, /^\| 2 \| main \|/m)
+  // Row 2 is the later request (one more message), not the wait answer.
+  assert.match(
+    page,
+    /^\| 2 \| main \|[^\n]*\| message\[1\] \/ message\[1\] \|/m
+  )
   assert.ok(!/^\| 3 \|/m.test(page))
 })
 
@@ -1158,8 +1164,8 @@ test('publish recovers an interrupted swap and keeps unrelated folders', async (
   const out = path.join(parent, 'pages')
   // A crash left the old pages in .old-<pid>, with no output folder and a lock
   // held by a process that is gone.
-  fs.mkdirSync(out + '.old-999999')
-  fs.writeFileSync(path.join(out + '.old-999999', 'hand.md'), 'by hand')
+  fs.mkdirSync(out + '.harness-pages-old-999999')
+  fs.writeFileSync(path.join(out + '.harness-pages-old-999999', 'hand.md'), 'by hand')
   fs.writeFileSync(out + '.lock', '999999')
   fs.mkdirSync(out + '.old-backup')
   await publish(new Map([['claude.md', 'new']]), out + path.sep)
@@ -1196,4 +1202,114 @@ test('a child whose id a spawn event recorded is seen', () => {
   })
   const reqs = run.scenarios.get('claude/plain/child').requests
   assert.equal(attribution(reqs[1], run), 'seen')
+})
+
+// ------------------------------------------------------------ panel round 2 fixes
+
+test('no page is named like an agent instruction file', () => {
+  const run = fakeRun({ scenarios: [] })
+  for (const name of render(run).keys())
+    assert.ok(!/^(claude|agents)\.md$/i.test(name), name)
+  assert.ok(render(run).has('claude-code.md'))
+})
+
+test('refuses a complete run without a capture count', async () => {
+  const dir = writeRun(tmp())
+  const run = JSON.parse(fs.readFileSync(path.join(dir, 'run.json'), 'utf8'))
+  delete run.capture_lines
+  fs.writeFileSync(path.join(dir, 'run.json'), JSON.stringify(run))
+  await refuses(dir, 'capture line count')
+})
+
+test('refuses a null body; a partial run names a missing one', async () => {
+  await refuses(
+    writeRun(tmp(), { requests: { claude: [{ kind: 'work', body: null }] } }),
+    'no body'
+  )
+  const dir = writeRun(tmp())
+  fs.rmSync(path.join(dir, 'claude-requests.jsonl'))
+  const run = await loadRun(dir, { partial: true })
+  assert.ok(
+    run.problems.some((p) => /no body/.test(p)),
+    run.problems.join()
+  )
+})
+
+test('a private name is found through markdown escaping', () => {
+  const run = fakeRun({ scenarios: [], names: ['dev_user'] })
+  assert.ok(privacyProblems('| dev\\_user |', run).length > 0)
+})
+
+test('Codex instructions in both places are both measured', () => {
+  const body = {
+    instructions: 'abc',
+    tools: [],
+    input: [
+      { type: 'message', role: 'developer', content: 'extra' },
+      user('Please start.')
+    ]
+  }
+  const run = fakeRun({
+    harness: 'codex',
+    scenarios: [
+      { key: 'codex/plain/first', requests: [{ route: 'responses', body }] }
+    ]
+  })
+  assert.match(
+    render(run).get('codex.md'),
+    /\| instructions, \d+ B, and developer message, \d+ B \|/
+  )
+})
+
+test('a loose marker replays whatever prose is around it', () => {
+  const run = fakeRun({
+    markers: [{ kind: 'fact', value: 'fact0123456789ab' }],
+    scenarios: [
+      {
+        key: 'claude/plain/first',
+        requests: [
+          { body: anthropic('s', [user('one fact0123456789ab')]) },
+          { body: anthropic('s', [user('two words fact0123456789ab')]) }
+        ]
+      }
+    ]
+  })
+  const [a, b] = run.scenarios.get('claude/plain/first').requests
+  assert.equal(pieces(b, run, a)[0].delivery, 'replay')
+})
+
+test('a session that ran in part is not called not run', async () => {
+  const dir = writeRun(tmp(), {
+    manifest: { outcomes: { 'claude/plain/first': 'ran with trouble' } }
+  })
+  const page = render(await loadRun(dir, { partial: true })).get(
+    'claude-code.md'
+  )
+  assert.match(page, /Ran in part: first/)
+  assert.ok(!/Not run: first/.test(page))
+})
+
+test('two publishers never both take over a dead lock', async () => {
+  const out = path.join(tmp(), 'pages')
+  fs.writeFileSync(out + '.lock', '999999')
+  const results = await Promise.allSettled([
+    publish(new Map([['a.md', 'one']]), out, { waitMs: 3000 }),
+    publish(new Map([['a.md', 'two']]), out, { waitMs: 3000 })
+  ])
+  assert.ok(
+    results.every((r) => r.status === 'fulfilled'),
+    JSON.stringify(results)
+  )
+  assert.ok(
+    ['one', 'two'].includes(fs.readFileSync(path.join(out, 'a.md'), 'utf8'))
+  )
+  assert.deepEqual(fs.readdirSync(path.dirname(out)), ['pages'])
+})
+
+test('a numbered backup beside the pages is kept', async () => {
+  const out = path.join(tmp(), 'pages')
+  fs.mkdirSync(out)
+  fs.mkdirSync(out + '.old-2026')
+  await publish(new Map([['a.md', 'x']]), out)
+  assert.ok(fs.existsSync(out + '.old-2026'))
 })
