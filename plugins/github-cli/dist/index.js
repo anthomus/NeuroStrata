@@ -2320,7 +2320,9 @@ function rememberStartHandoffs(body, result) {
 /** OpenCode: compactions being reported, by session id, until the start sent
  *  after each is answered. */
 const compactionReports = new Map();
-/** OpenCode: ends the wait [expectCompactionEvent] began, by session id. */
+/** OpenCode: compactions whose outcome the stream has not told yet, by
+ *  session id, with what ends the wait [expectCompactionEvent] began. Until
+ *  it is told, the handoffs held may be old and are not shown. */
 const expectedCompactions = new Map();
 /** Makes a session's next context wait for `report`. */
 function holdContextFor(sessionId, report) {
@@ -2352,13 +2354,11 @@ function trackCompactionReport(sessionId, report) {
     holdContextFor(sessionId, report);
 }
 /** Waits for a session's compaction report and the start after it, at most
- *  the time both may take; a late answer shows on a later call. False when
- *  the stream has not told yet how the compaction went: the handoffs held
- *  may be old. */
+ *  the time both may take; a late answer shows on a later call. */
 async function awaitCompactionReport(sessionId) {
     const report = compactionReports.get(sessionId);
     if (!report)
-        return true;
+        return;
     let timer;
     await Promise.race([
         report.catch(() => undefined),
@@ -2369,9 +2369,6 @@ async function awaitCompactionReport(sessionId) {
     clearTimeout(timer);
     if (compactionReports.get(sessionId) === report)
         compactionReports.delete(sessionId);
-    const told = !expectedCompactions.has(sessionId);
-    settleExpectedCompaction(sessionId);
-    return told;
 }
 /**
  * Sends one OpenCode lifecycle report. OpenCode starts nothing after a
@@ -9001,9 +8998,9 @@ export function resetAllSessionEpochs() {
  */
 export async function sessionContextHandler(event, config) {
     const sessionId = asString(event?.sessionID ?? event?.session_id);
-    if (!sessionId ||
-        !compactionReports.has(sessionId) ||
-        (await awaitCompactionReport(sessionId)))
+    if (sessionId && compactionReports.has(sessionId))
+        await awaitCompactionReport(sessionId);
+    if (!sessionId || !expectedCompactions.has(sessionId))
         injectStartHandoffs(event, sessionId);
     if (sessionId &&
         sessionParentLookupNeeded(sessionId, effectiveProjectRoot(config)))
@@ -10810,12 +10807,14 @@ export function openCodeSessionReport(event, folder, notOurs) {
             return undefined;
     }
 }
-/** The session whose compaction an event says ended or failed. */
+/** The session whose compaction an event says ended or failed, or which it
+ *  says is gone. */
 function compactionOutcomeSession(event) {
     const e = asRecord(event);
     const type = asString(e.type);
     return type === 'session.compaction.ended' ||
-        type === 'session.compaction.failed'
+        type === 'session.compaction.failed' ||
+        type === 'session.deleted'
         ? asString(asRecord(e.data).sessionID)
         : undefined;
 }
@@ -10862,11 +10861,22 @@ export async function watchOpenCodeSessions(stream, folder) {
     catch {
         // The stream is a convenience: without it OpenCode claims age out.
     }
-    // No event will end these waits any more, and the compaction hook reports
-    // from here on, also while the last reports still go out.
+    // The compaction hook reports from here on, also while the last reports
+    // still go out. No event will tell of the compactions still open, so they
+    // are reported now.
     openCodeSessionStream = false;
-    for (const session of [...expectedCompactions.keys()])
-        settleExpectedCompaction(session);
+    for (const session of [...expectedCompactions.keys()]) {
+        const client = mcpClient;
+        const namespace = config.namespace;
+        if (!client || !namespace) {
+            settleExpectedCompaction(session);
+            continue;
+        }
+        sending = sending
+            .then(() => sendOpenCodeReport(client, { namespace, session_id: session, folder, kind: 'compact' }, sessionOwnsRootSlot(session)))
+            .catch(() => undefined);
+        trackCompactionReport(session, sending);
+    }
     // A caller that awaits the watcher sees every report answered.
     await sending;
 }

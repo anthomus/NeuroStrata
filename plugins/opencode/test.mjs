@@ -1532,6 +1532,7 @@ test('an opencode session sees the handoffs its start reply names', async () => 
 async function handoffDaemon({ delay = 0, state = { delay } } = {}) {
   const reports = []
   let note = 'handoff (end): BEFORE'
+  let compactions = 0
   const server = http.createServer((req, res) => {
     let body = ''
     req.on('data', (c) => (body += c))
@@ -1541,7 +1542,8 @@ async function handoffDaemon({ delay = 0, state = { delay } } = {}) {
         reports.push(report)
         if (state.hang) return
         if (state.delay) await new Promise((r) => setTimeout(r, state.delay))
-        if (report.kind === 'compact') note = 'handoff (compact): AFTER'
+        if (report.kind === 'compact')
+          note = `handoff (compact): AFTER ${++compactions}`
       }
       const handoffs =
         report?.kind === 'start' ? [{ task_id: 'task-h', note }] : []
@@ -1779,17 +1781,20 @@ test('opencode: a first call that beats the compaction event waits for it', asyn
     assert.match(await failed, /AFTER/)
     assert.ok(Date.now() - asked < 1000, `${Date.now() - asked} ms`)
 
-    // An event that never comes holds the call up for 3 s, and that call
-    // shows no handoff that may be old. A late event still brings the new one.
+    // An event that is late holds the call up for 3 s. No call shows the
+    // handoff that may be old until the event comes and brings the new one.
     await compacting('ses_h')
     asked = Date.now()
     system = await context('ses_h')
     const held = Date.now() - asked
     assert.ok(held > 2500 && held < 4500, `${held} ms`)
     assert.doesNotMatch(system, /AFTER/)
+    assert.doesNotMatch(await context('ses_h'), /AFTER/)
     send('session.compaction.ended', { sessionID: 'ses_h', reason: 'auto' })
     await settle(daemon.reports, 5)
-    assert.match(await context('ses_h'), /AFTER/)
+    system = await context('ses_h')
+    assert.match(system, /AFTER 2/)
+    assert.doesNotMatch(system, /AFTER 1/)
 
     // A daemon that does not answer holds the call up for 3 s at most.
     state.hang = true
@@ -1837,6 +1842,27 @@ test('opencode with a stream starts nothing for a session the host cannot place'
   } finally {
     daemon.close()
     await oc?.close()
+    resetModuleState()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('opencode: a stream that breaks before the compaction event still brings the handoff', async () => {
+  const daemon = await handoffDaemon()
+  const root = canonicalTempDir('ns-opencode-compact-broken-')
+  mkdirSync(join(root, '.git'))
+  mkdirSync(join(root, '.NeuroStrata'))
+  try {
+    const oc = await openStreamSession(daemon, root)
+    oc.send('session.created', { sessionID: 'ses_h' })
+    await settle(daemon.reports, 1)
+    await oc.compacting('ses_h')
+    await oc.close()
+    const system = await oc.context('ses_h')
+    assert.match(system, /AFTER/)
+    assert.doesNotMatch(system, /BEFORE/)
+  } finally {
+    daemon.close()
     resetModuleState()
     rmSync(root, { recursive: true, force: true })
   }
