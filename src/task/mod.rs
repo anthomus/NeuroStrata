@@ -1566,15 +1566,22 @@ pub(crate) async fn staged_follow_up_committed(
         .get(namespace, &parent)
         .await
         .map_err(|e| format!("could not read parent task {}: {}", parent, e))?;
-    // Committed as recovery judges it: on the parent's commit list, or the
-    // parent is done (an older completion kept no list).
+    // Committed when the parent's commit list names it. A done parent with
+    // no list at all comes from an older completion that kept none, and
+    // recovery opens its children; a list that leaves this child out means
+    // the completion that staged it never committed.
     Ok(Some(parent_row.is_some_and(|(_, p)| {
         let task = p.metadata.get("task");
-        task.and_then(|t| t.get("committed_follow_ups"))
+        match task
+            .and_then(|t| t.get("committed_follow_ups"))
             .and_then(Value::as_array)
-            .is_some_and(|ids| ids.iter().any(|v| v.as_str() == Some(id)))
-            || task.and_then(|t| t.get("status")).and_then(Value::as_str)
-                == Some(Status::Done.as_str())
+        {
+            Some(ids) => ids.iter().any(|v| v.as_str() == Some(id)),
+            None => {
+                task.and_then(|t| t.get("status")).and_then(Value::as_str)
+                    == Some(Status::Done.as_str())
+            }
+        }
     })))
 }
 
@@ -8152,9 +8159,11 @@ pub(crate) async fn receipt_ledger_root(
 /// `namespace` and append to `.NeuroStrata/session_queries.json` if a project
 /// root is known.
 /// Credits one graph query to an in-progress task: the count, the flag and
-/// the last ten entries. The row is read under the task's claim lock; a row
+/// the last ten entries. The row is read under the task's claim lock. A row
 /// replaced since the caller picked it is closed, so the credit follows its
-/// replacement (a few hops at most) instead of landing on history.
+/// replacement, but only while the session that held the picked task still
+/// holds it: a replacement another session has claimed since is not this
+/// caller's work. A failed read or write is logged, not swallowed.
 pub(crate) async fn credit_graph_query(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
@@ -8162,12 +8171,26 @@ pub(crate) async fn credit_graph_query(
     entry: &str,
 ) {
     let mut id = task_id.to_string();
-    for _ in 0..4 {
+    let mut holder: Option<String> = None;
+    let mut seen: HashSet<String> = HashSet::new();
+    while seen.insert(id.clone()) {
         let lock = claim_lock(&id);
         let _guard = lock.lock().await;
-        let Ok(Some((vec, mut payload))) = store.get(namespace, &id).await else {
-            return;
+        let (vec, mut payload) = match store.get(namespace, &id).await {
+            Ok(Some(found)) => found,
+            Ok(None) => return,
+            Err(e) => {
+                tracing::warn!(task = %id, error = %e, "graph-query credit: read failed");
+                return;
+            }
         };
+        let row_holder = claim::read_claim(payload.metadata.get("task").unwrap_or(&Value::Null))
+            .map(|c| c.holder.session_id);
+        match &holder {
+            None => holder = row_holder,
+            Some(first) if row_holder.as_deref() != Some(first.as_str()) => return,
+            Some(_) => {}
+        }
         if let Some(next) = replaced_by(&payload, chrono::Utc::now().timestamp()) {
             id = next.to_string();
             continue;
@@ -8202,7 +8225,9 @@ pub(crate) async fn credit_graph_query(
             recent.drain(0..drop_n);
         }
         obj.insert("recent_queries".to_string(), json!(recent));
-        let _ = store.upsert(namespace, &id, vec, payload).await;
+        if let Err(e) = store.upsert(namespace, &id, vec, payload).await {
+            tracing::warn!(task = %id, error = %e, "graph-query credit: write failed");
+        }
         return;
     }
 }
@@ -40287,6 +40312,45 @@ exit 0
         assert_eq!(after.metadata, before.metadata);
         let (_, credited) = store.get("MyProj", &live).await.unwrap().unwrap();
         assert_eq!(credited.metadata["task"]["graph_queries_count"], json!(2));
+
+        // A long chain: the credit reaches its live end.
+        let mut chain = Vec::new();
+        for n in 0..5 {
+            let id = create_task(&store, "MyProj", &format!("link {n}"), 2).await;
+            let (vector, mut row) = store.get("MyProj", &id).await.unwrap().unwrap();
+            row.metadata["task"]["status"] = json!("in_progress");
+            store.upsert("MyProj", &id, vector, row).await.unwrap();
+            chain.push(id);
+        }
+        for pair in chain.windows(2) {
+            let (vector, mut row) = store.get("MyProj", &pair[0]).await.unwrap().unwrap();
+            row.metadata["valid_to"] = json!(chrono::Utc::now().timestamp());
+            row.metadata["superseded_by"] = json!(pair[1]);
+            store.upsert("MyProj", &pair[0], vector, row).await.unwrap();
+        }
+        credit_graph_query(&store, "MyProj", &chain[0], "neurostrata_locate:q").await;
+        let (_, end) = store.get("MyProj", &chain[4]).await.unwrap().unwrap();
+        assert_eq!(end.metadata["task"]["graph_queries_count"], json!(1));
+
+        // A replacement another session claimed since is not this caller's.
+        let mine = create_task(&store, "MyProj", "mine", 2).await;
+        let theirs = create_task(&store, "MyProj", "theirs", 2).await;
+        for (id, session) in [(&mine, "ses-y"), (&theirs, "ses-x")] {
+            let reply = handle_task_claim(
+                json!({ "namespace": "MyProj", "id": id, "session_id": session }),
+                store.clone(),
+            )
+            .await;
+            let parsed: Value = serde_json::from_str(&reply).unwrap_or_else(|_| panic!("{reply}"));
+            assert_eq!(parsed["claimed"], json!(true), "{reply}");
+        }
+        let (vector, mut row) = store.get("MyProj", &mine).await.unwrap().unwrap();
+        row.metadata["valid_to"] = json!(chrono::Utc::now().timestamp());
+        row.metadata["superseded_by"] = json!(theirs);
+        store.upsert("MyProj", &mine, vector, row).await.unwrap();
+        credit_graph_query(&store, "MyProj", &mine, "neurostrata_locate:q").await;
+        let (_, other) = store.get("MyProj", &theirs).await.unwrap().unwrap();
+        assert!(other.metadata["task"].get("graph_queries_count").is_none());
     }
 
     /// A replaced follow-up is closed: activation leaves it as history, and

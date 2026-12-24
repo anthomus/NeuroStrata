@@ -24875,6 +24875,26 @@ mod tests {
         let new_id = new_id_from(&reply);
         let (_, replacement) = store.get("probe", &new_id).await.unwrap().unwrap();
         assert_eq!(replacement.metadata["task"]["status"], "open");
+
+        // A done parent whose commit list leaves the child out never
+        // committed it.
+        let (pvec, mut prow) = store.get("probe", &parent).await.unwrap().unwrap();
+        prow.metadata["task"]["committed_follow_ups"] = serde_json::json!(["another-child"]);
+        store.upsert("probe", &parent, pvec, prow).await.unwrap();
+        let left_out = task_titled(&store, "left out").await;
+        let (vector, mut row) = store.get("probe", &left_out).await.unwrap().unwrap();
+        row.metadata["task"]["spawned_from"] = serde_json::json!(parent);
+        row.metadata["task"]["follow_up_staged"] = serde_json::json!(true);
+        row.metadata["task"]["status"] = serde_json::json!("done");
+        store.upsert("probe", &left_out, vector, row).await.unwrap();
+        let refused = handle_supersede_memory(
+            serde_json::json!({ "id": left_out, "namespace": "probe", "content": "reworded" }),
+            Arc::new(StubEmbedder),
+            store.clone(),
+            quiet_bus(),
+        )
+        .await;
+        assert!(refused.contains("has not committed it yet"), "{refused}");
     }
 
     /// A failed read of a staged child's parent is reported as a read error,
