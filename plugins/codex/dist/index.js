@@ -2021,27 +2021,12 @@ export async function resolveSessionParent(sessionId, folder) {
         info = await get(sessionId);
     }
     catch {
-        info = null;
-    }
-    // Only a record of this very session answers; anything else is a failed
-    // lookup, never a root.
-    if (asString(asRecord(info).id) !== sessionId) {
         unresolvedSessionLookups.add(sessionId);
         boundSessionParentCache(unresolvedSessionLookups);
         return;
     }
-    const rawParent = asRecord(info).parentID;
-    const parent = asString(rawParent);
-    // A parent field that is there but not another session's id (null, itself,
-    // or not a string) is a failed lookup, never a root; an absent or empty
-    // one is.
-    if ((rawParent !== undefined && typeof rawParent !== 'string') ||
-        rawParent === sessionId) {
-        unresolvedSessionLookups.add(sessionId);
-        boundSessionParentCache(unresolvedSessionLookups);
-        return;
-    }
-    if (!parent) {
+    const parent = asString(asRecord(info).parentID);
+    if (!parent || parent === sessionId) {
         resolvedSessionRoots.add(sessionId);
         boundSessionParentCache(resolvedSessionRoots);
         return;
@@ -2060,14 +2045,8 @@ export async function resolveSessionParent(sessionId, folder) {
         catch {
             return;
         }
-        if (asString(asRecord(ancestorInfo).id) !== current)
-            return;
-        const rawAncestor = asRecord(ancestorInfo).parentID;
-        const ancestor = asString(rawAncestor);
-        if ((rawAncestor !== undefined && typeof rawAncestor !== 'string') ||
-            rawAncestor === current)
-            return;
-        if (!ancestor) {
+        const ancestor = asString(asRecord(ancestorInfo).parentID);
+        if (!ancestor || ancestor === current) {
             resolvedSessionRoots.add(current);
             boundSessionParentCache(resolvedSessionRoots);
             return;

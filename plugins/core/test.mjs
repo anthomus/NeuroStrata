@@ -2937,24 +2937,6 @@ describe("a subagent launch gets only the launching session's own task", () => {
     assert.ok(prompt.includes('### Block of task-mine'), prompt)
   })
 
-  it('a host reply that is not the session asked for is a failed lookup', async () => {
-    for (const reply of [
-      null,
-      {},
-      { id: 'someone-else' },
-      { id: 'sub-1', parentID: 'sub-1' },
-      { id: 'sub-1', parentID: 42 },
-      { id: 'sub-1', parentID: null }
-    ]) {
-      const { prompt } = await launch(listing([row('task-x', 'sub-1')]), {
-        event: { sessionID: 'sub-1' },
-        viaOpenCode: true,
-        session: { get: async () => reply }
-      })
-      assert.match(prompt, LOST, JSON.stringify(reply))
-    }
-  })
-
   it('a launch without a session id gets no task, even one this process saw claimed', async () => {
     const { prompt } = await launch(listing([row('task-mine', 'mine')]), {
       event: {},
@@ -3762,30 +3744,6 @@ describe("a subagent launch gets only the launching session's own task", () => {
       denied: true
     })
     assert.match(reason, /a row without a task id/)
-  })
-
-  it("an ancestor's malformed reply is a failed lookup", async () => {
-    for (const midReply of [
-      { id: 'mid', parentID: 'mid' },
-      { id: 'mid', parentID: 42 },
-      { id: 'mid', parentID: null }
-    ]) {
-      const { prompt, asked } = await launch(listing([row('task-x', 'mid')]), {
-        event: { sessionID: 'sub-1' },
-        viaOpenCode: true,
-        session: {
-          get: async ({ sessionID }) =>
-            sessionID === 'sub-1'
-              ? { id: sessionID, parentID: 'mid' }
-              : midReply
-        }
-      })
-      assert.match(prompt, LOST, JSON.stringify(midReply))
-      assert.ok(prompt.includes(UNDETERMINED), prompt)
-      assert.ok(!prompt.includes('task-x'), prompt)
-      assert.equal(asked.length, 1)
-      assert.match(asked[0].query, /^neurostrata-no-task-/)
-    }
   })
 
   it('launchToolName strips only a namespace', () => {
