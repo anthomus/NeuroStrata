@@ -114,6 +114,7 @@ export async function loadRun(dir, { partial = false } = {}) {
     ])
   )
   const scenarioOf = new Map()
+  const refs = new Set()
   const bucket = (key) => {
     if (!key) return null
     if (!scenarios.has(key))
@@ -150,6 +151,12 @@ export async function loadRun(dir, { partial = false } = {}) {
         if (!problems.includes(none)) problems.push(none)
       }
       if (line.line !== undefined) {
+        const ref = `${line.model}:${line.line}`
+        if (refs.has(ref))
+          throw new Refused(
+            `${dir}: request ${line.id} points at the same body as another (${ref})`
+          )
+        refs.add(ref)
         const stored = await bodyOf(line.model, line.line)
         const body = stored?.body
         if (!body || typeof body !== 'object' || Array.isArray(body)) {
@@ -167,6 +174,16 @@ export async function loadRun(dir, { partial = false } = {}) {
       bucket(scenarioOf.get(line.model))?.results.push(line)
     }
   }
+  // Every session that ran must show at least one request with a body.
+  for (const p of planned)
+    if (
+      outcomes[p.key] === 'ran' &&
+      !scenarios.get(p.key)?.requests.some((r) => r.body)
+    ) {
+      const none = `${p.key}: no request reached the model`
+      if (!partial) throw new Refused(`${dir}: ${none}`)
+      problems.push(none)
+    }
   return { dir, manifest, scenarios, missing, skipped, problems }
 }
 
@@ -705,6 +722,7 @@ export function privacyProblems(text, run) {
     // punctuation is still found.
     for (const word of (line.match(/[A-Za-z0-9._-]+/g) ?? []).flatMap((w) => [
       w,
+      w.replace(/[._-]+$/, ''),
       ...w.split(/[.-]+/)
     ]))
       if (hashes.has(createHash('sha256').update(word).digest('hex'))) {
@@ -733,7 +751,12 @@ const sectionAt = (text, offset) =>
 export async function publish(
   pages,
   outDir,
-  { run, writeFile = fs.writeFileSync, waitMs = 10_000 } = {}
+  {
+    run,
+    writeFile = fs.writeFileSync,
+    waitMs = 10_000,
+    removeOld = (dir) => fs.rmSync(dir, { recursive: true, force: true })
+  } = {}
 ) {
   outDir = path.resolve(outDir)
   fs.mkdirSync(path.dirname(outDir), { recursive: true })
@@ -747,7 +770,6 @@ export async function publish(
       break
     } catch (e) {
       if (e.code !== 'EEXIST') throw e
-      // A lock whose process is gone (a crash) is taken over.
       let holder = 0
       try {
         holder = Number(fs.readFileSync(lock, 'utf8'))
@@ -759,7 +781,11 @@ export async function publish(
           `${lock} was left by process ${holder}, which is gone; delete it and run again`
         )
       if (Date.now() > until)
-        throw new Error(`${outDir} is locked by another run (${lock})`)
+        throw new Error(
+          holder
+            ? `${outDir} is locked by another run (${lock})`
+            : `${lock} has no pid (a run was stopped while taking it); delete it if no other run is writing pages`
+        )
       await new Promise((ok) => setTimeout(ok, 100))
     }
   }
@@ -813,7 +839,14 @@ export async function publish(
       if (had) fs.renameSync(old, outDir)
       throw e
     }
-    if (had) fs.rmSync(old, { recursive: true, force: true })
+    // The pages are in place now; a leftover old folder is only noted, and
+    // the next run clears it.
+    if (had)
+      try {
+        removeOld(old)
+      } catch (e) {
+        console.error(`left ${old} behind: ${e.message}`)
+      }
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true })
     fs.closeSync(fd)

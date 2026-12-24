@@ -744,7 +744,7 @@ test('publish is all or nothing', async () => {
   await assert.rejects(publish(pages, out, { writeFile }), /disk full/)
   for (const n of names)
     assert.equal(fs.readFileSync(path.join(out, n), 'utf8'), 'old')
-  fs.writeFileSync(out + '.lock', '')
+  fs.writeFileSync(out + '.lock', String(process.pid))
   await assert.rejects(publish(pages, out, { waitMs: 200 }), /locked/)
   fs.rmSync(out + '.lock')
   await publish(pages, out)
@@ -1342,4 +1342,63 @@ test('a numbered backup beside the pages is kept', async () => {
   fs.mkdirSync(out + '.old-2026')
   await publish(new Map([['a.md', 'x']]), out)
   assert.ok(fs.existsSync(out + '.old-2026'))
+})
+
+// ------------------------------------------------------------ panel round 4 fixes
+
+test('an empty lock file is named as having no pid', async () => {
+  const out = path.join(tmp(), 'pages')
+  fs.writeFileSync(out + '.lock', '')
+  await assert.rejects(
+    publish(new Map([['a.md', 'x']]), out, { waitMs: 200 }),
+    /no pid/
+  )
+})
+
+test('refuses a ran session with no usable request', async () => {
+  const dir = writeRun(tmp(), {
+    capture: [
+      {
+        t: 'event',
+        model: 'claude',
+        scenario: 'claude/plain/first',
+        session: 'main',
+        name: 'prompt',
+        how: 'requested'
+      }
+    ]
+  })
+  await refuses(dir, 'no request reached the model')
+})
+
+test('refuses two requests that point at one body', async () => {
+  const r = (id) => ({
+    t: 'request',
+    id,
+    model: 'claude',
+    scenario: 'claude/plain/first',
+    session: 'main',
+    route: 'messages',
+    kind: 'work',
+    headers: {},
+    bytes: 1,
+    line: 0
+  })
+  await refuses(writeRun(tmp(), { capture: [r(0), r(1)] }), 'same body')
+})
+
+test('a hyphenated private name before punctuation is found', () => {
+  const run = fakeRun({ scenarios: [], names: ['dev-user'] })
+  assert.ok(privacyProblems('see dev-user.', run).length > 0)
+})
+
+test('a failed cleanup after the swap still publishes', async () => {
+  const out = path.join(tmp(), 'pages')
+  fs.mkdirSync(out)
+  fs.writeFileSync(path.join(out, 'a.md'), 'old')
+  const removeOld = () => {
+    throw new Error('busy')
+  }
+  await publish(new Map([['a.md', 'new']]), out, { removeOld })
+  assert.equal(fs.readFileSync(path.join(out, 'a.md'), 'utf8'), 'new')
 })
