@@ -2514,6 +2514,44 @@ mod tests {
         assert_eq!(t2_after.metadata, t2.metadata);
     }
 
+    /// An end that follows a replaced row leaves a replacement another
+    /// session holds exactly as it is.
+    #[tokio::test]
+    async fn a_session_end_leaves_another_sessions_replacement_alone() {
+        let f = fixture().await;
+        seed(&f.store, "t-1", ("ses-a", None), &f.root(), NOW).await;
+        seed(&f.store, "t-1-new", ("ses-b", None), &f.root(), NOW).await;
+        let flaky = Arc::new(FlakyStore {
+            inner: f.store.clone(),
+            fail_writes: AtomicBool::new(false),
+            fail_list: AtomicBool::new(false),
+            fail_write_id: std::sync::Mutex::new(None),
+            stale_list: std::sync::Mutex::new(None),
+        });
+        let store: Arc<dyn VectorStore> = flaky.clone();
+        let listing = f.store.list(NS, None, Some("task")).await.unwrap();
+        let (vector, mut row) = f.store.get(NS, "t-1").await.unwrap().unwrap();
+        row.metadata["valid_to"] = json!(NOW - 10);
+        row.metadata["superseded_by"] = json!("t-1-new");
+        f.store.upsert(NS, "t-1", vector, row).await.unwrap();
+        *flaky.stale_list.lock().unwrap() = Some(listing);
+        let (_, before) = f.store.get(NS, "t-1-new").await.unwrap().unwrap();
+
+        let end = SessionEvent::from_json(&event("end", "ses-a", &f.root()));
+        let ended = handle_session_event_at(end, store, "admin", NOW + 5).await;
+        assert_eq!(ended["ok"], json!(true), "{ended}");
+        assert!(
+            !ended["did"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|d| d["task_id"] == json!("t-1-new")),
+            "{ended}"
+        );
+        let (_, after) = f.store.get(NS, "t-1-new").await.unwrap().unwrap();
+        assert_eq!(after.metadata, before.metadata);
+    }
+
     /// A write the store refuses is not acknowledged, so the plugin keeps
     /// the report; the replay finishes the work, and a replay of a report
     /// already applied changes nothing.
