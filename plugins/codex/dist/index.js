@@ -8268,7 +8268,7 @@ sessionId) {
                 promptInjectionState: requiresBlock ? 'malformed' : 'not_requested'
             };
         }
-        // The caller-visible Golden Rules, whole and without a task id or goal.
+        // The caller-visible Golden Rules, without a task id or goal.
         // The daemon returns them beside the task rows so a session with no task
         // of its own still starts its subagent with the rules.
         const goldenRules = asString(body.golden_rules_prompt) ?? null;
@@ -8433,11 +8433,14 @@ async function collectSubagentExtraContext(prompt, namespace, injection, deadlin
 export async function enrichAndInjectSubagentPrompt(target, namespace, taskId, sessionId, agentId) {
     // The launch guard itself: only a task the caller's session holds,
     // preferring `taskId`; without a session id, none. True when the prompt
-    // changed.
+    // changed; a refused launch throws, so a caller can tell it from a prompt
+    // that was already current.
     const before = target.prompt;
     if (typeof before !== 'string')
         return false;
-    await guardSubagentPromptInjection([target], namespace, taskId, sessionId, agentId);
+    const verdict = await guardSubagentPromptInjection([target], namespace, taskId, sessionId, agentId);
+    if (!verdict.ok)
+        throw new Error(verdict.reason ?? 'NeuroStrata refused the subagent launch');
     return target.prompt !== before;
 }
 const DAEMON_BUSY_RETRY_MS = 300;
