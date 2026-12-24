@@ -19,6 +19,8 @@ Only `validate` never writes; `apply` commits all effects (`SupersedeMemory`, `U
 
 `neurostrata_action` (MCP), `POST /action` (Daemon), and `neurostrata-mcp action <define|validate|apply|revert|log>` (CLI) share a single deterministic application service.
 
+A task that was replaced is closed, so no action step changes it: a forward `TransitionTask` on it is rejected with `target_not_found`, because target resolution skips retired rows, and an undo of an earlier step on it conflicts with the task's newer head (`task:<id>:inactive`). Neither names the replacement; the task tools do.
+
 ## Connector Target Binding
 
 `ActionReceiptPayload` stamps `target_pointer_id` / `target_pool_id` inside the nested `metadata.action_receipt` when the action declares both the reserved `pointer_id` and `pool_id` parameters. Connector write-back binds only through that immutable payload (receipt-id equal, both identifiers equal); receipts written before the stamp remain bound through the same nested parameter pair. Editable top-level row metadata and unbound active receipts never authorize a write-back.

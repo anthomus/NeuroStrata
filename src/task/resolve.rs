@@ -187,9 +187,17 @@ pub(crate) async fn renew_seen_at(
     }
     let lock = super::claim_lock(task_id);
     let _guard = lock.lock().await;
-    let Ok((mut task, vector)) = super::load_task(store, namespace, task_id).await else {
-        return false;
+    let (mut task, vector) = match super::load_locked_task(store, namespace, task_id).await {
+        Ok(found) => found,
+        Err(e) => {
+            tracing::warn!("renewing the claim on {task_id} failed: could not reread it: {e}");
+            return false;
+        }
     };
+    // A replaced row is closed; its claim lives on in the replacement.
+    if super::gate::is_retired(&task.payload.metadata, now) {
+        return false;
+    }
     if task.status() != super::machine::Status::InProgress {
         return false;
     }
@@ -746,6 +754,34 @@ mod tests {
             "an end older than the bound does not revive"
         );
         assert!(stored_claim(&store, ns).await.ended.is_some());
+    }
+
+    /// A replaced task is closed: its old claim is not renewed, since the
+    /// claim lives on in the replacement.
+    #[tokio::test]
+    async fn a_replaced_task_is_not_renewed() {
+        let now = 1_800_000_000;
+        let seen = iso(now - claim::SEEN_AT_REFRESH_SECS);
+        let (store, ns) = renew_store(&seen, false).await;
+        let (vector, mut row) = store.get(ns, "task-r").await.unwrap().unwrap();
+        row.metadata["valid_to"] = json!(now - 10);
+        row.metadata["superseded_by"] = json!("task-r2");
+        store.upsert(ns, "task-r", vector, row).await.unwrap();
+        let (_, before) = store.get(ns, "task-r").await.unwrap().unwrap();
+        assert!(
+            !renew_seen_at(
+                &store,
+                ns,
+                "task-r",
+                "ses-a",
+                now,
+                Some(FOLDER),
+                crate::task::claim::ReviveCall::Write
+            )
+            .await
+        );
+        let (_, after) = store.get(ns, "task-r").await.unwrap().unwrap();
+        assert_eq!(after.metadata, before.metadata);
     }
 
     /// P2-9: naming the holder's id from another folder neither renews nor

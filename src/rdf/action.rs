@@ -8119,6 +8119,80 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
+    /// A replaced task is closed: a forward step finds no live target, and an
+    /// undo of an earlier step on it conflicts with the task's newer head.
+    #[tokio::test]
+    async fn action_steps_on_a_replaced_task_are_refused() {
+        let tmp = std::env::temp_dir().join(format!("ns-action-replaced-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let store = crate::store::ladybug::LadybugStore::for_testing(&tmp, 4).expect("store");
+        let ns = "ns-action-replaced";
+        store.init(ns).await.unwrap();
+        store.upsert(ns, "task-1", vec![0.1;4], MemoryPayload {
+            content: "Task 1".to_string(), user_id: "alice".to_string(), memory_type: "task".to_string(),
+            agent_name: None, location: String::new(), location_lines: String::new(),
+            metadata: json!({"task":{"title":"Task 1","status":"open","priority":1,"created_at":1700000000,"updated_at":1700000000,"history":[]}}),
+        }).await.unwrap();
+        store.upsert(ns, "act-open", vec![0.1;4], MemoryPayload {
+            content: "Action: open-task".to_string(), user_id: "alice".to_string(), memory_type: "action_type".to_string(),
+            agent_name: None, location: String::new(), location_lines: String::new(),
+            metadata: json!({"action_type":{"slug":"open-task","title":"Open","description":"d","required_role":"editor","parameters":{"task_id":{"param_type":"memory_id","required":true,"target_memory_type":"task"}},"submission_criteria":[],"effects":[{"op":"transition_task","target_param":"task_id","new_status":"in_progress","note_template":"go"}]}}),
+        }).await.unwrap();
+        let security = ActionSecurityContext {
+            session_id: None,
+            authenticated_principal: "alice".to_string(),
+            requested_principal: None,
+        };
+        let invocation = ActionInvocation {
+            namespace: ns.to_string(),
+            slug: "open-task".to_string(),
+            security: security.clone(),
+            params: BTreeMap::from([("task_id".to_string(), json!("task-1"))]),
+        };
+        let out = apply_action(&store, &invocation, &DummyActionEmbedder)
+            .await
+            .unwrap();
+        let receipt_id = out.receipt_id().unwrap().to_string();
+
+        // Replace task-1 as a supersede does: the replacement carries the
+        // row, and the old row names it.
+        let (vector, mut old) = store.get(ns, "task-1").await.unwrap().unwrap();
+        store
+            .upsert(ns, "task-2", vector.clone(), old.clone())
+            .await
+            .unwrap();
+        let now = chrono::Utc::now().timestamp();
+        old.metadata["valid_to"] = json!(now);
+        old.metadata["superseded_by"] = json!("task-2");
+        store.upsert(ns, "task-1", vector, old).await.unwrap();
+        let (_, before) = store.get(ns, "task-1").await.unwrap().unwrap();
+
+        let err = revert_action(
+            &store,
+            &RevertInvocation {
+                namespace: ns.to_string(),
+                receipt_id,
+                security,
+                force: false,
+            },
+            &DummyActionEmbedder,
+        )
+        .await
+        .expect_err("an undo on a replaced task is refused");
+        assert!(err.to_string().contains("task:task-1:inactive"), "{err}");
+        let forward = apply_action(&store, &invocation, &DummyActionEmbedder).await;
+        let rejected = format!("{forward:?}");
+        assert!(
+            rejected.starts_with("Ok(Rejected") && rejected.contains("target_not_found"),
+            "a forward step finds no live target: {rejected}"
+        );
+        let (_, after) = store.get(ns, "task-1").await.unwrap().unwrap();
+        assert_eq!(after.metadata, before.metadata);
+        let (_, replacement) = store.get(ns, "task-2").await.unwrap().unwrap();
+        assert_eq!(replacement.metadata["task"]["status"], json!("in_progress"));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
     #[tokio::test]
     async fn revert_refuses_stale_and_double_revert_without_writes() {
         let tmp =
