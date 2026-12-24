@@ -6562,7 +6562,81 @@ fn caller_session_root(args: &Value) -> Option<std::path::PathBuf> {
 }
 
 /// Same per-reply whole-memory default as file-touch (`FILE_TOUCH_MAX_CHARS`).
-const TASK_GOLDEN_RULE_MAX_BYTES: usize = 6500;
+pub(crate) const TASK_GOLDEN_RULE_MAX_BYTES: usize = 6500;
+
+/// Claim's reply entry for one Golden Rule: whole content, then
+/// `attach_presentation` on `snippet`. `decorate_first` is claim's path
+/// (`decorate_content` before `attach_presentation`, so a banner shows
+/// twice); `false` starts from the raw content and decorates it once.
+pub(crate) fn golden_rule_entry(r: &SearchResult, decorate_first: bool) -> Value {
+    let snippet = if decorate_first {
+        crate::rdf::provenance::decorate_content(&r.payload.content, &r.payload.metadata)
+    } else {
+        r.payload.content.clone()
+    };
+    let mut entry = json!({
+        "id": r.id,
+        "memory_type": r.payload.memory_type,
+        "location": r.payload.location,
+        "snippet": snippet,
+        "_content_digest": content_digest(&r.payload.content),
+        "metadata": r.payload.metadata,
+    });
+    crate::rdf::provenance::attach_presentation(&mut entry, &r.payload.metadata, "snippet");
+    entry
+}
+
+/// The delivery key claim records for a Golden Rule entry.
+pub(crate) fn golden_rule_meta_key(entry: &Value) -> String {
+    let id = entry.get("id").and_then(Value::as_str).unwrap_or_default();
+    crate::context::delivered::delivery_key(id, &metadata_fingerprint(entry))
+}
+
+/// Bytes of an entry's shown text: claim's Golden Rule cost.
+fn golden_snippet_bytes(entry: &Value) -> usize {
+    entry
+        .get("snippet")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .len()
+}
+
+/// Indices into the entries a selection walk was given, each in input order.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct GoldenSelection {
+    pub shown: Vec<usize>,
+    pub held: Vec<usize>,
+    pub deferred: Vec<usize>,
+}
+
+/// Claim's selection walk, in order: a held entry costs nothing; an entry
+/// that would take the shown cost past `budget` is deferred and the walk
+/// goes on, so a smaller later entry may still fit. With `first_may_exceed`
+/// the first shown entry is shown whatever its cost (a rule is never cut).
+pub(crate) fn select_golden_rules(
+    entries: &[Value],
+    is_held: impl Fn(&Value) -> bool,
+    cost: impl Fn(&Value) -> usize,
+    budget: usize,
+    first_may_exceed: bool,
+) -> GoldenSelection {
+    let mut selection = GoldenSelection::default();
+    let mut used: usize = 0;
+    for (i, entry) in entries.iter().enumerate() {
+        if is_held(entry) {
+            selection.held.push(i);
+            continue;
+        }
+        let c = cost(entry);
+        if used.saturating_add(c) > budget && (!first_may_exceed || !selection.shown.is_empty()) {
+            selection.deferred.push(i);
+            continue;
+        }
+        used = used.saturating_add(c);
+        selection.shown.push(i);
+    }
+    selection
+}
 
 /// Auto-retrieve relevant governing rules, memories, code symbols, and 1-hop
 /// graph edges for a task, and format a ready-to-paste subagent prompt block.
@@ -6729,61 +6803,49 @@ async fn build_task_graph_context_with_rules(
     // for the session's own reply, and a subagent has no later call.
     let golden_lines = golden_prompt_lines(rules.golden_rules);
     let mut seen_ids: HashSet<String> = HashSet::new();
-    let mut golden_bytes: usize = 0;
-    let mut shown_fresh: usize = 0;
     let mut held_golden_ids: Vec<String> = Vec::new();
     let mut held_golden_json: Vec<Value> = Vec::new();
     let mut omitted_golden_ids: Vec<String> = Vec::new();
 
+    // Whole, not a snippet: a session is sent a rule once, so a cut copy
+    // would be the only one it gets.
+    let golden_entries: Vec<Value> = rules
+        .golden_rules
+        .iter()
+        .map(|r| golden_rule_entry(r, true))
+        .collect();
+    // The fingerprint alone: a rule sent short is held unchanged in full,
+    // and a metadata change makes it miss.
+    let selection = select_golden_rules(
+        &golden_entries,
+        |entry| {
+            let meta_key = golden_rule_meta_key(entry);
+            delivered_scope.is_some_and(|(ledger, scope)| ledger.is_delivered(scope, &meta_key))
+        },
+        golden_snippet_bytes,
+        TASK_GOLDEN_RULE_MAX_BYTES,
+        true,
+    );
     for r in rules.golden_rules {
-        // Whole, not a snippet: a session is sent a rule once, so a cut copy
-        // would be the only one it gets.
-        let presented =
-            crate::rdf::provenance::decorate_content(&r.payload.content, &r.payload.metadata);
-        let mut entry = json!({
-            "id": r.id,
-            "memory_type": r.payload.memory_type,
-            "location": r.payload.location,
-            "snippet": presented,
-            "_content_digest": content_digest(&r.payload.content),
-            "metadata": r.payload.metadata,
-        });
-        crate::rdf::provenance::attach_presentation(&mut entry, &r.payload.metadata, "snippet");
-        let final_snippet = entry
-            .get("snippet")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned();
-        let rule_bytes = final_snippet.len();
-        let meta_key =
-            crate::context::delivered::delivery_key(&r.id, &metadata_fingerprint(&entry));
-        // The fingerprint alone: a rule sent short is held unchanged in full,
-        // and a metadata change makes it miss.
-        let held =
-            delivered_scope.is_some_and(|(ledger, scope)| ledger.is_delivered(scope, &meta_key));
-        if held {
-            // Already delivered in this session/epoch: keep in prompt (subagent
-            // block must stay complete) but do not consume reply budget. Omit
-            // from golden_json so mode-switch builder checks see it as not resent
-            // (F2). Stale-epoch restore / full-row resend paths merge
-            // held_golden_rules_snapshot back.
-            held_golden_ids.push(r.id.clone());
-            held_golden_json.push(entry.clone());
-            seen_ids.insert(r.id.clone());
-            continue;
-        }
-        if shown_fresh > 0 && golden_bytes.saturating_add(rule_bytes) > TASK_GOLDEN_RULE_MAX_BYTES {
-            // Defer whole rule: exclude from this call's delivered context, and
-            // do NOT record delivery keys so a later call can send it whole
-            // once budget is free.
-            omitted_golden_ids.push(r.id.clone());
-            seen_ids.insert(r.id.clone());
-            continue;
-        }
-        golden_bytes = golden_bytes.saturating_add(rule_bytes);
-        shown_fresh += 1;
         seen_ids.insert(r.id.clone());
-        golden_json.push(entry);
+    }
+    // Already delivered in this session/epoch: keep in prompt (subagent block
+    // must stay complete) but do not consume reply budget. Omit from
+    // golden_json so mode-switch builder checks see it as not resent (F2).
+    // Stale-epoch restore / full-row resend paths merge
+    // held_golden_rules_snapshot back.
+    for &i in &selection.held {
+        held_golden_ids.push(rules.golden_rules[i].id.clone());
+        held_golden_json.push(golden_entries[i].clone());
+    }
+    // Deferred whole: excluded from this call's delivered context, and no
+    // delivery key recorded, so a later call can send it whole once budget
+    // is free.
+    for &i in &selection.deferred {
+        omitted_golden_ids.push(rules.golden_rules[i].id.clone());
+    }
+    for &i in &selection.shown {
+        golden_json.push(golden_entries[i].clone());
     }
 
     // Hybrid seed selection (R2.1): use the hybrid search path rather than raw
@@ -44840,6 +44902,96 @@ exit 0
         let b = "r-99999999999999999999999999999998";
         assert_eq!(natural_cmp_id(a, b), Ordering::Greater);
         assert_ne!(natural_cmp_id("x-01", "x-1"), Ordering::Equal);
+    }
+
+    /// Entries whose `snippet` is `n` bytes, for the selection walk tests.
+    fn golden_sized(sizes: &[usize]) -> Vec<Value> {
+        sizes
+            .iter()
+            .enumerate()
+            .map(|(i, n)| json!({"id": format!("g{i}"), "snippet": "x".repeat(*n)}))
+            .collect()
+    }
+
+    #[test]
+    fn select_golden_rules_skips_and_continues() {
+        let entries = golden_sized(&[4000, 4000, 1000]);
+        let sel = select_golden_rules(&entries, |_| false, golden_snippet_bytes, 6500, true);
+        assert_eq!(sel.shown, vec![0, 2]);
+        assert_eq!(sel.deferred, vec![1]);
+        assert!(sel.held.is_empty());
+    }
+
+    #[test]
+    fn select_golden_rules_oversized_first_shown_when_allowed() {
+        let entries = golden_sized(&[9000, 100]);
+        let sel = select_golden_rules(&entries, |_| false, golden_snippet_bytes, 6500, true);
+        assert_eq!(sel.shown, vec![0]);
+        assert_eq!(sel.deferred, vec![1]);
+    }
+
+    #[test]
+    fn select_golden_rules_hard_limit_defers_oversized_first() {
+        let entries = golden_sized(&[9000, 100]);
+        let sel = select_golden_rules(&entries, |_| false, golden_snippet_bytes, 6500, false);
+        assert_eq!(sel.shown, vec![1]);
+        assert_eq!(sel.deferred, vec![0]);
+    }
+
+    #[test]
+    fn select_golden_rules_held_costs_nothing() {
+        let entries = golden_sized(&[6000, 6000, 6000]);
+        let sel = select_golden_rules(
+            &entries,
+            |e| e["id"] == "g0",
+            golden_snippet_bytes,
+            6500,
+            true,
+        );
+        assert_eq!(sel.held, vec![0]);
+        assert_eq!(sel.shown, vec![1]);
+        assert_eq!(sel.deferred, vec![2]);
+    }
+
+    /// On this base claim decorates a banner rule twice (`decorate_content`,
+    /// then `attach_presentation` again); `false` decorates it once.
+    #[test]
+    fn golden_rule_entry_decorates_once() {
+        let banner = "DEPRECATED";
+        let r = SearchResult {
+            id: "g-banner".to_string(),
+            score: 1.0,
+            payload: MemoryPayload {
+                content: "Keep the rule.".to_string(),
+                user_id: "owner".to_string(),
+                memory_type: "rule".to_string(),
+                agent_name: None,
+                location: String::new(),
+                location_lines: String::new(),
+                metadata: json!({
+                    "pinned": true,
+                    "deprecation": {"status": "deprecated", "superseded_by": "mem-9", "reason": "retired"},
+                }),
+            },
+            evidence: None,
+        };
+        let once = golden_rule_entry(&r, false);
+        let twice = golden_rule_entry(&r, true);
+        let count = |e: &Value| e["snippet"].as_str().unwrap().matches(banner).count();
+        assert_eq!(count(&once), 1, "{once}");
+        assert_eq!(count(&twice), 2, "{twice}");
+        assert!(once["snippet"]
+            .as_str()
+            .unwrap()
+            .ends_with("Keep the rule."));
+        assert_eq!(once["id"], "g-banner");
+        assert!(once.get("deprecation_banner").is_some());
+        // Decoration never reaches the key: both shapes key alike.
+        assert_eq!(golden_rule_meta_key(&once), golden_rule_meta_key(&twice));
+        assert_eq!(
+            golden_rule_meta_key(&twice),
+            crate::context::delivered::delivery_key("g-banner", &metadata_fingerprint(&twice))
+        );
     }
 
     /// F2 (#764 review): the fingerprint is the identity of a memory, not of

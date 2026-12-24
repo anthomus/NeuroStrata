@@ -11,6 +11,9 @@
 
 pub mod delivered;
 pub mod freshness;
+pub mod golden_rules;
+#[cfg(test)]
+mod golden_rules_bench;
 pub mod model;
 pub mod plan;
 pub mod render;
