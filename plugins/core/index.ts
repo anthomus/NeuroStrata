@@ -10518,6 +10518,9 @@ async function taskListReplyUntil(
       // A row that is no task is a broken reply, not a task nobody holds.
       if (rows.some((row) => !asString(asRecord(row).id)))
         throw new Error('neurostrata_task_list: a row without a task id')
+      // Nor is a row whose status is not text: it could be the caller's.
+      if (rows.some((row) => typeof asRecord(row).status !== 'string'))
+        throw new Error('neurostrata_task_list: a row without a text status')
       let goldenRules: string | null = null
       try {
         goldenRules =
