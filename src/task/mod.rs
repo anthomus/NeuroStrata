@@ -1610,6 +1610,37 @@ pub async fn activate_legacy_staged_follow_ups(store: &Arc<dyn VectorStore>) -> 
     ActivationPass { activated, pending }
 }
 
+/// Stores a new task's public prompt block. The freshest row is read again
+/// under the task claim lock, so a concurrent update is not overwritten
+/// mid-context-build; a task replaced meanwhile is closed, so nothing is
+/// written to it. The task exists and the create reply carries the block, so
+/// only the stored copy is lost on a failure: not a reason to fail the create.
+async fn store_created_task_prompt(
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+    id: &str,
+    public_prompt: &str,
+) {
+    let claim_mutex = claim_lock(id);
+    let _claim_guard = claim_mutex.lock().await;
+    let Ok((mut latest_task, latest_vec)) = load_task(store, namespace, id).await else {
+        return;
+    };
+    if gate::is_retired(
+        &latest_task.payload.metadata,
+        chrono::Utc::now().timestamp(),
+    ) {
+        return;
+    }
+    task_obj_mut(&mut latest_task.payload).insert(
+        "subagent_prompt_injection".to_string(),
+        json!(public_prompt),
+    );
+    if let Err(e) = save_task(store, namespace, id, latest_vec, latest_task.payload).await {
+        tracing::warn!(error = %e, "task_create: could not store the subagent prompt block");
+    }
+}
+
 /// Clears the staged flag and returns a parked child to open work. The vector
 /// is reused -- activation changes metadata, not the title -- and the lock
 /// serialises with a completion still rolling the child back.
@@ -1625,7 +1656,11 @@ async fn activate_staged_follow_up(
         .await
         .map_err(|e| format!("could not read follow-up {}: {}", id, e))?
         .ok_or_else(|| format!("follow-up {} no longer exists", id))?;
-    if !follow_up_is_staged(&payload) {
+    // A retired row is history: a replaced child is activated as its
+    // replacement, which carries the staged flag.
+    if !follow_up_is_staged(&payload)
+        || gate::is_retired(&payload.metadata, chrono::Utc::now().timestamp())
+    {
         return Ok(());
     }
     if let Some(obj) = payload.metadata.as_object_mut() {
@@ -8621,26 +8656,7 @@ pub async fn task_create_with_delivery(
             // the reply ledger.
             let (_public_ctx, public_prompt) =
                 build_task_graph_context_public(&store, &namespace, &id, &vector, &payload).await;
-            // Re-read the freshest row under the task claim lock so a
-            // concurrent create/update cannot be overwritten mid-context-build.
-            let claim_mutex = claim_lock(&id);
-            let _claim_guard = claim_mutex.lock().await;
-            if let Ok((mut latest_task, latest_vec)) = load_task(&store, &namespace, &id).await {
-                {
-                    let obj = task_obj_mut(&mut latest_task.payload);
-                    obj.insert(
-                        "subagent_prompt_injection".to_string(),
-                        json!(public_prompt),
-                    );
-                }
-                // The task exists and the reply carries the block, so only the
-                // stored copy is lost: not a reason to fail the create.
-                if let Err(e) =
-                    save_task(&store, &namespace, &id, latest_vec, latest_task.payload).await
-                {
-                    tracing::warn!(error = %e, "task_create: could not store the subagent prompt block");
-                }
-            }
+            store_created_task_prompt(&store, &namespace, &id, &public_prompt).await;
             {
                 let obj = task_obj_mut(&mut payload);
                 obj.insert(
@@ -10585,11 +10601,14 @@ pub async fn handle_task_update(
     // The rename's vector is part of the caller's input, not the row: compute
     // it before the per-task claim lock so a slow embedder never holds up a
     // claim/complete on this task.
+    // A failure is reported after the row is read, so a replaced task still
+    // names its replacement when the embedder is down.
     let precomputed_title_vector = match &new_title {
-        Some(title) => match emb.embed(title).await {
-            Ok(vector) => Some(vector),
-            Err(e) => return format!("ERROR: Failed to embed the task title: {}", e),
-        },
+        Some(title) => Some(
+            emb.embed(title)
+                .await
+                .map_err(|e| format!("ERROR: Failed to embed the task title: {}", e)),
+        ),
         None => None,
     };
 
@@ -10644,6 +10663,11 @@ pub async fn handle_task_update(
         }
         return format!("ERROR: task {id} was replaced by {new}. Update {new} instead.");
     }
+    let precomputed_title_vector = match precomputed_title_vector {
+        Some(Err(e)) => return e,
+        Some(Ok(vector)) => Some(vector),
+        None => None,
+    };
     // A parent move on an expired row would hang history under a live parent.
     if has_parent && gate::is_retired(&task.payload.metadata, read_at) {
         return format!("ERROR: task {id} is retired, so its parent cannot change.");
@@ -40095,6 +40119,44 @@ exit 0
         let pass = activate_legacy_staged_follow_ups(&store).await;
         assert!(!pass.activated.contains(&child2), "{:?}", pass.activated);
         assert_eq!(status_of(&store, "MyProj", &child2).await, Status::Done);
+    }
+
+    /// A replaced follow-up is closed: activation leaves it as history, and
+    /// the create path stores no prompt block on it.
+    #[tokio::test]
+    async fn a_replaced_task_is_neither_activated_nor_given_a_prompt() {
+        let store = store_with_namespace("MyProj").await;
+        let parent = create_task(&store, "MyProj", "parent", 2).await;
+        let mut task_meta = Map::new();
+        task_meta.insert("spawned_from".to_string(), json!(parent));
+        task_meta.insert("follow_up_staged".to_string(), json!(true));
+        task_meta.insert("status".to_string(), json!("done"));
+        let (child, _) = store_new_task(TaskWrite {
+            store: &store,
+            emb: &emb(),
+            namespace: "MyProj",
+            content: "replaced child",
+            user_id: "unknown",
+            agent_name: None,
+            task_meta,
+            top_level: Map::new(),
+            surface: "test_follow_up",
+        })
+        .await
+        .expect("a staged child");
+        let (vector, mut row) = store.get("MyProj", &child).await.unwrap().unwrap();
+        row.metadata["valid_to"] = json!(chrono::Utc::now().timestamp());
+        row.metadata["superseded_by"] = json!("MyProj-replacement");
+        store.upsert("MyProj", &child, vector, row).await.unwrap();
+        let (_, before) = store.get("MyProj", &child).await.unwrap().unwrap();
+
+        activate_staged_follow_up(&store, "MyProj", &child)
+            .await
+            .expect("activation skips a replaced row");
+        store_created_task_prompt(&store, "MyProj", &child, "a prompt block").await;
+
+        let (_, after) = store.get("MyProj", &child).await.unwrap().unwrap();
+        assert_eq!(after.metadata, before.metadata);
     }
 
     #[tokio::test]

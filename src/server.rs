@@ -24685,6 +24685,53 @@ mod tests {
         assert_eq!(holder_of(&store, &new_id).await.as_deref(), Some("ses_a"));
     }
 
+    /// A rename of a replaced task names the replacement even when the title
+    /// cannot be embedded.
+    #[tokio::test]
+    async fn a_rename_of_a_replaced_task_names_its_replacement_when_embedding_fails() {
+        struct FailEmbedder;
+        #[async_trait::async_trait]
+        impl Embedder for FailEmbedder {
+            async fn embed(&self, _text: &str) -> anyhow::Result<Vec<f32>> {
+                anyhow::bail!("the embedder is down")
+            }
+            fn dimensions(&self) -> usize {
+                StubEmbedder.dimensions()
+            }
+        }
+        let (store, _) = store_with_one_rule("probe").await;
+        let id = task_titled(&store, "the task").await;
+        let reply = handle_supersede_memory(
+            serde_json::json!({ "id": id, "namespace": "probe", "content": "the task, reworded" }),
+            Arc::new(StubEmbedder),
+            store.clone(),
+            quiet_bus(),
+        )
+        .await;
+        let new_id = new_id_from(&reply);
+        let renamed = crate::task::handle_task_update(
+            serde_json::json!({ "namespace": "probe", "id": id, "title": "corrected" }),
+            Arc::new(FailEmbedder),
+            store.clone(),
+        )
+        .await;
+        assert_eq!(
+            renamed,
+            format!("ERROR: task {id} was replaced by {new_id}. Update {new_id} instead.")
+        );
+        let live = task_titled(&store, "a live task").await;
+        let failed = crate::task::handle_task_update(
+            serde_json::json!({ "namespace": "probe", "id": live, "title": "corrected" }),
+            Arc::new(FailEmbedder),
+            store.clone(),
+        )
+        .await;
+        assert!(
+            failed.starts_with("ERROR: Failed to embed the task title"),
+            "{failed}"
+        );
+    }
+
     /// An expired task with no replacement keeps its parent: a move under the
     /// live tree would hang history there.
     #[tokio::test]
