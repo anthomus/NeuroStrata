@@ -1207,6 +1207,46 @@ test('working-set GC onTurnEnd upserts mutable content', async () => {
   }
 })
 
+test('a rules file that gained or lost a rule reaches the next turn frame', async () => {
+  const root = markerTempDir('ns-hermes-ws-rules-delta-')
+  try {
+    writeHermesWorkingSetParent(root)
+    const { mod, hooks } = await registerHermesGc(root)
+    const path = gcJoin(root, '.NeuroStrata', 'active_session.json')
+    const rewrite = (rules) => {
+      const parent = JSON.parse(readFileSync(path, 'utf8'))
+      parent.golden_rules = rules
+      writeFileSync(path, JSON.stringify(parent))
+    }
+    let n = 0
+    const turn = async () => {
+      const t = {
+        role: 'assistant',
+        content: 'host text',
+        turnId: `turn-hermes-rules-${++n}`,
+        sessionId: 'ses-hermes-gc'
+      }
+      await hooks.onTurnEnd(t)
+      return t.content
+    }
+    const first = await turn()
+    assert.match(first, /claim before editing/)
+
+    rewrite(['claim before editing', 'verify before claiming'])
+    const added = await turn()
+    assert.match(added, /claim before editing/)
+    assert.match(added, /verify before claiming/)
+
+    rewrite(['verify before claiming'])
+    const removed = await turn()
+    assert.match(removed, /verify before claiming/)
+    assert.ok(!removed.includes('claim before editing'))
+    mod.resetState()
+  } finally {
+    removeTree(root, { recursive: true, force: true })
+  }
+})
+
 test("a task tool's caller-supplied session id never scopes the working set", async () => {
   const root = markerTempDir('ns-hermes-foreign-ses-')
   try {

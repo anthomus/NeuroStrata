@@ -687,6 +687,56 @@ test('Golden Rules go out once per session start, not on every tool call', () =>
   }
 })
 
+test('a rules file that gained or lost a rule reaches the next tool call', () => {
+  const root = canonicalTempDir('ns-github-gr-delta-')
+  try {
+    writeGithubWorkingSetParent(root)
+    const ctx = (reply) => reply.additionalContext ?? ''
+    const rewrite = (rules) =>
+      writeFileSync(
+        join(root, '.NeuroStrata', 'active_session.json'),
+        JSON.stringify({
+          namespace: 'gc-github',
+          session_id: 'ses-github-gc',
+          task_id: 'task-github-gc',
+          status: 'in_progress',
+          golden_rules: rules
+        })
+      )
+    const touch = (id, file) =>
+      ctx(
+        runGithubReply(
+          {
+            sessionId: 'ses-github-gc',
+            toolCallId: id,
+            toolName: 'read',
+            toolArgs: { path: file },
+            toolResult: { resultType: 'success', textResultForLlm: 'ok' }
+          },
+          'postToolUse',
+          root
+        ).reply
+      )
+    const start = ctx(
+      runGithubReply({ sessionId: 'ses-github-gc' }, 'sessionStart', root).reply
+    )
+    assert.match(start, /claim before editing/)
+
+    rewrite(['claim before editing', 'verify before claiming'])
+    const added = touch('t1', 'src/a.ts')
+    assert.match(added, /claim before editing/)
+    assert.match(added, /verify before claiming/)
+
+    rewrite(['verify before claiming'])
+    const removed = touch('t2', 'src/b.ts')
+    assert.match(removed, /verify before claiming/)
+    assert.ok(!removed.includes('claim before editing'))
+  } finally {
+    resetModuleState()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
 test('working-set GC sessionStart preToolUse and agentStop preserve native shapes', () => {
   const root = canonicalTempDir('ns-github-ws-native-')
   try {
