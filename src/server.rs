@@ -13329,6 +13329,23 @@ async fn handle_supersede_memory(
             id
         );
     }
+    // A staged follow-up is work only once its parent's completion lists it.
+    // Before that it is not replaced; after it, the replacement is ordinary
+    // work, since the parent's list names the old id and a copied flag would
+    // hide the replacement for good.
+    let committed_follow_up = if old_payload.memory_type == "task" {
+        match crate::task::staged_follow_up_committed(&store, namespace, id, &old_payload).await {
+            Some(false) => {
+                return format!(
+                    "ERROR: task {} is a staged follow-up whose parent has not committed it yet; it cannot be replaced until then.",
+                    id
+                );
+            }
+            committed => committed == Some(true),
+        }
+    } else {
+        false
+    };
 
     // Capture any future expiry to transfer to the replacement, keeping the
     // stored shape (integer, float or RFC 3339): a rewrite through as_i64
@@ -13364,6 +13381,15 @@ async fn handle_supersede_memory(
     let mut carried: Vec<String> = Vec::new();
     let mut new_payload = old_payload.clone();
     new_payload.content = content.to_string();
+    if committed_follow_up {
+        if let Some(task) = new_payload
+            .metadata
+            .get_mut("task")
+            .and_then(Value::as_object_mut)
+        {
+            task.remove("follow_up_staged");
+        }
+    }
     // Caller-supplied exact_edge_targets/vault_source must not suppress AC4
     // precheck or impersonate trusted vault provenance. Preserve exact-edge
     // marker only for verified vault-synced rows AND only when the caller did
@@ -24760,6 +24786,86 @@ mod tests {
             let (_, after) = store.get("probe", &canonical).await.unwrap().unwrap();
             assert_eq!(after.metadata, before.metadata, "{op}");
         }
+    }
+
+    /// A staged follow-up is not replaced before its parent commits it; once
+    /// committed, its replacement is ordinary work that can be claimed. A
+    /// replaced staged row names its replacement before the staged refusal.
+    #[tokio::test]
+    async fn a_staged_follow_up_is_replaced_only_once_committed() {
+        let (store, _) = store_with_one_rule("probe").await;
+        let parent = task_titled(&store, "the parent").await;
+        let child = task_titled(&store, "the child").await;
+        let (vector, mut row) = store.get("probe", &child).await.unwrap().unwrap();
+        row.metadata["task"]["spawned_from"] = serde_json::json!(parent);
+        row.metadata["task"]["follow_up_staged"] = serde_json::json!(true);
+        store.upsert("probe", &child, vector, row).await.unwrap();
+        let supersede = |content: &str| {
+            handle_supersede_memory(
+                serde_json::json!({ "id": child, "namespace": "probe", "content": content }),
+                Arc::new(StubEmbedder),
+                store.clone(),
+                quiet_bus(),
+            )
+        };
+        let (_, before) = store.get("probe", &child).await.unwrap().unwrap();
+        assert_eq!(
+            supersede("too early").await,
+            format!("ERROR: task {child} is a staged follow-up whose parent has not committed it yet; it cannot be replaced until then.")
+        );
+        let (_, after) = store.get("probe", &child).await.unwrap().unwrap();
+        assert_eq!(after.metadata, before.metadata);
+
+        let (pvec, mut prow) = store.get("probe", &parent).await.unwrap().unwrap();
+        prow.metadata["task"]["committed_follow_ups"] = serde_json::json!([child]);
+        store.upsert("probe", &parent, pvec, prow).await.unwrap();
+        let new_id = new_id_from(&supersede("the child, reworded").await);
+        let (_, replacement) = store.get("probe", &new_id).await.unwrap().unwrap();
+        assert!(
+            replacement.metadata["task"]
+                .get("follow_up_staged")
+                .is_none(),
+            "{}",
+            replacement.metadata
+        );
+        let claimed = claim_as(store.clone(), new_id.clone(), "ses_a").await;
+        let claimed: Value = serde_json::from_str(&claimed).unwrap_or_else(|_| panic!("{claimed}"));
+        assert_eq!(claimed["claimed"], true);
+
+        // A replaced row an older version left uncommitted and staged.
+        let (pvec, mut prow) = store.get("probe", &parent).await.unwrap().unwrap();
+        prow.metadata["task"]["committed_follow_ups"] = serde_json::json!([]);
+        store.upsert("probe", &parent, pvec, prow).await.unwrap();
+        assert_eq!(
+            claim_as(store.clone(), child.clone(), "ses_b").await,
+            format!("ERROR: task {child} was replaced by {new_id}. Claim {new_id} instead.")
+        );
+        assert_eq!(
+            crate::task::handle_task_update(
+                serde_json::json!({ "namespace": "probe", "id": child, "note": "a note" }),
+                Arc::new(StubEmbedder),
+                store.clone(),
+            )
+            .await,
+            format!("ERROR: task {child} was replaced by {new_id}. Update {new_id} instead.")
+        );
+        assert_eq!(
+            crate::task::handle_task_complete(
+                serde_json::json!({
+                    "namespace": "probe",
+                    "id": child,
+                    "memory": { "content": "the lesson of this work" }
+                }),
+                Arc::new(StubEmbedder),
+                store.clone(),
+                None,
+                quiet_bus(),
+            )
+            .await,
+            Err(format!(
+                "ERROR: task {child} was replaced by {new_id}. Complete {new_id} instead."
+            ))
+        );
     }
 
     /// An explicit null `contained_by` on a task supersede keeps the parent:

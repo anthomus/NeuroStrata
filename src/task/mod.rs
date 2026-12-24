@@ -1546,6 +1546,20 @@ async fn follow_up_may_proceed(
     follow_up_committed(store, namespace, id, &parent).await
 }
 
+/// For a staged follow-up, whether its parent has committed it; `None` for
+/// any other task.
+pub(crate) async fn staged_follow_up_committed(
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+    id: &str,
+    payload: &MemoryPayload,
+) -> Option<bool> {
+    if spawned_from_of(payload).is_none() || !follow_up_is_staged(payload) {
+        return None;
+    }
+    Some(follow_up_may_proceed(store, namespace, id, payload).await)
+}
+
 /// Outcome of one [`activate_legacy_staged_follow_ups`] pass. `activated`
 /// names the rows opened; `pending` says a scan failed, so "nothing
 /// activated" is not "nothing remains".
@@ -1589,7 +1603,10 @@ pub async fn activate_legacy_staged_follow_ups(store: &Arc<dyn VectorStore>) -> 
         let statuses = task_statuses(&rows);
         let committed = committed_follow_ups(&rows);
         for row in rows {
-            if !follow_up_is_staged(&row.payload) || row.payload.metadata.get("task").is_none() {
+            if !follow_up_is_staged(&row.payload)
+                || row.payload.metadata.get("task").is_none()
+                || gate::is_retired(&row.payload.metadata, chrono::Utc::now().timestamp())
+            {
                 continue;
             }
             let ready = committed.contains(&row.id)
@@ -1599,7 +1616,8 @@ pub async fn activate_legacy_staged_follow_ups(store: &Arc<dyn VectorStore>) -> 
                 continue;
             }
             match activate_staged_follow_up(store, &namespace, &row.id).await {
-                Ok(()) => activated.push(row.id),
+                Ok(true) => activated.push(row.id),
+                Ok(false) => {}
                 Err(e) => {
                     tracing::warn!("follow-up activation failed for {}: {}", row.id, e);
                     pending = true;
@@ -1648,7 +1666,7 @@ async fn activate_staged_follow_up(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
     id: &str,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let lock = claim_lock(id);
     let _guard = lock.lock().await;
     let (vector, mut payload) = store
@@ -1661,7 +1679,7 @@ async fn activate_staged_follow_up(
     if !follow_up_is_staged(&payload)
         || gate::is_retired(&payload.metadata, chrono::Utc::now().timestamp())
     {
-        return Ok(());
+        return Ok(false);
     }
     if let Some(obj) = payload.metadata.as_object_mut() {
         if let Some(t) = obj.get_mut("task").and_then(Value::as_object_mut) {
@@ -1686,7 +1704,7 @@ async fn activate_staged_follow_up(
     store
         .upsert(namespace, id, vector, payload)
         .await
-        .map(|_| ())
+        .map(|_| true)
         .map_err(|e| format!("could not write follow-up {}: {}", id, e))
 }
 
@@ -9994,6 +10012,10 @@ pub async fn task_claim_with_delivery(
         Err(e) => return e,
     };
     let id = task.id.clone();
+    // A replaced row names its replacement before any other refusal.
+    if let Some(refused) = refuse_replaced(&task, chrono::Utc::now().timestamp()) {
+        return refused;
+    }
     // A follow-up is uncommitted until its parent's completion saves Done
     // with the child on its commit list. Refuse the claim rather than let a
     // worker pick up a row a failed completion may delete. The commit list,
@@ -10659,16 +10681,6 @@ pub async fn handle_task_update(
         Err(e) => return e,
     };
     let id = task.id.clone();
-    // A staged follow-up can still be deleted by its parent's rollback. Refuse
-    // every mutation until that completion commits, so an update cannot turn
-    // a child into active work (or a claimed row) underneath a rollback.
-    if !follow_up_may_proceed(&store, &namespace, &id, &task.payload).await {
-        return format!(
-            "ERROR: task {} is a staged follow-up of {} and cannot be mutated until that completion commits.",
-            id,
-            spawned_from_of(&task.payload).unwrap_or_default()
-        );
-    }
     let read_at = chrono::Utc::now().timestamp();
     let from = task.status();
     // The supersede closed this row: every write, a note or a release
@@ -10680,6 +10692,16 @@ pub async fn handle_task_update(
             return format!("ERROR: task {id} was replaced by {new}. Claim {new} instead.");
         }
         return format!("ERROR: task {id} was replaced by {new}. Update {new} instead.");
+    }
+    // A staged follow-up can still be deleted by its parent's rollback. Refuse
+    // every mutation until that completion commits, so an update cannot turn
+    // a child into active work (or a claimed row) underneath a rollback.
+    if !follow_up_may_proceed(&store, &namespace, &id, &task.payload).await {
+        return format!(
+            "ERROR: task {} is a staged follow-up of {} and cannot be mutated until that completion commits.",
+            id,
+            spawned_from_of(&task.payload).unwrap_or_default()
+        );
     }
     let precomputed_title_vector = match precomputed_title_vector {
         Some(Err(e)) => return e,
@@ -12218,18 +12240,18 @@ pub async fn handle_task_complete(
 
     let (task, vector) = load_locked_task(&store, &namespace, &effective_id).await?;
     let id = task.id.clone();
+    let now = chrono::Utc::now().timestamp();
+    // Checked again under the lock: a supersede may have closed the row since
+    // the early read.
+    if let Some(refused) = refuse_completing_replaced(&id, &task.payload, now) {
+        return Err(refused);
+    }
     if !follow_up_may_proceed(&store, &namespace, &id, &task.payload).await {
         return Err(format!(
             "ERROR: task {} is a staged follow-up of {} and cannot be completed until that completion commits.",
             id,
             spawned_from_of(&task.payload).unwrap_or_default()
         ));
-    }
-    let now = chrono::Utc::now().timestamp();
-    // Checked again under the lock: a supersede may have closed the row since
-    // the early read.
-    if let Some(refused) = refuse_completing_replaced(&id, &task.payload, now) {
-        return Err(refused);
     }
     if task.status() == Status::Done {
         return Err(format!(
@@ -40145,6 +40167,10 @@ exit 0
     async fn a_replaced_task_is_neither_activated_nor_given_a_prompt() {
         let store = store_with_namespace("MyProj").await;
         let parent = create_task(&store, "MyProj", "parent", 2).await;
+        // A done parent makes its parked child ready for recovery.
+        let (pvec, mut prow) = store.get("MyProj", &parent).await.unwrap().unwrap();
+        prow.metadata["task"]["status"] = json!("done");
+        store.upsert("MyProj", &parent, pvec, prow).await.unwrap();
         let mut task_meta = Map::new();
         task_meta.insert("spawned_from".to_string(), json!(parent));
         task_meta.insert("follow_up_staged".to_string(), json!(true));
@@ -40168,9 +40194,13 @@ exit 0
         store.upsert("MyProj", &child, vector, row).await.unwrap();
         let (_, before) = store.get("MyProj", &child).await.unwrap().unwrap();
 
-        activate_staged_follow_up(&store, "MyProj", &child)
+        assert!(!activate_staged_follow_up(&store, "MyProj", &child)
             .await
-            .expect("activation skips a replaced row");
+            .expect("activation skips a replaced row"));
+        for _ in 0..2 {
+            let pass = activate_legacy_staged_follow_ups(&store).await;
+            assert!(!pass.activated.contains(&child), "{:?}", pass.activated);
+        }
         store_created_task_prompt(&store, "MyProj", &child, "a prompt block").await;
 
         let (_, after) = store.get("MyProj", &child).await.unwrap().unwrap();
