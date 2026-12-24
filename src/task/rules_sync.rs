@@ -307,31 +307,60 @@ impl SweepGate {
                 })
                 .collect()
         };
-        if let Some(known) = self
-            .known
-            .as_ref()
-            .filter(|known| !due && finished == Some(known.finished) && known.covers_recorded(only))
-        {
-            if self
-                .quiet
-                .as_ref()
-                .is_some_and(|files| files_unchanged(files, only))
+        let usable = self.known.as_ref().is_some_and(|known| {
+            !due && finished == Some(known.finished) && known.covers_recorded(only)
+        });
+        if usable {
+            let mut known = self.known.take().expect("checked just above");
+            // Namespaces whose discovery or rules read failed are read again
+            // on their own; the others keep gating on what was read.
+            let retry: Vec<String> = known
+                .namespaces
+                .iter()
+                .filter(|k| k.retry)
+                .map(|k| k.namespace.clone())
+                .collect();
+            if retry.is_empty()
+                && self
+                    .quiet
+                    .as_ref()
+                    .is_some_and(|files| files_unchanged(files, only))
             {
+                self.known = Some(known);
                 tracing::trace!(operation = "rules_sync", "nothing changed; sweep left out");
                 return None;
             }
             let mut files = recorded_stamps();
-            let (report, checked) = recheck(&known.namespaces).await;
-            self.quiet = (report.failed == 0 && report.busy == 0).then(|| {
+            let (mut report, mut checked) = recheck(&known.namespaces).await;
+            if !retry.is_empty() {
+                let (retried, retried_checked, fresh) = sweep_namespaces(store, &retry).await;
+                report.add(&retried);
+                checked.extend(retried_checked);
+                for entry in fresh {
+                    if let Some(slot) = known
+                        .namespaces
+                        .iter_mut()
+                        .find(|k| k.namespace == entry.namespace)
+                    {
+                        *slot = entry;
+                    }
+                }
+            }
+            let pending = known.namespaces.iter().any(|k| k.retry);
+            self.quiet = (report.failed == 0 && report.busy == 0 && !pending).then(|| {
                 files.extend(checked);
                 files
             });
+            self.known = Some(known);
             return Some(report);
         }
         let mut files = recorded_stamps();
         let pass = sweep_folders(store, only).await;
         self.last_sweep = Some(Instant::now());
-        let clean = pass.complete && pass.report.failed == 0 && pass.report.busy == 0;
+        let clean = pass.complete
+            && pass.report.failed == 0
+            && pass.report.busy == 0
+            && !pass.known.iter().any(|k| k.retry);
         // Each checked file as it was under its locks, when it was compared
         // or written: a stale write that lands after that differs from it.
         self.quiet = (finished.is_some() && clean).then(|| {
@@ -410,6 +439,9 @@ struct KnownNamespace {
     folders: Vec<PathBuf>,
     /// The rows its rules came from; `None` when it had no folder to check.
     rows: Option<RuleRows>,
+    /// A read it needed failed (registry, tasks or rules): the next tick
+    /// reads this namespace again.
+    retry: bool,
 }
 
 /// What a full sweep did and learned.
@@ -418,8 +450,9 @@ struct SweepPass {
     /// Every folder it checked, with its file's stamp.
     checked: Vec<(PathBuf, FileStamp)>,
     known: Vec<KnownNamespace>,
-    /// False when a read it needed failed (namespaces, a registry row, tasks
-    /// or rules): what it learned is then not kept.
+    /// False when the namespace list could not be read: what it learned is
+    /// then not kept. A failed read within one namespace marks only that
+    /// namespace for a retry.
     complete: bool,
 }
 
@@ -447,19 +480,35 @@ async fn sweep_folders(store: &Arc<dyn VectorStore>, only: Option<&[&str]>) -> S
     if let Some(only) = only {
         namespaces.retain(|n| only.iter().any(|o| o.eq_ignore_ascii_case(n)));
     }
+    let (mut report, checked, known) = sweep_namespaces(store, &namespaces).await;
+    report.elapsed = started.elapsed();
+    log_summary("sweep", namespaces.len(), checked.len(), &report);
+    SweepPass {
+        report,
+        checked,
+        known,
+        complete,
+    }
+}
+
+/// Discovery, rule reads and the files, for `namespaces`.
+async fn sweep_namespaces(
+    store: &Arc<dyn VectorStore>,
+    namespaces: &[String],
+) -> (SyncReport, Vec<(PathBuf, FileStamp)>, Vec<KnownNamespace>) {
     let now = chrono::Utc::now().timestamp();
     let mut report = SyncReport::default();
     let mut checked: Vec<(PathBuf, FileStamp)> = Vec::new();
     let mut known = Vec::new();
     let mut global = None;
-    for namespace in &namespaces {
+    for namespace in namespaces {
         let found = namespace_folders(store, namespace).await;
-        complete &= found.complete;
         let mut entry = KnownNamespace {
             namespace: namespace.clone(),
             recorded: found.recorded,
             folders: found.folders,
             rows: None,
+            retry: !found.complete,
         };
         if !entry.folders.is_empty() {
             match read_rule_rows(store, namespace, &mut global).await {
@@ -479,20 +528,13 @@ async fn sweep_folders(store: &Arc<dyn VectorStore>, only: Option<&[&str]>) -> S
                         "could not read Golden Rules; leaving this namespace's session files as they are"
                     );
                     report.failed += entry.folders.len();
-                    complete = false;
+                    entry.retry = true;
                 }
             }
         }
         known.push(entry);
     }
-    report.elapsed = started.elapsed();
-    log_summary("sweep", namespaces.len(), checked.len(), &report);
-    SweepPass {
-        report,
-        checked,
-        known,
-        complete,
-    }
+    (report, checked, known)
 }
 
 fn log_summary(kind: &str, namespaces: usize, folders: usize, report: &SyncReport) {
@@ -566,10 +608,14 @@ async fn namespace_folders(store: &Arc<dyn VectorStore>, namespace: &str) -> Dis
                     "registry root still ambiguous or unreadable; skipping this namespace"
                 );
             }
+            // An ambiguous registry is an answer, not a failure: the namespace
+            // has no folder to write until someone resolves it, and reading it
+            // again every tick would only keep the gate open. An unreadable
+            // registry may be transient, so that namespace is read again.
             return Discovery {
                 recorded,
                 folders: Vec::new(),
-                complete: false,
+                complete: crate::registry::is_ambiguous_registry_error(&err),
             };
         }
     };
@@ -1723,8 +1769,12 @@ pub(crate) mod tests {
     /// Tick `gate` until it leaves a sweep out: the claims that built the
     /// project may still be settling into the files.
     async fn settle(gate: &mut SweepGate, store: &Arc<dyn VectorStore>, ns: &str) {
+        settle_all(gate, store, &[ns]).await;
+    }
+
+    async fn settle_all(gate: &mut SweepGate, store: &Arc<dyn VectorStore>, only: &[&str]) {
         for _ in 0..20 {
-            if gate.tick(store, Some(&[ns])).await.is_none() {
+            if gate.tick(store, Some(only)).await.is_none() {
                 return;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -2420,9 +2470,9 @@ pub(crate) mod tests {
         assert!(gate.tick(&store, Some(&[&p.ns])).await.is_none());
     }
 
-    /// A failed task listing is a failed read: what the sweep learned is not
-    /// kept, so the next tick reads the store again instead of waiting for
-    /// the full sweep.
+    /// A failed task listing is a failed read: that namespace is marked for a
+    /// retry, and the next tick reads it again instead of waiting for the
+    /// full sweep.
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
     async fn failed_discovery_read_makes_next_tick_read_again() {
@@ -2436,13 +2486,93 @@ pub(crate) mod tests {
             .lock()
             .unwrap()
             .remove(&p.ns.to_ascii_lowercase());
+        let retrying = |gate: &SweepGate| {
+            gate.known
+                .as_ref()
+                .is_some_and(|k| k.namespaces.iter().any(|n| n.namespace == p.ns && n.retry))
+        };
         assert!(gate.tick(&store, Some(&[&p.ns])).await.is_some());
-        assert!(gate.known.is_none(), "an incomplete sweep is not kept");
+        assert!(retrying(&gate), "the namespace is marked for a retry");
         probe.fail_tasks.store(false, Ordering::SeqCst);
         probe.reset();
         assert!(gate.tick(&store, Some(&[&p.ns])).await.is_some());
         assert!(probe.reads.load(Ordering::SeqCst) > 0);
-        assert!(gate.known.is_some());
+        assert!(!retrying(&gate));
+        assert!(gate.tick(&store, Some(&[&p.ns])).await.is_none());
+    }
+
+    /// An ambiguous registry is an answer: it does not keep the gate open for
+    /// the other namespaces, and an idle tick still reads nothing.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn ambiguous_registry_keeps_the_gate_closed() {
+        let _env = crate::daemon::project_root_env_test_lock();
+        let p = project(&[pinned_rule(&new_id(), "next-to-ambiguous")]).await;
+        let ambiguous = unique_ns();
+        p.store.init(&ambiguous).await.unwrap();
+        for _ in 0..2 {
+            put(
+                &p.store,
+                &ambiguous,
+                &new_id(),
+                "fact",
+                "a relocated registry row",
+                json!({ "domain_registry": { "version": 2, "domains": ["a"] } }),
+            )
+            .await;
+        }
+        let err = registry_project_root(&p.store, &ambiguous)
+            .await
+            .expect_err("two marked registry rows");
+        assert!(crate::registry::is_ambiguous_registry_error(&err), "{err}");
+        let probe = Arc::new(ProbeStore::new(p.store.clone()));
+        let store: Arc<dyn VectorStore> = probe.clone();
+        let mut gate = SweepGate::default();
+        settle_all(&mut gate, &store, &[&p.ns, &ambiguous]).await;
+
+        probe.reset();
+        assert!(gate
+            .tick(&store, Some(&[&p.ns, &ambiguous]))
+            .await
+            .is_none());
+        assert_eq!(
+            probe.reads.load(Ordering::SeqCst),
+            0,
+            "{}",
+            probe.breakdown()
+        );
+    }
+
+    /// A registry read that fails in one namespace is retried for that
+    /// namespace alone; the others keep the rows already read.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn transient_registry_failure_rereads_only_that_namespace() {
+        let _env = crate::daemon::project_root_env_test_lock();
+        let store = temp_store().await;
+        let a = project_on(store.clone(), &[pinned_rule(&new_id(), "steady-a")]).await;
+        let b = project_on(store.clone(), &[pinned_rule(&new_id(), "flaky-b")]).await;
+        let probe = Arc::new(ProbeStore::new(store.clone()));
+        let counted: Arc<dyn VectorStore> = probe.clone();
+        let only = [a.ns.as_str(), b.ns.as_str()];
+        let mut gate = SweepGate::default();
+        *probe.fail_reads_in.lock().unwrap() = Some(b.ns.clone());
+        assert!(gate.tick(&counted, Some(&only)).await.is_some());
+        assert!(gate
+            .known
+            .as_ref()
+            .is_some_and(|k| k.namespaces.iter().any(|n| n.namespace == b.ns && n.retry)));
+
+        *probe.fail_reads_in.lock().unwrap() = None;
+        probe.reset();
+        assert!(gate.tick(&counted, Some(&only)).await.is_some());
+        assert_eq!(
+            *probe.read_namespaces.lock().unwrap(),
+            BTreeSet::from([b.ns.clone()]),
+            "{}",
+            probe.breakdown()
+        );
+        assert!(gate.tick(&counted, Some(&only)).await.is_none());
     }
 
     #[tokio::test]
@@ -2698,6 +2828,10 @@ pub(crate) mod tests {
         fail_global: AtomicBool,
         fail_pinned: AtomicBool,
         fail_tasks: AtomicBool,
+        /// Reads in this namespace fail, as a transient store error would.
+        fail_reads_in: Mutex<Option<String>>,
+        /// Every namespace other than `global` a read touched.
+        read_namespaces: Mutex<BTreeSet<String>>,
         reads: AtomicUsize,
         rows: AtomicUsize,
         /// Per read kind: calls, rows and time spent.
@@ -2715,6 +2849,8 @@ pub(crate) mod tests {
                 fail_global: AtomicBool::new(false),
                 fail_pinned: AtomicBool::new(false),
                 fail_tasks: AtomicBool::new(false),
+                fail_reads_in: Mutex::new(None),
+                read_namespaces: Mutex::new(BTreeSet::new()),
                 reads: AtomicUsize::new(0),
                 rows: AtomicUsize::new(0),
                 spent: Mutex::new(std::collections::BTreeMap::new()),
@@ -2728,6 +2864,19 @@ pub(crate) mod tests {
             self.tally(kind, n, took);
         }
 
+        fn saw(&self, namespace: &str) {
+            if namespace != "global" {
+                self.read_namespaces
+                    .lock()
+                    .unwrap()
+                    .insert(namespace.to_string());
+            }
+        }
+
+        fn failing(&self, namespace: &str) -> bool {
+            self.fail_reads_in.lock().unwrap().as_deref() == Some(namespace)
+        }
+
         fn tally(&self, kind: &str, n: usize, took: Duration) {
             self.reads.fetch_add(1, Ordering::SeqCst);
             self.rows.fetch_add(n, Ordering::SeqCst);
@@ -2739,6 +2888,7 @@ pub(crate) mod tests {
         }
 
         fn reset(&self) {
+            self.read_namespaces.lock().unwrap().clear();
             self.reads.store(0, Ordering::SeqCst);
             self.rows.store(0, Ordering::SeqCst);
             self.spent.lock().unwrap().clear();
@@ -2826,6 +2976,10 @@ pub(crate) mod tests {
                 anyhow::bail!("injected task listing failure");
             }
             let started = Instant::now();
+            self.saw(namespace);
+            if self.failing(namespace) {
+                anyhow::bail!("injected read failure in {namespace}");
+            }
             let out = self.inner.list(namespace, user_id, memory_type).await;
             let kind = match (namespace, memory_type) {
                 ("global", _) => "list global",
@@ -2841,6 +2995,7 @@ pub(crate) mod tests {
                 anyhow::bail!("injected rules read failure");
             }
             let started = Instant::now();
+            self.saw(namespace);
             let out = self.inner.list_pinned(namespace).await;
             self.count("list_pinned", &out, started.elapsed());
             out
@@ -2852,6 +3007,7 @@ pub(crate) mod tests {
             needle: &str,
         ) -> anyhow::Result<Vec<SearchResult>> {
             let started = Instant::now();
+            self.saw(namespace);
             let out = self.inner.list_metadata_containing(namespace, needle).await;
             self.count("list_metadata_containing", &out, started.elapsed());
             out
@@ -2863,6 +3019,7 @@ pub(crate) mod tests {
             limit: usize,
         ) -> anyhow::Result<Vec<SearchResult>> {
             let started = Instant::now();
+            self.saw(namespace);
             let out = self.inner.list_marked_registry_rows(namespace, limit).await;
             self.count("list_marked_registry_rows", &out, started.elapsed());
             out
@@ -2874,6 +3031,10 @@ pub(crate) mod tests {
             id: &str,
         ) -> anyhow::Result<Option<(Vec<f32>, MemoryPayload)>> {
             let started = Instant::now();
+            self.saw(namespace);
+            if self.failing(namespace) {
+                anyhow::bail!("injected read failure in {namespace}");
+            }
             let out = self.inner.get(namespace, id).await;
             let n = usize::from(matches!(&out, Ok(Some(_))));
             self.tally("get", n, started.elapsed());

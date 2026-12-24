@@ -8088,8 +8088,6 @@ async fn snapshot_migration_notice(
     }
 }
 
-// Retained for its unit tests; the live path reads through the delivery seam.
-#[cfg(test)]
 /// `get_snapshot` as the MCP tool runs it, for tests outside this module.
 #[cfg(test)]
 pub(crate) async fn get_snapshot_for_test(
@@ -8099,6 +8097,8 @@ pub(crate) async fn get_snapshot_for_test(
     handle_get_snapshot(arguments, store).await
 }
 
+// Retained for its unit tests; the live path reads through the delivery seam.
+#[cfg(test)]
 async fn handle_get_snapshot(
     arguments: Value,
     store: Arc<dyn VectorStore>,
