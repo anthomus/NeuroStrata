@@ -753,8 +753,12 @@ test('publish is all or nothing', async () => {
 
 test('over 200 KB', async () => {
   const out = path.join(tmp(), 'pages')
-  const big = '# Page\n\n## first\n\nx\n\n## live\n\n' + 'y'.repeat(210_000)
-  await assert.rejects(publish(new Map([['claude.md', big]]), out), /live/)
+  const big =
+    '# Page\n\n## first\n\nx\n\n## live\n\n' + 'yes no '.repeat(30_000)
+  await assert.rejects(
+    publish(new Map([['claude.md', big]]), out),
+    /claude\.md is over 200 KB, in section "live"/
+  )
 })
 
 test('fixtures are clean', () => {
@@ -986,4 +990,210 @@ test('caching lines are readable', () => {
     caching,
     /first request 1: 3 breakpoints \(system ×2, message\[0\]\)/
   )
+})
+
+// ------------------------------------------------------------ panel round 1 fixes
+
+test('refuses a session that ran with trouble', async () => {
+  const dir = writeRun(tmp(), {
+    manifest: { outcomes: { 'claude/plain/first': 'ran with trouble' } }
+  })
+  await refuses(dir, 'ran with trouble')
+  const run = await loadRun(dir, { partial: true })
+  assert.deepEqual(run.missing, ['claude/plain/first'])
+})
+
+test('partial pages name every reason', async () => {
+  const dir = writeRun(tmp(), { manifest: { capture_incomplete: true } })
+  const run = await loadRun(dir, { partial: true })
+  assert.match(
+    render(run).get('claude.md'),
+    /Partial run[\s\S]*capture is incomplete/
+  )
+})
+
+test('refuses a capture with lost lines', async () => {
+  const dir = writeRun(tmp(), { manifest: { capture_lines: 5 } })
+  await refuses(dir, 'capture has 2 lines, run.json says 5')
+})
+
+test('refuses a request whose stored record has no body', async () => {
+  const dir = writeRun(tmp(), { requests: { claude: [{}] } })
+  await refuses(dir, 'no body')
+})
+
+test('replay is judged per piece', () => {
+  const frame = FRAME('rule0123456789ab')
+  const msg = (cc) => ({
+    role: 'user',
+    content: [
+      {
+        type: 'text',
+        text: frame,
+        ...(cc ? { cache_control: { type: 'ephemeral' } } : {})
+      }
+    ]
+  })
+  const run = fakeRun({
+    scenarios: [
+      {
+        key: 'claude/plain/first',
+        requests: [
+          { body: anthropic('s', [msg(true)]) },
+          { body: anthropic('s', [msg(false), user('more')]) }
+        ]
+      }
+    ]
+  })
+  const [a, b] = run.scenarios.get('claude/plain/first').requests
+  assert.equal(pieces(b, run, a)[0].delivery, 'replay')
+})
+
+test('Codex developer messages count as instructions', () => {
+  const body = {
+    tools: [],
+    input: [
+      {
+        type: 'message',
+        role: 'developer',
+        content: [{ type: 'input_text', text: 'aaaa' }]
+      },
+      {
+        type: 'message',
+        role: 'developer',
+        content: [{ type: 'input_text', text: 'bbbb' }]
+      },
+      user('Please start.')
+    ]
+  }
+  const run = fakeRun({
+    harness: 'codex',
+    scenarios: [
+      { key: 'codex/plain/first', requests: [{ route: 'responses', body }] }
+    ]
+  })
+  assert.match(
+    render(run).get('codex.md'),
+    /\| developer messages ×2, \d+ B \|/
+  )
+})
+
+test('only the wait exchange is left out', () => {
+  const wait = 'call_smoke5'
+  const base = [user('Please start.')]
+  const waitItems = [
+    {
+      type: 'function_call',
+      call_id: wait,
+      name: 'exec_command',
+      arguments: '{}'
+    },
+    { type: 'function_call_output', call_id: wait, output: 'slept' }
+  ]
+  const body = (input) => ({
+    instructions: 'i',
+    tools: [{ name: 'exec' }],
+    input
+  })
+  const run = fakeRun({
+    harness: 'codex',
+    scenarios: [
+      {
+        key: 'codex/plain/child',
+        requests: [
+          { route: 'responses', body: body(base) },
+          { route: 'responses', body: body([...base, ...waitItems]) },
+          {
+            route: 'responses',
+            body: body([...base, ...waitItems, user('more')])
+          }
+        ],
+        calls: [
+          {
+            t: 'call',
+            callId: wait,
+            fromRequest: 0,
+            neurostrata: false,
+            driverWait: true
+          }
+        ]
+      }
+    ]
+  })
+  const page = render(run).get('codex.md')
+  assert.match(page, /^\| 2 \| main \|/m)
+  assert.ok(!/^\| 3 \|/m.test(page))
+})
+
+test('a marker-less call result is a result', () => {
+  const callId = 'call_smoke2'
+  const body = anthropic('s', [
+    user('Please start.'),
+    {
+      role: 'assistant',
+      content: [{ type: 'tool_use', id: callId, name: 'x', input: {} }]
+    },
+    {
+      role: 'user',
+      content: [{ type: 'tool_result', tool_use_id: callId, content: '[]' }]
+    }
+  ])
+  const run = fakeRun({
+    scenarios: [
+      {
+        key: 'claude/plain/first',
+        requests: [{ body }],
+        calls: [{ t: 'call', callId, fromRequest: 0, neurostrata: true }]
+      }
+    ]
+  })
+  assert.equal(
+    pieces(run.scenarios.get('claude/plain/first').requests[0], run)[0].kind,
+    'result'
+  )
+})
+
+test('publish recovers an interrupted swap and keeps unrelated folders', async () => {
+  const parent = tmp()
+  const out = path.join(parent, 'pages')
+  // A crash left the old pages in .old-<pid>, with no output folder and a lock
+  // held by a process that is gone.
+  fs.mkdirSync(out + '.old-999999')
+  fs.writeFileSync(path.join(out + '.old-999999', 'hand.md'), 'by hand')
+  fs.writeFileSync(out + '.lock', '999999')
+  fs.mkdirSync(out + '.old-backup')
+  await publish(new Map([['claude.md', 'new']]), out + path.sep)
+  assert.equal(fs.readFileSync(path.join(out, 'hand.md'), 'utf8'), 'by hand')
+  assert.equal(fs.readFileSync(path.join(out, 'claude.md'), 'utf8'), 'new')
+  assert.ok(fs.existsSync(out + '.old-backup'))
+  assert.deepEqual(fs.readdirSync(parent).sort(), ['pages', 'pages.old-backup'])
+})
+
+test('a child whose id a spawn event recorded is seen', () => {
+  const run = fakeRun({
+    scenarios: [
+      {
+        key: 'claude/plain/child',
+        requests: [
+          { body: anthropic('s', [user('Please start.')]) },
+          {
+            body: {
+              ...anthropic('s', [user('Look.')]),
+              metadata: { user_id: 'child-77' }
+            }
+          }
+        ],
+        events: [
+          {
+            name: 'subagent-spawn',
+            how: 'observed',
+            session: 'main',
+            data: { childId: 'child-77' }
+          }
+        ]
+      }
+    ]
+  })
+  const reqs = run.scenarios.get('claude/plain/child').requests
+  assert.equal(attribution(reqs[1], run), 'seen')
 })

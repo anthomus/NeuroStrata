@@ -173,3 +173,12 @@ test('call and result links', async () => {
     fs.rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('counts the lines it wrote', () => {
+  const dir = tmp()
+  const log = new CaptureLog(dir)
+  log.event({ model: 'm', name: 'prompt', how: 'requested' })
+  log.request({ model: 'm', route: '/v1/messages', kind: 'work' })
+  assert.equal(log.lines, 2)
+  fs.rmSync(dir, { recursive: true, force: true })
+})

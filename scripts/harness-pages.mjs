@@ -80,7 +80,9 @@ export async function loadRun(dir, { partial = false } = {}) {
     (p) => outcomes[p.key] !== 'ran' && outcomes[p.key] !== 'failed to run'
   )
   if (notRun.length)
-    problems.push(`${notRun.map((p) => p.key).join(', ')} did not run`)
+    problems.push(
+      `${notRun.map((p) => `${p.key} (${outcomes[p.key] ?? 'no outcome'})`).join(', ')} did not run whole`
+    )
   if (manifest.capture_incomplete) problems.push('its capture is incomplete')
   if (skipped.length)
     problems.push(`it was started with --skip ${skipped.join(',')}`)
@@ -94,6 +96,16 @@ export async function loadRun(dir, { partial = false } = {}) {
     : []
   if (!capture.length && !partial)
     throw new Refused(`${dir}: capture.jsonl is missing or empty`)
+  // run.json counts the lines the capture wrote; a copy that lost whole
+  // lines no longer matches.
+  if (
+    manifest.capture_lines !== undefined &&
+    capture.length !== manifest.capture_lines
+  ) {
+    const lost = `capture has ${capture.length} lines, run.json says ${manifest.capture_lines}`
+    if (!partial) throw new Refused(`${dir}: ${lost}`)
+    problems.push(lost)
+  }
 
   const scenarios = new Map(
     planned.map((p) => [
@@ -131,7 +143,7 @@ export async function loadRun(dir, { partial = false } = {}) {
       const request = { ...line }
       if (line.line !== undefined) {
         const stored = await bodyOf(line.model, line.line)
-        if (!stored && !partial)
+        if ((!stored || typeof stored.body !== 'object') && !partial)
           throw new Refused(
             `${dir}: request ${line.id} has no body in ${line.model}-requests.jsonl`
           )
@@ -146,7 +158,7 @@ export async function loadRun(dir, { partial = false } = {}) {
       bucket(scenarioOf.get(line.model))?.results.push(line)
     }
   }
-  return { dir, manifest, scenarios, missing, skipped }
+  return { dir, manifest, scenarios, missing, skipped, problems }
 }
 
 // ------------------------------------------------------------ analysis
@@ -306,15 +318,19 @@ export function pieces(request, run, prev) {
     (scenario?.calls ?? []).filter((c) => c.neurostrata).map((c) => c.callId)
   )
   const markers = (run.manifest.markers ?? []).map((m) => m.value)
-  const prevParts = prev ? parts(prev.body, api) : []
+  // A piece is a replay when the session's previous request held the same
+  // text in the same place, whatever else changed around it.
+  const before = prev ? pieces(prev, run) : []
   const found = []
-  const delivery = (where, part) =>
-    prevParts.some((p) => p.name === where && p.digest === part.digest)
+  const delivery = (where, part, kind, text) =>
+    before.some(
+      (p) => p.kind === kind && p.where === where && p.sig === digest(text)
+    )
       ? 'replay'
       : 'first'
   const kindIn = (text) => {
     const m = markers.find((v) => text.includes(v))
-    return (m && markerKind(m)) ?? 'task'
+    return (m && markerKind(m)) ?? 'result'
   }
   const scan = (text, where, part) => {
     let rest = text
@@ -329,7 +345,8 @@ export function pieces(request, run, prev) {
           where,
           bytes: sized(m[0]),
           exact: true,
-          delivery: delivery(where, part)
+          delivery: delivery(where, part, i === 0 ? 'frame' : 'handoff', m[0]),
+          sig: digest(m[0])
         })
         rest = rest.replace(m[0], '')
       }
@@ -342,7 +359,8 @@ export function pieces(request, run, prev) {
         where,
         bytes: sized(text),
         exact: false,
-        delivery: delivery(where, part)
+        delivery: delivery(where, part, kind, text),
+        sig: digest(text)
       })
   }
   const walk = (v, where, part) => {
@@ -357,7 +375,8 @@ export function pieces(request, run, prev) {
         where: `result:${id}`,
         bytes: sized(text),
         exact: true,
-        delivery: 'call result'
+        delivery: 'call result',
+        sig: digest(text)
       })
       return
     }
@@ -376,7 +395,7 @@ const NOT_SEEN = [
 ]
 const NOT_SEEN_CODEX = [
   'A second prompt in one run: the current driver sends one prompt per `codex exec`.',
-  "The child's task: Codex sends it in an encrypted field, so only its size is shown."
+  "The child's task: Codex sends it in an encrypted field, so the page can't show it."
 ]
 const esc = (s) => String(s).replace(/[|\\`*_<>]/g, (c) => `\\${c}`)
 const toolNames = (body) =>
@@ -395,6 +414,14 @@ function instructionsOf(body, api, placeholders) {
     return `system, ${size(body.system)} B`
   if (api === 'responses' && body.instructions)
     return `instructions, ${size(body.instructions)} B`
+  if (api === 'responses') {
+    // Codex sends its instructions as developer messages in the input.
+    const told = (body.input ?? []).filter((m) =>
+      /^(system|developer)$/.test(m.role)
+    )
+    if (told.length)
+      return `developer message${told.length > 1 ? `s ×${told.length}` : ''}, ${size(told)} B`
+  }
   if (api === 'chat') {
     const told = (body.messages ?? []).filter((m) =>
       /^(system|developer)$/.test(m.role)
@@ -426,8 +453,12 @@ export function render(run) {
       'Generated by `scripts/harness-pages.mjs` from one smoke run against a scripted model. Sizes are in bytes after run-specific values (markers, ids, paths, times) are replaced by placeholders such as `rule#1`. No request text is copied here.',
       ''
     ]
-    if (run.missing.length || run.skipped.length) {
+    const reasons = run.problems ?? []
+    if (reasons.length || run.missing.length || run.skipped.length) {
       out.push('> **Partial run.**')
+      for (const r of reasons)
+        if (!/ did not run whole$| failed to run$|--skip /.test(r))
+          out.push(`> The ${esc(r.replace(/^its /, ''))}.`)
       if (run.skipped.length)
         out.push(`> Started with --skip ${esc(run.skipped.join(','))}.`)
       const mine = run.missing.filter((k) =>
@@ -461,11 +492,12 @@ export function render(run) {
       const waits = new Set(
         (s.calls ?? []).filter((c) => c.driverWait).map((c) => c.callId)
       )
-      const carriesWait = (r) =>
-        waits.size > 0 &&
-        [...waits].some((id) =>
-          JSON.stringify(r.body ?? {}).includes(`"${id}"`)
-        )
+      // Only the request that answers the wait itself: its last item is
+      // the wait's result.
+      const carriesWait = (r) => {
+        const last = (r.body?.input ?? r.body?.messages ?? []).at(-1)
+        return !!last && !last.name && waits.has(callIdOf(last))
+      }
       const served = s.requests.filter(
         (r) =>
           r.body && !['count_tokens', 'unserved', 'refused'].includes(r.kind)
@@ -648,6 +680,15 @@ export function privacyProblems(text, run) {
 }
 
 const MAX_PAGE = 200 * 1024
+const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+const alive = (pid) => {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (e) {
+    return e.code === 'EPERM'
+  }
+}
 const sectionAt = (text, offset) =>
   [...text.slice(0, offset).matchAll(/^## (.+)$/gm)].at(-1)?.[1] ?? 'the header'
 
@@ -658,15 +699,24 @@ export async function publish(
   outDir,
   { run, writeFile = fs.writeFileSync, waitMs = 10_000 } = {}
 ) {
+  outDir = path.resolve(outDir)
+  fs.mkdirSync(path.dirname(outDir), { recursive: true })
   const lock = outDir + '.lock'
   const until = Date.now() + waitMs
   let fd
   for (;;) {
     try {
       fd = fs.openSync(lock, 'wx')
+      fs.writeSync(fd, String(process.pid))
       break
     } catch (e) {
       if (e.code !== 'EEXIST') throw e
+      // A lock whose process is gone (a crash) is taken over.
+      const holder = Number(fs.readFileSync(lock, 'utf8'))
+      if (holder && !alive(holder)) {
+        fs.rmSync(lock, { force: true })
+        continue
+      }
       if (Date.now() > until)
         throw new Error(`${outDir} is locked by another run (${lock})`)
       await new Promise((ok) => setTimeout(ok, 100))
@@ -677,10 +727,20 @@ export async function publish(
   const tmp = `${outDir}.tmp-${process.pid}`
   const old = `${outDir}.old-${process.pid}`
   try {
-    fs.mkdirSync(parent, { recursive: true })
-    for (const f of fs.readdirSync(parent))
-      if (f.startsWith(`${base}.tmp-`) || f.startsWith(`${base}.old-`))
-        fs.rmSync(path.join(parent, f), { recursive: true, force: true })
+    // Leftovers of a crashed run: its old pages come back if the output
+    // folder is gone; only folders this script names are touched.
+    const ours = (kind) =>
+      fs
+        .readdirSync(parent)
+        .filter((f) => new RegExp(`^${escapeRe(base)}\\.${kind}-\\d+$`).test(f))
+    const olds = ours('old')
+    if (!fs.existsSync(outDir) && olds.length === 1)
+      fs.renameSync(path.join(parent, olds[0]), outDir)
+    for (const f of [
+      ...ours('tmp'),
+      ...(fs.existsSync(outDir) ? ours('old') : [])
+    ])
+      fs.rmSync(path.join(parent, f), { recursive: true, force: true })
     const problems = []
     for (const [name, text] of pages) {
       if (bytes(text) > MAX_PAGE)

@@ -197,7 +197,10 @@ const logs = dir('logs')
 const capture = new CaptureLog(logs)
 const manifest = new RunManifest(logs)
 const finish = (state) =>
-  manifest.end(state, { captureIncomplete: capture.incomplete })
+  manifest.end(state, {
+    captureIncomplete: capture.incomplete,
+    captureLines: capture.lines
+  })
 const models = options.cache ?? dir('models')
 
 function program(name, { source }) {
@@ -1196,7 +1199,9 @@ async function runSession(
   })
   model.scenario = key
   // OpenCode compacts inside one session: a shorter history shows it.
-  model.infersCompaction = (a.sameInstallAs ?? a).name === 'opencode'
+  // Not in a subagent session: a child's shorter history is no compaction.
+  model.infersCompaction =
+    (a.sameInstallAs ?? a).name === 'opencode' && label !== '-child'
   more.onModel?.(model)
   const session = { model, at: {}, id: undefined, ids: [], trouble: null }
   Object.assign(session, more)
@@ -1218,9 +1223,14 @@ async function runSession(
     ranOk = false
   }
   // A session that reached the model ran, whatever its checks find later.
+  // A session whose driver threw after reaching the model ran only in part.
   manifest.ran(
     key,
-    ranOk || model.requests.length > 0 ? 'ran' : 'failed to run'
+    ranOk
+      ? 'ran'
+      : model.requests.length > 0
+        ? 'ran with trouble'
+        : 'failed to run'
   )
   if (model.failure)
     session.trouble = `${model.failure.message}${session.trouble ? ` (${session.trouble})` : ''}`
@@ -1654,13 +1664,13 @@ async function liveSession(a) {
       s.at.restart = index
       await client.close()
       await daemon.shutdown()
-      live?.note('daemon-restart', 'observed')
       // A clean restart: a new daemon is up before the agent calls again. The
       // MCP program starts a daemon only when it starts itself, so the
       // agent's own one must reach the new daemon.
       client = await Mcp.open(HOME, NEW, MINUTE)
       await client.call('neurostrata_list_namespaces', {}, ownProject.ns)
       await daemon.adopt(HOME, NEW)
+      live?.note('daemon-restart', 'observed')
       return list()
     },
     { say: 'Done.' }

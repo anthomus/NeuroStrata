@@ -128,3 +128,10 @@ test('a late complete keeps interrupted', () => {
   assert.equal(read(dir).state, 'interrupted')
   fs.rmSync(dir, { recursive: true, force: true })
 })
+
+test('end records the capture line count', () => {
+  const dir = tmp()
+  started(dir).end('complete', { captureLines: 7 })
+  assert.equal(read(dir).capture_lines, 7)
+  fs.rmSync(dir, { recursive: true, force: true })
+})
