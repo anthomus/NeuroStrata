@@ -14532,6 +14532,13 @@ impl VectorStore for LadybugStore {
         self.dirty.is_set()
     }
 
+    fn write_generation(&self) -> Option<u64> {
+        Some(
+            self.write_generation
+                .load(std::sync::atomic::Ordering::SeqCst),
+        )
+    }
+
     async fn list_edges(&self, namespace: &str) -> Result<Vec<ProvenancedEdge>> {
         LadybugStore::list_edges(self, namespace).await
     }

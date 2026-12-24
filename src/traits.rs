@@ -1207,6 +1207,14 @@ pub trait VectorStore: Send + Sync + AsAny {
         true
     }
 
+    /// A counter that moves on every write the store admits, or `None` when
+    /// the store keeps none. A reader that saw the same value twice knows
+    /// nothing was written in between; with `None` it must assume something
+    /// was.
+    fn write_generation(&self) -> Option<u64> {
+        None
+    }
+
     /// Whether this store was opened through a recovery fallback in
     /// `with_system_config` — the checksum-mismatch reopen, the
     /// unverified-WAL replay, or the WAL-discard reopen — rather than
