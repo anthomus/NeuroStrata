@@ -4971,57 +4971,12 @@ async fn record_graph_query_for_caller_root(
     };
     let task_id = chosen.id.clone();
 
-    static STAMP_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
-    let _guard = STAMP_LOCK
-        .get_or_init(|| tokio::sync::Mutex::new(()))
-        .lock()
-        .await;
-
-    // Re-read under the lock and re-check the state; the task may have left
-    // in_progress while the lookup ran.
-    if let Ok(Some((vec, mut payload))) = store.get(&ns, &task_id).await {
-        {
-            let Some(task_obj) = payload
-                .metadata
-                .get_mut("task")
-                .and_then(|v| v.as_object_mut())
-            else {
-                return;
-            };
-            if task_obj.get("status").and_then(|v| v.as_str())
-                != Some(crate::task::machine::Status::InProgress.as_str())
-            {
-                return;
-            }
-            let count = task_obj
-                .get("graph_queries_count")
-                .and_then(|v| v.as_i64())
-                .unwrap_or(0)
-                + 1;
-            task_obj.insert("graph_queries_count".to_string(), json!(count));
-            task_obj.insert("graph_queried".to_string(), json!(true));
-            let mut recent: Vec<String> = task_obj
-                .get("recent_queries")
-                .and_then(|v| v.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|x| x.as_str().map(String::from))
-                        .collect()
-                })
-                .unwrap_or_default();
-            recent.push(format!(
-                "{}:{}",
-                tool_name,
-                hint.chars().take(80).collect::<String>()
-            ));
-            if recent.len() > 10 {
-                let drop_n = recent.len() - 10;
-                recent.drain(0..drop_n);
-            }
-            task_obj.insert("recent_queries".to_string(), json!(recent));
-        }
-        let _ = store.upsert(&ns, &task_id, vec, payload).await;
-    }
+    let entry = format!(
+        "{}:{}",
+        tool_name,
+        hint.chars().take(80).collect::<String>()
+    );
+    crate::task::credit_graph_query(store, &ns, &task_id, &entry).await;
 }
 
 /// The `neurostrata_memories_for_file` handler. Returns a JSON object carrying
@@ -24875,6 +24830,51 @@ mod tests {
                 "ERROR: task {child} was replaced by {new_id}. Complete {new_id} instead."
             ))
         );
+    }
+
+    /// A staged child with no parent reference is not committed work, and a
+    /// child whose parent is done (an older completion kept no commit list)
+    /// is, as recovery judges it.
+    #[tokio::test]
+    async fn a_staged_child_is_judged_committed_as_recovery_judges_it() {
+        let (store, _) = store_with_one_rule("probe").await;
+        let orphan = task_titled(&store, "the orphan").await;
+        let (vector, mut row) = store.get("probe", &orphan).await.unwrap().unwrap();
+        row.metadata["task"]["follow_up_staged"] = serde_json::json!(true);
+        row.metadata["task"]["status"] = serde_json::json!("done");
+        store.upsert("probe", &orphan, vector, row).await.unwrap();
+        let refused = handle_supersede_memory(
+            serde_json::json!({ "id": orphan, "namespace": "probe", "content": "reworded" }),
+            Arc::new(StubEmbedder),
+            store.clone(),
+            quiet_bus(),
+        )
+        .await;
+        assert_eq!(
+            refused,
+            format!("ERROR: task {orphan} is a staged follow-up whose parent has not committed it yet; it cannot be replaced until then.")
+        );
+
+        let parent = task_titled(&store, "the parent").await;
+        let (pvec, mut prow) = store.get("probe", &parent).await.unwrap().unwrap();
+        prow.metadata["task"]["status"] = serde_json::json!("done");
+        store.upsert("probe", &parent, pvec, prow).await.unwrap();
+        let child = task_titled(&store, "the child").await;
+        let (vector, mut row) = store.get("probe", &child).await.unwrap().unwrap();
+        row.metadata["task"]["spawned_from"] = serde_json::json!(parent);
+        row.metadata["task"]["follow_up_staged"] = serde_json::json!(true);
+        row.metadata["task"]["status"] = serde_json::json!("done");
+        store.upsert("probe", &child, vector, row).await.unwrap();
+        let reply = handle_supersede_memory(
+            serde_json::json!({ "id": child, "namespace": "probe", "content": "reworded" }),
+            Arc::new(StubEmbedder),
+            store.clone(),
+            quiet_bus(),
+        )
+        .await;
+        let new_id = new_id_from(&reply);
+        let (_, replacement) = store.get("probe", &new_id).await.unwrap().unwrap();
+        assert_eq!(replacement.metadata["task"]["status"], "open");
     }
 
     /// A failed read of a staged child's parent is reported as a read error,

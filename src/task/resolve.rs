@@ -187,7 +187,7 @@ pub(crate) async fn renew_seen_at(
     }
     let lock = super::claim_lock(task_id);
     let _guard = lock.lock().await;
-    let Ok((mut task, vector)) = super::load_task(store, namespace, task_id).await else {
+    let Ok((mut task, vector)) = super::load_locked_task(store, namespace, task_id).await else {
         return false;
     };
     // A replaced row is closed; its claim lives on in the replacement.

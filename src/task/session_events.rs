@@ -1415,16 +1415,20 @@ async fn note_session_tasks(
         }
         let lock = claim_lock(&row.id);
         let _guard = lock.lock().await;
-        let (task, vector) = match load_task(w.store, w.namespace, &row.id).await {
+        let (task, vector) = match super::load_locked_task(w.store, w.namespace, &row.id).await {
             Ok(found) => found,
             Err(e) => {
                 w.did.failed.push(format!("{}: {e}", row.id));
                 continue;
             }
         };
-        // Replaced since the listing: the row is closed, and its claim lives
-        // on in the replacement.
+        // Replaced since the listing: the row is closed and its claim lives
+        // on in the replacement, so the report is not acknowledged; its
+        // replay finds the replacement.
         if gate::is_retired(&task.payload.metadata, w.now) {
+            w.did
+                .failed
+                .push(format!("{}: replaced while the report ran; retry", row.id));
             continue;
         }
         // Re-read under the lock: another session may have claimed it since.
@@ -1737,16 +1741,19 @@ async fn hand_over_session(
     for row in rows {
         let lock = claim_lock(&row.id);
         let _guard = lock.lock().await;
-        let (task, vector) = match load_task(store, namespace, &row.id).await {
+        let (task, vector) = match super::load_locked_task(store, namespace, &row.id).await {
             Ok(found) => found,
             Err(e) => {
                 did.failed.push(format!("{}: {e}", row.id));
                 continue;
             }
         };
-        // Replaced since the listing: the row is closed, and its claim lives
-        // on in the replacement.
+        // Replaced since the listing: the row is closed and its claim lives
+        // on in the replacement, so the start is not acknowledged; its
+        // replay finds the replacement.
         if gate::is_retired(&task.payload.metadata, now) {
+            did.failed
+                .push(format!("{}: replaced while the report ran; retry", row.id));
             continue;
         }
         let Some(mut c) = handover_candidate(&task, old, principal, now) else {
@@ -2458,16 +2465,22 @@ mod tests {
         let (_, t2) = f.store.get(NS, "t-2").await.unwrap().unwrap();
 
         let end = SessionEvent::from_json(&event("end", "ses-a", &f.root()));
-        handle_session_event_at(end, store.clone(), "admin", NOW + 5).await;
+        let ended = handle_session_event_at(end, store.clone(), "admin", NOW + 5).await;
+        assert_eq!(ended["ok"], json!(false), "the end is replayed: {ended}");
         let mut start = event("start", "ses-c", &f.root());
         start["replaces"] = json!("ses-b");
-        handle_session_event_at(
+        let started = handle_session_event_at(
             SessionEvent::from_json(&start),
             store.clone(),
             "admin",
             NOW + 6,
         )
         .await;
+        assert_eq!(
+            started["ok"],
+            json!(false),
+            "the start is replayed: {started}"
+        );
 
         let (_, t1_after) = f.store.get(NS, "t-1").await.unwrap().unwrap();
         let (_, t2_after) = f.store.get(NS, "t-2").await.unwrap().unwrap();

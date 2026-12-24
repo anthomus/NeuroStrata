@@ -1555,22 +1555,26 @@ pub(crate) async fn staged_follow_up_committed(
     id: &str,
     payload: &MemoryPayload,
 ) -> Result<Option<bool>, String> {
-    let Some(parent) = spawned_from_of(payload) else {
-        return Ok(None);
-    };
     if !follow_up_is_staged(payload) {
         return Ok(None);
     }
+    // A staged row with no parent to vouch for it is not committed work.
+    let Some(parent) = spawned_from_of(payload) else {
+        return Ok(Some(false));
+    };
     let parent_row = store
         .get(namespace, &parent)
         .await
         .map_err(|e| format!("could not read parent task {}: {}", parent, e))?;
+    // Committed as recovery judges it: on the parent's commit list, or the
+    // parent is done (an older completion kept no list).
     Ok(Some(parent_row.is_some_and(|(_, p)| {
-        p.metadata
-            .get("task")
-            .and_then(|t| t.get("committed_follow_ups"))
+        let task = p.metadata.get("task");
+        task.and_then(|t| t.get("committed_follow_ups"))
             .and_then(Value::as_array)
             .is_some_and(|ids| ids.iter().any(|v| v.as_str() == Some(id)))
+            || task.and_then(|t| t.get("status")).and_then(Value::as_str)
+                == Some(Status::Done.as_str())
     })))
 }
 
@@ -8147,6 +8151,62 @@ pub(crate) async fn receipt_ledger_root(
 /// Record a graph or memory lookup against any active `in_progress` task in
 /// `namespace` and append to `.NeuroStrata/session_queries.json` if a project
 /// root is known.
+/// Credits one graph query to an in-progress task: the count, the flag and
+/// the last ten entries. The row is read under the task's claim lock; a row
+/// replaced since the caller picked it is closed, so the credit follows its
+/// replacement (a few hops at most) instead of landing on history.
+pub(crate) async fn credit_graph_query(
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+    task_id: &str,
+    entry: &str,
+) {
+    let mut id = task_id.to_string();
+    for _ in 0..4 {
+        let lock = claim_lock(&id);
+        let _guard = lock.lock().await;
+        let Ok(Some((vec, mut payload))) = store.get(namespace, &id).await else {
+            return;
+        };
+        if let Some(next) = replaced_by(&payload, chrono::Utc::now().timestamp()) {
+            id = next.to_string();
+            continue;
+        }
+        if gate::is_retired(&payload.metadata, chrono::Utc::now().timestamp()) {
+            return;
+        }
+        let obj = task_obj_mut(&mut payload);
+        // Re-check under the lock: the task may have left in_progress.
+        if obj.get("status").and_then(Value::as_str) != Some(Status::InProgress.as_str()) {
+            return;
+        }
+        let count = obj
+            .get("graph_queries_count")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0)
+            + 1;
+        obj.insert("graph_queries_count".to_string(), json!(count));
+        obj.insert("graph_queried".to_string(), json!(true));
+        let mut recent: Vec<String> = obj
+            .get("recent_queries")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_str().map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default();
+        recent.push(entry.to_string());
+        if recent.len() > 10 {
+            let drop_n = recent.len() - 10;
+            recent.drain(0..drop_n);
+        }
+        obj.insert("recent_queries".to_string(), json!(recent));
+        let _ = store.upsert(namespace, &id, vec, payload).await;
+        return;
+    }
+}
+
 pub async fn record_graph_query(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
@@ -8336,43 +8396,7 @@ async fn record_graph_query_inner(
             })
             .min_by(|a, b| a.id.cmp(&b.id))
         {
-            let lock = claim_lock(&r.id);
-            let _guard = lock.lock().await;
-            if let Ok(Some((vec, mut payload))) = store.get(&ns, &r.id).await {
-                // A row replaced since the listing is closed: the evidence
-                // belongs on the replacement.
-                let retired = gate::is_retired(&payload.metadata, chrono::Utc::now().timestamp());
-                let obj = task_obj_mut(&mut payload);
-                // Re-check under the lock: the task may have left in_progress.
-                if !retired
-                    && obj.get("status").and_then(Value::as_str)
-                        == Some(Status::InProgress.as_str())
-                {
-                    let count = obj
-                        .get("graph_queries_count")
-                        .and_then(|v| v.as_i64())
-                        .unwrap_or(0)
-                        + 1;
-                    obj.insert("graph_queries_count".to_string(), json!(count));
-                    obj.insert("graph_queried".to_string(), json!(true));
-                    let mut recent: Vec<String> = obj
-                        .get("recent_queries")
-                        .and_then(|v| v.as_array())
-                        .map(|arr| {
-                            arr.iter()
-                                .filter_map(|x| x.as_str().map(String::from))
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    recent.push(entry_str.clone());
-                    if recent.len() > 10 {
-                        let drop_n = recent.len() - 10;
-                        recent.drain(0..drop_n);
-                    }
-                    obj.insert("recent_queries".to_string(), json!(recent));
-                    let _ = store.upsert(&ns, &r.id, vec, payload).await;
-                }
-            }
+            credit_graph_query(store, &ns, &r.id, &entry_str).await;
         }
     }
     if project_root.is_none() && !hint_under_home {
@@ -40255,6 +40279,14 @@ exit 0
         assert_eq!(after.metadata, before.metadata);
         let (_, credited) = store.get("MyProj", &live).await.unwrap().unwrap();
         assert_eq!(credited.metadata["task"]["graph_queries_count"], json!(1));
+
+        // Picked before the supersede, credited after it: the credit follows
+        // the replacement.
+        credit_graph_query(&store, "MyProj", &old, "neurostrata_locate:q").await;
+        let (_, after) = store.get("MyProj", &old).await.unwrap().unwrap();
+        assert_eq!(after.metadata, before.metadata);
+        let (_, credited) = store.get("MyProj", &live).await.unwrap().unwrap();
+        assert_eq!(credited.metadata["task"]["graph_queries_count"], json!(2));
     }
 
     /// A replaced follow-up is closed: activation leaves it as history, and
