@@ -1557,8 +1557,10 @@ async fn follow_up_may_proceed(
 
 /// True when a row at done got there by a completion, not by being parked:
 /// a staging completion wrote the child at done with no history, so an entry
-/// that moves the row from another status to done is a later completion (an
-/// older build kept the flag through it). Such a row is finished work.
+/// that moves the row from another known status to done is a later
+/// completion (an older build kept the flag through it). Such a row is
+/// finished work. An entry with no source status, or one that is not a
+/// status, proves nothing: the row stays parked.
 fn completed_after_staging(payload: &MemoryPayload) -> bool {
     payload
         .metadata
@@ -1568,7 +1570,10 @@ fn completed_after_staging(payload: &MemoryPayload) -> bool {
         .is_some_and(|entries| {
             entries.iter().any(|e| {
                 e.get("to").and_then(Value::as_str) == Some(Status::Done.as_str())
-                    && e.get("from").and_then(Value::as_str) != Some(Status::Done.as_str())
+                    && e.get("from")
+                        .and_then(Value::as_str)
+                        .and_then(Status::parse)
+                        .is_some_and(|from| from != Status::Done)
             })
         })
 }
@@ -47581,6 +47586,32 @@ exit 0
         assert!(replacement.metadata["task"]
             .get("follow_up_staged")
             .is_none());
+    }
+
+    /// History that does not name a real source status proves no
+    /// completion: the child stays parked and recovery opens it.
+    #[tokio::test]
+    async fn malformed_history_does_not_mark_a_parked_child_completed() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "parked", 2).await;
+        let (_, base) = store.get("MyProj", &id).await.unwrap().unwrap();
+        for history in [
+            json!([{ "to": "done" }]),
+            json!([{ "from": "bogus", "to": "done" }]),
+            json!([{ "from": 3, "to": "done" }]),
+        ] {
+            let mut payload = base.clone();
+            payload.metadata["task"]["status"] = json!("done");
+            payload.metadata["task"]["follow_up_staged"] = json!(true);
+            payload.metadata["task"]["history"] = history.clone();
+            assert!(!completed_after_staging(&payload), "{history}");
+            let opened = open_committed_follow_up(&id, payload).expect("opens");
+            assert_eq!(
+                opened.metadata["task"]["status"],
+                json!("open"),
+                "{history}"
+            );
+        }
     }
 
     /// A note or field change on a committed child still parked at done
