@@ -11,6 +11,7 @@
 
 pub mod delivered;
 pub mod freshness;
+pub mod golden_rules;
 pub mod model;
 pub mod plan;
 pub mod render;
