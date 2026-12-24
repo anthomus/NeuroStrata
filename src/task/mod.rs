@@ -1528,22 +1528,53 @@ fn follow_up_is_staged(payload: &MemoryPayload) -> bool {
         .unwrap_or(false)
 }
 
-/// True when a follow-up may be read as work. A legacy child (no staged flag)
-/// is already committed work from before the protocol: hiding it after an
-/// upgrade would strand it. A flagged child needs its parent's commit list.
+/// True when a follow-up may be read as work. A child with no staged flag is
+/// already committed work (a legacy child from before the protocol: hiding it
+/// after an upgrade would strand it). A flagged child needs its parent's
+/// commit list to name it, so a flagged row with no parent stays parked; a
+/// flagged child of a done parent with no list waits for recovery, which
+/// opens it.
 async fn follow_up_may_proceed(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
     id: &str,
     payload: &MemoryPayload,
 ) -> bool {
-    let Some(parent) = spawned_from_of(payload) else {
-        return true;
-    };
     if !follow_up_is_staged(payload) {
         return true;
     }
+    let Some(parent) = spawned_from_of(payload) else {
+        return false;
+    };
     follow_up_committed(store, namespace, id, &parent).await
+}
+
+/// " of <parent>" for a staged follow-up's refusals, or " with no parent
+/// task" for a staged row that names none.
+fn staged_parent_phrase(payload: &MemoryPayload) -> String {
+    match spawned_from_of(payload) {
+        Some(parent) => format!(" of {}", parent),
+        None => " with no parent task".to_string(),
+    }
+}
+
+/// Whether a parent row commits the staged child `child_id`: the one rule
+/// shared by recovery, claims, updates and supersedes. The parent's commit
+/// list decides when it has one: the child is committed when the list names
+/// it, and a list that leaves it out means the completion that staged it
+/// never committed. A list that is not an array is unreadable and commits
+/// nothing. A parent with no list at all comes from an older completion that
+/// kept none: then its done status is the only evidence left. A missing
+/// parent commits nothing.
+fn parent_commits_follow_up(child_id: &str, parent: Option<&MemoryPayload>) -> bool {
+    let Some(task) = parent.and_then(|p| p.metadata.get("task")) else {
+        return false;
+    };
+    match task.get("committed_follow_ups") {
+        Some(Value::Array(ids)) => ids.iter().any(|v| v.as_str() == Some(child_id)),
+        Some(_) => false,
+        None => task.get("status").and_then(Value::as_str) == Some(Status::Done.as_str()),
+    }
 }
 
 /// For a staged follow-up, whether its parent has committed it; `Ok(None)`
@@ -1566,23 +1597,10 @@ pub(crate) async fn staged_follow_up_committed(
         .get(namespace, &parent)
         .await
         .map_err(|e| format!("could not read parent task {}: {}", parent, e))?;
-    // Committed when the parent's commit list names it. A done parent with
-    // no list at all comes from an older completion that kept none, and
-    // recovery opens its children; a list that leaves this child out means
-    // the completion that staged it never committed.
-    Ok(Some(parent_row.is_some_and(|(_, p)| {
-        let task = p.metadata.get("task");
-        match task
-            .and_then(|t| t.get("committed_follow_ups"))
-            .and_then(Value::as_array)
-        {
-            Some(ids) => ids.iter().any(|v| v.as_str() == Some(id)),
-            None => {
-                task.and_then(|t| t.get("status")).and_then(Value::as_str)
-                    == Some(Status::Done.as_str())
-            }
-        }
-    })))
+    Ok(Some(parent_commits_follow_up(
+        id,
+        parent_row.as_ref().map(|(_, p)| p),
+    )))
 }
 
 /// The replacement of a committed staged child, as activation would leave
@@ -1624,15 +1642,17 @@ pub struct ActivationPass {
     pub pending: bool,
 }
 
-/// Opens parked staged follow-ups whose parent has finished.
+/// Opens parked staged follow-ups whose parent committed them, judged by
+/// [`parent_commits_follow_up`].
 ///
 /// Before the parent's commit list existed, a completion staged its
 /// follow-ups as `done` + `follow_up_staged` and left no durable record of
-/// having created them. The parent's done status is the only evidence left,
-/// so a staged child of a done parent is activated: no live completion can
-/// own it (the current protocol creates follow-ups open, in the parent's own
-/// atomic batch), and hiding it forever would silently strand real work.
-/// A staged child whose parent is not done is left parked -- a live
+/// having created them. For a parent with no list, its done status is the
+/// only evidence left, so a staged child of a done parent is activated: no
+/// live completion can own it (the current protocol creates follow-ups open,
+/// in the parent's own atomic batch), and hiding it forever would silently
+/// strand real work. A parent with a list decides by the list alone. A
+/// staged child whose parent has not committed it is left parked -- a live
 /// completion still owns it and opens it when it commits.
 pub async fn activate_legacy_staged_follow_ups(store: &Arc<dyn VectorStore>) -> ActivationPass {
     let mut activated = Vec::new();
@@ -1656,8 +1676,11 @@ pub async fn activate_legacy_staged_follow_ups(store: &Arc<dyn VectorStore>) -> 
                 continue;
             }
         };
-        let statuses = task_statuses(&rows);
-        let committed = committed_follow_ups(&rows);
+        let parents: HashMap<String, MemoryPayload> = rows
+            .iter()
+            .filter(|r| gate::is_task(r))
+            .map(|r| (r.id.clone(), r.payload.clone()))
+            .collect();
         for row in rows {
             if !follow_up_is_staged(&row.payload)
                 || row.payload.metadata.get("task").is_none()
@@ -1665,10 +1688,8 @@ pub async fn activate_legacy_staged_follow_ups(store: &Arc<dyn VectorStore>) -> 
             {
                 continue;
             }
-            let ready = committed.contains(&row.id)
-                || spawned_from_of(&row.payload)
-                    .is_some_and(|parent| statuses.get(&parent) == Some(&Status::Done));
-            if !ready {
+            let parent = spawned_from_of(&row.payload).and_then(|p| parents.get(&p));
+            if !parent_commits_follow_up(&row.id, parent) {
                 continue;
             }
             match activate_staged_follow_up(store, &namespace, &row.id).await {
@@ -8159,76 +8180,59 @@ pub(crate) async fn receipt_ledger_root(
 /// `namespace` and append to `.NeuroStrata/session_queries.json` if a project
 /// root is known.
 /// Credits one graph query to an in-progress task: the count, the flag and
-/// the last ten entries. The row is read under the task's claim lock. A row
-/// replaced since the caller picked it is closed, so the credit follows its
-/// replacement, but only while the session that held the picked task still
-/// holds it: a replacement another session has claimed since is not this
-/// caller's work. A failed read or write is logged, not swallowed.
+/// the last ten entries. The row is read again under the task's claim lock.
+/// A row retired since the caller picked it is closed, replaced or not, so
+/// the query is not credited: the credit never moves to a replacement, which
+/// may be another session's work. A failed read or write is logged, not
+/// swallowed.
 pub(crate) async fn credit_graph_query(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
     task_id: &str,
     entry: &str,
 ) {
-    let mut id = task_id.to_string();
-    let mut holder: Option<String> = None;
-    let mut seen: HashSet<String> = HashSet::new();
-    while seen.insert(id.clone()) {
-        let lock = claim_lock(&id);
-        let _guard = lock.lock().await;
-        let (vec, mut payload) = match store.get(namespace, &id).await {
-            Ok(Some(found)) => found,
-            Ok(None) => return,
-            Err(e) => {
-                tracing::warn!(task = %id, error = %e, "graph-query credit: read failed");
-                return;
-            }
-        };
-        let row_holder = claim::read_claim(payload.metadata.get("task").unwrap_or(&Value::Null))
-            .map(|c| c.holder.session_id);
-        match &holder {
-            None => holder = row_holder,
-            Some(first) if row_holder.as_deref() != Some(first.as_str()) => return,
-            Some(_) => {}
-        }
-        if let Some(next) = replaced_by(&payload, chrono::Utc::now().timestamp()) {
-            id = next.to_string();
-            continue;
-        }
-        if gate::is_retired(&payload.metadata, chrono::Utc::now().timestamp()) {
+    let lock = claim_lock(task_id);
+    let _guard = lock.lock().await;
+    let (vec, mut payload) = match store.get(namespace, task_id).await {
+        Ok(Some(found)) => found,
+        Ok(None) => return,
+        Err(e) => {
+            tracing::warn!(task = %task_id, error = %e, "graph-query credit: read failed");
             return;
         }
-        let obj = task_obj_mut(&mut payload);
-        // Re-check under the lock: the task may have left in_progress.
-        if obj.get("status").and_then(Value::as_str) != Some(Status::InProgress.as_str()) {
-            return;
-        }
-        let count = obj
-            .get("graph_queries_count")
-            .and_then(|v| v.as_i64())
-            .unwrap_or(0)
-            + 1;
-        obj.insert("graph_queries_count".to_string(), json!(count));
-        obj.insert("graph_queried".to_string(), json!(true));
-        let mut recent: Vec<String> = obj
-            .get("recent_queries")
-            .and_then(|v| v.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|x| x.as_str().map(String::from))
-                    .collect()
-            })
-            .unwrap_or_default();
-        recent.push(entry.to_string());
-        if recent.len() > 10 {
-            let drop_n = recent.len() - 10;
-            recent.drain(0..drop_n);
-        }
-        obj.insert("recent_queries".to_string(), json!(recent));
-        if let Err(e) = store.upsert(namespace, &id, vec, payload).await {
-            tracing::warn!(task = %id, error = %e, "graph-query credit: write failed");
-        }
+    };
+    if gate::is_retired(&payload.metadata, chrono::Utc::now().timestamp()) {
         return;
+    }
+    let obj = task_obj_mut(&mut payload);
+    // Re-check under the lock: the task may have left in_progress.
+    if obj.get("status").and_then(Value::as_str) != Some(Status::InProgress.as_str()) {
+        return;
+    }
+    let count = obj
+        .get("graph_queries_count")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0)
+        + 1;
+    obj.insert("graph_queries_count".to_string(), json!(count));
+    obj.insert("graph_queried".to_string(), json!(true));
+    let mut recent: Vec<String> = obj
+        .get("recent_queries")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default();
+    recent.push(entry.to_string());
+    if recent.len() > 10 {
+        let drop_n = recent.len() - 10;
+        recent.drain(0..drop_n);
+    }
+    obj.insert("recent_queries".to_string(), json!(recent));
+    if let Err(e) = store.upsert(namespace, task_id, vec, payload).await {
+        tracing::warn!(task = %task_id, error = %e, "graph-query credit: write failed");
     }
 }
 
@@ -8324,8 +8328,12 @@ async fn record_graph_query_inner(
     // namespace each time (+50 to +300 MB per call in the daemon log); name only the rows it needs: the task rows, the
     // registry row by its fixed id, and directory rows only when the registry
     // row has no project root.
-    let Ok(rows) = store.list(&ns, None, Some("task")).await else {
-        return;
+    let rows = match store.list(&ns, None, Some("task")).await {
+        Ok(rows) => rows,
+        Err(e) => {
+            tracing::warn!(namespace = %ns, error = %e, "record_graph_query: task listing failed");
+            return;
+        }
     };
     let now = chrono::Utc::now().timestamp();
     // A search hint is free text written to the task's recent_queries stamp
@@ -10127,9 +10135,9 @@ pub async fn task_claim_with_delivery(
     // must not strand its already-committed children.
     if !follow_up_may_proceed(&store, &namespace, &id, &task.payload).await {
         return format!(
-            "ERROR: task {} is a staged follow-up of {} and is not claimable until that completion commits.",
+            "ERROR: task {} is a staged follow-up{} and is not claimable until that completion commits.",
             id,
-            spawned_from_of(&task.payload).unwrap_or_default()
+            staged_parent_phrase(&task.payload)
         );
     }
     let from = task.status();
@@ -10802,9 +10810,9 @@ pub async fn handle_task_update(
     // a child into active work (or a claimed row) underneath a rollback.
     if !follow_up_may_proceed(&store, &namespace, &id, &task.payload).await {
         return format!(
-            "ERROR: task {} is a staged follow-up of {} and cannot be mutated until that completion commits.",
+            "ERROR: task {} is a staged follow-up{} and cannot be mutated until that completion commits.",
             id,
-            spawned_from_of(&task.payload).unwrap_or_default()
+            staged_parent_phrase(&task.payload)
         );
     }
     let precomputed_title_vector = match precomputed_title_vector {
@@ -12352,9 +12360,9 @@ pub async fn handle_task_complete(
     }
     if !follow_up_may_proceed(&store, &namespace, &id, &task.payload).await {
         return Err(format!(
-            "ERROR: task {} is a staged follow-up of {} and cannot be completed until that completion commits.",
+            "ERROR: task {} is a staged follow-up{} and cannot be completed until that completion commits.",
             id,
-            spawned_from_of(&task.payload).unwrap_or_default()
+            staged_parent_phrase(&task.payload)
         ));
     }
     if task.status() == Status::Done {
@@ -40266,7 +40274,8 @@ exit 0
     }
 
     /// Graph-query bookkeeping credits the live task, never a replaced row
-    /// that still reads in progress.
+    /// that still reads in progress, and never moves a credit to a
+    /// replacement.
     #[tokio::test]
     async fn graph_query_bookkeeping_skips_a_replaced_task() {
         let store = store_with_namespace("MyProj").await;
@@ -40305,52 +40314,13 @@ exit 0
         let (_, credited) = store.get("MyProj", &live).await.unwrap().unwrap();
         assert_eq!(credited.metadata["task"]["graph_queries_count"], json!(1));
 
-        // Picked before the supersede, credited after it: the credit follows
-        // the replacement.
+        // Picked before the supersede, credited after it: nothing is
+        // credited, and the credit never moves to the replacement.
         credit_graph_query(&store, "MyProj", &old, "neurostrata_locate:q").await;
         let (_, after) = store.get("MyProj", &old).await.unwrap().unwrap();
         assert_eq!(after.metadata, before.metadata);
         let (_, credited) = store.get("MyProj", &live).await.unwrap().unwrap();
-        assert_eq!(credited.metadata["task"]["graph_queries_count"], json!(2));
-
-        // A long chain: the credit reaches its live end.
-        let mut chain = Vec::new();
-        for n in 0..5 {
-            let id = create_task(&store, "MyProj", &format!("link {n}"), 2).await;
-            let (vector, mut row) = store.get("MyProj", &id).await.unwrap().unwrap();
-            row.metadata["task"]["status"] = json!("in_progress");
-            store.upsert("MyProj", &id, vector, row).await.unwrap();
-            chain.push(id);
-        }
-        for pair in chain.windows(2) {
-            let (vector, mut row) = store.get("MyProj", &pair[0]).await.unwrap().unwrap();
-            row.metadata["valid_to"] = json!(chrono::Utc::now().timestamp());
-            row.metadata["superseded_by"] = json!(pair[1]);
-            store.upsert("MyProj", &pair[0], vector, row).await.unwrap();
-        }
-        credit_graph_query(&store, "MyProj", &chain[0], "neurostrata_locate:q").await;
-        let (_, end) = store.get("MyProj", &chain[4]).await.unwrap().unwrap();
-        assert_eq!(end.metadata["task"]["graph_queries_count"], json!(1));
-
-        // A replacement another session claimed since is not this caller's.
-        let mine = create_task(&store, "MyProj", "mine", 2).await;
-        let theirs = create_task(&store, "MyProj", "theirs", 2).await;
-        for (id, session) in [(&mine, "ses-y"), (&theirs, "ses-x")] {
-            let reply = handle_task_claim(
-                json!({ "namespace": "MyProj", "id": id, "session_id": session }),
-                store.clone(),
-            )
-            .await;
-            let parsed: Value = serde_json::from_str(&reply).unwrap_or_else(|_| panic!("{reply}"));
-            assert_eq!(parsed["claimed"], json!(true), "{reply}");
-        }
-        let (vector, mut row) = store.get("MyProj", &mine).await.unwrap().unwrap();
-        row.metadata["valid_to"] = json!(chrono::Utc::now().timestamp());
-        row.metadata["superseded_by"] = json!(theirs);
-        store.upsert("MyProj", &mine, vector, row).await.unwrap();
-        credit_graph_query(&store, "MyProj", &mine, "neurostrata_locate:q").await;
-        let (_, other) = store.get("MyProj", &theirs).await.unwrap().unwrap();
-        assert!(other.metadata["task"].get("graph_queries_count").is_none());
+        assert_eq!(credited.metadata["task"]["graph_queries_count"], json!(1));
     }
 
     /// A replaced follow-up is closed: activation leaves it as history, and
@@ -47304,6 +47274,43 @@ exit 0
             "a child without the staged marker was already committed work"
         );
         claim(&store, &child).await;
+    }
+
+    /// A staged row that names no parent is parked: no update reaches it.
+    #[tokio::test]
+    async fn a_staged_row_without_a_parent_refuses_updates() {
+        let store = store_with_namespace("MyProj").await;
+        let mut meta = Map::new();
+        meta.insert("follow_up_staged".to_string(), json!(true));
+        let (child, _) = store_new_task(TaskWrite {
+            store: &store,
+            emb: &emb(),
+            namespace: "MyProj",
+            content: "parentless staged row",
+            user_id: "unknown",
+            agent_name: None,
+            task_meta: meta,
+            top_level: Map::new(),
+            surface: "task_follow_up",
+        })
+        .await
+        .expect("staged row");
+        let (_, payload) = store.get("MyProj", &child).await.unwrap().unwrap();
+        assert!(!follow_up_may_proceed(&store, "MyProj", &child, &payload).await);
+        let before = payload_rows(&store, "MyProj").await;
+        let reply = handle_task_update(
+            json!({ "namespace": "MyProj", "id": child, "note": "a note" }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        assert_eq!(
+            reply,
+            format!(
+                "ERROR: task {child} is a staged follow-up with no parent task and cannot be mutated until that completion commits."
+            )
+        );
+        assert_eq!(payload_rows(&store, "MyProj").await, before);
     }
 
     #[tokio::test]

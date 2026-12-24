@@ -4910,8 +4910,12 @@ async fn record_graph_query_for_caller_root(
     .await;
 
     let ns = resolve_namespace(store, namespace).await;
-    let Ok(rows) = store.list(&ns, None, Some("task")).await else {
-        return;
+    let rows = match store.list(&ns, None, Some("task")).await {
+        Ok(rows) => rows,
+        Err(e) => {
+            tracing::warn!(namespace = %ns, error = %e, "graph-query credit: task listing failed");
+            return;
+        }
     };
     let now = chrono::Utc::now().timestamp();
     let is_active = |r: &SearchResult| {
@@ -24834,7 +24838,8 @@ mod tests {
 
     /// A staged child with no parent reference is not committed work, and a
     /// child whose parent is done (an older completion kept no commit list)
-    /// is, as recovery judges it.
+    /// is. A list that leaves the child out, or is not a list, commits
+    /// nothing. Recovery judges every case as the supersede does.
     #[tokio::test]
     async fn a_staged_child_is_judged_committed_as_recovery_judges_it() {
         let (store, _) = store_with_one_rule("probe").await;
@@ -24895,6 +24900,28 @@ mod tests {
         )
         .await;
         assert!(refused.contains("has not committed it yet"), "{refused}");
+        // Recovery judges it the same way: the left-out child stays parked.
+        let pass = crate::task::activate_legacy_staged_follow_ups(&store).await;
+        assert!(!pass.activated.contains(&left_out), "{:?}", pass.activated);
+        let (_, parked) = store.get("probe", &left_out).await.unwrap().unwrap();
+        assert_eq!(parked.metadata["task"]["follow_up_staged"], true);
+
+        // A commit list that is not a list commits nothing, for the
+        // supersede and for recovery.
+        let (pvec, mut prow) = store.get("probe", &parent).await.unwrap().unwrap();
+        prow.metadata["task"]["committed_follow_ups"] = serde_json::json!(left_out.clone());
+        store.upsert("probe", &parent, pvec, prow).await.unwrap();
+        let refused = handle_supersede_memory(
+            serde_json::json!({ "id": left_out, "namespace": "probe", "content": "reworded" }),
+            Arc::new(StubEmbedder),
+            store.clone(),
+            quiet_bus(),
+        )
+        .await;
+        assert!(refused.contains("has not committed it yet"), "{refused}");
+        let pass = crate::task::activate_legacy_staged_follow_ups(&store).await;
+        assert!(!pass.activated.contains(&left_out), "{:?}", pass.activated);
+        assert!(!pass.activated.contains(&orphan), "{:?}", pass.activated);
     }
 
     /// A failed read of a staged child's parent is reported as a read error,
