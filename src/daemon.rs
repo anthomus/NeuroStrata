@@ -1609,7 +1609,9 @@ pub(crate) async fn start_daemon_on(
     // A rule corrected in one session reaches the sessions already running
     // through their folders' session files; nothing else rewrites them when a
     // rule changes.
-    let rules_sync = crate::task::rules_sync::spawn_rules_sync(
+    // Held as a guard: any early return below (a failed bind included)
+    // drops it, and that stops the timer.
+    let rules_sync = crate::task::rules_sync::RulesSyncTask::start(
         vector_store.clone(),
         crate::task::rules_sync::RULES_SYNC_INTERVAL,
     );
@@ -1786,7 +1788,7 @@ pub(crate) async fn start_daemon_on(
     if let Err(e) = watch_handle.await {
         tracing::warn!("watch service task join error: {e}");
     }
-    rules_sync.abort();
+    drop(rules_sync);
 
     serve_result?;
 

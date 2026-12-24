@@ -334,6 +334,9 @@ impl Drop for HolderMark {
 pub(super) struct StoreTurn {
     mark: HolderMark,
     guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+    /// Bumped when this turn ends, if set: after its statement has committed
+    /// or rolled back, before the next holder can start.
+    count_end: Option<Arc<std::sync::atomic::AtomicU64>>,
 }
 
 impl StoreTurn {
@@ -341,7 +344,14 @@ impl StoreTurn {
         Self {
             mark,
             guard: Some(guard),
+            count_end: None,
         }
+    }
+
+    /// Bump `counter` when this turn ends.
+    pub(super) fn counting_end_in(mut self, counter: Arc<std::sync::atomic::AtomicU64>) -> Self {
+        self.count_end = Some(counter);
+        self
     }
 }
 
@@ -351,6 +361,11 @@ impl Drop for StoreTurn {
     /// release, so a slow log sink does not hold the turn.
     fn drop(&mut self) {
         let released = self.mark.release();
+        // Before the turn is released: whoever reads the store after taking
+        // the next turn has already been able to see this count move.
+        if let Some(counter) = self.count_end.take() {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
         drop(self.guard.take());
         warn_if_long_turn(released);
     }

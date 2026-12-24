@@ -1207,11 +1207,12 @@ pub trait VectorStore: Send + Sync + AsAny {
         true
     }
 
-    /// A counter that moves on every write the store admits, or `None` when
-    /// the store keeps none. A reader that saw the same value twice knows
-    /// nothing was written in between; with `None` it must assume something
-    /// was.
-    fn write_generation(&self) -> Option<u64> {
+    /// A counter that moves each time a write the store admitted has ended
+    /// (committed or rolled back), or `None` when the store keeps none. A
+    /// reader that saw the same value before and after its reads knows that
+    /// no write ended in between, and that a write still running then will
+    /// move it when it ends; with `None` it must assume something changed.
+    fn writes_finished(&self) -> Option<u64> {
         None
     }
 

@@ -153,6 +153,22 @@ pub(crate) fn spawn_rules_sync(
     ))
 }
 
+/// The running timer. Dropping it aborts the timer, so every way out of the
+/// daemon, a failed bind included, stops the sweeps.
+pub(crate) struct RulesSyncTask(tokio::task::JoinHandle<()>);
+
+impl RulesSyncTask {
+    pub(crate) fn start(store: Arc<dyn VectorStore>, interval: Duration) -> Self {
+        Self(spawn_rules_sync(store, interval))
+    }
+}
+
+impl Drop for RulesSyncTask {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// Which namespaces the timer sweeps: all of them (`Some(None)`).
 #[cfg(not(test))]
 fn sweep_scope(_store: &Arc<dyn VectorStore>) -> Option<Option<Vec<String>>> {
@@ -202,15 +218,36 @@ pub(crate) fn scope_rules_sync_for_test(
 /// What a session file looked like on disk: modification time and size.
 type FileStamp = Option<(std::time::SystemTime, u64)>;
 
+fn stamp_of(folder: &Path) -> FileStamp {
+    std::fs::metadata(active_session_path(folder))
+        .ok()
+        .and_then(|m| Some((m.modified().ok()?, m.len())))
+}
+
+/// However quiet things look, a full sweep runs at least this often: it is
+/// what finds worktrees, claims and registry changes the gate cannot see.
+const FULL_SWEEP_EVERY: Duration = Duration::from_secs(60);
+
 /// Leaves out a sweep that could only find what the last one found. That
-/// holds while, since the last sweep that had no failed or busy folder, the
-/// store has admitted no write and no known session file has changed on
-/// disk. Deciding it costs no store read: a counter and one stat per folder.
-#[derive(Default)]
+/// holds while, since the last sweep that had no failed or busy folder, no
+/// store write has ended and no known session file has changed on disk.
+/// Deciding it costs no store read: a counter and one stat per folder.
 struct SweepGate {
-    /// The store's write generation when the last clean sweep started, and
-    /// each known session file as that sweep left it.
+    /// The store's finished-writes count read before the last clean sweep
+    /// started, and each known session file as that sweep saw it.
     quiet: Option<(u64, std::collections::BTreeMap<PathBuf, FileStamp>)>,
+    last_sweep: Option<Instant>,
+    full_sweep_every: Duration,
+}
+
+impl Default for SweepGate {
+    fn default() -> Self {
+        Self {
+            quiet: None,
+            last_sweep: None,
+            full_sweep_every: FULL_SWEEP_EVERY,
+        }
+    }
 }
 
 impl SweepGate {
@@ -220,19 +257,39 @@ impl SweepGate {
         store: &Arc<dyn VectorStore>,
         only: Option<&[&str]>,
     ) -> Option<SyncReport> {
-        let generation = store.write_generation();
-        if let (Some(now), Some((then, files))) = (generation, &self.quiet) {
-            if now == *then && stamps(files.keys().cloned(), only) == *files {
-                tracing::trace!(operation = "rules_sync", "nothing changed; sweep left out");
-                return None;
+        // Read before the sweep's first read: a write that ends during the
+        // sweep, or is still running when it reads, moves the count after
+        // this, so the next tick sweeps again.
+        let finished = store.writes_finished();
+        let due = self
+            .last_sweep
+            .map_or(true, |at| at.elapsed() >= self.full_sweep_every);
+        if !due {
+            if let (Some(now), Some((then, files))) = (finished, &self.quiet) {
+                if now == *then && files_unchanged(files, only) {
+                    tracing::trace!(operation = "rules_sync", "nothing changed; sweep left out");
+                    return None;
+                }
             }
         }
-        // The generation is read before the sweep's first read, so a write
-        // that lands during the sweep makes the next tick sweep again.
-        let (report, folders) = sweep_folders(store, only).await;
-        self.quiet = match generation {
-            Some(generation) if report.failed == 0 && report.busy == 0 => {
-                Some((generation, stamps(folders.into_iter(), only)))
+        // Recorded folders the sweep does not check are stamped before it, so
+        // a change during the sweep costs at most one more sweep.
+        let mut files: std::collections::BTreeMap<PathBuf, FileStamp> = recorded_all(only)
+            .into_iter()
+            .map(|folder| {
+                let stamp = stamp_of(&folder);
+                (folder, stamp)
+            })
+            .collect();
+        let (report, checked) = sweep_folders(store, only).await;
+        self.last_sweep = Some(Instant::now());
+        self.quiet = match finished {
+            Some(finished) if report.failed == 0 && report.busy == 0 => {
+                // Each checked file as it was under its locks, when it was
+                // compared or written: a stale write that lands after that
+                // differs from it.
+                files.extend(checked);
+                Some((finished, files))
             }
             _ => None,
         };
@@ -240,14 +297,9 @@ impl SweepGate {
     }
 }
 
-/// The stamp of each session file in `folders` and in every recorded folder
-/// (of `only`'s namespaces, when given): a folder recorded since the last
-/// sweep is a new key, so it reads as a change.
-fn stamps(
-    folders: impl Iterator<Item = PathBuf>,
-    only: Option<&[&str]>,
-) -> std::collections::BTreeMap<PathBuf, FileStamp> {
-    let recorded: Vec<PathBuf> = match only {
+/// Every recorded folder (of `only`'s namespaces, when given).
+fn recorded_all(only: Option<&[&str]>) -> Vec<PathBuf> {
+    match only {
         Some(only) => only.iter().flat_map(|ns| recorded_folders(ns)).collect(),
         None => RECORDED_FOLDERS
             .lock()
@@ -255,16 +307,19 @@ fn stamps(
             .values()
             .flat_map(|(_, folders)| folders.iter().cloned())
             .collect(),
-    };
-    folders
-        .chain(recorded)
-        .map(|folder| {
-            let stamp = std::fs::metadata(active_session_path(&folder))
-                .ok()
-                .and_then(|m| Some((m.modified().ok()?, m.len())));
-            (folder, stamp)
-        })
-        .collect()
+    }
+}
+
+/// Whether every file in `files` still has its stamp and no folder has been
+/// recorded since.
+fn files_unchanged(
+    files: &std::collections::BTreeMap<PathBuf, FileStamp>,
+    only: Option<&[&str]>,
+) -> bool {
+    recorded_all(only).iter().all(|f| files.contains_key(f))
+        && files
+            .iter()
+            .all(|(folder, stamp)| stamp_of(folder) == *stamp)
 }
 
 /// The sweep, limited to `only` when given. Tests share one process-wide
@@ -273,11 +328,11 @@ async fn sweep(store: &Arc<dyn VectorStore>, only: Option<&[&str]>) -> SyncRepor
     sweep_folders(store, only).await.0
 }
 
-/// The sweep, and every folder it checked.
+/// The sweep, and every folder it checked with its file's stamp.
 async fn sweep_folders(
     store: &Arc<dyn VectorStore>,
     only: Option<&[&str]>,
-) -> (SyncReport, Vec<PathBuf>) {
+) -> (SyncReport, Vec<(PathBuf, FileStamp)>) {
     let started = Instant::now();
     let mut namespaces: Vec<String> = match store.list_namespaces().await {
         Ok(found) => found,
@@ -299,15 +354,17 @@ async fn sweep_folders(
         namespaces.retain(|n| only.iter().any(|o| o.eq_ignore_ascii_case(n)));
     }
     let mut report = SyncReport::default();
-    let mut checked: Vec<PathBuf> = Vec::new();
+    let mut checked: Vec<(PathBuf, FileStamp)> = Vec::new();
     let mut global = None;
     for namespace in &namespaces {
         let folders = namespace_folders(store, namespace).await;
         if folders.is_empty() {
             continue;
         }
-        report.add(&sync_namespace(store, namespace, &folders, &mut global).await);
-        checked.extend(folders);
+        let (namespace_report, stamps) =
+            sync_namespace(store, namespace, &folders, &mut global).await;
+        report.add(&namespace_report);
+        checked.extend(stamps);
     }
     let folders_seen = checked.len();
     report.elapsed = started.elapsed();
@@ -649,8 +706,9 @@ async fn sync_namespace(
     namespace: &str,
     folders: &[PathBuf],
     global: &mut GlobalRows,
-) -> SyncReport {
+) -> (SyncReport, Vec<(PathBuf, FileStamp)>) {
     let mut report = SyncReport::default();
+    let mut stamps = Vec::with_capacity(folders.len());
     let rules = match public_golden_rules(store, namespace, global).await {
         Ok(rules) => rules,
         Err(err) => {
@@ -661,12 +719,15 @@ async fn sync_namespace(
                 "could not read Golden Rules; leaving this namespace's session files as they are"
             );
             report.failed += folders.len();
-            return report;
+            return (report, stamps);
         }
     };
     let rules = Arc::new(rules);
     for folder in folders {
-        let outcome = sync_folder(namespace, folder, &rules).await;
+        let (outcome, stamp) = sync_folder(namespace, folder, &rules).await;
+        stamps.push((folder.clone(), stamp));
+        #[cfg(test)]
+        after_folder_for_test(namespace, folder);
         match outcome {
             FolderOutcome::Written => report.written += 1,
             FolderOutcome::Unchanged => report.unchanged += 1,
@@ -703,7 +764,27 @@ async fn sync_namespace(
             }
         }
     }
-    report
+    (report, stamps)
+}
+
+#[cfg(test)]
+type AfterFolder = Arc<dyn Fn(&Path) + Send + Sync>;
+
+/// Tests run code between two folders of one sweep, keyed by namespace.
+#[cfg(test)]
+static AFTER_FOLDER: Mutex<Vec<(String, AfterFolder)>> = Mutex::new(Vec::new());
+
+#[cfg(test)]
+fn after_folder_for_test(namespace: &str, folder: &Path) {
+    let hook = AFTER_FOLDER
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .iter()
+        .find(|(ns, _)| ns.eq_ignore_ascii_case(namespace))
+        .map(|(_, hook)| Arc::clone(hook));
+    if let Some(hook) = hook {
+        hook(folder);
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -722,10 +803,13 @@ async fn sync_folder(
     namespace: &str,
     folder: &Path,
     rules: &Arc<Vec<SearchResult>>,
-) -> FolderOutcome {
+) -> (FolderOutcome, FileStamp) {
     let Ok(session_guard) = tokio::time::timeout(LOCK_ATTEMPT, SESSION_FILE_LOCK.lock()).await
     else {
-        return FolderOutcome::Busy("the session-file lock is busy".to_string());
+        return (
+            FolderOutcome::Busy("the session-file lock is busy".to_string()),
+            None,
+        );
     };
     let namespace = namespace.to_string();
     let folder = folder.to_path_buf();
@@ -734,21 +818,34 @@ async fn sync_folder(
     // (at shutdown) cannot release the lock while the rewrite still runs.
     match tokio::task::spawn_blocking(move || {
         let _session_guard = session_guard;
-        rewrite_rules(&namespace, &folder, &rules)
+        let mut stamp = None;
+        let outcome = rewrite_rules(&namespace, &folder, &rules, &mut stamp);
+        (outcome, stamp)
     })
     .await
     {
-        Ok(outcome) => outcome,
-        Err(err) => FolderOutcome::Failed(format!("the blocking session-file task failed: {err}")),
+        Ok(done) => done,
+        Err(err) => (
+            FolderOutcome::Failed(format!("the blocking session-file task failed: {err}")),
+            None,
+        ),
     }
 }
 
 /// Replace only `golden_rules` in the session file at `folder` when the
 /// current rules, packed against the file's own handoff note, differ from it.
+/// `stamp` ends as the file was when it was last read or written under the
+/// file lock (or before the lock, for a file skipped before it).
 /// Caller holds [`SESSION_FILE_LOCK`].
-fn rewrite_rules(namespace: &str, folder: &Path, rules: &[SearchResult]) -> FolderOutcome {
+fn rewrite_rules(
+    namespace: &str,
+    folder: &Path,
+    rules: &[SearchResult],
+    stamp: &mut FileStamp,
+) -> FolderOutcome {
     let ns_dir = folder.join(".NeuroStrata");
     let path = active_session_path(folder);
+    *stamp = stamp_of(folder);
     match std::fs::symlink_metadata(&path) {
         Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
             return FolderOutcome::Skipped("not a regular session file".to_string());
@@ -783,6 +880,8 @@ fn rewrite_rules(namespace: &str, folder: &Path, rules: &[SearchResult]) -> Fold
             return FolderOutcome::Failed(format!("could not lock the session file: {err}"))
         }
     };
+    // Under the file lock, so it is the file the read below sees.
+    *stamp = stamp_of(folder);
     let text = match read_bounded(&path) {
         Ok(Some(text)) => text,
         Ok(None) => {
@@ -840,7 +939,10 @@ fn rewrite_rules(namespace: &str, folder: &Path, rules: &[SearchResult]) -> Fold
         );
     }
     match harness_plugins::write_atomically(&path, &serialized) {
-        Ok(()) => FolderOutcome::Written,
+        Ok(()) => {
+            *stamp = stamp_of(folder);
+            FolderOutcome::Written
+        }
         Err(err) => FolderOutcome::Failed(format!("could not write the session file: {err}")),
     }
 }
@@ -1465,7 +1567,7 @@ pub(crate) mod tests {
         let p = project(&[pinned_rule(&new_id(), "idle-rule")]).await;
         let probe = Arc::new(ProbeStore::new(p.store.clone()));
         let store: Arc<dyn VectorStore> = probe.clone();
-        assert!(store.write_generation().is_some());
+        assert!(store.writes_finished().is_some());
         let mut gate = SweepGate::default();
         settle(&mut gate, &store, &p.ns).await;
 
@@ -1510,9 +1612,9 @@ pub(crate) mod tests {
 
         // A snapshot that read the rules before the correction writes them
         // now: the store sees no write at all.
-        let generation = p.store.write_generation();
+        let finished = p.store.writes_finished();
         std::fs::write(active_session_path(p.repo.path()), &old_bytes).unwrap();
-        assert_eq!(p.store.write_generation(), generation);
+        assert_eq!(p.store.writes_finished(), finished);
 
         let report = gate.tick(&p.store, Some(&[&p.ns])).await.expect("a sweep");
         assert_eq!(report.written, 1, "{report:?}");
@@ -1558,6 +1660,131 @@ pub(crate) mod tests {
             session(p.repo.path())
         );
         assert!(gate.tick(&store, Some(&[&p.ns])).await.is_none());
+    }
+
+    /// A correction still running when a tick reads the store is swept once
+    /// it has ended, although no later write or file change follows it.
+    #[tokio::test(flavor = "multi_thread")]
+    #[allow(clippy::await_holding_lock)]
+    async fn write_running_across_a_tick_is_swept_after_it_ends() {
+        let _env = crate::daemon::project_root_env_test_lock();
+        let rule = new_id();
+        let p = project(&[pinned_rule(&rule, "inflight-old")]).await;
+        let probe = Arc::new(ProbeStore::new(p.store.clone()));
+        let store: Arc<dyn VectorStore> = probe.clone();
+        let mut gate = SweepGate::default();
+        settle(&mut gate, &store, &p.ns).await;
+
+        let held = Arc::clone(&probe.upsert_gate).lock_owned().await;
+        let writer = {
+            let (store, ns, rule) = (store.clone(), p.ns.clone(), rule.clone());
+            tokio::spawn(async move { correct_rule(&store, &ns, &rule, "inflight-new").await })
+        };
+        assert!(
+            wait_for(Duration::from_secs(5), || probe
+                .upserts_entered
+                .load(Ordering::SeqCst)
+                > 0)
+            .await
+        );
+        // The tick runs while the write is under way: it must not settle on
+        // the old rules for good.
+        let during = gate.tick(&store, Some(&[&p.ns])).await;
+        assert!(
+            during.as_ref().map_or(true, |r| r.written == 0),
+            "{during:?}"
+        );
+        drop(held);
+        writer.await.unwrap();
+
+        let report = gate
+            .tick(&store, Some(&[&p.ns]))
+            .await
+            .expect("a sweep after the write");
+        assert_eq!(report.written, 2, "{report:?}");
+        for folder in p.folders() {
+            assert!(has_rule(folder, "inflight-new"), "{}", session(folder));
+        }
+    }
+
+    /// A stale write that lands in a folder after the sweep checked it, while
+    /// the sweep goes on to the next folder, is seen by the next tick.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn stale_write_mid_sweep_makes_next_tick_sweep() {
+        let _env = crate::daemon::project_root_env_test_lock();
+        let rule = new_id();
+        let p = project(&[pinned_rule(&rule, "midsweep-old")]).await;
+        let old_bytes = session_bytes(p.repo.path());
+        let mut gate = SweepGate::default();
+        settle(&mut gate, &p.store, &p.ns).await;
+        correct_rule(&p.store, &p.ns, &rule, "midsweep-new-and-longer").await;
+
+        let repo = dunce::canonicalize(p.repo.path()).unwrap();
+        let fired = Arc::new(AtomicBool::new(false));
+        let hook: AfterFolder = {
+            let (repo, fired) = (repo.clone(), Arc::clone(&fired));
+            Arc::new(move |folder: &Path| {
+                if folder == repo && !fired.swap(true, Ordering::SeqCst) {
+                    std::fs::write(active_session_path(folder), &old_bytes).unwrap();
+                }
+            })
+        };
+        AFTER_FOLDER.lock().unwrap().push((p.ns.clone(), hook));
+        let report = gate.tick(&p.store, Some(&[&p.ns])).await.expect("a sweep");
+        AFTER_FOLDER.lock().unwrap().retain(|(ns, _)| ns != &p.ns);
+        assert!(fired.load(Ordering::SeqCst));
+        assert_eq!(report.written, 2, "{report:?}");
+        assert!(
+            has_rule(p.repo.path(), "midsweep-old"),
+            "the stale write landed"
+        );
+
+        let report = gate
+            .tick(&p.store, Some(&[&p.ns]))
+            .await
+            .expect("the next tick sweeps");
+        assert_eq!(report.written, 1, "{report:?}");
+        assert!(has_rule(p.repo.path(), "midsweep-new-and-longer"));
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn full_sweep_runs_at_least_every_period() {
+        let _env = crate::daemon::project_root_env_test_lock();
+        let p = project(&[pinned_rule(&new_id(), "period-rule")]).await;
+        let mut gate = SweepGate {
+            full_sweep_every: Duration::from_millis(400),
+            ..SweepGate::default()
+        };
+        settle(&mut gate, &p.store, &p.ns).await;
+        assert!(gate.tick(&p.store, Some(&[&p.ns])).await.is_none());
+        tokio::time::sleep(Duration::from_millis(450)).await;
+        assert!(
+            gate.tick(&p.store, Some(&[&p.ns])).await.is_some(),
+            "a full sweep is due although nothing changed"
+        );
+        assert!(gate.tick(&p.store, Some(&[&p.ns])).await.is_none());
+        assert_eq!(FULL_SWEEP_EVERY, Duration::from_secs(60));
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn dropping_the_task_guard_stops_the_timer() {
+        let _env = crate::daemon::project_root_env_test_lock();
+        let rule = new_id();
+        let p = project(&[pinned_rule(&rule, "guard-old")]).await;
+        let _scope = scope_rules_sync_for_test(&p.store, &[&p.ns]);
+        let task = RulesSyncTask::start(p.store.clone(), Duration::from_millis(50));
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        drop(task);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        correct_rule(&p.store, &p.ns, &rule, "guard-new").await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        for folder in p.folders() {
+            assert!(!has_rule(folder, "guard-new"), "{}", session(folder));
+        }
     }
 
     #[tokio::test]
@@ -2017,6 +2244,10 @@ pub(crate) mod tests {
         rows: AtomicUsize,
         /// Per read kind: calls, rows and time spent.
         spent: Mutex<std::collections::BTreeMap<String, (usize, usize, Duration)>>,
+        /// Held by a test to keep a write from going on; counts writes that
+        /// reached it.
+        upsert_gate: Arc<tokio::sync::Mutex<()>>,
+        upserts_entered: AtomicUsize,
     }
 
     impl ProbeStore {
@@ -2028,6 +2259,8 @@ pub(crate) mod tests {
                 reads: AtomicUsize::new(0),
                 rows: AtomicUsize::new(0),
                 spent: Mutex::new(std::collections::BTreeMap::new()),
+                upsert_gate: Arc::new(tokio::sync::Mutex::new(())),
+                upserts_entered: AtomicUsize::new(0),
             }
         }
 
@@ -2091,6 +2324,8 @@ pub(crate) mod tests {
             vector: Vec<f32>,
             payload: MemoryPayload,
         ) -> anyhow::Result<crate::traits::UpsertReport> {
+            self.upserts_entered.fetch_add(1, Ordering::SeqCst);
+            let _go = self.upsert_gate.lock().await;
             self.inner.upsert(namespace, id, vector, payload).await
         }
 
@@ -2228,8 +2463,8 @@ pub(crate) mod tests {
             self.inner.checkpoint().await
         }
 
-        fn write_generation(&self) -> Option<u64> {
-            self.inner.write_generation()
+        fn writes_finished(&self) -> Option<u64> {
+            self.inner.writes_finished()
         }
     }
 }

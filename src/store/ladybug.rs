@@ -2091,6 +2091,11 @@ pub struct LadybugStore {
     /// insert+delete leaves COUNT(*) unchanged, but it cannot hide a moved
     /// write generation (#579).
     write_generation: Arc<std::sync::atomic::AtomicU64>,
+    /// Moves when an admitted write turn ends (committed or rolled back),
+    /// shared like `write_generation`. `write_generation` moves when the turn
+    /// starts, before the write is visible; a reader that must not miss a
+    /// write it could not yet see watches this one instead.
+    writes_finished: Arc<std::sync::atomic::AtomicU64>,
     /// Who holds `write_lock` now, shared like the lock.
     turn_holder: HolderSlot,
     /// Set once the tables exist. init() is called on the way into add, move
@@ -2325,6 +2330,8 @@ struct DbAliasState {
     /// one: a writer in another process is serialized by the engine's own
     /// file lock, which this counter cannot observe.
     write_generation: Arc<std::sync::atomic::AtomicU64>,
+    /// Bumped as each admitted write turn ends; see `LadybugStore`.
+    writes_finished: Arc<std::sync::atomic::AtomicU64>,
     /// Who holds `write_lock` right now. Shared exactly like the lock, so
     /// every alias of one file reports the same holder.
     turn_holder: HolderSlot,
@@ -2348,6 +2355,7 @@ fn db_alias_state(path: &std::path::Path) -> Arc<DbAliasState> {
             Arc::new(DbAliasState {
                 write_lock: Arc::new(tokio::sync::Mutex::new(())),
                 write_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+                writes_finished: Arc::new(std::sync::atomic::AtomicU64::new(0)),
                 turn_holder: HolderSlot::default(),
                 legacy_alias_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             })
@@ -2587,6 +2595,7 @@ impl LadybugStore {
             checkpoints,
             write_lock: Arc::clone(&alias_state.write_lock),
             write_generation: Arc::clone(&alias_state.write_generation),
+            writes_finished: Arc::clone(&alias_state.writes_finished),
             turn_holder: Arc::clone(&alias_state.turn_holder),
             schema_ready: std::sync::atomic::AtomicBool::new(false),
             ontology: Arc::new(arc_swap::ArcSwap::from_pointee(
@@ -4112,7 +4121,8 @@ impl LadybugStore {
         let mut turn = StoreTurn::new(
             HolderMark::claim(&self.turn_holder, what, site, caller.clone()),
             guard,
-        );
+        )
+        .counting_end_in(Arc::clone(&self.writes_finished));
         // #579: exactly one bump per admitted write turn, after acquisition.
         // A queued write that times out performs no mutation, so it must not
         // move the generation witness the row-identity audit samples; bumping
@@ -14532,9 +14542,9 @@ impl VectorStore for LadybugStore {
         self.dirty.is_set()
     }
 
-    fn write_generation(&self) -> Option<u64> {
+    fn writes_finished(&self) -> Option<u64> {
         Some(
-            self.write_generation
+            self.writes_finished
                 .load(std::sync::atomic::Ordering::SeqCst),
         )
     }
@@ -23644,3 +23654,42 @@ mod store_identity;
 
 #[cfg(test)]
 mod ontology_projection_tx_tests;
+
+#[cfg(test)]
+mod writes_finished_tests {
+    use super::*;
+    use std::sync::atomic::Ordering::SeqCst;
+
+    /// `write_generation` moves when a write takes its turn, before the
+    /// statement runs; `writes_finished` moves only once the turn has ended.
+    #[tokio::test]
+    async fn writes_finished_moves_when_the_write_ends_not_when_it_starts() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LadybugStore::for_testing(dir.path().join("db"), 4).expect("open store");
+        let generation_before = store.write_generation.load(SeqCst);
+        let finished_before = store.writes_finished.load(SeqCst);
+        let generation = Arc::clone(&store.write_generation);
+        let finished = Arc::clone(&store.writes_finished);
+        let seen = Arc::new(std::sync::Mutex::new(None));
+        let seen_inside = Arc::clone(&seen);
+        store
+            .write_with_deadline("counting a write turn", move |_conn| {
+                *seen_inside.lock().unwrap() =
+                    Some((generation.load(SeqCst), finished.load(SeqCst)));
+                Ok(())
+            })
+            .await
+            .expect("the write runs");
+        let (generation_inside, finished_inside) = seen.lock().unwrap().expect("ran");
+        assert_eq!(generation_inside, generation_before + 1);
+        assert_eq!(
+            finished_inside, finished_before,
+            "not yet moved inside the write"
+        );
+        assert_eq!(
+            VectorStore::writes_finished(&store),
+            Some(finished_before + 1),
+            "moved once the turn ended"
+        );
+    }
+}

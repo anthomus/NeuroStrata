@@ -986,6 +986,16 @@ const SPAWNS_WITHOUT_STORE: &[(&str, &str, &str)] = &[
             "writing the session file",
         ),
         (
+            "src/task/rules_sync.rs",
+            "match tokio::task::spawn_blocking(move || {",
+            "checking candidate session folders: files and git, no store",
+        ),
+        (
+            "src/task/rules_sync.rs",
+            "match tokio::task::spawn_blocking(move || {",
+            "rewriting a session file's rules: files only, no store",
+        ),
+        (
             "src/store/ladybug.rs",
             "match tokio::task::spawn_blocking(move || {",
             "acquiring the cross-process cap lock",
