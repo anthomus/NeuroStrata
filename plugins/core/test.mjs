@@ -14862,11 +14862,14 @@ describe('working-set GC hook, recall, and fail-soft integration', () => {
         namespace: 'NeuroStrata',
         intentDetection: { enabled: false, injectReminder: false }
       }
-      const goldenRoots = async () =>
-        [
-          ...(await loadWorkingSet(scope)).roots,
-          ...(await loadWorkingSet(scope)).young_gen
+      const goldenRoots = async () => {
+        const state = await loadWorkingSet(scope)
+        return [
+          ...state.roots,
+          ...state.young_gen,
+          ...state.evicted_stubs
         ].filter((node) => node.kind === 'golden_rule')
+      }
       await sessionContextHandler(
         { sessionID: scope.sessionId, context: ['host'] },
         config

@@ -1005,6 +1005,11 @@ test('a rules file that gained or lost a rule reaches the next turn frame', asyn
     const removed = await turn()
     assert.match(removed, /verify before claiming/)
     assert.ok(!removed.includes('claim before editing'))
+
+    rewrite(['verify before claiming, corrected'])
+    const corrected = await turn()
+    assert.match(corrected, /verify before claiming, corrected/)
+    assert.ok(!/verify before claiming(?!, corrected)/.test(corrected))
     mod.resetState()
   } finally {
     removeTree(root, { recursive: true, force: true })

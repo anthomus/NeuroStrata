@@ -692,17 +692,13 @@ test('a rules file that gained or lost a rule reaches the next tool call', () =>
   try {
     writeGithubWorkingSetParent(root)
     const ctx = (reply) => reply.additionalContext ?? ''
-    const rewrite = (rules) =>
-      writeFileSync(
-        join(root, '.NeuroStrata', 'active_session.json'),
-        JSON.stringify({
-          namespace: 'gc-github',
-          session_id: 'ses-github-gc',
-          task_id: 'task-github-gc',
-          status: 'in_progress',
-          golden_rules: rules
-        })
-      )
+    // Edited in place: working_set and its sent marks stay, as in a real run.
+    const file = join(root, '.NeuroStrata', 'active_session.json')
+    const rewrite = (rules) => {
+      const session = JSON.parse(readFileSync(file, 'utf8'))
+      session.golden_rules = rules
+      writeFileSync(file, JSON.stringify(session))
+    }
     const touch = (id, file) =>
       ctx(
         runGithubReply(
@@ -731,6 +727,11 @@ test('a rules file that gained or lost a rule reaches the next tool call', () =>
     const removed = touch('t2', 'src/b.ts')
     assert.match(removed, /verify before claiming/)
     assert.ok(!removed.includes('claim before editing'))
+
+    rewrite(['verify before claiming, corrected'])
+    const corrected = touch('t3', 'src/c.ts')
+    assert.match(corrected, /verify before claiming, corrected/)
+    assert.ok(!/verify before claiming(?!, corrected)/.test(corrected))
   } finally {
     resetModuleState()
     rmSync(root, { recursive: true, force: true })
