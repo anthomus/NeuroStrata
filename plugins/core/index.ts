@@ -10654,6 +10654,18 @@ export async function resolveSubagentPromptInjection(
       )) {
         const rank = ownRank(rec)
         const id = asString(rec.id)
+        // A session's row whose agent_id is no name has a holder record
+        // nobody can read: like a damaged one, it is never used and the
+        // brief says the task could not be determined.
+        if (
+          id &&
+          rec.agent_id != null &&
+          !asString(rec.agent_id)?.trim() &&
+          taskRank(rec, null, session, projectRoot) >= OWN_TASK_RANK
+        ) {
+          undetermined = true
+          continue
+        }
         if (!rank || !id) continue
         if (unreadable(rec)) undetermined = true
         else ranked.push({ id, rank })

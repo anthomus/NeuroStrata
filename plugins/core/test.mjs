@@ -3655,7 +3655,7 @@ describe("a subagent launch gets only the launching session's own task", () => {
     assert.ok(prompt.includes('### Block of task-mine'), prompt)
   })
 
-  it("a row whose agent_id is not a name is nobody's task here", async () => {
+  it('a row whose agent_id is not a name is never used, and the brief says the task could not be determined', async () => {
     for (const agent_id of [42, { id: 'a-1' }, ' ']) {
       const { prompt } = await launch(
         listing([{ ...row('task-x', 'mine'), agent_id }])
@@ -3664,6 +3664,7 @@ describe("a subagent launch gets only the launching session's own task", () => {
         !prompt.includes('### Block of task-x'),
         JSON.stringify(agent_id)
       )
+      assert.match(prompt, /could not be determined/, JSON.stringify(agent_id))
     }
   })
 
