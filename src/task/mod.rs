@@ -3410,7 +3410,7 @@ pub(crate) async fn task_payload_without_retired_entries(
         .collect();
     ids.sort();
     ids.dedup();
-    if ids.is_empty() && !parts.iter().any(|p| p.unreadable) {
+    if ids.is_empty() {
         return payload.clone();
     }
     // Golden rules come from `global` as well as the task's namespace.
@@ -3481,9 +3481,6 @@ pub(crate) async fn task_payload_without_retired_entries(
     let kept: Vec<&TaskBlockPart> = parts
         .iter()
         .filter(|p| {
-            if p.unreadable {
-                return false;
-            }
             let gone = if p.is_golden {
                 &retired_golden
             } else {
@@ -3538,9 +3535,6 @@ struct TaskBlockPart<'a> {
     is_golden: bool,
     /// The memory ids an entry names; empty for headers and other text.
     ids: Vec<&'a str>,
-    /// An entry or bridge whose ids cannot be read from its line: always
-    /// dropped.
-    unreadable: bool,
     lines: Vec<&'a str>,
 }
 
@@ -3570,7 +3564,6 @@ fn task_block_parts(block: &str) -> Vec<TaskBlockPart<'_>> {
                 is_entry: false,
                 is_golden: false,
                 ids: Vec::new(),
-                unreadable: false,
                 lines: vec![line],
             });
             continue;
@@ -3578,12 +3571,14 @@ fn task_block_parts(block: &str) -> Vec<TaskBlockPart<'_>> {
         if section != TaskBlockSection::Other {
             if let Some(entry) = line.strip_prefix("  - ") {
                 let ids = if section == TaskBlockSection::Entries {
-                    task_block_entry_ids(line)
+                    task_block_entry_id(line).into_iter().collect()
                 } else {
-                    task_block_bridge_ids(entry)
+                    entry
+                        .split(" -> ")
+                        .map(str::trim)
+                        .filter(|id| !id.is_empty())
+                        .collect()
                 };
-                let unreadable = ids.is_none();
-                let ids = ids.unwrap_or_default();
                 parts.push(TaskBlockPart {
                     section,
                     is_header: false,
@@ -3591,7 +3586,6 @@ fn task_block_parts(block: &str) -> Vec<TaskBlockPart<'_>> {
                     is_golden: section == TaskBlockSection::Entries
                         && entry.starts_with("[GOLDEN "),
                     ids,
-                    unreadable,
                     lines: vec![line],
                 });
                 continue;
@@ -3607,96 +3601,21 @@ fn task_block_parts(block: &str) -> Vec<TaskBlockPart<'_>> {
             is_entry: false,
             is_golden: false,
             ids: Vec::new(),
-            unreadable: false,
             lines: vec![line],
         });
     }
     parts
 }
 
-/// An id as a task block line writes it, so [`task_block_parts`] can read
-/// it back exactly. A qualified id may hold a backtick, `->` or an edge
-/// space, and the block does not escape text, so such an id goes inside a
-/// backtick fence one longer than its longest backtick run, padded with a
-/// space each side when the fence is longer than one (as a Markdown code
-/// span). Ordinary ids look as before: `` `id` `` in an entry, bare in a
-/// bridge (`seed -> via -> target`).
-fn task_block_id(id: &str, bridge: bool) -> String {
-    let longest = id.split(|c| c != '`').map(str::len).max().unwrap_or(0);
-    let unclear_in_bridge = id.contains("->") || id.starts_with(' ') || id.ends_with(' ');
-    match longest {
-        0 if bridge && !unclear_in_bridge => id.to_string(),
-        0 => format!("`{id}`"),
-        n => {
-            let fence = "`".repeat(n + 1);
-            format!("{fence} {id} {fence}")
-        }
-    }
-}
-
-/// Read one id written by [`task_block_id`] from the start of `s`, which
-/// starts with its opening fence: the id and the text after the closing
-/// fence. The id holds no backtick run as long as the fence, so the next
-/// one closes it.
-fn read_fenced_task_block_id(s: &str) -> Option<(&str, &str)> {
-    let n = s.bytes().take_while(|&b| b == b'`').count();
-    let fence = &s[..n];
-    let close = n + s[n..].find(fence)?;
-    let inner = &s[n..close];
-    let id = if n == 1 {
-        inner
-    } else {
-        inner.strip_prefix(' ')?.strip_suffix(' ')?
-    };
-    Some((id, &s[close + n..]))
-}
-
-/// The memory id one entry line of a task block names, as
+/// The memory id of one entry line of a task block, as
 /// [`build_task_graph_context`] renders golden rules (`  - [GOLDEN rule] `id`: ...`)
-/// and retrieved memories (`  - [fact] `id` (location): ...`), the id written
-/// by [`task_block_id`]; empty for a line with no id. `None` when the id
-/// cannot be read exactly, as in a block saved before ids were fenced whose
-/// id holds a backtick: the refresh drops such a line.
-fn task_block_entry_ids(line: &str) -> Option<Vec<&str>> {
-    let Some(rest) = line.strip_prefix("  - [") else {
-        return Some(Vec::new());
-    };
-    let Some(pos) = rest.find("] `") else {
-        return Some(Vec::new());
-    };
-    let (id, after) = read_fenced_task_block_id(&rest[pos + 2..])?;
-    (!id.is_empty() && (after.starts_with(": ") || after.starts_with(" ("))).then(|| vec![id])
-}
-
-/// The three memory ids one bridge line names (`seed -> via -> target`, each
-/// written by [`task_block_id`]). `None` when the line does not read as
-/// exactly three ids, as in a block saved before ids were fenced whose id
-/// holds ` -> `: the refresh drops such a line (it quotes only ids).
-fn task_block_bridge_ids(entry: &str) -> Option<Vec<&str>> {
-    let mut ids = Vec::new();
-    let mut rest = entry;
-    loop {
-        let (id, after) = if rest.starts_with('`') {
-            read_fenced_task_block_id(rest)?
-        } else {
-            match rest.find(" -> ") {
-                Some(i) => (&rest[..i], &rest[i..]),
-                None => (rest, ""),
-            }
-        };
-        if id.is_empty() {
-            return None;
-        }
-        ids.push(id);
-        if after.is_empty() {
-            break;
-        }
-        if ids.len() == 3 {
-            return None;
-        }
-        rest = after.strip_prefix(" -> ")?;
-    }
-    (ids.len() == 3).then_some(ids)
+/// and retrieved memories (`  - [fact] `id` (location): ...`); `None` for any
+/// other line.
+fn task_block_entry_id(line: &str) -> Option<&str> {
+    let rest = line.strip_prefix("  - [")?;
+    let (_, rest) = rest.split_once("] `")?;
+    let (id, _) = rest.split_once('`')?;
+    (!id.is_empty()).then_some(id)
 }
 
 #[cfg(test)]
@@ -4507,9 +4426,9 @@ fn golden_prompt_lines(golden_rules: &[SearchResult]) -> Vec<String> {
             let presented =
                 crate::rdf::provenance::decorate_content(&r.payload.content, &r.payload.metadata);
             format!(
-                "  - [GOLDEN {}] {}: {}",
+                "  - [GOLDEN {}] `{}`: {}",
                 r.payload.memory_type,
-                task_block_id(&r.id, false),
+                r.id,
                 presented.replace('\n', " ")
             )
         })
@@ -7046,9 +6965,9 @@ async fn build_task_graph_context_with_rules(
         kept_hits.push((
             is_structural_memory(&r.payload.memory_type),
             format!(
-                "  - [{}] {} ({}): {}",
+                "  - [{}] `{}` ({}): {}",
                 r.payload.memory_type,
-                task_block_id(&r.id, false),
+                r.id,
                 if r.payload.location.is_empty() {
                     "memory"
                 } else {
@@ -7908,12 +7827,7 @@ async fn synthesize_conceptual_bridges(
                     }
                 }
                 seen_targets.insert(target_id.to_string());
-                let why_connected = format!(
-                    "{} -> {} -> {}",
-                    task_block_id(&seed_id, true),
-                    task_block_id(via_id, true),
-                    task_block_id(target_id, true)
-                );
+                let why_connected = format!("{} -> {} -> {}", seed_id, via_id, target_id);
                 bridges.push(json!({
                     "id": target_node.id,
                     "memory_type": target.memory_type,
@@ -17138,13 +17052,11 @@ mod tests {
         }
     }
 
-    /// A qualified id may hold a backtick, ` -> ` or an edge space. The block
-    /// writes such an id fenced, so the refresh finds its row exactly: a
-    /// restricted row's line is dropped and a public one stays, whatever
-    /// the rule text or memory type holds. A line saved before ids were
-    /// fenced whose id cannot be read exactly is dropped.
+    /// A line does not say which namespace its row came from, so a public
+    /// row with the same id in `global` does not keep a restricted project
+    /// row's line; a public row's line stays.
     #[tokio::test]
-    async fn task_block_drops_restricted_rows_whose_id_holds_a_delimiter() {
+    async fn task_block_drops_a_line_whose_id_has_a_restricted_twin() {
         use crate::guard::testkit::MockStore;
 
         let store: Arc<dyn VectorStore> = Arc::new(MockStore::new());
@@ -17157,67 +17069,22 @@ mod tests {
             location_lines: String::new(),
             metadata,
         };
-        let secret = || json!({ "visible_to": ["alice"] });
-        for (id, memory_type, metadata) in [
-            ("probe::a`b", "rule", secret()),
-            ("probe::c`d", "rule", json!({})),
-            ("probe::e``", "rule", secret()),
-            ("probe::flags", "rule", json!({})),
-            ("probe::n1", "GOLDEN note", secret()),
-            ("probe::x -> y", "fact", secret()),
-            ("probe::v ->", "fact", secret()),
-            ("probe::s ", "fact", secret()),
-            ("seed", "fact", json!({})),
-            ("target", "fact", json!({})),
-            ("twin", "fact", secret()),
+        for (namespace, id, metadata) in [
+            ("probe", "twin", json!({ "visible_to": ["alice"] })),
+            ("global", "twin", json!({})),
+            ("probe", "open", json!({})),
         ] {
             store
-                .upsert("probe", id, vec![0.1; 4], row(memory_type, metadata))
+                .upsert(namespace, id, vec![0.1; 4], row("fact", metadata))
                 .await
                 .unwrap();
         }
-        // A public row with the same id in `global` does not keep the
-        // restricted project row's line.
-        store
-            .upsert("global", "twin", vec![0.1; 4], row("fact", json!({})))
-            .await
-            .unwrap();
-        let golden = |id: &str, text: &str| {
-            format!("  - [GOLDEN rule] {}: {text}", task_block_id(id, false))
-        };
-        let bridge = |ids: [&str; 3]| {
-            format!(
-                "  - {} -> {} -> {}",
-                task_block_id(ids[0], true),
-                task_block_id(ids[1], true),
-                task_block_id(ids[2], true)
-            )
-        };
-        let flags = format!("Flags: {}", "`--x`: on; ".repeat(20));
-        let kept = [
-            golden("probe::c`d", "Anyone may read this."),
-            golden("probe::flags", &flags),
-            bridge(["seed", "src/café.rs", "target"]),
-            bridge(["seed", "probe::c`d", "target"]),
-        ];
+        let kept = "  - [fact] `open` (memory): Anyone may read this.";
         let block = [
-            TASK_BLOCK_ENTRIES_HEADER.to_string(),
-            golden("probe::a`b", "Only alice may read this."),
-            kept[0].clone(),
-            golden("probe::e``", "Only alice may read this either."),
-            kept[1].clone(),
-            "  - [GOLDEN note] `probe::n1` (memory): A hit with an odd type.".to_string(),
-            "  - [fact] `twin` (memory): Only alice may read this one.".to_string(),
-            // Saved before ids were fenced: the id cannot be read exactly.
-            "  - [GOLDEN rule] `probe::c`d`: An unfenced line.".to_string(),
-            TASK_BLOCK_BRIDGES_HEADER.to_string(),
-            kept[2].clone(),
-            bridge(["seed", "probe::x -> y", "target"]),
-            bridge(["seed", "probe::v ->", "target"]),
-            bridge(["probe::s ", "seed", "target"]),
-            kept[3].clone(),
-            "  - seed -> probe::c -> d -> target".to_string(),
-            "- Mandatory Graph-First Lookup Rule: ...".to_string(),
+            TASK_BLOCK_ENTRIES_HEADER,
+            "  - [fact] `twin` (memory): Only alice may read this one.",
+            kept,
+            "- Mandatory Graph-First Lookup Rule: ...",
         ]
         .join("\n");
         let mut task = row("task", json!({ "task": { "status": "in_progress" } }));
@@ -17228,81 +17095,11 @@ mod tests {
             current.metadata["task"]["subagent_prompt_injection"],
             json!([
                 TASK_BLOCK_ENTRIES_HEADER,
-                &kept[0],
-                &kept[1],
-                TASK_BLOCK_BRIDGES_HEADER,
-                &kept[2],
-                &kept[3],
+                kept,
                 "- Mandatory Graph-First Lookup Rule: ...",
             ]
             .join("\n"))
         );
-    }
-
-    /// A block whose only entry is a bridge that cannot be read still loses
-    /// that bridge, though it names no id to look up.
-    #[tokio::test]
-    async fn task_block_drops_an_unreadable_bridge_with_nothing_else_to_read() {
-        use crate::guard::testkit::MockStore;
-
-        let store: Arc<dyn VectorStore> = Arc::new(MockStore::new());
-        let block = [
-            TASK_BLOCK_BRIDGES_HEADER,
-            "  - seed -> probe::c -> d -> target",
-            "- Mandatory Graph-First Lookup Rule: ...",
-        ]
-        .join("\n");
-        let mut task = MemoryPayload {
-            content: "task".to_string(),
-            user_id: "owner".to_string(),
-            memory_type: "task".to_string(),
-            agent_name: None,
-            location: String::new(),
-            location_lines: String::new(),
-            metadata: json!({ "task": { "status": "in_progress" } }),
-        };
-        task.metadata["task"]["subagent_prompt_injection"] = json!(block);
-
-        let current = task_payload_without_retired_entries(&store, "probe", &task).await;
-        assert_eq!(
-            current.metadata["task"]["subagent_prompt_injection"],
-            json!("- Mandatory Graph-First Lookup Rule: ...")
-        );
-    }
-
-    /// Every id reads back exactly from the line that writes it, and an
-    /// ordinary id looks as it did before ids were fenced.
-    #[test]
-    fn task_block_ids_read_back_exactly() {
-        assert_eq!(task_block_id("rule-1", false), "`rule-1`");
-        assert_eq!(task_block_id("rule-1", true), "rule-1");
-        for id in [
-            "rule-1",
-            "probe::a`b",
-            "probe::a`",
-            "probe::a``b`",
-            "probe::x -> y",
-            "probe::v ->",
-            "probe::s ",
-            "probe::s` ",
-            "src/café.rs",
-        ] {
-            let entry = format!("  - [GOLDEN rule] {}: `x`: y", task_block_id(id, false));
-            assert_eq!(task_block_entry_ids(&entry), Some(vec![id]), "{entry}");
-            let hit = format!("  - [fact] {} (memory): `x` (y)", task_block_id(id, false));
-            assert_eq!(task_block_entry_ids(&hit), Some(vec![id]), "{hit}");
-            let line = format!(
-                "{} -> {} -> {}",
-                task_block_id(id, true),
-                task_block_id("seed", true),
-                task_block_id(id, true)
-            );
-            assert_eq!(
-                task_block_bridge_ids(&line),
-                Some(vec![id, "seed", id]),
-                "{line}"
-            );
-        }
     }
 
     /// The session-start task block drops whole entries whose rule was retired
