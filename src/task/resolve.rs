@@ -187,8 +187,12 @@ pub(crate) async fn renew_seen_at(
     }
     let lock = super::claim_lock(task_id);
     let _guard = lock.lock().await;
-    let Ok((mut task, vector)) = super::load_locked_task(store, namespace, task_id).await else {
-        return false;
+    let (mut task, vector) = match super::load_locked_task(store, namespace, task_id).await {
+        Ok(found) => found,
+        Err(e) => {
+            tracing::warn!("renewing the claim on {task_id} failed: could not reread it: {e}");
+            return false;
+        }
     };
     // A replaced row is closed; its claim lives on in the replacement.
     if super::gate::is_retired(&task.payload.metadata, now) {

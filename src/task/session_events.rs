@@ -1406,36 +1406,49 @@ async fn note_session_tasks(
         .event_id
         .is_some_and(|event_id| session_saw_event(&rows, session, event_id));
     let mut rows = rows;
+    let mut target = target;
     // The handoff target first: a harness that exits can drop the request
     // after the first write, and a replay lands the remaining ends.
     rows.sort_by_key(|row| Some(row.id.as_str()) != target.as_deref());
-    for row in rows {
-        if held_claim(&row_task(&row), session).is_none() {
+    let mut queue: std::collections::VecDeque<String> = rows
+        .iter()
+        .filter(|row| held_claim(&row_task(row), session).is_some())
+        .map(|row| row.id.clone())
+        .collect();
+    let mut visited: std::collections::HashSet<String> = std::collections::HashSet::new();
+    while let Some(row_id) = queue.pop_front() {
+        if !visited.insert(row_id.clone()) {
             continue;
         }
-        let lock = claim_lock(&row.id);
+        let lock = claim_lock(&row_id);
         let _guard = lock.lock().await;
-        let (task, vector) = match super::load_locked_task(w.store, w.namespace, &row.id).await {
+        let (task, vector) = match super::load_locked_task(w.store, w.namespace, &row_id).await {
             Ok(found) => found,
             Err(e) => {
-                w.did.failed.push(format!("{}: {e}", row.id));
+                w.did.failed.push(format!("{}: {e}", row_id));
                 continue;
             }
         };
         // Replaced since the listing: the row is closed and its claim lives
-        // on in the replacement, so the report is not acknowledged; its
-        // replay finds the replacement.
+        // on in the replacement, so this report goes on there, in this same
+        // pass (a later replay could take the report as already applied).
+        // The replacement is read under its own lock and passes the same
+        // holder check. A row that only expired holds nothing.
         if gate::is_retired(&task.payload.metadata, w.now) {
-            w.did
-                .failed
-                .push(format!("{}: replaced while the report ran; retry", row.id));
+            if let Some(next) = super::replaced_by(&task.payload, w.now) {
+                let next = next.to_string();
+                if target.as_deref() == Some(row_id.as_str()) {
+                    target = Some(next.clone());
+                }
+                queue.push_front(next);
+            }
             continue;
         }
         // Re-read under the lock: another session may have claimed it since.
         let Some(mut held) = held_claim(&task, session) else {
             continue;
         };
-        let is_target = target.as_deref() == Some(row.id.as_str());
+        let is_target = target.as_deref() == Some(row_id.as_str());
         let value = task_value(&task);
         // Only a live claim is ended: an end makes a claim transferable to the
         // session that replaces this one, and a claim already stale must
@@ -2438,7 +2451,9 @@ mod tests {
 
     /// A task replaced after the session listing is closed: an end or a
     /// handover that reads it under the lock leaves it as it is, since its
-    /// claim lives on in the replacement.
+    /// claim lives on in the replacement. The end goes on to the replacement
+    /// in the same pass; the handover is not acknowledged, so its replay
+    /// finds the replacement.
     #[tokio::test]
     async fn session_writes_skip_a_task_replaced_after_the_listing() {
         let f = fixture().await;
@@ -2454,6 +2469,9 @@ mod tests {
         });
         let store: Arc<dyn VectorStore> = flaky.clone();
         let listing = f.store.list(NS, None, Some("task")).await.unwrap();
+        // t-1's replacement carries the claim, as a supersede leaves it.
+        let (vector, row) = f.store.get(NS, "t-1").await.unwrap().unwrap();
+        f.store.upsert(NS, "t-1-new", vector, row).await.unwrap();
         for id in ["t-1", "t-2"] {
             let (vector, mut row) = f.store.get(NS, id).await.unwrap().unwrap();
             row.metadata["valid_to"] = json!(NOW - 10);
@@ -2466,7 +2484,15 @@ mod tests {
 
         let end = SessionEvent::from_json(&event("end", "ses-a", &f.root()));
         let ended = handle_session_event_at(end, store.clone(), "admin", NOW + 5).await;
-        assert_eq!(ended["ok"], json!(false), "the end is replayed: {ended}");
+        assert_eq!(
+            ended["ok"],
+            json!(true),
+            "the end reaches the replacement: {ended}"
+        );
+        assert!(
+            claim_of(&f.store, "t-1-new").await.ended.is_some(),
+            "the replacement's claim is ended: {ended}"
+        );
         let mut start = event("start", "ses-c", &f.root());
         start["replaces"] = json!("ses-b");
         let started = handle_session_event_at(
