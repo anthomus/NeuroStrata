@@ -1555,6 +1555,24 @@ async fn follow_up_may_proceed(
     follow_up_committed(store, namespace, id, &parent).await
 }
 
+/// True when a row at done got there by a completion, not by being parked:
+/// a staging completion wrote the child at done with no history, so an entry
+/// that moves the row from another status to done is a later completion (an
+/// older build kept the flag through it). Such a row is finished work.
+fn completed_after_staging(payload: &MemoryPayload) -> bool {
+    payload
+        .metadata
+        .get("task")
+        .and_then(|t| t.get("history"))
+        .and_then(Value::as_array)
+        .is_some_and(|entries| {
+            entries.iter().any(|e| {
+                e.get("to").and_then(Value::as_str) == Some(Status::Done.as_str())
+                    && e.get("from").and_then(Value::as_str) != Some(Status::Done.as_str())
+            })
+        })
+}
+
 /// Removes the staged flag from a committed child that a claim or update
 /// moves on.
 fn clear_staged_flag(payload: &mut MemoryPayload) {
@@ -1643,9 +1661,9 @@ pub(crate) fn open_committed_follow_up(
         id: id.to_string(),
         payload: payload.clone(),
     };
-    // Only a row still parked at done is opened; a row already moved on
-    // keeps its status and holder.
-    if task.status() != Status::Done {
+    // Only a row still parked at done is opened; a row already moved on, or
+    // completed since, keeps its status and holder.
+    if task.status() != Status::Done || completed_after_staging(&payload) {
         return Ok(payload);
     }
     let ctx = Ctx {
@@ -1794,9 +1812,10 @@ async fn activate_staged_follow_up(
         payload: payload.clone(),
     };
     // Only a row still parked at done is opened. A row someone already moved
-    // on (open, in progress, blocked) keeps its status and holder: the flag
-    // is all that goes, and the row is not reported as opened.
-    let opened = task.status() == Status::Done;
+    // on (open, in progress, blocked), or completed since, keeps its status
+    // and holder: the flag is all that goes, and the row is not reported as
+    // opened.
+    let opened = task.status() == Status::Done && !completed_after_staging(&payload);
     if opened {
         let ctx = Ctx {
             reason: FOLLOW_UP_ACTIVATED_NOTE.to_string(),
@@ -47508,6 +47527,60 @@ exit 0
         let pass = activate_legacy_staged_follow_ups(&store).await;
         assert!(!pass.activated.contains(&child), "{:?}", pass.activated);
         assert_eq!(status_of(&store, "MyProj", &child).await, Status::Done);
+    }
+
+    /// A child an older build completed while keeping the staged flag is
+    /// finished work: recovery drops the flag and leaves it done.
+    #[tokio::test]
+    async fn recovery_leaves_a_child_completed_before_the_upgrade() {
+        let store = store_with_namespace("MyProj").await;
+        let parent = create_task(&store, "MyProj", "parent", 2).await;
+        let mut task_meta = Map::new();
+        task_meta.insert("spawned_from".to_string(), json!(parent));
+        task_meta.insert("follow_up_staged".to_string(), json!(true));
+        task_meta.insert("status".to_string(), json!("done"));
+        task_meta.insert(
+            "history".to_string(),
+            json!([
+                { "from": "done", "to": "open", "note": "reopened" },
+                { "from": "open", "to": "in_progress", "note": "claimed" },
+                { "from": "in_progress", "to": "done", "note": "finished" }
+            ]),
+        );
+        let (child, _) = store_new_task(TaskWrite {
+            store: &store,
+            emb: &emb(),
+            namespace: "MyProj",
+            content: "finished child",
+            user_id: "unknown",
+            agent_name: None,
+            task_meta,
+            top_level: Map::new(),
+            surface: "test_follow_up",
+        })
+        .await
+        .expect("a staged child");
+        let (pvec, mut prow) = store.get("MyProj", &parent).await.unwrap().unwrap();
+        prow.metadata["task"]["committed_follow_ups"] = json!([child]);
+        store.upsert("MyProj", &parent, pvec, prow).await.unwrap();
+        let pass = activate_legacy_staged_follow_ups(&store).await;
+        assert!(!pass.activated.contains(&child), "{:?}", pass.activated);
+        let (_, after) = store.get("MyProj", &child).await.unwrap().unwrap();
+        assert_eq!(after.metadata["task"]["status"], json!("done"));
+        assert!(after.metadata["task"].get("follow_up_staged").is_none());
+        let (_, replacement) = {
+            let (_, row) = store.get("MyProj", &child).await.unwrap().unwrap();
+            let mut row = row;
+            row.metadata["task"]["follow_up_staged"] = json!(true);
+            (
+                (),
+                open_committed_follow_up(&child, row).expect("a completed child stays done"),
+            )
+        };
+        assert_eq!(replacement.metadata["task"]["status"], json!("done"));
+        assert!(replacement.metadata["task"]
+            .get("follow_up_staged")
+            .is_none());
     }
 
     /// A note or field change on a committed child still parked at done
