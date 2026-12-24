@@ -19552,6 +19552,56 @@ describe('session start, end and compaction reports', () => {
     }
   })
 
+  it('a queued start sent just before a compaction leaves no old handoffs to show', async () => {
+    const state = { status: 503 }
+    const kinds = []
+    const server = http.createServer((req, res) => {
+      let text = ''
+      req.on('data', (c) => (text += c))
+      req.on('end', () => {
+        const report = req.url === '/session/event' ? JSON.parse(text) : null
+        if (report && state.status === 200) kinds.push(report.kind)
+        const handoffs =
+          report?.kind === 'start' ? [{ task_id: 'task-h', note: 'OLD' }] : []
+        res.writeHead(report ? state.status : 200, {
+          'Content-Type': 'application/json'
+        })
+        res.end(
+          JSON.stringify(
+            report
+              ? { ok: state.status === 200, did: [], skipped: null, handoffs }
+              : { jsonrpc: '2.0', id: 1, result: {} }
+          )
+        )
+      })
+    })
+    await new Promise((done) => server.listen(0, '127.0.0.1', done))
+    const root = await project(`http://127.0.0.1:${server.address().port}/mcp`)
+    try {
+      const event = { session_id: 'ses-b', source: 'startup' }
+      assert.equal((await reportSessionStart(event, {})).ok, false)
+      state.status = 200
+      await writeSessionHandoff({
+        hook_event_name: 'PreCompact',
+        session_id: 'ses-b',
+        trigger: 'auto'
+      })
+      assert.deepEqual(kinds, ['start', 'compact'])
+      const reply = await handleHookEvent({
+        hook_event_name: 'PreToolUse',
+        tool_name: 'mcp__neurostrata__neurostrata_search_memory',
+        session_id: 'ses-b',
+        tool_input: { namespace: 'LifecycleNs', query: 'parser' }
+      })
+      assert.doesNotMatch(JSON.stringify(reply), /OLD/)
+    } finally {
+      server.closeAllConnections?.()
+      server.close()
+      lifecycleReset()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
   it('a per-event hook sends a queued handover twice before the guard, as the task listing did', async () => {
     // A clear queues the end of ses-a and the start of ses-b. In the next
     // hook process the first send fails once; the guard must still see ses-b,

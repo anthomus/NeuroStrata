@@ -2697,14 +2697,83 @@ const SESSION_HANDOFFS_OPEN = '[NeuroStrata Handoffs]'
 const startHandoffsToShow = new Map<string, string>()
 
 /** Keeps the handoffs a delivered start named until its session is shown
- *  them. */
+ *  them; after a compaction or an end they are history. */
 function rememberStartHandoffs(
   body: SessionEventBody,
   result: SessionEventResult
 ): void {
-  if (body.kind !== 'start' || !result.ok) return
+  if (body.kind !== 'start') {
+    startHandoffsToShow.delete(body.session_id)
+    return
+  }
+  if (!result.ok) return
   const text = renderHandoffs(result.handoffs)
   if (text) startHandoffsToShow.set(body.session_id, text)
+}
+
+/** OpenCode: compactions being reported, by session id, until the start sent
+ *  after each is answered. */
+const compactionReports = new Map<string, Promise<unknown>>()
+
+/** Marks a session's compaction as being reported: its earlier handoffs are
+ *  history at once, and its next context waits for the new ones. */
+function trackCompactionReport(
+  sessionId: string,
+  report: Promise<unknown>
+): void {
+  startHandoffsToShow.delete(sessionId)
+  compactionReports.set(sessionId, report)
+  const done = () => {
+    if (compactionReports.get(sessionId) === report)
+      compactionReports.delete(sessionId)
+  }
+  report.then(done, done)
+}
+
+/** Waits for a session's compaction report and the start after it, at most
+ *  the time both may take; a late answer shows on a later call. */
+async function awaitCompactionReport(
+  sessionId: string | undefined
+): Promise<void> {
+  const report = sessionId ? compactionReports.get(sessionId) : undefined
+  if (!sessionId || !report) return
+  let timer: ReturnType<typeof setTimeout> | undefined
+  await Promise.race([
+    report.catch(() => undefined),
+    new Promise((resolve) => {
+      timer = setTimeout(resolve, 2 * SESSION_EVENT_TIMEOUT_MS)
+    })
+  ])
+  clearTimeout(timer)
+  if (compactionReports.get(sessionId) === report)
+    compactionReports.delete(sessionId)
+}
+
+/**
+ * Sends one OpenCode lifecycle report. OpenCode starts nothing after a
+ * compaction, and only a start's reply names handoffs, so a compaction is
+ * followed by a start with reason `compact`, as Claude Code sends one. A
+ * recall-only report or a subagent's compaction (`startAfter` false) starts
+ * nothing.
+ */
+async function sendOpenCodeReport(
+  client: NeuroStrataMCPClient,
+  body: SessionEventBody,
+  startAfter = body.kind === 'compact' && !body.recall_only
+): Promise<void> {
+  rememberStartHandoffs(body, await client.sendSessionEvent(body, body.folder))
+  if (!startAfter) return
+  const start: SessionEventBody = {
+    namespace: body.namespace,
+    session_id: body.session_id,
+    folder: body.folder,
+    kind: 'start',
+    reason: 'compact'
+  }
+  rememberStartHandoffs(
+    start,
+    await client.sendSessionEvent(start, body.folder)
+  )
 }
 
 /** The handoffs a session has not been shown yet, given once. */
@@ -3267,6 +3336,8 @@ export class NeuroStrataMCPClient {
       return { ok: false, status: 0 }
     }
     const result = await this.postSessionEvent(body)
+    // An older start replayed above may have named handoffs.
+    if (body.kind !== 'start') rememberStartHandoffs(body, result)
     if (entry) {
       if (result.ok || !sessionEventRetriable(result.status)) {
         dropPendingSessionEvent(projectRoot, entry.id, Date.now(), (e) =>
@@ -10733,6 +10804,7 @@ export function resetState(): void {
 export function resetClientForTesting(): void {
   mcpClient = undefined
   startHandoffsToShow.clear()
+  compactionReports.clear()
   openCodeSessionsHere.clear()
   pluginCtx = null
   resetState()
@@ -11082,6 +11154,8 @@ export async function sessionContextHandler(
   config: ResolvedConfig
 ): Promise<void> {
   const sessionId = asString(event?.sessionID ?? event?.session_id)
+  if (sessionId && compactionReports.has(sessionId))
+    await awaitCompactionReport(sessionId)
   injectStartHandoffs(event, sessionId)
   if (
     sessionId &&
@@ -11245,18 +11319,18 @@ export async function sessionCompactionHandler(
   // which starts the daemon's recall epoch over; without a stream this
   // hook reports it instead.
   if (!openCodeSessionStream && sessionId && mcpClient && config.namespace) {
-    const folder = effectiveProjectRoot(config)
-    await mcpClient
-      .sendSessionEvent(
-        {
-          namespace: config.namespace,
-          session_id: sessionId,
-          folder,
-          kind: 'compact'
-        },
-        folder
-      )
-      .catch(() => undefined)
+    const report = sendOpenCodeReport(
+      mcpClient,
+      {
+        namespace: config.namespace,
+        session_id: sessionId,
+        folder: effectiveProjectRoot(config),
+        kind: 'compact'
+      },
+      !sessionParents.has(sessionId)
+    ).catch(() => undefined)
+    trackCompactionReport(sessionId, report)
+    await report
   }
   const scope = workingSetHookScope(config, sessionId)
   if (!scope || wsReadParent(scope).status !== 'valid') return
@@ -13215,15 +13289,12 @@ export async function watchOpenCodeSessions(
       const client = mcpClient
       if (!body || !client) continue
       sending = sending
-        .then(async () => {
-          const result = await client.sendSessionEvent(body, folder)
-          // After a compaction or an end the handoffs are history.
-          if (body.kind !== 'start') startHandoffsToShow.delete(body.session_id)
-          rememberStartHandoffs(body, result)
-        })
+        .then(() => sendOpenCodeReport(client, body))
         .catch((err) => {
           console.error('neurostrata: session event report failed:', err)
         })
+      if (body.kind === 'compact' && !body.recall_only)
+        trackCompactionReport(body.session_id, sending)
     }
   } catch {
     // The stream is a convenience: without it OpenCode claims age out.

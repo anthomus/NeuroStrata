@@ -1397,12 +1397,13 @@ test('opencode subscribes in initialize and maps end and compaction', async () =
           ])
       }
     })
-    await settle(daemon.reports, 3)
+    await settle(daemon.reports, 4)
     assert.deepEqual(
       daemon.reports.map((r) => [r.kind, r.session_id, r.reason]),
       [
         ['start', 'ses_a', undefined],
         ['compact', 'ses_a', 'manual'],
+        ['start', 'ses_a', 'compact'],
         ['end', 'ses_a', 'deleted']
       ]
     )
@@ -1526,6 +1527,167 @@ test('an opencode session sees the handoffs its start reply names', async () => 
   }
 })
 
+/** A daemon that answers each start with the note current at that time: a
+ *  compaction writes a new one, as the real daemon does. */
+async function handoffDaemon({ delay = 0 } = {}) {
+  const reports = []
+  let note = 'handoff (end): BEFORE'
+  const server = http.createServer((req, res) => {
+    let body = ''
+    req.on('data', (c) => (body += c))
+    req.on('end', async () => {
+      const report = req.url === '/session/event' ? JSON.parse(body) : null
+      if (report) {
+        reports.push(report)
+        if (delay) await new Promise((r) => setTimeout(r, delay))
+        if (report.kind === 'compact') note = 'handoff (compact): AFTER'
+      }
+      const handoffs =
+        report?.kind === 'start' ? [{ task_id: 'task-h', note }] : []
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(
+        JSON.stringify(
+          report
+            ? { ok: true, did: [], skipped: null, handoffs }
+            : { jsonrpc: '2.0', id: 1, result: { tools: [] } }
+        )
+      )
+    })
+  })
+  await new Promise((done) => server.listen(0, '127.0.0.1', done))
+  return {
+    reports,
+    endpoint: `http://127.0.0.1:${server.address().port}/mcp`,
+    close: () => {
+      server.closeAllConnections?.()
+      server.close()
+    }
+  }
+}
+
+test('an opencode session sees its new handoff in the first call after a compaction', async () => {
+  const daemon = await handoffDaemon({ delay: 100 })
+  const root = canonicalTempDir('ns-opencode-compact-handoff-')
+  mkdirSync(join(root, '.git'))
+  mkdirSync(join(root, '.NeuroStrata'))
+  try {
+    const here = { directory: root }
+    const sessionHooks = new Map()
+    let compact
+    const asked = new Promise((r) => (compact = r))
+    let read
+    const compacted = new Promise((r) => (read = r))
+    let close
+    const open = new Promise((r) => (close = r))
+    await plugin.setup({
+      directory: root,
+      session: { hook: (name, fn) => sessionHooks.set(name, fn) },
+      tool: { hook() {} },
+      config: {
+        endpoint: daemon.endpoint,
+        namespace: 'LifecycleNs',
+        bearerToken: 't'
+      },
+      event: {
+        subscribe: () => ({
+          async *[Symbol.asyncIterator]() {
+            yield {
+              type: 'session.created',
+              data: { sessionID: 'ses_h', location: here }
+            }
+            await asked
+            yield {
+              type: 'session.compaction.ended',
+              data: { sessionID: 'ses_h', reason: 'auto', location: here }
+            }
+            read()
+            await open
+          }
+        })
+      }
+    })
+    const context = async (sessionID) => {
+      const event = { sessionID, system: [], messages: [] }
+      await sessionHooks.get('context')(event)
+      return JSON.stringify(event.system)
+    }
+    let system = ''
+    for (let i = 0; i < 100 && !system.includes('BEFORE'); i++) {
+      system = await context('ses_h')
+      await new Promise((r) => setTimeout(r, 20))
+    }
+    assert.match(system, /BEFORE/)
+    compact()
+    await compacted
+    // The very first call after the compaction, while the daemon is still
+    // answering, and every later one.
+    for (let i = 0; i < 2; i++) {
+      system = await context('ses_h')
+      assert.match(system, /\[NeuroStrata Handoffs\]/)
+      assert.match(system, /AFTER/)
+      assert.doesNotMatch(system, /BEFORE/)
+    }
+    assert.doesNotMatch(await context('ses_o'), /AFTER/)
+    assert.deepEqual(
+      daemon.reports.map((r) => [r.kind, r.session_id, r.reason, r.folder]),
+      [
+        ['start', 'ses_h', undefined, root],
+        ['compact', 'ses_h', 'auto', root],
+        ['start', 'ses_h', 'compact', root]
+      ]
+    )
+    close()
+  } finally {
+    daemon.close()
+    resetModuleState()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('opencode without an event stream shows the handoff after a compaction', async () => {
+  const daemon = await handoffDaemon()
+  const root = canonicalTempDir('ns-opencode-compact-hook-')
+  mkdirSync(join(root, '.git'))
+  mkdirSync(join(root, '.NeuroStrata'))
+  try {
+    const sessionHooks = new Map()
+    await plugin.setup({
+      directory: root,
+      session: {
+        hook: (name, fn) => sessionHooks.set(name, fn),
+        get: async ({ sessionID }) => ({
+          id: sessionID,
+          ...(sessionID === 'ses_child' ? { parentID: 'ses_h' } : {})
+        })
+      },
+      tool: { hook() {} },
+      config: {
+        endpoint: daemon.endpoint,
+        namespace: 'LifecycleNs',
+        bearerToken: 't'
+      }
+    })
+    await sessionHooks.get('compaction')({ sessionID: 'ses_h' })
+    const event = { sessionID: 'ses_h', system: [], messages: [] }
+    await sessionHooks.get('context')(event)
+    assert.match(JSON.stringify(event.system), /AFTER/)
+    // A subagent starts nothing.
+    await sessionHooks.get('compaction')({ sessionID: 'ses_child' })
+    assert.deepEqual(
+      daemon.reports.map((r) => [r.kind, r.session_id, r.reason]),
+      [
+        ['compact', 'ses_h', undefined],
+        ['start', 'ses_h', 'compact'],
+        ['compact', 'ses_child', undefined]
+      ]
+    )
+  } finally {
+    daemon.close()
+    resetModuleState()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
 test('opencode reports compaction and deletion of a session it did not see start', async () => {
   const daemon = await lifecycleDaemon()
   const root = canonicalTempDir('ns-opencode-resumed-')
@@ -1558,7 +1720,7 @@ test('opencode reports compaction and deletion of a session it did not see start
           ])
       }
     })
-    await settle(daemon.reports, 3)
+    await settle(daemon.reports, 4)
     assert.deepEqual(
       daemon.reports.map((r) => [
         r.kind,
@@ -1568,6 +1730,7 @@ test('opencode reports compaction and deletion of a session it did not see start
       ]),
       [
         ['compact', 'ses_r', 'auto', undefined],
+        ['start', 'ses_r', 'compact', undefined],
         ['compact', 'ses_x', undefined, true],
         ['end', 'ses_r', 'deleted', undefined]
       ]
