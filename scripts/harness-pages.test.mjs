@@ -4,6 +4,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { loadRun } from './harness-pages.mjs'
 
 const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'harness-pages-'))
@@ -207,4 +208,571 @@ test('refuses a run with skips', async () => {
   await refuses(dir, 'handoff')
   const run = await loadRun(dir, { partial: true })
   assert.deepEqual(run.skipped, ['handoff'])
+})
+
+// ------------------------------------------------------------ Task 5
+import {
+  parts,
+  pieces,
+  firstDifference,
+  attribution,
+  render,
+  privacyProblems,
+  publish
+} from './harness-pages.mjs'
+import { createHash } from 'node:crypto'
+
+const FRAME = (rule) =>
+  `[NeuroStrata Active Context] task\n[NeuroStrata Golden Rules — ALWAYS ENFORCED]\n- ${rule}\n[NeuroStrata End Active Context]`
+const user = (text) => ({ role: 'user', content: text })
+let ids = 0
+/** A run as loadRun returns it, built in memory: scenarios is a list of
+ *  { key, requests: [{ session, body, route }], events, calls, results }. */
+function fakeRun({
+  harness = 'claude',
+  mode = 'plain',
+  scenarios,
+  markers = [],
+  names = []
+}) {
+  const planned = scenarios.map((s) => ({
+    key: s.key,
+    harness,
+    mode,
+    scenario: s.key.split('/')[2]
+  }))
+  const map = new Map()
+  for (const s of scenarios)
+    map.set(s.key, {
+      ...planned.find((p) => p.key === s.key),
+      requests: s.requests.map((r) => ({
+        t: 'request',
+        id: ids++,
+        model: harness,
+        scenario: s.key,
+        session: r.session ?? 'main',
+        route: r.route ?? 'messages',
+        kind: r.kind ?? 'work',
+        headers: {},
+        body: r.body
+      })),
+      calls: s.calls ?? [],
+      results: s.results ?? [],
+      events: s.events ?? []
+    })
+  return {
+    dir: 'x',
+    manifest: {
+      log_schema: 1,
+      versions: { new: '1.2.3', old: '1.1.0' },
+      harnesses: [{ name: harness, package: 'pkg', version: '9', mode }],
+      planned,
+      outcomes: Object.fromEntries(planned.map((p) => [p.key, 'ran'])),
+      markers,
+      private_names_sha256: names.map((n) =>
+        createHash('sha256').update(n).digest('hex')
+      ),
+      options: { skip: [] },
+      state: 'complete'
+    },
+    scenarios: map,
+    missing: [],
+    skipped: []
+  }
+}
+const anthropic = (system, messages, tools = [{ name: 'Read' }]) => ({
+  model: 'm',
+  system,
+  messages,
+  tools
+})
+
+test('rule added before the boundary', () => {
+  const ph = new Map()
+  const prev = anthropic('You are Claude.', [user('Please start.')])
+  const cur = anthropic('You are Claude.\n' + FRAME('rule0123456789ab'), [
+    user('Please start.')
+  ])
+  assert.deepEqual(firstDifference(prev, cur, ph, 'anthropic'), {
+    raw: 'system',
+    normalized: 'system'
+  })
+})
+
+test('rule replaced is a change', () => {
+  const ph = new Map()
+  const a = anthropic(FRAME('rule0123456789ab'), [user('Please start.')])
+  const b = anthropic(FRAME('rule111111111111'), [user('Please start.')])
+  firstDifference(a, a, ph, 'anthropic')
+  assert.deepEqual(firstDifference(a, b, ph, 'anthropic'), {
+    raw: 'system',
+    normalized: 'system'
+  })
+})
+
+test('marker-only change is equal once normalized', () => {
+  const a = anthropic(FRAME('rule0123456789ab'), [user('x')])
+  const b = anthropic(FRAME('rule111111111111'), [user('x')])
+  const [pa, pb] = [new Map(), new Map()]
+  firstDifference(a, a, pa, 'anthropic')
+  firstDifference(b, b, pb, 'anthropic')
+  // In two runs, the same position gets the same placeholder.
+  assert.deepEqual([...pa.values()], [...pb.values()])
+})
+
+test('reordered tools', () => {
+  const a = anthropic('s', [user('x')], [{ name: 'A' }, { name: 'B' }])
+  const b = anthropic('s', [user('x')], [{ name: 'B' }, { name: 'A' }])
+  assert.equal(
+    firstDifference(a, b, new Map(), 'anthropic').normalized,
+    'tools'
+  )
+})
+
+test('shortened history', () => {
+  const a = anthropic('s', [user('1'), user('2'), user('3')])
+  const b = anthropic('s', [user('1')])
+  assert.equal(
+    firstDifference(a, b, new Map(), 'anthropic').normalized,
+    'message[1]'
+  )
+})
+
+test('Anthropic order', () => {
+  const a = anthropic('s', [user('x')], [{ name: 'A' }])
+  const b = anthropic('t', [user('x')], [{ name: 'B' }])
+  assert.equal(
+    firstDifference(a, b, new Map(), 'anthropic').normalized,
+    'tools'
+  )
+  assert.equal(firstDifference(a, a, new Map(), 'anthropic').raw, 'none')
+})
+
+test('Chat instructions', () => {
+  const body = {
+    tools: [{ type: 'function', function: { name: 'read' } }],
+    messages: [{ role: 'developer', content: 'Be brief.' }, user('hi')]
+  }
+  const names = parts(body, 'chat').map((p) => p.name)
+  assert.deepEqual(names, ['tools', 'instructions', 'message[1]'])
+})
+
+test('A to B to A', () => {
+  const run = fakeRun({
+    harness: 'opencode',
+    scenarios: [
+      {
+        key: 'opencode/plain/two',
+        requests: [
+          { session: 'A', body: anthropic('s', [user('Please start.')]) },
+          { session: 'B', body: anthropic('s', [user('Hello.')]) },
+          {
+            session: 'A',
+            body: anthropic('s', [
+              user('Please start.'),
+              { role: 'assistant', content: 'ok' },
+              user('Please go on.')
+            ])
+          }
+        ]
+      }
+    ]
+  })
+  const page = render(run).get('opencode.md')
+  // The third request is compared with the first (A), so its first change
+  // is a new message, not the first message B sent.
+  assert.match(page, /\| 3 \| A \|[^\n]*message\[1\] \/ message\[1\]/)
+})
+
+test('clear has no request', () => {
+  const run = fakeRun({
+    scenarios: [
+      {
+        key: 'claude/plain/clear',
+        requests: [{ body: anthropic('s', [user('Please start.')]) }],
+        events: [
+          { name: 'prompt', how: 'requested', session: 'before-clear' },
+          { name: '/clear', how: 'requested', session: 'before-clear' }
+        ]
+      }
+    ]
+  })
+  const page = render(run).get('claude.md')
+  const events = page.split('#### Events')[1]
+  assert.match(events, /`\/clear` \(requested, before-clear\)/)
+  assert.ok(!/\/clear[^\n]*\| 1 \|/.test(page))
+})
+
+test('code mode result', () => {
+  const callId = 'call_smoke7'
+  const body = {
+    model: 'm',
+    system: 's',
+    tools: [{ name: 'execute' }],
+    messages: [
+      user('Please start.'),
+      {
+        role: 'assistant',
+        content: [{ type: 'tool_use', id: callId, name: 'execute', input: {} }]
+      },
+      {
+        role: 'user',
+        content: [
+          {
+            type: 'tool_result',
+            tool_use_id: callId,
+            content: 'tasks: rule0123456789ab'
+          }
+        ]
+      }
+    ]
+  }
+  const run = fakeRun({
+    harness: 'opencode',
+    mode: 'code',
+    markers: [{ kind: 'rule', value: 'rule0123456789ab' }],
+    scenarios: [
+      {
+        key: 'opencode/code/first',
+        requests: [{ body }],
+        calls: [{ t: 'call', callId, fromRequest: 0, neurostrata: true }]
+      }
+    ]
+  })
+  const request = run.scenarios.get('opencode/code/first').requests[0]
+  const found = pieces(request, run)
+  assert.equal(found.length, 1)
+  assert.equal(found[0].delivery, 'call result')
+  assert.equal(found[0].where, `result:${callId}`)
+  assert.equal(found[0].exact, true)
+})
+
+test('frame and loose marker pieces; own calls skipped', () => {
+  const body = anthropic(FRAME('rule0123456789ab'), [
+    user('Please start. note0123456789ab is here'),
+    {
+      role: 'assistant',
+      content: [
+        {
+          type: 'tool_use',
+          id: 'call_smoke1',
+          name: 'x',
+          input: { a: 'fact0123456789ab' }
+        }
+      ]
+    }
+  ])
+  const run = fakeRun({
+    markers: [
+      { kind: 'rule', value: 'rule0123456789ab' },
+      { kind: 'handoff', value: 'note0123456789ab' },
+      { kind: 'fact', value: 'fact0123456789ab' }
+    ],
+    scenarios: [{ key: 'claude/plain/first', requests: [{ body }] }]
+  })
+  const found = pieces(run.scenarios.get('claude/plain/first').requests[0], run)
+  assert.deepEqual(
+    found.map((p) => [p.kind, p.where, p.exact]),
+    [
+      ['frame', 'system', true],
+      ['handoff', 'message[0]', false]
+    ]
+  )
+})
+
+test('unknown child is not compared', () => {
+  const run = fakeRun({
+    scenarios: [
+      {
+        key: 'claude/plain/child',
+        requests: [
+          {
+            body: {
+              ...anthropic('s', [user('Please start.')]),
+              metadata: { user_id: 'aaaaaaaaaaaa' }
+            }
+          },
+          {
+            body: {
+              ...anthropic('s', [user('Look at it.')]),
+              metadata: { user_id: 'bbbbbbbbbbbb' }
+            }
+          },
+          {
+            body: {
+              ...anthropic('s', [
+                user('Please start.'),
+                { role: 'assistant', content: 'ok' },
+                user('go')
+              ]),
+              metadata: { user_id: 'aaaaaaaaaaaa' }
+            }
+          }
+        ]
+      }
+    ]
+  })
+  const reqs = run.scenarios.get('claude/plain/child').requests
+  assert.equal(attribution(reqs[1], run), 'unknown')
+  assert.equal(attribution(reqs[0], run), 'own')
+  const page = render(run).get('claude.md')
+  // The session's own requests come first, then the unknown one, unpaired.
+  assert.match(page, /\| 2 \| main \|[^\n]*\| key A, same \|/)
+  assert.match(
+    page,
+    /\| 3 \| main \(unknown\) \|[^\n]*\| not compared \/ not compared \| not compared \|/
+  )
+})
+
+test('missing keys', () => {
+  const run = fakeRun({
+    scenarios: [
+      {
+        key: 'claude/plain/first',
+        requests: [
+          { body: anthropic('s', [user('Please start.')]) },
+          { body: anthropic('s', [user('Please start.'), user('more')]) }
+        ]
+      }
+    ]
+  })
+  const page = render(run).get('claude.md')
+  assert.match(page, /no cache key/)
+  assert.ok(!/\bequal\b/.test(page))
+})
+
+test('each section kind', () => {
+  const run = fakeRun({
+    scenarios: [
+      {
+        key: 'claude/plain/first',
+        requests: [
+          { body: anthropic('s', [user('Please start.')]) },
+          { route: 'count_tokens', kind: 'count_tokens', body: undefined }
+        ],
+        events: [
+          { name: 'prompt', how: 'requested', session: 'main' },
+          { name: 'compaction', how: 'requested', session: 'main' },
+          { name: 'subagent-spawn', how: 'observed', session: 'main' },
+          { name: 'end', how: 'observed', session: 'main' }
+        ]
+      }
+    ]
+  })
+  const page = render(run).get('claude.md')
+  for (const heading of [
+    '# ',
+    '## first',
+    '#### Requests',
+    '#### Events',
+    '#### Other requests',
+    '## Caching',
+    '## Not seen'
+  ])
+    assert.ok(page.includes(heading), heading)
+  assert.match(page, /count_tokens: 1/)
+  assert.match(
+    page,
+    /Billed tokens, cache hits and tokenizing: the scripted model can't show them\./
+  )
+})
+
+test('two runs of the same versions give the same page', () => {
+  const one = (m, key, call, path, time) =>
+    fakeRun({
+      markers: [{ kind: 'rule', value: m }],
+      scenarios: [
+        {
+          key: 'claude/plain/first',
+          requests: [
+            {
+              body: {
+                ...anthropic(FRAME(m) + `\ncwd ${path} at ${time}`, [
+                  user('Please start.')
+                ]),
+                metadata: { user_id: key }
+              }
+            },
+            {
+              body: {
+                ...anthropic(FRAME(m) + `\ncwd ${path} at ${time}`, [
+                  user('Please start.'),
+                  {
+                    role: 'assistant',
+                    content: [
+                      { type: 'tool_use', id: call, name: 'Read', input: {} }
+                    ]
+                  },
+                  {
+                    role: 'user',
+                    content: [
+                      { type: 'tool_result', tool_use_id: call, content: 'x' }
+                    ]
+                  }
+                ]),
+                metadata: { user_id: key }
+              }
+            }
+          ]
+        }
+      ]
+    })
+  const a = render(
+    one(
+      'rule0123456789ab',
+      'aaaaaaaaaaaa',
+      'call_smoke3',
+      '/tmp/neurostrata-smoke-AbC123/p',
+      '2026-01-01T10:00:00.123Z'
+    )
+  )
+  const b = render(
+    one(
+      'rule999999999999',
+      'bbbbbbbbbbbb',
+      'call_smoke9',
+      '/tmp/neurostrata-smoke-ZzZ999/p',
+      '2026-02-03T11:12:13.456Z'
+    )
+  )
+  assert.equal(a.get('claude.md'), b.get('claude.md'))
+})
+
+test('codex wait is left out and noted', () => {
+  const wait = 'call_smoke5'
+  const base = [user('Please start.')]
+  const reqs = (waited) => [
+    {
+      route: 'responses',
+      body: { instructions: 'i', tools: [{ name: 'exec' }], input: base }
+    },
+    ...(waited
+      ? [
+          {
+            route: 'responses',
+            body: {
+              instructions: 'i',
+              tools: [{ name: 'exec' }],
+              input: [
+                ...base,
+                {
+                  type: 'function_call',
+                  call_id: wait,
+                  name: 'exec_command',
+                  arguments: '{}'
+                },
+                { type: 'function_call_output', call_id: wait, output: 'slept' }
+              ]
+            }
+          }
+        ]
+      : [])
+  ]
+  const make = (waited) =>
+    fakeRun({
+      harness: 'codex',
+      scenarios: [
+        {
+          key: 'codex/plain/child',
+          requests: reqs(waited),
+          calls: waited
+            ? [
+                {
+                  t: 'call',
+                  callId: wait,
+                  fromRequest: 0,
+                  neurostrata: false,
+                  driverWait: true
+                }
+              ]
+            : []
+        }
+      ]
+    })
+  const [a, b] = [
+    render(make(true)).get('codex.md'),
+    render(make(false)).get('codex.md')
+  ]
+  assert.equal(a, b)
+  assert.match(a, /the driver waited for the child/)
+})
+
+test('route labels are not paths', () => {
+  assert.deepEqual(
+    privacyProblems(
+      '| messages | count_tokens | responses | message[1] |',
+      fakeRun({ scenarios: [] })
+    ),
+    []
+  )
+})
+
+test('refuses leftover private names', async () => {
+  const run = fakeRun({ scenarios: [], names: ['someone'] })
+  const leaked = 'result: someone /home/someone/x C:\\Users\\x sk-abcdefghij'
+  const problems = privacyProblems(leaked, run)
+  assert.ok(
+    problems.some((p) => /private name/.test(p)),
+    problems.join()
+  )
+  assert.ok(problems.some((p) => /Unix path/.test(p)))
+  assert.ok(problems.some((p) => /Windows path/.test(p)))
+  assert.ok(problems.some((p) => /key/.test(p)))
+  const out = path.join(tmp(), 'pages')
+  fs.mkdirSync(out)
+  fs.writeFileSync(path.join(out, 'claude.md'), 'old')
+  await assert.rejects(
+    publish(new Map([['claude.md', leaked]]), out, { run }),
+    (e) => /private name/.test(e.message) && /Windows path/.test(e.message)
+  )
+  assert.equal(fs.readFileSync(path.join(out, 'claude.md'), 'utf8'), 'old')
+})
+
+test('publish is all or nothing', async () => {
+  const out = path.join(tmp(), 'pages')
+  fs.mkdirSync(out)
+  const names = ['claude.md', 'codex.md', 'opencode.md', 'opencode-code.md']
+  for (const n of names) fs.writeFileSync(path.join(out, n), 'old')
+  let writes = 0
+  const writeFile = (file, text) => {
+    if (++writes === 3) throw new Error('disk full')
+    fs.writeFileSync(file, text)
+  }
+  const pages = new Map(names.map((n) => [n, 'new']))
+  await assert.rejects(publish(pages, out, { writeFile }), /disk full/)
+  for (const n of names)
+    assert.equal(fs.readFileSync(path.join(out, n), 'utf8'), 'old')
+  fs.writeFileSync(out + '.lock', '')
+  await assert.rejects(publish(pages, out, { waitMs: 200 }), /locked/)
+  fs.rmSync(out + '.lock')
+  await publish(pages, out)
+  for (const n of names)
+    assert.equal(fs.readFileSync(path.join(out, n), 'utf8'), 'new')
+  assert.deepEqual(fs.readdirSync(path.dirname(out)).sort(), ['pages'])
+})
+
+test('over 200 KB', async () => {
+  const out = path.join(tmp(), 'pages')
+  const big = '# Page\n\n## first\n\nx\n\n## live\n\n' + 'y'.repeat(210_000)
+  await assert.rejects(publish(new Map([['claude.md', big]]), out), /live/)
+})
+
+test('fixtures are clean', () => {
+  const root = path.join(
+    path.dirname(fileURLToPath(import.meta.url)),
+    'fixtures',
+    'harness-pages'
+  )
+  const files = fs.existsSync(root)
+    ? fs
+        .readdirSync(root, { recursive: true })
+        .filter((f) => fs.statSync(path.join(root, f)).isFile())
+    : []
+  const run = fakeRun({ scenarios: [] })
+  for (const f of files)
+    assert.deepEqual(
+      privacyProblems(fs.readFileSync(path.join(root, f), 'utf8'), run),
+      [],
+      f
+    )
 })

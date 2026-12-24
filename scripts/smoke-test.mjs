@@ -927,7 +927,11 @@ const codex = {
       fork_turns: 'none'
     }
   }),
-  waitChild: { tool: 'exec_command', args: { cmd: 'sleep 15' } },
+  waitChild: {
+    tool: 'exec_command',
+    args: { cmd: 'sleep 15' },
+    driverWait: true
+  },
   encryptsTasks: true,
   edit: (p, file, from, to) => ({
     tool: 'apply_patch',

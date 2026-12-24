@@ -204,7 +204,8 @@ export class Model {
         model: this.name,
         callId: `call_${id}`,
         fromRequest: capId,
-        neurostrata: this.memoryCalls.has(`call_${id}`)
+        neurostrata: this.memoryCalls.has(`call_${id}`),
+        driverWait: !!turn.driverWait
       })
     }
     const reply = format(id, body, turn)

@@ -90,13 +90,14 @@ export class CaptureLog {
     }
     return id
   }
-  call({ model, callId, fromRequest, neurostrata }) {
+  call({ model, callId, fromRequest, neurostrata, driverWait }) {
     this.write({
       t: 'call',
       model,
       callId,
       fromRequest,
-      neurostrata: !!neurostrata
+      neurostrata: !!neurostrata,
+      ...(driverWait ? { driverWait: true } : {})
     })
   }
   result({ model, callId, inRequest }) {

@@ -5,7 +5,10 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { createInterface } from 'node:readline'
+import { createHash } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
+import { parseArgs } from 'node:util'
+import { markerKind } from './smoke-manifest.mjs'
 
 const MAX_LINE = 5 * 1024 * 1024
 const MAX_FILE = 250 * 1024 * 1024
@@ -141,11 +144,557 @@ export async function loadRun(dir, { partial = false } = {}) {
   return { dir, manifest, scenarios, missing, skipped }
 }
 
-async function main() {
-  console.error(
-    'usage: node scripts/harness-pages.mjs --run DIR --out DIR [--partial]'
+// ------------------------------------------------------------ analysis
+
+const API = { messages: 'anthropic', responses: 'responses', chat: 'chat' }
+const TITLES = {
+  claude: 'Claude Code',
+  codex: 'Codex',
+  opencode: 'OpenCode'
+}
+const digest = (v) =>
+  createHash('sha256')
+    .update(JSON.stringify(v ?? null))
+    .digest('hex')
+const bytes = (s) => Buffer.byteLength(s)
+
+/** A request body's parts in the order the API reads them. */
+export function parts(body, api) {
+  const part = (name, value) => ({
+    name,
+    bytes: bytes(JSON.stringify(value ?? null)),
+    digest: digest(value),
+    value
+  })
+  const out = []
+  if (!body) return out
+  if (api === 'anthropic') {
+    out.push(part('tools', body.tools ?? []), part('system', body.system ?? ''))
+    ;(body.messages ?? []).forEach((m, i) => out.push(part(`message[${i}]`, m)))
+  } else if (api === 'responses') {
+    out.push(
+      part('instructions', body.instructions ?? ''),
+      part('tools', body.tools ?? [])
+    )
+    ;(body.input ?? []).forEach((m, i) => out.push(part(`message[${i}]`, m)))
+  } else {
+    const messages = body.messages ?? []
+    const told = messages.filter((m) => /^(system|developer)$/.test(m.role))
+    out.push(part('tools', body.tools ?? []), part('instructions', told))
+    messages.forEach((m, i) => {
+      if (!/^(system|developer)$/.test(m.role))
+        out.push(part(`message[${i}]`, m))
+    })
+  }
+  return out
+}
+
+// Values that change from run to run, replaced by `kind#n` in order of first
+// sighting, so pages and comparisons do not depend on them.
+const VARYING = [
+  [
+    /\b(?:liverule|newrule|rule|fact|look|note|label|edit)[0-9a-f]{12}\b/g,
+    (v) => markerKind(v) ?? 'marker'
+  ],
+  [/\b(?:call|msg|fc|ctc|resp|chat)_smoke\d+\b/g, () => 'call'],
+  [/\b(?:toolu|ses|prt|msg|call|thread)_[A-Za-z0-9]{8,}\b/g, () => 'id'],
+  [
+    /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi,
+    () => 'id'
+  ],
+  [
+    /\d{4}-\d\d-\d\d(?:[T ]\d\d:\d\d(?::\d\d(?:\.\d+)?)?(?:Z|[+-]\d\d:?\d\d)?)?/g,
+    () => 'time'
+  ],
+  [/(?:[A-Za-z]:)?(?:[\\/][\w.@~-]+){2,}[\\/]?/g, () => 'path']
+]
+
+/** `text` with each varying value replaced by its placeholder. */
+export function normalize(text, placeholders) {
+  let out = String(text)
+  for (const [pattern, kindOf] of VARYING)
+    out = out.replace(pattern, (v) => {
+      if (/^[a-z]+#\d+$/.test(v)) return v
+      if (!placeholders.has(v)) {
+        const kind = kindOf(v)
+        const n = [...placeholders.values()].filter((p) =>
+          p.startsWith(kind + '#')
+        ).length
+        placeholders.set(v, `${kind}#${n + 1}`)
+      }
+      return placeholders.get(v)
+    })
+  return out
+}
+
+/** The first part that differs between two requests of one session: raw,
+ *  and once varying values are replaced. Each is a part name or `none`. */
+export function firstDifference(prev, cur, placeholders, api = 'anthropic') {
+  const [a, b] = [parts(prev, api), parts(cur, api)]
+  const names = [...new Set([...a.map((p) => p.name), ...b.map((p) => p.name)])]
+  const at = (list, name) => list.find((p) => p.name === name)
+  const order = (name) =>
+    name.startsWith('message[')
+      ? 1000 + Number(name.slice(8, -1))
+      : names.indexOf(name)
+  names.sort((x, y) => order(x) - order(y))
+  const first = (same) =>
+    names.find((n) => {
+      const [x, y] = [at(a, n), at(b, n)]
+      return !x || !y || !same(x, y)
+    }) ?? 'none'
+  const norm = (p) => normalize(JSON.stringify(p.value ?? null), placeholders)
+  return {
+    raw: first((x, y) => x.digest === y.digest),
+    normalized: first((x, y) => norm(x) === norm(y))
+  }
+}
+
+/** Whose request this is: `own` (the session's), `seen` (a child whose id
+ *  the run recorded), `inferred` (a Codex request without the parent's
+ *  prompt, the rule the existing check uses) or `unknown`. */
+export function attribution(request, run) {
+  if (!request.body || request.session === 'unknown') return 'unknown'
+  const scenario = run.scenarios.get(request.scenario)
+  const childIds = (scenario?.events ?? [])
+    .filter((e) => e.name === 'subagent-spawn' && e.data?.childId)
+    .map((e) => e.data.childId)
+  const text =
+    JSON.stringify(request.body) + JSON.stringify(request.headers ?? {})
+  if (childIds.some((id) => text.includes(id))) return 'seen'
+  const said = (request.body.messages ?? request.body.input ?? [])
+    .filter((m) => m.role === 'user')
+    .map((m) => JSON.stringify(m.content ?? ''))
+  if (said.some((t) => t.includes('Please start.'))) return 'own'
+  // Sessions the driver opened with another prompt (OpenCode's second
+  // session) are still the driver's own.
+  const firstOfSession = scenario?.requests.find(
+    (r) => r.body && r.session === request.session
   )
-  process.exit(2)
+  if (firstOfSession === request && request.session !== 'main') return 'own'
+  if (API[request.route] === 'responses') return 'inferred'
+  return 'unknown'
+}
+
+const callIdOf = (v) => v?.tool_use_id ?? v?.call_id ?? v?.tool_call_id
+const isOwnCall = (v) =>
+  /^(tool_use|function_call|custom_tool_call)$/.test(v?.type)
+
+/** Each piece of NeuroStrata text in a request: where it landed, its size,
+ *  and whether it is a call result, a replay or a first delivery. */
+export function pieces(request, run, prev) {
+  const body = request.body
+  if (!body) return []
+  const api = API[request.route] ?? 'anthropic'
+  const scenario = run.scenarios.get(request.scenario)
+  const ours = new Set(
+    (scenario?.calls ?? []).filter((c) => c.neurostrata).map((c) => c.callId)
+  )
+  const markers = (run.manifest.markers ?? []).map((m) => m.value)
+  const prevParts = prev ? parts(prev.body, api) : []
+  const found = []
+  const delivery = (where, part) =>
+    prevParts.some((p) => p.name === where && p.digest === part.digest)
+      ? 'replay'
+      : 'first'
+  const kindIn = (text) => {
+    const m = markers.find((v) => text.includes(v))
+    return (m && markerKind(m)) ?? 'task'
+  }
+  const scan = (text, where, part) => {
+    let rest = text
+    const frames = [
+      /\[NeuroStrata Active Context\][\s\S]*?\[NeuroStrata End Active Context\]/g,
+      /\[NeuroStrata Handoffs?\][\s\S]*?(?:\n\n|$)/g
+    ]
+    for (const [i, pattern] of frames.entries())
+      for (const m of rest.matchAll(pattern)) {
+        found.push({
+          kind: i === 0 ? 'frame' : 'handoff',
+          where,
+          bytes: bytes(m[0]),
+          exact: true,
+          delivery: delivery(where, part)
+        })
+        rest = rest.replace(m[0], '')
+      }
+    const kinds = new Set()
+    for (const v of markers)
+      if (rest.includes(v)) kinds.add(markerKind(v) ?? 'task')
+    for (const kind of kinds)
+      found.push({
+        kind,
+        where,
+        bytes: bytes(text),
+        exact: false,
+        delivery: delivery(where, part)
+      })
+  }
+  const walk = (v, where, part) => {
+    if (typeof v === 'string') return scan(v, where, part)
+    if (!v || typeof v !== 'object') return
+    if (isOwnCall(v)) return
+    const id = callIdOf(v)
+    if (id && !v.name && ours.has(id)) {
+      const text = JSON.stringify(v.content ?? v.output ?? '')
+      found.push({
+        kind: kindIn(text),
+        where: `result:${id}`,
+        bytes: bytes(text),
+        exact: true,
+        delivery: 'call result'
+      })
+      return
+    }
+    for (const [key, x] of Object.entries(v))
+      if (key !== 'tool_calls') walk(x, where, part)
+  }
+  for (const part of parts(body, api))
+    if (part.name !== 'tools') walk(part.value, part.name, part)
+  return found
+}
+
+// ------------------------------------------------------------ pages
+
+const NOT_SEEN = [
+  "Billed tokens, cache hits and tokenizing: the scripted model can't show them."
+]
+const NOT_SEEN_CODEX = [
+  'A second prompt in one run: the current driver sends one prompt per `codex exec`.',
+  "The child's task: Codex sends it in an encrypted field, so only its size is shown."
+]
+const esc = (s) => String(s).replace(/[|\\`*_<>]/g, (c) => `\\${c}`)
+const toolNames = (body) =>
+  (body?.tools ?? [])
+    .map((t) => t.name ?? t.function?.name ?? t.type ?? '?')
+    .filter((n) => /^[A-Za-z0-9_.:-]+$/.test(n))
+const cacheKey = (body) =>
+  body?.prompt_cache_key ?? body?.metadata?.user_id ?? undefined
+
+function instructionsOf(body, api, placeholders) {
+  const size = (v) =>
+    bytes(
+      normalize(typeof v === 'string' ? v : JSON.stringify(v), placeholders)
+    )
+  if (api === 'anthropic' && body.system)
+    return `system, ${size(body.system)} B`
+  if (api === 'responses' && body.instructions)
+    return `instructions, ${size(body.instructions)} B`
+  if (api === 'chat') {
+    const told = (body.messages ?? []).filter((m) =>
+      /^(system|developer)$/.test(m.role)
+    )
+    if (told.length) return `instructions, ${size(told)} B`
+  }
+  const first = (body.messages ?? body.input ?? [])[0]
+  return first ? `first message, ${size(first)} B` : 'none'
+}
+
+/** One page per harness and mode, as Markdown. */
+export function render(run) {
+  const pages = new Map()
+  const m = run.manifest
+  for (const h of m.harnesses ?? []) {
+    const file = `${h.name}${h.mode === 'code' ? '-code' : ''}.md`
+    const title = `${TITLES[h.name] ?? h.name}${h.mode === 'code' ? ' in Code Mode' : ''}`
+    const keys = new Map()
+    const alias = (k) => {
+      if (!keys.has(k))
+        keys.set(k, `key ${String.fromCharCode(65 + keys.size)}`)
+      return keys.get(k)
+    }
+    const out = [
+      `# What ${title} sends to the model`,
+      '',
+      `${esc(h.package)} ${esc(h.version)}, mode ${h.mode}, with NeuroStrata ${esc(m.versions?.new)}.`,
+      '',
+      'Generated by `scripts/harness-pages.mjs` from one smoke run against a scripted model. Sizes are in bytes after run-specific values (markers, ids, paths, times) are replaced by placeholders such as `rule#1`. No request text is copied here.',
+      ''
+    ]
+    if (run.missing.length || run.skipped.length) {
+      out.push('> **Partial run.**')
+      if (run.skipped.length)
+        out.push(`> Started with --skip ${esc(run.skipped.join(','))}.`)
+      const mine = run.missing.filter((k) =>
+        k.startsWith(`${h.name}/${h.mode}/`)
+      )
+      if (mine.length)
+        out.push(
+          `> Not run: ${mine.map((k) => esc(k.split('/')[2])).join(', ')}.`
+        )
+      out.push('')
+    }
+    const planned = (m.planned ?? []).filter(
+      (p) => p.harness === h.name && p.mode === h.mode
+    )
+    const caching = []
+    let waited = false
+    for (const p of planned) {
+      const s = run.scenarios.get(p.key) ?? {
+        requests: [],
+        calls: [],
+        events: []
+      }
+      out.push(`## ${esc(p.scenario)}`, '')
+      if (m.outcomes?.[p.key] !== 'ran') {
+        out.push(
+          `Not run in this smoke run (${esc(m.outcomes?.[p.key] ?? 'no outcome')}).`,
+          ''
+        )
+        continue
+      }
+      const waits = new Set(
+        (s.calls ?? []).filter((c) => c.driverWait).map((c) => c.callId)
+      )
+      const carriesWait = (r) =>
+        waits.size > 0 &&
+        [...waits].some((id) =>
+          JSON.stringify(r.body ?? {}).includes(`"${id}"`)
+        )
+      const served = s.requests.filter(
+        (r) =>
+          r.body && !['count_tokens', 'unserved', 'refused'].includes(r.kind)
+      )
+      const work = served.filter((r) => !carriesWait(r))
+      // Parents' requests first, then each child's: their interleaving
+      // depends on timing, not on the harness.
+      const tagged = work.map((r) => ({ r, who: attribution(r, run) }))
+      const rows = [
+        ...tagged.filter((t) => t.who === 'own'),
+        ...tagged.filter((t) => t.who !== 'own')
+      ]
+      const ph = new Map()
+      const last = new Map()
+      const seenTools = new Map()
+      out.push('#### Requests', '')
+      out.push(
+        '| # | session | route | instructions | tools | NeuroStrata pieces | first change (raw / after placeholders) | cache key |'
+      )
+      out.push('|---|---|---|---|---|---|---|---|')
+      rows.forEach(({ r, who }, i) => {
+        const api = API[r.route] ?? 'anthropic'
+        const compared = who === 'own' || who === 'seen'
+        const sessionKey = `${r.session}`
+        const prev = compared ? last.get(sessionKey) : undefined
+        const found = pieces(r, run, prev)
+        const tools = toolNames(r.body)
+        let toolText
+        if (!seenTools.has(sessionKey) || !compared)
+          toolText = tools.length ? tools.map(esc).join(', ') : 'none'
+        else {
+          const before = seenTools.get(sessionKey)
+          const added = tools.filter((t) => !before.includes(t))
+          const gone = before.filter((t) => !tools.includes(t))
+          toolText =
+            added.length || gone.length
+              ? [
+                  ...added.map((t) => `+${esc(t)}`),
+                  ...gone.map((t) => `−${esc(t)}`)
+                ].join(' ')
+              : before.join() === tools.join()
+                ? 'same'
+                : 'reordered'
+        }
+        if (compared) seenTools.set(sessionKey, tools)
+        const pieceText = found.length
+          ? found
+              .map((f) => {
+                const where = normalize(f.where, ph)
+                const size = f.exact
+                  ? `${f.bytes} B`
+                  : `inside a block of ${f.bytes} B`
+                return `${f.kind} in ${esc(where)} (${size}, ${f.delivery})`
+              })
+              .join('; ')
+          : '—'
+        let change = 'not compared / not compared'
+        if (compared && prev) {
+          const d = firstDifference(prev.body, r.body, ph, api)
+          change = `${esc(d.raw)} / ${esc(d.normalized)}`
+        } else if (compared) {
+          normalize(JSON.stringify(r.body), ph)
+          change = 'first / first'
+        }
+        let key = 'not compared'
+        if (compared) {
+          const k = cacheKey(r.body)
+          const pk = prev && cacheKey(prev.body)
+          key = !k
+            ? 'no cache key'
+            : !prev
+              ? alias(k)
+              : !pk
+                ? `${alias(k)}, previous had none`
+                : `${alias(k)}, ${k === pk ? 'same' : 'changed'}`
+        }
+        const session =
+          who === 'own' ? esc(r.session) : `${esc(r.session)} (${who})`
+        out.push(
+          `| ${i + 1} | ${session} | ${r.route} (${api}) | ${instructionsOf(r.body, api, ph)} | ${toolText} | ${pieceText} | ${change} | ${key} |`
+        )
+        if (compared) last.set(sessionKey, r)
+        if (api === 'anthropic')
+          for (const c of JSON.stringify(r.body).match(
+            /"cache_control":\{[^}]*\}/g
+          ) ?? [])
+            caching.push(
+              `${esc(p.scenario)} request ${i + 1}: \`${esc(normalize(c, ph))}\``
+            )
+      })
+      if (waits.size || (p.scenario === 'child' && h.name === 'codex'))
+        waited = true
+      out.push('')
+      out.push('#### Events', '')
+      const events = (s.events ?? []).map(
+        (e) => `- \`${esc(e.name)}\` (${e.how}, ${esc(e.session)})`
+      )
+      out.push(...(events.length ? events : ['- none recorded']), '')
+      out.push('#### Other requests', '')
+      const other = {}
+      for (const r of s.requests)
+        if (['count_tokens', 'unserved', 'refused'].includes(r.kind) || !r.body)
+          other[r.kind === 'unserved' ? 'other' : r.kind] =
+            (other[r.kind === 'unserved' ? 'other' : r.kind] ?? 0) + 1
+      const list = Object.entries(other).map(([k, n]) => `- ${k}: ${n}`)
+      out.push(...(list.length ? list : ['- none']), '')
+      if (waited && h.name === 'codex' && p.scenario === 'child')
+        out.push(
+          'Where the child was still running, the driver waited for the child with a shell call; the request that carries that call is left out.',
+          ''
+        )
+    }
+    out.push('## Caching', '')
+    out.push(
+      'Each request is compared with the previous request of the same session, part by part in the order the API reads them. That shows what the harness changed between requests, not what a provider caches.',
+      ''
+    )
+    out.push(
+      ...(caching.length
+        ? caching.map((c) => `- ${c}`)
+        : ['- No explicit `cache_control` breakpoints.']),
+      ''
+    )
+    out.push('## Not seen', '')
+    for (const line of [
+      ...NOT_SEEN,
+      ...(h.name === 'codex' ? NOT_SEEN_CODEX : [])
+    ])
+      out.push(`- ${line}`)
+    out.push('')
+    pages.set(file, out.join('\n'))
+  }
+  return pages
+}
+
+// ------------------------------------------------------------ privacy, publish
+
+/** What would make a page or fixture unsafe to commit. */
+export function privacyProblems(text, run) {
+  const problems = []
+  const lines = String(text).split('\n')
+  const hashes = new Set(run?.manifest?.private_names_sha256 ?? [])
+  const checks = [
+    [/(?:^|[\s(`'"=:])\/[\w.@~-]+\/[\w.@~-]+/, 'an absolute Unix path'],
+    [/\b[A-Za-z]:\\|\\\\[\w.-]+/, 'a Windows path'],
+    [/\b[a-z][a-z0-9+.-]*:\/\/[^\s/:@]+:[^\s/@]+@/i, 'a URL with credentials'],
+    [
+      /\bsk-[A-Za-z0-9_-]{6,}|\bghp_[A-Za-z0-9]{6,}|\b[0-9a-fA-F]{32,}\b|[A-Za-z0-9+/]{40,}={0,2}/,
+      'something shaped like a key'
+    ]
+  ]
+  lines.forEach((line, i) => {
+    for (const [pattern, what] of checks)
+      if (pattern.test(line)) problems.push(`line ${i + 1}: ${what}`)
+    for (const word of line.match(/[A-Za-z0-9._-]+/g) ?? [])
+      if (hashes.has(createHash('sha256').update(word).digest('hex'))) {
+        problems.push(`line ${i + 1}: a private name from the run's machine`)
+        break
+      }
+  })
+  return problems
+}
+
+const MAX_PAGE = 200 * 1024
+const sectionAt = (text, offset) =>
+  [...text.slice(0, offset).matchAll(/^## (.+)$/gm)].at(-1)?.[1] ?? 'the header'
+
+/** Writes all pages as one step: a lock, a temporary folder, checks, then a
+ *  swap. On any failure the old pages stay. */
+export async function publish(
+  pages,
+  outDir,
+  { run, writeFile = fs.writeFileSync, waitMs = 10_000 } = {}
+) {
+  const lock = outDir + '.lock'
+  const until = Date.now() + waitMs
+  let fd
+  for (;;) {
+    try {
+      fd = fs.openSync(lock, 'wx')
+      break
+    } catch (e) {
+      if (e.code !== 'EEXIST') throw e
+      if (Date.now() > until)
+        throw new Error(`${outDir} is locked by another run (${lock})`)
+      await new Promise((ok) => setTimeout(ok, 100))
+    }
+  }
+  const parent = path.dirname(outDir)
+  const base = path.basename(outDir)
+  const tmp = `${outDir}.tmp-${process.pid}`
+  const old = `${outDir}.old-${process.pid}`
+  try {
+    fs.mkdirSync(parent, { recursive: true })
+    for (const f of fs.readdirSync(parent))
+      if (f.startsWith(`${base}.tmp-`) || f.startsWith(`${base}.old-`))
+        fs.rmSync(path.join(parent, f), { recursive: true, force: true })
+    const problems = []
+    for (const [name, text] of pages) {
+      if (bytes(text) > MAX_PAGE)
+        problems.push(
+          `${name} is over 200 KB, in section "${sectionAt(text, MAX_PAGE)}"`
+        )
+      for (const p of privacyProblems(text, run)) problems.push(`${name} ${p}`)
+    }
+    if (problems.length)
+      throw new Error(`no page written:\n${problems.join('\n')}`)
+    fs.mkdirSync(tmp)
+    for (const [name, text] of pages) writeFile(path.join(tmp, name), text)
+    const had = fs.existsSync(outDir)
+    if (had) fs.renameSync(outDir, old)
+    try {
+      fs.renameSync(tmp, outDir)
+    } catch (e) {
+      if (had) fs.renameSync(old, outDir)
+      throw e
+    }
+    if (had) fs.rmSync(old, { recursive: true, force: true })
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true })
+    fs.closeSync(fd)
+    fs.rmSync(lock, { force: true })
+  }
+}
+
+async function main() {
+  const { values } = parseArgs({
+    options: {
+      run: { type: 'string' },
+      out: { type: 'string' },
+      partial: { type: 'boolean', default: false }
+    }
+  })
+  if (!values.run || !values.out) {
+    console.error(
+      'usage: node scripts/harness-pages.mjs --run DIR --out DIR [--partial]'
+    )
+    process.exit(2)
+  }
+  const run = await loadRun(values.run, { partial: values.partial })
+  const pages = render(run)
+  await publish(pages, values.out, { run })
+  for (const name of pages.keys())
+    console.log(`wrote ${path.join(values.out, name)}`)
 }
 
 if (
