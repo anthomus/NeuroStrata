@@ -2341,17 +2341,19 @@ function expectCompactionEvent(sessionId) {
     holdContextFor(sessionId, new Promise((resolve) => expectedCompactions.set(sessionId, resolve)));
 }
 /** The stream told how a compaction went: the wait goes on until `report`
- *  is answered, or ends when there is none. */
+ *  is answered, or ends when there is none. False when none was expected. */
 function settleExpectedCompaction(sessionId, report) {
     expectedCompactions.get(sessionId)?.(report);
-    expectedCompactions.delete(sessionId);
+    return expectedCompactions.delete(sessionId);
 }
 /** Marks a session's compaction as being reported: its earlier handoffs are
  *  history at once, and its next context waits for the new ones. */
 function trackCompactionReport(sessionId, report) {
     startHandoffsToShow.delete(sessionId);
-    settleExpectedCompaction(sessionId, report);
-    holdContextFor(sessionId, report);
+    // A hold the hook began goes on as it is, so one compaction holds up one
+    // call only.
+    if (!settleExpectedCompaction(sessionId, report))
+        holdContextFor(sessionId, report);
 }
 /** Waits for a session's compaction report and the start after it, at most
  *  the time both may take; a late answer shows on a later call. */
@@ -2388,6 +2390,17 @@ async function sendOpenCodeReport(client, body, startAfter) {
         reason: 'compact'
     };
     rememberStartHandoffs(start, await client.sendSessionEvent(start, body.folder));
+}
+/** OpenCode: the reports going out, one after another, from the event stream
+ *  and from the compaction hook alike, so a late answer to an older report
+ *  never replaces what a newer one brought. */
+let openCodeReports = Promise.resolve();
+/** Sends a report once the earlier ones are answered. Never rejects. */
+function queueOpenCodeReport(send) {
+    openCodeReports = openCodeReports.then(send).catch((err) => {
+        console.error('neurostrata: session event report failed:', err);
+    });
+    return openCodeReports;
 }
 /** The handoffs a session has not been shown yet, given once. */
 function takeStartHandoffs(sessionId) {
@@ -8713,6 +8726,7 @@ export function resetClientForTesting() {
     startHandoffsToShow.clear();
     compactionReports.clear();
     expectedCompactions.clear();
+    openCodeReports = Promise.resolve();
     openCodeSessionsHere.clear();
     pluginCtx = null;
     resetState();
@@ -9134,20 +9148,25 @@ export async function sessionCompactionHandler(event, config) {
     const streamed = openCodeSessionStream;
     if (streamed && sessionId)
         expectCompactionEvent(sessionId);
+    // A lookup that failed once is tried again at each compaction.
+    if (sessionId)
+        unresolvedSessionLookups.delete(sessionId);
     if (sessionId &&
         sessionParentLookupNeeded(sessionId, effectiveProjectRoot(config)))
         await resolveSessionParent(sessionId, effectiveProjectRoot(config));
     // The event stream reports the compaction (session.compaction.ended),
     // which starts the daemon's recall epoch over; without a stream this
     // hook reports it instead.
-    if (!streamed && sessionId && mcpClient && config.namespace) {
-        const report = sendOpenCodeReport(mcpClient, {
+    const client = mcpClient;
+    if (!streamed && sessionId && client && config.namespace) {
+        const body = {
             namespace: config.namespace,
             session_id: sessionId,
             folder: effectiveProjectRoot(config),
             kind: 'compact'
-        }, sessionOwnsRootSlot(sessionId)).catch(() => undefined);
-        trackCompactionReport(sessionId, report);
+        };
+        const startAfter = sessionOwnsRootSlot(sessionId);
+        trackCompactionReport(sessionId, queueOpenCodeReport(() => sendOpenCodeReport(client, body, startAfter)));
         await awaitCompactionReport(sessionId);
     }
     const scope = workingSetHookScope(config, sessionId);
@@ -10834,7 +10853,6 @@ export async function watchOpenCodeSessions(stream, folder) {
     // Reports go out in order, but the loop never waits on one: a subagent's
     // session.created must be mapped before its first task call, also while
     // the daemon is slow to take an earlier report.
-    let sending = Promise.resolve();
     try {
         for await (const event of events) {
             const body = openCodeSessionReport(event, folder, notOurs);
@@ -10849,13 +10867,9 @@ export async function watchOpenCodeSessions(stream, folder) {
             const startAfter = body.kind === 'compact' &&
                 !body.recall_only &&
                 !unresolvedSessionLookups.has(body.session_id);
-            sending = sending
-                .then(() => sendOpenCodeReport(client, body, startAfter))
-                .catch((err) => {
-                console.error('neurostrata: session event report failed:', err);
-            });
+            const report = queueOpenCodeReport(() => sendOpenCodeReport(client, body, startAfter));
             if (body.kind === 'compact' && !body.recall_only)
-                trackCompactionReport(body.session_id, sending);
+                trackCompactionReport(body.session_id, report);
             else if (told)
                 settleExpectedCompaction(told);
         }
@@ -10874,18 +10888,16 @@ export async function watchOpenCodeSessions(stream, folder) {
             settleExpectedCompaction(session);
             continue;
         }
-        sending = sending
-            .then(async () => {
+        const report = queueOpenCodeReport(async () => {
             // The hook's own lookup may still be out.
             if (sessionParentLookupNeeded(session, folder))
                 await resolveSessionParent(session, folder);
             await sendOpenCodeReport(client, { namespace, session_id: session, folder, kind: 'compact' }, sessionOwnsRootSlot(session));
-        })
-            .catch(() => undefined);
-        trackCompactionReport(session, sending);
+        });
+        trackCompactionReport(session, report);
     }
     // A caller that awaits the watcher sees every report answered.
-    await sending;
+    await openCodeReports;
 }
 /**
  * A hook runner's lifecycle step, the same on every runner: SessionEnd and
