@@ -584,6 +584,10 @@ pub struct EventOutbox {
     /// Process-wide advisory lock. Dropped with the outbox, which releases
     /// the lock and lets a later handle take over (#8).
     instance_lock: std::fs::File,
+    /// Lets one thread at a time into [`Self::with_instance_lock`]. On Linux
+    /// the OS lock belongs to the open file, so two threads on this handle
+    /// would both get it, and the first unlock would drop it for both.
+    op_lock: Mutex<()>,
 }
 
 /// The file operations the append write step needs, behind a trait so a test
@@ -840,6 +844,7 @@ impl EventOutbox {
                 opaque_markers,
             }),
             instance_lock,
+            op_lock: Mutex::new(()),
         };
         let skipped = outbox.corrupt_entries_skipped();
         if skipped > 0 {
@@ -880,6 +885,12 @@ impl EventOutbox {
         &self,
         f: impl FnOnce() -> Result<T, EventOutboxError>,
     ) -> Result<T, EventOutboxError> {
+        // The gate guards no data, so a panic that poisoned it leaves nothing
+        // to distrust: take it anyway. Lock order: gate, OS lock, `inner`.
+        let _turn = self
+            .op_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         lock_instance(&self.instance_lock)?;
         let _unlock = InstanceLockGuard(&self.instance_lock);
         f()
@@ -1851,6 +1862,68 @@ mod tests {
         fs2::FileExt::try_lock_exclusive(&second)
             .expect("the panic must not leak the OS instance lock");
         fs2::FileExt::unlock(&second).expect("release");
+    }
+
+    /// Two threads on one handle take turns, and the second still holds the
+    /// OS lock after the first lets go. On Linux the lock belongs to the open
+    /// file, so without a per-handle gate the second thread would enter at
+    /// once and run unlocked once the first released it, letting another
+    /// handle in alongside.
+    #[test]
+    fn threads_sharing_a_handle_each_hold_the_lock_alone() {
+        let dir = scratch("lock-threads");
+        let outbox = std::sync::Arc::new(EventOutbox::open(&dir).expect("the outbox opens"));
+        let (first_in, first_entered) = std::sync::mpsc::channel();
+        let (let_first_go, first_may_leave) = std::sync::mpsc::channel::<()>();
+        let first = {
+            let outbox = outbox.clone();
+            std::thread::spawn(move || {
+                outbox.with_instance_lock(|| {
+                    first_in.send(()).expect("report entry");
+                    first_may_leave.recv().expect("wait to leave");
+                    Ok(())
+                })
+            })
+        };
+        first_entered.recv().expect("the first thread enters");
+
+        let (second_in, second_entered) = std::sync::mpsc::channel();
+        let (let_second_go, second_may_leave) = std::sync::mpsc::channel::<()>();
+        let second = {
+            let outbox = outbox.clone();
+            std::thread::spawn(move || {
+                outbox.with_instance_lock(|| {
+                    second_in.send(()).expect("report entry");
+                    second_may_leave.recv().expect("wait to leave");
+                    Ok(())
+                })
+            })
+        };
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(
+            second_entered.try_recv().is_err(),
+            "the second thread must wait while the first holds the lock"
+        );
+
+        let_first_go.send(()).expect("release the first thread");
+        first.join().expect("first thread").expect("first section");
+        second_entered.recv().expect("the second thread enters");
+        let other = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(dir.join(INSTANCE_LOCK_FILE_NAME))
+            .expect("lock file");
+        let contended = fs2::FileExt::try_lock_exclusive(&other)
+            .expect_err("another handle must not get in while the second thread works");
+        assert!(crate::util::is_lock_contention(&contended), "{contended}");
+
+        let_second_go.send(()).expect("release the second thread");
+        second
+            .join()
+            .expect("second thread")
+            .expect("second section");
+        fs2::FileExt::try_lock_exclusive(&other).expect("the lock is free afterwards");
+        fs2::FileExt::unlock(&other).expect("release");
     }
 
     #[test]
