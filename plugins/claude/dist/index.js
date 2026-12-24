@@ -8560,6 +8560,20 @@ unknownParent = false) {
     let undetermined = unknownParent;
     // Anything but an absent or false mark is no proof the record was read.
     const unreadable = (rec) => 'corrupt_downgraded' in rec && rec.corrupt_downgraded !== false;
+    // A holder record nobody can read: marked damaged, or an agent_id that is
+    // neither absent nor a name.
+    const damaged = (rec) => unreadable(rec) || (rec.agent_id != null && !asString(rec.agent_id)?.trim());
+    // In progress under this session, or under an OpenCode child's own id,
+    // whoever the holder record says holds it.
+    const sessionsRow = (rec) => !!session &&
+        asString(rec.status) === 'in_progress' &&
+        (taskRank(rec, null, session, projectRoot) >= OWN_TASK_RANK ||
+            (!!sessionId &&
+                sessionId !== session &&
+                taskRank(rec, null, sessionId, projectRoot) >= OWN_TASK_RANK));
+    // A damaged task of this session may be another subagent's: it is never
+    // given, and the brief says the task could not be determined.
+    const damagedOwn = (rec) => sessionsRow(rec) && damaged(rec);
     try {
         // This caller's tasks, best first.
         const ranked = [];
@@ -8567,21 +8581,11 @@ unknownParent = false) {
             for (const rec of await taskListUntil({ ...listing, include_prompt_injection: false }, deadline)) {
                 const rank = ownRank(rec);
                 const id = asString(rec.id);
-                // A session's row whose agent_id is no name has a holder record
-                // nobody can read: like a damaged one, it is never used and the
-                // brief says the task could not be determined.
-                if (id &&
-                    rec.agent_id != null &&
-                    !asString(rec.agent_id)?.trim() &&
-                    taskRank(rec, null, session, projectRoot) >= OWN_TASK_RANK) {
-                    undetermined = true;
+                if (!id)
                     continue;
-                }
-                if (!rank || !id)
-                    continue;
-                if (unreadable(rec))
+                if (damagedOwn(rec))
                     undetermined = true;
-                else
+                else if (rank)
                     ranked.push({ id, rank });
             }
             ranked.sort((a, b) => b.rank - a.rank);
@@ -8594,10 +8598,10 @@ unknownParent = false) {
             goldenRules = reply.goldenRules;
             // The filter also finds tasks that only mention the id.
             const own = reply.rows.find((rec) => asString(rec.id) === id);
-            if (own && unreadable(own))
+            if (own && damagedOwn(own))
                 undetermined = true;
             // Gone from the caller between the two requests: the next one.
-            if (!own || !ownRank(own) || unreadable(own))
+            if (!own || damaged(own) || !ownRank(own))
                 continue;
             const injection = asString(own.subagent_prompt_injection);
             if (!injection?.trim())
