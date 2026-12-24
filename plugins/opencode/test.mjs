@@ -1529,7 +1529,7 @@ test('an opencode session sees the handoffs its start reply names', async () => 
 
 /** A daemon that answers each start with the note current at that time: a
  *  compaction writes a new one, as the real daemon does. */
-async function handoffDaemon({ delay = 0 } = {}) {
+async function handoffDaemon({ delay = 0, state = { delay } } = {}) {
   const reports = []
   let note = 'handoff (end): BEFORE'
   const server = http.createServer((req, res) => {
@@ -1539,7 +1539,8 @@ async function handoffDaemon({ delay = 0 } = {}) {
       const report = req.url === '/session/event' ? JSON.parse(body) : null
       if (report) {
         reports.push(report)
-        if (delay) await new Promise((r) => setTimeout(r, delay))
+        if (state.hang) return
+        if (state.delay) await new Promise((r) => setTimeout(r, state.delay))
         if (report.kind === 'compact') note = 'handoff (compact): AFTER'
       }
       const handoffs =
@@ -1655,10 +1656,13 @@ test('opencode without an event stream shows the handoff after a compaction', as
       directory: root,
       session: {
         hook: (name, fn) => sessionHooks.set(name, fn),
-        get: async ({ sessionID }) => ({
-          id: sessionID,
-          ...(sessionID === 'ses_child' ? { parentID: 'ses_h' } : {})
-        })
+        get: async ({ sessionID }) => {
+          if (sessionID === 'ses_unknown') throw new Error('lookup failed')
+          return {
+            id: sessionID,
+            ...(sessionID === 'ses_child' ? { parentID: 'ses_h' } : {})
+          }
+        }
       },
       tool: { hook() {} },
       config: {
@@ -1671,17 +1675,152 @@ test('opencode without an event stream shows the handoff after a compaction', as
     const event = { sessionID: 'ses_h', system: [], messages: [] }
     await sessionHooks.get('context')(event)
     assert.match(JSON.stringify(event.system), /AFTER/)
-    // A subagent starts nothing.
+    // A subagent, or a session the host cannot place, starts nothing.
     await sessionHooks.get('compaction')({ sessionID: 'ses_child' })
+    await sessionHooks.get('compaction')({ sessionID: 'ses_unknown' })
     assert.deepEqual(
       daemon.reports.map((r) => [r.kind, r.session_id, r.reason]),
       [
         ['compact', 'ses_h', undefined],
         ['start', 'ses_h', 'compact'],
-        ['compact', 'ses_child', undefined]
+        ['compact', 'ses_child', undefined],
+        ['compact', 'ses_unknown', undefined]
       ]
     )
   } finally {
+    daemon.close()
+    resetModuleState()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+/** An open event stream a test feeds, and a session's context as the model
+ *  gets it. */
+async function openStreamSession(daemon, root, session = {}) {
+  const sessionHooks = new Map()
+  const queue = []
+  let wake = () => {}
+  let closed = false
+  await plugin.setup({
+    directory: root,
+    session: { hook: (name, fn) => sessionHooks.set(name, fn), ...session },
+    tool: { hook() {} },
+    config: {
+      endpoint: daemon.endpoint,
+      namespace: 'LifecycleNs',
+      bearerToken: 't'
+    },
+    event: {
+      subscribe: () => ({
+        async *[Symbol.asyncIterator]() {
+          while (!closed) {
+            while (queue.length) yield queue.shift()
+            await new Promise((r) => (wake = r))
+          }
+        }
+      })
+    }
+  })
+  return {
+    send: (type, data) => {
+      queue.push({
+        type,
+        data: { location: { directory: root }, ...data }
+      })
+      wake()
+    },
+    compacting: (sessionID) => sessionHooks.get('compaction')({ sessionID }),
+    context: async (sessionID) => {
+      const event = { sessionID, system: [], messages: [] }
+      await sessionHooks.get('context')(event)
+      return JSON.stringify(event.system)
+    },
+    close: () => {
+      closed = true
+      wake()
+    }
+  }
+}
+
+test('opencode: a first call that beats the compaction event waits for it', async () => {
+  const state = { delay: 0 }
+  const daemon = await handoffDaemon({ state })
+  const root = canonicalTempDir('ns-opencode-compact-race-')
+  mkdirSync(join(root, '.git'))
+  mkdirSync(join(root, '.NeuroStrata'))
+  let oc
+  try {
+    oc = await openStreamSession(daemon, root)
+    const { send, compacting, context } = oc
+    send('session.created', { sessionID: 'ses_h' })
+    let system = ''
+    for (let i = 0; i < 100 && !system.includes('BEFORE'); i++) {
+      system = await context('ses_h')
+      await new Promise((r) => setTimeout(r, 20))
+    }
+    // OpenCode runs the hook, publishes the end and asks for the next call's
+    // context without waiting for the plugin to read the event.
+    await compacting('ses_h')
+    const first = context('ses_h')
+    await new Promise((r) => setTimeout(r, 100))
+    send('session.compaction.ended', { sessionID: 'ses_h', reason: 'auto' })
+    system = await first
+    assert.match(system, /AFTER/)
+    assert.doesNotMatch(system, /BEFORE/)
+
+    // A failed compaction wrote no note: the wait ends and the last stays.
+    await compacting('ses_h')
+    let asked = Date.now()
+    const failed = context('ses_h')
+    send('session.compaction.failed', { sessionID: 'ses_h', reason: 'auto' })
+    assert.match(await failed, /AFTER/)
+    assert.ok(Date.now() - asked < 1000, `${Date.now() - asked} ms`)
+
+    // A daemon that does not answer holds the call up for 3 s at most.
+    state.hang = true
+    await compacting('ses_h')
+    send('session.compaction.ended', { sessionID: 'ses_h', reason: 'auto' })
+    asked = Date.now()
+    system = await context('ses_h')
+    const waited = Date.now() - asked
+    assert.ok(waited < 4500, `${waited} ms`)
+    assert.doesNotMatch(system, /BEFORE|AFTER/)
+  } finally {
+    oc?.close()
+    daemon.close()
+    resetModuleState()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('opencode starts nothing for a subagent it knows only from the saved parents', async () => {
+  const daemon = await handoffDaemon()
+  const root = canonicalTempDir('ns-opencode-compact-child-')
+  mkdirSync(join(root, '.git'))
+  mkdirSync(join(root, '.NeuroStrata'))
+  let oc
+  try {
+    oc = await openStreamSession(daemon, root)
+    oc.send('session.created', { sessionID: 'ses_child', parentID: 'ses_h' })
+    await new Promise((r) => setTimeout(r, 50))
+    oc.close()
+    // The plugin loads again; the stream names the child only when it ends a
+    // compaction.
+    resetModuleState()
+    oc = await openStreamSession(daemon, root)
+    oc.send('session.compaction.ended', { sessionID: 'ses_child' })
+    oc.send('session.compaction.ended', { sessionID: 'ses_h' })
+    await settle(daemon.reports, 3)
+    assert.deepEqual(
+      daemon.reports.map((r) => [r.kind, r.session_id, r.recall_only]),
+      [
+        ['compact', 'ses_child', true],
+        ['compact', 'ses_h', undefined],
+        ['start', 'ses_h', undefined]
+      ]
+    )
+  } finally {
+    oc?.close()
     daemon.close()
     resetModuleState()
     rmSync(root, { recursive: true, force: true })

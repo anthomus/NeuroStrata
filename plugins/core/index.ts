@@ -2715,6 +2715,43 @@ function rememberStartHandoffs(
  *  after each is answered. */
 const compactionReports = new Map<string, Promise<unknown>>()
 
+/** OpenCode: ends the wait [expectCompactionEvent] began, by session id. */
+const expectedCompactions = new Map<
+  string,
+  (report?: Promise<unknown>) => void
+>()
+
+/** Makes a session's next context wait for `report`. */
+function holdContextFor(sessionId: string, report: Promise<unknown>): void {
+  compactionReports.set(sessionId, report)
+  const done = () => {
+    if (compactionReports.get(sessionId) === report)
+      compactionReports.delete(sessionId)
+  }
+  report.then(done, done)
+}
+
+/** The compaction hook ran: OpenCode asks for the next context right after
+ *  it publishes the end, maybe before the plugin reads that event, so the
+ *  wait begins here. */
+function expectCompactionEvent(sessionId: string): void {
+  settleExpectedCompaction(sessionId)
+  holdContextFor(
+    sessionId,
+    new Promise((resolve) => expectedCompactions.set(sessionId, resolve))
+  )
+}
+
+/** The stream told how a compaction went: the wait goes on until `report`
+ *  is answered, or ends when there is none. */
+function settleExpectedCompaction(
+  sessionId: string,
+  report?: Promise<unknown>
+): void {
+  expectedCompactions.get(sessionId)?.(report)
+  expectedCompactions.delete(sessionId)
+}
+
 /** Marks a session's compaction as being reported: its earlier handoffs are
  *  history at once, and its next context waits for the new ones. */
 function trackCompactionReport(
@@ -2722,12 +2759,8 @@ function trackCompactionReport(
   report: Promise<unknown>
 ): void {
   startHandoffsToShow.delete(sessionId)
-  compactionReports.set(sessionId, report)
-  const done = () => {
-    if (compactionReports.get(sessionId) === report)
-      compactionReports.delete(sessionId)
-  }
-  report.then(done, done)
+  settleExpectedCompaction(sessionId, report)
+  holdContextFor(sessionId, report)
 }
 
 /** Waits for a session's compaction report and the start after it, at most
@@ -2747,6 +2780,7 @@ async function awaitCompactionReport(
   clearTimeout(timer)
   if (compactionReports.get(sessionId) === report)
     compactionReports.delete(sessionId)
+  settleExpectedCompaction(sessionId)
 }
 
 /**
@@ -10805,6 +10839,7 @@ export function resetClientForTesting(): void {
   mcpClient = undefined
   startHandoffsToShow.clear()
   compactionReports.clear()
+  expectedCompactions.clear()
   openCodeSessionsHere.clear()
   pluginCtx = null
   resetState()
@@ -11310,6 +11345,7 @@ export async function sessionCompactionHandler(
 ): Promise<void> {
   const sessionId = asString(event?.sessionID ?? event?.session_id)
   incrementSessionEpoch(sessionId)
+  if (openCodeSessionStream && sessionId) expectCompactionEvent(sessionId)
   if (
     sessionId &&
     sessionParentLookupNeeded(sessionId, effectiveProjectRoot(config))
@@ -11327,10 +11363,10 @@ export async function sessionCompactionHandler(
         folder: effectiveProjectRoot(config),
         kind: 'compact'
       },
-      !sessionParents.has(sessionId)
+      sessionOwnsRootSlot(sessionId)
     ).catch(() => undefined)
     trackCompactionReport(sessionId, report)
-    await report
+    await awaitCompactionReport(sessionId)
   }
   const scope = workingSetHookScope(config, sessionId)
   if (!scope || wsReadParent(scope).status !== 'valid') return
@@ -13232,6 +13268,7 @@ export function openCodeSessionReport(
       // its file touches were recorded under its own id.
       if (
         elsewhere ||
+        sessionParents.has(session) ||
         notOurs.has(session) ||
         (!where && !openCodeSessionsHere.has(session))
       ) {
@@ -13266,6 +13303,16 @@ export function openCodeSessionReport(
   }
 }
 
+/** The session whose compaction an event says ended or failed. */
+function compactionOutcomeSession(event: unknown): string | undefined {
+  const e = asRecord(event)
+  const type = asString(e.type)
+  return type === 'session.compaction.ended' ||
+    type === 'session.compaction.failed'
+    ? asString(asRecord(e.data).sessionID)
+    : undefined
+}
+
 /**
  * Reads OpenCode's event stream (`ctx.event.subscribe()` returns an async
  * iterable) for the life of the plugin and reports each mapped event. A
@@ -13287,7 +13334,11 @@ export async function watchOpenCodeSessions(
     for await (const event of events) {
       const body = openCodeSessionReport(event, folder, notOurs)
       const client = mcpClient
-      if (!body || !client) continue
+      const told = compactionOutcomeSession(event)
+      if (!body || !client) {
+        if (told) settleExpectedCompaction(told)
+        continue
+      }
       sending = sending
         .then(() => sendOpenCodeReport(client, body))
         .catch((err) => {
@@ -13295,10 +13346,14 @@ export async function watchOpenCodeSessions(
         })
       if (body.kind === 'compact' && !body.recall_only)
         trackCompactionReport(body.session_id, sending)
+      else if (told) settleExpectedCompaction(told)
     }
   } catch {
     // The stream is a convenience: without it OpenCode claims age out.
   }
+  // No event will end these waits any more.
+  for (const session of [...expectedCompactions.keys()])
+    settleExpectedCompaction(session)
   // A caller that awaits the watcher sees every report answered.
   await sending
 }
