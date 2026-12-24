@@ -887,10 +887,19 @@ impl EventOutbox {
         &self,
         f: impl FnOnce() -> Result<T, EventOutboxError>,
     ) -> Result<T, EventOutboxError> {
+        self.with_instance_lock_within(INSTANCE_LOCK_TIMEOUT, f)
+    }
+
+    /// [`Self::with_instance_lock`] with its own time limit.
+    fn with_instance_lock_within<T>(
+        &self,
+        timeout: std::time::Duration,
+        f: impl FnOnce() -> Result<T, EventOutboxError>,
+    ) -> Result<T, EventOutboxError> {
         // Lock order: gate, OS lock, `inner`. One deadline covers the gate and
         // the OS lock, so a thread behind a wedged holder on this handle times
         // out like one behind another handle.
-        let deadline = std::time::Instant::now() + INSTANCE_LOCK_TIMEOUT;
+        let deadline = std::time::Instant::now() + timeout;
         let _turn = loop {
             match self.op_lock.try_lock() {
                 Ok(turn) => break turn,
@@ -902,7 +911,7 @@ impl EventOutbox {
                         return Err(EventOutboxError::Io(std::io::Error::new(
                             std::io::ErrorKind::TimedOut,
                             format!(
-                                "outbox advisory lock: another thread on this handle still held it after {INSTANCE_LOCK_TIMEOUT:?}"
+                                "outbox advisory lock: another thread on this handle still held it after {timeout:?}"
                             ),
                         )));
                     }
@@ -1898,7 +1907,7 @@ mod tests {
         let first = {
             let outbox = outbox.clone();
             std::thread::spawn(move || {
-                outbox.with_instance_lock(|| {
+                outbox.with_instance_lock_within(std::time::Duration::from_secs(60), || {
                     first_in.send(()).expect("report entry");
                     first_may_leave.recv().expect("wait to leave");
                     Ok(())
@@ -1914,7 +1923,7 @@ mod tests {
             let outbox = outbox.clone();
             std::thread::spawn(move || {
                 second_starts.send(()).expect("report the attempt");
-                outbox.with_instance_lock(|| {
+                outbox.with_instance_lock_within(std::time::Duration::from_secs(60), || {
                     second_in.send(()).expect("report entry");
                     second_may_leave.recv().expect("wait to leave");
                     Ok(())
@@ -1971,21 +1980,33 @@ mod tests {
         };
         holder_entered.recv().expect("the holder enters");
 
-        let started = std::time::Instant::now();
-        let err = outbox
-            .with_instance_lock(|| Ok(()))
-            .expect_err("a wedged holder must not be waited on forever");
+        let (waited, waiter_done) = std::sync::mpsc::channel();
+        let waiter = {
+            let outbox = outbox.clone();
+            std::thread::spawn(move || {
+                let started = std::time::Instant::now();
+                let outcome = outbox.with_instance_lock(|| Ok(()));
+                waited
+                    .send((outcome, started.elapsed()))
+                    .expect("report the outcome");
+            })
+        };
+        // Bounded, and the holder is released before any assertion, so a
+        // waiter that hangs fails the test instead of hanging it.
+        let outcome = waiter_done.recv_timeout(std::time::Duration::from_secs(10));
+        let_holder_go.send(()).expect("release the holder");
+        let (outcome, elapsed) = outcome.expect("the waiter must give up, not hang");
+        waiter.join().expect("waiter thread");
+        let err = outcome.expect_err("a wedged holder must not be waited on forever");
         assert!(
             matches!(err, EventOutboxError::Io(ref e) if e.kind() == std::io::ErrorKind::TimedOut),
             "the timeout is a clear error: {err:?}"
         );
         assert!(
-            started.elapsed() >= INSTANCE_LOCK_TIMEOUT,
-            "the caller waited before giving up: {:?}",
-            started.elapsed()
+            elapsed >= INSTANCE_LOCK_TIMEOUT,
+            "the caller waited before giving up: {elapsed:?}"
         );
 
-        let_holder_go.send(()).expect("release the holder");
         holder
             .join()
             .expect("holder thread")
