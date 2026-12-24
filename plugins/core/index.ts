@@ -2951,6 +2951,32 @@ function expendablePendingEvent(
   return !list.some((o) => o !== e && pendingPairPartner(e, o))
 }
 
+/** Whether the queue was read and no longer holds this report. A queue that
+ *  cannot be read says nothing, and the daemon takes a replay as a no-op. */
+function pendingSessionEventGone(
+  projectRoot: string,
+  id: string,
+  now: number,
+  owned: (e: PendingSessionEvent) => boolean
+): boolean {
+  let gone = false
+  mutateSessionFileLocked(
+    projectRoot,
+    sessionStatePath(projectRoot),
+    (current) => {
+      gone = !livePendingEvents(
+        current?.pending_events,
+        now,
+        Number.POSITIVE_INFINITY,
+        undefined,
+        owned
+      ).some((e) => e.id === id)
+      return undefined
+    }
+  )
+  return gone
+}
+
 /** The pending reports still worth sending, oldest first: a report queued
  *  again after a failure must not go out after one queued meanwhile.
  *  Entries dated beyond the future skew are not live (P3-18). Past the cap
@@ -3478,12 +3504,7 @@ export class NeuroStrataMCPClient {
       // Another flush may have delivered it while an earlier one was out.
       if (
         e !== pending[0] &&
-        !readPendingSessionEvents(
-          projectRoot,
-          now,
-          Number.POSITIVE_INFINITY,
-          owned
-        ).some((left) => left.id === e.id)
+        pendingSessionEventGone(projectRoot, e.id, now, owned)
       )
         continue
       const dropped = startHandoffsDropped.get(e.body.session_id)

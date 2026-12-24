@@ -19695,6 +19695,59 @@ describe('session start, end and compaction reports', () => {
     assert.match(shown, /NEW/)
   })
 
+  it('a queue that cannot be read between two reports leaves none of them out', async () => {
+    const sent = []
+    let answering = false
+    let root
+    const server = http.createServer((req, res) => {
+      let text = ''
+      req.on('data', (c) => (text += c))
+      req.on('end', () => {
+        const report = req.url === '/session/event' ? JSON.parse(text) : null
+        if (report && answering) {
+          sent.push([report.kind, report.session_id])
+          // A break marker that is a folder: every lock is refused at once.
+          mkdirSync(
+            join(root, '.NeuroStrata', 'active_session.json.lock.break'),
+            { recursive: true }
+          )
+        }
+        res.writeHead(report && !answering ? 503 : 200, {
+          'Content-Type': 'application/json'
+        })
+        res.end(
+          JSON.stringify(
+            report
+              ? { ok: answering, did: [], skipped: null, handoffs: [] }
+              : { jsonrpc: '2.0', id: 1, result: {} }
+          )
+        )
+      })
+    })
+    await new Promise((done) => server.listen(0, '127.0.0.1', done))
+    root = await project(`http://127.0.0.1:${server.address().port}/mcp`)
+    try {
+      await reportSessionStart({ session_id: 'ses-a', source: 'startup' }, {})
+      await compactB()
+      answering = true
+      await handleHookEvent({
+        hook_event_name: 'PreToolUse',
+        tool_name: 'mcp__neurostrata__neurostrata_search_memory',
+        session_id: 'ses-c',
+        tool_input: { namespace: 'LifecycleNs', query: 'parser' }
+      })
+      assert.deepEqual(sent, [
+        ['start', 'ses-a'],
+        ['compact', 'ses-b']
+      ])
+    } finally {
+      server.closeAllConnections?.()
+      server.close()
+      lifecycleReset()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
   it('a per-event hook sends a queued handover twice before the guard, as the task listing did', async () => {
     // A clear queues the end of ses-a and the start of ses-b. In the next
     // hook process the first send fails once; the guard must still see ses-b,
