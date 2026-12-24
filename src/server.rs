@@ -13335,13 +13335,14 @@ async fn handle_supersede_memory(
     // hide the replacement for good.
     let committed_follow_up = if old_payload.memory_type == "task" {
         match crate::task::staged_follow_up_committed(&store, namespace, id, &old_payload).await {
-            Some(false) => {
+            Err(e) => return format!("Failed to read memory {}: {}", id, e),
+            Ok(Some(false)) => {
                 return format!(
                     "ERROR: task {} is a staged follow-up whose parent has not committed it yet; it cannot be replaced until then.",
                     id
                 );
             }
-            committed => committed == Some(true),
+            Ok(committed) => committed == Some(true),
         }
     } else {
         false
@@ -13382,13 +13383,10 @@ async fn handle_supersede_memory(
     let mut new_payload = old_payload.clone();
     new_payload.content = content.to_string();
     if committed_follow_up {
-        if let Some(task) = new_payload
-            .metadata
-            .get_mut("task")
-            .and_then(Value::as_object_mut)
-        {
-            task.remove("follow_up_staged");
-        }
+        new_payload = match crate::task::open_committed_follow_up(id, new_payload) {
+            Ok(opened) => opened,
+            Err(e) => return format!("ERROR: {e}"),
+        };
     }
     // Caller-supplied exact_edge_targets/vault_source must not suppress AC4
     // precheck or impersonate trusted vault provenance. Preserve exact-edge
@@ -24226,6 +24224,8 @@ mod tests {
         /// `canonical` reads as if an older binary had left it at `legacy`,
         /// and the next `misses` reads of `canonical` find nothing.
         legacy_spelling: std::sync::Mutex<Option<(String, String, usize)>>,
+        /// Reads of this id fail.
+        unreadable: std::sync::Mutex<Option<String>>,
     }
 
     impl GateStore {
@@ -24245,6 +24245,7 @@ mod tests {
                 release: release.clone(),
                 fail_next_get: std::sync::atomic::AtomicBool::new(false),
                 legacy_spelling: std::sync::Mutex::new(None),
+                unreadable: std::sync::Mutex::new(None),
             });
             (store, started, release)
         }
@@ -24363,6 +24364,9 @@ mod tests {
             {
                 anyhow::bail!("injected read failure");
             }
+            if self.unreadable.lock().unwrap().as_deref() == Some(id) {
+                anyhow::bail!("injected read failure");
+            }
             let mapped = {
                 let mut spelling = self.legacy_spelling.lock().unwrap();
                 match spelling.as_mut() {
@@ -24431,6 +24435,7 @@ mod tests {
             release: Arc::new(tokio::sync::Notify::new()),
             fail_next_get: std::sync::atomic::AtomicBool::new(false),
             legacy_spelling: std::sync::Mutex::new(None),
+            unreadable: std::sync::Mutex::new(None),
         });
         let store: Arc<dyn VectorStore> = gate.clone();
         let id = task_titled(&store, "the task").await;
@@ -24738,6 +24743,7 @@ mod tests {
             release: Arc::new(tokio::sync::Notify::new()),
             fail_next_get: std::sync::atomic::AtomicBool::new(false),
             legacy_spelling: std::sync::Mutex::new(None),
+            unreadable: std::sync::Mutex::new(None),
         });
         let store: Arc<dyn VectorStore> = gate.clone();
         let seed = task_titled(&store, "the task").await;
@@ -24799,6 +24805,8 @@ mod tests {
         let (vector, mut row) = store.get("probe", &child).await.unwrap().unwrap();
         row.metadata["task"]["spawned_from"] = serde_json::json!(parent);
         row.metadata["task"]["follow_up_staged"] = serde_json::json!(true);
+        // Parked as an older completion stored it.
+        row.metadata["task"]["status"] = serde_json::json!("done");
         store.upsert("probe", &child, vector, row).await.unwrap();
         let supersede = |content: &str| {
             handle_supersede_memory(
@@ -24828,6 +24836,7 @@ mod tests {
             "{}",
             replacement.metadata
         );
+        assert_eq!(replacement.metadata["task"]["status"], "open");
         let claimed = claim_as(store.clone(), new_id.clone(), "ses_a").await;
         let claimed: Value = serde_json::from_str(&claimed).unwrap_or_else(|_| panic!("{claimed}"));
         assert_eq!(claimed["claimed"], true);
@@ -24866,6 +24875,47 @@ mod tests {
                 "ERROR: task {child} was replaced by {new_id}. Complete {new_id} instead."
             ))
         );
+    }
+
+    /// A failed read of a staged child's parent is reported as a read error,
+    /// not as "not committed", and nothing changes.
+    #[tokio::test]
+    async fn a_failed_parent_read_stops_a_staged_child_supersede() {
+        let (inner, _) = store_with_one_rule("probe").await;
+        let gate = Arc::new(GateStore {
+            inner,
+            armed: std::sync::atomic::AtomicBool::new(false),
+            started: Arc::new(tokio::sync::Notify::new()),
+            release: Arc::new(tokio::sync::Notify::new()),
+            fail_next_get: std::sync::atomic::AtomicBool::new(false),
+            legacy_spelling: std::sync::Mutex::new(None),
+            unreadable: std::sync::Mutex::new(None),
+        });
+        let store: Arc<dyn VectorStore> = gate.clone();
+        let parent = task_titled(&store, "the parent").await;
+        let child = task_titled(&store, "the child").await;
+        let (vector, mut row) = store.get("probe", &child).await.unwrap().unwrap();
+        row.metadata["task"]["spawned_from"] = serde_json::json!(parent);
+        row.metadata["task"]["follow_up_staged"] = serde_json::json!(true);
+        store.upsert("probe", &child, vector, row).await.unwrap();
+        let (_, before) = store.get("probe", &child).await.unwrap().unwrap();
+        *gate.unreadable.lock().unwrap() = Some(parent.clone());
+        let reply = handle_supersede_memory(
+            serde_json::json!({ "id": child, "namespace": "probe", "content": "reworded" }),
+            Arc::new(StubEmbedder),
+            store.clone(),
+            quiet_bus(),
+        )
+        .await;
+        *gate.unreadable.lock().unwrap() = None;
+        assert!(
+            reply.starts_with(&format!(
+                "Failed to read memory {child}: could not read parent task {parent}"
+            )),
+            "{reply}"
+        );
+        let (_, after) = store.get("probe", &child).await.unwrap().unwrap();
+        assert_eq!(after.metadata, before.metadata);
     }
 
     /// An explicit null `contained_by` on a task supersede keeps the parent:
@@ -25005,6 +25055,7 @@ mod tests {
             release: Arc::new(tokio::sync::Notify::new()),
             fail_next_get: std::sync::atomic::AtomicBool::new(false),
             legacy_spelling: std::sync::Mutex::new(None),
+            unreadable: std::sync::Mutex::new(None),
         });
         let store: Arc<dyn VectorStore> = gate.clone();
         let seed = task_titled(&store, "the task").await;

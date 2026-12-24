@@ -1422,6 +1422,11 @@ async fn note_session_tasks(
                 continue;
             }
         };
+        // Replaced since the listing: the row is closed, and its claim lives
+        // on in the replacement.
+        if gate::is_retired(&task.payload.metadata, w.now) {
+            continue;
+        }
         // Re-read under the lock: another session may have claimed it since.
         let Some(mut held) = held_claim(&task, session) else {
             continue;
@@ -1739,6 +1744,11 @@ async fn hand_over_session(
                 continue;
             }
         };
+        // Replaced since the listing: the row is closed, and its claim lives
+        // on in the replacement.
+        if gate::is_retired(&task.payload.metadata, now) {
+            continue;
+        }
         let Some(mut c) = handover_candidate(&task, old, principal, now) else {
             // Raced between listing and the lock (P3-15): the holder is
             // live again in this folder — report the start as not applied
@@ -2180,6 +2190,8 @@ mod tests {
         fail_writes: AtomicBool,
         fail_list: AtomicBool,
         fail_write_id: std::sync::Mutex<Option<String>>,
+        /// A listing taken earlier, returned instead of a fresh one.
+        stale_list: std::sync::Mutex<Option<Vec<crate::traits::SearchResult>>>,
     }
 
     impl crate::traits::AsAny for FlakyStore {
@@ -2307,6 +2319,9 @@ mod tests {
             if self.fail_list.load(Ordering::SeqCst) {
                 anyhow::bail!("injected list failure");
             }
+            if let Some(rows) = self.stale_list.lock().unwrap().clone() {
+                return Ok(rows);
+            }
             self.inner.list(namespace, user_id, memory_type).await
         }
 
@@ -2414,6 +2429,52 @@ mod tests {
         );
     }
 
+    /// A task replaced after the session listing is closed: an end or a
+    /// handover that reads it under the lock leaves it as it is, since its
+    /// claim lives on in the replacement.
+    #[tokio::test]
+    async fn session_writes_skip_a_task_replaced_after_the_listing() {
+        let f = fixture().await;
+        seed(&f.store, "t-1", ("ses-a", None), &f.root(), NOW).await;
+        seed(&f.store, "t-2", ("ses-b", None), &f.root(), NOW).await;
+        send(&f, "admin", event("end", "ses-b", &f.root()), NOW + 1).await;
+        let flaky = Arc::new(FlakyStore {
+            inner: f.store.clone(),
+            fail_writes: AtomicBool::new(false),
+            fail_list: AtomicBool::new(false),
+            fail_write_id: std::sync::Mutex::new(None),
+            stale_list: std::sync::Mutex::new(None),
+        });
+        let store: Arc<dyn VectorStore> = flaky.clone();
+        let listing = f.store.list(NS, None, Some("task")).await.unwrap();
+        for id in ["t-1", "t-2"] {
+            let (vector, mut row) = f.store.get(NS, id).await.unwrap().unwrap();
+            row.metadata["valid_to"] = json!(NOW - 10);
+            row.metadata["superseded_by"] = json!(format!("{id}-new"));
+            f.store.upsert(NS, id, vector, row).await.unwrap();
+        }
+        *flaky.stale_list.lock().unwrap() = Some(listing);
+        let (_, t1) = f.store.get(NS, "t-1").await.unwrap().unwrap();
+        let (_, t2) = f.store.get(NS, "t-2").await.unwrap().unwrap();
+
+        let end = SessionEvent::from_json(&event("end", "ses-a", &f.root()));
+        handle_session_event_at(end, store.clone(), "admin", NOW + 5).await;
+        let mut start = event("start", "ses-c", &f.root());
+        start["replaces"] = json!("ses-b");
+        handle_session_event_at(
+            SessionEvent::from_json(&start),
+            store.clone(),
+            "admin",
+            NOW + 6,
+        )
+        .await;
+
+        let (_, t1_after) = f.store.get(NS, "t-1").await.unwrap().unwrap();
+        let (_, t2_after) = f.store.get(NS, "t-2").await.unwrap().unwrap();
+        assert_eq!(t1_after.metadata, t1.metadata);
+        assert_eq!(t2_after.metadata, t2.metadata);
+    }
+
     /// A write the store refuses is not acknowledged, so the plugin keeps
     /// the report; the replay finishes the work, and a replay of a report
     /// already applied changes nothing.
@@ -2426,6 +2487,7 @@ mod tests {
             fail_writes: AtomicBool::new(true),
             fail_list: AtomicBool::new(false),
             fail_write_id: std::sync::Mutex::new(None),
+            stale_list: std::sync::Mutex::new(None),
         });
         let store: Arc<dyn VectorStore> = flaky.clone();
         let end = SessionEvent::from_json(&event("end", "ses-a", &f.root()));
@@ -5335,6 +5397,7 @@ mod tests {
             fail_writes: AtomicBool::new(false),
             fail_list: AtomicBool::new(false),
             fail_write_id: std::sync::Mutex::new(Some("t-2".to_string())),
+            stale_list: std::sync::Mutex::new(None),
         });
         let store: Arc<dyn VectorStore> = flaky.clone();
         let end = SessionEvent::from_json(&event("end", "ses-a", &f.root()));
@@ -5375,6 +5438,7 @@ mod tests {
             fail_writes: AtomicBool::new(false),
             fail_list: AtomicBool::new(false),
             fail_write_id: std::sync::Mutex::new(Some("t-2".to_string())),
+            stale_list: std::sync::Mutex::new(None),
         });
         let store: Arc<dyn VectorStore> = flaky.clone();
         let end = SessionEvent::from_json(&event("end", "ses-a", &f.root()));

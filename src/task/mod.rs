@@ -1546,18 +1546,63 @@ async fn follow_up_may_proceed(
     follow_up_committed(store, namespace, id, &parent).await
 }
 
-/// For a staged follow-up, whether its parent has committed it; `None` for
-/// any other task.
+/// For a staged follow-up, whether its parent has committed it; `Ok(None)`
+/// for any other task. A failed read of the parent is an error, not "not
+/// committed".
 pub(crate) async fn staged_follow_up_committed(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
     id: &str,
     payload: &MemoryPayload,
-) -> Option<bool> {
-    if spawned_from_of(payload).is_none() || !follow_up_is_staged(payload) {
-        return None;
+) -> Result<Option<bool>, String> {
+    let Some(parent) = spawned_from_of(payload) else {
+        return Ok(None);
+    };
+    if !follow_up_is_staged(payload) {
+        return Ok(None);
     }
-    Some(follow_up_may_proceed(store, namespace, id, payload).await)
+    let parent_row = store
+        .get(namespace, &parent)
+        .await
+        .map_err(|e| format!("could not read parent task {}: {}", parent, e))?;
+    Ok(Some(parent_row.is_some_and(|(_, p)| {
+        p.metadata
+            .get("task")
+            .and_then(|t| t.get("committed_follow_ups"))
+            .and_then(Value::as_array)
+            .is_some_and(|ids| ids.iter().any(|v| v.as_str() == Some(id)))
+    })))
+}
+
+/// The replacement of a committed staged child, as activation would leave
+/// it: the staged flag cleared and the parked row opened.
+pub(crate) fn open_committed_follow_up(
+    id: &str,
+    mut payload: MemoryPayload,
+) -> Result<MemoryPayload, String> {
+    if let Some(t) = payload
+        .metadata
+        .get_mut("task")
+        .and_then(Value::as_object_mut)
+    {
+        t.remove("follow_up_staged");
+    }
+    let task = Task {
+        id: id.to_string(),
+        payload: payload.clone(),
+    };
+    if task.status() == Status::Open {
+        return Ok(payload);
+    }
+    let ctx = Ctx {
+        reason: FOLLOW_UP_ACTIVATED_NOTE.to_string(),
+        extraction_edge_exists: false,
+        actor: "system".to_string(),
+        session: String::new(),
+    };
+    apply(&task, Status::Open, &ctx)
+        .map(|t| t.payload)
+        .map_err(|e| format!("could not open follow-up {}: {}", id, e))
 }
 
 /// Outcome of one [`activate_legacy_staged_follow_ups`] pass. `activated`
@@ -8284,15 +8329,25 @@ async fn record_graph_query_inner(
     if count_task {
         if let Some(r) = rows
             .iter()
-            .filter(|r| gate::is_task(r) && gate::task_status(r) == Status::InProgress)
+            .filter(|r| {
+                gate::is_task(r)
+                    && !gate::is_retired(&r.payload.metadata, now)
+                    && gate::task_status(r) == Status::InProgress
+            })
             .min_by(|a, b| a.id.cmp(&b.id))
         {
             let lock = claim_lock(&r.id);
             let _guard = lock.lock().await;
             if let Ok(Some((vec, mut payload))) = store.get(&ns, &r.id).await {
+                // A row replaced since the listing is closed: the evidence
+                // belongs on the replacement.
+                let retired = gate::is_retired(&payload.metadata, chrono::Utc::now().timestamp());
                 let obj = task_obj_mut(&mut payload);
                 // Re-check under the lock: the task may have left in_progress.
-                if obj.get("status").and_then(Value::as_str) == Some(Status::InProgress.as_str()) {
+                if !retired
+                    && obj.get("status").and_then(Value::as_str)
+                        == Some(Status::InProgress.as_str())
+                {
                     let count = obj
                         .get("graph_queries_count")
                         .and_then(|v| v.as_i64())
@@ -40159,6 +40214,47 @@ exit 0
         let pass = activate_legacy_staged_follow_ups(&store).await;
         assert!(!pass.activated.contains(&child2), "{:?}", pass.activated);
         assert_eq!(status_of(&store, "MyProj", &child2).await, Status::Done);
+    }
+
+    /// Graph-query bookkeeping credits the live task, never a replaced row
+    /// that still reads in progress.
+    #[tokio::test]
+    async fn graph_query_bookkeeping_skips_a_replaced_task() {
+        let store = store_with_namespace("MyProj").await;
+        let first = create_task(&store, "MyProj", "first", 2).await;
+        let second = create_task(&store, "MyProj", "second", 2).await;
+        for id in [&first, &second] {
+            let (vector, mut row) = store.get("MyProj", id).await.unwrap().unwrap();
+            row.metadata["task"]["status"] = json!("in_progress");
+            store.upsert("MyProj", id, vector, row).await.unwrap();
+        }
+        let (old, live) = if first < second {
+            (first, second)
+        } else {
+            (second, first)
+        };
+        // The lower id, which the bookkeeping would pick, is replaced.
+        let (vector, mut row) = store.get("MyProj", &old).await.unwrap().unwrap();
+        row.metadata["valid_to"] = json!(chrono::Utc::now().timestamp());
+        row.metadata["superseded_by"] = json!(live);
+        store.upsert("MyProj", &old, vector, row).await.unwrap();
+        let (_, before) = store.get("MyProj", &old).await.unwrap().unwrap();
+
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join(".NeuroStrata")).unwrap();
+        record_graph_query_with_root(
+            &store,
+            "MyProj",
+            "neurostrata_locate",
+            "q",
+            tmp.path().to_str(),
+        )
+        .await;
+
+        let (_, after) = store.get("MyProj", &old).await.unwrap().unwrap();
+        assert_eq!(after.metadata, before.metadata);
+        let (_, credited) = store.get("MyProj", &live).await.unwrap().unwrap();
+        assert_eq!(credited.metadata["task"]["graph_queries_count"], json!(1));
     }
 
     /// A replaced follow-up is closed: activation leaves it as history, and
