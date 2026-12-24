@@ -54,8 +54,8 @@ amount of extra recording that it needs.
 
 ## How it lands
 
-1. **The smoke suite as built:** upstream #946, with the follow-up cases (task
-   0q5c) folded in. Merged.
+1. **The smoke suite as built:** upstream #946, with the follow-up cases (neurostrata-0q5c) folded
+   in. Merged.
 2. **The harness pages:** a small PR from main, after the first one
    merges.
 
