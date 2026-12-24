@@ -13466,8 +13466,14 @@ async fn handle_supersede_memory(
         // value wholesale; anything absent carries over -- and the reply names
         // every carried value, because "superseded with X" while leaving a
         // stale pointer is the confident-wrong-answer failure again.
+        // A task's parent changes only through task_update: the guard above
+        // refuses a value, and an explicit null keeps the inherited parent.
+        let task_row = old_payload.memory_type == "task";
         for key in ["governs", "related_to", "contained_by"] {
-            if let Some(v) = arguments.get(key) {
+            let supplied = arguments
+                .get(key)
+                .filter(|v| !(task_row && key == "contained_by" && v.is_null()));
+            if let Some(v) = supplied {
                 obj.insert(key.to_string(), v.clone());
                 replaced.push(key.to_string());
             } else if key == "governs" && locations_wrote_governs {
@@ -24190,9 +24196,10 @@ mod tests {
         started: Arc<tokio::sync::Notify>,
         release: Arc<tokio::sync::Notify>,
         fail_next_get: std::sync::atomic::AtomicBool,
-        /// `(legacy, canonical)`: while set, the row stored at `canonical`
-        /// reads as if an older binary had left it at `legacy`.
-        legacy_spelling: std::sync::Mutex<Option<(String, String)>>,
+        /// `(legacy, canonical, misses)`: while set, the row stored at
+        /// `canonical` reads as if an older binary had left it at `legacy`,
+        /// and the next `misses` reads of `canonical` find nothing.
+        legacy_spelling: std::sync::Mutex<Option<(String, String, usize)>>,
     }
 
     impl GateStore {
@@ -24330,14 +24337,21 @@ mod tests {
             {
                 anyhow::bail!("injected read failure");
             }
-            let spelling = self.legacy_spelling.lock().unwrap().clone();
-            if let Some((legacy, canonical)) = spelling {
-                if id == canonical {
-                    return Ok(None);
+            let mapped = {
+                let mut spelling = self.legacy_spelling.lock().unwrap();
+                match spelling.as_mut() {
+                    Some((_, canonical, misses)) if id == canonical.as_str() && *misses > 0 => {
+                        *misses -= 1;
+                        return Ok(None);
+                    }
+                    Some((legacy, canonical, _)) if id == legacy.as_str() => {
+                        Some(canonical.clone())
+                    }
+                    _ => None,
                 }
-                if id == legacy {
-                    return self.inner.get(ns, &canonical).await;
-                }
+            };
+            if let Some(canonical) = mapped {
+                return self.inner.get(ns, &canonical).await;
             }
             self.inner.get(ns, id).await
         }
@@ -24685,6 +24699,106 @@ mod tests {
         assert_eq!(holder_of(&store, &new_id).await.as_deref(), Some("ses_a"));
     }
 
+    /// Claim, update and complete lock the row the id resolved to. When the
+    /// locked read resolves it to a different row (the canonical row after a
+    /// row an older binary left under another spelling), nothing changes.
+    #[tokio::test]
+    async fn task_writers_stop_when_the_id_resolves_to_another_row() {
+        let (inner, _) = store_with_one_rule("probe").await;
+        let gate = Arc::new(GateStore {
+            inner,
+            armed: std::sync::atomic::AtomicBool::new(false),
+            started: Arc::new(tokio::sync::Notify::new()),
+            release: Arc::new(tokio::sync::Notify::new()),
+            fail_next_get: std::sync::atomic::AtomicBool::new(false),
+            legacy_spelling: std::sync::Mutex::new(None),
+        });
+        let store: Arc<dyn VectorStore> = gate.clone();
+        let seed = task_titled(&store, "the task").await;
+        let (vector, row) = store.get("probe", &seed).await.unwrap().unwrap();
+        for (n, op) in ["claim", "update", "complete"].into_iter().enumerate() {
+            let canonical = format!("probe::t{n}");
+            let legacy = format!("PROBE::t{n}");
+            store
+                .upsert("probe", &canonical, vector.clone(), row.clone())
+                .await
+                .unwrap();
+            let (_, before) = store.get("probe", &canonical).await.unwrap().unwrap();
+            // The resolve before the lock misses the canonical row once.
+            *gate.legacy_spelling.lock().unwrap() = Some((legacy.clone(), canonical.clone(), 1));
+            let reply =
+                match op {
+                    "claim" => claim_as(store.clone(), legacy.clone(), "ses_a").await,
+                    "update" => crate::task::handle_task_update(
+                        serde_json::json!({ "namespace": "probe", "id": legacy, "note": "a note" }),
+                        Arc::new(StubEmbedder),
+                        store.clone(),
+                    )
+                    .await,
+                    _ => crate::task::handle_task_complete(
+                        serde_json::json!({
+                            "namespace": "probe",
+                            "id": legacy,
+                            "memory": { "content": "the lesson of this work" }
+                        }),
+                        Arc::new(StubEmbedder),
+                        store.clone(),
+                        None,
+                        quiet_bus(),
+                    )
+                    .await
+                    .unwrap_or_else(|e| e),
+                };
+            *gate.legacy_spelling.lock().unwrap() = None;
+            assert_eq!(
+                reply,
+                format!(
+                    "ERROR: task {legacy} changed while it was read; nothing was changed. Retry."
+                ),
+                "{op}"
+            );
+            let (_, after) = store.get("probe", &canonical).await.unwrap().unwrap();
+            assert_eq!(after.metadata, before.metadata, "{op}");
+        }
+    }
+
+    /// An explicit null `contained_by` on a task supersede keeps the parent:
+    /// only task_update changes it.
+    #[tokio::test]
+    async fn a_null_contained_by_keeps_a_task_parent() {
+        let (store, _) = store_with_one_rule("probe").await;
+        let parent = task_titled(&store, "the parent").await;
+        let reply = crate::task::handle_task_create(
+            serde_json::json!({ "namespace": "probe", "title": "the child", "parent_id": parent }),
+            Arc::new(StubEmbedder),
+            store.clone(),
+        )
+        .await;
+        let reply: Value = serde_json::from_str(&reply).expect("create replies with json");
+        let child = reply["id"].as_str().expect("id").to_string();
+        let (_, old) = store.get("probe", &child).await.unwrap().unwrap();
+        assert!(
+            old.metadata.get("contained_by").is_some(),
+            "{}",
+            old.metadata
+        );
+        let reply = handle_supersede_memory(
+            serde_json::json!({
+                "id": child,
+                "namespace": "probe",
+                "content": "the child, reworded",
+                "contained_by": null
+            }),
+            Arc::new(StubEmbedder),
+            store.clone(),
+            quiet_bus(),
+        )
+        .await;
+        let new_id = new_id_from(&reply);
+        let (_, new) = store.get("probe", &new_id).await.unwrap().unwrap();
+        assert_eq!(new.metadata["contained_by"], old.metadata["contained_by"]);
+    }
+
     /// A rename of a replaced task names the replacement even when the title
     /// cannot be embedded.
     #[tokio::test]
@@ -24796,7 +24910,8 @@ mod tests {
             .await
             .unwrap();
         let (_, before) = store.get("probe", &canonical).await.unwrap().unwrap();
-        *gate.legacy_spelling.lock().unwrap() = Some((legacy.clone(), canonical.clone()));
+        *gate.legacy_spelling.lock().unwrap() =
+            Some((legacy.clone(), canonical.clone(), usize::MAX));
         let started = Arc::new(tokio::sync::Notify::new());
         let release = Arc::new(tokio::sync::Notify::new());
         let supersede = tokio::spawn(handle_supersede_memory(

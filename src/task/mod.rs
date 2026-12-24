@@ -1797,6 +1797,24 @@ async fn resolve_task_effective_id(
     }
 }
 
+/// [`load_task`] under the claim lock taken on `locked`. The read resolves the
+/// id again, and another spelling can now find a different row (a canonical
+/// row stored since an older binary left this one), whose claims the lock does
+/// not hold: nothing is changed then.
+async fn load_locked_task(
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+    locked: &str,
+) -> Result<(Task, Vec<f32>), String> {
+    let (task, vector) = load_task(store, namespace, locked).await?;
+    if task.id != locked {
+        return Err(format!(
+            "ERROR: task {locked} changed while it was read; nothing was changed. Retry."
+        ));
+    }
+    Ok((task, vector))
+}
+
 async fn load_task(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
@@ -9971,7 +9989,7 @@ pub async fn task_claim_with_delivery(
     let lock = claim_lock(&effective_id);
     let _claim_guard = lock.lock().await;
 
-    let (mut task, vector) = match load_task(&store, &namespace, &effective_id).await {
+    let (mut task, vector) = match load_locked_task(&store, &namespace, &effective_id).await {
         Ok(found) => found,
         Err(e) => return e,
     };
@@ -10636,7 +10654,7 @@ pub async fn handle_task_update(
         None => None,
     };
 
-    let (mut task, mut vector) = match load_task(&store, &namespace, &effective_id).await {
+    let (mut task, mut vector) = match load_locked_task(&store, &namespace, &effective_id).await {
         Ok(found) => found,
         Err(e) => return e,
     };
@@ -12198,7 +12216,7 @@ pub async fn handle_task_complete(
     let complete_lock = claim_lock(&effective_id);
     let _complete_guard = complete_lock.lock().await;
 
-    let (task, vector) = load_task(&store, &namespace, &id).await?;
+    let (task, vector) = load_locked_task(&store, &namespace, &effective_id).await?;
     let id = task.id.clone();
     if !follow_up_may_proceed(&store, &namespace, &id, &task.payload).await {
         return Err(format!(
