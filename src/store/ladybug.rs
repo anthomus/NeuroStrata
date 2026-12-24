@@ -23656,6 +23656,27 @@ mod store_identity;
 mod ontology_projection_tx_tests;
 
 #[cfg(test)]
+impl LadybugStore {
+    /// One admitted write turn that sets `entered` once it holds the turn and
+    /// then keeps it until `release` is set, for tests that need a write
+    /// under way.
+    pub(crate) async fn hold_write_turn_for_test(
+        &self,
+        entered: Arc<std::sync::atomic::AtomicBool>,
+        release: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<()> {
+        self.write_with_deadline("a held test write", move |_conn| {
+            entered.store(true, std::sync::atomic::Ordering::SeqCst);
+            while !release.load(std::sync::atomic::Ordering::SeqCst) {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Ok(())
+        })
+        .await
+    }
+}
+
+#[cfg(test)]
 mod writes_finished_tests {
     use super::*;
     use std::sync::atomic::Ordering::SeqCst;

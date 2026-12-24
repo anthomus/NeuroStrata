@@ -14798,6 +14798,7 @@ describe('working-set GC hook, recall, and fail-soft integration', () => {
       const corrected = await hook()
       assert.ok(corrected.includes('alpha rule, corrected'))
       assert.ok(!corrected.includes('bravo rule'))
+      assert.ok(!/alpha rule(?!, corrected)/.test(corrected))
     } finally {
       rmSync(root, { recursive: true, force: true })
       resetModuleState()

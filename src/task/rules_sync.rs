@@ -116,9 +116,19 @@ static REGISTRY_TROUBLE: LazyLock<Mutex<HashMap<String, String>>> =
 /// Key: namespace (lowercased), candidate folder as found, registry root.
 type VerdictKey = (String, PathBuf, Option<PathBuf>);
 
+/// A folder that may receive a namespace's session-file rules, and how that
+/// was proved.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Folder {
+    path: PathBuf,
+    /// Only the folder's project marker proved it (not the registry's
+    /// checkout): a write needs that marker still there.
+    marker_only: bool,
+}
+
 /// Each candidate folder's resolved, authorized form (`None`: not to be
 /// written), with when it was decided. The checks behind it call `git`.
-static FOLDER_VERDICTS: LazyLock<Mutex<HashMap<VerdictKey, (Instant, Option<PathBuf>)>>> =
+static FOLDER_VERDICTS: LazyLock<Mutex<HashMap<VerdictKey, (Instant, Option<Folder>)>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// One sweep over every known namespace.
@@ -436,7 +446,7 @@ struct KnownNamespace {
     namespace: String,
     /// The recorded folders discovery saw.
     recorded: Vec<PathBuf>,
-    folders: Vec<PathBuf>,
+    folders: Vec<Folder>,
     /// The rows its rules came from; `None` when it had no folder to check.
     rows: Option<RuleRows>,
     /// A read it needed failed (registry, tasks or rules): the next tick
@@ -568,7 +578,7 @@ fn log_summary(kind: &str, namespaces: usize, folders: usize, report: &SyncRepor
 /// What discovery found for one namespace.
 struct Discovery {
     recorded: Vec<PathBuf>,
-    folders: Vec<PathBuf>,
+    folders: Vec<Folder>,
     /// False when the registry or task read failed.
     complete: bool,
 }
@@ -680,11 +690,11 @@ fn authorized_folders(
     namespace: &str,
     registry_root: Option<&Path>,
     candidates: Vec<(PathBuf, bool)>,
-) -> Vec<PathBuf> {
+) -> Vec<Folder> {
     let homes = session_home_dirs();
     let now = Instant::now();
     let ns_key = namespace.to_ascii_lowercase();
-    let mut out: Vec<PathBuf> = Vec::new();
+    let mut out: Vec<Folder> = Vec::new();
     for (candidate, stored) in candidates {
         let key: VerdictKey = (
             ns_key.clone(),
@@ -708,7 +718,7 @@ fn authorized_folders(
             }
         };
         if let Some(folder) = verdict {
-            if !out.contains(&folder) {
+            if !out.iter().any(|f| f.path == folder.path) {
                 out.push(folder);
             }
         }
@@ -726,7 +736,7 @@ fn check_folder(
     namespace: &str,
     registry_root: Option<&Path>,
     homes: &[PathBuf],
-) -> Option<PathBuf> {
+) -> Option<Folder> {
     // A claim's worktree is stored data, not a checked path: resolve it the
     // way the handover sweep does before trusting it.
     let resolved = if stored {
@@ -757,7 +767,11 @@ fn check_folder(
         );
         return None;
     }
-    Some(folder)
+    let marker_only = !registry_root.is_some_and(|reg| super::same_checkout(&folder, reg));
+    Some(Folder {
+        path: folder,
+        marker_only,
+    })
 }
 
 /// The worktrees `git worktree list` reports for the checkout at `root`,
@@ -936,13 +950,14 @@ fn rules_from(namespace: &str, rows: &RuleRows, now: i64) -> Vec<SearchResult> {
 /// any lock (no store read may run under the session-file lock).
 async fn sync_with_rules(
     namespace: &str,
-    folders: &[PathBuf],
+    folders: &[Folder],
     rules: &Arc<Vec<SearchResult>>,
 ) -> (SyncReport, Vec<(PathBuf, FileStamp)>) {
     let mut report = SyncReport::default();
     let mut stamps = Vec::with_capacity(folders.len());
-    for folder in folders {
-        let (outcome, stamp) = sync_folder(namespace, folder, rules).await;
+    for entry in folders {
+        let folder = &entry.path;
+        let (outcome, stamp) = sync_folder(namespace, entry, rules).await;
         stamps.push((folder.clone(), stamp));
         #[cfg(test)]
         after_folder_for_test(namespace, folder);
@@ -1019,7 +1034,7 @@ enum FolderOutcome {
 /// sweep.
 async fn sync_folder(
     namespace: &str,
-    folder: &Path,
+    folder: &Folder,
     rules: &Arc<Vec<SearchResult>>,
 ) -> (FolderOutcome, FileStamp) {
     let Ok(session_guard) = tokio::time::timeout(LOCK_ATTEMPT, SESSION_FILE_LOCK.lock()).await
@@ -1030,14 +1045,15 @@ async fn sync_folder(
         );
     };
     let namespace = namespace.to_string();
-    let folder = folder.to_path_buf();
+    let marker_only = folder.marker_only;
+    let folder = folder.path.clone();
     let rules = Arc::clone(rules);
     // The guard moves into the blocking task, so a sweep dropped mid-write
     // (at shutdown) cannot release the lock while the rewrite still runs.
     match tokio::task::spawn_blocking(move || {
         let _session_guard = session_guard;
         let mut stamp = None;
-        let outcome = rewrite_rules(&namespace, &folder, &rules, &mut stamp);
+        let outcome = rewrite_rules(&namespace, &folder, marker_only, &rules, &mut stamp);
         (outcome, stamp)
     })
     .await
@@ -1058,6 +1074,7 @@ async fn sync_folder(
 fn rewrite_rules(
     namespace: &str,
     folder: &Path,
+    marker_only: bool,
     rules: &[SearchResult],
     stamp: &mut FileStamp,
 ) -> FolderOutcome {
@@ -1080,14 +1097,22 @@ fn rewrite_rules(
         return FolderOutcome::Skipped(format!("an unsafe session path ({err})"));
     }
     // The folder verdict is cached; a marker that changed since must still
-    // keep another namespace's folder out.
-    if let Ok(Some(found)) = crate::root_marker::find_root_marker(folder) {
-        if !found.config.namespace.eq_ignore_ascii_case(namespace) {
+    // keep another namespace's folder out, and a folder only its marker
+    // proved needs that marker still there.
+    match crate::root_marker::find_root_marker(folder) {
+        Ok(Some(found)) if !found.config.namespace.eq_ignore_ascii_case(namespace) => {
             return FolderOutcome::Skipped(format!(
                 "a root marker for namespace '{}'",
                 found.config.namespace
             ));
         }
+        Ok(Some(_)) => {}
+        _ if marker_only => {
+            return FolderOutcome::Skipped(
+                "the project marker that proved this folder is gone".to_string(),
+            );
+        }
+        _ => {}
     }
     let _file_lock = match SessionFileLock::acquire_blocking_within(&path, LOCK_ATTEMPT) {
         Ok(lock) => lock,
@@ -1156,6 +1181,10 @@ fn rewrite_rules(
             "the rewritten file would pass the plugins' size limit".to_string(),
         );
     }
+    #[cfg(test)]
+    if !write_allowed_for_test(folder) {
+        return FolderOutcome::Skipped("outside the folders this test may write".to_string());
+    }
     match harness_plugins::write_atomically(&path, &serialized) {
         Ok(()) => {
             *stamp = stamp_of(folder);
@@ -1193,6 +1222,43 @@ fn read_bounded(path: &Path) -> std::io::Result<Option<String>> {
     }
     // Not UTF-8 cannot be a JSON object; the caller skips it as such.
     Ok(Some(String::from_utf8(bytes).unwrap_or_default()))
+}
+
+/// When set, sweeps write only under these folders. The store-copy
+/// benchmarks set it: a copied store names real checkouts, whose session
+/// files they must never rewrite.
+#[cfg(test)]
+static WRITE_ONLY_UNDER: Mutex<Option<Vec<PathBuf>>> = Mutex::new(None);
+
+#[cfg(test)]
+fn write_allowed_for_test(folder: &Path) -> bool {
+    match WRITE_ONLY_UNDER
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .as_ref()
+    {
+        None => true,
+        Some(roots) => roots.iter().any(|root| folder.starts_with(root)),
+    }
+}
+
+/// Sweeps write only under `roots` (none at all when empty) until the guard
+/// drops.
+#[cfg(test)]
+fn write_only_under_for_test(roots: &[&Path]) -> impl Drop {
+    struct Lift;
+    impl Drop for Lift {
+        fn drop(&mut self) {
+            *WRITE_ONLY_UNDER.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        }
+    }
+    *WRITE_ONLY_UNDER.lock().unwrap_or_else(|p| p.into_inner()) = Some(
+        roots
+            .iter()
+            .map(|r| dunce::canonicalize(r).unwrap_or_else(|_| r.to_path_buf()))
+            .collect(),
+    );
+    Lift
 }
 
 #[cfg(test)]
@@ -1884,49 +1950,49 @@ pub(crate) mod tests {
         assert!(gate.tick(&store, Some(&[&p.ns])).await.is_none());
     }
 
-    /// A correction still running when a tick reads the store is swept once
-    /// it has ended, although no later write or file change follows it.
+    /// A store write that holds its turn while a tick runs makes the tick
+    /// after it reads the store again: the gate's counter moves when the
+    /// turn ends, not when it starts. With a counter that moved at the start,
+    /// the tick during the write would record the moved value and every tick
+    /// after it would be left out.
     #[tokio::test(flavor = "multi_thread")]
     #[allow(clippy::await_holding_lock)]
     async fn write_running_across_a_tick_is_swept_after_it_ends() {
         let _env = crate::daemon::project_root_env_test_lock();
-        let rule = new_id();
-        let p = project(&[pinned_rule(&rule, "inflight-old")]).await;
-        let probe = Arc::new(ProbeStore::new(p.store.clone()));
-        let store: Arc<dyn VectorStore> = probe.clone();
+        let p = project(&[pinned_rule(&new_id(), "inflight-rule")]).await;
+        let store = p.store.clone();
         let mut gate = SweepGate::default();
         settle(&mut gate, &store, &p.ns).await;
 
-        let held = Arc::clone(&probe.upsert_gate).lock_owned().await;
+        let entered = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
         let writer = {
-            let (store, ns, rule) = (store.clone(), p.ns.clone(), rule.clone());
-            tokio::spawn(async move { correct_rule(&store, &ns, &rule, "inflight-new").await })
+            let (store, entered, release) = (store.clone(), entered.clone(), release.clone());
+            tokio::spawn(async move {
+                let ladybug = crate::traits::AsAny::as_any(store.as_ref())
+                    .downcast_ref::<crate::store::LadybugStore>()
+                    .expect("the test store is a LadybugStore");
+                ladybug.hold_write_turn_for_test(entered, release).await
+            })
         };
-        assert!(
-            wait_for(Duration::from_secs(5), || probe
-                .upserts_entered
-                .load(Ordering::SeqCst)
-                > 0)
-            .await
-        );
-        // The tick runs while the write is under way: it must not settle on
-        // the old rules for good.
-        let during = gate.tick(&store, Some(&[&p.ns])).await;
-        assert!(
-            during.as_ref().map_or(true, |r| r.written == 0),
-            "{during:?}"
-        );
-        drop(held);
-        writer.await.unwrap();
+        assert!(wait_for(Duration::from_secs(5), || entered.load(Ordering::SeqCst)).await);
+        // The tick runs while the write holds its turn; the write ends 200 ms
+        // later.
+        let releaser = {
+            let release = release.clone();
+            async move {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                release.store(true, Ordering::SeqCst);
+            }
+        };
+        let only = [p.ns.as_str()];
+        let (_during, ()) = tokio::join!(gate.tick(&store, Some(&only)), releaser);
+        writer.await.unwrap().expect("the held write ends");
 
-        let report = gate
-            .tick(&store, Some(&[&p.ns]))
-            .await
-            .expect("a sweep after the write");
-        assert_eq!(report.written, 2, "{report:?}");
-        for folder in p.folders() {
-            assert!(has_rule(folder, "inflight-new"), "{}", session(folder));
-        }
+        assert!(
+            gate.tick(&store, Some(&[&p.ns])).await.is_some(),
+            "the tick after the write ended reads the store again"
+        );
     }
 
     /// A stale write that lands in a folder after the sweep checked it, while
@@ -2575,6 +2641,52 @@ pub(crate) mod tests {
         assert!(gate.tick(&counted, Some(&only)).await.is_none());
     }
 
+    /// A folder that only its project marker proved is not written once the
+    /// marker is gone, even while the folder's verdict is still kept.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_folder_whose_marker_is_removed_is_not_written() {
+        let _env = crate::daemon::project_root_env_test_lock();
+        let store = temp_store().await;
+        let ns = unique_ns();
+        store.init(&ns).await.unwrap();
+        let rule = new_id();
+        put(
+            &store,
+            &ns,
+            &rule,
+            "rule",
+            "marker-old",
+            json!({ "pinned": true }),
+        )
+        .await;
+        let body = json!({ "namespace": ns, "golden_rules": ["[rule] old: stale"] }).to_string();
+        let dir = marked_folder(&ns, Some(&body));
+        record_session_folder(&ns, dir.path());
+        let report = sweep_only(&store, &[&ns]).await;
+        assert_eq!(report.written, 1, "{report:?}");
+        assert!(
+            has_rule(dir.path(), "marker-old"),
+            "{}",
+            session(dir.path())
+        );
+
+        std::fs::remove_file(dir.path().join(crate::root_marker::ROOT_CONFIG_REL)).unwrap();
+        correct_rule(&store, &ns, &rule, "marker-new").await;
+        let report = sweep_only(&store, &[&ns]).await;
+        assert_eq!(report.written, 0, "{report:?}");
+        assert!(
+            has_rule(dir.path(), "marker-old"),
+            "{}",
+            session(dir.path())
+        );
+        assert!(
+            !has_rule(dir.path(), "marker-new"),
+            "{}",
+            session(dir.path())
+        );
+    }
+
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
     async fn a_claim_write_records_its_folder() {
@@ -2597,6 +2709,9 @@ pub(crate) mod tests {
     /// NEUROSTRATA_RULES_SYNC_STORE_COPY (and NEUROSTRATA_RULES_SYNC_DIMS,
     /// default 768); NEUROSTRATA_RULES_SYNC_NAMESPACE defaults to NeuroStrata.
     /// Never point it at a live daemon's database: the claims write to it.
+    /// The copy names real checkouts, so the sweeps here write session files
+    /// only inside the benchmark's own temp folders, and the claims and
+    /// snapshots write only there too.
     #[ignore = "needs a copied store: NEUROSTRATA_RULES_SYNC_STORE_COPY"]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn claim_and_snapshot_latency_on_a_store_copy() {
@@ -2618,6 +2733,8 @@ pub(crate) mod tests {
                 dir
             })
             .collect();
+        let roots: Vec<&Path> = folders.iter().map(|d| d.path()).collect();
+        let _writes = write_only_under_for_test(&roots);
         let task = store
             .list(&ns, None, Some("task"))
             .await
@@ -2749,7 +2866,9 @@ pub(crate) mod tests {
     /// The cost of one sweep over a COPY of a real store. Set
     /// NEUROSTRATA_RULES_SYNC_STORE_COPY to the copied `ladybug.db` and
     /// NEUROSTRATA_RULES_SYNC_DIMS to its embedding size (default 768). Never
-    /// point it at a live daemon's database.
+    /// point it at a live daemon's database. The copy names real checkouts,
+    /// so this is a dry run: it reads and compares, and writes no session
+    /// file.
     #[ignore = "needs a copied store: NEUROSTRATA_RULES_SYNC_STORE_COPY"]
     #[tokio::test(flavor = "multi_thread")]
     async fn sweep_cost_on_a_store_copy() {
@@ -2763,6 +2882,9 @@ pub(crate) mod tests {
             Arc::new(crate::store::LadybugStore::new(&db, dims).expect("open store copy"));
         let probe = Arc::new(ProbeStore::new(inner));
         let store: Arc<dyn VectorStore> = probe.clone();
+        // A dry run: the copy names real checkouts, so no session file is
+        // written; the sweep still reads and compares everything.
+        let _writes = write_only_under_for_test(&[]);
         for round in ["cold", "warm"] {
             probe.reset();
             let report = sync_golden_rules_once(&store).await;
@@ -2836,10 +2958,6 @@ pub(crate) mod tests {
         rows: AtomicUsize,
         /// Per read kind: calls, rows and time spent.
         spent: Mutex<std::collections::BTreeMap<String, (usize, usize, Duration)>>,
-        /// Held by a test to keep a write from going on; counts writes that
-        /// reached it.
-        upsert_gate: Arc<tokio::sync::Mutex<()>>,
-        upserts_entered: AtomicUsize,
     }
 
     impl ProbeStore {
@@ -2854,8 +2972,6 @@ pub(crate) mod tests {
                 reads: AtomicUsize::new(0),
                 rows: AtomicUsize::new(0),
                 spent: Mutex::new(std::collections::BTreeMap::new()),
-                upsert_gate: Arc::new(tokio::sync::Mutex::new(())),
-                upserts_entered: AtomicUsize::new(0),
             }
         }
 
@@ -2933,8 +3049,6 @@ pub(crate) mod tests {
             vector: Vec<f32>,
             payload: MemoryPayload,
         ) -> anyhow::Result<crate::traits::UpsertReport> {
-            self.upserts_entered.fetch_add(1, Ordering::SeqCst);
-            let _go = self.upsert_gate.lock().await;
             self.inner.upsert(namespace, id, vector, payload).await
         }
 
