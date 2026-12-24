@@ -1494,23 +1494,28 @@ fn committed_follow_ups(memories: &[SearchResult]) -> HashSet<String> {
 
 /// True when the parent has committed this follow-up. Reads the parent's
 /// commit list, not its current status, so reopening a parent cannot strand
-/// work the earlier completion already made visible. A missing or unreadable
-/// parent keeps the child uncommitted -- the conservative default.
+/// work the earlier completion already made visible. A missing parent keeps
+/// the child uncommitted -- the conservative default; a failed read is an
+/// error, not "not committed".
 async fn follow_up_committed(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
     child_id: &str,
     parent_id: &str,
-) -> bool {
+) -> Result<bool, String> {
     match store.get(namespace, parent_id).await {
-        Ok(Some((_, parent))) => parent
-            .metadata
-            .get("task")
-            .and_then(|t| t.get("committed_follow_ups"))
-            .and_then(Value::as_array)
-            .map(|ids| ids.iter().any(|v| v.as_str() == Some(child_id)))
-            .unwrap_or(false),
-        _ => false,
+        Ok(Some((_, parent))) => Ok(parent.memory_type == "task"
+            && parent
+                .metadata
+                .get("task")
+                .and_then(|t| t.get("committed_follow_ups"))
+                .and_then(Value::as_array)
+                .is_some_and(|ids| ids.iter().any(|v| v.as_str() == Some(child_id)))),
+        Ok(None) => Ok(false),
+        Err(e) => Err(format!(
+            "ERROR: could not read parent task {} of {}: {}",
+            parent_id, child_id, e
+        )),
     }
 }
 
@@ -1533,20 +1538,33 @@ fn follow_up_is_staged(payload: &MemoryPayload) -> bool {
 /// after an upgrade would strand it). A flagged child needs its parent's
 /// commit list to name it, so a flagged row with no parent stays parked; a
 /// flagged child of a done parent with no list waits for recovery, which
-/// opens it.
+/// opens it. A failed read of the parent is returned as the error, so the
+/// caller reports it instead of a staged-child refusal.
 async fn follow_up_may_proceed(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
     id: &str,
     payload: &MemoryPayload,
-) -> bool {
+) -> Result<bool, String> {
     if !follow_up_is_staged(payload) {
-        return true;
+        return Ok(true);
     }
     let Some(parent) = spawned_from_of(payload) else {
-        return false;
+        return Ok(false);
     };
     follow_up_committed(store, namespace, id, &parent).await
+}
+
+/// Removes the staged flag from a committed child that a claim or update
+/// moves on.
+fn clear_staged_flag(payload: &mut MemoryPayload) {
+    if let Some(t) = payload
+        .metadata
+        .get_mut("task")
+        .and_then(Value::as_object_mut)
+    {
+        t.remove("follow_up_staged");
+    }
 }
 
 /// " of <parent>" for a staged follow-up's refusals, or " with no parent
@@ -1559,7 +1577,9 @@ fn staged_parent_phrase(payload: &MemoryPayload) -> String {
 }
 
 /// Whether a parent row commits the staged child `child_id`: the one rule
-/// shared by recovery, claims, updates and supersedes. The parent's commit
+/// shared by recovery and the supersede. Claims, updates and completions
+/// require the commit list to name the child (see [`follow_up_may_proceed`]).
+/// Only a task row can be a parent. The parent's commit
 /// list decides when it has one: the child is committed when the list names
 /// it, and a list that leaves it out means the completion that staged it
 /// never committed. A list that is not an array is unreadable and commits
@@ -1567,7 +1587,10 @@ fn staged_parent_phrase(payload: &MemoryPayload) -> String {
 /// kept none: then its done status is the only evidence left. A missing
 /// parent commits nothing.
 fn parent_commits_follow_up(child_id: &str, parent: Option<&MemoryPayload>) -> bool {
-    let Some(task) = parent.and_then(|p| p.metadata.get("task")) else {
+    let Some(task) = parent
+        .filter(|p| p.memory_type == "task")
+        .and_then(|p| p.metadata.get("task"))
+    else {
         return false;
     };
     match task.get("committed_follow_ups") {
@@ -1620,7 +1643,9 @@ pub(crate) fn open_committed_follow_up(
         id: id.to_string(),
         payload: payload.clone(),
     };
-    if task.status() == Status::Open {
+    // Only a row still parked at done is opened; a row already moved on
+    // keeps its status and holder.
+    if task.status() != Status::Done {
         return Ok(payload);
     }
     let ctx = Ctx {
@@ -1676,24 +1701,25 @@ pub async fn activate_legacy_staged_follow_ups(store: &Arc<dyn VectorStore>) -> 
                 continue;
             }
         };
-        let parents: HashMap<String, MemoryPayload> = rows
+        let parents: HashMap<&str, &MemoryPayload> = rows
             .iter()
             .filter(|r| gate::is_task(r))
-            .map(|r| (r.id.clone(), r.payload.clone()))
+            .map(|r| (r.id.as_str(), &r.payload))
             .collect();
-        for row in rows {
+        for row in &rows {
             if !follow_up_is_staged(&row.payload)
                 || row.payload.metadata.get("task").is_none()
                 || gate::is_retired(&row.payload.metadata, chrono::Utc::now().timestamp())
             {
                 continue;
             }
-            let parent = spawned_from_of(&row.payload).and_then(|p| parents.get(&p));
+            let parent =
+                spawned_from_of(&row.payload).and_then(|p| parents.get(p.as_str()).copied());
             if !parent_commits_follow_up(&row.id, parent) {
                 continue;
             }
             match activate_staged_follow_up(store, &namespace, &row.id).await {
-                Ok(true) => activated.push(row.id),
+                Ok(true) => activated.push(row.id.clone()),
                 Ok(false) => {}
                 Err(e) => {
                     tracing::warn!("follow-up activation failed for {}: {}", row.id, e);
@@ -1767,7 +1793,10 @@ async fn activate_staged_follow_up(
         id: id.to_string(),
         payload: payload.clone(),
     };
-    if task.status() != Status::Open {
+    // Only a row still parked at done is opened. A row someone already moved
+    // on (open, in progress, blocked) keeps its status and holder: the flag
+    // is all that goes.
+    if task.status() == Status::Done {
         let ctx = Ctx {
             reason: FOLLOW_UP_ACTIVATED_NOTE.to_string(),
             extraction_edge_exists: false,
@@ -8183,14 +8212,16 @@ pub(crate) async fn receipt_ledger_root(
 /// the last ten entries. The row is read again under the task's claim lock.
 /// A row retired since the caller picked it is closed, replaced or not, so
 /// the query is not credited: the credit never moves to a replacement, which
-/// may be another session's work. A failed read or write is logged, not
-/// swallowed.
+/// may be another session's work. Nor is it credited when the row's holder
+/// changed since the pick (`picked` is the row as listed): the task is then
+/// another session's work. A failed read or write is logged, not swallowed.
 pub(crate) async fn credit_graph_query(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
-    task_id: &str,
+    picked: &SearchResult,
     entry: &str,
 ) {
+    let task_id = picked.id.as_str();
     let lock = claim_lock(task_id);
     let _guard = lock.lock().await;
     let (vec, mut payload) = match store.get(namespace, task_id).await {
@@ -8202,6 +8233,9 @@ pub(crate) async fn credit_graph_query(
         }
     };
     if gate::is_retired(&payload.metadata, chrono::Utc::now().timestamp()) {
+        return;
+    }
+    if claim_holder_session(&payload) != claim_holder_session(&picked.payload) {
         return;
     }
     let obj = task_obj_mut(&mut payload);
@@ -8234,6 +8268,12 @@ pub(crate) async fn credit_graph_query(
     if let Err(e) = store.upsert(namespace, task_id, vec, payload).await {
         tracing::warn!(task = %task_id, error = %e, "graph-query credit: write failed");
     }
+}
+
+/// The session holding a task's claim, if any.
+fn claim_holder_session(payload: &MemoryPayload) -> Option<String> {
+    claim::read_claim(payload.metadata.get("task").unwrap_or(&Value::Null))
+        .map(|c| c.holder.session_id)
 }
 
 pub async fn record_graph_query(
@@ -8429,7 +8469,7 @@ async fn record_graph_query_inner(
             })
             .min_by(|a, b| a.id.cmp(&b.id))
         {
-            credit_graph_query(store, &ns, &r.id, &entry_str).await;
+            credit_graph_query(store, &ns, r, &entry_str).await;
         }
     }
     if project_root.is_none() && !hint_under_home {
@@ -10133,13 +10173,19 @@ pub async fn task_claim_with_delivery(
     // worker pick up a row a failed completion may delete. The commit list,
     // not the parent's current status, is the evidence: reopening a parent
     // must not strand its already-committed children.
-    if !follow_up_may_proceed(&store, &namespace, &id, &task.payload).await {
+    if !match follow_up_may_proceed(&store, &namespace, &id, &task.payload).await {
+        Ok(proceed) => proceed,
+        Err(e) => return e,
+    } {
         return format!(
             "ERROR: task {} is a staged follow-up{} and is not claimable until that completion commits.",
             id,
             staged_parent_phrase(&task.payload)
         );
     }
+    // Committed work that this call moves on is no longer parked: the flag
+    // goes with this write, so recovery never reopens it under its holder.
+    clear_staged_flag(&mut task.payload);
     let from = task.status();
     let ctx = Ctx {
         reason: CLAIM_NOTE.to_string(),
@@ -10808,13 +10854,19 @@ pub async fn handle_task_update(
     // A staged follow-up can still be deleted by its parent's rollback. Refuse
     // every mutation until that completion commits, so an update cannot turn
     // a child into active work (or a claimed row) underneath a rollback.
-    if !follow_up_may_proceed(&store, &namespace, &id, &task.payload).await {
+    if !match follow_up_may_proceed(&store, &namespace, &id, &task.payload).await {
+        Ok(proceed) => proceed,
+        Err(e) => return e,
+    } {
         return format!(
             "ERROR: task {} is a staged follow-up{} and cannot be mutated until that completion commits.",
             id,
             staged_parent_phrase(&task.payload)
         );
     }
+    // Committed work that this call moves on is no longer parked: the flag
+    // goes with this write, so recovery never reopens it under its holder.
+    clear_staged_flag(&mut task.payload);
     let precomputed_title_vector = match precomputed_title_vector {
         Some(Err(e)) => return e,
         Some(Ok(vector)) => Some(vector),
@@ -12358,7 +12410,7 @@ pub async fn handle_task_complete(
     if let Some(refused) = refuse_completing_replaced(&id, &task.payload, now) {
         return Err(refused);
     }
-    if !follow_up_may_proceed(&store, &namespace, &id, &task.payload).await {
+    if !follow_up_may_proceed(&store, &namespace, &id, &task.payload).await? {
         return Err(format!(
             "ERROR: task {} is a staged follow-up{} and cannot be completed until that completion commits.",
             id,
@@ -40291,6 +40343,16 @@ exit 0
         } else {
             (second, first)
         };
+        let listed = |store: Arc<dyn VectorStore>, id: String| async move {
+            store
+                .list("MyProj", None, Some("task"))
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|r| r.id == id)
+                .unwrap()
+        };
+        let picked_old = listed(store.clone(), old.clone()).await;
         // The lower id, which the bookkeeping would pick, is replaced.
         let (vector, mut row) = store.get("MyProj", &old).await.unwrap().unwrap();
         row.metadata["valid_to"] = json!(chrono::Utc::now().timestamp());
@@ -40316,11 +40378,48 @@ exit 0
 
         // Picked before the supersede, credited after it: nothing is
         // credited, and the credit never moves to the replacement.
-        credit_graph_query(&store, "MyProj", &old, "neurostrata_locate:q").await;
+        credit_graph_query(&store, "MyProj", &picked_old, "neurostrata_locate:q").await;
         let (_, after) = store.get("MyProj", &old).await.unwrap().unwrap();
         assert_eq!(after.metadata, before.metadata);
         let (_, credited) = store.get("MyProj", &live).await.unwrap().unwrap();
         assert_eq!(credited.metadata["task"]["graph_queries_count"], json!(1));
+
+        // Picked while one session held it, credited after another session
+        // took it over: the query is not credited to the new holder's work.
+        let taken = create_task(&store, "MyProj", "taken over", 2).await;
+        let claim_as = |session: &'static str| {
+            let store = store.clone();
+            let taken = taken.clone();
+            async move {
+                let reply = handle_task_claim(
+                    json!({ "namespace": "MyProj", "id": taken, "session_id": session }),
+                    store,
+                )
+                .await;
+                let parsed: Value =
+                    serde_json::from_str(&reply).unwrap_or_else(|_| panic!("{reply}"));
+                assert_eq!(parsed["claimed"], json!(true), "{reply}");
+            }
+        };
+        claim_as("ses-a").await;
+        let picked = listed(store.clone(), taken.clone()).await;
+        let reply = handle_task_update(
+            json!({ "namespace": "MyProj", "id": taken, "status": "open", "note": "handing over", "session_id": "ses-a" }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        assert!(!reply.starts_with("ERROR"), "{reply}");
+        claim_as("ses-b").await;
+        let (_, before) = store.get("MyProj", &taken).await.unwrap().unwrap();
+        credit_graph_query(&store, "MyProj", &picked, "neurostrata_locate:q").await;
+        let (_, after) = store.get("MyProj", &taken).await.unwrap().unwrap();
+        assert_eq!(after.metadata, before.metadata);
+        // The same holder is still credited.
+        let picked = listed(store.clone(), taken.clone()).await;
+        credit_graph_query(&store, "MyProj", &picked, "neurostrata_locate:q").await;
+        let (_, after) = store.get("MyProj", &taken).await.unwrap().unwrap();
+        assert_eq!(after.metadata["task"]["graph_queries_count"], json!(1));
     }
 
     /// A replaced follow-up is closed: activation leaves it as history, and
@@ -47270,10 +47369,71 @@ exit 0
         .expect("legacy child");
         let (_, payload) = store.get("MyProj", &child).await.unwrap().unwrap();
         assert!(
-            follow_up_may_proceed(&store, "MyProj", &child, &payload).await,
+            follow_up_may_proceed(&store, "MyProj", &child, &payload)
+                .await
+                .unwrap(),
             "a child without the staged marker was already committed work"
         );
         claim(&store, &child).await;
+    }
+
+    /// A committed parked child that is reopened and claimed before
+    /// recovery runs keeps its holder: the reopening write drops the staged
+    /// flag, and recovery opens only a row still parked at done.
+    #[tokio::test]
+    async fn recovery_leaves_a_committed_child_that_was_taken_up() {
+        let store = store_with_namespace("MyProj").await;
+        let parent = create_task(&store, "MyProj", "parent", 2).await;
+        let mut task_meta = Map::new();
+        task_meta.insert("spawned_from".to_string(), json!(parent));
+        task_meta.insert("follow_up_staged".to_string(), json!(true));
+        task_meta.insert("status".to_string(), json!("done"));
+        let (child, _) = store_new_task(TaskWrite {
+            store: &store,
+            emb: &emb(),
+            namespace: "MyProj",
+            content: "committed child",
+            user_id: "unknown",
+            agent_name: None,
+            task_meta,
+            top_level: Map::new(),
+            surface: "test_follow_up",
+        })
+        .await
+        .expect("a staged child");
+        let (pvec, mut prow) = store.get("MyProj", &parent).await.unwrap().unwrap();
+        prow.metadata["task"]["committed_follow_ups"] = json!([child]);
+        store.upsert("MyProj", &parent, pvec, prow).await.unwrap();
+
+        let reply = handle_task_update(
+            json!({ "namespace": "MyProj", "id": child, "status": "open", "note": "taking it up" }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        assert!(!reply.starts_with("ERROR"), "{reply}");
+        claim(&store, &child).await;
+        let (_, held) = store.get("MyProj", &child).await.unwrap().unwrap();
+        assert!(held.metadata["task"].get("follow_up_staged").is_none());
+        let pass = activate_legacy_staged_follow_ups(&store).await;
+        assert!(!pass.activated.contains(&child), "{:?}", pass.activated);
+        let (_, after) = store.get("MyProj", &child).await.unwrap().unwrap();
+        assert_eq!(after.metadata, held.metadata);
+
+        // A row an older build moved on with the flag still set keeps its
+        // status and holder; recovery removes only the flag.
+        let (vector, mut row) = store.get("MyProj", &child).await.unwrap().unwrap();
+        row.metadata["task"]["follow_up_staged"] = json!(true);
+        store.upsert("MyProj", &child, vector, row).await.unwrap();
+        activate_legacy_staged_follow_ups(&store).await;
+        let (_, after) = store.get("MyProj", &child).await.unwrap().unwrap();
+        assert_eq!(after.metadata["task"]["status"], json!("in_progress"));
+        assert!(after.metadata["task"].get("follow_up_staged").is_none());
+        assert_eq!(
+            claim_holder_session(&after),
+            claim_holder_session(&held),
+            "the holder survives recovery"
+        );
     }
 
     /// A staged row that names no parent is parked: no update reaches it.
@@ -47296,7 +47456,9 @@ exit 0
         .await
         .expect("staged row");
         let (_, payload) = store.get("MyProj", &child).await.unwrap().unwrap();
-        assert!(!follow_up_may_proceed(&store, "MyProj", &child, &payload).await);
+        assert!(!follow_up_may_proceed(&store, "MyProj", &child, &payload)
+            .await
+            .unwrap());
         let before = payload_rows(&store, "MyProj").await;
         let reply = handle_task_update(
             json!({ "namespace": "MyProj", "id": child, "note": "a note" }),

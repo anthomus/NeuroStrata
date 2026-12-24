@@ -4973,14 +4973,13 @@ async fn record_graph_query_for_caller_root(
     let Some(chosen) = chosen else {
         return;
     };
-    let task_id = chosen.id.clone();
 
     let entry = format!(
         "{}:{}",
         tool_name,
         hint.chars().take(80).collect::<String>()
     );
-    crate::task::credit_graph_query(store, &ns, &task_id, &entry).await;
+    crate::task::credit_graph_query(store, &ns, chosen, &entry).await;
 }
 
 /// The `neurostrata_memories_for_file` handler. Returns a JSON object carrying
@@ -24922,6 +24921,85 @@ mod tests {
         let pass = crate::task::activate_legacy_staged_follow_ups(&store).await;
         assert!(!pass.activated.contains(&left_out), "{:?}", pass.activated);
         assert!(!pass.activated.contains(&orphan), "{:?}", pass.activated);
+    }
+
+    /// A staged child whose parent is not a task row is not committed, even
+    /// when that row carries task-shaped metadata: the supersede and recovery
+    /// agree.
+    #[tokio::test]
+    async fn a_non_task_parent_commits_no_staged_child() {
+        let (store, rule) = store_with_one_rule("probe").await;
+        let (vector, mut fake) = store.get("probe", &rule).await.unwrap().unwrap();
+        fake.metadata["task"] = serde_json::json!({ "status": "done" });
+        store.upsert("probe", &rule, vector, fake).await.unwrap();
+        let child = task_titled(&store, "the child").await;
+        let (vector, mut row) = store.get("probe", &child).await.unwrap().unwrap();
+        row.metadata["task"]["spawned_from"] = serde_json::json!(rule);
+        row.metadata["task"]["follow_up_staged"] = serde_json::json!(true);
+        row.metadata["task"]["status"] = serde_json::json!("done");
+        store.upsert("probe", &child, vector, row).await.unwrap();
+        let refused = handle_supersede_memory(
+            serde_json::json!({ "id": child, "namespace": "probe", "content": "reworded" }),
+            Arc::new(StubEmbedder),
+            store.clone(),
+            quiet_bus(),
+        )
+        .await;
+        assert!(refused.contains("has not committed it yet"), "{refused}");
+        let pass = crate::task::activate_legacy_staged_follow_ups(&store).await;
+        assert!(!pass.activated.contains(&child), "{:?}", pass.activated);
+    }
+
+    /// Claim, update and complete report a failed read of a staged child's
+    /// parent as that error, not as an uncommitted child.
+    #[tokio::test]
+    async fn task_writers_report_a_failed_parent_read() {
+        let (inner, _) = store_with_one_rule("probe").await;
+        let gate = Arc::new(GateStore {
+            inner,
+            armed: std::sync::atomic::AtomicBool::new(false),
+            started: Arc::new(tokio::sync::Notify::new()),
+            release: Arc::new(tokio::sync::Notify::new()),
+            fail_next_get: std::sync::atomic::AtomicBool::new(false),
+            legacy_spelling: std::sync::Mutex::new(None),
+            unreadable: std::sync::Mutex::new(None),
+        });
+        let store: Arc<dyn VectorStore> = gate.clone();
+        let parent = task_titled(&store, "the parent").await;
+        let child = task_titled(&store, "the child").await;
+        let (vector, mut row) = store.get("probe", &child).await.unwrap().unwrap();
+        row.metadata["task"]["spawned_from"] = serde_json::json!(parent);
+        row.metadata["task"]["follow_up_staged"] = serde_json::json!(true);
+        store.upsert("probe", &child, vector, row).await.unwrap();
+        let (_, before) = store.get("probe", &child).await.unwrap().unwrap();
+        *gate.unreadable.lock().unwrap() = Some(parent.clone());
+        let expected = format!("ERROR: could not read parent task {parent} of {child}: ");
+        let claimed = crate::task::handle_task_claim(
+            serde_json::json!({ "namespace": "probe", "id": child, "session_id": "ses-a" }),
+            store.clone(),
+        )
+        .await;
+        let updated = crate::task::handle_task_update(
+            serde_json::json!({ "namespace": "probe", "id": child, "note": "a note" }),
+            Arc::new(StubEmbedder),
+            store.clone(),
+        )
+        .await;
+        let completed = crate::task::handle_task_complete(
+            serde_json::json!({ "namespace": "probe", "id": child, "memory": { "content": "a lesson" } }),
+            Arc::new(StubEmbedder),
+            store.clone(),
+            None,
+            quiet_bus(),
+        )
+        .await
+        .expect_err("a failed parent read stops the completion");
+        *gate.unreadable.lock().unwrap() = None;
+        for reply in [&claimed, &updated, &completed] {
+            assert!(reply.starts_with(&expected), "{reply}");
+        }
+        let (_, after) = store.get("probe", &child).await.unwrap().unwrap();
+        assert_eq!(after.metadata, before.metadata);
     }
 
     /// A failed read of a staged child's parent is reported as a read error,
