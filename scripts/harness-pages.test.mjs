@@ -28,7 +28,11 @@ function writeRun(dir, { manifest = {}, capture, requests = {} } = {}) {
     options: { skip: [] },
     outcomes: { 'claude/plain/first': 'ran' },
     markers: [],
-    private_names_sha256: [],
+    // sha256 of 'nobody'
+    private_names_sha256: [
+      '6382b3cc881412b77bfcaeed026001c00d9e3025e66c20f6e7e92f079851462a'
+    ],
+    private_name_lengths: [6],
     capture_incomplete: false,
     state: 'complete',
     ...manifest
@@ -274,6 +278,7 @@ function fakeRun({
       private_names_sha256: names.map((n) =>
         createHash('sha256').update(n).digest('hex')
       ),
+      private_name_lengths: [...new Set(names.map((n) => n.length))],
       options: { skip: [] },
       state: 'complete'
     },
@@ -1020,7 +1025,7 @@ test('refuses a capture with lost lines', async () => {
 })
 
 test('refuses a request whose stored record has no body', async () => {
-  const dir = writeRun(tmp(), { requests: { claude: [{}] } })
+  const dir = writeRun(tmp(), { requests: { claude: [{ kind: 'work' }] } })
   await refuses(dir, 'no body')
 })
 
@@ -1420,7 +1425,8 @@ test('a request that is not served does not count for its session', async () => 
         bytes: 10,
         line: 0
       }
-    ]
+    ],
+    requests: { claude: [{ kind: 'count_tokens', body: { messages: [] } }] }
   })
   await refuses(dir, 'no request reached the model')
 })
@@ -1600,4 +1606,76 @@ test('refuses a capture record of an unknown type', async () => {
     ]
   })
   await refuses(dir, 'unknown type', { partial: true })
+})
+
+// ------------------------------------------------------------ panel round 8 fixes
+
+test('refuses a run without usable private-name data', async () => {
+  for (const manifest of [
+    { private_names_sha256: undefined },
+    { private_names_sha256: [] },
+    { private_names_sha256: ['zz'] },
+    { private_name_lengths: undefined },
+    { private_name_lengths: [0] }
+  ])
+    await refuses(writeRun(tmp(), { manifest }), 'private-name', {
+      partial: true
+    })
+})
+
+test('refuses a stored body whose kind differs from the capture', async () => {
+  const dir = writeRun(tmp(), {
+    requests: { claude: [{ kind: 'summary', body: { messages: [] } }] }
+  })
+  await refuses(dir, 'stored as summary', { partial: true })
+})
+
+test('refuses capture records that belong to no planned session', async () => {
+  const req = {
+    t: 'request',
+    id: 0,
+    model: 'claude',
+    scenario: 'claude/plain/first',
+    session: 'main',
+    route: 'messages',
+    kind: 'work',
+    headers: {},
+    bytes: 10,
+    line: 0
+  }
+  await refuses(
+    writeRun(tmp(), {
+      capture: [
+        req,
+        {
+          t: 'event',
+          model: 'claude',
+          scenario: 'claude/plain/frist',
+          name: 'prompt'
+        }
+      ]
+    }),
+    'no planned session',
+    { partial: true }
+  )
+  await refuses(
+    writeRun(tmp(), {
+      capture: [{ t: 'call', model: 'other', callId: 'c1', name: 'Read' }, req]
+    }),
+    'no planned session',
+    { partial: true }
+  )
+})
+
+test('a long token of many different pieces is checked quickly', () => {
+  const run = fakeRun({
+    scenarios: [],
+    names: ['dev-user', 'some-long-folder-name-x']
+  })
+  const token = Array.from({ length: 50000 }, (_, i) => String(i % 10)).join(
+    '-'
+  )
+  const started = Date.now()
+  assert.deepEqual(privacyProblems(token, run), [])
+  assert.ok(Date.now() - started < 2000)
 })

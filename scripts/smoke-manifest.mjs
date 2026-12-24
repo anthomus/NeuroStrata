@@ -41,6 +41,7 @@ export class RunManifest {
     this.data = null
   }
   start({ newVersion, oldVersion, harnesses, planned, privateNames, options }) {
+    const names = [...new Set(privateNames.filter(Boolean))]
     this.data = {
       log_schema: 1,
       started_at: new Date().toISOString(),
@@ -50,7 +51,11 @@ export class RunManifest {
       options: options ?? { skip: [] },
       outcomes: {},
       markers: [],
-      private_names_sha256: [...new Set(privateNames.filter(Boolean))].map(sha),
+      private_names_sha256: names.map(sha),
+      // Lets the pages check hash only text as long as a name.
+      private_name_lengths: [...new Set(names.map((n) => n.length))].sort(
+        (a, b) => a - b
+      ),
       capture_incomplete: false,
       state: 'running'
     }

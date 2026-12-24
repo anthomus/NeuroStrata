@@ -146,7 +146,9 @@ The logs folder also holds two files for the harness pages (below):
 
 - `run.json`: the versions, each harness's package and mode, the planned
   sessions and whether each ran, the markers the run used, and whether the
-  run ended or was interrupted. It holds no check verdicts.
+  run ended or was interrupted, plus hashes and lengths of the machine's
+  user and folder names for the pages' privacy check. It holds no check
+  verdicts.
 - `capture.jsonl`: one line per model request on every route (token counts
   and unserved routes too), per call the model made, per call result, and
   per driver event (a prompt, `/clear`, a compaction, a subagent spawn, an

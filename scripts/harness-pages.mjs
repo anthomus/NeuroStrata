@@ -75,6 +75,20 @@ export async function loadRun(dir, { partial = false } = {}) {
     throw new Refused(
       `${dir}: log_schema ${manifest.log_schema} is not the version this script reads (1)`
     )
+  // The privacy check needs the names of the run's machine.
+  const hashes = manifest.private_names_sha256
+  const lengths = manifest.private_name_lengths
+  if (
+    !Array.isArray(hashes) ||
+    !hashes.length ||
+    !hashes.every((h) => /^[0-9a-f]{64}$/.test(h)) ||
+    !Array.isArray(lengths) ||
+    !lengths.length ||
+    !lengths.every((n) => Number.isInteger(n) && n > 0)
+  )
+    throw new Refused(
+      `${dir}: run.json has no usable private-name data, so pages cannot be checked`
+    )
   // Pages are built from the plan, so a run without one would render empty.
   if (!Array.isArray(manifest.planned) || !manifest.planned.length)
     throw new Refused(`${dir}: run.json has no session plan`)
@@ -145,16 +159,11 @@ export async function loadRun(dir, { partial = false } = {}) {
   )
   const scenarioOf = new Map()
   const refs = new Set()
-  const bucket = (key) => {
-    if (!key) return null
+  const bucket = (key, line) => {
     if (!scenarios.has(key))
-      scenarios.set(key, {
-        key,
-        requests: [],
-        calls: [],
-        results: [],
-        events: []
-      })
+      throw new Refused(
+        `${dir}: a ${line.t} record of ${line.model} belongs to no planned session (${key})`
+      )
     return scenarios.get(key)
   }
   const bodies = new Map()
@@ -197,6 +206,10 @@ export async function loadRun(dir, { partial = false } = {}) {
           )
         refs.add(ref)
         const stored = await bodyOf(line.model, line.line)
+        if (stored && stored.kind !== line.kind)
+          throw new Refused(
+            `${dir}: request ${line.id} is captured as ${line.kind} but stored as ${stored.kind}`
+          )
         const body = stored?.body
         if (!body || typeof body !== 'object' || Array.isArray(body)) {
           const none = `request ${line.id} has no body in ${line.model}-requests.jsonl`
@@ -204,13 +217,15 @@ export async function loadRun(dir, { partial = false } = {}) {
           if (!problems.includes(none)) problems.push(none)
         } else request.body = body
       }
-      bucket(line.scenario)?.requests.push(request)
+      bucket(line.scenario, line).requests.push(request)
     } else if (line.t === 'event') {
-      bucket(line.scenario ?? scenarioOf.get(line.model))?.events.push(line)
+      bucket(line.scenario ?? scenarioOf.get(line.model), line).events.push(
+        line
+      )
     } else if (line.t === 'call') {
-      bucket(scenarioOf.get(line.model))?.calls.push(line)
+      bucket(scenarioOf.get(line.model), line).calls.push(line)
     } else if (line.t === 'result') {
-      bucket(scenarioOf.get(line.model))?.results.push(line)
+      bucket(scenarioOf.get(line.model), line).results.push(line)
     }
   }
   // Every session that ran must show at least one request with a body.
@@ -735,6 +750,7 @@ export function privacyProblems(text, run) {
   const problems = []
   const lines = String(text).split('\n')
   const hashes = new Set(run?.manifest?.private_names_sha256 ?? [])
+  const lengths = run?.manifest?.private_name_lengths ?? []
   const checks = [
     [/(?:^|[\s(`'"=:|,[])\/[\w.@~-]+(?:\/[\w.@~-]+)+/, 'an absolute Unix path'],
     [/\b[A-Za-z]:\\|\\\\[\w.-]+/, 'a Windows path'],
@@ -760,7 +776,9 @@ export function privacyProblems(text, run) {
     }
     // Each token, and every run of its pieces between dots, dashes and
     // underscores, so a name joined to other words is still found.
-    for (const word of (line.match(/[A-Za-z0-9._-]+/g) ?? []).flatMap(spans))
+    for (const word of (line.match(/[A-Za-z0-9._-]+/g) ?? []).flatMap((t) =>
+      spans(t, lengths)
+    ))
       if (hashes.has(createHash('sha256').update(word).digest('hex'))) {
         problems.push(`${at}: a private name from the run's machine`)
         break
@@ -769,25 +787,22 @@ export function privacyProblems(text, run) {
   return problems
 }
 
-// A name from the run's machine (a user or folder name) fits a file name,
-// so longer spans are not checked; the whole token is.
-const MAX_SPAN = 255
-
-/** A token and each run of neighboring pieces up to 255 characters, joined
- *  as written. Each separator splits, so a name that starts or ends with
- *  one is found. */
-function spans(token) {
-  const parts = token.split(/([._-])/)
-  const out = new Set([token])
-  for (let i = 0; i < parts.length; i += 2) {
-    let span = ''
-    for (let j = i; j < parts.length; j += 2) {
-      span += (j > i ? parts[j - 1] : '') + parts[j]
-      if (span.length > MAX_SPAN) break
-      if (span) out.add(span)
+/** A token and each run of its neighboring pieces as long as a private
+ *  name. Each separator splits, so a name that starts or ends with one is
+ *  found; only spans of a name's length are hashed, which keeps long
+ *  tokens cheap. */
+function spans(token, lengths) {
+  const sep = (i) => '._-'.includes(token[i])
+  const out = [token]
+  for (let s = 0; s <= token.length; s++) {
+    if (s > 0 && !sep(s - 1)) continue
+    for (const n of lengths) {
+      const e = s + n
+      if (e <= token.length && (e === token.length || sep(e)))
+        out.push(token.slice(s, e))
     }
   }
-  return [...out]
+  return out
 }
 
 const MAX_PAGE = 200 * 1024

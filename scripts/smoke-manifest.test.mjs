@@ -57,6 +57,7 @@ test('manifest round trip', () => {
   assert.equal(run.state, 'complete')
   assert.equal(run.capture_incomplete, false)
   assert.equal(run.private_names_sha256.length, 3)
+  assert.deepEqual(run.private_name_lengths, [7, 9, 21])
   assert.ok(!JSON.stringify(run).includes('someone'))
   assert.ok(!fs.readdirSync(dir).some((f) => f !== 'run.json'))
   fs.rmSync(dir, { recursive: true, force: true })
