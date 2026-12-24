@@ -134,8 +134,17 @@ fn lock_instance_within(
     lock: &std::fs::File,
     timeout: std::time::Duration,
 ) -> Result<(), EventOutboxError> {
+    lock_instance_until(lock, std::time::Instant::now() + timeout, timeout)
+}
+
+/// Take the outbox instance lock before `deadline`. `limit` is the whole
+/// wait the caller allowed, named in the timeout error.
+fn lock_instance_until(
+    lock: &std::fs::File,
+    deadline: std::time::Instant,
+    limit: std::time::Duration,
+) -> Result<(), EventOutboxError> {
     use fs2::FileExt;
-    let deadline = std::time::Instant::now() + timeout;
     loop {
         match lock.try_lock_exclusive() {
             Ok(()) => return Ok(()),
@@ -143,7 +152,7 @@ fn lock_instance_within(
                 if std::time::Instant::now() >= deadline {
                     return Err(EventOutboxError::Io(std::io::Error::new(
                         std::io::ErrorKind::TimedOut,
-                        format!("outbox advisory lock: still held after {timeout:?}"),
+                        format!("outbox advisory lock: still held after {limit:?}"),
                     )));
                 }
                 std::thread::sleep(INSTANCE_LOCK_RETRY);
@@ -919,17 +928,7 @@ impl EventOutbox {
                 }
             }
         };
-        let left = deadline.saturating_duration_since(std::time::Instant::now());
-        lock_instance_within(&self.instance_lock, left).map_err(|err| match err {
-            // Report the whole wait, not the part left after the gate.
-            EventOutboxError::Io(e) if e.kind() == std::io::ErrorKind::TimedOut => {
-                EventOutboxError::Io(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    format!("outbox advisory lock: still held after {timeout:?}"),
-                ))
-            }
-            other => other,
-        })?;
+        lock_instance_until(&self.instance_lock, deadline, timeout)?;
         let _unlock = InstanceLockGuard(&self.instance_lock);
         f()
     }
