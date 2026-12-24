@@ -142,6 +142,12 @@ impl AttentionFilter {
         matches
     }
 
+    /// The working set recorded for `session_id`, if any.
+    #[cfg(test)]
+    pub fn session_working_set(&self, session_id: &str) -> Option<SessionWorkingSet> {
+        self.sessions.lock().ok()?.get(session_id).cloned()
+    }
+
     /// Drain all queued `[NeuroMesh Δ]` notices for `session_id`.
     pub fn drain_session_notices(&self, session_id: &str) -> Vec<String> {
         if let Ok(mut pending) = self.pending_notices.lock() {

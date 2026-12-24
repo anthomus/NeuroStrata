@@ -10,15 +10,12 @@ use serde_json::Value;
 use crate::task::TASK_GOLDEN_RULE_MAX_BYTES;
 
 /// Most entries `forget_request` or `settled` may carry.
-#[cfg_attr(not(test), allow(dead_code))] // Wired in by the trigger's dispatch.
 pub const GOLDEN_RULES_MAX_CONTROLS: usize = 64;
 
 /// Longest `request_id` or give-back entry, in bytes, after trimming.
-#[cfg_attr(not(test), allow(dead_code))] // Wired in by the trigger's dispatch.
 pub const GOLDEN_RULES_MAX_ID_BYTES: usize = 128;
 
 /// Arguments that passed validation.
-#[cfg_attr(not(test), allow(dead_code))] // Wired in by the trigger's dispatch.
 #[derive(Debug, Clone)]
 pub struct GoldenArgs {
     /// The caller's arguments with `request_id`, `forget_request` and
@@ -33,7 +30,6 @@ pub struct GoldenArgs {
 /// Validate the trigger's arguments, refusing with a message that names the
 /// field. A namespace failure is always the fixed text "namespace is not
 /// valid", because the namespace check's own error repeats the input.
-#[cfg_attr(not(test), allow(dead_code))] // Wired in by the trigger's dispatch.
 pub fn validate_golden_args(raw: &Value) -> Result<GoldenArgs, String> {
     const NAMESPACE_INVALID: &str = "namespace is not valid";
     let Some(object) = raw.as_object() else {
@@ -136,7 +132,6 @@ fn trimmed_ids(entries: &[Value], field: &str) -> Result<Value, String> {
 
 /// The trigger's reply: owed rules whole, the owed ids left out, and whether
 /// the call's give-backs were applied. The daemon renders and escapes nothing.
-#[cfg_attr(not(test), allow(dead_code))] // Wired in by the trigger's dispatch.
 fn plan_reply(golden_rules: Vec<Value>, not_shown: Vec<Value>, applied: bool) -> String {
     serde_json::json!({
         "ok": true,
@@ -148,7 +143,6 @@ fn plan_reply(golden_rules: Vec<Value>, not_shown: Vec<Value>, applied: bool) ->
     .to_string()
 }
 
-#[cfg_attr(not(test), allow(dead_code))] // Wired in by the trigger's dispatch.
 fn plan_error(error: &str, applied: bool) -> String {
     serde_json::json!({
         "ok": false,
@@ -165,7 +159,6 @@ fn plan_error(error: &str, applied: bool) -> String {
 ///
 /// `has_request_id` is false for a JSON-RPC notification, which is never
 /// answered: it then reads, applies and records nothing.
-#[cfg_attr(not(test), allow(dead_code))] // Wired in by the trigger's dispatch.
 pub async fn golden_rules_plan(
     arguments: &Value,
     store: &std::sync::Arc<dyn crate::traits::VectorStore>,
