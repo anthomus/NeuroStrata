@@ -10292,7 +10292,7 @@ export async function resolveActiveTaskFromDaemon(
         promptInjectionState: requiresBlock ? 'malformed' : 'not_requested'
       }
     }
-    // The caller-visible Golden Rules, whole and without a task id or goal.
+    // The caller-visible Golden Rules, without a task id or goal.
     // The daemon returns them beside the task rows so a session with no task
     // of its own still starts its subagent with the rules.
     const goldenRules = asString(body.golden_rules_prompt) ?? null
@@ -10474,16 +10474,19 @@ export async function enrichAndInjectSubagentPrompt(
 ): Promise<boolean> {
   // The launch guard itself: only a task the caller's session holds,
   // preferring `taskId`; without a session id, none. True when the prompt
-  // changed.
+  // changed; a refused launch throws, so a caller can tell it from a prompt
+  // that was already current.
   const before = target.prompt
   if (typeof before !== 'string') return false
-  await guardSubagentPromptInjection(
+  const verdict = await guardSubagentPromptInjection(
     [target],
     namespace,
     taskId,
     sessionId,
     agentId
   )
+  if (!verdict.ok)
+    throw new Error(verdict.reason ?? 'NeuroStrata refused the subagent launch')
   return target.prompt !== before
 }
 
@@ -10515,6 +10518,9 @@ async function taskListReplyUntil(
       // A row that is no task is a broken reply, not a task nobody holds.
       if (rows.some((row) => !asString(asRecord(row).id)))
         throw new Error('neurostrata_task_list: a row without a task id')
+      // Nor is a row whose status is not text: it could be the caller's.
+      if (rows.some((row) => typeof asRecord(row).status !== 'string'))
+        throw new Error('neurostrata_task_list: a row without a text status')
       let goldenRules: string | null = null
       try {
         goldenRules =

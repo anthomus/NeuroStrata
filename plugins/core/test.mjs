@@ -2235,6 +2235,34 @@ describe('a subagent launch without the Golden Rules is denied', () => {
     })
   }
 
+  it('PreToolUse subagent is denied when a row has no text status', async () => {
+    const { server, url } = await createMockDaemonServer({
+      returnTask: [
+        {
+          id: 'task-d1',
+          session_id: 'sess-d1',
+          status: 42,
+          subagent_prompt_injection: '### Injected daemon context'
+        }
+      ]
+    })
+    try {
+      await start(url)
+      const target = { prompt: 'do the work' }
+      const out = await handleHookEvent({
+        hook_event_name: 'PreToolUse',
+        session_id: 'sess-d1',
+        tool_name: 'Task',
+        tool_input: target
+      })
+      assert.equal(out.hookSpecificOutput.permissionDecision, 'deny')
+      assert.equal(target.prompt, 'do the work')
+    } finally {
+      server.close()
+      resetModuleState()
+    }
+  })
+
   it('PreToolUse subagent of a session with no task gets the Golden Rules alone', async () => {
     const { server, url } = await createMockDaemonServer({
       taskListMode: 'empty'
@@ -3224,20 +3252,24 @@ describe("a subagent launch gets only the launching session's own task", () => {
   it('the exported enrichment leaves an old header from another task, without the current block, alone', async () => {
     const stale =
       '### NeuroStrata Task & Graph Context (AUTO-INJECTED BY NEUROSTRATA PLUGIN)\n### Block of task-old\n\ndo the work'
-    let target, changed
+    let target, refusal
     await launch(listing([row('task-mine', 'mine')]), {
       before: async () => {
         target = { prompt: stale }
-        changed = await enrichAndInjectSubagentPrompt(
+        refusal = await enrichAndInjectSubagentPrompt(
           target,
           'ns',
           null,
           'mine'
+        ).then(
+          () => null,
+          (error) => error
         )
       }
     })
-    // A marker without the current block refuses the launch: nothing added.
-    assert.equal(changed, false)
+    // A marker without the current block refuses the launch: it throws, and
+    // nothing is added.
+    assert.match(String(refusal?.message), /subagent marker/)
     assert.equal(target.prompt, stale)
   })
 
@@ -4320,6 +4352,34 @@ describe('enrichAndInjectSubagentPrompt', () => {
       assert.equal(changed, true)
       assert.ok(target.prompt.includes('### NeuroStrata Task & Graph Context'))
       assert.ok(target.prompt.includes('[NeuroStrata rule mem-rule-1'))
+    } finally {
+      server.close()
+      resetModuleState()
+    }
+  })
+
+  it('throws when the launch is refused, so a refusal is not read as a current prompt', async () => {
+    const { server, url } = await createMockDaemonServer({
+      taskListMode: 'malformed-shape'
+    })
+    try {
+      resetClientForTesting()
+      await initialize({
+        config: {
+          namespace: 'ns',
+          endpoint: url,
+          bearerToken: 'tok',
+          strictMode: false,
+          requestTimeoutMs: 2000
+        },
+        tool: { hook: async () => {} },
+        hooks: {}
+      })
+      const target = { prompt: 'do the work' }
+      await assert.rejects(
+        enrichAndInjectSubagentPrompt(target, 'ns', null, 'sess-d1')
+      )
+      assert.equal(target.prompt, 'do the work')
     } finally {
       server.close()
       resetModuleState()
