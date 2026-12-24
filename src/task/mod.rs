@@ -1888,13 +1888,6 @@ pub fn stage_task_transition_at(
     } = *by;
     let target_status = machine::Status::parse(new_status)
         .ok_or_else(|| format!("invalid task status '{new_status}'"))?;
-    // A replaced task is closed: an action step, a note included, goes to the
-    // replacement as a task_update would.
-    if let Some(new) = replaced_by(payload, now_ts) {
-        return Err(format!(
-            "task {id} was replaced by {new}; transition {new} instead"
-        ));
-    }
     let task = machine::Task {
         id: id.to_string(),
         payload: payload.clone(),

@@ -13221,12 +13221,13 @@ async fn handle_supersede_memory(
             Some((
                 crate::task::claim_lock(&effective),
                 crate::task::parent_lock(namespace),
+                effective,
             ))
         }
         _ => None,
     };
     let _task_guards = match &task_locks {
-        Some((claims, parents)) => Some((claims.lock().await, parents.lock().await)),
+        Some((claims, parents, _)) => Some((claims.lock().await, parents.lock().await)),
         None => None,
     };
 
@@ -13243,6 +13244,18 @@ async fn handle_supersede_memory(
         && !crate::rebac::can_write_memory(&principal, &old_payload.user_id, &old_payload.metadata)
     {
         return format!("No memory with id {} in namespace {}.", id, namespace);
+    }
+    // The locks name the row the first read found. Another spelling can
+    // resolve to a different row now (a canonical row stored meanwhile), whose
+    // claims these locks do not hold.
+    if task_locks
+        .as_ref()
+        .is_some_and(|(_, _, locked)| *locked != old_id)
+    {
+        return format!(
+            "Memory {} changed while it was read; nothing was changed. Retry the supersede.",
+            id
+        );
     }
     let id = old_id.as_str();
 
@@ -24177,6 +24190,9 @@ mod tests {
         started: Arc<tokio::sync::Notify>,
         release: Arc<tokio::sync::Notify>,
         fail_next_get: std::sync::atomic::AtomicBool,
+        /// `(legacy, canonical)`: while set, the row stored at `canonical`
+        /// reads as if an older binary had left it at `legacy`.
+        legacy_spelling: std::sync::Mutex<Option<(String, String)>>,
     }
 
     impl GateStore {
@@ -24195,6 +24211,7 @@ mod tests {
                 started: started.clone(),
                 release: release.clone(),
                 fail_next_get: std::sync::atomic::AtomicBool::new(false),
+                legacy_spelling: std::sync::Mutex::new(None),
             });
             (store, started, release)
         }
@@ -24313,6 +24330,15 @@ mod tests {
             {
                 anyhow::bail!("injected read failure");
             }
+            let spelling = self.legacy_spelling.lock().unwrap().clone();
+            if let Some((legacy, canonical)) = spelling {
+                if id == canonical {
+                    return Ok(None);
+                }
+                if id == legacy {
+                    return self.inner.get(ns, &canonical).await;
+                }
+            }
             self.inner.get(ns, id).await
         }
         async fn relocate(
@@ -24364,6 +24390,7 @@ mod tests {
             started: Arc::new(tokio::sync::Notify::new()),
             release: Arc::new(tokio::sync::Notify::new()),
             fail_next_get: std::sync::atomic::AtomicBool::new(false),
+            legacy_spelling: std::sync::Mutex::new(None),
         });
         let store: Arc<dyn VectorStore> = gate.clone();
         let id = task_titled(&store, "the task").await;
@@ -24651,29 +24678,100 @@ mod tests {
                 "ERROR: task {id} was replaced by {new_id}. Complete {new_id} instead."
             ))
         );
-        let staged = crate::task::stage_task_transition_at(
-            &id,
-            &before,
-            "in_progress",
-            "a note",
-            &crate::task::TransitionBy {
-                actor: "agent",
-                session: "ses_a",
-                caller_session: Some("ses_a"),
-            },
-            chrono::Utc::now().timestamp(),
-        );
-        assert_eq!(
-            staged.err(),
-            Some(format!(
-                "task {id} was replaced by {new_id}; transition {new_id} instead"
-            ))
-        );
         let (_, after) = store.get("probe", &id).await.unwrap().unwrap();
         assert_eq!(after.metadata, before.metadata);
         let (_, replacement) = store.get("probe", &new_id).await.unwrap().unwrap();
         assert_eq!(replacement.metadata["task"]["status"], "in_progress");
         assert_eq!(holder_of(&store, &new_id).await.as_deref(), Some("ses_a"));
+    }
+
+    /// An expired task with no replacement keeps its parent: a move under the
+    /// live tree would hang history there.
+    #[tokio::test]
+    async fn an_expired_task_without_a_replacement_keeps_its_parent() {
+        let (store, _) = store_with_one_rule("probe").await;
+        let id = task_titled(&store, "the task").await;
+        let other = task_titled(&store, "another task").await;
+        for successor in [None, Some("   ")] {
+            let (vector, mut row) = store.get("probe", &id).await.unwrap().unwrap();
+            row.metadata["valid_to"] = serde_json::json!(chrono::Utc::now().timestamp() - 60);
+            match successor {
+                Some(blank) => row.metadata["superseded_by"] = serde_json::json!(blank),
+                None => {
+                    row.metadata
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("superseded_by");
+                }
+            }
+            store.upsert("probe", &id, vector, row).await.unwrap();
+            let (_, before) = store.get("probe", &id).await.unwrap().unwrap();
+            for parent in [other.as_str(), ""] {
+                let moved = crate::task::handle_task_update(
+                    serde_json::json!({ "namespace": "probe", "id": id, "parent_id": parent }),
+                    Arc::new(StubEmbedder),
+                    store.clone(),
+                )
+                .await;
+                assert_eq!(
+                    moved,
+                    format!("ERROR: task {id} is retired, so its parent cannot change."),
+                    "{successor:?} {parent:?}"
+                );
+            }
+            let (_, after) = store.get("probe", &id).await.unwrap().unwrap();
+            assert_eq!(after.metadata, before.metadata);
+        }
+    }
+
+    /// The supersede locks the row its first read found. If the id resolves to
+    /// a different row after the embed (a row an older binary left under
+    /// another spelling, then the canonical row), it stops: that row's claims
+    /// are not held.
+    #[tokio::test]
+    async fn a_task_supersede_stops_when_its_id_resolves_to_another_row() {
+        let (inner, _) = store_with_one_rule("probe").await;
+        let gate = Arc::new(GateStore {
+            inner,
+            armed: std::sync::atomic::AtomicBool::new(false),
+            started: Arc::new(tokio::sync::Notify::new()),
+            release: Arc::new(tokio::sync::Notify::new()),
+            fail_next_get: std::sync::atomic::AtomicBool::new(false),
+            legacy_spelling: std::sync::Mutex::new(None),
+        });
+        let store: Arc<dyn VectorStore> = gate.clone();
+        let seed = task_titled(&store, "the task").await;
+        let (vector, row) = store.get("probe", &seed).await.unwrap().unwrap();
+        let canonical = "probe::t".to_string();
+        let legacy = "PROBE::t".to_string();
+        store
+            .upsert("probe", &canonical, vector, row)
+            .await
+            .unwrap();
+        let (_, before) = store.get("probe", &canonical).await.unwrap().unwrap();
+        *gate.legacy_spelling.lock().unwrap() = Some((legacy.clone(), canonical.clone()));
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let supersede = tokio::spawn(handle_supersede_memory(
+            serde_json::json!({ "id": legacy, "namespace": "probe", "content": "the task, reworded" }),
+            Arc::new(GateEmbedder {
+                started: started.clone(),
+                release: release.clone(),
+            }),
+            store.clone(),
+            quiet_bus(),
+        ));
+        bounded(started.notified()).await;
+        // The canonical row is readable now, under its own lock.
+        *gate.legacy_spelling.lock().unwrap() = None;
+        release.notify_one();
+        let reply = bounded(supersede).await.unwrap();
+        assert_eq!(
+            reply,
+            format!("Memory {legacy} changed while it was read; nothing was changed. Retry the supersede.")
+        );
+        let (_, after) = store.get("probe", &canonical).await.unwrap().unwrap();
+        assert_eq!(after.metadata, before.metadata);
     }
 
     /// The supersede reads the task again after its embed, so a claim made
