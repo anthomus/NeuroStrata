@@ -33,30 +33,53 @@ Add the NeuroStrata daemon to your Claude Code MCP config
 
 ## Hook configuration (`.claude/settings.json`)
 
-Register the plugin on Claude Code hook events:
+`neurostrata-mcp hooks install` (or `neurostrata_get_snapshot`) writes these
+entries; registering them by hand looks like this (the installer adds the
+session events too):
 
 ```json
 {
   "hooks": {
     "PreToolUse": [
       {
-        "matcher": "",
-        "command": "node /path/to/@neurostrata/claude-plugin/dist/index.js handle-claude-hook-event",
-        "timeout": 30
+        "matcher": "Read|Write|Edit|MultiEdit|NotebookEdit|Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"/path/to/project/.NeuroStrata/plugins/claude/cli-hook.mjs\""
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Read|Write|Edit|MultiEdit|NotebookEdit|Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"/path/to/project/.NeuroStrata/plugins/claude/cli-hook.mjs\""
+          }
+        ]
+      }
+    ],
+    "SubagentStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"/path/to/project/.NeuroStrata/plugins/claude/cli-hook.mjs\""
+          }
+        ]
       }
     ],
     "Stop": [
       {
-        "matcher": "",
-        "command": "node /path/to/@neurostrata/claude-plugin/dist/index.js handle-claude-hook-event",
-        "timeout": 30
-      }
-    ],
-    "SubagentStop": [
-      {
-        "matcher": "",
-        "command": "node /path/to/@neurostrata/claude-plugin/dist/index.js handle-claude-hook-event",
-        "timeout": 30
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"/path/to/project/.NeuroStrata/plugins/claude/cli-hook.mjs\""
+          }
+        ]
       }
     ]
   }
@@ -71,15 +94,22 @@ stdin. The plugin reads it, processes it, and returns JSON on stdout with
 
 ### PreToolUse
 
-- **Task / subagent** tool calls — injects the subagent context header
-  (`SUBAGENT_CONTEXT_MARKER`) into `tool_input.prompt` and returns
-  `{ permissionDecision: "allow", updatedInput }`.
+- **Agent / Task / subagent** tool calls are not matched by the installed
+  hook: a subagent gets its context from `SubagentStart` (below). Called
+  directly, the handler injects the subagent context header into
+  `tool_input.prompt`, or denies the launch when it cannot.
 - **Read** tool calls — runs `prefetchMemoriesForFile` on the touched file
   (fail-soft, never blocks the tool).
 - **Write / Edit / MultiEdit / Bash** — runs `neurostrata_guard_validate`
   when `strictMode` is true. On rejection returns
   `{ permissionDecision: "deny", permissionDecisionReason }`; otherwise
   increments the mutation counter and allows.
+
+### SubagentStart
+
+Answers with `additionalContext`: the session's task block (or the Golden
+Rules alone when the session holds no task). The hook cannot stop the
+subagent, so when the context cannot be loaded it says so instead.
 
 ### Stop / SubagentStop
 

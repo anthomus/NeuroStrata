@@ -2077,6 +2077,7 @@ mod tests {
             history: vec![],
             legacy: false,
             corrupt_downgraded: false,
+            holder_unknown: false,
         };
         claim::write_claim(&mut task, &c, Some("agent"));
         let vector = StubEmbedder.embed(id).await.unwrap();
@@ -2838,6 +2839,7 @@ mod tests {
             history: vec![],
             legacy: false,
             corrupt_downgraded: false,
+            holder_unknown: false,
         };
         claim::write_claim(&mut task, &c, Some("agent"));
         let vector = StubEmbedder.embed("t-1").await.unwrap();
@@ -5761,6 +5763,7 @@ mod tests {
             history: vec![],
             legacy: false,
             corrupt_downgraded: false,
+            holder_unknown: false,
         };
         if let Some(at) = ended_at {
             let _ = claim::end_claim(&mut c, EndReason::SessionEnded, &utc(at), None, None);

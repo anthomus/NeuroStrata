@@ -558,7 +558,8 @@ test('buildSubagentContextHeader includes required fields', () => {
   // With null taskId
   const headerNull = buildSubagentContextHeader('other-ns', null)
   assert.ok(
-    headerNull.includes('Active Task ID: \`unclaimed (claim a task first)\`')
+    headerNull.includes('Active Task ID: \`none\`') &&
+      headerNull.includes('(No task: claim or create your own')
   )
 })
 
@@ -580,8 +581,7 @@ test('opencode thin wrapper re-exports core surface and builds its own plugin', 
 })
 
 test('opencode default export handleHookEvent and handleClaudeHookEvent are aliased', async () => {
-  // No daemon: a subagent launch has no Golden Rules, so both aliases fail
-  // closed instead of shipping the generic header.
+  // No daemon: both aliases refuse the launch alike.
   const target = { prompt: 'refactor this file' }
   const out = await plugin.handleHookEvent({
     hook_event_name: 'PreToolUse',
@@ -590,10 +590,7 @@ test('opencode default export handleHookEvent and handleClaudeHookEvent are alia
   })
   assert.equal(out.continue, undefined) // #368 F3: no continue on PreToolUse
   assert.equal(out.hookSpecificOutput.permissionDecision, 'deny')
-  assert.equal(
-    target.prompt.includes('### NeuroStrata Task & Graph Context'),
-    false
-  )
+  assert.equal(target.prompt, 'refactor this file')
 
   const target2 = { prompt: 'refactor this file too' }
   const out2 = await plugin.handleClaudeHookEvent({
@@ -603,10 +600,7 @@ test('opencode default export handleHookEvent and handleClaudeHookEvent are alia
   })
   assert.equal(out2.continue, undefined) // #368 F3: no continue on PreToolUse
   assert.equal(out2.hookSpecificOutput.permissionDecision, 'deny')
-  assert.equal(
-    target2.prompt.includes('### NeuroStrata Task & Graph Context'),
-    false
-  )
+  assert.equal(target2.prompt, 'refactor this file too')
 })
 
 test('OpenCode V2 execute.after mutates event.result.content and registers session.hook context/compaction', async () => {
@@ -942,6 +936,27 @@ test('hook runner replies in the shape of the failing event (#400)', async () =>
     const reply = JSON.parse(pre.stdout)
     assert.equal(reply.hookSpecificOutput.hookEventName, 'PreToolUse')
     assert.equal(reply.hookSpecificOutput.permissionDecision, 'deny')
+    // A failed hook denies a subagent launch too: it would start without
+    // its Golden Rules.
+    for (const [tool_name, want] of [
+      ['task', 'deny'],
+      ['functions.task', 'deny'],
+      ['mcp__harness__Task', 'deny'],
+      ['mcp__jira__create_task', 'deny']
+    ]) {
+      const out = run({
+        hook_event_name: 'PreToolUse',
+        cwd: base,
+        tool_name,
+        tool_input: { prompt: 'do the work' }
+      })
+      assert.equal(out.status, 0, tool_name)
+      assert.equal(
+        JSON.parse(out.stdout).hookSpecificOutput.permissionDecision,
+        want,
+        tool_name
+      )
+    }
     // An event without a permission decision answers {}, whether the bundle
     // lacks its handler or the hook failed.
     for (const name of [

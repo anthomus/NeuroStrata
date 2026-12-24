@@ -25,6 +25,8 @@ export interface PluginConfig {
     tokenFile: string | null;
     strictMode: boolean;
     requestTimeoutMs: number;
+    /** Total time a subagent launch may wait for its task lookup. */
+    subagentLookupTimeoutMs?: number;
     intentDetection: {
         enabled: boolean;
         injectReminder: boolean;
@@ -392,14 +394,16 @@ export declare class NeuroStrataMCPClient {
     flushPendingAdvisory(): string | null;
     /** Sends the reports still queued for the watched folder, if any.
      *  False when one is still queued afterwards (the daemon is away). */
-    flushWatchedSessionEvents(): Promise<boolean>;
-    callTool(name: string, args: unknown): Promise<string>;
+    flushWatchedSessionEvents(deadline?: number): Promise<boolean>;
+    /** `deadline` (epoch ms) replaces the client's own request limit; reports
+     *  waiting to go out first count against it. */
+    callTool(name: string, args: unknown, deadline?: number): Promise<string>;
     /**
      * POSTs one lifecycle report. Never throws: a daemon that is down or hung
      * gives `{ok: false, status: 0}` within SESSION_EVENT_TIMEOUT_MS, and an
      * older daemon without the route gives `{ok: false, status: 404}`.
      */
-    postSessionEvent(body: SessionEventBody): Promise<SessionEventResult>;
+    postSessionEvent(body: SessionEventBody, deadline?: number): Promise<SessionEventResult>;
     /**
      * Whether the daemon may not know yet that the context was emptied: a
      * report is still queued after a retry, or one is in flight. A file
@@ -439,9 +443,10 @@ export declare class NeuroStrataMCPClient {
      *
      * `excludeId` skips one entry that the caller is already sending, so the
      * same report is not posted twice in one call while still letting earlier
-     * pending reports go first.
+     * pending reports go first. `deadline` (epoch ms) bounds them all
+     * together; without it each has its own timeout.
      */
-    flushSessionEvents(projectRoot: string, excludeId?: string): Promise<boolean>;
+    flushSessionEvents(projectRoot: string, excludeId?: string, deadline?: number): Promise<boolean>;
     /** Bind the folder whose pending reports go out before the next call. */
     watchPendingSessionEvents(projectRoot: string): void;
     listToolNames(timeoutMs?: number): Promise<string[]>;
@@ -932,6 +937,13 @@ export declare function persistInjectionMarks(scope: WorkingSetScope, golden: st
 export declare function isReadOnlyInspectionTool(name: string): boolean;
 export declare function isSubagentTool(name: string): boolean;
 /**
+ * The launch tool a host's own spelling names, or null: `functions.X` or
+ * `<prefix>_X` (the host's own prefix), where X must be a launch name whole.
+ * An MCP tool (`mcp__<server>__X`) is never a launch: another server's
+ * `task` tool would otherwise be sent the session's task context.
+ */
+export declare function launchToolName(name: string, prefixes?: readonly string[]): string | null;
+/**
  * Whether a hook event comes from a subagent. A subagent shares its parent's
  * session id, so a missed signal lets it take the only copy of a changed rule
  * and the main agent never sees it. Every field the hosts are known to send is
@@ -1026,10 +1038,10 @@ declare function beforeHandledKey(namespace: string, memoryId: string, revision?
 declare function recordBeforeHandled(namespace: string, entries: {
     memoryKey?: string;
     path: string;
-}[], session?: string, epoch?: number): void;
+}[], session?: string, epoch?: number, agent?: string, callId?: string): void;
 /** Consumes one fresh record for `path` that `session` and `epoch` may pair
  *  with; true when the after handler can skip its duplicate lookup. */
-declare function consumeBeforeHandled(namespace: string, path: string, session?: string, epoch?: number): boolean;
+declare function consumeBeforeHandled(namespace: string, path: string, session?: string, epoch?: number, agent?: string, callId?: string): boolean;
 /** Test handle for the file-touch pair bookkeeping. */
 export declare const __fileTouchDedupTest: {
     key: typeof beforeHandledKey;
@@ -1120,6 +1132,8 @@ export declare function detectCodeMode(ctx?: any, cfg?: PluginConfig): boolean;
 export interface SubagentHeaderOptions {
     agentId?: string | null;
     codeMode?: boolean;
+    /** The daemon did not answer: the task, or its context, is not known. */
+    taskLookupFailed?: boolean;
 }
 /**
  * Render a value inside a markdown backtick code span without allowing a
@@ -1163,31 +1177,56 @@ export declare function resolveActiveTaskFromDaemon(namespace: string, preferred
  * inject the daemon's subagent_prompt_injection plus any recalled snippets into the
  * target prompt. Idempotent.
  */
-export declare function enrichAndInjectSubagentPrompt(target: Record<string, unknown>, namespace: string, taskId?: string | null): Promise<boolean>;
-/**
- * Strict counterpart of the fail-soft resolution: a caller about to launch a
- * subagent gets either the daemon-built Golden Rules block or a reason to
- * deny. It never falls back to the generic header.
- */
+export declare function enrichAndInjectSubagentPrompt(target: Record<string, unknown>, namespace: string, taskId?: string | null, sessionId?: string | null, agentId?: string): Promise<boolean>;
+/** A launch's task and the block it injects: the task's block, or the
+ *  Golden Rules alone when the caller holds no task. `ok: false` refuses the
+ *  launch (`reason` says why): the daemon did not answer, or answered without
+ *  the Golden Rules. `failed`: the session holds a task that could not be
+ *  determined (its holder record is damaged, or the host could not say whose
+ *  subagent this is), so the launch has the rules and no task. */
 export type SubagentPromptInjectionResult = {
     ok: true;
+    reason?: undefined;
     taskId: string | null;
     injection: string;
+    failed: boolean;
 } | {
     ok: false;
     reason: string;
+    taskId: null;
+    injection: null;
+    failed: false;
 };
-export declare function resolveSubagentPromptInjection(namespace: string, preferredTaskId?: string | null, sessionId?: string | null): Promise<SubagentPromptInjectionResult>;
 /**
- * Inject the Golden Rules into every prompt target or refuse the launch. Used
- * by every subagent launch path (core hooks and the harness shims), so a
- * daemon error, a malformed listing or a missing block can never degrade into
- * "allow with the generic header".
+ * The task a subagent launch belongs to, and its prompt block. With a session
+ * id it is a task that caller holds, never another session's or another
+ * subagent's: a subagent's own claim first, then the session's own; of several,
+ * `knownTaskId` when a caller of this export names one, else the newest the
+ * session file lists that the caller holds (hooks pass none). A row whose
+ * holder record could not be read is never picked. Without a task (or without
+ * a session id) the launch gets the daemon's Golden Rules alone. The rows are
+ * listed without blocks first, then the one block is asked for: the daemon
+ * runs a search per block. `deadline` (epoch ms) bounds both calls.
  */
-export declare function guardSubagentPromptInjection(targets: Record<string, unknown>[], namespace: string, taskId?: string | null, sessionId?: string | null): Promise<{
+export declare function resolveSubagentPromptInjection(namespace: string, knownTaskId?: string | null, sessionId?: string | null, agentId?: string, deadline?: number, unknownParent?: boolean): Promise<SubagentPromptInjectionResult>;
+/**
+ * Give every prompt target the launch's task, its block and the memories of
+ * the files it names, or refuse the launch. Used by every subagent launch
+ * path (core hooks and the harness shims). A launch is refused when it has no
+ * prompt (a blank one included; `startHook` lets a start hook pass the empty
+ * prompt it builds the context in), when the daemon cannot answer (down,
+ * busy past the limit, a malformed reply or no Golden Rules), and when a
+ * prompt carries the marker but not the current block.
+ */
+export declare function guardSubagentPromptInjection(targets: Record<string, unknown>[], namespace: string, taskId?: string | null, sessionId?: string | null, agentId?: string, options?: {
+    deadline?: number;
+    unknownParent?: boolean;
+    startHook?: boolean;
+}): Promise<GuardVerdict>;
+type GuardVerdict = {
     ok: boolean;
     reason?: string;
-}>;
+};
 export declare let activeSessionId: string | null;
 export declare let activeTaskId: string | null;
 export declare let mutationsSinceNote: number;
@@ -1265,7 +1304,14 @@ export declare function sessionPromptHandler(event: any, config: ResolvedConfig)
  */
 export declare function sessionCompactionHandler(event: any, config: ResolvedConfig): Promise<void>;
 export declare const pendingRecallBlocks: string[];
+/** The oldest pending block of each key in `pendingRecallQueues`, kept for
+ *  readers of the earlier single-block map. */
 export declare const pendingRecallByCall: Map<string, string>;
+declare function enqueuePendingRecall(block: string, outerInput?: Record<string, unknown>, innerArgs?: Record<string, unknown>): void;
+/** Test handle: queue a block as a before event would. */
+export declare const __pendingRecallTest: {
+    enqueue: typeof enqueuePendingRecall;
+};
 /** The files a tool call touches: its one path field, else every file its
  *  patch text names. */
 export declare function extractFilePaths(args: Record<string, unknown>, altArgs?: Record<string, unknown>, rawPatch?: unknown): string[];

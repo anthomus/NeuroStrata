@@ -52,7 +52,16 @@ import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import plugin, * as mod from "./dist/index.js";
+// The bundle loads inside a guard: a missing or broken bundle still gets a
+// reply in the event's shape (a deny on PreToolUse).
+let mod = {};
+let bundleError = null;
+try {
+  mod = await import("./dist/index.js");
+} catch (err) {
+  bundleError = err;
+}
+const plugin = mod.default;
 
 // The installer writes this runner to <root>/.NeuroStrata/plugins/<harness>/;
 // the harness config of <root> is read first.
@@ -159,7 +168,6 @@ const NO_DECISION_EVENTS = {
 const hasWorkingSet = typeof mod.WORKING_SET_FRAME_OPEN === "string";
 // The name of the event being handled, so the catch can reply in its shape.
 let failedEventName;
-
 async function main() {
   // Redirect all diagnostic logging to stderr so stdout carries only the
   // JSON hook response (critical when this runner is invoked by a CLI hook
@@ -188,14 +196,19 @@ async function main() {
     event.failedEventName,
     process.env.NEUROSTRATA_HOOK_EVENT
   ].find((name) => typeof name === "string" && name);
+  if (bundleError) throw bundleError;
   const noDecisionEvent = failedEventName ? NO_DECISION_EVENTS[failedEventName.toLowerCase()] : undefined;
   const handled = {
     SessionStart: HARNESS === "claude" || typeof mod.handleSessionStartEvent === "function" || hasWorkingSet,
     SessionEnd: typeof mod.writeSessionHandoff === "function" || hasWorkingSet,
     PreCompact: typeof mod.writeSessionHandoff === "function" || hasWorkingSet,
     PostToolUse: typeof mod.handlePostToolUseEvent === "function" || hasWorkingSet,
-    SubagentStart: typeof plugin?.handleHookEvent === "function" || typeof plugin?.handleClaudeHookEvent === "function"
+    SubagentStart: [mod.handleHookEvent, plugin?.handleHookEvent, mod.handleClaudeHookEvent, plugin?.handleClaudeHookEvent]
+      .some((handler) => typeof handler === "function")
   }[noDecisionEvent];
+  // A subagent's start without a handler is a failed hook: its context says
+  // the task context is missing.
+  if (noDecisionEvent === "SubagentStart" && !handled) throw new Error("the plugin bundle has no subagent start handler");
   if (noDecisionEvent && !handled) {
     await writeStdout("{}");
     return;
@@ -312,6 +325,15 @@ main().catch(async (err) => {
   // Only PreToolUse takes a permission decision. Every other event (the
   // session events, PostToolUse, each Copilot event but preToolUse) answers
   // `{}`, so the session and the tool result go on.
+  // A subagent's start cannot be stopped: its context says why the task
+  // context is missing (Copilot reads a top-level additionalContext).
+  if (failed === "subagentstart") {
+    const context = `NeuroStrata: task context unavailable for subagent (the hook runner failed: ${reason}). Refresh task context before relying on this subagent.`;
+    await writeStdout(JSON.stringify(process.env.NEUROSTRATA_HOOK_EVENT
+      ? { additionalContext: context }
+      : { hookSpecificOutput: { hookEventName: "SubagentStart", additionalContext: context } }));
+    return;
+  }
   if (failed !== "pretooluse") {
     await writeStdout("{}");
     return;
@@ -343,19 +365,21 @@ const EMBEDDED_NEUROSTRATA_TASK_AGENT_MD: &str =
 const SUBAGENT_RULE_MARKER: &str = "subagent_prompt_injection";
 const SUBAGENT_GRAPH_FIRST_RULE_SNIPPET: &str = "\n- **NEUROSTRATA GRAPH-FIRST & SUBAGENT CONTEXT RULE:** Honor the `### NeuroStrata Task & Graph Context` (`subagent_prompt_injection`) block in your prompt — every `[rule]` entry is a binding architectural constraint. Before editing any file, check whether its path and governing memory IDs (`mem-...`) are already listed under `### NeuroStrata Task & Graph Context` in your prompt. For any file you touch that is NOT listed in that block, call `neurostrata_memories_for_file` first (or `neurostrata_related` / `neurostrata_search_memory` with `mode`: `hybrid` (default) + `include_references`: true / `neurostrata_sparql_query`). Never leave `TODO`, `FIXME`, `stub`, or `phase-2` deferrals.\n";
 
-/// Claude Code tools the installed PreToolUse hook runs for. NotebookEdit
-/// writes files too, so it goes through the guard like Write and Edit. Task is
-/// not here: a subagent launch gets the Golden Rules from SubagentStart, and
-/// running both would inject them twice.
+/// Claude Code tools the installed PreToolUse and PostToolUse hooks run for.
+/// NotebookEdit writes files too, so it goes through the guard like Write and
+/// Edit. A subagent launch (`Agent`, `Task` in older versions) is not here:
+/// it gets its context from SubagentStart, and running both would inject it
+/// twice.
 const CLAUDE_PRE_TOOL_USE_MATCHER: &str = "Read|Write|Edit|MultiEdit|NotebookEdit|Bash";
-/// The matcher older installers wrote, before NotebookEdit was guarded.
-const LEGACY_CLAUDE_PRE_TOOL_USE_MATCHER: &str = "Read|Write|Edit|MultiEdit|Bash";
-/// PreToolUse matchers an earlier installer wrote that also ran for Task.
-/// SubagentStart now delivers a subagent launch's context, so these are
-/// narrowed back to the file tools on the next install.
-const TASK_MATCHING_CLAUDE_PRE_TOOL_USE_MATCHERS: [&str; 2] = [
+/// The matchers earlier installers wrote: before NotebookEdit was guarded,
+/// and those that also ran for a subagent launch. The next install moves the
+/// runner to the current matcher.
+const LEGACY_CLAUDE_PRE_TOOL_USE_MATCHERS: [&str; 5] = [
     "Read|Write|Edit|MultiEdit|Bash|Task",
     "Read|Write|Edit|MultiEdit|NotebookEdit|Bash|Task",
+    "Read|Write|Edit|MultiEdit|NotebookEdit|Bash|Task|Agent",
+    "Read|Write|Edit|MultiEdit|Bash|Task|Agent",
+    "Read|Write|Edit|MultiEdit|Bash",
 ];
 /// Claude Code's default hook timeout is ~1.5s, which can kill a SessionEnd
 /// report mid-request. 10s covers Node startup plus the local daemon's own
@@ -657,10 +681,6 @@ fn repair_installer_hook_command(
     Some(repaired)
 }
 
-/// The Claude tools whose PreToolUse runs the runner for file recall and the
-/// guard. Task launches are handled by SubagentStart, not here.
-const CLAUDE_FILE_TOOLS_MATCHER: &str = "Read|Write|Edit|MultiEdit|Bash";
-
 /// The NeuroStrata MCP tools whose PreToolUse runs the runner so it can pass
 /// the session's project folder as `worktree` (task_claim, get_snapshot) and
 /// stamp the harness's session id: every tool in `SESSION_STAMPED_TOOLS` in
@@ -682,18 +702,21 @@ const LEGACY_SESSION_SCOPE_MATCHERS: [&str; 5] = [
     "mcp__.*__neurostrata_(task_claim|task_create|task_update|task_complete|task_get|get_snapshot|memories_for_file|related|search_memory|sparql_query|retrieve_context|get_memory|get_neighborhood)",
 ];
 
-/// Rewrite the installer's own PreToolUse entries that still carry one of
-/// [`LEGACY_SESSION_SCOPE_MATCHERS`] to [`SESSION_SCOPE_MATCHER`], so an
-/// upgrade widens that entry instead of adding a second one that would run
-/// the runner twice. `owned` says whether a hook command runs the
-/// installer's runner; a user's own hook is left as it is. In an entry that
-/// also holds a user's hook, the user's hook keeps the old matcher and the
-/// runner moves to a widened entry (unless one already runs it).
-fn widen_legacy_session_scope(
+/// Rewrite the installer's own `event` entries that still carry one of the
+/// `legacy` matchers to `current`, so an upgrade widens that entry instead of
+/// adding a second one that would run the runner twice. `owned` says whether
+/// a hook command runs the installer's runner; a user's own hook is left as
+/// it is. In an entry that also holds a user's hook, the user's hook keeps
+/// the old matcher and the runner moves to a widened entry (unless one
+/// already runs it).
+fn widen_legacy_matcher(
     hooks: &mut serde_json::Map<String, Value>,
+    event: &str,
+    legacy: &[&str],
+    current: &str,
     owned: impl Fn(&str) -> bool,
 ) {
-    let Some(entries) = hooks.get_mut("PreToolUse").and_then(Value::as_array_mut) else {
+    let Some(entries) = hooks.get_mut(event).and_then(Value::as_array_mut) else {
         return;
     };
     let runs_owned = |hook: &Value| {
@@ -706,7 +729,7 @@ fn widen_legacy_session_scope(
         let older = entry
             .get("matcher")
             .and_then(Value::as_str)
-            .is_some_and(|m| LEGACY_SESSION_SCOPE_MATCHERS.contains(&m));
+            .is_some_and(|m| legacy.contains(&m));
         if !older {
             continue;
         }
@@ -717,7 +740,7 @@ fn widen_legacy_session_scope(
             continue;
         }
         if list.iter().all(runs_owned) {
-            entry["matcher"] = json!(SESSION_SCOPE_MATCHER);
+            entry["matcher"] = json!(current);
             continue;
         }
         let (ours, theirs): (Vec<Value>, Vec<Value>) = list.drain(..).partition(runs_owned);
@@ -728,14 +751,14 @@ fn widen_legacy_session_scope(
         return;
     }
     let already = entries.iter().any(|entry| {
-        entry.get("matcher").and_then(Value::as_str) == Some(SESSION_SCOPE_MATCHER)
+        entry.get("matcher").and_then(Value::as_str) == Some(current)
             && entry
                 .get("hooks")
                 .and_then(Value::as_array)
                 .is_some_and(|list| list.iter().any(runs_owned))
     });
     if !already {
-        entries.push(json!({ "matcher": SESSION_SCOPE_MATCHER, "hooks": moved }));
+        entries.push(json!({ "matcher": current, "hooks": moved }));
     }
 }
 
@@ -1187,8 +1210,9 @@ fn config_toml_wires_runner(
 /// leaves the file alone with a warning (#368 F6).
 /// SessionStart injects the session file; UserPromptSubmit and PostToolUse
 /// carry the working-set prompt/result projection; SessionEnd and PreCompact
-/// write the handoff note; SubagentStart injects the launch's Golden Rules
-/// (the spawn prompt itself is not readable).
+/// write the handoff note. SubagentStart gives a subagent its task and the
+/// Golden Rules as context: Codex encrypts the launch brief, so PreToolUse
+/// cannot add them there.
 const CODEX_HOOK_EVENTS: [(&str, Option<&str>); 9] = [
     ("SessionStart", None),
     ("PreToolUse", Some(CODEX_PRE_TOOL_USE_MATCHER)),
@@ -1274,11 +1298,17 @@ fn wire_codex_hooks(
         ));
         return None;
     }
-    widen_legacy_session_scope(h_obj, |command| {
-        hook_command_runners(command)
-            .iter()
-            .any(|old_path| is_installer_runner(old_path, project_root, abs_runner))
-    });
+    widen_legacy_matcher(
+        h_obj,
+        "PreToolUse",
+        &LEGACY_SESSION_SCOPE_MATCHERS,
+        SESSION_SCOPE_MATCHER,
+        |command| {
+            hook_command_runners(command)
+                .iter()
+                .any(|old_path| is_installer_runner(old_path, project_root, abs_runner))
+        },
+    );
     for (event, matcher) in CODEX_HOOK_EVENTS {
         let entries = h_obj.entry(event).or_insert_with(|| json!([]));
         let Some(arr) = entries.as_array_mut() else {
@@ -1481,9 +1511,10 @@ const COPILOT_HOOKS_REL: &str = ".github/hooks/neurostrata.json";
 /// sessionEnd and preCompact let it write the handoff note. postToolUse lets
 /// it deliver the session-start text a slow start missed and left-out rules:
 /// its `additionalContext` is appended to the tool result, while a preToolUse
-/// reply carries no text on an allowed call. subagentStart is the launch's
-/// Golden Rules route: its reply is a top-level `additionalContext`. It has
-/// no agent id, and the general-purpose agent may not fire it.
+/// reply carries no text on an allowed call. subagentStart gives a subagent
+/// its task and the Golden Rules as context: its reply is a top-level
+/// `additionalContext`. It has no agent id, and Copilot's general-purpose
+/// agent may not fire it.
 /// preToolUse and postToolUse are wired only for a bundle that handles them
 /// ([`copilot_hook_events`]).
 const COPILOT_HOOK_EVENTS: [&str; 6] = [
@@ -3259,14 +3290,31 @@ fn wire_harness_config(
                             let runs = |command: &str| {
                                 installer_hook_parts(command, abs_runner, project_root).is_some()
                             };
-                            widen_legacy_session_scope(h_obj, runs);
+                            widen_legacy_matcher(
+                                h_obj,
+                                "PreToolUse",
+                                &LEGACY_SESSION_SCOPE_MATCHERS,
+                                SESSION_SCOPE_MATCHER,
+                                runs,
+                            );
+                            // Only an entry with the current command: an older
+                            // command the repair had to leave stays untouched.
+                            for event in ["PreToolUse", "PostToolUse"] {
+                                widen_legacy_matcher(
+                                    h_obj,
+                                    event,
+                                    &LEGACY_CLAUDE_PRE_TOOL_USE_MATCHERS,
+                                    CLAUDE_PRE_TOOL_USE_MATCHER,
+                                    |command| command == cmd,
+                                );
+                            }
                             if may_add {
                                 // Each event gets the runner unless an entry
                                 // already runs it, beside the user's own hooks.
                                 ensure_claude_hook(
                                     h_obj,
                                     "PreToolUse",
-                                    Some(CLAUDE_FILE_TOOLS_MATCHER),
+                                    Some(CLAUDE_PRE_TOOL_USE_MATCHER),
                                     |m| m != Some(SESSION_SCOPE_MATCHER),
                                     &cmd,
                                     &runs,
@@ -3347,33 +3395,6 @@ fn wire_harness_config(
                                     &runs,
                                     None,
                                 );
-                            }
-                            // An older installer wrote a matcher without
-                            // NotebookEdit (widened here) or with Task (narrowed
-                            // here: SubagentStart delivers a launch's context).
-                            // Rewrite only our own entry, and only when it still
-                            // has one of those exact matchers.
-                            if let Some(entries) =
-                                h_obj.get_mut("PreToolUse").and_then(|v| v.as_array_mut())
-                            {
-                                for entry in entries {
-                                    let ours = entry["hooks"]
-                                        .as_array()
-                                        .map(|hooks| {
-                                            hooks.iter().any(|h| {
-                                                h["command"].as_str() == Some(cmd.as_str())
-                                            })
-                                        })
-                                        .unwrap_or(false);
-                                    let superseded = entry["matcher"].as_str().is_some_and(|m| {
-                                        m == LEGACY_CLAUDE_PRE_TOOL_USE_MATCHER
-                                            || TASK_MATCHING_CLAUDE_PRE_TOOL_USE_MATCHERS
-                                                .contains(&m)
-                                    });
-                                    if ours && superseded {
-                                        entry["matcher"] = json!(CLAUDE_PRE_TOOL_USE_MATCHER);
-                                    }
-                                }
                             }
                         }
                     }
@@ -4743,11 +4764,11 @@ mod tests {
             "hooks": {
                 "PreToolUse": [
                     {
-                        "matcher": LEGACY_CLAUDE_PRE_TOOL_USE_MATCHER,
+                        "matcher": LEGACY_CLAUDE_PRE_TOOL_USE_MATCHERS[0],
                         "hooks": [{ "type": "command", "command": ours }]
                     },
                     {
-                        "matcher": LEGACY_CLAUDE_PRE_TOOL_USE_MATCHER,
+                        "matcher": LEGACY_CLAUDE_PRE_TOOL_USE_MATCHERS[0],
                         "hooks": [{ "type": "command", "command": "echo user-hook" }]
                     }
                 ],
@@ -4768,13 +4789,107 @@ mod tests {
             vec![
                 (CLAUDE_PRE_TOOL_USE_MATCHER.to_string(), ours.clone()),
                 (
-                    LEGACY_CLAUDE_PRE_TOOL_USE_MATCHER.to_string(),
+                    LEGACY_CLAUDE_PRE_TOOL_USE_MATCHERS[0].to_string(),
                     "echo user-hook".to_string()
                 ),
                 (SESSION_SCOPE_MATCHER.to_string(), ours.clone()),
             ],
             "only the installer's own entry is widened; session-scope stays"
         );
+    }
+
+    /// A subagent launch (`Agent`, `Task` in older Claude Code) gets its
+    /// context from SubagentStart, so a fresh install's tool hooks do not run
+    /// for it, and an entry with a matcher an older installer wrote (one that
+    /// ran for a launch, or lacked NotebookEdit) moves to the current one. A
+    /// user's hook, and our own entry with a matcher the user edited, stay as
+    /// they are.
+    #[test]
+    fn claude_hook_matcher_leaves_out_launches_and_moves_older_installs() {
+        let current = "Read|Write|Edit|MultiEdit|NotebookEdit|Bash";
+        assert_eq!(current, CLAUDE_PRE_TOOL_USE_MATCHER);
+        let edited = "Read|Bash|Task";
+        for event in ["PreToolUse", "PostToolUse"] {
+            for start in [
+                "Read|Write|Edit|MultiEdit|Bash|Task",
+                "Read|Write|Edit|MultiEdit|NotebookEdit|Bash|Task",
+                "Read|Write|Edit|MultiEdit|NotebookEdit|Bash|Task|Agent",
+                "Read|Write|Edit|MultiEdit|Bash",
+                edited,
+            ] {
+                let tmp = tempfile::tempdir().expect("tempdir");
+                std::fs::create_dir_all(tmp.path().join(".claude")).expect("create .claude");
+                let cfg = tmp.path().join(".claude/settings.local.json");
+                let install = || {
+                    let _ = auto_install_detected_plugins(
+                        tmp.path(),
+                        ConfigNamespace::Set("TestProj"),
+                        Some("claude"),
+                    );
+                    let doc: Value =
+                        serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
+                    doc
+                };
+                // The entries other than the session-scope one, in order.
+                let tool_entries = |doc: &Value| -> Vec<Value> {
+                    doc["hooks"][event]
+                        .as_array()
+                        .expect("event array")
+                        .iter()
+                        .filter(|e| e["matcher"] != json!(SESSION_SCOPE_MATCHER))
+                        .cloned()
+                        .collect()
+                };
+                let mut doc = install();
+                let fresh = tool_entries(&doc);
+                assert_eq!(fresh.len(), 1, "{event}: {doc}");
+                assert_eq!(
+                    fresh[0]["matcher"],
+                    json!(current),
+                    "{event}: fresh install"
+                );
+
+                let ours = fresh[0]["hooks"][0].clone();
+                let user = json!({ "type": "command", "command": "echo user-hook" });
+                doc["hooks"][event] = json!([
+                    { "matcher": start, "hooks": [ours.clone()] },
+                    { "matcher": start, "hooks": [user.clone()] }
+                ]);
+                std::fs::write(&cfg, serde_json::to_string_pretty(&doc).unwrap()).unwrap();
+                install();
+                let after = install();
+                let expected = if start == edited { edited } else { current };
+                assert_eq!(
+                    tool_entries(&after),
+                    vec![
+                        json!({ "matcher": expected, "hooks": [ours.clone()] }),
+                        json!({ "matcher": start, "hooks": [user.clone()] }),
+                    ],
+                    "{event}, from {start}"
+                );
+
+                // One entry holding both: the user's hook keeps its matcher.
+                doc["hooks"][event] = json!([
+                    { "matcher": start, "hooks": [user.clone(), ours.clone()] }
+                ]);
+                std::fs::write(&cfg, serde_json::to_string_pretty(&doc).unwrap()).unwrap();
+                install();
+                let after = install();
+                let expected = if start == edited {
+                    vec![json!({ "matcher": start, "hooks": [user, ours] })]
+                } else {
+                    vec![
+                        json!({ "matcher": start, "hooks": [user] }),
+                        json!({ "matcher": current, "hooks": [ours] }),
+                    ]
+                };
+                assert_eq!(
+                    tool_entries(&after),
+                    expected,
+                    "{event}, shared, from {start}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -6690,7 +6805,13 @@ export default {};
     ) -> Option<(Value, i32)> {
         use std::io::Write as _;
         let tmp = tempfile::tempdir().expect("tempdir");
-        let dir = tmp.path().join("github-cli");
+        // AS_OPENCLAW installs the runner as OpenClaw's.
+        let harness = if flags.contains(&"AS_OPENCLAW") {
+            "openclaw"
+        } else {
+            "github-cli"
+        };
+        let dir = tmp.path().join(harness);
         std::fs::create_dir_all(dir.join("dist")).unwrap();
         std::fs::write(dir.join("cli-hook.mjs"), CLI_HOOK_RUNNER_MJS).unwrap();
         std::fs::write(dir.join("package.json"), r#"{"type": "module"}"#).unwrap();
@@ -6713,14 +6834,32 @@ export const lifecycleHookStep = on("LIFECYCLE")
 export const resolveHookProjectDir = on("THROW_EARLY")
   ? () => { throw new Error("early"); }
   : undefined;
-export async function handleHookEvent() {
+const LAUNCHES = ["subagent", "Agent", "Task", "task", "dispatch_agent", "spawn_agent", "agent", "delegate_task"];
+export const isSubagentTool = (name) => LAUNCHES.includes(name);
+// What core's launchToolName answers, for the names these cases use.
+export const launchToolName = (name, prefixes = []) =>
+  isSubagentTool(name) ? name
+  : name === "functions.Task" ? "Task"
+  : prefixes.some((p) => name === `${p}_Task`) ? "Task"
+  : null;
+async function hookEvent() {
   if (on("THROW")) throw new Error("boom");
   return { ran: "handleHookEvent" };
 }
-export default {};
+// NO_HANDLER leaves the bundle without a handler.
+export const handleHookEvent = on("NO_HANDLER") ? undefined : hookEvent;
+// DEFAULT_HOOK gives the default export the handler, as a real bundle has.
+export default on("DEFAULT_HOOK") ? { handleHookEvent: hookEvent } : {};
 "#,
         )
         .unwrap();
+        // NO_BUNDLE removes the bundle; BROKEN_BUNDLE makes it fail to load.
+        if flags.contains(&"NO_BUNDLE") {
+            std::fs::remove_file(dir.join("dist/index.js")).unwrap();
+        }
+        if flags.contains(&"BROKEN_BUNDLE") {
+            std::fs::write(dir.join("dist/index.js"), "export const = ;").unwrap();
+        }
         let mut command = std::process::Command::new("node");
         command
             .arg(dir.join("cli-hook.mjs"))
@@ -6733,7 +6872,14 @@ export default {};
         if let Some(event) = copilot {
             command.env("NEUROSTRATA_HOOK_EVENT", event);
         }
-        for name in ["HANDLERS", "THROW", "THROW_EARLY", "LIFECYCLE"] {
+        for name in [
+            "HANDLERS",
+            "THROW",
+            "THROW_EARLY",
+            "LIFECYCLE",
+            "DEFAULT_HOOK",
+            "NO_HANDLER",
+        ] {
             command.env_remove(name);
         }
         for flag in flags {
@@ -6755,6 +6901,30 @@ export default {};
         });
         if let Some(event) = named {
             input["hook_event_name"] = json!(event);
+        }
+        // LAUNCH makes the event a subagent launch (no env var: the runner
+        // reads the tool from the event).
+        if flags.contains(&"LAUNCH") {
+            input["toolName"] = json!("Agent");
+            input["tool_name"] = json!("Task");
+        }
+        if flags.contains(&"PREFIXED_LAUNCH") {
+            input["tool_name"] = json!("functions.Task");
+        }
+        if flags.contains(&"MCP_TASK_TOOL") {
+            input["tool_name"] = json!("mcp__jira__create_task");
+        }
+        if flags.contains(&"MCP_LAUNCH") {
+            input["tool_name"] = json!("mcp__harness__Task");
+        }
+        if flags.contains(&"HARNESS_LAUNCH") {
+            input["tool_name"] = json!("github-cli_Task");
+        }
+        if flags.contains(&"OPENCLAW_LAUNCH") {
+            input["tool_name"] = json!("openclaw_Task");
+        }
+        if flags.contains(&"STACKED_LAUNCH") {
+            input["tool_name"] = json!("functions.openclaw_Task");
         }
         child
             .stdin
@@ -6805,7 +6975,8 @@ export default {};
     /// a bundle that exports `handlePostToolUseEvent` gets it through
     /// `handleHookEvent`. A failed event replies in its own shape: Stop gets
     /// `{}` with exit code 2 (a block for Claude Code), PreToolUse a deny (an
-    /// unnamed event counts as one), and every other event `{}`.
+    /// unnamed event counts as one) except a subagent launch, which is
+    /// allowed, and every other event `{}`.
     #[allow(clippy::type_complexity)]
     #[test]
     fn installed_runner_replies_in_the_shape_of_the_event() {
@@ -6882,7 +7053,7 @@ export default {};
             "permissionDecisionReason": "Error: boom"
         }});
         type DenyCase<'a> = (Option<&'a str>, Option<&'a str>, &'a [&'a str], Value);
-        let denies: [DenyCase<'_>; 4] = [
+        let denies: [DenyCase<'_>; 7] = [
             (
                 None,
                 Some("preToolUse"),
@@ -6896,6 +7067,26 @@ export default {};
                 copilot_deny("Error: early"),
             ),
             (Some("PreToolUse"), None, &["THROW"], deny.clone()),
+            (
+                Some("PreToolUse"),
+                None,
+                &["THROW", "MCP_TASK_TOOL"],
+                deny.clone(),
+            ),
+            // Another MCP server's `Task`, and a name with the harness as a
+            // prefix, are no launches.
+            (
+                Some("PreToolUse"),
+                None,
+                &["THROW", "MCP_LAUNCH"],
+                deny.clone(),
+            ),
+            (
+                Some("PreToolUse"),
+                None,
+                &["THROW", "HARNESS_LAUNCH"],
+                deny.clone(),
+            ),
             (None, None, &["THROW"], deny),
         ];
         for (named, copilot, flags, expected) in denies {
@@ -6906,6 +7097,93 @@ export default {};
                 (&reply, status),
                 (&expected, 0),
                 "{named:?} {copilot:?} {flags:?}"
+            );
+        }
+        // A failed hook denies every tool, a subagent launch included: the
+        // launch would go ahead without its Golden Rules.
+        for failure in ["NO_BUNDLE", "BROKEN_BUNDLE", "THROW", "THROW_EARLY"] {
+            for tool in [
+                Some("LAUNCH"),
+                Some("PREFIXED_LAUNCH"),
+                Some("OPENCLAW_LAUNCH"),
+                Some("MCP_LAUNCH"),
+                None,
+            ] {
+                for openclaw in [false, true] {
+                    let flags: Vec<&str> = std::iter::once(failure)
+                        .chain(tool)
+                        .chain(openclaw.then_some("AS_OPENCLAW"))
+                        .collect();
+                    let Some((reply, status)) =
+                        run_installed_runner(Some("PreToolUse"), None, &flags)
+                    else {
+                        return;
+                    };
+                    assert_eq!(status, 0, "{flags:?}");
+                    assert_eq!(
+                        reply["hookSpecificOutput"]["permissionDecision"],
+                        json!("deny"),
+                        "{flags:?} {reply}"
+                    );
+                }
+            }
+            let flags = [failure, "LAUNCH"];
+            let Some((reply, status)) = run_installed_runner(None, Some("preToolUse"), &flags)
+            else {
+                return;
+            };
+            assert_eq!(status, 0, "{flags:?}");
+            assert_eq!(
+                reply["permissionDecision"],
+                json!("deny"),
+                "{flags:?} {reply}"
+            );
+        }
+        // A subagent's start cannot be stopped: a failed hook tells the
+        // subagent its context is missing, in the event's shape.
+        let failures: [&[&str]; 5] = [
+            &["NO_BUNDLE"],
+            &["BROKEN_BUNDLE"],
+            &["THROW", "DEFAULT_HOOK"],
+            &["THROW"],
+            &["NO_HANDLER"],
+        ];
+        for failure in failures {
+            let unavailable = |context: &Value| {
+                context.as_str().is_some_and(|c| {
+                    c.starts_with("NeuroStrata: task context unavailable for subagent (the hook runner failed: ")
+                })
+            };
+            let Some((reply, status)) = run_installed_runner(Some("SubagentStart"), None, failure)
+            else {
+                return;
+            };
+            assert_eq!(status, 0, "{failure:?}");
+            assert_eq!(
+                reply["hookSpecificOutput"]["hookEventName"],
+                json!("SubagentStart"),
+                "{failure:?} {reply}"
+            );
+            assert!(
+                unavailable(&reply["hookSpecificOutput"]["additionalContext"]),
+                "{failure:?} {reply}"
+            );
+            if failure == ["NO_HANDLER"] {
+                assert!(
+                    reply["hookSpecificOutput"]["additionalContext"]
+                        .as_str()
+                        .is_some_and(|c| c.contains("no subagent start handler")),
+                    "{reply}"
+                );
+            }
+            let Some((reply, status)) = run_installed_runner(None, Some("subagentStart"), failure)
+            else {
+                return;
+            };
+            assert_eq!(status, 0, "{failure:?}");
+            assert!(
+                unavailable(&reply["additionalContext"]),
+                "{failure:?} {reply}"
             );
         }
     }
@@ -8241,7 +8519,7 @@ export default {};
             assert_eq!(doc["version"], json!(1));
             assert_eq!(doc["other"], json!(true));
             // The shipped bundle gates preToolUse/postToolUse on its own
-            // exports; sessionStart/sessionEnd/preCompact are always wired.
+            // exports; the session events and subagentStart are always wired.
             assert_eq!(
                 event_keys(&doc),
                 ["preCompact", "sessionEnd", "sessionStart", "subagentStart"]

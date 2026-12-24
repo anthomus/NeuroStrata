@@ -3,19 +3,27 @@ import { createHash } from 'node:crypto'
 import { readFileSync, realpathSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import plugin, {
+// The bundle loads inside a guard: a missing or broken bundle still gets
+// a reply in the event's shape (a deny on PreToolUse).
+let mod = {}
+let bundleError = null
+try {
+  mod = await import('./dist/index.js')
+} catch (err) {
+  bundleError = err
+}
+const plugin = mod.default
+const {
   initialize,
   isSubagentEvent,
   onTurnEnd,
   readHarnessConfig,
   resolveHookProjectDir,
   usableNamespace
-} from './dist/index.js'
+} = mod
 
 const HARNESS = 'opencode'
 const RUNNER_DIR = dirname(fileURLToPath(import.meta.url))
-// The bundle's optional handlers, checked before an event goes to the plugin.
-import * as mod from './dist/index.js'
 
 // Events whose reply carries no permission decision (the session events and
 // PostToolUse), by the lowercase name every harness spelling folds to.
@@ -269,6 +277,7 @@ async function main() {
     event.eventName,
     process.env.NEUROSTRATA_HOOK_EVENT
   ].find((name) => typeof name === 'string' && name)
+  if (bundleError) throw bundleError
   const noDecisionEvent = failedEventName
     ? NO_DECISION_EVENTS[failedEventName.toLowerCase()]
     : undefined
@@ -307,7 +316,11 @@ async function main() {
   // Handler chain: execute.before-style handleHookEvent takes precedence, then
   // the Claude handleClaudeHookEvent alias, falling back to the default export.
   const handler =
-    plugin.handleHookEvent ?? plugin.handleClaudeHookEvent ?? plugin
+    plugin?.handleHookEvent ??
+    plugin?.handleClaudeHookEvent ??
+    mod.handleHookEvent ??
+    mod.handleClaudeHookEvent ??
+    plugin
   // A bundle without working-set helpers keeps the plugin's own handling of
   // the session events and PostToolUse.
   if (!hasWorkingSet && typeof handler === 'function') {
@@ -381,6 +394,24 @@ main().catch(async (err) => {
   // Only PreToolUse takes a permission decision. Every other event (the
   // session events, PostToolUse, each Copilot event but preToolUse) answers
   // `{}`, so the session and the tool result go on.
+  // A subagent's start cannot be stopped: its context says why the task
+  // context is missing (Copilot reads a top-level additionalContext).
+  if (failed === 'subagentstart') {
+    const context = `NeuroStrata: task context unavailable for subagent (the hook runner failed: ${reason}). Refresh task context before relying on this subagent.`
+    await writeStdout(
+      JSON.stringify(
+        process.env.NEUROSTRATA_HOOK_EVENT
+          ? { additionalContext: context }
+          : {
+              hookSpecificOutput: {
+                hookEventName: 'SubagentStart',
+                additionalContext: context
+              }
+            }
+      )
+    )
+    return
+  }
   if (failed !== 'pretooluse') {
     await writeStdout('{}')
     return

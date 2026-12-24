@@ -557,7 +557,8 @@ test('buildSubagentContextHeader includes required fields', () => {
   // With null taskId
   const headerNull = buildSubagentContextHeader('other-ns', null)
   assert.ok(
-    headerNull.includes('Active Task ID: \`unclaimed (claim a task first)\`')
+    headerNull.includes('Active Task ID: \`none\`') &&
+      headerNull.includes('(No task: claim or create your own')
   )
 })
 
@@ -1508,6 +1509,62 @@ function runFailingRunner(event, projectDir) {
   })
 }
 
+test('a runner whose bundle is missing or broken denies every tool, a launch included, and tells a starting subagent', () => {
+  for (const bundle of [null, 'export const = ;']) {
+    const dir = canonicalTempDir('ns-claude-nobundle-')
+    try {
+      writeFileSync(join(dir, 'cli-hook.mjs'), readFileSync(RUNNER))
+      if (bundle !== null) {
+        mkdirSync(join(dir, 'dist'), { recursive: true })
+        writeFileSync(join(dir, 'dist', 'index.js'), bundle)
+      }
+      for (const [tool_name, want] of [
+        ['Agent', 'deny'],
+        ['functions.Task', 'deny'],
+        ['mcp__harness__Task', 'deny'],
+        ['Write', 'deny']
+      ]) {
+        const run = spawnSync(process.execPath, [join(dir, 'cli-hook.mjs')], {
+          input: JSON.stringify({
+            hook_event_name: 'PreToolUse',
+            cwd: dir,
+            tool_name,
+            tool_input: { prompt: 'do the work' }
+          }),
+          cwd: dir,
+          encoding: 'utf8',
+          timeout: 30000
+        })
+        assert.equal(run.status, 0, run.stderr)
+        assert.equal(
+          JSON.parse(run.stdout).hookSpecificOutput.permissionDecision,
+          want,
+          `${tool_name} ${bundle}`
+        )
+      }
+      const start = spawnSync(process.execPath, [join(dir, 'cli-hook.mjs')], {
+        input: JSON.stringify({
+          hook_event_name: 'SubagentStart',
+          session_id: 'ses-1',
+          cwd: dir
+        }),
+        cwd: dir,
+        encoding: 'utf8',
+        timeout: 30000
+      })
+      assert.equal(start.status, 0, start.stderr)
+      const out = JSON.parse(start.stdout).hookSpecificOutput
+      assert.equal(out.hookEventName, 'SubagentStart')
+      assert.match(
+        out.additionalContext,
+        /^NeuroStrata: task context unavailable for subagent \(the hook runner failed: /
+      )
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  }
+})
+
 test('hook runner replies in the shape of the failing event (#400)', () => {
   const base = canonicalTempDir('ns-claude-hookfail-')
   try {
@@ -1544,6 +1601,45 @@ test('hook runner replies in the shape of the failing event (#400)', () => {
     const reply = JSON.parse(pre.stdout)
     assert.equal(reply.hookSpecificOutput.hookEventName, 'PreToolUse')
     assert.equal(reply.hookSpecificOutput.permissionDecision, 'deny')
+
+    // A failed hook denies a subagent launch too: it would start without
+    // its Golden Rules.
+    for (const tool_name of ['Agent', 'Task', 'functions.Task']) {
+      const launch = runFailingRunner(
+        {
+          hook_event_name: 'PreToolUse',
+          cwd: repo,
+          tool_name,
+          tool_input: { prompt: 'do the work' }
+        },
+        repo
+      )
+      assert.equal(launch.status, 0, tool_name)
+      assert.equal(
+        JSON.parse(launch.stdout).hookSpecificOutput.permissionDecision,
+        'deny',
+        tool_name
+      )
+    }
+
+    // An unrelated tool whose name ends in a launch name, and another MCP
+    // server's `Task`, still fail closed.
+    for (const tool_name of ['mcp__jira__create_task', 'mcp__harness__Task']) {
+      const unrelated = runFailingRunner(
+        {
+          hook_event_name: 'PreToolUse',
+          cwd: repo,
+          tool_name,
+          tool_input: { prompt: 'file a ticket' }
+        },
+        repo
+      )
+      assert.equal(
+        JSON.parse(unrelated.stdout).hookSpecificOutput.permissionDecision,
+        'deny',
+        tool_name
+      )
+    }
 
     // An event without a permission decision answers {}, whether the bundle
     // lacks its handler or the hook fails on the broken config (Claude's
@@ -1834,6 +1930,104 @@ test('cli-hook truncation cuts on grapheme clusters (F0229)', () => {
   const keptMarks = marked.slice(0, -marker.length)
   assert.equal(keptMarks, base)
   assert.ok(!/[\u0300-\u036f]/.test(keptMarks), 'lone combining mark kept')
+})
+
+test('a subagent gets its own task context through the runner, at start and at launch', async () => {
+  const server = http.createServer((req, res) => {
+    let body = ''
+    req.on('data', (c) => (body += c))
+    req.on('end', () => {
+      const { id, method, params } = JSON.parse(body)
+      const result =
+        method === 'tools/list'
+          ? { tools: [] }
+          : {
+              content: [
+                {
+                  type: 'text',
+                  text: JSON.stringify({
+                    ...(params?.arguments?.include_prompt_injection === true
+                      ? { golden_rules_prompt: '### Golden Rules of ns' }
+                      : {}),
+                    tasks: [
+                      {
+                        id: 'task-other',
+                        status: 'in_progress',
+                        session_token: 'sid:0000000000000000',
+                        worktree: repo,
+                        subagent_prompt_injection: '### Context of task-other'
+                      },
+                      {
+                        id: 'task-1',
+                        status: 'in_progress',
+                        session_id: 'ses-a',
+                        subagent_prompt_injection: '### Context of task-1'
+                      }
+                    ]
+                  })
+                }
+              ]
+            }
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ jsonrpc: '2.0', id, result }))
+    })
+  })
+  await new Promise((done) => server.listen(0, '127.0.0.1', done))
+  const { base, repo } = lifecycleRepo(
+    `http://127.0.0.1:${server.address().port}/mcp`
+  )
+  try {
+    const launch = {
+      description: 'Short task',
+      prompt: 'do the work',
+      subagent_type: 'general-purpose',
+      model: 'sonnet',
+      run_in_background: true
+    }
+    const run = await runHookAsync(
+      {
+        hook_event_name: 'PreToolUse',
+        session_id: 'ses-a',
+        cwd: repo,
+        tool_name: 'Agent',
+        tool_input: launch
+      },
+      repo,
+      runnerEnv({ CLAUDE_PROJECT_DIR: repo })
+    )
+    assert.equal(run.status, 0, run.stderr)
+    const { prompt, ...others } = JSON.parse(run.stdout).hookSpecificOutput
+      .updatedInput
+    const { prompt: brief, ...launchOthers } = launch
+    assert.ok(prompt.includes('### Context of task-1'), prompt)
+    assert.ok(!prompt.includes('task-other'), prompt)
+    assert.ok(prompt.endsWith(brief), prompt)
+    assert.deepEqual(others, launchOthers)
+
+    // The installed route: SubagentStart answers with the same context.
+    const start = async (session_id) => {
+      const run = await runHookAsync(
+        { hook_event_name: 'SubagentStart', session_id, cwd: repo },
+        repo,
+        runnerEnv({ CLAUDE_PROJECT_DIR: repo })
+      )
+      assert.equal(run.status, 0, run.stderr)
+      const out = JSON.parse(run.stdout).hookSpecificOutput
+      assert.equal(out.hookEventName, 'SubagentStart')
+      return out.additionalContext
+    }
+    const own = await start('ses-a')
+    assert.ok(own.includes('### Context of task-1'), own)
+    assert.ok(!own.includes('task-other'), own)
+    const none = await start('ses-b')
+    assert.ok(none.includes('### Golden Rules of ns'), none)
+    assert.ok(none.includes('Active Task ID: `none`'), none)
+    assert.ok(!none.includes('task-1') && !none.includes('task-other'), none)
+  } finally {
+    server.closeAllConnections?.()
+    server.close()
+    rmSync(base, { recursive: true, force: true })
+  }
 })
 
 test('a PreToolUse through the runner, in the Claude Code spelling, skips the task listing and the capability probe', async () => {

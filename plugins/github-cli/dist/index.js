@@ -31,6 +31,11 @@ export const REQUIRED_TOOLS = [
     'neurostrata_guard_validate',
     'neurostrata_task_create'
 ];
+const SUBAGENT_LOOKUP_TIMEOUT_MS = 15000;
+/** The launch lookup's time limit: a caller's config may predate the field. */
+function subagentLookupTimeoutMs() {
+    return config.subagentLookupTimeoutMs ?? SUBAGENT_LOOKUP_TIMEOUT_MS;
+}
 const DEFAULT_CONFIG = {
     namespace: 'NeuroStrata',
     endpoint: DEFAULT_ENDPOINT,
@@ -38,6 +43,8 @@ const DEFAULT_CONFIG = {
     tokenFile: null,
     strictMode: true,
     requestTimeoutMs: 5000,
+    // One task's prompt block can take 10 s on a busy daemon.
+    subagentLookupTimeoutMs: SUBAGENT_LOOKUP_TIMEOUT_MS,
     intentDetection: { enabled: true, injectReminder: true }
 };
 function asRecord(value) {
@@ -107,6 +114,7 @@ export function resolveConfig(pluginConfig = {}, cwd = process.cwd()) {
         tokenFile: asString(input.tokenFile) ?? null,
         strictMode: asBoolean(input.strictMode) ?? DEFAULT_CONFIG.strictMode,
         requestTimeoutMs: asNumber(input.requestTimeoutMs) ?? DEFAULT_CONFIG.requestTimeoutMs,
+        subagentLookupTimeoutMs: asNumber(input.subagentLookupTimeoutMs) ?? SUBAGENT_LOOKUP_TIMEOUT_MS,
         intentDetection: {
             enabled: asBoolean(intent.enabled) ?? DEFAULT_CONFIG.intentDetection.enabled,
             injectReminder: asBoolean(intent.injectReminder) ??
@@ -1857,6 +1865,12 @@ export function addSessionWorktree(toolName, args, projectDir) {
     args.worktree = projectDir;
     return true;
 }
+/** The host's session id, in each spelling a host uses for it. */
+function hostSessionOf(event) {
+    return (asString(event?.sessionID) ??
+        asString(event?.session_id) ??
+        asString(event?.sessionId));
+}
 /**
  * Stamp the harness's own session id on every task-scoped call and graph-first
  * lookup (#433 point 2). A claim records the id, an update carries it even when
@@ -2544,15 +2558,20 @@ export class NeuroStrataMCPClient {
     }
     /** Sends the reports still queued for the watched folder, if any.
      *  False when one is still queued afterwards (the daemon is away). */
-    async flushWatchedSessionEvents() {
+    async flushWatchedSessionEvents(deadline) {
         if (this.pendingRoot === null)
             return true;
-        return this.flushSessionEvents(this.pendingRoot);
+        return this.flushSessionEvents(this.pendingRoot, undefined, deadline);
     }
-    async callTool(name, args) {
-        await this.flushWatchedSessionEvents();
+    /** `deadline` (epoch ms) replaces the client's own request limit; reports
+     *  waiting to go out first count against it. */
+    async callTool(name, args, deadline) {
+        await this.flushWatchedSessionEvents(deadline && Math.min(deadline, Date.now() + SESSION_EVENT_TIMEOUT_MS));
+        const left = deadline && deadline - Date.now();
+        if (left !== undefined && left <= 0)
+            throw new Error(`${name} was not sent: its time limit has passed`);
         const id = ++this.requestId;
-        const response = await this.post(buildToolCallRequest(id, name, args));
+        const response = await this.post(buildToolCallRequest(id, name, args), left);
         // Compute the tool text once: it is the same payload the error path
         // throws on, and the daemon's advisory marker lives on the error
         // channel, so only that channel is scanned (never normal tool output).
@@ -2586,11 +2605,14 @@ export class NeuroStrataMCPClient {
      * gives `{ok: false, status: 0}` within SESSION_EVENT_TIMEOUT_MS, and an
      * older daemon without the route gives `{ok: false, status: 404}`.
      */
-    async postSessionEvent(body) {
+    async postSessionEvent(body, deadline = Infinity) {
+        const left = deadline - Date.now();
+        if (left <= 0)
+            return { ok: false, status: 0 };
         // Any report counts: which ones start a new epoch is the daemon's rule.
         this.reportsInFlight++;
         try {
-            return await this.postSessionEventOnce(body);
+            return await this.postSessionEventOnce(body, Math.min(left, SESSION_EVENT_TIMEOUT_MS));
         }
         finally {
             this.reportsInFlight--;
@@ -2626,9 +2648,9 @@ export class NeuroStrataMCPClient {
             this.contextEpochs.delete(oldest);
         }
     }
-    async postSessionEventOnce(body) {
+    async postSessionEventOnce(body, timeoutMs) {
         const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), SESSION_EVENT_TIMEOUT_MS);
+        const timer = setTimeout(() => controller.abort(), timeoutMs);
         try {
             const response = await fetch(sessionEventEndpoint(this.endpoint), {
                 method: 'POST',
@@ -2737,9 +2759,10 @@ export class NeuroStrataMCPClient {
      *
      * `excludeId` skips one entry that the caller is already sending, so the
      * same report is not posted twice in one call while still letting earlier
-     * pending reports go first.
+     * pending reports go first. `deadline` (epoch ms) bounds them all
+     * together; without it each has its own timeout.
      */
-    async flushSessionEvents(projectRoot, excludeId) {
+    async flushSessionEvents(projectRoot, excludeId, deadline) {
         const now = Date.now();
         const binding = sessionEventAuthBinding(this.endpoint, this.token);
         const owned = (e) => sessionEventOwned(e, binding, !this.token);
@@ -2754,7 +2777,7 @@ export class NeuroStrataMCPClient {
                 continue;
             if (!sessionEventOwned(e, binding, !this.token))
                 continue;
-            const result = await this.postSessionEvent(pendingBody(e));
+            const result = await this.postSessionEvent(pendingBody(e), deadline);
             if (!result.ok && sessionEventRetriable(result.status)) {
                 this.pendingRoot = projectRoot;
                 return false;
@@ -4335,6 +4358,7 @@ export const SHELL_TOOLS = new Set([
 export const MUTATING_TOOLS = new Set([...MUTATING_FILE_TOOLS, ...SHELL_TOOLS]);
 export const SUBAGENT_TOOLS = new Set([
     'subagent',
+    'Agent',
     'Task',
     'task',
     'dispatch_agent',
@@ -6611,6 +6635,25 @@ export function isSubagentTool(name) {
     return SUBAGENT_TOOLS.has(name);
 }
 /**
+ * The launch tool a host's own spelling names, or null: `functions.X` or
+ * `<prefix>_X` (the host's own prefix), where X must be a launch name whole.
+ * An MCP tool (`mcp__<server>__X`) is never a launch: another server's
+ * `task` tool would otherwise be sent the session's task context.
+ */
+export function launchToolName(name, prefixes = []) {
+    if (isSubagentTool(name))
+        return name;
+    let rest = null;
+    if (name.startsWith('functions.')) {
+        rest = name.slice('functions.'.length);
+    }
+    else {
+        const prefix = prefixes.find((p) => name.startsWith(`${p}_`));
+        rest = prefix ? name.slice(prefix.length + 1) : null;
+    }
+    return rest && isSubagentTool(rest) ? rest : null;
+}
+/**
  * Whether a hook event comes from a subagent. A subagent shares its parent's
  * session id, so a missed signal lets it take the only copy of a changed rule
  * and the main agent never sees it. Every field the hosts are known to send is
@@ -6961,7 +7004,7 @@ export const PREFETCH_MAX_CHARS = 6500;
  */
 export const LEGACY_FILE_TOUCH_MAX_FILES = 6;
 /** One file's governing memories as a plain memories_for_file lookup. */
-function memoriesForFileText(namespace, path, maxChars = PREFETCH_MAX_CHARS, projectRoot) {
+function memoriesForFileText(namespace, path, maxChars = PREFETCH_MAX_CHARS, projectRoot, deadline) {
     if (!mcpClient)
         return Promise.reject(new Error('no MCP client'));
     return mcpClient.callTool('neurostrata_memories_for_file', {
@@ -6970,7 +7013,7 @@ function memoriesForFileText(namespace, path, maxChars = PREFETCH_MAX_CHARS, pro
         limit: 5,
         max_chars: maxChars,
         ...(projectRoot ? { project_root: projectRoot } : {})
-    });
+    }, deadline);
 }
 /** Whether OpenCode's event stream reports this plugin's session
  *  lifecycle (compaction included). */
@@ -7308,7 +7351,7 @@ function beforeHandledPathKey(namespace, path) {
 }
 /** Records the memories a before-handler lookup delivered for `path`. An
  *  entry without `memoryKey` pairs a pointer-only delivery by path. */
-function recordBeforeHandled(namespace, entries, session, epoch = 0) {
+function recordBeforeHandled(namespace, entries, session, epoch = 0, agent, callId) {
     const now = Date.now();
     const lookupId = ++beforeHandledLookupSeq;
     for (const [key, entry] of beforeHandledTouches) {
@@ -7326,14 +7369,22 @@ function recordBeforeHandled(namespace, entries, session, epoch = 0) {
         else {
             key = beforeHandledPathKey(namespace, entry.path);
         }
+        // A sibling's record for the same memory is its own entry, and so is
+        // another call's.
+        if (agent)
+            key += `\u0000${agent}`;
+        if (callId)
+            key += `\u0000call:${callId}`;
         // Re-record at the newest position so the bound evicts the stalest.
         beforeHandledTouches.delete(key);
         beforeHandledTouches.set(key, {
             at: now,
             path: entry.path,
             session,
+            agent,
             epoch,
-            lookupId
+            lookupId,
+            callId
         });
     }
     while (beforeHandledTouches.size > TOUCH_PAIR_MAX_ENTRIES) {
@@ -7345,7 +7396,7 @@ function recordBeforeHandled(namespace, entries, session, epoch = 0) {
 }
 /** Consumes one fresh record for `path` that `session` and `epoch` may pair
  *  with; true when the after handler can skip its duplicate lookup. */
-function consumeBeforeHandled(namespace, path, session, epoch = 0) {
+function consumeBeforeHandled(namespace, path, session, epoch = 0, agent, callId) {
     const now = Date.now();
     const prefix = `${namespace}\u0000`;
     let matched;
@@ -7357,6 +7408,22 @@ function consumeBeforeHandled(namespace, path, session, epoch = 0) {
             continue;
         }
         if (entry.epoch !== epoch)
+            continue;
+        // Both events name their tool call: only the same call pairs. Else the
+        // agents must match, an unnamed one included, so a parent's lookup is
+        // never taken as a subagent's or the other way round; an after event
+        // that names no caller at all still pairs, as a missing session does.
+        // Two named agents that differ never pair, whatever call id each has.
+        if (entry.agent !== undefined &&
+            agent !== undefined &&
+            entry.agent !== agent)
+            continue;
+        if (entry.callId !== undefined && callId !== undefined) {
+            if (entry.callId !== callId)
+                continue;
+        }
+        else if ((session !== undefined || agent !== undefined) &&
+            entry.agent !== agent)
             continue;
         if (entry.session !== undefined &&
             session !== undefined &&
@@ -7850,7 +7917,7 @@ export async function restorePrefetchDelivery(namespace, recalls) {
     }
     await Promise.all([...bySession.values()].map(([session, requests]) => giveBackRequests(namespace, session, [...new Set(requests)])));
 }
-async function recallMemoriesForSubagentFile(namespace, filePath, seenInPrompt) {
+async function recallMemoriesForSubagentFile(namespace, filePath, seenInPrompt, deadline) {
     const normalized = filePath.trim();
     if (normalized === '')
         return [];
@@ -7858,7 +7925,30 @@ async function recallMemoriesForSubagentFile(namespace, filePath, seenInPrompt) 
         return [];
     let entries;
     try {
-        const text = await memoriesForFileText(namespace, normalized);
+        let text;
+        for (;;) {
+            // A busy database is asked again within the launch's time limit, as
+            // the task listing is; any other failure gives up at once.
+            // Only an error: a text error reply, or the tool's failed-lookup JSON
+            // (`status: "failed"`, the cause in `error`). A memory may quote the
+            // phrase in a successful reply.
+            const busy = (reply) => Date.now() + DAEMON_BUSY_RETRY_MS < deadline &&
+                (/^\s*(ERROR|Error)\b/.test(reply)
+                    ? reply.includes('database is busy')
+                    : failedLookupError(reply).includes('database is busy'));
+            try {
+                text = await memoriesForFileText(namespace, normalized, PREFETCH_MAX_CHARS, undefined, 
+                // Never longer than an ordinary request.
+                Math.min(deadline, Date.now() + config.requestTimeoutMs));
+                if (!busy(text))
+                    break;
+            }
+            catch (err) {
+                if (!busy(String(err)))
+                    throw err;
+            }
+            await new Promise((done) => setTimeout(done, DAEMON_BUSY_RETRY_MS));
+        }
         try {
             recordLocalSessionQuery(namespace, 'neurostrata_memories_for_file', normalized);
         }
@@ -7949,7 +8039,9 @@ export function markdownCodeSpanValue(value) {
     return String(value ?? '').replace(/[`\r\n\u2028\u2029]+/g, ' ');
 }
 function buildSubagentContextHeaderInternal(namespace, taskId, extraContext, options) {
-    const taskLabel = taskId ?? 'unclaimed (claim a task first)';
+    // A read-only subagent has no NeuroStrata tools to call.
+    const readOnly = isReadOnlySubagentAgent(options?.agentId);
+    const taskLabel = taskId ?? (options?.taskLookupFailed ? 'could not be determined' : 'none');
     const extra = extraContext && extraContext.trim() ? `\n${extraContext.trim()}\n` : '';
     let lookupRule;
     if (isReadOnlySubagentAgent(options?.agentId)) {
@@ -7964,8 +8056,18 @@ function buildSubagentContextHeaderInternal(namespace, taskId, extraContext, opt
         lookupRule =
             '- Mandatory Graph-First Lookup Rule: Before editing any file, check whether its path and governing memory IDs (`mem-...`) are already listed in the auto-injected context block in your prompt. For any file you touch that is NOT listed in that block, call `neurostrata_memories_for_file` first (or `neurostrata_search_memory` / `neurostrata_related`).\n';
     }
+    // Without a task the launch still carries the Golden Rules. A task that
+    // could not be determined (its record is damaged) is named by the brief.
+    const contextMissing = taskId
+        ? ''
+        : options?.taskLookupFailed
+            ? "- (The session's task could not be determined: the brief names it.)\n"
+            : readOnly
+                ? ''
+                : '- (No task: claim or create your own before writing task notes.)\n';
     return (`${SUBAGENT_CONTEXT_MARKER} (AUTO-INJECTED BY NEUROSTRATA PLUGIN)\n` +
         `- Namespace: \`${markdownCodeSpanValue(namespace)}\` | Active Task ID: \`${markdownCodeSpanValue(taskLabel)}\`\n` +
+        contextMissing +
         lookupRule +
         extra +
         `\n`);
@@ -8057,12 +8159,43 @@ function opaqueSessionToken(sessionId) {
 function sessionMatches(recSession, recSessionToken, activeSessionId) {
     if (!activeSessionId)
         return false;
-    if (recSession && recSession === activeSessionId)
-        return true;
+    // A row that names another session is that session's, whatever token it
+    // also carries.
+    if (recSession)
+        return recSession === activeSessionId;
     if (recSessionToken &&
         recSessionToken === opaqueSessionToken(activeSessionId))
         return true;
     return false;
+}
+/** The rows of a neurostrata_task_list reply; null when it is not a listing. */
+function taskListRows(text) {
+    try {
+        const body = asRecord(JSON.parse(text));
+        if (Array.isArray(body.tasks))
+            return body.tasks;
+        return Array.isArray(body.items) ? body.items : null;
+    }
+    catch {
+        return null;
+    }
+}
+/** The lowest [taskRank] of a task the session itself holds. */
+const OWN_TASK_RANK = 3;
+/**
+ * Strict specificity: an explicit preference wins, then the current
+ * session+worktree, then session, then worktree, then any in_progress.
+ * A task owned by another session must never hijack this session.
+ */
+function taskRank(rec, preferredTaskId, sessionId, projectRoot) {
+    if (preferredTaskId && asString(rec.id) === preferredTaskId)
+        return 5;
+    const claim = asRecord(rec.claim);
+    const sameWorktree = (asString(rec.worktree) ?? asString(claim.worktree)) === projectRoot;
+    const sameSession = sessionMatches(asString(rec.session_id) ?? asString(claim.session_id) ?? null, asString(rec.session_token) ?? asString(claim.session_token) ?? null, sessionId);
+    if (sameSession)
+        return sameWorktree ? 4 : OWN_TASK_RANK;
+    return sameWorktree ? 2 : 1;
 }
 /**
  * Resolve the active task from the daemon (fail-soft for task identity).
@@ -8135,7 +8268,7 @@ sessionId) {
                 promptInjectionState: requiresBlock ? 'malformed' : 'not_requested'
             };
         }
-        // The caller-visible Golden Rules, whole and without a task id or goal.
+        // The caller-visible Golden Rules, without a task id or goal.
         // The daemon returns them beside the task rows so a session with no task
         // of its own still starts its subagent with the rules.
         const goldenRules = asString(body.golden_rules_prompt) ?? null;
@@ -8270,17 +8403,20 @@ sessionId) {
 /**
  * The daemon's Golden Rules block plus the governing memories of repo file
  * paths named in the prompt. Shared by the fail-soft enrichment and the
- * fail-closed launch guard so both carry the same context.
+ * launch paths so both carry the same context.
  */
-async function collectSubagentExtraContext(prompt, namespace, injection) {
+async function collectSubagentExtraContext(prompt, namespace, injection, deadline = Date.now() + subagentLookupTimeoutMs()) {
     const extraLines = [];
     if (injection)
         extraLines.push(injection);
     const files = extractRepoFilePaths(prompt).slice(0, 5);
     const seenInPrompt = new Set();
     for (const fp of files) {
+        // A daemon that did not answer in time is not asked again per file.
+        if (Date.now() >= deadline)
+            break;
         try {
-            const snippets = await recallMemoriesForSubagentFile(namespace, fp, seenInPrompt);
+            const snippets = await recallMemoriesForSubagentFile(namespace, fp, seenInPrompt, deadline);
             extraLines.push(...snippets);
         }
         catch {
@@ -8294,60 +8430,205 @@ async function collectSubagentExtraContext(prompt, namespace, injection) {
  * inject the daemon's subagent_prompt_injection plus any recalled snippets into the
  * target prompt. Idempotent.
  */
-export async function enrichAndInjectSubagentPrompt(target, namespace, taskId) {
-    if (typeof target.prompt !== 'string' ||
-        target.prompt.includes(SUBAGENT_CONTEXT_MARKER)) {
-        return false;
-    }
-    let effectiveTaskId = taskId ?? null;
-    let injection = null;
-    if (!effectiveTaskId) {
-        const resolved = await resolveActiveTaskFromDaemon(namespace, null, true);
-        effectiveTaskId = resolved.taskId;
-        injection = resolved.promptInjection;
-    }
-    else if (!cachedTaskInjection.has(effectiveTaskId)) {
-        const resolved = await resolveActiveTaskFromDaemon(namespace, effectiveTaskId, true);
-        injection =
-            cachedTaskInjection.get(effectiveTaskId) ??
-                resolved.promptInjection ??
-                null;
-    }
-    else {
-        injection = cachedTaskInjection.get(effectiveTaskId) ?? null;
-    }
-    const headerOptions = {
-        agentId: resolveSubagentAgentId(target),
-        codeMode: detectCodeMode(pluginCtx, config)
-    };
-    return injectSubagentPrompt(target, namespace, effectiveTaskId, await collectSubagentExtraContext(target.prompt, namespace, injection), headerOptions);
+export async function enrichAndInjectSubagentPrompt(target, namespace, taskId, sessionId, agentId) {
+    // The launch guard itself: only a task the caller's session holds,
+    // preferring `taskId`; without a session id, none. True when the prompt
+    // changed; a refused launch throws, so a caller can tell it from a prompt
+    // that was already current.
+    const before = target.prompt;
+    const verdict = await guardSubagentPromptInjection([target], namespace, taskId, sessionId, agentId);
+    if (!verdict.ok)
+        throw new Error(verdict.reason ?? 'NeuroStrata refused the subagent launch');
+    return target.prompt !== before;
 }
-export async function resolveSubagentPromptInjection(namespace, preferredTaskId, sessionId) {
-    const resolved = await resolveActiveTaskFromDaemon(namespace, preferredTaskId ?? null, true, sessionId);
-    if (resolved.promptInjection && resolved.promptInjection.trim()) {
+const DAEMON_BUSY_RETRY_MS = 300;
+/** The `error` of a `memories_for_file` reply whose lookup failed; ''
+ *  for any other reply. */
+function failedLookupError(reply) {
+    try {
+        const body = asRecord(JSON.parse(reply));
+        return body.status === 'failed' ? (asString(body.error) ?? '') : '';
+    }
+    catch {
+        return '';
+    }
+}
+/** A task listing and its Golden Rules (sent only when blocks are asked
+ *  for), asked again while the daemon says its database is busy. */
+async function taskListReplyUntil(args, deadline) {
+    for (;;) {
+        const text = await mcpClient
+            ?.callTool('neurostrata_task_list', args, deadline)
+            .catch((err) => `ERROR: ${String(err)}`);
+        const rows = taskListRows(text ?? '');
+        if (rows) {
+            // A row that is no task is a broken reply, not a task nobody holds.
+            if (rows.some((row) => !asString(asRecord(row).id)))
+                throw new Error('neurostrata_task_list: a row without a task id');
+            // Nor is a row whose status is no task status: it could be the caller's.
+            if (rows.some((row) => !TASK_STATUSES.has(asRecord(row).status)))
+                throw new Error('neurostrata_task_list: a row without a task status');
+            let goldenRules = null;
+            try {
+                goldenRules =
+                    asString(asRecord(JSON.parse(text ?? '')).golden_rules_prompt) ?? null;
+            }
+            catch {
+                // taskListRows parsed it already
+            }
+            return { rows: rows.map(asRecord), goldenRules };
+        }
+        if (!text?.includes('database is busy') ||
+            Date.now() + DAEMON_BUSY_RETRY_MS >= deadline)
+            throw new Error(!text || text.startsWith('ERROR')
+                ? 'neurostrata_task_list was unavailable'
+                : 'neurostrata_task_list returned a malformed response');
+        await new Promise((done) => setTimeout(done, DAEMON_BUSY_RETRY_MS));
+    }
+}
+/** A task listing, asked again while the daemon says its database is busy. */
+async function taskListUntil(args, deadline) {
+    return (await taskListReplyUntil(args, deadline)).rows;
+}
+function refusedLaunch(reason) {
+    return { ok: false, reason, taskId: null, injection: null, failed: false };
+}
+/**
+ * The task a subagent launch belongs to, and its prompt block. With a session
+ * id it is a task that caller holds, never another session's or another
+ * subagent's: a subagent's own claim first, then the session's own; of several,
+ * `knownTaskId` when a caller of this export names one, else the newest the
+ * session file lists that the caller holds (hooks pass none). A row whose
+ * holder record could not be read is never picked. Without a task (or without
+ * a session id) the launch gets the daemon's Golden Rules alone. The rows are
+ * listed without blocks first, then the one block is asked for: the daemon
+ * runs a search per block. `deadline` (epoch ms) bounds both calls.
+ */
+export async function resolveSubagentPromptInjection(namespace, knownTaskId, sessionId, agentId, deadline = Date.now() + subagentLookupTimeoutMs(), 
+// The host could not say whose subagent this session is.
+unknownParent = false) {
+    const listing = { namespace, status: 'in_progress' };
+    const caller = sessionId && !unknownParent ? callerSession(sessionId, agentId) : null;
+    const session = caller?.sessionId ?? null;
+    const projectRoot = effectiveProjectRoot(config);
+    // The session file lists each session's claims newest first, a subagent's
+    // too, so the newest one this caller holds wins. A child's own entry
+    // (claims made before its parent was known) comes first.
+    const fileOrder = session
+        ? [
+            ...(sessionId !== session
+                ? sessionTaskIds(projectRoot, sessionId ?? null)
+                : []),
+            ...sessionTaskIds(projectRoot, session)
+        ]
+        : [];
+    /** 0 for a task this caller does not hold in progress. */
+    const ownRank = (rec) => {
+        if (!session)
+            return 0;
+        const holder = asString(rec.agent_id);
+        // An agent_id that is neither absent nor a name is no proof of whose
+        // claim it is: the row is not this caller's.
+        if (rec.agent_id != null && !holder?.trim())
+            return 0;
+        // An OpenCode child's claim made before its parent was known carries the
+        // child's own session id: it is the child's own, as a subagent claim is.
+        const childOwn = !!sessionId &&
+            sessionId !== session &&
+            taskRank(rec, null, sessionId, projectRoot) >= OWN_TASK_RANK;
+        const rank = childOwn
+            ? taskRank(rec, null, sessionId, projectRoot)
+            : taskRank(rec, null, session, projectRoot);
+        if (rank < OWN_TASK_RANK || asString(rec.status) !== 'in_progress')
+            return 0;
+        if (holder && holder !== caller?.agentId)
+            return 0;
+        // Compared in strict order: whose claim it is (the subagent's own, then
+        // a child's early one, then the session's), a task the caller names,
+        // the newest in the session file, then the current worktree.
+        const id = asString(rec.id);
+        const at = id ? fileOrder.indexOf(id) : -1;
+        const whose = holder ? 2 : childOwn ? 1 : 0;
+        const named = id && id === knownTaskId ? 1 : 0;
+        const listed = at >= 0 ? 1000 - Math.min(at, 999) : 0;
+        const here = rank > OWN_TASK_RANK ? 1 : 0;
+        // Each weight is above the sum of all below it.
+        return 1 + here + 2 * listed + 4000 * named + 8000 * whose;
+    };
+    // A task of this session whose holder record could not be read: it may be
+    // another subagent's, so it is never given.
+    let undetermined = unknownParent;
+    // Anything but an absent or false mark is no proof the record was read.
+    const unreadable = (rec) => 'corrupt_downgraded' in rec && rec.corrupt_downgraded !== false;
+    // A holder record nobody can read: marked damaged, or an agent_id that is
+    // neither absent nor a name.
+    const damaged = (rec) => unreadable(rec) || (rec.agent_id != null && !asString(rec.agent_id)?.trim());
+    // In progress under this session, or under an OpenCode child's own id,
+    // whoever the holder record says holds it.
+    const sessionsRow = (rec) => !!session &&
+        asString(rec.status) === 'in_progress' &&
+        (taskRank(rec, null, session, projectRoot) >= OWN_TASK_RANK ||
+            (!!sessionId &&
+                sessionId !== session &&
+                taskRank(rec, null, sessionId, projectRoot) >= OWN_TASK_RANK));
+    // A damaged task of this session may be another subagent's: it is never
+    // given, and the brief says the task could not be determined.
+    const damagedOwn = (rec) => sessionsRow(rec) && damaged(rec);
+    try {
+        // This caller's tasks, best first.
+        const ranked = [];
+        if (session) {
+            for (const rec of await taskListUntil({ ...listing, include_prompt_injection: false }, deadline)) {
+                const rank = ownRank(rec);
+                const id = asString(rec.id);
+                if (!id)
+                    continue;
+                if (damagedOwn(rec))
+                    undetermined = true;
+                else if (rank)
+                    ranked.push({ id, rank });
+            }
+            ranked.sort((a, b) => b.rank - a.rank);
+        }
+        // A task can change between the two requests: then the next one is
+        // tried, within the same time limit.
+        let goldenRules = null;
+        for (const { id } of ranked) {
+            const reply = await taskListReplyUntil({ ...listing, query: id, include_prompt_injection: true }, deadline);
+            goldenRules = reply.goldenRules;
+            // The filter also finds tasks that only mention the id.
+            const own = reply.rows.find((rec) => asString(rec.id) === id);
+            if (own && damagedOwn(own))
+                undetermined = true;
+            // Gone from the caller between the two requests: the next one.
+            if (!own || damaged(own) || !ownRank(own))
+                continue;
+            const injection = asString(own.subagent_prompt_injection);
+            if (!injection?.trim())
+                return refusedLaunch(`neurostrata_task_list returned no subagent block for task \`${id}\`; refusing to launch a subagent without the Golden Rules`);
+            return { ok: true, taskId: id, injection, failed: false };
+        }
+        if (goldenRules === null) {
+            // The Golden Rules come with any listing that asks for blocks; a query
+            // no task text can hold keeps the daemon from building any block.
+            goldenRules = (await taskListReplyUntil({
+                ...listing,
+                query: `neurostrata-no-task-${randomUUID()}`,
+                include_prompt_injection: true
+            }, deadline)).goldenRules;
+        }
+        if (!goldenRules?.trim())
+            return refusedLaunch('neurostrata_task_list returned no Golden Rules; refusing to launch a subagent without them');
         return {
             ok: true,
-            taskId: resolved.taskId,
-            injection: resolved.promptInjection
+            taskId: null,
+            injection: goldenRules,
+            failed: undetermined
         };
     }
-    const task = resolved.taskId ? ` for task \`${resolved.taskId}\`` : '';
-    if (resolved.promptInjectionState === 'malformed') {
-        return {
-            ok: false,
-            reason: `neurostrata_task_list returned a malformed response${task}; refusing to launch a subagent without the Golden Rules`
-        };
+    catch (err) {
+        return refusedLaunch(`${err instanceof Error ? err.message : String(err)}; refusing to launch a subagent without the Golden Rules`);
     }
-    if (resolved.promptInjectionState === 'unavailable') {
-        return {
-            ok: false,
-            reason: `neurostrata_task_list was unavailable${task}; refusing to launch a subagent without the Golden Rules`
-        };
-    }
-    return {
-        ok: false,
-        reason: `no subagent prompt injection (Golden Rules) is available${task}; refresh the task context before launching a subagent`
-    };
 }
 /**
  * Every prompt-carrying object a subagent call may hand us: the call itself
@@ -8377,12 +8658,15 @@ function collectSubagentPromptTargets(value) {
     return targets;
 }
 /**
- * Inject the Golden Rules into every prompt target or refuse the launch. Used
- * by every subagent launch path (core hooks and the harness shims), so a
- * daemon error, a malformed listing or a missing block can never degrade into
- * "allow with the generic header".
+ * Give every prompt target the launch's task, its block and the memories of
+ * the files it names, or refuse the launch. Used by every subagent launch
+ * path (core hooks and the harness shims). A launch is refused when it has no
+ * prompt (a blank one included; `startHook` lets a start hook pass the empty
+ * prompt it builds the context in), when the daemon cannot answer (down,
+ * busy past the limit, a malformed reply or no Golden Rules), and when a
+ * prompt carries the marker but not the current block.
  */
-export async function guardSubagentPromptInjection(targets, namespace, taskId, sessionId) {
+export async function guardSubagentPromptInjection(targets, namespace, taskId, sessionId, agentId, options = {}) {
     const promptTargets = targets.filter((target) => typeof target.prompt === 'string');
     if (promptTargets.length === 0) {
         return {
@@ -8390,33 +8674,164 @@ export async function guardSubagentPromptInjection(targets, namespace, taskId, s
             reason: 'the subagent call carries no prompt; the Golden Rules cannot be injected'
         };
     }
-    const unmarked = promptTargets.filter((target) => !target.prompt.includes(SUBAGENT_CONTEXT_MARKER));
-    // Validate the Golden Rules on every launch, even when every prompt is
-    // already marked: a spoofed or carried-over marker must not skip the daemon.
-    const resolved = await resolveSubagentPromptInjection(namespace, taskId, sessionId);
-    if (!resolved.ok)
-        return resolved;
-    // A marker alone proves nothing: the current block itself must be in the
-    // prompt. A marker-only prompt (stale, carried over, or spoofed) denies
-    // the launch instead of passing on the strength of the heading.
+    // A caller whose time is up is refused, also when another run is under way.
+    if (options.deadline !== undefined && Date.now() >= options.deadline) {
+        return {
+            ok: false,
+            reason: 'the subagent lookup ran out of time before it could start'
+        };
+    }
+    // Any blank prompt the launch carries refuses it, beside a filled one too.
+    if (options.startHook !== true &&
+        promptTargets.some((target) => target.prompt.trim() === '')) {
+        return {
+            ok: false,
+            reason: 'the subagent call carries a blank prompt; the Golden Rules cannot be injected'
+        };
+    }
+    // A hook that runs twice on one launch (Hermes registers two) handles each
+    // prompt object once while a run is under way: a second run by the same
+    // caller, even a concurrent one, waits for that run's verdict instead of
+    // looking up again. A run that starts after it checks the prompt afresh,
+    // and a prompt that already has the current block is left as it is. Another
+    // caller's launch on an object still under way is refused.
+    const caller = JSON.stringify([
+        namespace,
+        sessionId ?? null,
+        agentId ?? null,
+        options.unknownParent === true
+    ]);
+    const earlier = [];
+    const pending = [];
     for (const target of promptTargets) {
+        const kept = handledTargets.get(target);
+        if (!kept)
+            pending.push(target);
+        else if (kept.caller === caller)
+            earlier.push(kept.run);
+        else
+            return {
+                ok: false,
+                reason: 'the subagent prompt is already being prepared for another launch'
+            };
+    }
+    let own;
+    if (pending.length > 0) {
+        const run = guardPromptTargets(pending, namespace, taskId, sessionId, agentId, options);
+        own = run;
+        const kept = { caller, run };
+        for (const target of pending)
+            handledTargets.set(target, kept);
+        const forget = () => {
+            for (const target of pending)
+                if (handledTargets.get(target) === kept)
+                    handledTargets.delete(target);
+        };
+        void run.then(forget, forget);
+    }
+    // A caller waits on another run no longer than its own time limit; its
+    // own run keeps that limit itself.
+    const limit = options.deadline;
+    const joined = limit === undefined
+        ? earlier
+        : earlier.map((run) => {
+            let timer;
+            const late = new Promise((done) => {
+                timer = setTimeout(() => done({
+                    ok: false,
+                    reason: 'the subagent lookup ran out of time'
+                }), Math.max(0, limit - Date.now()));
+            });
+            return Promise.race([run, late]).finally(() => clearTimeout(timer));
+        });
+    const verdicts = await Promise.all(own ? [...joined, own] : joined);
+    return verdicts.find((verdict) => !verdict.ok) ?? { ok: true };
+}
+const TASK_STATUSES = new Set(['open', 'in_progress', 'blocked', 'done']);
+async function guardPromptTargets(pending, namespace, taskId, sessionId, agentId, options) {
+    const deadline = options.deadline ?? Date.now() + subagentLookupTimeoutMs();
+    const launch = await resolveSubagentPromptInjection(namespace, taskId, sessionId, agentId, deadline, options.unknownParent === true);
+    if (!launch.ok)
+        return { ok: false, reason: launch.reason };
+    const injection = launch.injection;
+    // A marker alone proves nothing (stale, carried over, or spoofed): a marked
+    // prompt without the current block is refused.
+    for (const target of pending) {
         const prompt = target.prompt;
-        if (prompt.includes(SUBAGENT_CONTEXT_MARKER) &&
-            !prompt.includes(resolved.injection)) {
+        if (prompt.includes(SUBAGENT_CONTEXT_MARKER) && !prompt.includes(injection))
             return {
                 ok: false,
                 reason: 'the prompt already carries the NeuroStrata subagent marker but not the current Golden Rules block; refresh the prompt before launching a subagent'
             };
-        }
     }
-    for (const target of unmarked) {
-        injectSubagentPrompt(target, namespace, resolved.taskId, await collectSubagentExtraContext(target.prompt, namespace, resolved.injection), {
+    for (const target of pending) {
+        const prompt = target.prompt;
+        // A prompt with the current block is left alone, unless it quotes it
+        // under a header that names another task.
+        if (prompt.includes(injection) &&
+            headersNameOnly(prompt, namespace, launch.taskId, launch.failed))
+            continue;
+        const context = await collectSubagentExtraContext(prompt, namespace, injection, deadline);
+        const header = buildSubagentContextHeader(namespace, launch.taskId, context, {
             agentId: resolveSubagentAgentId(target),
-            codeMode: detectCodeMode(pluginCtx, config)
+            codeMode: detectCodeMode(pluginCtx, config),
+            taskLookupFailed: launch.failed
         });
+        if (!prompt.startsWith(header))
+            target.prompt = header + prompt;
     }
     return { ok: true };
 }
+/** Whether every NeuroStrata header in `prompt` names this launch's task: a
+ *  prompt that quotes the current block under a header naming another task
+ *  still gets the current header. */
+function headersNameOnly(prompt, namespace, taskId, taskLookupFailed) {
+    if (!prompt.includes(SUBAGENT_CONTEXT_MARKER))
+        return true;
+    const idLine = buildSubagentContextHeader(namespace, taskId, undefined, {
+        taskLookupFailed
+    })
+        .split('\n')
+        .find((line) => line.startsWith('- Namespace: '));
+    // Only the plugin header's own task line: the daemon's block has a
+    // `| Task ID:` line of its own.
+    const lines = prompt
+        .split('\n')
+        .filter((line) => line.startsWith('- Namespace: ') &&
+        line.includes(' | Active Task ID: `'));
+    return lines.every((line) => line === idLine);
+}
+/**
+ * Whether the host could not show the launching session's chain ends at a
+ * top-level session: a child session the event stream missed must not pass
+ * for a root. The top of the chain the host has not confirmed as a root (the
+ * launching session, or a parent known from an earlier load of the plugin) is
+ * asked, also after a failed lookup; each answer may join a chain already
+ * known, whose own top is then asked, until a root is confirmed or the time
+ * is up.
+ */
+async function launchParentUnknown(hostSessionId, deadline) {
+    const root = effectiveProjectRoot(config);
+    if (hostSessionId && hostSessionGet() !== null) {
+        ensureSessionParentsLoaded(root);
+        const asked = new Set();
+        for (let top = rootSessionOf(hostSessionId); !sessionOwnsRootSlot(top) && !asked.has(top) && Date.now() < deadline; top = rootSessionOf(hostSessionId)) {
+            asked.add(top);
+            unresolvedSessionLookups.delete(top);
+            let timer;
+            await Promise.race([
+                resolveSessionParent(top, root),
+                new Promise((done) => {
+                    timer = setTimeout(done, deadline - Date.now());
+                })
+            ]);
+            clearTimeout(timer);
+        }
+    }
+    return !!hostSessionId && !sessionOwnsRootSlot(rootSessionOf(hostSessionId));
+}
+/** The run under way for each prompt object the guard took, in this process. */
+const handledTargets = new WeakMap();
 // ──────────────────────────────────────────────────────────────────────
 // Session / task tracking state
 // ──────────────────────────────────────────────────────────────────────
@@ -8441,9 +8856,7 @@ function trackNativeTaskToolCall(toolName, payloadArgs, outerInput, worktreeHint
     if (!TASK_MUTATION_TOOLS.has(toolName) &&
         !MEMORY_MUTATION_TOOLS.has(toolName))
         return;
-    const sessionId = asString(payloadArgs.session_id) ??
-        asString(outerInput?.session_id) ??
-        asString(outerInput?.sessionID);
+    const sessionId = asString(payloadArgs.session_id) ?? hostSessionOf(outerInput);
     if (sessionId)
         activeSessionId = sessionId;
     const taskId = asString(payloadArgs.id);
@@ -9016,46 +9429,113 @@ export async function sessionCompactionHandler(event, config) {
 // Bug 5: execute.before / execute.after recall delivery
 // ──────────────────────────────────────────────────────────────────────
 export const pendingRecallBlocks = [];
+/** The oldest pending block of each key in `pendingRecallQueues`, kept for
+ *  readers of the earlier single-block map. */
 export const pendingRecallByCall = new Map();
-function extractRecallCallKey(primary, secondary) {
-    for (const src of [primary, secondary]) {
-        if (!src)
-            continue;
-        const id = asString(src.callID) ??
-            asString(src.call_id) ??
-            asString(src.toolCallId) ??
-            asString(src.tool_call_id) ??
-            asString(src.id);
-        if (id)
-            return `call:${id}`;
-    }
-    return undefined;
+/** Each caller's pending blocks, oldest first, by caller key or by call key
+ *  (a call id scoped to its caller). */
+const pendingRecallQueues = new Map();
+/** Blocks queued by a before event that named no caller, oldest first. */
+const anonymousRecall = [];
+/** Every pending block, oldest first: the cap drops from the front, since a
+ *  call whose after event never comes would otherwise stay queued. */
+const pendingRecallOrder = [];
+const PENDING_RECALL_MAX = 256;
+function clearPendingRecallKeys() {
+    pendingRecallQueues.clear();
+    pendingRecallByCall.clear();
+    anonymousRecall.length = 0;
+    pendingRecallOrder.length = 0;
 }
-function extractRecallSessionKey(primary, secondary) {
-    for (const src of [primary, secondary]) {
-        if (!src)
-            continue;
-        const sid = asString(src.sessionID) ?? asString(src.session_id);
-        if (sid)
-            return `session:${sid}`;
+/** The caller the host's event speaks for, as a tuple so no id can pose as
+ *  another: its session and its agent, either of which may be missing. Only
+ *  the host's own event counts, never the tool's arguments, as for the
+ *  lookup itself; so before and after name the same caller. A subagent's
+ *  block is its own, never its parent's or a sibling's. */
+function recallCaller(event) {
+    const sid = hostSessionOf(event) ?? null;
+    const agent = asString(event?.agent_id) ?? asString(event?.agentId) ?? null;
+    return sid || agent ? [sid, agent] : undefined;
+}
+function extractRecallSessionKey(primary) {
+    const caller = recallCaller(primary);
+    return caller ? JSON.stringify(['session', ...caller]) : undefined;
+}
+/** The event's call id, scoped to its caller: two sessions may reuse an id. */
+function extractRecallCallKey(primary) {
+    if (!primary)
+        return undefined;
+    // Only the host's own call id: the tool's arguments and result may carry
+    // an `id` of their own.
+    const id = asString(primary.callID) ??
+        asString(primary.call_id) ??
+        asString(primary.toolCallId) ??
+        asString(primary.tool_call_id) ??
+        asString(primary.tool_use_id);
+    if (!id)
+        return undefined;
+    return JSON.stringify([
+        'call',
+        ...(recallCaller(primary) ?? [null, null]),
+        id
+    ]);
+}
+/** Drops `entry` from the order and from `pendingRecallBlocks`, which runs
+ *  beside the order one for one. */
+function forgetPendingRecall(entry) {
+    const at = pendingRecallOrder.indexOf(entry);
+    if (at === -1)
+        return;
+    pendingRecallOrder.splice(at, 1);
+    pendingRecallBlocks.splice(at, 1);
+}
+/** Takes the oldest entry of the queue under `key`. */
+function shiftPendingQueue(key) {
+    const queue = pendingRecallQueues.get(key);
+    const entry = queue?.shift();
+    if (queue && queue.length > 0)
+        pendingRecallByCall.set(key, queue[0].block);
+    else {
+        pendingRecallQueues.delete(key);
+        pendingRecallByCall.delete(key);
     }
-    return undefined;
+    return entry;
 }
 function enqueuePendingRecall(block, outerInput, innerArgs) {
-    if (pendingRecallBlocks.length === 0) {
-        pendingRecallByCall.clear();
-    }
+    if (pendingRecallBlocks.length === 0)
+        clearPendingRecallKeys();
+    const entry = { block };
     pendingRecallBlocks.push(block);
-    const key = extractRecallCallKey(outerInput, innerArgs) ??
-        extractRecallSessionKey(outerInput, innerArgs);
+    pendingRecallOrder.push(entry);
+    const key = extractRecallCallKey(outerInput) ?? extractRecallSessionKey(outerInput);
     if (key) {
-        pendingRecallByCall.set(key, block);
+        const queue = pendingRecallQueues.get(key);
+        if (queue)
+            queue.push(entry);
+        else {
+            pendingRecallQueues.set(key, [entry]);
+            pendingRecallByCall.set(key, block);
+        }
+    }
+    else
+        anonymousRecall.push(entry);
+    while (pendingRecallOrder.length > PENDING_RECALL_MAX) {
+        const oldest = pendingRecallOrder[0];
+        const anon = anonymousRecall.indexOf(oldest);
+        if (anon !== -1)
+            anonymousRecall.splice(anon, 1);
+        for (const [k, queue] of pendingRecallQueues) {
+            if (queue[0] === oldest) {
+                shiftPendingQueue(k);
+                break;
+            }
+        }
+        forgetPendingRecall(oldest);
     }
 }
 function consumePendingRecall(meta, target) {
-    if (pendingRecallBlocks.length === 0) {
-        pendingRecallByCall.clear();
-    }
+    if (pendingRecallBlocks.length === 0)
+        clearPendingRecallKeys();
     const afterTool = asString(meta?.tool) ??
         asString(meta?.tool_name) ??
         asString(meta?.name) ??
@@ -9064,43 +9544,17 @@ function consumePendingRecall(meta, target) {
     if (afterTool && !isFileTouchTool(afterTool)) {
         return undefined;
     }
-    const removeFromArray = (val) => {
-        const idx = pendingRecallBlocks.indexOf(val);
-        if (idx !== -1)
-            pendingRecallBlocks.splice(idx, 1);
-    };
-    const callKey = extractRecallCallKey(meta, target);
-    if (callKey) {
-        const matched = pendingRecallByCall.get(callKey);
-        if (matched !== undefined) {
-            pendingRecallByCall.delete(callKey);
-            removeFromArray(matched);
-        }
-        return matched;
-    }
-    const sessionKey = extractRecallSessionKey(meta, target);
-    if (sessionKey) {
-        const matched = pendingRecallByCall.get(sessionKey);
-        if (matched !== undefined) {
-            pendingRecallByCall.delete(sessionKey);
-            removeFromArray(matched);
-            return matched;
-        }
-        if (pendingRecallByCall.size > 0) {
-            return undefined;
-        }
-    }
-    const shifted = pendingRecallBlocks.shift();
-    if (shifted !== undefined) {
-        for (const [k, v] of pendingRecallByCall.entries()) {
-            if (v === shifted) {
-                pendingRecallByCall.delete(k);
-                break;
-            }
-        }
-    }
-    return shifted;
+    // A caller takes only its own blocks, oldest first; an after event that
+    // names no caller takes only a block no caller queued.
+    const key = extractRecallCallKey(meta) ?? extractRecallSessionKey(meta);
+    const entry = key ? shiftPendingQueue(key) : anonymousRecall.shift();
+    if (!entry)
+        return undefined;
+    forgetPendingRecall(entry);
+    return entry.block;
 }
+/** Test handle: queue a block as a before event would. */
+export const __pendingRecallTest = { enqueue: enqueuePendingRecall };
 /** Strip a git header's quoting and tab-separated timestamp. */
 function cleanPatchPath(value) {
     const tab = value.indexOf('\t');
@@ -9364,6 +9818,32 @@ const NEUROSTRATA_NATIVE_TOOLS = new Set([
     'neurostrata_locate',
     'neurostrata_task_get'
 ]);
+/** The tasks the session file lists for `sessionId`, newest first. */
+function sessionTaskIds(projectRoot, sessionId) {
+    if (!sessionId)
+        return [];
+    try {
+        const active = asRecord(JSON.parse(readFileSync(join(projectRoot, '.NeuroStrata', 'active_session.json'), 'utf8')));
+        // A file an older daemon wrote has no per-session map: its top-level
+        // task is the only one named.
+        if (!hasSessionsMap(active)) {
+            const top = asString(active.task_id ?? active.active_task_id);
+            return top ? [top] : [];
+        }
+        const sessions = asRecord(active.sessions);
+        if (Array.isArray(sessions) || !Object.hasOwn(sessions, sessionId))
+            return [];
+        const entry = asRecord(sessions[sessionId]);
+        const ids = Array.isArray(entry.task_ids)
+            ? entry.task_ids.map(asString).filter((v) => !!v)
+            : [];
+        const first = asString(entry.task_id);
+        return first && !ids.includes(first) ? [first, ...ids] : ids;
+    }
+    catch {
+        return [];
+    }
+}
 /**
  * Read this session's active task_id from `.NeuroStrata/active_session.json`
  * so the plugin can forward it as parent_task_id on candidate submission,
@@ -9434,7 +9914,7 @@ const executeAfterHandler = async (output, secondArg) => {
                             : typeof event?.content === 'string'
                                 ? event.content
                                 : '';
-    const sessionId = asString(event?.sessionID ?? event?.session_id ?? meta?.sessionID ?? meta?.session_id);
+    const sessionId = hostSessionOf(event) ?? hostSessionOf(meta);
     if (sessionId &&
         sessionParentLookupNeeded(sessionId, effectiveProjectRoot(config)))
         await resolveSessionParent(sessionId, effectiveProjectRoot(config));
@@ -9530,6 +10010,8 @@ const executeAfterHandler = async (output, secondArg) => {
             const resolved = {};
             const agentId = asString(event?.agent_id) ??
                 asString(event?.agentId) ??
+                asString(meta?.agent_id) ??
+                asString(meta?.agentId) ??
                 (sessionId ? callerSession(sessionId).agentId : undefined);
             // The daemon scopes a subagent's context by (top-level session,
             // agent): a parent lifecycle reset must clear its child's ledger, and
@@ -9543,7 +10025,7 @@ const executeAfterHandler = async (output, secondArg) => {
             const pairSession = sessionId
                 ? callerSession(sessionId).sessionId
                 : undefined;
-            if (consumeBeforeHandled(config.namespace, fp, pairSession, currentSessionEpoch(pairSession))) {
+            if (consumeBeforeHandled(config.namespace, fp, pairSession, currentSessionEpoch(pairSession), agentId, nativeEventId)) {
                 // The before-handler already looked this file up for the call.
             }
             else if (!seen.has(dedupKey)) {
@@ -9655,9 +10137,28 @@ const executeBeforeHandler = async (input) => {
     const args = firstRecord(input?.input, input?.args, input);
     const altArgs = asRecord(input?.args);
     addSessionWorktree(toolName, args, effectiveProjectRoot(config));
-    const hostSessionId = asString(input?.sessionID) ?? asString(input?.session_id);
+    const hostSessionId = hostSessionOf(input);
+    // A host that names its subagent: the claim and the launch are that
+    // agent's. OpenCode names none; its child session id stands in for it.
+    // Read only from an event that wraps the arguments (an object, or a raw
+    // patch string): in an event that is the arguments, an agent_id is the
+    // agent's own, not the host's.
+    const wraps = args !== input ||
+        typeof input?.input === 'string' ||
+        typeof input?.args === 'string';
+    const hostAgentId = wraps
+        ? (asString(input?.agent_id) ?? asString(input?.agentId))
+        : undefined;
+    // The host's id for this tool call, from a wrapping event only, as above.
+    const recallCallId = wraps
+        ? asString(input?.callID ??
+            input?.call_id ??
+            input?.toolCallId ??
+            input?.tool_call_id ??
+            input?.tool_use_id)
+        : undefined;
     for (const target of new Set([args, altArgs]))
-        stampHarnessSessionId(toolName, target, hostSessionId);
+        stampHarnessSessionId(toolName, target, hostSessionId, hostAgentId);
     // Bug 3: OpenCode V2 Code Mode execution inspection.
     if (isCodeExecTool(toolName)) {
         const code = String(input?.input?.code ?? input?.args?.code ?? input?.code ?? '');
@@ -9702,8 +10203,7 @@ const executeBeforeHandler = async (input) => {
         cachedTaskInjection.clear();
     }
     // Enhancement 1: resolve active task from daemon before the mutating guard.
-    // A subagent launch resolves strictly in its own branch below: it needs the
-    // Golden Rules block, not just the task id.
+    // A subagent launch looks up its own task in its branch below.
     if (!activeTaskId && isMutatingTool(toolName)) {
         try {
             await resolveActiveTaskFromDaemon(config.namespace, null, false);
@@ -9712,9 +10212,11 @@ const executeBeforeHandler = async (input) => {
             // fail-soft
         }
     }
-    // Enhancement 2 & 3: subagent tool prompt enrichment, fail closed.
-    if (isSubagentTool(toolName)) {
-        const injection = await guardSubagentPromptInjection(collectSubagentPromptTargets(input), config.namespace, activeTaskId, hostSessionId ?? activeSessionId);
+    // Enhancement 2 & 3: subagent tool prompt enrichment.
+    if (launchToolName(toolName) !== null) {
+        const deadline = Date.now() + subagentLookupTimeoutMs();
+        const unknownParent = await launchParentUnknown(hostSessionId, deadline);
+        const injection = await guardSubagentPromptInjection(collectSubagentPromptTargets(input), config.namespace, null, hostSessionId, hostAgentId, { deadline, unknownParent });
         if (!injection.ok) {
             throw new Error(`Subagent launch blocked: ${injection.reason}`);
         }
@@ -9724,19 +10226,28 @@ const executeBeforeHandler = async (input) => {
     // The top-level session the recall ran for: the pair key the after
     // handler pairs with (F0372).
     let recallPairSession;
+    let recallPairAgent;
+    // The epoch the lookup ran in: a compaction during it makes the pair stale.
+    let recallPairEpoch = 0;
     if (isFileTouchTool(toolName)) {
         const files = extractFilePaths(args, altArgs, input?.input).map((f) => absoluteToolPath(f, agentDirFromCtx(pluginCtx)));
         const sessionId = hostSessionId ?? activeSessionId;
         if (sessionId &&
             sessionParentLookupNeeded(sessionId, effectiveProjectRoot(config)))
             await resolveSessionParent(sessionId, effectiveProjectRoot(config));
-        const agentId = sessionId ? callerSession(sessionId).agentId : undefined;
+        // A host's own agent counts only with the host's own session.
+        const recallAgent = hostSessionId ? hostAgentId : undefined;
+        const agentId = sessionId
+            ? callerSession(sessionId, recallAgent).agentId
+            : undefined;
         // The daemon scopes a subagent's context by (top-level session, agent): a
         // parent lifecycle reset must clear its child's ledger.
         const prefetchSessionId = sessionId
-            ? callerSession(sessionId).sessionId
+            ? callerSession(sessionId, recallAgent).sessionId
             : sessionId;
         recallPairSession = prefetchSessionId ?? undefined;
+        recallPairAgent = agentId;
+        recallPairEpoch = currentSessionEpoch(recallPairSession);
         recalls = await prefetchMemoriesForFiles(config.namespace, files, {
             recordLedgerDir: config.projectRoot,
             projectRoot: config.projectRoot,
@@ -9764,7 +10275,7 @@ const executeBeforeHandler = async (input) => {
             if (r.memoryIds.length === 0)
                 return r.hasPointer ? [{ path: r.path }] : [];
             return r.memoryIds.map((memoryKey) => ({ memoryKey, path: r.path }));
-        }), recallPairSession, currentSessionEpoch(recallPairSession));
+        }), recallPairSession, recallPairEpoch, recallPairAgent, recallCallId);
     };
     if (block) {
         input.additionalContext = block;
@@ -9802,7 +10313,9 @@ const executeBeforeHandler = async (input) => {
         if (guardSessionId &&
             sessionParentLookupNeeded(guardSessionId, projectRoot))
             await resolveSessionParent(guardSessionId, projectRoot);
-        const caller = guardSessionId ? callerSession(guardSessionId) : undefined;
+        const caller = guardSessionId
+            ? callerSession(guardSessionId, hostSessionId ? hostAgentId : undefined)
+            : undefined;
         const session_id = caller?.sessionId;
         const active_task_id = asString(args.active_task_id) ?? activeTaskId;
         const targetFilePath = extractFilePaths(args, altArgs, input?.input)[0];
@@ -10020,31 +10533,37 @@ export async function handleHookEvent(event) {
         sessionId: eventSessionId,
         agentId: asString(event.agent_id) ?? asString(event.agentId)
     };
-    if (eventSessionId &&
+    // A launch asks the host within its own time limit, below; it still reads
+    // the parents recorded on disk.
+    const launchEvent = hookEventName === 'PreToolUse' &&
+        launchToolName(asString(event.tool_name) ?? asString(event.toolName) ?? '') !== null;
+    if (launchEvent)
+        ensureSessionParentsLoaded(effectiveProjectRoot(config));
+    else if (eventSessionId &&
         sessionParentLookupNeeded(eventSessionId, effectiveProjectRoot(config)))
         await resolveSessionParent(eventSessionId, effectiveProjectRoot(config));
+    // A subagent's start (Claude Code, Codex, Copilot): the header a launch
+    // prompt gets goes in as the subagent's context instead. Codex encrypts the
+    // launch brief, so the brief itself cannot carry it. The hook cannot stop
+    // the subagent, so a lookup the guard refuses says so in the context.
     if (hookEventName === 'SubagentStart') {
-        // A CLI runner starts a fresh process per hook event, so module state is
-        // empty here. The event's session is the reliable identity: adopt it (and
-        // drop a task cached for another session) before resolving, or the
-        // resolver can fall back to the first in-progress task of another session.
-        if (eventSessionId && eventSessionId !== activeSessionId) {
-            activeSessionId = eventSessionId;
-            activeTaskId = null;
-        }
-        // Persisted session state covers the stateless runner too: the daemon's
-        // per-session map names this session's task without a prior hook process.
-        const persistedTaskId = readActiveTaskId(effectiveProjectRoot(config), eventSessionId ?? activeSessionId);
-        const resolved = await resolveSubagentPromptInjection(config.namespace, persistedTaskId ?? activeTaskId, eventSessionId ?? activeSessionId);
-        const agentContext = resolved.ok
-            ? resolved.injection
-            : `NeuroStrata: task context unavailable for subagent (${resolved.reason ?? 'unknown reason'}). Refresh task context before relying on this subagent.`;
-        return {
-            hookSpecificOutput: {
-                hookEventName: 'SubagentStart',
-                additionalContext: agentContext
-            }
+        const target = {
+            prompt: '',
+            agent: asString(event.agent_type) ?? asString(event.agentName)
         };
+        const injection = await guardSubagentPromptInjection([target], config.namespace, null, eventSessionId, undefined, { startHook: true });
+        const header = asString(target.prompt);
+        const agentContext = injection.ok
+            ? header
+            : `NeuroStrata: task context unavailable for subagent (${injection.reason ?? 'unknown reason'}). Refresh task context before relying on this subagent.`;
+        return agentContext
+            ? {
+                hookSpecificOutput: {
+                    hookEventName: 'SubagentStart',
+                    additionalContext: agentContext
+                }
+            }
+            : {};
     }
     if (hookEventName === 'PreToolUse') {
         // The agent's own NeuroStrata call goes straight to the daemon, so a
@@ -10059,7 +10578,7 @@ export async function handleHookEvent(event) {
         // task_claim / get_snapshot get the session's project folder as
         // `worktree`; the allow below carries the changed input.
         addSessionWorktree(toolNameRaw, toolInput, effectiveProjectRoot(config));
-        stampHarnessSessionId(toolNameRaw, toolInput, eventSessionId, asString(event.agent_id));
+        stampHarnessSessionId(toolNameRaw, toolInput, eventSessionId, touchSession.agentId);
         // Track native task mutation tools (claim/update/complete) for state bookkeeping.
         trackNativeTaskToolCall(toolNameRaw, firstRecord(toolInput), asRecord(event), asString(event.cwd) ?? effectiveProjectRoot(config));
         // Code execution: inspect OpenCode V2 Code Mode to update task/session state.
@@ -10094,11 +10613,17 @@ export async function handleHookEvent(event) {
                 cachedTaskInjection.clear();
             }
         }
-        // Subagent tools: inject the Golden Rules or deny the launch. A daemon
-        // error, a malformed listing or a missing block never becomes an allow
-        // with the generic header.
-        if (isSubagentTool(toolNameRaw)) {
-            const injection = await guardSubagentPromptInjection(collectSubagentPromptTargets(toolInput), config.namespace, activeTaskId, eventSessionId ?? activeSessionId);
+        // Subagent tools: inject the task context, or deny the launch so a
+        // daemon error, a malformed listing or a missing block never becomes an
+        // allow with the generic header.
+        if (launchToolName(toolNameRaw) !== null) {
+            // Where the host can be asked (OpenCode), a session whose chain does
+            // not end at a confirmed top-level session gets no task, as on
+            // execute.before. Other hosts' sessions are their own roots.
+            const deadline = Date.now() + subagentLookupTimeoutMs();
+            const unknownParent = hostSessionGet() !== null &&
+                (await launchParentUnknown(eventSessionId ?? undefined, deadline));
+            const injection = await guardSubagentPromptInjection(collectSubagentPromptTargets(toolInput), config.namespace, null, eventSessionId, touchSession.agentId, { deadline, unknownParent });
             if (!injection.ok) {
                 return {
                     hookSpecificOutput: {
@@ -10160,8 +10685,9 @@ export async function handleHookEvent(event) {
         // deny on reject or on guard-unavailable errors.
         if (isMutatingTool(toolNameRaw)) {
             const callArgs = firstRecord(toolInput);
-            const session_id = asString(callArgs.session_id) ??
-                eventSessionId ??
+            // The host's session wins over one in the tool's input (#790).
+            const session_id = eventSessionId ??
+                asString(callArgs.session_id) ??
                 activeSessionId ??
                 undefined;
             // In a process that handles one event, the guard resolves the event's
@@ -10225,6 +10751,10 @@ export async function handleHookEvent(event) {
                     const text = await mcpClient.callTool('neurostrata_guard_validate', {
                         namespace: config.namespace,
                         session_id,
+                        // The host's subagent: its own claim is the task the edit is for.
+                        ...(touchSession.agentId && session_id === eventSessionId
+                            ? { agent_id: touchSession.agentId }
+                            : {}),
                         // Omitted, not null, when no task is known: the schema declares
                         // an optional string.
                         ...(active_task_id != null ? { active_task_id } : {}),

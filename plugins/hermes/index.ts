@@ -11,7 +11,7 @@ import {
   fetchContextPlan,
   guardSubagentPromptInjection,
   initialize,
-  isSubagentTool,
+  launchToolName,
   loadDaemonToken,
   markWorkingSetTouches,
   parseGuardValidate,
@@ -305,20 +305,35 @@ function createHermesShim() {
     input: any
   ): Promise<{ ok: boolean; reason?: string }> {
     const name = toolName(input)
-    if (!isSubagentTool(name)) return { ok: true }
+    if (launchToolName(name) === null) return { ok: true }
     const targets: Record<string, unknown>[] = []
     for (const key of ['input', 'args']) {
       const target = asRecord(input?.[key])
-      if (Object.keys(target).length > 0) targets.push(target)
+      // `input` and `args` may be one object: it gets one header.
+      if (Object.keys(target).length > 0 && !targets.includes(target))
+        targets.push(target)
     }
-    if (targets.length === 0) targets.push(asRecord(input))
+    // The call itself is checked too when it carries a prompt, so a stale
+    // outer prompt never rides along unchecked.
+    const outer = asRecord(input)
+    if (
+      targets.length === 0 ||
+      (typeof outer.prompt === 'string' && !targets.includes(outer))
+    )
+      targets.push(outer)
+    // Claims carry the host session id (#919), so the launch gets only a task
+    // that session holds. A host that sends no id gets no task.
+    const hostSession =
+      asString(input?.session_id) ??
+      asString(input?.sessionId) ??
+      asString(input?.sessionID)
+    const hostAgentId = asString(input?.agent_id) ?? asString(input?.agentId)
     return guardSubagentPromptInjection(
       targets,
       config.namespace,
-      activeTaskId,
-      asString(input?.session_id) ??
-        asString(input?.sessionId) ??
-        activeSessionId
+      null,
+      hostSession,
+      hostAgentId
     )
   }
 
@@ -401,6 +416,7 @@ function createHermesShim() {
     name: string
     args: Record<string, unknown>
     session_id?: string
+    agent_id?: string
   }): Promise<HermesGuard> {
     const { session_id, active_task_id, worktree } = callState(call)
     const scopedMutations = getMutationsSinceNote(
@@ -420,6 +436,8 @@ function createHermesShim() {
       const text = await mcpClient.callTool('neurostrata_guard_validate', {
         namespace: config.namespace,
         session_id,
+        // The host's subagent: its own claim is the task the edit is for.
+        ...(call.agent_id ? { agent_id: call.agent_id } : {}),
         active_task_id,
         worktree,
         action_type: actionType,
@@ -558,7 +576,8 @@ function createHermesShim() {
       const guard = await runMutatingToolGuard({
         name,
         args,
-        session_id: hostSession ?? activeSessionId ?? undefined
+        session_id: hostSession ?? activeSessionId ?? undefined,
+        agent_id: hostSession ? hostAgentId : undefined
       })
       if (guard.verdict === 'reject') {
         console.warn('[NeuroStrata] Guard rejected mutating tool', guard.log)
@@ -645,11 +664,12 @@ function createHermesShim() {
       tool_use_id: event.tool_use_id
     })
     let injected = false
-    if (isSubagentTool(name)) {
+    if (launchToolName(name) !== null) {
       const injection = await injectSubagent({
         tool: name,
         input: toolInput,
-        session_id: hostSession
+        session_id: hostSession,
+        agent_id: hostAgentId
       })
       if (!injection.ok) {
         return {
@@ -677,7 +697,8 @@ function createHermesShim() {
       const guard = await runMutatingToolGuard({
         name,
         args: toolInput,
-        session_id: hostSession ?? activeSessionId ?? undefined
+        session_id: hostSession ?? activeSessionId ?? undefined,
+        agent_id: hostSession ? hostAgentId : undefined
       })
       if (guard.verdict === 'reject') {
         return {

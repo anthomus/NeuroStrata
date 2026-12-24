@@ -592,7 +592,8 @@ test('buildSubagentContextHeader includes required fields', () => {
   // With null taskId
   const headerNull = buildSubagentContextHeader('other-ns', null)
   assert.ok(
-    headerNull.includes('Active Task ID: \`unclaimed (claim a task first)\`')
+    headerNull.includes('Active Task ID: \`none\`') &&
+      headerNull.includes('(No task: claim or create your own')
   )
 })
 
@@ -731,6 +732,34 @@ test('a Codex subagent gets a changed rule and the main agent still gets it', ()
     assert.match(
       main.hookSpecificOutput.additionalContext,
       /subagent-visible rule/
+    )
+  } finally {
+    resetModuleState()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('a Codex subagent start without a daemon says its context is unavailable', () => {
+  const root = canonicalTempDir('ns-codex-subagent-start-')
+  try {
+    writeCodexWorkingSetParent(root)
+    const { hookSpecificOutput: out, ...rest } = runCodexReply(
+      {
+        hook_event_name: 'SubagentStart',
+        session_id: 'ses-codex-gc',
+        agent_id: 'child-1',
+        agent_type: 'default'
+      },
+      root
+    ).reply
+    assert.deepEqual(rest, {})
+    assert.equal(out.hookEventName, 'SubagentStart')
+    assert.ok(!('permissionDecision' in out), JSON.stringify(out))
+    // No daemon answers here: the start hook cannot stop the subagent, so
+    // its context says the task context is unavailable.
+    assert.ok(
+      out.additionalContext.includes('task context unavailable for subagent'),
+      out.additionalContext
     )
   } finally {
     resetModuleState()
@@ -985,12 +1014,12 @@ test('working-set GC failures and unknown events return neutral success', () => 
   try {
     mkdirSync(join(root, '.codex', 'plugins'), { recursive: true })
     writeFileSync(join(root, '.codex', 'plugins', 'neurostrata.json'), '{')
-    // A failed hook answers `{}` for every event but PreToolUse (#425).
+    // A failed hook answers `{}` for every event but PreToolUse (#425) and
+    // SubagentStart, whose context says the task context is unavailable.
     for (const hook_event_name of [
       'PostToolUse',
       'SessionStart',
       'UserPromptSubmit',
-      'SubagentStart',
       'UnknownEvent'
     ]) {
       assert.deepEqual(
@@ -998,6 +1027,15 @@ test('working-set GC failures and unknown events return neutral success', () => 
         {}
       )
     }
+    const start = runCodexReply(
+      { hook_event_name: 'SubagentStart', cwd: root },
+      root
+    ).reply
+    assert.equal(start.hookSpecificOutput.hookEventName, 'SubagentStart')
+    assert.match(
+      start.hookSpecificOutput.additionalContext,
+      /^NeuroStrata: task context unavailable for subagent \(the hook runner failed: /
+    )
   } finally {
     resetModuleState()
     rmSync(root, { recursive: true, force: true })
@@ -1052,6 +1090,28 @@ test('hook runner replies in the shape of the failing event (#400)', async () =>
     const reply = JSON.parse(pre.stdout)
     assert.equal(reply.hookSpecificOutput.hookEventName, 'PreToolUse')
     assert.equal(reply.hookSpecificOutput.permissionDecision, 'deny')
+    // A failed hook denies a subagent launch too: it would start without
+    // its Golden Rules.
+    for (const [tool_name, want] of [
+      ['spawn_agent', 'deny'],
+      ['Task', 'deny'],
+      ['functions.spawn_agent', 'deny'],
+      ['mcp__harness__Task', 'deny'],
+      ['mcp__jira__create_task', 'deny']
+    ]) {
+      const out = run({
+        hook_event_name: 'PreToolUse',
+        cwd: base,
+        tool_name,
+        tool_input: { prompt: 'do the work' }
+      })
+      assert.equal(out.status, 0, tool_name)
+      assert.equal(
+        JSON.parse(out.stdout).hookSpecificOutput.permissionDecision,
+        want,
+        tool_name
+      )
+    }
     // An event without a permission decision answers {}, whether the bundle
     // lacks its handler or the hook failed; Codex rejects a decision on
     // SessionStart and PreCompact.

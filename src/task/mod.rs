@@ -1729,6 +1729,23 @@ pub fn task_summary(id: &str, payload: &MemoryPayload, with_history: bool) -> Va
         "created_at": field("created_at"),
         "updated_at": field("updated_at"),
     });
+    let held = task.and_then(claim::read_claim);
+    // Only for a claim a subagent took: its session holds the task, but a
+    // launch must not hand it to another subagent.
+    if let Some(agent) = held
+        .as_ref()
+        .filter(|c| c.ended.is_none())
+        .and_then(|c| c.holder.agent_id.clone())
+    {
+        summary["agent_id"] = json!(agent);
+    }
+    // An unreadable claim lost its holder's agent: a launch must not take it
+    // for the session's own.
+    if task.is_some_and(claim::corrupt_claim_object)
+        || held.as_ref().is_some_and(|c| c.holder_unknown)
+    {
+        summary["corrupt_downgraded"] = json!(true);
+    }
     let history = field("history");
     if with_history {
         // A task with no notes yet has no history field: an empty list, as
@@ -9316,7 +9333,20 @@ pub(crate) async fn claim_into(
     // with a session writes and relates through the claim object.
     let read = row.and_then(claim::read_claim);
     let claim_state = claim::liveness(read.as_ref(), updated, now);
-    let current = if real { read.clone() } else { None };
+    let mut current = if real { read.clone() } else { None };
+    // The session itself claims what its subagent took: it is the session's
+    // own from here on, so its launches get the task. The subagent's claim
+    // goes to the history, handed over to the session.
+    let mut taken_back = false;
+    if let Some(c) = current
+        .as_mut()
+        .filter(|c| holder.agent_id.is_none() && c.ended.is_none())
+        .filter(|c| c.holder.session_id == session && c.holder.agent_id.is_some())
+    {
+        let to = claim::Holder::of_caller(c.holder.session_id.clone(), None);
+        claim::hand_over(c, to, &at, "taken back by its session".into());
+        taken_back = true;
+    }
     let fields = task.claim_fields();
     let row_holder = fields.session_id.unwrap_or("").to_string();
     let holder_assignee = fields.assignee.unwrap_or("unknown").to_string();
@@ -9409,7 +9439,15 @@ pub(crate) async fn claim_into(
             if again {
                 claim::claim_again(&mut held, &at);
             }
-            if !(revive || due || backfilled || again) {
+            // The session's own claim on a claim whose agent is unknown makes
+            // it the session's, readable again.
+            let repaired =
+                holder.agent_id.is_none() && (held.corrupt_downgraded || held.holder_unknown);
+            if repaired {
+                held.corrupt_downgraded = false;
+                held.holder_unknown = false;
+            }
+            if !(revive || due || backfilled || taken_back || again || repaired) {
                 return Ok(ClaimOutcome::Held {
                     wrote: false,
                     scope,
@@ -9421,7 +9459,12 @@ pub(crate) async fn claim_into(
                 held.claimed_at = Some(at.clone());
                 held.legacy = false;
             }
-            if revive || due || backfilled {
+            if revive && held.holder.agent_id.is_some() && held.holder.agent_id != holder.agent_id {
+                // A subagent's ended claim taken by its session or a sibling
+                // goes to the history. A subagent resuming the session's own
+                // claim leaves the session the holder.
+                claim::replace_holder(&mut held, holder, &at, claim::EndReason::SessionEnded);
+            } else if revive || due || backfilled || taken_back || repaired {
                 claim::revive(&mut held, &at);
             }
             held.branch = branch;
@@ -9665,6 +9708,7 @@ pub(crate) async fn claim_into(
             history: prior_history,
             legacy: false,
             corrupt_downgraded: false,
+            holder_unknown: false,
         },
     };
     held.branch = scope.branch.clone();
@@ -10664,6 +10708,9 @@ pub async fn handle_task_update(
         }
     };
     let mut new_claim = false;
+    // A blank agent id is the session itself, as the claim reads it.
+    let caller_agent = arg_str(&args, "agent_id").filter(|a| !a.trim().is_empty());
+    let mut taken_back = false;
     let history_before = task
         .task_field("history")
         .and_then(Value::as_array)
@@ -10689,7 +10736,7 @@ pub async fn handle_task_update(
         extraction_edge_exists: false,
         actor: assignee
             .clone()
-            .or_else(|| arg_str(&args, "agent_id").map(str::to_string))
+            .or_else(|| caller_agent.map(str::to_string))
             .or_else(|| (!caller_session.is_empty()).then(|| caller_session.clone()))
             .or_else(|| task.claim_fields().assignee.map(String::from))
             .unwrap_or_else(|| "unknown".to_string()),
@@ -10720,7 +10767,22 @@ pub async fn handle_task_update(
             // (idempotent, live refusal, stale takeover) before any move. An
             // Open row that still carries another holder's attribution is
             // left to the bare move below, which keeps that attribution.
-            if claiming && caller_session.is_some() && (from_blocked || unclaimed) {
+            // The session's own subagent left a claim on it: the session takes
+            // it over, as a claim does.
+            let subagents = caller_agent.is_none()
+                && task
+                    .payload
+                    .metadata
+                    .get("task")
+                    .and_then(claim::read_claim)
+                    .is_some_and(|c| {
+                        c.ended.is_none()
+                            && (c.holder.agent_id.is_some()
+                                || c.corrupt_downgraded
+                                || c.holder_unknown)
+                            && Some(&c.holder.session_id) == caller_session.as_ref()
+                    });
+            if claiming && caller_session.is_some() && (from_blocked || unclaimed || subagents) {
                 new_claim = true;
                 let session = caller_session.clone().expect("checked above");
                 // The resolution note is the unblock's reason; the claim then
@@ -10749,16 +10811,13 @@ pub async fn handle_task_update(
                             task_obj_mut(&mut task.payload),
                             claim::EndReason::Released,
                             &machine::timestamp(),
-                            Some(claim::Holder::of_caller(
-                                session.clone(),
-                                arg_str(&args, "agent_id"),
-                            )),
+                            Some(claim::Holder::of_caller(session.clone(), caller_agent)),
                             false,
                         );
                     }
                 }
                 let scope = judged_scope(&args, &store, &namespace, "task_update");
-                let holder = claim::Holder::of_caller(session.clone(), arg_str(&args, "agent_id"));
+                let holder = claim::Holder::of_caller(session.clone(), caller_agent);
                 let now = chrono::Utc::now().timestamp();
                 match claim_into(
                     &mut task,
@@ -10797,6 +10856,43 @@ pub async fn handle_task_update(
                 }
             }
             transition = Some(json!({ "from": from.as_str(), "to": to.as_str() }));
+        }
+        // The session sets its own subagent's in-progress task to
+        // in_progress: it takes the task back, as a claim does, on the row
+        // read under the claim lock. The note is then history.
+        Some(Status::InProgress)
+            if from == Status::InProgress
+                && caller_agent.is_none()
+                && caller_session_id(arg_str(&args, "session_id")).is_some_and(|session| {
+                    task.payload
+                        .metadata
+                        .get("task")
+                        .and_then(claim::read_claim)
+                        // Live or ended: the claim decides whether it revives.
+                        .is_some_and(|c| {
+                            (c.holder.agent_id.is_some()
+                                || c.corrupt_downgraded
+                                || c.holder_unknown)
+                                && c.holder.session_id == session
+                        })
+                }) =>
+        {
+            let session = caller_session_id(arg_str(&args, "session_id")).expect("checked above");
+            let scope = judged_scope(&args, &store, &namespace, "task_update");
+            let holder = claim::Holder::of_caller(session, None);
+            let now = chrono::Utc::now().timestamp();
+            match claim_into(&mut task, holder, scope, None, &ctx, now, None).await {
+                Err(e) | Ok(ClaimOutcome::Refused(e)) => return e,
+                Ok(_) => {
+                    new_claim = true;
+                    taken_back = true;
+                }
+            }
+            for reason in [note.clone(), rename_note.clone()].into_iter().flatten() {
+                let mut hist_ctx = ctx.clone();
+                hist_ctx.reason = reason;
+                task = annotate(&task, &hist_ctx);
+            }
         }
         // A same-status note (or a plain progress note) is history, not a
         // transition: this is where the Breath prompt lands (section 6.5).
@@ -11095,6 +11191,11 @@ pub async fn handle_task_update(
             }
         }
     } else if note.is_some() && task.status() == Status::InProgress {
+        refresh_handoff_after_note(&store, &namespace, &task, &session_roots).await;
+    }
+    // The take-back refreshed the caller's root; the note also reaches the
+    // claim's own worktree, as a note does.
+    if taken_back && note.is_some() {
         refresh_handoff_after_note(&store, &namespace, &task, &session_roots).await;
     }
     drop(_claim_guard);
@@ -17254,7 +17355,7 @@ mod tests {
         );
         assert!(
             harness.contains("guardSubagentPromptInjection"),
-            "the refreshed bundle carries the fail-closed guard"
+            "the refreshed bundle carries the launch guard"
         );
         let core = std::fs::read_to_string(core_dist.join("index.js")).unwrap();
         assert_ne!(core, "stale core bundle", "the core bundle refreshed");
@@ -24729,6 +24830,29 @@ exit 0
         assert_eq!(summary["worktree"], json!("/wt/scope"));
     }
 
+    /// A row whose claim object cannot be read says so: its holder is then
+    /// known only by session, so a launch must not take it for the session's.
+    #[test]
+    fn task_summary_marks_an_unreadable_claim() {
+        let payload = |claim: Value| MemoryPayload {
+            content: "work".to_string(),
+            user_id: "kenton".to_string(),
+            memory_type: "task".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({ "task": {
+                "status": "in_progress", "assignee": "me", "session_id": "S1",
+                "claim": claim,
+            }}),
+        };
+        let corrupt = task_summary("t", &payload(json!({ "holder": 7 })), false);
+        assert_eq!(corrupt["corrupt_downgraded"], json!(true), "{corrupt}");
+        assert!(corrupt.get("agent_id").is_none(), "{corrupt}");
+        let sound = task_summary("t", &payload(Value::Null), false);
+        assert!(sound.get("corrupt_downgraded").is_none(), "{sound}");
+    }
+
     /// With the history asked for, a task that has none gets `[]`, not null.
     #[test]
     fn task_summary_gives_an_empty_history_when_the_task_has_none() {
@@ -29553,6 +29677,107 @@ exit 0
         assert!(secs_ago(&task["claim"]["seen_at"]) < 60, "{task}");
         assert_eq!(task["claim"]["history"], json!([]), "{task}");
         assert_eq!(task["session_id"], "ses_a", "{task}");
+    }
+
+    #[tokio::test]
+    async fn a_session_reviving_its_subagents_ended_claim_keeps_the_subagent_in_history() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim_with(&store, &id, "ses_a", json!({ "agent_id": "sub-1" })).await;
+        edit_task(&store, &id, |t| {
+            t["claim"]["ended"] = json!({
+                "reason": "session_ended",
+                "at": stamp_secs_ago(300),
+                "by": { "session_id": "ses_a" }
+            });
+            t.as_object_mut().unwrap().remove("session_id");
+        })
+        .await;
+
+        let reply = claim_as(&store, &id, "ses_a").await;
+        let task = stored_task(&store, &id).await;
+        assert!(task["claim"]["ended"].is_null(), "{reply} {task}");
+        assert!(task["claim"]["holder"]["agent_id"].is_null(), "{task}");
+        let history = task["claim"]["history"].as_array().expect("history");
+        assert_eq!(history.len(), 1, "{task}");
+        assert_eq!(history[0]["holder"]["agent_id"], "sub-1", "{task}");
+        assert_eq!(history[0]["ended"]["reason"], "session_ended", "{task}");
+    }
+
+    #[tokio::test]
+    async fn a_subagents_repeat_claim_on_its_sessions_ended_claim_leaves_the_session_holder() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim_as(&store, &id, "ses_a").await;
+        edit_task(&store, &id, |t| {
+            t["claim"]["ended"] = json!({
+                "reason": "session_ended",
+                "at": stamp_secs_ago(300),
+                "by": { "session_id": "ses_a" }
+            });
+            t.as_object_mut().unwrap().remove("session_id");
+        })
+        .await;
+
+        let reply = claim_with(&store, &id, "ses_a", json!({ "agent_id": "sub-1" })).await;
+        let task = stored_task(&store, &id).await;
+        assert!(task["claim"]["ended"].is_null(), "{reply} {task}");
+        assert!(task["claim"]["holder"]["agent_id"].is_null(), "{task}");
+        assert_eq!(task["claim"]["history"], json!([]), "{task}");
+    }
+
+    #[tokio::test]
+    async fn the_session_moving_its_task_to_in_progress_takes_back_its_subagents_ended_claim() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim_with(&store, &id, "ses_a", json!({ "agent_id": "sub-1" })).await;
+        edit_task(&store, &id, |t| {
+            t["claim"]["ended"] = json!({
+                "reason": "session_ended",
+                "at": stamp_secs_ago(300),
+                "by": { "session_id": "ses_a" }
+            });
+            t.as_object_mut().unwrap().remove("session_id");
+        })
+        .await;
+
+        let reply = update_with(
+            &store,
+            &id,
+            json!({ "session_id": "ses_a", "status": "in_progress" }),
+        )
+        .await;
+        let task = stored_task(&store, &id).await;
+        assert!(task["claim"]["ended"].is_null(), "{reply} {task}");
+        assert!(task["claim"]["holder"]["agent_id"].is_null(), "{task}");
+        let history = task["claim"]["history"].as_array().expect("history");
+        assert_eq!(history.len(), 1, "{task}");
+        assert_eq!(history[0]["holder"]["agent_id"], "sub-1", "{task}");
+        assert_eq!(history[0]["ended"]["reason"], "session_ended", "{task}");
+    }
+
+    #[tokio::test]
+    async fn a_sibling_subagent_claiming_an_ended_subagent_claim_becomes_the_holder() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim_with(&store, &id, "ses_a", json!({ "agent_id": "sub-1" })).await;
+        edit_task(&store, &id, |t| {
+            t["claim"]["ended"] = json!({
+                "reason": "session_ended",
+                "at": stamp_secs_ago(300),
+                "by": { "session_id": "ses_a" }
+            });
+            t.as_object_mut().unwrap().remove("session_id");
+        })
+        .await;
+
+        let reply = claim_with(&store, &id, "ses_a", json!({ "agent_id": "sub-2" })).await;
+        let task = stored_task(&store, &id).await;
+        assert!(task["claim"]["ended"].is_null(), "{reply} {task}");
+        assert_eq!(task["claim"]["holder"]["agent_id"], "sub-2", "{task}");
+        let history = task["claim"]["history"].as_array().expect("history");
+        assert_eq!(history.len(), 1, "{task}");
+        assert_eq!(history[0]["holder"]["agent_id"], "sub-1", "{task}");
     }
 
     /// Blocking ends the holder's claim exactly as moving the task back to
@@ -40646,7 +40871,7 @@ exit 0
         assert_ne!(refreshed, "stale plugin bundle", "the bundle was refreshed");
         assert!(
             refreshed.contains("guardSubagentPromptInjection"),
-            "the refreshed bundle carries the fail-closed guard"
+            "the refreshed bundle carries the launch guard"
         );
 
         for flag in [json!(false), Value::Null] {
@@ -43784,6 +44009,274 @@ exit 0
             "the archived rule snippet must not appear in the recomputed prompt: {}",
             prompt_after
         );
+    }
+
+    /// A row names the subagent that holds the task, and only then.
+    #[tokio::test]
+    async fn task_list_names_the_subagent_that_holds_a_task() {
+        let store = store_with_namespace("MyProj").await;
+        let root = git_checkout();
+        let mut ids = Vec::new();
+        for agent in [None, Some("sub-1")] {
+            let id = create_task(&store, "MyProj", "split the work", 2).await;
+            let mut args = json!({
+                "id": id, "namespace": "MyProj", "assignee": "agent-a",
+                "session_id": if agent.is_some() { "s2" } else { "s1" },
+                "project_root": root.path().to_string_lossy(),
+            });
+            if let Some(agent) = agent {
+                args["agent_id"] = json!(agent);
+            }
+            let reply: Value =
+                serde_json::from_str(&handle_task_claim(args, store.clone()).await).unwrap();
+            assert_eq!(reply["claimed"], true, "{reply}");
+            ids.push(id);
+        }
+        let rows = async || {
+            let args = json!({ "namespace": "MyProj", "include_prompt_injection": false });
+            let reply: Value =
+                serde_json::from_str(&handle_task_list(args, store.clone()).await).unwrap();
+            let rows = reply["tasks"].as_array().unwrap().clone();
+            ids.iter()
+                .map(|id| rows.iter().find(|r| r["id"] == json!(id)).unwrap().clone())
+                .collect::<Vec<_>>()
+        };
+        let before = rows().await;
+        assert!(before[0].get("agent_id").is_none(), "{}", before[0]);
+        assert_eq!(before[1]["agent_id"], "sub-1", "{}", before[1]);
+        assert!(
+            before[1].get("corrupt_downgraded").is_none(),
+            "{}",
+            before[1]
+        );
+
+        // A stored claim that no longer reads: the row says so, since its
+        // holder is then known only by session and may be a subagent's.
+        let (vec, mut payload) = store.get("MyProj", &ids[1]).await.unwrap().unwrap();
+        let saved = payload.metadata["task"]["claim"].clone();
+        payload.metadata["task"]["claim"] = json!({ "holder": 7 });
+        // Without a branch, the sibling's claim stores the claim again.
+        let kept_branch = payload.metadata["task"]["branch"].take();
+        store
+            .upsert("MyProj", &ids[1], vec.clone(), payload.clone())
+            .await
+            .unwrap();
+        let damaged = rows().await;
+        assert_eq!(damaged[1]["corrupt_downgraded"], true, "{}", damaged[1]);
+        assert!(damaged[1].get("agent_id").is_none(), "{}", damaged[1]);
+        // A sibling subagent's claim keeps it marked; the session's own
+        // claim repairs it.
+        let claim = |agent: Option<&str>| {
+            let mut args = json!({
+                "id": ids[1], "namespace": "MyProj", "assignee": "agent-a",
+                "session_id": "s2", "project_root": root.path().to_string_lossy(),
+            });
+            if let Some(agent) = agent {
+                args["agent_id"] = json!(agent);
+            }
+            handle_task_claim(args, store.clone())
+        };
+        // The session's own in_progress update takes the task back from a
+        // claim a sibling stored as holder unknown.
+        let update = || {
+            handle_task_update(
+                json!({
+                    "id": ids[1], "namespace": "MyProj", "status": "in_progress",
+                    "session_id": "s2",
+                }),
+                emb(),
+                store.clone(),
+            )
+        };
+        let damage = || async {
+            store
+                .upsert("MyProj", &ids[1], vec.clone(), payload.clone())
+                .await
+                .unwrap();
+        };
+        claim(Some("sub-2")).await;
+        let sibling = rows().await;
+        assert_eq!(sibling[1]["corrupt_downgraded"], true, "{}", sibling[1]);
+        let (_, stored) = store.get("MyProj", &ids[1]).await.unwrap().unwrap();
+        assert_eq!(stored.metadata["task"]["claim"]["holder_unknown"], true);
+        let reply = update().await;
+        assert!(!reply.starts_with("ERROR"), "{reply}");
+        let taken_back = rows().await;
+        assert!(
+            taken_back[1].get("corrupt_downgraded").is_none(),
+            "{}",
+            taken_back[1]
+        );
+        // So does the session's own claim.
+        damage().await;
+        claim(Some("sub-2")).await;
+        assert_eq!(rows().await[1]["corrupt_downgraded"], true);
+        claim(None).await;
+        let repaired = rows().await;
+        assert!(
+            repaired[1].get("corrupt_downgraded").is_none(),
+            "{}",
+            repaired[1]
+        );
+        // And the update on a record that does not read at all.
+        damage().await;
+        assert_eq!(rows().await[1]["corrupt_downgraded"], true);
+        let reply = update().await;
+        assert!(!reply.starts_with("ERROR"), "{reply}");
+        let unreadable = rows().await;
+        assert!(
+            unreadable[1].get("corrupt_downgraded").is_none(),
+            "{}",
+            unreadable[1]
+        );
+        payload.metadata["task"]["claim"] = saved;
+        payload.metadata["task"]["branch"] = kept_branch;
+        store.upsert("MyProj", &ids[1], vec, payload).await.unwrap();
+
+        // The session claims it itself: the task is its own again.
+        let args = json!({
+            "id": ids[1], "namespace": "MyProj", "assignee": "agent-a",
+            "session_id": "s2", "project_root": root.path().to_string_lossy(),
+        });
+        handle_task_claim(args, store.clone()).await;
+        let after = rows().await;
+        assert!(after[1].get("agent_id").is_none(), "{}", after[1]);
+        assert_eq!(after[1]["session_token"], before[1]["session_token"]);
+        // The subagent's claim is kept in the history, handed over.
+        let read = read_task(&store, &ids[1]).await;
+        let past = read["claim"]["history"].as_array().unwrap();
+        assert_eq!(
+            past.last().unwrap()["holder"]["agent_id"],
+            "sub-1",
+            "{read}"
+        );
+
+        // An update to in_progress takes it back too, straight from the subagent.
+        let in_s2 = |more: Value| {
+            let mut args = json!({
+                "id": ids[1], "namespace": "MyProj", "assignee": "agent-a",
+                "session_id": "s2", "project_root": root.path().to_string_lossy(),
+            });
+            for (key, value) in more.as_object().unwrap() {
+                args[key] = value.clone();
+            }
+            args
+        };
+        handle_task_update(
+            in_s2(json!({ "status": "open", "note": "free" })),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        handle_task_claim(in_s2(json!({ "agent_id": "sub-3" })), store.clone()).await;
+        assert_eq!(rows().await[1]["agent_id"], "sub-3");
+        let reply = handle_task_update(
+            in_s2(json!({ "status": "in_progress", "note": "mine" })),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        assert!(!reply.starts_with("ERROR"), "{reply}");
+        let back = rows().await;
+        assert!(back[1].get("agent_id").is_none(), "{}", back[1]);
+        assert_eq!(back[1]["status"], "in_progress", "{}", back[1]);
+        // The history names the subagent, handed over, and the note is kept once.
+        let read = read_task(&store, &ids[1]).await;
+        let past = read["claim"]["history"].as_array().unwrap();
+        let last = past.last().unwrap();
+        assert_eq!(last["holder"]["agent_id"], "sub-3", "{read}");
+        assert_eq!(last["ended"]["reason"], "handed_over", "{read}");
+        let full: Value = serde_json::from_str(
+            &handle_task_get(
+                json!({ "id": ids[1], "namespace": "MyProj", "include_history": true }),
+                store.clone(),
+            )
+            .await,
+        )
+        .unwrap();
+        let notes = full["task"]["history"].as_array().unwrap();
+        assert_eq!(
+            notes.iter().filter(|h| h["note"] == "mine").count(),
+            1,
+            "{full}"
+        );
+
+        // A blank agent id is the session itself: it takes the task back too.
+        handle_task_update(
+            in_s2(json!({ "status": "open", "note": "free again" })),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        handle_task_claim(in_s2(json!({ "agent_id": "sub-4" })), store.clone()).await;
+        assert_eq!(rows().await[1]["agent_id"], "sub-4");
+        let reply = handle_task_update(
+            in_s2(json!({ "status": "in_progress", "agent_id": " " })),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        assert!(!reply.starts_with("ERROR"), "{reply}");
+        assert!(rows().await[1].get("agent_id").is_none(), "{reply}");
+
+        // Also when the subagent's claim is on a task that was unblocked.
+        let of = |more: Value| {
+            let mut args = json!({
+                "id": ids[0], "namespace": "MyProj", "assignee": "agent-a",
+                "session_id": "s1", "project_root": root.path().to_string_lossy(),
+            });
+            for (key, value) in more.as_object().unwrap() {
+                args[key] = value.clone();
+            }
+            args
+        };
+        for take_back in [
+            json!({}),
+            json!({ "status": "in_progress", "note": "mine" }),
+        ] {
+            for more in [
+                json!({ "status": "open", "note": "hand over" }),
+                json!({ "agent_id": "sub-1" }),
+                json!({ "status": "blocked", "note": "waits" }),
+                json!({ "status": "open", "note": "unblocked" }),
+                take_back.clone(),
+            ] {
+                if more == take_back {
+                    let read = read_task(&store, &ids[0]).await;
+                    assert_eq!(read["claim"]["holder"]["agent_id"], "sub-1", "{read}");
+                }
+                if more.get("status").is_some() {
+                    handle_task_update(of(more), emb(), store.clone()).await;
+                } else {
+                    handle_task_claim(of(more), store.clone()).await;
+                }
+            }
+            let last = rows().await;
+            assert_eq!(last[0]["status"], "in_progress", "{}", last[0]);
+            assert!(last[0].get("agent_id").is_none(), "{}", last[0]);
+        }
+
+        // A claim the subagent released stays its own in the history.
+        for more in [
+            json!({ "status": "open", "note": "hand over" }),
+            json!({ "agent_id": "sub-2" }),
+            json!({ "agent_id": "sub-2", "status": "open", "note": "done" }),
+            json!({}),
+        ] {
+            if more.get("status").is_some() {
+                handle_task_update(of(more), emb(), store.clone()).await;
+            } else {
+                handle_task_claim(of(more), store.clone()).await;
+            }
+        }
+        let read = read_task(&store, &ids[0]).await;
+        let past = read["claim"]["history"].as_array().unwrap();
+        assert_eq!(
+            past.last().unwrap()["holder"]["agent_id"],
+            "sub-2",
+            "{read}"
+        );
+        assert!(read["claim"]["holder"]["agent_id"].is_null(), "{read}");
     }
 
     /// Wave 3 / Task 3.1: `build_task_graph_context` partitions retrieved items into

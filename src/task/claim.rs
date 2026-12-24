@@ -120,6 +120,12 @@ pub struct Claim {
     /// downgrade is visible instead of silent.
     #[serde(skip)]
     pub corrupt_downgraded: bool,
+    /// The agent that held this claim is unknown: a downgraded claim was
+    /// stored again by something other than its session's own claim. Kept
+    /// until that claim repairs it, so a launch never takes the task for the
+    /// session's while it may be a subagent's.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub holder_unknown: bool,
 }
 
 /// Reads the claim object, else a legacy row with a non-empty `session_id`.
@@ -254,6 +260,7 @@ pub fn read_claim(task: &Value) -> Option<Claim> {
         history,
         legacy: true,
         corrupt_downgraded,
+        holder_unknown: false,
     })
 }
 
@@ -605,10 +612,12 @@ pub fn clear_holder(
 pub fn write_claim(task: &mut Map<String, Value>, claim: &Claim, assignee: Option<&str>) {
     // Plain structs of strings and enums: serialization cannot fail, and a
     // silent Null would desync `claim` from the compatibility fields.
-    task.insert(
-        "claim".into(),
-        serde_json::to_value(claim).expect("claim serializes"),
-    );
+    let mut stored = serde_json::to_value(claim).expect("claim serializes");
+    // A downgraded claim stored again keeps its holder's agent unknown.
+    if claim.corrupt_downgraded {
+        stored["holder_unknown"] = json!(true);
+    }
+    task.insert("claim".into(), stored);
     if let Some(a) = assignee {
         task.insert("assignee".into(), json!(a));
     }
@@ -1028,8 +1037,6 @@ fn archive(claim: &mut Claim, ended: Ended) {
 }
 
 /// Moves the claim to `to`, recording the previous holder as handed over.
-// Called once the hand-over tool lands; tested here so its record is fixed.
-#[allow(dead_code)]
 pub fn hand_over(claim: &mut Claim, to: Holder, at: &str, note: String) {
     let ended = Ended {
         reason: EndReason::HandedOver,
@@ -1054,6 +1061,9 @@ pub fn replace_holder(claim: &mut Claim, new: Holder, at: &str, reason: EndReaso
     });
     archive(claim, ended);
     install(claim, new, at);
+    // A new holder named by the caller is known.
+    claim.corrupt_downgraded = false;
+    claim.holder_unknown = false;
 }
 
 fn install(claim: &mut Claim, holder: Holder, at: &str) {
@@ -1259,7 +1269,7 @@ pub fn claim_view(c: &Claim, state: KernelClaimState) -> Value {
         "history": redacted_history_view(&c.history),
         // True when the stored object was unreadable and this view is the
         // old fields' downgrade: the caller can tell it lost the history.
-        "corrupt_downgraded": c.corrupt_downgraded,
+        "corrupt_downgraded": c.corrupt_downgraded || c.holder_unknown,
     })
 }
 
@@ -1297,6 +1307,7 @@ mod tests {
             history: vec![],
             legacy: false,
             corrupt_downgraded: false,
+            holder_unknown: false,
         }
     }
 
@@ -2597,32 +2608,33 @@ mod tests {
         (
             "src/task/mod.rs",
             "\"agent_id\"",
-            7,
-            "three tool schemas declare it and four paths read it (claim, update's claim, update's takeover, update's caller-context actor)",
+            6,
+            "three tool schemas declare it; the claim and the update each read the caller's agent once (the update's actor uses that read); the task list names the subagent that holds a task",
+        ),
+        // The session takes back a task its own subagent holds.
+        (
+            "src/task/mod.rs",
+            "c.holder.agent_id",
+            5,
+            "the task list names the holding subagent; claim_into and two update paths find a claim the caller's own subagent holds; repeat-claim tracking compares the existing holder's agent with the caller's",
+        ),
+        (
+            "src/task/mod.rs",
+            "holder.agent_id",
+            5,
+            "claim_into takes back only for a caller with no agent, and an ended subagent claim is archived for any other agent; repeat-claim tracking compares the caller's agent on the idempotent and open-task claim paths; only an agentless claim repairs a claim whose agent is unknown",
+        ),
+        (
+            "src/task/mod.rs",
+            "held.holder.agent_id",
+            3,
+            "a subagent's ended claim taken by its session or a sibling is archived; repeat-claim tracking ignores a subagent's call on the session's claim",
         ),
         (
             "src/task/mod.rs",
             "agent_id:",
             1,
             "a resolver Caller with no agent: the row is attributed by session alone",
-        ),
-        (
-            "src/task/mod.rs",
-            "c.holder.agent_id",
-            1,
-            "repeat-claim tracking compares the existing holder's agent with the caller's",
-        ),
-        (
-            "src/task/mod.rs",
-            "held.holder.agent_id",
-            1,
-            "repeat-claim tracking ignores a subagent's call on the session's claim",
-        ),
-        (
-            "src/task/mod.rs",
-            "holder.agent_id",
-            2,
-            "repeat-claim tracking compares the caller's agent on the idempotent and open-task claim paths",
         ),
         // Handover carries the fragment to the new session's holder.
         (
@@ -2804,6 +2816,16 @@ mod tests {
         assert!(c.legacy && c.corrupt_downgraded, "{c:?}");
         assert_eq!(c.holder.session_id, "S1");
         assert_eq!(view_of(Some(&row), NOW)["corrupt_downgraded"], true);
+
+        // Stored again by anything but the session's own claim, it stays a
+        // claim whose agent is unknown.
+        let mut task = row.as_object().unwrap().clone();
+        write_claim(&mut task, &c, None);
+        let again = read_claim(&Value::Object(task)).expect("readable now");
+        assert!(
+            again.holder_unknown && !again.corrupt_downgraded,
+            "{again:?}"
+        );
 
         let bare = json!({"claim": {"holder": 7}});
         assert!(read_claim(&bare).is_none());

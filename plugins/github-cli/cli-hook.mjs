@@ -3,18 +3,26 @@ import { createHash } from 'node:crypto'
 import { readFileSync, realpathSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import plugin, {
+// The bundle loads inside a guard: a missing or broken bundle still gets
+// a reply in the event's shape (a deny on PreToolUse).
+let mod = {}
+let bundleError = null
+try {
+  mod = await import('./dist/index.js')
+} catch (err) {
+  bundleError = err
+}
+const plugin = mod.default
+const {
   initialize,
   isSubagentEvent,
   readHarnessConfig,
   resolveHookProjectDir,
   usableNamespace
-} from './dist/index.js'
+} = mod
 
 const HARNESS = 'github-cli'
 const RUNNER_DIR = dirname(fileURLToPath(import.meta.url))
-// The bundle's optional handlers, checked before an event goes to the plugin.
-import * as mod from './dist/index.js'
 
 // Events whose reply carries no permission decision (the session events and
 // PostToolUse), by the lowercase name every harness spelling folds to.
@@ -150,6 +158,23 @@ function stopEventId(event) {
       event?.event_id ??
       event?.id
   )
+}
+
+// A subagent's start: the plugin's header for the subagent, as context. The
+// PascalCase spelling reads hookSpecificOutput; the camelCase event reads a
+// top-level additionalContext.
+async function subagentStartReply(handler, event, pascal) {
+  const reply = await handler({ ...event, hook_event_name: 'SubagentStart' })
+  const text = asString(reply?.hookSpecificOutput?.additionalContext)
+  if (!text) return {}
+  return pascal
+    ? {
+        hookSpecificOutput: {
+          hookEventName: 'SubagentStart',
+          additionalContext: text
+        }
+      }
+    : { additionalContext: text }
 }
 
 function noOpReply(name) {
@@ -325,6 +350,18 @@ async function postToolUseReply(projectDir, event) {
   return output
 }
 
+// The bundle's event handler: the default export's, else a named export,
+// else the default export itself. Checked and called from the same list.
+function hookHandler() {
+  return (
+    plugin?.handleHookEvent ??
+    plugin?.handleClaudeHookEvent ??
+    mod.handleHookEvent ??
+    mod.handleClaudeHookEvent ??
+    plugin
+  )
+}
+
 async function main() {
   console.log = console.error
   console.info = console.error
@@ -350,6 +387,7 @@ async function main() {
     event.eventName,
     process.env.NEUROSTRATA_HOOK_EVENT
   ].find((name) => typeof name === 'string' && name)
+  if (bundleError) throw bundleError
   const noDecisionEvent = failedEventName
     ? NO_DECISION_EVENTS[failedEventName.toLowerCase()]
     : undefined
@@ -362,10 +400,12 @@ async function main() {
     PreCompact: typeof mod.writeSessionHandoff === 'function' || hasWorkingSet,
     PostToolUse:
       typeof mod.handlePostToolUseEvent === 'function' || hasWorkingSet,
-    SubagentStart:
-      typeof plugin?.handleHookEvent === 'function' ||
-      typeof plugin?.handleClaudeHookEvent === 'function'
+    SubagentStart: typeof hookHandler() === 'function'
   }[noDecisionEvent]
+  // A subagent's start without a handler is a failed hook: its context says
+  // the task context is missing.
+  if (noDecisionEvent === 'SubagentStart' && !handled)
+    throw new Error('the plugin bundle has no subagent start handler')
   if (noDecisionEvent && !handled) {
     await writeStdout('{}')
     return
@@ -383,8 +423,7 @@ async function main() {
     perEventProcess: true,
     projectDir
   })
-  const handler =
-    plugin.handleHookEvent ?? plugin.handleClaudeHookEvent ?? plugin
+  const handler = hookHandler()
   // A bundle without working-set helpers keeps the plugin's own handling of
   // the session events and PostToolUse.
   if (!hasWorkingSet && typeof handler === 'function') {
@@ -400,6 +439,8 @@ async function main() {
       : ''
   if (name === 'preToolUse' || name === 'PreToolUse') {
     out = await preToolUseReply(handler, event, name === 'PreToolUse')
+  } else if (name.toLowerCase() === 'subagentstart') {
+    out = await subagentStartReply(handler, event, name === 'SubagentStart')
   } else if (name === 'sessionStart') {
     out = await sessionStartReply(projectDir, event)
   } else if (name === 'postToolUse') {
@@ -462,6 +503,24 @@ main().catch(async (err) => {
   // Only PreToolUse takes a permission decision. Every other event (the
   // session events, PostToolUse, each Copilot event but preToolUse) answers
   // `{}`, so the session and the tool result go on.
+  // A subagent's start cannot be stopped: its context says why the task
+  // context is missing (Copilot reads a top-level additionalContext).
+  if (failed === 'subagentstart') {
+    const context = `NeuroStrata: task context unavailable for subagent (the hook runner failed: ${reason}). Refresh task context before relying on this subagent.`
+    await writeStdout(
+      JSON.stringify(
+        process.env.NEUROSTRATA_HOOK_EVENT
+          ? { additionalContext: context }
+          : {
+              hookSpecificOutput: {
+                hookEventName: 'SubagentStart',
+                additionalContext: context
+              }
+            }
+      )
+    )
+    return
+  }
   if (failed !== 'pretooluse') {
     await writeStdout('{}')
     return

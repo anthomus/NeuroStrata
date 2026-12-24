@@ -10,6 +10,7 @@ import {
   guardSubagentPromptInjection,
   initialize,
   isSubagentTool,
+  launchToolName,
   loadDaemonToken,
   markWorkingSetTouches,
   parseGuardValidate,
@@ -326,6 +327,7 @@ function createOpenClawShim() {
     payload: string,
     opts?: {
       sessionId?: string | null
+      agentId?: string
       taskId?: string | null
       worktree?: string | null
     }
@@ -348,6 +350,8 @@ function createOpenClawShim() {
       const text = await mcpClient.callTool('neurostrata_guard_validate', {
         namespace: config.namespace,
         session_id,
+        // The host's subagent: its own claim is the task the edit is for.
+        ...(opts?.agentId ? { agent_id: opts.agentId } : {}),
         active_task_id,
         worktree,
         action_type: actionType,
@@ -387,20 +391,12 @@ function createOpenClawShim() {
   }
   const OPENCLAW_SHELL_TOOLS = ['terminal', 'bash', 'shell', 'command']
 
-  // Harness-prefixed spellings of a subagent tool: `functions.Task` (OpenAI
-  // function namespace), `mcp__<server>__Task` (MCP) and `openclaw_Task`
-  // (runner prefix). Only these namespaces normalize: a plain tool such as
-  // `my_task` must not be mistaken for a subagent launch.
-  const OPENCLAW_TOOL_NAMESPACES = new Set(['functions', 'mcp', 'openclaw'])
-
+  // Host spellings of a subagent tool: `functions.Task` (OpenAI function
+  // namespace) and `openclaw_Task` (OpenClaw's prefix). Only these normalize:
+  // a plain tool such as `my_task`, and an MCP tool such as
+  // `mcp__<server>__Task` (another server's), are no launch.
   function normalizeOpenClawToolName(name: string): string {
-    if (isSubagentTool(name)) return name
-    const parts = name.split(/[.:_]+/).filter(Boolean)
-    if (parts.length < 2) return name
-    const bare = parts[parts.length - 1]
-    return OPENCLAW_TOOL_NAMESPACES.has(parts[0]) && isSubagentTool(bare)
-      ? bare
-      : name
+    return launchToolName(name, ['openclaw']) ?? name
   }
 
   function guardToHookResponse(guard: OpenClawGuard): Record<string, unknown> {
@@ -464,13 +460,17 @@ function createOpenClawShim() {
       const targets: Record<string, unknown>[] = [toolInput]
       for (const key of ['input', 'args']) {
         const nested = asRecord(toolInput[key])
-        if (Object.keys(nested).length > 0) targets.push(nested)
+        if (Object.keys(nested).length > 0 && !targets.includes(nested))
+          targets.push(nested)
       }
+      // Claims carry the host session id (#919), so the launch gets only a
+      // task that session holds. A host that sends no id gets no task.
       const injection = await guardSubagentPromptInjection(
         targets,
         config.namespace,
-        activeTaskId,
-        hostSession ?? activeSessionId
+        null,
+        hostSession,
+        hostAgentId
       )
       if (!injection.ok) {
         return {
@@ -493,6 +493,7 @@ function createOpenClawShim() {
     const fileOpType = OPENCLAW_FILE_OP_TOOLS[toolName]
     const hookOpts = {
       sessionId: hostSession ?? activeSessionId,
+      agentId: hostSession ? hostAgentId : undefined,
       taskId: asString(toolInput.active_task_id) ?? activeTaskId,
       worktree:
         asString(toolInput.worktree) ??

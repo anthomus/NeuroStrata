@@ -51,9 +51,15 @@ function startSubagentDaemon({ taskListMode = 'error' } = {}) {
               {
                 type: 'text',
                 text: JSON.stringify({
+                  // The daemon sends the Golden Rules whenever blocks are
+                  // asked for.
+                  ...(call?.params?.arguments?.include_prompt_injection === true
+                    ? { golden_rules_prompt: 'OPENCLAW_GOLDEN_RULES' }
+                    : {}),
                   tasks: [
                     {
                       id: 'task-oc1',
+                      session_id: 'ses-oc1',
                       status: 'in_progress',
                       subagent_prompt_injection: '### OpenClaw daemon injection'
                     }
@@ -116,12 +122,12 @@ describe('OpenClaw Plugin', () => {
     assert.ok(t.prompt.includes('### NeuroStrata Task & Graph Context'))
   })
 })
-describe('subagent launch fails closed', () => {
-  for (const [taskListMode, decision] of [
-    ['error', 'deny'],
-    ['ok', 'allow']
+describe('a subagent launch fails closed', () => {
+  for (const [taskListMode, says] of [
+    ['error', null],
+    ['ok', '### OpenClaw daemon injection']
   ]) {
-    it(`handleHookEvent task_list ${taskListMode} -> ${decision}`, async () => {
+    it(`handleHookEvent task_list ${taskListMode} -> ${says}`, async () => {
       const { server, url } = await startSubagentDaemon({ taskListMode })
       const mod = await import('./dist/index.js')
       mod.resetState()
@@ -138,31 +144,143 @@ describe('subagent launch fails closed', () => {
           conversation: { injectSystemMessage: () => {} },
           logger: { info() {}, warn() {}, error() {} }
         })
+        await mod.default.handleHookEvent({
+          hook_event_name: 'PreToolUse',
+          tool_name: 'neurostrata_task_claim',
+          tool_input: {
+            id: 'task-oc1',
+            namespace: 'oc-sub',
+            session_id: 'ses-oc1'
+          }
+        })
         const target = { prompt: 'do the work' }
         const out = await mod.default.handleHookEvent({
           hook_event_name: 'PreToolUse',
+          session_id: 'ses-oc1',
           tool_name: 'Task',
           tool_input: target
         })
-        assert.strictEqual(out.hookSpecificOutput.permissionDecision, decision)
-        if (decision === 'deny') {
-          assert.match(
-            out.hookSpecificOutput.permissionDecisionReason,
-            /Subagent launch blocked/
-          )
-          assert.strictEqual(
-            target.prompt.includes('### NeuroStrata Task & Graph Context'),
-            false
-          )
-        } else {
-          assert.ok(target.prompt.includes('### OpenClaw daemon injection'))
+        if (says === null) {
+          assert.strictEqual(out.hookSpecificOutput.permissionDecision, 'deny')
+          assert.strictEqual(target.prompt, 'do the work')
+          return
         }
+        assert.strictEqual(out.hookSpecificOutput.permissionDecision, 'allow')
+        assert.ok(target.prompt.includes(says), target.prompt)
       } finally {
         mod.resetState()
         server.close()
       }
     })
   }
+
+  it("a launch without a session id does not get this process's claimed task", async () => {
+    const { server, url } = await startSubagentDaemon({ taskListMode: 'ok' })
+    const mod = await import('./dist/index.js')
+    mod.resetState()
+    try {
+      await mod.default.setup({
+        config: {
+          namespace: 'oc-sub',
+          endpoint: url,
+          bearerToken: 'tok',
+          strictMode: false,
+          requestTimeoutMs: 500
+        },
+        hooks: { beforeFileOp: () => {}, onTurnEnd: () => {} },
+        conversation: { injectSystemMessage: () => {} },
+        logger: { info() {}, warn() {}, error() {} }
+      })
+      await mod.default.handleHookEvent({
+        hook_event_name: 'PreToolUse',
+        session_id: 'ses-oc1',
+        tool_name: 'neurostrata_task_claim',
+        tool_input: { id: 'task-oc1', namespace: 'oc-sub' }
+      })
+      const target = { prompt: 'do the work' }
+      await mod.default.handleHookEvent({
+        hook_event_name: 'PreToolUse',
+        tool_name: 'Task',
+        tool_input: target
+      })
+      assert.ok(!target.prompt.includes('task-oc1'), target.prompt)
+      assert.ok(target.prompt.includes('Active Task ID: `none`'), target.prompt)
+      assert.ok(target.prompt.includes('OPENCLAW_GOLDEN_RULES'), target.prompt)
+    } finally {
+      mod.resetState()
+      server.close()
+    }
+  })
+
+  it('an unrelated MCP tool ending in _task gets no task context', async () => {
+    const { server, url } = await startSubagentDaemon({ taskListMode: 'ok' })
+    const mod = await import('./dist/index.js')
+    mod.resetState()
+    try {
+      await mod.default.setup({
+        config: {
+          namespace: 'oc-sub',
+          endpoint: url,
+          bearerToken: 'tok',
+          strictMode: false,
+          requestTimeoutMs: 500
+        },
+        hooks: { beforeFileOp: () => {}, onTurnEnd: () => {} },
+        conversation: { injectSystemMessage: () => {} },
+        logger: { info() {}, warn() {}, error() {} }
+      })
+      const target = { prompt: 'file a ticket' }
+      await mod.default.handleHookEvent({
+        hook_event_name: 'PreToolUse',
+        session_id: 'ses-oc1',
+        tool_name: 'mcp__jira__create_task',
+        tool_input: target
+      })
+      assert.equal(target.prompt, 'file a ticket')
+    } finally {
+      mod.resetState()
+      server.close()
+    }
+  })
+
+  it("a launch from another session does not get this process's claimed task", async () => {
+    const { server, url } = await startSubagentDaemon({ taskListMode: 'ok' })
+    const mod = await import('./dist/index.js')
+    mod.resetState()
+    try {
+      await mod.default.setup({
+        config: {
+          namespace: 'oc-sub',
+          endpoint: url,
+          bearerToken: 'tok',
+          strictMode: false,
+          requestTimeoutMs: 500
+        },
+        hooks: { beforeFileOp: () => {}, onTurnEnd: () => {} },
+        conversation: { injectSystemMessage: () => {} },
+        logger: { info() {}, warn() {}, error() {} }
+      })
+      await mod.default.handleHookEvent({
+        hook_event_name: 'PreToolUse',
+        session_id: 'ses-oc1',
+        tool_name: 'neurostrata_task_claim',
+        tool_input: { id: 'task-oc1', namespace: 'oc-sub' }
+      })
+      const target = { prompt: 'do the work' }
+      await mod.default.handleHookEvent({
+        hook_event_name: 'PreToolUse',
+        session_id: 'ses-other',
+        tool_name: 'Task',
+        tool_input: target
+      })
+      assert.ok(!target.prompt.includes('task-oc1'), target.prompt)
+      assert.ok(target.prompt.includes('Active Task ID: `none`'), target.prompt)
+      assert.ok(target.prompt.includes('OPENCLAW_GOLDEN_RULES'), target.prompt)
+    } finally {
+      mod.resetState()
+      server.close()
+    }
+  })
 })
 
 async function runSubagentHook({
@@ -185,9 +303,15 @@ async function runSubagentHook({
       conversation: { injectSystemMessage: () => {} },
       logger: { info() {}, warn() {}, error() {} }
     })
+    await mod.default.handleHookEvent({
+      hook_event_name: 'PreToolUse',
+      tool_name: 'neurostrata_task_claim',
+      tool_input: { id: 'task-oc1', namespace: 'oc-sub', session_id: 'ses-oc1' }
+    })
     const target = { prompt: 'do the work' }
     const out = await mod.default.handleHookEvent({
       hook_event_name: 'PreToolUse',
+      session_id: 'ses-oc1',
       tool_name: toolName,
       tool_input: target
     })
@@ -199,26 +323,14 @@ async function runSubagentHook({
 }
 
 describe('subagent launch recognizes harness-prefixed tool names', () => {
-  // Evidence: the only prefixed spelling in-tree is `mcp__<server>__<tool>`
-  // (Claude Code, see canonicalToolName); `functions.<name>` is the OpenAI
-  // function namespace and `<harness>_<name>` the runner prefix. Nothing else
-  // normalizes, so a tool such as `my_task` stays a plain tool.
-  for (const toolName of [
-    'functions.Task',
-    'openclaw_Task',
-    'mcp__harness__Task'
-  ]) {
-    it(`${toolName} is denied when task_list errors`, async () => {
+  // `functions.<name>` is the OpenAI function namespace and `openclaw_<name>`
+  // OpenClaw's own prefix. An MCP tool (`mcp__<server>__<tool>`) is another
+  // server's, never a launch, and a tool such as `my_task` stays a plain tool.
+  for (const toolName of ['functions.Task', 'openclaw_Task']) {
+    it(`${toolName} is a launch: denied when task_list errors`, async () => {
       const { out, target } = await runSubagentHook({ toolName })
       assert.strictEqual(out.hookSpecificOutput.permissionDecision, 'deny')
-      assert.match(
-        out.hookSpecificOutput.permissionDecisionReason,
-        /Subagent launch blocked/
-      )
-      assert.strictEqual(
-        target.prompt.includes('### NeuroStrata Task & Graph Context'),
-        false
-      )
+      assert.strictEqual(target.prompt, 'do the work')
     })
   }
 
@@ -233,10 +345,12 @@ describe('subagent launch recognizes harness-prefixed tool names', () => {
     })
   }
 
-  it('a plain my_task tool is not a subagent launch', async () => {
-    const { out } = await runSubagentHook({ toolName: 'my_task' })
-    assert.notStrictEqual(out.hookSpecificOutput?.permissionDecision, 'deny')
-  })
+  for (const toolName of ['my_task', 'mcp__harness__Task']) {
+    it(`${toolName} is not a subagent launch`, async () => {
+      const { target } = await runSubagentHook({ toolName })
+      assert.strictEqual(target.prompt, 'do the work')
+    })
+  }
 })
 
 describe('audit W4: openclaw header namespace sanitization (#316)', () => {
@@ -854,6 +968,7 @@ test('790: OpenClaw file guards use the host session id over a caller-supplied o
       hook_event_name: 'PreToolUse',
       tool_name: 'write',
       session_id: 'ses-host',
+      agent_id: 'agent-9',
       tool_input: {
         path: '/tmp/oc-790.rs',
         content: 'x',
@@ -863,6 +978,8 @@ test('790: OpenClaw file guards use the host session id over a caller-supplied o
     assert.equal(out.hookSpecificOutput.permissionDecision, 'allow')
     assert.ok(seen.length > 0, 'guard_validate was called')
     assert.equal(seen[0].session_id, 'ses-host')
+    // The host's subagent: its own claim is the task the edit is for.
+    assert.equal(seen[0].agent_id, 'agent-9')
   } finally {
     server.close()
     mod.resetState()

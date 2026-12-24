@@ -583,7 +583,8 @@ test('buildSubagentContextHeader includes required fields', () => {
   // With null taskId
   const headerNull = buildSubagentContextHeader('other-ns', null)
   assert.ok(
-    headerNull.includes('Active Task ID: \`unclaimed (claim a task first)\`')
+    headerNull.includes('Active Task ID: \`none\`') &&
+      headerNull.includes('(No task: claim or create your own')
   )
 })
 
@@ -737,6 +738,39 @@ test('working-set GC sessionStart preToolUse and agentStop preserve native shape
         root
       ).reply,
       {}
+    )
+  } finally {
+    resetModuleState()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test("a subagent start without a daemon says its context is unavailable, in Copilot's shape", () => {
+  const root = canonicalTempDir('ns-github-subagent-start-')
+  try {
+    writeGithubWorkingSetParent(root)
+    const camel = runGithubReply(
+      { sessionId: 'ses-github-gc', agentName: 'reviewer' },
+      'subagentStart',
+      root
+    ).reply
+    assert.deepEqual(Object.keys(camel), ['additionalContext'])
+    // No daemon answers here: the start hook cannot stop the subagent, so
+    // its context says the task context is unavailable.
+    assert.ok(
+      camel.additionalContext.includes('task context unavailable for subagent'),
+      camel.additionalContext
+    )
+    const pascal = runGithubReply(
+      { session_id: 'ses-github-gc', agent_type: 'reviewer' },
+      'SubagentStart',
+      root
+    ).reply
+    assert.equal(pascal.hookSpecificOutput.hookEventName, 'SubagentStart')
+    assert.ok(
+      pascal.hookSpecificOutput.additionalContext.includes(
+        'task context unavailable for subagent'
+      )
     )
   } finally {
     resetModuleState()
@@ -967,6 +1001,27 @@ test('hook runner replies in the shape of the failing event (#400)', async () =>
     const reply = JSON.parse(pre.stdout)
     assert.equal(reply.hookSpecificOutput.hookEventName, 'PreToolUse')
     assert.equal(reply.hookSpecificOutput.permissionDecision, 'deny')
+    // A failed hook denies a subagent launch too: it would start without
+    // its Golden Rules.
+    for (const [tool_name, want] of [
+      ['task', 'deny'],
+      ['Task', 'deny'],
+      ['mcp__harness__Task', 'deny'],
+      ['mcp__jira__create_task', 'deny']
+    ]) {
+      const out = run({
+        hook_event_name: 'PreToolUse',
+        cwd: base,
+        tool_name,
+        tool_input: { prompt: 'do the work' }
+      })
+      assert.equal(out.status, 0, tool_name)
+      assert.equal(
+        JSON.parse(out.stdout).hookSpecificOutput.permissionDecision,
+        want,
+        tool_name
+      )
+    }
     // Copilot names its event only in NEUROSTRATA_HOOK_EVENT. An event
     // without a permission decision answers {}, whether the bundle lacks its
     // handler or the hook failed; preToolUse gets Copilot's top-level deny.
@@ -981,7 +1036,6 @@ test('hook runner replies in the shape of the failing event (#400)', async () =>
     for (const name of [
       'sessionStart',
       'postToolUse',
-      'subagentStart',
       'sessionEnd',
       'preCompact'
     ]) {
@@ -989,9 +1043,32 @@ test('hook runner replies in the shape of the failing event (#400)', async () =>
       assert.equal(quiet.status, 0, name)
       assert.deepEqual(JSON.parse(quiet.stdout), {}, name)
     }
+    // A subagent's start cannot be stopped: its top-level context says why
+    // the task context is missing.
+    const start = JSON.parse(copilot('subagentStart').stdout)
+    assert.deepEqual(Object.keys(start), ['additionalContext'])
+    assert.match(
+      start.additionalContext,
+      /^NeuroStrata: task context unavailable for subagent \(the hook runner failed: /
+    )
     const copilotPre = JSON.parse(copilot('preToolUse').stdout)
     assert.equal(copilotPre.permissionDecision, 'deny')
     assert.equal(copilotPre.hookSpecificOutput, undefined)
+    // Copilot's own launch tool is denied too, in Copilot's top-level shape.
+    const launch = spawnSync(process.execPath, [runner], {
+      input: JSON.stringify({
+        cwd: base,
+        toolName: 'task',
+        toolArgs: { prompt: 'do the work' }
+      }),
+      cwd: base,
+      env: { ...env, NEUROSTRATA_HOOK_EVENT: 'preToolUse' },
+      encoding: 'utf8',
+      timeout: 30000
+    })
+    const copilotLaunch = JSON.parse(launch.stdout)
+    assert.equal(copilotLaunch.permissionDecision, 'deny')
+    assert.equal(copilotLaunch.hookSpecificOutput, undefined)
   } finally {
     rmSync(base, { recursive: true, force: true })
   }

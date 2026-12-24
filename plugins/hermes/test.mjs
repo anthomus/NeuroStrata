@@ -93,7 +93,7 @@ function makeMockRpcResponse(id, resultObj, errorObj = null) {
 function createMockDaemonServer(port = 0, { taskListMode = 'error' } = {}) {
   // Cross-test call counter, surfaced so tests can assert a deduped touch
   // did not re-query the daemon.
-  const counters = { memoriesForFile: 0, taskList: 0 }
+  const counters = { memoriesForFile: 0, taskList: 0, guardArgs: [] }
   return new Promise((resolve) => {
     const server = http.createServer((req, res) => {
       if (req.method !== 'POST') {
@@ -223,6 +223,7 @@ function createMockDaemonServer(port = 0, { taskListMode = 'error' } = {}) {
               return
             }
             if (name === 'neurostrata_guard_validate') {
+              counters.guardArgs.push(payload?.params?.arguments ?? {})
               res.writeHead(200, { 'Content-Type': 'application/json' })
               res.end(
                 makeMockRpcResponse(id, {
@@ -246,9 +247,16 @@ function createMockDaemonServer(port = 0, { taskListMode = 'error' } = {}) {
                       {
                         type: 'text',
                         text: JSON.stringify({
+                          // The daemon sends the Golden Rules whenever
+                          // blocks are asked for.
+                          ...(params.arguments?.include_prompt_injection ===
+                          true
+                            ? { golden_rules_prompt: 'HERMES_GOLDEN_RULES' }
+                            : {}),
                           tasks: [
                             {
                               id: 'task-h1',
+                              session_id: 'ses-h1',
                               status: 'in_progress',
                               subagent_prompt_injection:
                                 '### Hermes daemon injection'
@@ -556,11 +564,12 @@ test('buildSubagentContextHeader includes required fields', () => {
   // With null taskId
   const headerNull = buildSubagentContextHeader('other-ns', null)
   assert.ok(
-    headerNull.includes('Active Task ID: \`unclaimed (claim a task first)\`')
+    headerNull.includes('Active Task ID: \`none\`') &&
+      headerNull.includes('(No task: claim or create your own')
   )
 })
 
-test('subagent launch fails closed when task_list errors (beforeToolCall)', async () => {
+test('subagent launch is blocked when task_list errors (beforeToolCall)', async () => {
   const { server, url } = await createMockDaemonServer()
   const mod = await import('./dist/index.js')
   try {
@@ -581,22 +590,65 @@ test('subagent launch fails closed when task_list errors (beforeToolCall)', asyn
       },
       logger: { info() {}, warn() {}, error() {} }
     })
+    await hooks.beforeToolCall({
+      tool: 'neurostrata_task_claim',
+      input: { id: 'task-h1', namespace: 'hermes', session_id: 'ses-h1' }
+    })
     const target = { prompt: 'do the work' }
     await assert.rejects(
-      () => hooks.beforeToolCall({ tool: 'subagent', input: target }),
-      /Subagent launch blocked/
+      hooks.beforeToolCall({
+        tool: 'subagent',
+        session_id: 'ses-h1',
+        input: target
+      }),
+      /Subagent launch blocked: /
     )
-    assert.equal(target.prompt.includes(SUBAGENT_CONTEXT_MARKER), false)
+    assert.equal(target.prompt, 'do the work')
   } finally {
     mod.resetState()
     server.close()
   }
 })
 
-test('subagent hook denies on task_list error and allows with the daemon block', async () => {
-  for (const [taskListMode, decision] of [
-    ['error', 'deny'],
-    ['ok', 'allow']
+test('a launch whose input and args are one object, run twice, gets one header', async () => {
+  const { server, url } = await createMockDaemonServer(0, {
+    taskListMode: 'ok'
+  })
+  const mod = await import('./dist/index.js')
+  try {
+    mod.resetState()
+    const hooks = {}
+    await mod.default.setup({
+      config: {
+        namespace: 'hermes-once',
+        endpoint: url,
+        bearerToken: 'tok',
+        requestTimeoutMs: 500,
+        strictMode: false
+      },
+      hooks: {
+        beforeToolCall: (fn) => {
+          hooks.beforeToolCall = fn
+        }
+      },
+      logger: { info() {}, warn() {}, error() {} }
+    })
+    const target = { prompt: 'do the work' }
+    const call = { tool: 'subagent', input: target, args: target }
+    await hooks.beforeToolCall(call)
+    await hooks.beforeToolCall(call)
+    const headers = target.prompt.split('### NeuroStrata Task & Graph Context')
+    assert.equal(headers.length, 2, target.prompt)
+  } finally {
+    mod.resetState()
+    server.close()
+  }
+})
+
+test('subagent hook denies the launch without the daemon block and allows it with', async () => {
+  for (const [taskListMode, says] of [
+    ['error', null],
+    ['ok', '### Hermes daemon injection']
   ]) {
     const { server, url } = await createMockDaemonServer(0, { taskListMode })
     const mod = await import('./dist/index.js')
@@ -612,27 +664,29 @@ test('subagent hook denies on task_list error and allows with the daemon block',
         },
         logger: { info() {}, warn() {}, error() {} }
       })
+      await mod.default.handleHookEvent({
+        hook_event_name: 'PreToolUse',
+        tool_name: 'neurostrata_task_claim',
+        tool_input: { id: 'task-h1', namespace: 'hermes', session_id: 'ses-h1' }
+      })
       const target = { prompt: 'do the work' }
       const out = await mod.default.handleHookEvent({
         hook_event_name: 'PreToolUse',
+        session_id: 'ses-h1',
         tool_name: 'Task',
         tool_input: target
       })
-      assert.equal(out.hookSpecificOutput.permissionDecision, decision)
-      if (decision === 'deny') {
-        assert.match(
-          out.hookSpecificOutput.permissionDecisionReason,
-          /Subagent launch blocked/
-        )
-        assert.equal(target.prompt.includes(SUBAGENT_CONTEXT_MARKER), false)
-      } else {
-        assert.ok(target.prompt.includes('### Hermes daemon injection'))
-        assert.ok(
-          out.hookSpecificOutput.updatedInput.prompt.includes(
-            '### Hermes daemon injection'
-          )
-        )
+      if (says === null) {
+        assert.equal(out.hookSpecificOutput.permissionDecision, 'deny')
+        assert.equal(target.prompt, 'do the work')
+        continue
       }
+      assert.equal(out.hookSpecificOutput.permissionDecision, 'allow')
+      assert.ok(target.prompt.includes(says), target.prompt)
+      assert.ok(
+        out.hookSpecificOutput.updatedInput.prompt.includes(says),
+        'the host gets the changed prompt back'
+      )
     } finally {
       mod.resetState()
       server.close()
@@ -640,11 +694,90 @@ test('subagent hook denies on task_list error and allows with the daemon block',
   }
 })
 
-test('subagent launch fails closed for every core subagent tool name', async () => {
+test("a launch without a session id does not get this process's claimed task", async () => {
+  const { server, url } = await createMockDaemonServer(0, {
+    taskListMode: 'ok'
+  })
+  const mod = await import('./dist/index.js')
+  try {
+    mod.resetState()
+    await mod.default.setup({
+      config: {
+        namespace: 'hermes-nosess',
+        endpoint: url,
+        bearerToken: 'tok',
+        requestTimeoutMs: 500,
+        strictMode: false
+      },
+      logger: { info() {}, warn() {}, error() {} }
+    })
+    await mod.default.handleHookEvent({
+      hook_event_name: 'PreToolUse',
+      session_id: 'ses-h1',
+      tool_name: 'neurostrata_task_claim',
+      tool_input: { id: 'task-h1', namespace: 'hermes-nosess' }
+    })
+    const target = { prompt: 'do the work' }
+    await mod.default.handleHookEvent({
+      hook_event_name: 'PreToolUse',
+      tool_name: 'Task',
+      tool_input: target
+    })
+    assert.ok(!target.prompt.includes('task-h1'), target.prompt)
+    assert.ok(target.prompt.includes('Active Task ID: `none`'), target.prompt)
+    assert.ok(target.prompt.includes('HERMES_GOLDEN_RULES'), target.prompt)
+  } finally {
+    mod.resetState()
+    server.close()
+  }
+})
+
+test("a launch from another session does not get this process's claimed task", async () => {
+  const { server, url } = await createMockDaemonServer(0, {
+    taskListMode: 'ok'
+  })
+  const mod = await import('./dist/index.js')
+  try {
+    mod.resetState()
+    await mod.default.setup({
+      config: {
+        namespace: 'hermes-other',
+        endpoint: url,
+        bearerToken: 'tok',
+        requestTimeoutMs: 500,
+        strictMode: false
+      },
+      logger: { info() {}, warn() {}, error() {} }
+    })
+    await mod.default.handleHookEvent({
+      hook_event_name: 'PreToolUse',
+      session_id: 'ses-h1',
+      tool_name: 'neurostrata_task_claim',
+      tool_input: { id: 'task-h1', namespace: 'hermes-other' }
+    })
+    const target = { prompt: 'do the work' }
+    await mod.default.handleHookEvent({
+      hook_event_name: 'PreToolUse',
+      session_id: 'ses-other',
+      tool_name: 'Task',
+      tool_input: target
+    })
+    assert.ok(!target.prompt.includes('task-h1'), target.prompt)
+    assert.ok(target.prompt.includes('Active Task ID: `none`'), target.prompt)
+    assert.ok(target.prompt.includes('HERMES_GOLDEN_RULES'), target.prompt)
+  } finally {
+    mod.resetState()
+    server.close()
+  }
+})
+
+test('every core subagent tool name is a launch', async () => {
   // The Hermes list must not drift from core's SUBAGENT_TOOLS: spawn_agent
   // and agent are subagent launches too.
   for (const name of ['spawn_agent', 'agent']) {
-    const { server, url } = await createMockDaemonServer()
+    const { server, url } = await createMockDaemonServer(0, {
+      taskListMode: 'ok'
+    })
     const mod = await import('./dist/index.js')
     try {
       mod.resetState()
@@ -664,19 +797,127 @@ test('subagent launch fails closed for every core subagent tool name', async () 
         },
         logger: { info() {}, warn() {}, error() {} }
       })
-      await assert.rejects(
-        () =>
-          hooks.beforeToolCall({
-            tool: name,
-            input: { prompt: 'do the work' }
-          }),
-        /Subagent launch blocked/,
-        `${name} must be treated as a subagent launch`
-      )
+      const target = { prompt: 'do the work' }
+      await hooks.beforeToolCall({ tool: name, input: target })
+      assert.ok(target.prompt.includes(SUBAGENT_CONTEXT_MARKER), name)
     } finally {
       mod.resetState()
       server.close()
     }
+  }
+})
+
+test('a namespaced launch is a launch on both routes; an MCP tool is not', async () => {
+  for (const [name, launch] of [
+    ['functions.delegate_task', true],
+    ['functions.Task', true],
+    ['mcp__harness__Task', false]
+  ]) {
+    const { server, url } = await createMockDaemonServer(0, {
+      taskListMode: 'ok'
+    })
+    const mod = await import('./dist/index.js')
+    try {
+      mod.resetState()
+      const hooks = {}
+      await mod.default.setup({
+        config: {
+          namespace: 'hermes-names',
+          endpoint: url,
+          bearerToken: 'tok',
+          requestTimeoutMs: 500,
+          strictMode: false
+        },
+        hooks: {
+          beforeToolCall: (fn) => {
+            hooks.beforeToolCall = fn
+          }
+        },
+        logger: { info() {}, warn() {}, error() {} }
+      })
+      const before = { prompt: 'do the work' }
+      await hooks.beforeToolCall({ tool: name, input: before })
+      assert.equal(
+        before.prompt.includes(SUBAGENT_CONTEXT_MARKER),
+        launch,
+        name
+      )
+      const viaHook = { prompt: 'do the work' }
+      const out = await mod.default.handleHookEvent({
+        hook_event_name: 'PreToolUse',
+        session_id: 'ses-h1',
+        tool_name: name,
+        tool_input: viaHook
+      })
+      assert.equal(
+        viaHook.prompt.includes(SUBAGENT_CONTEXT_MARKER),
+        launch,
+        name
+      )
+      if (launch) {
+        assert.equal(out.hookSpecificOutput.permissionDecision, 'allow')
+        assert.ok(
+          out.hookSpecificOutput.updatedInput.prompt.includes(
+            SUBAGENT_CONTEXT_MARKER
+          ),
+          name
+        )
+      }
+    } finally {
+      mod.resetState()
+      server.close()
+    }
+  }
+})
+
+test("the edit guard sends the host's subagent", async () => {
+  const { server, url, counters } = await createMockDaemonServer()
+  const mod = await import('./dist/index.js')
+  const hooks = {}
+  try {
+    mod.resetState()
+    await mod.default.setup({
+      hooks: {
+        beforeToolCall: (fn) => {
+          hooks.beforeToolCall = fn
+        }
+      },
+      config: {
+        namespace: 'hermes-guard-agent',
+        endpoint: url,
+        bearerToken: 'tok',
+        requestTimeoutMs: 2000,
+        strictMode: true
+      },
+      logger: { info() {}, warn() {}, error() {} }
+    })
+    await mod.default
+      .handleHookEvent({
+        hook_event_name: 'PreToolUse',
+        session_id: 'ses-h1',
+        agent_id: 'agent-9',
+        tool_name: 'write_file',
+        tool_input: { path: 'src/a.rs', content: 'x' }
+      })
+      .catch(() => {})
+    assert.ok(counters.guardArgs.length > 0, 'guard_validate was called')
+    assert.equal(counters.guardArgs.at(-1).session_id, 'ses-h1')
+    assert.equal(counters.guardArgs.at(-1).agent_id, 'agent-9')
+    // The execute.before route sends it too.
+    counters.guardArgs.length = 0
+    await hooks
+      .beforeToolCall?.({
+        tool: 'write_file',
+        session_id: 'ses-h1',
+        agent_id: 'agent-9',
+        input: { path: 'src/a.rs', content: 'x' }
+      })
+      .catch(() => {})
+    assert.ok(counters.guardArgs.length > 0, 'execute.before called the guard')
+    assert.equal(counters.guardArgs.at(-1).agent_id, 'agent-9')
+  } finally {
+    mod.resetState()
+    server.close()
   }
 })
 
@@ -703,8 +944,16 @@ test('spawn_agent allows with the daemon block', async () => {
       },
       logger: { info() {}, warn() {}, error() {} }
     })
+    await hooks.beforeToolCall({
+      tool: 'neurostrata_task_claim',
+      input: { id: 'task-h1', namespace: 'hermes', session_id: 'ses-h1' }
+    })
     const target = { prompt: 'do the work' }
-    await hooks.beforeToolCall({ tool: 'spawn_agent', input: target })
+    await hooks.beforeToolCall({
+      tool: 'spawn_agent',
+      session_id: 'ses-h1',
+      input: target
+    })
     assert.ok(target.prompt.includes('### Hermes daemon injection'))
   } finally {
     mod.resetState()
