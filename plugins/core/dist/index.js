@@ -8436,8 +8436,6 @@ export async function enrichAndInjectSubagentPrompt(target, namespace, taskId, s
     // changed; a refused launch throws, so a caller can tell it from a prompt
     // that was already current.
     const before = target.prompt;
-    if (typeof before !== 'string')
-        return false;
     const verdict = await guardSubagentPromptInjection([target], namespace, taskId, sessionId, agentId);
     if (!verdict.ok)
         throw new Error(verdict.reason ?? 'NeuroStrata refused the subagent launch');
@@ -8467,9 +8465,9 @@ async function taskListReplyUntil(args, deadline) {
             // A row that is no task is a broken reply, not a task nobody holds.
             if (rows.some((row) => !asString(asRecord(row).id)))
                 throw new Error('neurostrata_task_list: a row without a task id');
-            // Nor is a row whose status is not text: it could be the caller's.
-            if (rows.some((row) => typeof asRecord(row).status !== 'string'))
-                throw new Error('neurostrata_task_list: a row without a text status');
+            // Nor is a row whose status is no task status: it could be the caller's.
+            if (rows.some((row) => !TASK_STATUSES.has(asRecord(row).status)))
+                throw new Error('neurostrata_task_list: a row without a task status');
             let goldenRules = null;
             try {
                 goldenRules =
@@ -8735,6 +8733,7 @@ export async function guardSubagentPromptInjection(targets, namespace, taskId, s
     const verdicts = await Promise.all(own ? [...joined, own] : joined);
     return verdicts.find((verdict) => !verdict.ok) ?? { ok: true };
 }
+const TASK_STATUSES = new Set(['open', 'in_progress', 'blocked', 'done']);
 async function guardPromptTargets(pending, namespace, taskId, sessionId, agentId, options) {
     const deadline = options.deadline ?? Date.now() + subagentLookupTimeoutMs();
     const launch = await resolveSubagentPromptInjection(namespace, taskId, sessionId, agentId, deadline, options.unknownParent === true);

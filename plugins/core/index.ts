@@ -10477,7 +10477,6 @@ export async function enrichAndInjectSubagentPrompt(
   // changed; a refused launch throws, so a caller can tell it from a prompt
   // that was already current.
   const before = target.prompt
-  if (typeof before !== 'string') return false
   const verdict = await guardSubagentPromptInjection(
     [target],
     namespace,
@@ -10518,9 +10517,11 @@ async function taskListReplyUntil(
       // A row that is no task is a broken reply, not a task nobody holds.
       if (rows.some((row) => !asString(asRecord(row).id)))
         throw new Error('neurostrata_task_list: a row without a task id')
-      // Nor is a row whose status is not text: it could be the caller's.
-      if (rows.some((row) => typeof asRecord(row).status !== 'string'))
-        throw new Error('neurostrata_task_list: a row without a text status')
+      // Nor is a row whose status is no task status: it could be the caller's.
+      if (
+        rows.some((row) => !TASK_STATUSES.has(asRecord(row).status as string))
+      )
+        throw new Error('neurostrata_task_list: a row without a task status')
       let goldenRules: string | null = null
       try {
         goldenRules =
@@ -10861,6 +10862,8 @@ export async function guardSubagentPromptInjection(
 }
 
 type GuardVerdict = { ok: boolean; reason?: string }
+
+const TASK_STATUSES = new Set(['open', 'in_progress', 'blocked', 'done'])
 
 async function guardPromptTargets(
   pending: Record<string, unknown>[],

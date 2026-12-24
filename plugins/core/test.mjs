@@ -2235,33 +2235,35 @@ describe('a subagent launch without the Golden Rules is denied', () => {
     })
   }
 
-  it('PreToolUse subagent is denied when a row has no text status', async () => {
-    const { server, url } = await createMockDaemonServer({
-      returnTask: [
-        {
-          id: 'task-d1',
-          session_id: 'sess-d1',
-          status: 42,
-          subagent_prompt_injection: '### Injected daemon context'
-        }
-      ]
-    })
-    try {
-      await start(url)
-      const target = { prompt: 'do the work' }
-      const out = await handleHookEvent({
-        hook_event_name: 'PreToolUse',
-        session_id: 'sess-d1',
-        tool_name: 'Task',
-        tool_input: target
+  for (const status of [42, '', 'bogus']) {
+    it(`PreToolUse subagent is denied when a row's status is ${JSON.stringify(status)}`, async () => {
+      const { server, url } = await createMockDaemonServer({
+        returnTask: [
+          {
+            id: 'task-d1',
+            session_id: 'sess-d1',
+            status,
+            subagent_prompt_injection: '### Injected daemon context'
+          }
+        ]
       })
-      assert.equal(out.hookSpecificOutput.permissionDecision, 'deny')
-      assert.equal(target.prompt, 'do the work')
-    } finally {
-      server.close()
-      resetModuleState()
-    }
-  })
+      try {
+        await start(url)
+        const target = { prompt: 'do the work' }
+        const out = await handleHookEvent({
+          hook_event_name: 'PreToolUse',
+          session_id: 'sess-d1',
+          tool_name: 'Task',
+          tool_input: target
+        })
+        assert.equal(out.hookSpecificOutput.permissionDecision, 'deny')
+        assert.equal(target.prompt, 'do the work')
+      } finally {
+        server.close()
+        resetModuleState()
+      }
+    })
+  }
 
   it('PreToolUse subagent of a session with no task gets the Golden Rules alone', async () => {
     const { server, url } = await createMockDaemonServer({
@@ -4380,6 +4382,11 @@ describe('enrichAndInjectSubagentPrompt', () => {
         enrichAndInjectSubagentPrompt(target, 'ns', null, 'sess-d1')
       )
       assert.equal(target.prompt, 'do the work')
+      // A launch with no prompt is refused too, not passed over.
+      for (const bad of [{}, { prompt: null }, { prompt: 7 }])
+        await assert.rejects(
+          enrichAndInjectSubagentPrompt(bad, 'ns', null, 'sess-d1')
+        )
     } finally {
       server.close()
       resetModuleState()
