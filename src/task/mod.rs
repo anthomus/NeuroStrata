@@ -13385,6 +13385,9 @@ pub async fn handle_task_complete(
         Ok(done) => done,
         Err(e) => return Err(format!("ERROR: {}", e)),
     };
+    // A committed child that is completed is finished, not parked: the flag
+    // goes with the completion write, so recovery never reopens it.
+    clear_staged_flag(&mut completed.payload);
     // The holder's own completion is its last call on the lease.
     if let Some(caller) = arg_str(&args, "session_id") {
         claim::touch(
@@ -47446,6 +47449,11 @@ exit 0
         )
         .await;
         assert!(!reply.starts_with("ERROR"), "{reply}");
+        let (_, reopened) = store.get("MyProj", &child).await.unwrap().unwrap();
+        assert!(
+            reopened.metadata["task"].get("follow_up_staged").is_none(),
+            "the reopening update drops the flag"
+        );
         claim(&store, &child).await;
         let (_, held) = store.get("MyProj", &child).await.unwrap().unwrap();
         assert!(held.metadata["task"].get("follow_up_staged").is_none());
@@ -47481,6 +47489,25 @@ exit 0
         claim(&store, &child).await;
         let (_, after) = store.get("MyProj", &child).await.unwrap().unwrap();
         assert!(after.metadata["task"].get("follow_up_staged").is_none());
+
+        // A flagged child its holder completes before recovery stays done.
+        let (vector, mut row) = store.get("MyProj", &child).await.unwrap().unwrap();
+        row.metadata["task"]["follow_up_staged"] = json!(true);
+        store.upsert("MyProj", &child, vector, row).await.unwrap();
+        handle_task_complete(
+            json!({ "namespace": "MyProj", "id": child, "session_id": "ses_a", "memory": { "content": "what the child taught" } }),
+            emb(),
+            store.clone(),
+            None,
+            quiet_bus(),
+        )
+        .await
+        .expect("the holder completes the child");
+        let (_, done) = store.get("MyProj", &child).await.unwrap().unwrap();
+        assert!(done.metadata["task"].get("follow_up_staged").is_none());
+        let pass = activate_legacy_staged_follow_ups(&store).await;
+        assert!(!pass.activated.contains(&child), "{:?}", pass.activated);
+        assert_eq!(status_of(&store, "MyProj", &child).await, Status::Done);
     }
 
     /// A note or field change on a committed child still parked at done
