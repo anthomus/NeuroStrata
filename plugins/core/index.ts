@@ -2764,12 +2764,12 @@ function trackCompactionReport(
 }
 
 /** Waits for a session's compaction report and the start after it, at most
- *  the time both may take; a late answer shows on a later call. */
-async function awaitCompactionReport(
-  sessionId: string | undefined
-): Promise<void> {
-  const report = sessionId ? compactionReports.get(sessionId) : undefined
-  if (!sessionId || !report) return
+ *  the time both may take; a late answer shows on a later call. False when
+ *  the stream has not told yet how the compaction went: the handoffs held
+ *  may be old. */
+async function awaitCompactionReport(sessionId: string): Promise<boolean> {
+  const report = compactionReports.get(sessionId)
+  if (!report) return true
   let timer: ReturnType<typeof setTimeout> | undefined
   await Promise.race([
     report.catch(() => undefined),
@@ -2780,7 +2780,9 @@ async function awaitCompactionReport(
   clearTimeout(timer)
   if (compactionReports.get(sessionId) === report)
     compactionReports.delete(sessionId)
+  const told = !expectedCompactions.has(sessionId)
   settleExpectedCompaction(sessionId)
+  return told
 }
 
 /**
@@ -2793,7 +2795,7 @@ async function awaitCompactionReport(
 async function sendOpenCodeReport(
   client: NeuroStrataMCPClient,
   body: SessionEventBody,
-  startAfter = body.kind === 'compact' && !body.recall_only
+  startAfter: boolean
 ): Promise<void> {
   rememberStartHandoffs(body, await client.sendSessionEvent(body, body.folder))
   if (!startAfter) return
@@ -11189,9 +11191,12 @@ export async function sessionContextHandler(
   config: ResolvedConfig
 ): Promise<void> {
   const sessionId = asString(event?.sessionID ?? event?.session_id)
-  if (sessionId && compactionReports.has(sessionId))
-    await awaitCompactionReport(sessionId)
-  injectStartHandoffs(event, sessionId)
+  if (
+    !sessionId ||
+    !compactionReports.has(sessionId) ||
+    (await awaitCompactionReport(sessionId))
+  )
+    injectStartHandoffs(event, sessionId)
   if (
     sessionId &&
     sessionParentLookupNeeded(sessionId, effectiveProjectRoot(config))
@@ -13339,8 +13344,13 @@ export async function watchOpenCodeSessions(
         if (told) settleExpectedCompaction(told)
         continue
       }
+      // A session whose parent lookup failed may be a subagent.
+      const startAfter =
+        body.kind === 'compact' &&
+        !body.recall_only &&
+        !unresolvedSessionLookups.has(body.session_id)
       sending = sending
-        .then(() => sendOpenCodeReport(client, body))
+        .then(() => sendOpenCodeReport(client, body, startAfter))
         .catch((err) => {
           console.error('neurostrata: session event report failed:', err)
         })
@@ -13351,7 +13361,9 @@ export async function watchOpenCodeSessions(
   } catch {
     // The stream is a convenience: without it OpenCode claims age out.
   }
-  // No event will end these waits any more.
+  // No event will end these waits any more, and the compaction hook reports
+  // from here on, also while the last reports still go out.
+  openCodeSessionStream = false
   for (const session of [...expectedCompactions.keys()])
     settleExpectedCompaction(session)
   // A caller that awaits the watcher sees every report answered.

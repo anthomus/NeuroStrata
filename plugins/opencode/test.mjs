@@ -1735,9 +1735,12 @@ async function openStreamSession(daemon, root, session = {}) {
       await sessionHooks.get('context')(event)
       return JSON.stringify(event.system)
     },
-    close: () => {
+    // The plugin notes the stream's end a moment later; a test that did not
+    // wait would hand that to the next one.
+    close: async () => {
       closed = true
       wake()
+      await new Promise((r) => setTimeout(r, 50))
     }
   }
 }
@@ -1776,6 +1779,18 @@ test('opencode: a first call that beats the compaction event waits for it', asyn
     assert.match(await failed, /AFTER/)
     assert.ok(Date.now() - asked < 1000, `${Date.now() - asked} ms`)
 
+    // An event that never comes holds the call up for 3 s, and that call
+    // shows no handoff that may be old. A late event still brings the new one.
+    await compacting('ses_h')
+    asked = Date.now()
+    system = await context('ses_h')
+    const held = Date.now() - asked
+    assert.ok(held > 2500 && held < 4500, `${held} ms`)
+    assert.doesNotMatch(system, /AFTER/)
+    send('session.compaction.ended', { sessionID: 'ses_h', reason: 'auto' })
+    await settle(daemon.reports, 5)
+    assert.match(await context('ses_h'), /AFTER/)
+
     // A daemon that does not answer holds the call up for 3 s at most.
     state.hang = true
     await compacting('ses_h')
@@ -1786,7 +1801,60 @@ test('opencode: a first call that beats the compaction event waits for it', asyn
     assert.ok(waited < 4500, `${waited} ms`)
     assert.doesNotMatch(system, /BEFORE|AFTER/)
   } finally {
-    oc?.close()
+    daemon.close()
+    await oc?.close()
+    resetModuleState()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('opencode with a stream starts nothing for a session the host cannot place', async () => {
+  const daemon = await handoffDaemon()
+  const root = canonicalTempDir('ns-opencode-compact-unplaced-')
+  mkdirSync(join(root, '.git'))
+  mkdirSync(join(root, '.NeuroStrata'))
+  let oc
+  try {
+    oc = await openStreamSession(daemon, root, {
+      get: async ({ sessionID }) => {
+        if (sessionID === 'ses_lost') throw new Error('lookup failed')
+        return { id: sessionID }
+      }
+    })
+    for (const sessionID of ['ses_lost', 'ses_h']) {
+      await oc.compacting(sessionID)
+      oc.send('session.compaction.ended', { sessionID })
+    }
+    await settle(daemon.reports, 3)
+    assert.deepEqual(
+      daemon.reports.map((r) => [r.kind, r.session_id]),
+      [
+        ['compact', 'ses_lost'],
+        ['compact', 'ses_h'],
+        ['start', 'ses_h']
+      ]
+    )
+  } finally {
+    daemon.close()
+    await oc?.close()
+    resetModuleState()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('opencode: a compaction while the closed stream still sends is reported by the hook', async () => {
+  const daemon = await handoffDaemon({ delay: 300 })
+  const root = canonicalTempDir('ns-opencode-compact-closed-')
+  mkdirSync(join(root, '.git'))
+  mkdirSync(join(root, '.NeuroStrata'))
+  try {
+    const oc = await openStreamSession(daemon, root)
+    oc.send('session.created', { sessionID: 'ses_h' })
+    await settle(daemon.reports, 1)
+    await oc.close()
+    await oc.compacting('ses_h')
+    assert.match(await oc.context('ses_h'), /AFTER/)
+  } finally {
     daemon.close()
     resetModuleState()
     rmSync(root, { recursive: true, force: true })
@@ -1803,7 +1871,7 @@ test('opencode starts nothing for a subagent it knows only from the saved parent
     oc = await openStreamSession(daemon, root)
     oc.send('session.created', { sessionID: 'ses_child', parentID: 'ses_h' })
     await new Promise((r) => setTimeout(r, 50))
-    oc.close()
+    await oc.close()
     // The plugin loads again; the stream names the child only when it ends a
     // compaction.
     resetModuleState()
@@ -1820,8 +1888,8 @@ test('opencode starts nothing for a subagent it knows only from the saved parent
       ]
     )
   } finally {
-    oc?.close()
     daemon.close()
+    await oc?.close()
     resetModuleState()
     rmSync(root, { recursive: true, force: true })
   }
