@@ -3684,6 +3684,37 @@ describe("a subagent launch gets only the launching session's own task", () => {
     )
   })
 
+  it("an OpenCode child's own early claim with an agent_id that is no name is a damaged task", async () => {
+    const { prompt } = await launch(
+      listing([{ ...row('task-b', 'sub-1'), agent_id: 42 }]),
+      {
+        event: { sessionID: 'sub-1' },
+        viaOpenCode: true,
+        session: {
+          get: async ({ sessionID }) =>
+            sessionID === 'sub-1'
+              ? { id: sessionID, parentID: 'mine' }
+              : { id: sessionID }
+        }
+      }
+    )
+    assert.ok(!prompt.includes('### Block of task-b'), prompt)
+    assert.match(prompt, LOST)
+  })
+
+  it('a task whose agent_id turns into no name on the second request is a damaged task', async () => {
+    const base = listing([row('task-a', 'mine')])
+    const { prompt } = await launch((args) =>
+      args.query === 'task-a'
+        ? JSON.stringify({
+            tasks: [{ ...row('task-a', 'mine'), agent_id: ' ' }]
+          })
+        : base(args)
+    )
+    assert.ok(!prompt.includes('### Block of task-a'), prompt)
+    assert.match(prompt, LOST)
+  })
+
   it('a task whose holder record is unreadable is never given', async () => {
     // The only task: the lookup failed, so the brief names the task.
     const only = await launch(
