@@ -1864,6 +1864,10 @@ async function nextSession(a) {
   p.oldRule = p.rule
   p.rule = marker('newrule')
   await correctRule(p, p.rule, 'corrected by the smoke test')
+  // The daemon rewrites the session file's rules on its own timer; the next
+  // session starts only once the file holds the corrected word, so the check
+  // does not race that timer.
+  p.ruleInFile = await waitForRuleInFile(p, p.rule, 20000)
   const turns = [() => a.look(p, p.plain), { say: 'Looked.' }]
   return runSession(a, p, turns, false)
 }
@@ -1910,6 +1914,11 @@ const nextChecks = {
     )
   },
   'corrected-rule'(s, a, p) {
+    judge(
+      s,
+      p.ruleInFile === true,
+      'the session file did not hold the corrected rule within 20 s'
+    )
     judge(s, s.model.work.length > 0, 'the model was never asked')
     const old = s.model.requests.some((r) =>
       JSON.stringify(r.body).includes(p.oldRule)

@@ -987,7 +987,7 @@ const SPAWNS_WITHOUT_STORE: &[(&str, &str, &str)] = &[
         ),
         (
             "src/task/rules_sync.rs",
-            "match tokio::task::spawn_blocking(move || {",
+            "let folders = match tokio::task::spawn_blocking(move || {",
             "checking candidate session folders: files and git, no store",
         ),
         (

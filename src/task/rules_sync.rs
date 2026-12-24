@@ -228,14 +228,45 @@ fn stamp_of(folder: &Path) -> FileStamp {
 /// what finds worktrees, claims and registry changes the gate cannot see.
 const FULL_SWEEP_EVERY: Duration = Duration::from_secs(60);
 
-/// Leaves out a sweep that could only find what the last one found. That
-/// holds while, since the last sweep that had no failed or busy folder, no
-/// store write has ended and no known session file has changed on disk.
-/// Deciding it costs no store read: a counter and one stat per folder.
+/// What the last full sweep read, kept while no store write ends after it.
+struct Known {
+    /// The store's finished-writes count read before that sweep started.
+    finished: u64,
+    namespaces: Vec<KnownNamespace>,
+}
+
+impl Known {
+    /// Whether every recorded folder (of `only`'s namespaces) was already
+    /// known to that sweep: a newly recorded one needs discovery.
+    fn covers_recorded(&self, only: Option<&[&str]>) -> bool {
+        let mut namespaces = recorded_namespaces();
+        if let Some(only) = only {
+            namespaces.retain(|n| only.iter().any(|o| o.eq_ignore_ascii_case(n)));
+        }
+        namespaces.iter().all(|ns| {
+            self.namespaces
+                .iter()
+                .find(|k| k.namespace.eq_ignore_ascii_case(ns))
+                .is_some_and(|k| recorded_folders(ns).iter().all(|f| k.recorded.contains(f)))
+        })
+    }
+}
+
+/// Leaves out store reads that could only find what the last full sweep
+/// found. While no store write has ended since that sweep (it left nothing
+/// unread), its folders and rule rows still hold:
+/// - when no known session file changed either and the last check had no
+///   failed or busy folder, the tick does nothing;
+/// - when only files changed, or a folder was busy or failed, the files are
+///   checked again against the kept rows, with no store read.
+///
+/// Deciding costs no store read: a counter and one stat per folder. A full
+/// sweep runs at least every [`FULL_SWEEP_EVERY`].
 struct SweepGate {
-    /// The store's finished-writes count read before the last clean sweep
-    /// started, and each known session file as that sweep saw it.
-    quiet: Option<(u64, std::collections::BTreeMap<PathBuf, FileStamp>)>,
+    known: Option<Known>,
+    /// Each known session file as the last check saw it, when that check had
+    /// no failed or busy folder.
+    quiet: Option<std::collections::BTreeMap<PathBuf, FileStamp>>,
     last_sweep: Option<Instant>,
     full_sweep_every: Duration,
 }
@@ -243,6 +274,7 @@ struct SweepGate {
 impl Default for SweepGate {
     fn default() -> Self {
         Self {
+            known: None,
             quiet: None,
             last_sweep: None,
             full_sweep_every: FULL_SWEEP_EVERY,
@@ -251,7 +283,7 @@ impl Default for SweepGate {
 }
 
 impl SweepGate {
-    /// One timer tick: `None` when the sweep was left out.
+    /// One timer tick: `None` when nothing was checked.
     async fn tick(
         &mut self,
         store: &Arc<dyn VectorStore>,
@@ -259,42 +291,84 @@ impl SweepGate {
     ) -> Option<SyncReport> {
         // Read before the sweep's first read: a write that ends during the
         // sweep, or is still running when it reads, moves the count after
-        // this, so the next tick sweeps again.
+        // this, so the next tick reads the store again.
         let finished = store.writes_finished();
         let due = self
             .last_sweep
             .map_or(true, |at| at.elapsed() >= self.full_sweep_every);
-        if !due {
-            if let (Some(now), Some((then, files))) = (finished, &self.quiet) {
-                if now == *then && files_unchanged(files, only) {
-                    tracing::trace!(operation = "rules_sync", "nothing changed; sweep left out");
-                    return None;
-                }
+        // Recorded folders a check does not reach are stamped before it, so
+        // a change during the check costs at most one more check.
+        let recorded_stamps = || -> std::collections::BTreeMap<PathBuf, FileStamp> {
+            recorded_all(only)
+                .into_iter()
+                .map(|folder| {
+                    let stamp = stamp_of(&folder);
+                    (folder, stamp)
+                })
+                .collect()
+        };
+        if let Some(known) = self
+            .known
+            .as_ref()
+            .filter(|known| !due && finished == Some(known.finished) && known.covers_recorded(only))
+        {
+            if self
+                .quiet
+                .as_ref()
+                .is_some_and(|files| files_unchanged(files, only))
+            {
+                tracing::trace!(operation = "rules_sync", "nothing changed; sweep left out");
+                return None;
             }
-        }
-        // Recorded folders the sweep does not check are stamped before it, so
-        // a change during the sweep costs at most one more sweep.
-        let mut files: std::collections::BTreeMap<PathBuf, FileStamp> = recorded_all(only)
-            .into_iter()
-            .map(|folder| {
-                let stamp = stamp_of(&folder);
-                (folder, stamp)
-            })
-            .collect();
-        let (report, checked) = sweep_folders(store, only).await;
-        self.last_sweep = Some(Instant::now());
-        self.quiet = match finished {
-            Some(finished) if report.failed == 0 && report.busy == 0 => {
-                // Each checked file as it was under its locks, when it was
-                // compared or written: a stale write that lands after that
-                // differs from it.
+            let mut files = recorded_stamps();
+            let (report, checked) = recheck(&known.namespaces).await;
+            self.quiet = (report.failed == 0 && report.busy == 0).then(|| {
                 files.extend(checked);
-                Some((finished, files))
-            }
+                files
+            });
+            return Some(report);
+        }
+        let mut files = recorded_stamps();
+        let pass = sweep_folders(store, only).await;
+        self.last_sweep = Some(Instant::now());
+        let clean = pass.complete && pass.report.failed == 0 && pass.report.busy == 0;
+        // Each checked file as it was under its locks, when it was compared
+        // or written: a stale write that lands after that differs from it.
+        self.quiet = (finished.is_some() && clean).then(|| {
+            files.extend(pass.checked);
+            files
+        });
+        self.known = match finished {
+            Some(finished) if pass.complete => Some(Known {
+                finished,
+                namespaces: pass.known,
+            }),
             _ => None,
         };
-        Some(report)
+        Some(pass.report)
     }
+}
+
+/// Bring the known folders up to date against the rule rows the last full
+/// sweep read: no store read at all.
+async fn recheck(known: &[KnownNamespace]) -> (SyncReport, Vec<(PathBuf, FileStamp)>) {
+    let started = Instant::now();
+    let now = chrono::Utc::now().timestamp();
+    let mut report = SyncReport::default();
+    let mut checked = Vec::new();
+    for namespace in known {
+        let Some(rows) = &namespace.rows else {
+            continue;
+        };
+        let rules = Arc::new(rules_from(&namespace.namespace, rows, now));
+        let (namespace_report, stamps) =
+            sync_with_rules(&namespace.namespace, &namespace.folders, &rules).await;
+        report.add(&namespace_report);
+        checked.extend(stamps);
+    }
+    report.elapsed = started.elapsed();
+    log_summary("recheck", known.len(), checked.len(), &report);
+    (report, checked)
 }
 
 /// Every recorded folder (of `only`'s namespaces, when given).
@@ -325,15 +399,34 @@ fn files_unchanged(
 /// The sweep, limited to `only` when given. Tests share one process-wide
 /// folder record, so each limits the sweep to its own namespaces.
 async fn sweep(store: &Arc<dyn VectorStore>, only: Option<&[&str]>) -> SyncReport {
-    sweep_folders(store, only).await.0
+    sweep_folders(store, only).await.report
 }
 
-/// The sweep, and every folder it checked with its file's stamp.
-async fn sweep_folders(
-    store: &Arc<dyn VectorStore>,
-    only: Option<&[&str]>,
-) -> (SyncReport, Vec<(PathBuf, FileStamp)>) {
+/// One namespace as a full sweep found it.
+struct KnownNamespace {
+    namespace: String,
+    /// The recorded folders discovery saw.
+    recorded: Vec<PathBuf>,
+    folders: Vec<PathBuf>,
+    /// The rows its rules came from; `None` when it had no folder to check.
+    rows: Option<RuleRows>,
+}
+
+/// What a full sweep did and learned.
+struct SweepPass {
+    report: SyncReport,
+    /// Every folder it checked, with its file's stamp.
+    checked: Vec<(PathBuf, FileStamp)>,
+    known: Vec<KnownNamespace>,
+    /// False when a read it needed failed (namespaces, a registry row, tasks
+    /// or rules): what it learned is then not kept.
+    complete: bool,
+}
+
+/// One full sweep: discovery and rule reads from the store, then the files.
+async fn sweep_folders(store: &Arc<dyn VectorStore>, only: Option<&[&str]>) -> SweepPass {
     let started = Instant::now();
+    let mut complete = true;
     let mut namespaces: Vec<String> = match store.list_namespaces().await {
         Ok(found) => found,
         Err(err) => {
@@ -342,6 +435,7 @@ async fn sweep_folders(
                 error = %err,
                 "could not list namespaces; checking only recorded folders"
             );
+            complete = false;
             Vec::new()
         }
     };
@@ -353,26 +447,61 @@ async fn sweep_folders(
     if let Some(only) = only {
         namespaces.retain(|n| only.iter().any(|o| o.eq_ignore_ascii_case(n)));
     }
+    let now = chrono::Utc::now().timestamp();
     let mut report = SyncReport::default();
     let mut checked: Vec<(PathBuf, FileStamp)> = Vec::new();
+    let mut known = Vec::new();
     let mut global = None;
     for namespace in &namespaces {
-        let folders = namespace_folders(store, namespace).await;
-        if folders.is_empty() {
-            continue;
+        let found = namespace_folders(store, namespace).await;
+        complete &= found.complete;
+        let mut entry = KnownNamespace {
+            namespace: namespace.clone(),
+            recorded: found.recorded,
+            folders: found.folders,
+            rows: None,
+        };
+        if !entry.folders.is_empty() {
+            match read_rule_rows(store, namespace, &mut global).await {
+                Ok(rows) => {
+                    let rules = Arc::new(rules_from(namespace, &rows, now));
+                    let (namespace_report, stamps) =
+                        sync_with_rules(namespace, &entry.folders, &rules).await;
+                    report.add(&namespace_report);
+                    checked.extend(stamps);
+                    entry.rows = Some(rows);
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        operation = "rules_sync",
+                        namespace = %namespace,
+                        error = %err,
+                        "could not read Golden Rules; leaving this namespace's session files as they are"
+                    );
+                    report.failed += entry.folders.len();
+                    complete = false;
+                }
+            }
         }
-        let (namespace_report, stamps) =
-            sync_namespace(store, namespace, &folders, &mut global).await;
-        report.add(&namespace_report);
-        checked.extend(stamps);
+        known.push(entry);
     }
-    let folders_seen = checked.len();
     report.elapsed = started.elapsed();
+    log_summary("sweep", namespaces.len(), checked.len(), &report);
+    SweepPass {
+        report,
+        checked,
+        known,
+        complete,
+    }
+}
+
+fn log_summary(kind: &str, namespaces: usize, folders: usize, report: &SyncReport) {
     if report.written > 0 || report.failed > 0 {
         tracing::info!(
             operation = "rules_sync",
-            namespaces = namespaces.len(),
-            folders = folders_seen,
+            kind = %kind,
+            namespaces,
+            folders,
             written = report.written,
             unchanged = report.unchanged,
             skipped = report.skipped,
@@ -383,15 +512,23 @@ async fn sweep_folders(
     } else {
         tracing::debug!(
             operation = "rules_sync",
-            namespaces = namespaces.len(),
-            folders = folders_seen,
+            kind = %kind,
+            namespaces,
+            folders,
             unchanged = report.unchanged,
             skipped = report.skipped,
             elapsed_ms = report.elapsed.as_millis() as u64,
             "session-file Golden Rules already up to date"
         );
     }
-    (report, checked)
+}
+
+/// What discovery found for one namespace.
+struct Discovery {
+    recorded: Vec<PathBuf>,
+    folders: Vec<PathBuf>,
+    /// False when the registry or task read failed.
+    complete: bool,
 }
 
 /// The folders whose session file may receive `namespace`'s rules: the
@@ -400,7 +537,8 @@ async fn sweep_folders(
 /// the namespace. A registry read that fails or is ambiguous gives none, as
 /// for the handover sweep; any other source that fails is logged and the rest
 /// are still used.
-async fn namespace_folders(store: &Arc<dyn VectorStore>, namespace: &str) -> Vec<PathBuf> {
+async fn namespace_folders(store: &Arc<dyn VectorStore>, namespace: &str) -> Discovery {
+    let recorded = recorded_folders(namespace);
     let registry_root = match registry_project_root(store, namespace).await {
         Ok(root) => root,
         Err(err) => {
@@ -428,7 +566,11 @@ async fn namespace_folders(store: &Arc<dyn VectorStore>, namespace: &str) -> Vec
                     "registry root still ambiguous or unreadable; skipping this namespace"
                 );
             }
-            return Vec::new();
+            return Discovery {
+                recorded,
+                folders: Vec::new(),
+                complete: false,
+            };
         }
     };
     REGISTRY_TROUBLE
@@ -443,17 +585,27 @@ async fn namespace_folders(store: &Arc<dyn VectorStore>, namespace: &str) -> Vec
             candidates.push((worktree, false));
         }
     }
-    for folder in recorded_folders(namespace) {
-        candidates.push((folder, false));
+    for folder in &recorded {
+        candidates.push((folder.clone(), false));
     }
-    for worktree in in_progress_worktrees(store, namespace).await {
-        candidates.push((PathBuf::from(worktree), true));
+    let mut complete = true;
+    match in_progress_worktrees(store, namespace).await {
+        Some(worktrees) => {
+            for worktree in worktrees {
+                candidates.push((PathBuf::from(worktree), true));
+            }
+        }
+        None => complete = false,
     }
     if candidates.is_empty() {
-        return Vec::new();
+        return Discovery {
+            recorded,
+            folders: Vec::new(),
+            complete,
+        };
     }
     let namespace = namespace.to_string();
-    match tokio::task::spawn_blocking(move || {
+    let folders = match tokio::task::spawn_blocking(move || {
         authorized_folders(&namespace, registry_root.as_deref(), candidates)
     })
     .await
@@ -465,8 +617,14 @@ async fn namespace_folders(store: &Arc<dyn VectorStore>, namespace: &str) -> Vec
                 error = %err,
                 "the blocking folder check failed"
             );
+            complete = false;
             Vec::new()
         }
+    };
+    Discovery {
+        recorded,
+        folders,
+        complete,
     }
 }
 
@@ -624,8 +782,11 @@ static TASK_WORKTREES: LazyLock<Mutex<HashMap<String, (Instant, Vec<String>)>>> 
 /// [`DISCOVERY_TTL`]: listing every task of every namespace is the largest
 /// store cost of a sweep, and a claim's own session-file write already records
 /// its folder, so this source matters mainly after a daemon restart. A failed
-/// listing gives none and is not kept, so the next sweep tries again.
-async fn in_progress_worktrees(store: &Arc<dyn VectorStore>, namespace: &str) -> Vec<String> {
+/// listing gives `None` and is not kept, so the next sweep tries again.
+async fn in_progress_worktrees(
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+) -> Option<Vec<String>> {
     let now = Instant::now();
     let key = namespace.to_ascii_lowercase();
     if let Some((at, list)) = TASK_WORKTREES
@@ -634,7 +795,7 @@ async fn in_progress_worktrees(store: &Arc<dyn VectorStore>, namespace: &str) ->
         .get(&key)
     {
         if now.duration_since(*at) < DISCOVERY_TTL {
-            return list.clone();
+            return Some(list.clone());
         }
     }
     let rows = match store.list(namespace, None, Some("task")).await {
@@ -646,7 +807,7 @@ async fn in_progress_worktrees(store: &Arc<dyn VectorStore>, namespace: &str) ->
                 error = %err,
                 "could not list the namespace's tasks; using the other folder sources"
             );
-            return Vec::new();
+            return None;
         }
     };
     let now_ts = chrono::Utc::now().timestamp();
@@ -662,69 +823,80 @@ async fn in_progress_worktrees(store: &Arc<dyn VectorStore>, namespace: &str) ->
     let mut cached = TASK_WORKTREES.lock().unwrap_or_else(|p| p.into_inner());
     cached.retain(|_, (at, _)| now.duration_since(*at) < DISCOVERY_TTL);
     cached.insert(key, (now, list.clone()));
-    list
+    Some(list)
 }
 
 /// The `global` rows a sweep has read, shared by every namespace it checks.
-type GlobalRows = Option<Result<Vec<SearchResult>, String>>;
+type GlobalRows = Option<Result<Arc<Vec<SearchResult>>, String>>;
 
-/// `namespace`'s public Golden Rules, as [`super::try_collect_golden_rules_public`]
-/// reads them, except that the `global` listing every namespace shares is
+/// The rows one namespace's Golden Rules come from: the `global` listing and
+/// the namespace's pinned rows, as read.
+#[derive(Clone)]
+struct RuleRows {
+    global: Arc<Vec<SearchResult>>,
+    project: Arc<Vec<SearchResult>>,
+}
+
+/// `namespace`'s rule rows; the `global` listing every namespace shares is
 /// read at most once per sweep. A failed read is an error, never "no rules".
-async fn public_golden_rules(
+async fn read_rule_rows(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
     global: &mut GlobalRows,
-) -> anyhow::Result<Vec<SearchResult>> {
+) -> anyhow::Result<RuleRows> {
     if global.is_none() {
         *global = Some(
             store
                 .list("global", None, None)
                 .await
+                .map(Arc::new)
                 .map_err(|e| e.to_string()),
         );
     }
     let global_rows = match global {
-        Some(Ok(rows)) => rows.clone(),
+        Some(Ok(rows)) => Arc::clone(rows),
         Some(Err(err)) => anyhow::bail!("{err}"),
-        None => Vec::new(),
+        None => Arc::new(Vec::new()),
     };
-    let project_rows = if namespace == "global" {
+    let project = if namespace == "global" {
         Vec::new()
     } else {
         store.list_pinned(namespace).await?
     };
-    Ok(super::golden_rules_among_public(global_rows, project_rows))
+    Ok(RuleRows {
+        global: global_rows,
+        project: Arc::new(project),
+    })
 }
 
-/// Read `namespace`'s public Golden Rules once, before any lock (no store read
-/// may run under the session-file lock), then bring each folder's file up to
-/// date. A failed read leaves every file as it is: a file must never lose its
-/// rules because the store could not be read.
-async fn sync_namespace(
-    store: &Arc<dyn VectorStore>,
+/// The public Golden Rules a snapshot writes into `namespace`'s session file,
+/// from `rows`. The snapshot hands the rule collector its namespace rows only
+/// after dropping mesh-conflicting, retired and tombstoned ones (the `global`
+/// rows go in as listed, unless the namespace is `global` itself); the sweep
+/// must keep exactly those rows, or it and the snapshot would undo each
+/// other's writes.
+fn rules_from(namespace: &str, rows: &RuleRows, now: i64) -> Vec<SearchResult> {
+    let mut project = rows.project.as_ref().clone();
+    crate::server::snapshot_rule_rows(&mut project, now);
+    if namespace == "global" {
+        let mut global = rows.global.as_ref().clone();
+        crate::server::snapshot_rule_rows(&mut global, now);
+        return super::golden_rules_among_public(global, Vec::new());
+    }
+    super::golden_rules_among_public(rows.global.as_ref().clone(), project)
+}
+
+/// Bring each folder's file up to date with `rules`, which were read before
+/// any lock (no store read may run under the session-file lock).
+async fn sync_with_rules(
     namespace: &str,
     folders: &[PathBuf],
-    global: &mut GlobalRows,
+    rules: &Arc<Vec<SearchResult>>,
 ) -> (SyncReport, Vec<(PathBuf, FileStamp)>) {
     let mut report = SyncReport::default();
     let mut stamps = Vec::with_capacity(folders.len());
-    let rules = match public_golden_rules(store, namespace, global).await {
-        Ok(rules) => rules,
-        Err(err) => {
-            tracing::warn!(
-                operation = "rules_sync",
-                namespace = %namespace,
-                error = %err,
-                "could not read Golden Rules; leaving this namespace's session files as they are"
-            );
-            report.failed += folders.len();
-            return (report, stamps);
-        }
-    };
-    let rules = Arc::new(rules);
     for folder in folders {
-        let (outcome, stamp) = sync_folder(namespace, folder, &rules).await;
+        let (outcome, stamp) = sync_folder(namespace, folder, rules).await;
         stamps.push((folder.clone(), stamp));
         #[cfg(test)]
         after_folder_for_test(namespace, folder);
@@ -2137,10 +2309,140 @@ pub(crate) mod tests {
         let mut global = None;
         for ns in [&a, &b] {
             let shared = public_golden_rules(&store, ns, &mut global).await.unwrap();
+            // With no retired or conflicting row, the claim path and the
+            // snapshot path agree.
             let direct = try_collect_golden_rules_public(&store, ns).await.unwrap();
             assert_eq!(shared.len(), 2, "{ns}");
             assert_eq!(ids(shared), ids(direct), "{ns}");
         }
+    }
+
+    /// The rules the sweep would write for `namespace`, through its own read.
+    async fn public_golden_rules(
+        store: &Arc<dyn VectorStore>,
+        namespace: &str,
+        global: &mut GlobalRows,
+    ) -> anyhow::Result<Vec<SearchResult>> {
+        let rows = read_rule_rows(store, namespace, global).await?;
+        Ok(rules_from(namespace, &rows, chrono::Utc::now().timestamp()))
+    }
+
+    /// A pinned row that the snapshot leaves out of the session file (retired,
+    /// tombstoned, mesh-conflicting) is left out by the sweep too, and the
+    /// sweep leaves a file the real snapshot wrote exactly as it is.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn sweep_keeps_the_rows_the_snapshot_keeps() {
+        let _env = crate::daemon::project_root_env_test_lock();
+        let p = project(&[pinned_rule(&new_id(), "kept-live-rule")]).await;
+        for (text, meta) in [
+            (
+                "retired-pinned-row",
+                json!({ "pinned": true, "retired": true }),
+            ),
+            (
+                "tombstoned-pinned-row",
+                json!({ "pinned": true, "lifecycle_state": "tombstoned" }),
+            ),
+            (
+                "string-valid-to-pinned-row",
+                json!({ "pinned": true, "valid_to": "2001-01-01T00:00:00Z" }),
+            ),
+            (
+                "conflicting-pinned-row",
+                json!({ "pinned": true, "mesh": { "conflict": true } }),
+            ),
+        ] {
+            put(&p.store, &p.ns, &new_id(), "rule", text, meta).await;
+        }
+        let excluded = [
+            "retired-pinned-row",
+            "tombstoned-pinned-row",
+            "string-valid-to-pinned-row",
+            "conflicting-pinned-row",
+        ];
+        crate::server::get_snapshot_for_test(
+            json!({ "namespace": p.ns, "project_root": p.repo.path().to_string_lossy() }),
+            p.store.clone(),
+        )
+        .await
+        .expect("snapshot");
+        assert!(
+            has_rule(p.repo.path(), "kept-live-rule"),
+            "{}",
+            session(p.repo.path())
+        );
+        let snapshot_bytes = session_bytes(p.repo.path());
+        let stale = json!({ "namespace": p.ns, "golden_rules": ["[rule] old: stale"] }).to_string();
+        write_session(&p.worktree, &stale);
+
+        let report = sweep_only(&p.store, &[&p.ns]).await;
+        assert_eq!((report.written, report.unchanged), (1, 1), "{report:?}");
+        assert_eq!(
+            session_bytes(p.repo.path()),
+            snapshot_bytes,
+            "the snapshot's file is left as it is"
+        );
+        for folder in p.folders() {
+            assert!(has_rule(folder, "kept-live-rule"), "{}", session(folder));
+            for text in excluded {
+                assert!(!has_rule(folder, text), "{text}: {}", session(folder));
+            }
+        }
+    }
+
+    /// While no store write ends, a tick that finds only a changed file
+    /// checks it against the kept rule rows and reads nothing from the store.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn file_only_change_is_fixed_without_a_store_read() {
+        let _env = crate::daemon::project_root_env_test_lock();
+        let rule = new_id();
+        let p = project(&[pinned_rule(&rule, "cached-old")]).await;
+        let old_bytes = session_bytes(p.repo.path());
+        correct_rule(&p.store, &p.ns, &rule, "cached-new-and-longer").await;
+        let probe = Arc::new(ProbeStore::new(p.store.clone()));
+        let store: Arc<dyn VectorStore> = probe.clone();
+        let mut gate = SweepGate::default();
+        settle(&mut gate, &store, &p.ns).await;
+
+        std::fs::write(active_session_path(p.repo.path()), &old_bytes).unwrap();
+        probe.reset();
+        let report = gate.tick(&store, Some(&[&p.ns])).await.expect("a check");
+        assert_eq!(report.written, 1, "{report:?}");
+        assert_eq!(
+            probe.reads.load(Ordering::SeqCst),
+            0,
+            "{}",
+            probe.breakdown()
+        );
+        assert!(has_rule(p.repo.path(), "cached-new-and-longer"));
+        assert!(gate.tick(&store, Some(&[&p.ns])).await.is_none());
+    }
+
+    /// A failed task listing is a failed read: what the sweep learned is not
+    /// kept, so the next tick reads the store again instead of waiting for
+    /// the full sweep.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn failed_discovery_read_makes_next_tick_read_again() {
+        let _env = crate::daemon::project_root_env_test_lock();
+        let p = project(&[pinned_rule(&new_id(), "discovery-rule")]).await;
+        let probe = Arc::new(ProbeStore::new(p.store.clone()));
+        let store: Arc<dyn VectorStore> = probe.clone();
+        let mut gate = SweepGate::default();
+        probe.fail_tasks.store(true, Ordering::SeqCst);
+        TASK_WORKTREES
+            .lock()
+            .unwrap()
+            .remove(&p.ns.to_ascii_lowercase());
+        assert!(gate.tick(&store, Some(&[&p.ns])).await.is_some());
+        assert!(gate.known.is_none(), "an incomplete sweep is not kept");
+        probe.fail_tasks.store(false, Ordering::SeqCst);
+        probe.reset();
+        assert!(gate.tick(&store, Some(&[&p.ns])).await.is_some());
+        assert!(probe.reads.load(Ordering::SeqCst) > 0);
+        assert!(gate.known.is_some());
     }
 
     #[tokio::test]
@@ -2155,6 +2457,161 @@ pub(crate) mod tests {
                 recorded.contains(&canonical),
                 "{} in {recorded:?}",
                 canonical.display()
+            );
+        }
+    }
+
+    /// Claim and snapshot latency on a COPY of a real store, with no rules
+    /// check running, with the gated timer and a session that rewrites its
+    /// file every 2 s, and with full sweeps back to back. Set
+    /// NEUROSTRATA_RULES_SYNC_STORE_COPY (and NEUROSTRATA_RULES_SYNC_DIMS,
+    /// default 768); NEUROSTRATA_RULES_SYNC_NAMESPACE defaults to NeuroStrata.
+    /// Never point it at a live daemon's database: the claims write to it.
+    #[ignore = "needs a copied store: NEUROSTRATA_RULES_SYNC_STORE_COPY"]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn claim_and_snapshot_latency_on_a_store_copy() {
+        let db = std::env::var("NEUROSTRATA_RULES_SYNC_STORE_COPY")
+            .expect("set NEUROSTRATA_RULES_SYNC_STORE_COPY to a copied ladybug.db");
+        let dims = std::env::var("NEUROSTRATA_RULES_SYNC_DIMS")
+            .ok()
+            .and_then(|d| d.parse().ok())
+            .unwrap_or(768);
+        let ns = std::env::var("NEUROSTRATA_RULES_SYNC_NAMESPACE")
+            .unwrap_or_else(|_| "NeuroStrata".to_string());
+        let store: Arc<dyn VectorStore> =
+            Arc::new(crate::store::LadybugStore::new(&db, dims).expect("open store copy"));
+        // Two session folders of the namespace, as two running sessions have.
+        let folders: Vec<tempfile::TempDir> = (0..2)
+            .map(|_| {
+                let dir = marked_folder(&ns, None);
+                record_session_folder(&ns, dir.path());
+                dir
+            })
+            .collect();
+        let task = store
+            .list(&ns, None, Some("task"))
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|r| gate::task_status(r) == Status::Open)
+            .expect("an open task in the copy")
+            .id;
+        let claim = |store: Arc<dyn VectorStore>| {
+            let (ns, task) = (ns.clone(), task.clone());
+            let folder = folders[0].path().to_path_buf();
+            async move {
+                let started = Instant::now();
+                let reply = super::super::handle_task_claim(
+                    json!({
+                        "namespace": ns, "id": task, "assignee": "latency",
+                        "session_id": "ses_latency", "worktree": folder.to_string_lossy()
+                    }),
+                    store,
+                )
+                .await;
+                assert!(!reply.starts_with("ERROR"), "{reply}");
+                started.elapsed()
+            }
+        };
+        let snapshot = |store: Arc<dyn VectorStore>| {
+            let ns = ns.clone();
+            let folder = folders[1].path().to_path_buf();
+            async move {
+                let started = Instant::now();
+                crate::server::get_snapshot_for_test(
+                    json!({ "namespace": ns, "project_root": folder.to_string_lossy() }),
+                    store,
+                )
+                .await
+                .expect("snapshot");
+                started.elapsed()
+            }
+        };
+        let percentiles = |mut v: Vec<Duration>| {
+            v.sort();
+            let at = |q: f64| v[((v.len() as f64 - 1.0) * q).round() as usize].as_millis();
+            format!("p50={}ms p95={}ms max={}ms", at(0.5), at(0.95), at(1.0))
+        };
+        async fn measure<F, Fut>(n: usize, f: F) -> Vec<Duration>
+        where
+            F: Fn() -> Fut,
+            Fut: std::future::Future<Output = Duration>,
+        {
+            let mut out = Vec::with_capacity(n);
+            for _ in 0..n {
+                out.push(f().await);
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            out
+        }
+        // Warm the store's pages first.
+        claim(store.clone()).await;
+        snapshot(store.clone()).await;
+        let n = 20;
+        for mode in [
+            "no check",
+            "timer + 2 s file rewrites",
+            "full sweeps back to back",
+        ] {
+            let stop = Arc::new(AtomicBool::new(false));
+            let mut background = Vec::new();
+            match mode {
+                "timer + 2 s file rewrites" => {
+                    background.push({
+                        let (store, stop) = (store.clone(), stop.clone());
+                        tokio::spawn(async move {
+                            let mut gate = SweepGate::default();
+                            while !stop.load(Ordering::SeqCst) {
+                                gate.tick(&store, None).await;
+                                tokio::time::sleep(RULES_SYNC_INTERVAL).await;
+                            }
+                        })
+                    });
+                    background.push({
+                        let (stop, file) = (stop.clone(), active_session_path(folders[1].path()));
+                        tokio::spawn(async move {
+                            let mut i = 0u64;
+                            while !stop.load(Ordering::SeqCst) {
+                                if let Ok(text) = std::fs::read_to_string(&file) {
+                                    if let Ok(Value::Object(mut m)) = serde_json::from_str(&text) {
+                                        i += 1;
+                                        m.insert("working_set".into(), json!({ "turn": i }));
+                                        let _ = harness_plugins::write_atomically(
+                                            &file,
+                                            &Value::Object(m).to_string(),
+                                        );
+                                    }
+                                }
+                                tokio::time::sleep(Duration::from_secs(2)).await;
+                            }
+                        })
+                    });
+                }
+                "full sweeps back to back" => background.push({
+                    let (store, stop) = (store.clone(), stop.clone());
+                    tokio::spawn(async move {
+                        while !stop.load(Ordering::SeqCst) {
+                            sync_golden_rules_once(&store).await;
+                        }
+                    })
+                }),
+                _ => {}
+            }
+            let sweep = Instant::now();
+            let one = sync_golden_rules_once(&store).await;
+            let one_ms = sweep.elapsed().as_millis();
+            let claims = measure(n, || claim(store.clone())).await;
+            let snapshots = measure(n, || snapshot(store.clone())).await;
+            stop.store(true, Ordering::SeqCst);
+            for task in background {
+                task.abort();
+            }
+            println!(
+                "latency [{mode}]: claim {} | snapshot {} | one sweep {one_ms}ms (folders written={} unchanged={})",
+                percentiles(claims),
+                percentiles(snapshots),
+                one.written,
+                one.unchanged
             );
         }
     }
@@ -2240,6 +2697,7 @@ pub(crate) mod tests {
         inner: Arc<dyn VectorStore>,
         fail_global: AtomicBool,
         fail_pinned: AtomicBool,
+        fail_tasks: AtomicBool,
         reads: AtomicUsize,
         rows: AtomicUsize,
         /// Per read kind: calls, rows and time spent.
@@ -2256,6 +2714,7 @@ pub(crate) mod tests {
                 inner,
                 fail_global: AtomicBool::new(false),
                 fail_pinned: AtomicBool::new(false),
+                fail_tasks: AtomicBool::new(false),
                 reads: AtomicUsize::new(0),
                 rows: AtomicUsize::new(0),
                 spent: Mutex::new(std::collections::BTreeMap::new()),
@@ -2362,6 +2821,9 @@ pub(crate) mod tests {
         ) -> anyhow::Result<Vec<SearchResult>> {
             if namespace == "global" && self.fail_global.load(Ordering::SeqCst) {
                 anyhow::bail!("injected rules read failure");
+            }
+            if memory_type == Some("task") && self.fail_tasks.load(Ordering::SeqCst) {
+                anyhow::bail!("injected task listing failure");
             }
             let started = Instant::now();
             let out = self.inner.list(namespace, user_id, memory_type).await;
