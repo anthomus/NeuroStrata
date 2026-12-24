@@ -19673,15 +19673,25 @@ describe('session start, end and compaction reports', () => {
     assert.doesNotMatch(shown, /OLD/)
   })
 
+  const compactAndQueueStart = async (state, search) => {
+    await compactB()
+    // A start that was queued too, so its handoffs wait for the next call.
+    state.status = 503
+    await startB()
+    state.status = 200
+    await search('ses-d')
+  }
+
   it('a queued compaction answered after a later one keeps the new handoffs', async () => {
-    const shown = await lateReplay(compactB, async (state, search) => {
+    assert.match(await lateReplay(compactB, compactAndQueueStart), /NEW/)
+  })
+
+  it('a queued compaction another call delivered meanwhile is not sent again', async () => {
+    const shown = await lateReplay(async () => {
+      // The slow answer is for this one, ahead of the compaction.
+      await reportSessionStart({ session_id: 'ses-a', source: 'startup' }, {})
       await compactB()
-      // A start that was queued too, so its handoffs wait for the next call.
-      state.status = 503
-      await startB()
-      state.status = 200
-      await search('ses-d')
-    })
+    }, compactAndQueueStart)
     assert.match(shown, /NEW/)
   })
 

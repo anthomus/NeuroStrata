@@ -2866,6 +2866,10 @@ export class NeuroStrataMCPClient {
                 continue;
             if (!sessionEventOwned(e, binding, !this.token))
                 continue;
+            // Another flush may have delivered it while an earlier one was out.
+            if (e !== pending[0] &&
+                !readPendingSessionEvents(projectRoot, now, Number.POSITIVE_INFINITY, owned).some((left) => left.id === e.id))
+                continue;
             const dropped = startHandoffsDropped.get(e.body.session_id);
             const result = await this.postSessionEvent(pendingBody(e));
             if (!result.ok && sessionEventRetriable(result.status)) {
