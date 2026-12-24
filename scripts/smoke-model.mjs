@@ -3,6 +3,7 @@
 import fs from 'node:fs'
 import http from 'node:http'
 import path from 'node:path'
+import { redactForDisk } from './smoke-capture.mjs'
 
 export const MAX_REQUESTS = 200
 export const MAX_REQUEST_BYTES = 4 * 1024 * 1024
@@ -24,7 +25,10 @@ export class Model {
       memoryCalls: new Set(),
       callOf: {},
       compacting: false,
-      overLimit: false
+      overLimit: false,
+      session: 'main',
+      scenario: undefined,
+      openCalls: new Set()
     })
     m.server = http.createServer((req, res) =>
       m.answer(req, res).catch((e) => {
@@ -94,15 +98,51 @@ export class Model {
       res.writeHead(code, { 'content-type': 'application/json' })
       res.end(JSON.stringify(value))
     }
-    if (route.endsWith('/count_tokens')) return json(200, { input_tokens: 100 })
+    // The capture sees every request before the limits below, which it
+    // neither reads nor changes.
+    const seen = (kind, more = {}) =>
+      this.capture?.request({
+        model: this.name,
+        scenario: this.scenario,
+        session: this.session,
+        route,
+        headers: req.headers,
+        kind,
+        ...more
+      })
+    if (route.endsWith('/count_tokens')) {
+      seen('count_tokens')
+      return json(200, { input_tokens: 100 })
+    }
     const format = [
       ['/messages', anthropicReply],
       ['/responses', responsesReply],
       ['/chat/completions', chatReply]
     ].find(([end]) => route.endsWith(end))?.[1]
-    if (req.method !== 'POST' || !format)
+    if (req.method !== 'POST' || !format) {
+      seen('unserved')
       return json(404, { error: { message: 'not served here' } })
+    }
     this.bytes += size
+    const served = !(
+      size > MAX_REQUEST_BYTES ||
+      this.bytes > MAX_CAPTURE_BYTES ||
+      this.requests.length >= MAX_REQUESTS
+    )
+    let peek
+    try {
+      peek = JSON.parse(Buffer.concat(chunks).toString())
+    } catch {}
+    const capId = seen(
+      !served
+        ? 'refused'
+        : this.compacting
+          ? 'summary'
+          : (peek?.tools ?? []).length > 0
+            ? 'work'
+            : 'other',
+      served ? { body: peek, line: this.requests.length } : { body: peek }
+    )
     if (
       size > MAX_REQUEST_BYTES ||
       this.bytes > MAX_CAPTURE_BYTES ||
@@ -121,8 +161,9 @@ export class Model {
     const at = kind === 'work' ? this.work.length - 1 : -1
     fs.appendFileSync(
       path.join(this.logDir, `${this.name}-requests.jsonl`),
-      JSON.stringify({ kind, body }) + '\n'
+      JSON.stringify({ kind, body: redactForDisk(body) }) + '\n'
     )
+    this.linkResults(body, capId)
     let turn = { say: 'ok' }
     if (kind === 'summary') {
       turn = { say: '<summary>Some files were read.</summary>' }
@@ -136,6 +177,15 @@ export class Model {
     if (turn.memoryCall || /neurostrata_/.test(turn.tool ?? ''))
       this.memoryCalls.add(`call_${id}`)
     if (kind === 'work' && turn.tool) this.callOf[at] = `call_${id}`
+    if (turn.tool || turn.patch) {
+      this.openCalls.add(`call_${id}`)
+      this.capture?.call({
+        model: this.name,
+        callId: `call_${id}`,
+        fromRequest: capId,
+        neurostrata: this.memoryCalls.has(`call_${id}`)
+      })
+    }
     const reply = format(id, body, turn)
     if (!body.stream) return json(200, reply.whole)
     res.writeHead(200, { 'content-type': 'text/event-stream' })
@@ -144,6 +194,21 @@ export class Model {
         `${event ? `event: ${event}\n` : ''}data: ${typeof data === 'string' ? data : JSON.stringify(data)}\n\n`
       )
     res.end()
+  }
+  /** Writes a result line for each call of this model whose answer first
+   *  appears in this request: an object carrying the call id and no name. */
+  linkResults(body, inRequest) {
+    if (!this.capture || inRequest === undefined) return
+    const look = (v) => {
+      if (!v || typeof v !== 'object') return
+      const id = v.tool_use_id ?? v.call_id ?? v.tool_call_id
+      if (id && !v.name && this.openCalls.has(id)) {
+        this.openCalls.delete(id)
+        this.capture.result({ model: this.name, callId: id, inRequest })
+      }
+      Object.values(v).forEach(look)
+    }
+    look(body.messages ?? body.input)
   }
   /** How often `word` stands in work request `index`, outside the model's own
    *  calls and the replies of the NeuroStrata tools it called: that leaves
