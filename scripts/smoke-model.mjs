@@ -82,6 +82,18 @@ export class Model {
       look(r.body.messages ?? r.body.input)
     return found
   }
+  /** A driver event for the capture: what produced no request, or why one
+   *  came. `how` is requested, observed or inferred. */
+  note(name, how, data) {
+    this.capture?.event({
+      model: this.name,
+      scenario: this.scenario,
+      session: this.session,
+      name,
+      how,
+      data
+    })
+  }
   stop() {
     this.server.closeAllConnections()
     this.server.close()
@@ -164,6 +176,14 @@ export class Model {
       JSON.stringify({ kind, body: redactForDisk(body) }) + '\n'
     )
     this.linkResults(body, capId)
+    if (kind === 'summary') this.note('compaction', 'observed')
+    if (kind === 'work' && this.infersCompaction) {
+      const list = body.messages ?? body.input ?? []
+      const last = this.lengths?.[this.session]
+      if (last !== undefined && list.length < last)
+        this.note('compaction', 'inferred')
+      ;(this.lengths ??= {})[this.session] = list.length
+    }
     let turn = { say: 'ok' }
     if (kind === 'summary') {
       turn = { say: '<summary>Some files were read.</summary>' }
@@ -172,6 +192,7 @@ export class Model {
       turn = this.turns.shift() ?? { say: 'Done.' }
       if (typeof turn === 'function') turn = await turn(at)
     }
+    if (turn.spawns) this.note('subagent-spawn', 'observed')
     if (turn.fillsContext) this.compacting = this.compactsItself = true
     const id = `smoke${++this.calls}`
     if (turn.memoryCall || /neurostrata_/.test(turn.tool ?? ''))

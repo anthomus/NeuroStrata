@@ -13,6 +13,8 @@ import path from 'node:path'
 import { createInterface } from 'node:readline'
 import { parseArgs, isDeepStrictEqual } from 'node:util'
 import { Model } from './smoke-model.mjs'
+import { CaptureLog } from './smoke-capture.mjs'
+import { RunManifest, markerKind, scenarioKey } from './smoke-manifest.mjs'
 
 const USAGE = `usage: node scripts/smoke-test.mjs --binary PATH --old-binary PATH
            [--model-cache DIR] [--skip NAME[,NAME]] [--keep] [--logs DIR]
@@ -51,7 +53,12 @@ const MINUTE = 60_000
 const MAX_LOG = 20 * 1024 * 1024
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
-const marker = (prefix) => prefix + randomBytes(6).toString('hex')
+const marker = (prefix) => {
+  const value = prefix + randomBytes(6).toString('hex')
+  const kind = markerKind(value)
+  if (kind) manifest.marker(kind, value)
+  return value
+}
 const need = (ok, why) => {
   if (!ok) throw new Error(why)
 }
@@ -186,6 +193,11 @@ const dir = (...parts) => {
   return p
 }
 const logs = dir('logs')
+// For scripts/harness-pages.mjs: what ran, and every request, call and event.
+const capture = new CaptureLog(logs)
+const manifest = new RunManifest(logs)
+const finish = (state) =>
+  manifest.end(state, { captureIncomplete: capture.incomplete })
 const models = options.cache ?? dir('models')
 
 function program(name, { source }) {
@@ -760,6 +772,7 @@ const claude = {
     args
   }),
   spawn: (p) => ({
+    spawns: true,
     tool: 'Agent',
     args: {
       description: 'Look',
@@ -835,21 +848,25 @@ const claude = {
     const say = async (content) => {
       const before = answered
       const message = { role: 'user', content }
+      model.note(content === '/compact' ? 'compaction' : 'prompt', 'requested')
       c.stdin.write(JSON.stringify({ type: 'user', message }) + '\n')
       const ok = await poll(() => answered > before || ended, MINUTE)
       need(ok && !ended, `no answer to "${content}": ${lastLines(c.tail, 1)}`)
     }
+    if ((session.then ?? []).includes('/clear')) model.session = 'before-clear'
     await say('Please start.')
     for (const said of session.then ?? []) {
       if (said === '/clear') {
         // A /clear asks the model nothing, and its answer is no result.
         const message = { role: 'user', content: said }
+        model.note('/clear', 'requested')
         c.stdin.write(JSON.stringify({ type: 'user', message }) + '\n')
         const ids = session.ids.length
         need(
           await poll(() => session.ids.length > ids || ended, MINUTE),
           `no new session after /clear: ${lastLines(c.tail, 1)}`
         )
+        model.session = 'after-clear'
       } else await say(said)
     }
     if (whole) {
@@ -901,6 +918,7 @@ const codex = {
   // subagent runs beside its parent, which `codex exec` refuses to wait for
   // with wait_agent, so the parent sleeps meanwhile.
   spawn: (p) => ({
+    spawns: true,
     tool: 'spawn_agent',
     server: 'collaboration',
     args: {
@@ -942,6 +960,7 @@ trust_level = "trusted"
     )
   },
   async drive(p, model, session) {
+    model.note('prompt', 'requested')
     const c = child(
       path.join(bins('codex'), 'codex'),
       ['exec', '--json', '--dangerously-bypass-hook-trust', 'Please start.'],
@@ -973,6 +992,7 @@ const opencode = {
   },
   memory: (tool, args) => ({ tool: `neurostrata_neurostrata_${tool}`, args }),
   spawn: (p) => ({
+    spawns: true,
     tool: 'subagent',
     args: {
       agent: 'general',
@@ -1069,6 +1089,7 @@ const opencode = {
         return id
       }
       const prompt = async (id, text) => {
+        model.note('prompt', 'requested')
         await api('POST', `/session/${id}/prompt`, { text })
         await api('POST', `/experimental/session/${id}/wait`)
       }
@@ -1079,9 +1100,11 @@ const opencode = {
       if (!session.plan) await prompt(session.id, 'Please start.')
       if (whole && !session.plan) {
         model.compacting = true
+        model.note('compaction', 'requested')
         await api('POST', `${at}/compact`, {})
         await wait()
         model.compacting = false
+        model.note('prompt', 'requested')
         await api('POST', `${at}/prompt`, { text: 'Please go on.' })
         await wait()
         // A plain exit reports no end; deleting the session does.
@@ -1162,17 +1185,39 @@ async function runSession(
 ) {
   // `late`: a session of the checks after `upgrade`, which run on purpose.
   need(!movedOn || more.late, 'the run moved on')
-  const model = await Model.start(`${a.name}${label}`, turns, { logDir: logs })
+  const key = scenarioKey((a.sameInstallAs ?? a).name, !!a.sameInstallAs, label)
+  const model = await Model.start(`${a.name}${label}`, turns, {
+    logDir: logs,
+    capture
+  })
+  model.scenario = key
+  // OpenCode compacts inside one session: a shorter history shows it.
+  model.infersCompaction = (a.sameInstallAs ?? a).name === 'opencode'
   more.onModel?.(model)
   const session = { model, at: {}, id: undefined, ids: [], trouble: null }
   Object.assign(session, more)
-  session.sawEnd = async () => (await readTask(client, HOME, p)).ended
+  let endSeen = false
+  session.sawEnd = async () => {
+    const ended = (await readTask(client, HOME, p)).ended
+    if (ended && !endSeen) {
+      endSeen = true
+      model.note('end', 'observed')
+    }
+    return ended
+  }
+  let ranOk = true
   try {
     a.setup(p, model.url)
     await within(a.drive(p, model, session, whole), 5 * MINUTE, 'it hung')
   } catch (e) {
     session.trouble = `${a.title}: ${e.message}`
+    ranOk = false
   }
+  // A session that reached the model ran, whatever its checks find later.
+  manifest.ran(
+    key,
+    ranOk || model.requests.length > 0 ? 'ran' : 'failed to run'
+  )
   if (model.failure)
     session.trouble = `${model.failure.message}${session.trouble ? ` (${session.trouble})` : ''}`
   // A program that hung past its limit is still running: stop its whole
@@ -1586,6 +1631,7 @@ async function liveSession(a) {
   await daemon.shutdown()
   const s = { at: {} }
   const list = () => a.memory('task_list', { namespace: p.ns })
+  let live
   const turns = [
     (index) => {
       s.at.first = index
@@ -1604,6 +1650,7 @@ async function liveSession(a) {
       s.at.restart = index
       await client.close()
       await daemon.shutdown()
+      live?.note('daemon-restart', 'observed')
       // A clean restart: a new daemon is up before the agent calls again. The
       // MCP program starts a daemon only when it starts itself, so the
       // agent's own one must reach the new daemon.
@@ -1615,7 +1662,12 @@ async function liveSession(a) {
     { say: 'Done.' }
   ]
   try {
-    return Object.assign(await runSession(a, p, turns, false, '-live'), s)
+    return Object.assign(
+      await runSession(a, p, turns, false, '-live', {
+        onModel: (m) => (live = m)
+      }),
+      s
+    )
   } finally {
     // Whoever started the daemon now, the next check talks to it.
     client = await Mcp.open(HOME, NEW, MINUTE)
@@ -1779,18 +1831,25 @@ async function twoSessions(a) {
       return { say: 'Done.' }
     }
   ]
+  let model
   const plan = async ({ api, newSession, prompt }) => {
     const first = await newSession()
     s.firstId = first
+    model.session = 'A'
     await prompt(first, 'Please start.')
     const second = await newSession()
+    model.session = 'B'
     await prompt(second, 'Hello.')
+    model.session = 'A'
     await prompt(first, 'Please go on.')
     await api('DELETE', `/session/${second}`)
     await api('DELETE', `/session/${first}`)
   }
   return Object.assign(
-    await runSession(a, p, turns, false, '-two', { plan }),
+    await runSession(a, p, turns, false, '-two', {
+      plan,
+      onModel: (m) => (model = m)
+    }),
     s
   )
 }
@@ -2518,6 +2577,7 @@ process.on('uncaughtException', async (e) => {
   failing = true
   try {
     console.log(`the script failed: ${e.stack}`)
+    finish('interrupted')
     await stopAll().catch(() => {})
     console.log(`logs are in ${saveLogs()}`)
   } finally {
@@ -2530,11 +2590,13 @@ for (const signal of ['SIGINT', 'SIGTERM'])
   process.on(signal, async () => {
     if (stopping) return
     stopping = true
+    finish('interrupted')
     await stopAll()
     console.log(`stopped by ${signal}; logs are in ${saveLogs()}`)
     process.exit(1)
   })
 process.on('exit', () => {
+  if (manifest.data?.state === 'running') finish('interrupted')
   for (const p of children) killGroup(p, 'SIGKILL')
   for (const pid of ownProcesses())
     try {
@@ -2603,6 +2665,59 @@ console.log(`testing  ${newVersion.text}  sha256 ${options.binary.digest}`)
 console.log(`older    ${oldVersion.text}  sha256 ${options.old.digest}`)
 if (agents.length)
   console.log(`agents   ${agents.map((a) => a.pkg).join('  ')}`)
+
+// The scenarios the main flow below runs, for the manifest: each is one
+// runSession label per harness and mode.
+const HANDOFF_SCENARIOS = ['clear', 'worktree', 'child', 'gate', 'two', 'auto']
+const planned = [
+  ['first', [claude, codex, opencode, opencodeCode]],
+  ['next', [claude, codex, opencode, opencodeCode]],
+  ['live', [claude, codex, opencode, opencodeCode]],
+  ['clear', [claude]],
+  ['worktree', [claude, opencode]],
+  ['child', [claude, codex, opencode]],
+  ['gate', [codex, opencode]],
+  ['two', [opencode]],
+  ['auto', [opencode]],
+  ['upgraded', [claude]]
+].flatMap(([scenario, list]) =>
+  list
+    .filter(
+      (a) =>
+        agents.includes(a) &&
+        !(
+          options.skip.has('handoff') &&
+          (HANDOFF_SCENARIOS.includes(scenario) || scenario === 'upgraded')
+        ) &&
+        !(options.skip.has('upgrade') && scenario === 'upgraded')
+    )
+    .map((a) => {
+      const harness = (a.sameInstallAs ?? a).name
+      const key = scenarioKey(harness, !!a.sameInstallAs, `-${scenario}`)
+      const mode = a.sameInstallAs ? 'code' : 'plain'
+      return { key, harness, mode, scenario }
+    })
+)
+const userName = () => {
+  try {
+    return os.userInfo().username
+  } catch {
+    return undefined
+  }
+}
+manifest.start({
+  newVersion,
+  oldVersion,
+  harnesses: agents.map((a) => ({
+    name: (a.sameInstallAs ?? a).name,
+    package: a.pkg.slice(0, a.pkg.lastIndexOf('@')),
+    version: a.pkg.slice(a.pkg.lastIndexOf('@') + 1),
+    mode: a.sameInstallAs ? 'code' : 'plain'
+  })),
+  planned,
+  privateNames: [userName(), path.basename(os.homedir()), path.basename(root)],
+  options: { skip: [...options.skip].sort() }
+})
 
 const installing = install(agents)
 
@@ -2750,6 +2865,10 @@ await check(
 
 await Promise.race([installing, sleep(1000)])
 await stopAll()
+// A planned session that never started (a check it needs failed) is skipped.
+for (const { key } of planned)
+  if (!manifest.data.outcomes[key]) manifest.ran(key, 'skipped')
+finish('complete')
 const count = (r) => [...results.values()].filter((x) => x === r).length
 console.log(
   `${count('PASS')} passed, ${count('FAIL')} failed, ${count('SKIP')} skipped in ${Math.round((Date.now() - began) / 1000)}s`
