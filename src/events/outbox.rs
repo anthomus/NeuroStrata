@@ -2039,18 +2039,21 @@ mod tests {
         let turn = outbox.op_lock.lock().expect("hold the gate");
 
         let limit = std::time::Duration::from_secs(1);
-        let gate_hold = std::time::Duration::from_millis(800);
+        let gate_hold = std::time::Duration::from_millis(600);
         let (waited, waiter_done) = std::sync::mpsc::channel();
+        let (waiter_starts, waiter_started) = std::sync::mpsc::channel();
         let waiter = {
             let outbox = outbox.clone();
             std::thread::spawn(move || {
                 let started = std::time::Instant::now();
+                waiter_starts.send(()).expect("report the attempt");
                 let outcome = outbox.with_instance_lock_within(limit, || Ok(()));
                 waited
                     .send((outcome, started.elapsed()))
                     .expect("report the outcome");
             })
         };
+        waiter_started.recv().expect("the waiter starts");
         std::thread::sleep(gate_hold);
         drop(turn);
         let outcome = waiter_done.recv_timeout(std::time::Duration::from_secs(10));
@@ -2061,6 +2064,10 @@ mod tests {
         assert!(
             matches!(err, EventOutboxError::Io(ref e) if e.kind() == std::io::ErrorKind::TimedOut),
             "the timeout is a clear error: {err:?}"
+        );
+        assert!(
+            !err.to_string().contains("another thread on this handle"),
+            "the waiter got past the gate and timed out on the OS lock: {err}"
         );
         assert!(
             elapsed >= limit,
