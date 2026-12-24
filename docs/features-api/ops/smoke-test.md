@@ -153,8 +153,10 @@ The logs folder also holds two files for the harness pages (below):
   end, a daemon restart). It has its own budget, 20,000 lines and 20 MB; past
   that `run.json` says the capture is incomplete. It never changes a check.
 
-Cache keys are hashed in every file written to the logs, and only an
-allowlist of headers is kept.
+The cache-key fields (`prompt_cache_key`, `metadata.user_id` and
+`cache_control` ids) are hashed in the copies written to the logs, and only
+an allowlist of headers is kept. Other ids in a request body are not
+hashed, so keep the logs local.
 
 A run that passes deletes its logs unless `--keep` is given.
 

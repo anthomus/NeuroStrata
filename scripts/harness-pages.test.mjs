@@ -869,3 +869,121 @@ test('real request shapes', () => {
     assert.deepEqual(privacyProblems(page, run), [])
   }
 })
+
+// ------------------------------------------------------------ final review fixes
+
+test('refuses a run with skipped sessions', async () => {
+  const dir = writeRun(tmp(), {
+    manifest: {
+      planned: [
+        {
+          key: 'claude/plain/first',
+          harness: 'claude',
+          mode: 'plain',
+          scenario: 'first'
+        },
+        {
+          key: 'claude/plain/next',
+          harness: 'claude',
+          mode: 'plain',
+          scenario: 'next'
+        }
+      ],
+      outcomes: { 'claude/plain/first': 'ran', 'claude/plain/next': 'skipped' }
+    }
+  })
+  await refuses(dir, 'claude/plain/next')
+  const run = await loadRun(dir, { partial: true })
+  assert.deepEqual(run.missing, ['claude/plain/next'])
+})
+
+test('a partial publish keeps pages it does not make', async () => {
+  const out = path.join(tmp(), 'pages')
+  fs.mkdirSync(out)
+  fs.writeFileSync(path.join(out, 'codex.md'), 'kept')
+  fs.writeFileSync(path.join(out, 'claude.md'), 'old')
+  await publish(new Map([['claude.md', 'new']]), out)
+  assert.equal(fs.readFileSync(path.join(out, 'codex.md'), 'utf8'), 'kept')
+  assert.equal(fs.readFileSync(path.join(out, 'claude.md'), 'utf8'), 'new')
+})
+
+test('a privacy refusal names the section and the text', () => {
+  const page = '# P\n\n## live\n\n| 1 | x /home/someone/project | y |\n'
+  const [problem] = privacyProblems(page, fakeRun({ scenarios: [] }))
+  assert.match(problem, /section "live"/)
+  assert.match(problem, /\/home\/someone\/project/)
+  const [key] = privacyProblems(
+    '## first\n' + 'sk-abcdefghijklmnop',
+    fakeRun({ scenarios: [] })
+  )
+  assert.match(key, /sk-abc…/)
+  assert.ok(!key.includes('sk-abcdefghijklmnop'))
+})
+
+test('piece sizes are measured after placeholders', () => {
+  const long = FRAME(
+    'rule0123456789ab /tmp/neurostrata-smoke-AbCdEf/very/long/path/here'
+  )
+  const short = FRAME('rule111111111111 /tmp/x/y')
+  const size = (system) => {
+    const run = fakeRun({
+      markers: [
+        { kind: 'rule', value: 'rule0123456789ab' },
+        { kind: 'rule', value: 'rule111111111111' }
+      ],
+      scenarios: [
+        {
+          key: 'claude/plain/first',
+          requests: [{ body: anthropic('s', [user(system)]) }]
+        }
+      ]
+    })
+    return /frame in message\[0\] \((\d+) B/.exec(
+      render(run).get('claude.md')
+    )[1]
+  }
+  assert.equal(size(long), size(short))
+})
+
+test('a prefixed uuid becomes one placeholder', async () => {
+  const { normalize } = await import('./harness-pages.mjs')
+  assert.equal(
+    normalize('thread_01234567-89ab-cdef-0123-456789abcdef done', new Map()),
+    'thread_id#1 done'
+  )
+})
+
+test('caching lines are readable', () => {
+  const body = {
+    model: 'm',
+    system: [
+      { type: 'text', text: 'a', cache_control: { type: 'ephemeral' } },
+      { type: 'text', text: 'b', cache_control: { type: 'ephemeral' } }
+    ],
+    messages: [
+      {
+        role: 'user',
+        content: [
+          {
+            type: 'text',
+            text: 'Please start.',
+            cache_control: { type: 'ephemeral' }
+          }
+        ]
+      }
+    ],
+    tools: [{ name: 'Read' }]
+  }
+  const run = fakeRun({
+    scenarios: [{ key: 'claude/plain/first', requests: [{ body }] }]
+  })
+  const caching = render(run)
+    .get('claude.md')
+    .split('## Caching')[1]
+    .split('## Not seen')[0]
+  assert.ok(!caching.includes('\\_'), caching)
+  assert.match(
+    caching,
+    /first request 1: 3 breakpoints \(system ×2, message\[0\]\)/
+  )
+})

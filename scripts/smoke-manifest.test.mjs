@@ -119,3 +119,12 @@ test('capture incomplete is carried', () => {
   assert.equal(read(dir).capture_incomplete, true)
   fs.rmSync(dir, { recursive: true, force: true })
 })
+
+test('a late complete keeps interrupted', () => {
+  const dir = tmp()
+  const m = started(dir)
+  m.end('interrupted')
+  m.end('complete')
+  assert.equal(read(dir).state, 'interrupted')
+  fs.rmSync(dir, { recursive: true, force: true })
+})

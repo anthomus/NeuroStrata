@@ -68,7 +68,8 @@ export class RunManifest {
   }
   end(state, { captureIncomplete = false } = {}) {
     if (!this.data) return
-    this.data.state = state
+    // An interruption stands even if the normal finish runs after it.
+    if (this.data.state !== 'interrupted') this.data.state = state
     this.data.capture_incomplete ||= captureIncomplete
     this.save()
   }

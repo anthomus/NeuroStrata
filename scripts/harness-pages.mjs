@@ -76,6 +76,11 @@ export async function loadRun(dir, { partial = false } = {}) {
   const failed = planned.filter((p) => outcomes[p.key] === 'failed to run')
   if (failed.length)
     problems.push(`${failed.map((p) => p.key).join(', ')} failed to run`)
+  const notRun = planned.filter(
+    (p) => outcomes[p.key] !== 'ran' && outcomes[p.key] !== 'failed to run'
+  )
+  if (notRun.length)
+    problems.push(`${notRun.map((p) => p.key).join(', ')} did not run`)
   if (manifest.capture_incomplete) problems.push('its capture is incomplete')
   if (skipped.length)
     problems.push(`it was started with --skip ${skipped.join(',')}`)
@@ -157,6 +162,9 @@ const digest = (v) =>
     .update(JSON.stringify(v ?? null))
     .digest('hex')
 const bytes = (s) => Buffer.byteLength(s)
+// A piece's size once run-specific values are placeholders, so it does not
+// change from run to run.
+const sized = (s) => bytes(normalize(s, new Map()))
 
 /** A request body's parts in the order the API reads them. */
 export function parts(body, api) {
@@ -198,11 +206,11 @@ const VARYING = [
   ],
   [/\b[0-9a-f]{32,}\b/g, () => 'hash'],
   [/\b(?:call|msg|fc|ctc|resp|chat)_smoke\d+\b/g, () => 'call'],
-  [/\b(?:toolu|ses|prt|msg|call|thread)_[A-Za-z0-9]{8,}\b/g, () => 'id'],
   [
-    /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi,
+    /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi,
     () => 'id'
   ],
+  [/\b(?:toolu|ses|prt|msg|call|thread)_[A-Za-z0-9]{8,}\b/g, () => 'id'],
   [
     /\d{4}-\d\d-\d\d(?:[T ]\d\d:\d\d(?::\d\d(?:\.\d+)?)?(?:Z|[+-]\d\d:?\d\d)?)?/g,
     () => 'time'
@@ -319,7 +327,7 @@ export function pieces(request, run, prev) {
         found.push({
           kind: i === 0 ? 'frame' : 'handoff',
           where,
-          bytes: bytes(m[0]),
+          bytes: sized(m[0]),
           exact: true,
           delivery: delivery(where, part)
         })
@@ -332,7 +340,7 @@ export function pieces(request, run, prev) {
       found.push({
         kind,
         where,
-        bytes: bytes(text),
+        bytes: sized(text),
         exact: false,
         delivery: delivery(where, part)
       })
@@ -347,7 +355,7 @@ export function pieces(request, run, prev) {
       found.push({
         kind: kindIn(text),
         where: `result:${id}`,
-        bytes: bytes(text),
+        bytes: sized(text),
         exact: true,
         delivery: 'call result'
       })
@@ -540,13 +548,22 @@ export function render(run) {
           `| ${i + 1} | ${session} | ${r.route} (${api}${r.kind === 'summary' ? ', summary' : ''}) | ${instructionsOf(r.body, api, ph)} | ${toolText} | ${pieceText} | ${change} | ${key} |`
         )
         if (compared) last.set(sessionKey, r)
-        if (api === 'anthropic')
-          for (const c of JSON.stringify(r.body).match(
-            /"cache_control":\{[^}]*\}/g
-          ) ?? [])
+        if (api === 'anthropic') {
+          const marks = parts(r.body, api)
+            .map((pt) => [
+              pt.name,
+              (
+                JSON.stringify(pt.value ?? null).match(/"cache_control":/g) ??
+                []
+              ).length
+            ])
+            .filter(([, n]) => n > 0)
+          const total = marks.reduce((t, [, n]) => t + n, 0)
+          if (total)
             caching.push(
-              `${esc(p.scenario)} request ${i + 1}: \`${esc(normalize(c, ph))}\``
+              `${esc(p.scenario)} request ${i + 1}: ${total} breakpoint${total > 1 ? 's' : ''} (${marks.map(([n, k]) => (k > 1 ? `${n} ×${k}` : n)).join(', ')})`
             )
+        }
       })
       if (waits.size || (p.scenario === 'child' && h.name === 'codex'))
         waited = true
@@ -601,7 +618,7 @@ export function privacyProblems(text, run) {
   const lines = String(text).split('\n')
   const hashes = new Set(run?.manifest?.private_names_sha256 ?? [])
   const checks = [
-    [/(?:^|[\s(`'"=:])\/[\w.@~-]+\/[\w.@~-]+/, 'an absolute Unix path'],
+    [/(?:^|[\s(`'"=:|,[])\/[\w.@~-]+(?:\/[\w.@~-]+)+/, 'an absolute Unix path'],
     [/\b[A-Za-z]:\\|\\\\[\w.-]+/, 'a Windows path'],
     [/\b[a-z][a-z0-9+.-]*:\/\/[^\s/:@]+:[^\s/@]+@/i, 'a URL with credentials'],
     [
@@ -609,12 +626,21 @@ export function privacyProblems(text, run) {
       'something shaped like a key'
     ]
   ]
+  let section = 'the header'
   lines.forEach((line, i) => {
-    for (const [pattern, what] of checks)
-      if (pattern.test(line)) problems.push(`line ${i + 1}: ${what}`)
+    section = /^## (.+)$/.exec(line)?.[1] ?? section
+    const at = `line ${i + 1}, section "${section}"`
+    for (const [pattern, what] of checks) {
+      const m = pattern.exec(line)
+      if (!m) continue
+      const found = m[0].trim()
+      // A key is shown only by its first characters.
+      const shown = what.includes('key') ? `${found.slice(0, 6)}…` : found
+      problems.push(`${at}: ${what}: ${shown}`)
+    }
     for (const word of line.match(/[A-Za-z0-9._-]+/g) ?? [])
       if (hashes.has(createHash('sha256').update(word).digest('hex'))) {
-        problems.push(`line ${i + 1}: a private name from the run's machine`)
+        problems.push(`${at}: a private name from the run's machine`)
         break
       }
   })
@@ -667,6 +693,14 @@ export async function publish(
       throw new Error(`no page written:\n${problems.join('\n')}`)
     fs.mkdirSync(tmp)
     for (const [name, text] of pages) writeFile(path.join(tmp, name), text)
+    // Files this run does not make (another harness, a page written by
+    // hand) stay.
+    if (fs.existsSync(outDir))
+      for (const f of fs.readdirSync(outDir))
+        if (!pages.has(f))
+          fs.cpSync(path.join(outDir, f), path.join(tmp, f), {
+            recursive: true
+          })
     const had = fs.existsSync(outDir)
     if (had) fs.renameSync(outDir, old)
     try {
