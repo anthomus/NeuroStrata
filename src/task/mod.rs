@@ -1888,6 +1888,13 @@ pub fn stage_task_transition_at(
     } = *by;
     let target_status = machine::Status::parse(new_status)
         .ok_or_else(|| format!("invalid task status '{new_status}'"))?;
+    // A replaced task is closed: an action step, a note included, goes to the
+    // replacement as a task_update would.
+    if let Some(new) = replaced_by(payload, now_ts) {
+        return Err(format!(
+            "task {id} was replaced by {new}; transition {new} instead"
+        ));
+    }
     let task = machine::Task {
         id: id.to_string(),
         payload: payload.clone(),
@@ -9301,6 +9308,15 @@ fn refuse_replaced(task: &Task, now: i64) -> Option<String> {
     ))
 }
 
+/// Why a replaced task cannot be completed: the supersede closed it, and the
+/// work finishes on the replacement.
+fn refuse_completing_replaced(id: &str, payload: &MemoryPayload, now: i64) -> Option<String> {
+    let new = replaced_by(payload, now)?;
+    Some(format!(
+        "ERROR: task {id} was replaced by {new}. Complete {new} instead."
+    ))
+}
+
 /// The only place a claim is decided (task_claim, and task_update's
 /// open -> in_progress): the kernel judges the caller's relation to the holder
 /// and the claim's liveness, and this writes the result. `ctx` is the history
@@ -10624,22 +10640,20 @@ pub async fn handle_task_update(
         );
     }
     let read_at = chrono::Utc::now().timestamp();
-    // A parent move on a replaced row would hang history under a live parent.
-    // The work goes on in the replacement.
-    if has_parent && gate::is_retired(&task.payload.metadata, read_at) {
-        return match replaced_by(&task.payload, read_at) {
-            Some(new) => format!("ERROR: task {id} was replaced by {new}. Update {new} instead."),
-            None => format!("ERROR: task {id} is retired, so its parent cannot change."),
-        };
-    }
     let from = task.status();
-    // Checked here as well as in `claim_into`, which a move without a session
-    // does not reach, and before the holder check, whose refusal would send
-    // the caller to wait for a task that is history.
-    if target == Some(Status::InProgress) && from != Status::InProgress {
-        if let Some(refused) = refuse_replaced(&task, read_at) {
-            return refused;
+    // The supersede closed this row: every write, a note or a release
+    // included, belongs on the replacement, which is the row anyone reading
+    // the work sees. Checked before the holder check, whose refusal would
+    // send the caller to wait for a task that is history.
+    if let Some(new) = replaced_by(&task.payload, read_at) {
+        if target == Some(Status::InProgress) && from != Status::InProgress {
+            return format!("ERROR: task {id} was replaced by {new}. Claim {new} instead.");
         }
+        return format!("ERROR: task {id} was replaced by {new}. Update {new} instead.");
+    }
+    // A parent move on an expired row would hang history under a live parent.
+    if has_parent && gate::is_retired(&task.payload.metadata, read_at) {
+        return format!("ERROR: task {id} is retired, so its parent cannot change.");
     }
     // A status transition OR any non-status field change requires holder
     // ownership. Evaluate the non-status fields independently of whether a
@@ -12134,6 +12148,10 @@ pub async fn handle_task_complete(
         .await
         .map_err(|e| format!("ERROR: could not load task '{}': {}", effective_id, e))?
     {
+        if let Some(refused) = refuse_completing_replaced(&effective_id, &early_payload, early_now)
+        {
+            return Err(refused);
+        }
         if let Some(why) = claim::refuse_non_holder(
             early_payload.metadata.get("task").unwrap_or(&Value::Null),
             arg_str(&args, "session_id"),
@@ -12173,6 +12191,11 @@ pub async fn handle_task_complete(
         ));
     }
     let now = chrono::Utc::now().timestamp();
+    // Checked again under the lock: a supersede may have closed the row since
+    // the early read.
+    if let Some(refused) = refuse_completing_replaced(&id, &task.payload, now) {
+        return Err(refused);
+    }
     if task.status() == Status::Done {
         return Err(format!(
             "ERROR: task {} is already done. Reopen it first (neurostrata_task_update with status 'open') if there is more work.",

@@ -770,7 +770,7 @@ async fn _with_watch_inner(call: McpCall) -> Value {
                     },
                     {
                         "name": "neurostrata_task_update",
-                        "description": "Update a task: title (the rename surface: rewrites the task's content and re-embeds it, with the old and new wording appended to history), status (open/in_progress/blocked; while another session holds a live claim on the task, only that session may change it; moving to blocked, or from in_progress to open, releases the claim, and an assignee supplied on the same call is set afterward on the unheld task), a note appended to history (the Breath prompt lands here; open to every session), priority, assignee, labels, blockers, or the parent. parent_id sets, changes or clears (empty string) the parent: it must be an existing task (a replaced parent is stored as its live replacement), and a parent that is this task or one of its subtasks is refused; a move deletes only the old parent's CONTAINS edge and is recorded in history, as a blocker change is. The reply's task leaves out the description; neurostrata_task_get returns it. 'done' is rejected here on purpose: finish with neurostrata_task_complete. Notes are not searched: when a note records a decision or ruling, also save it with neurostrata_add_memory as a rule or fact (metadata.waits_on names the task it waits on). When a note reads as a ruling, the reply's ruling_nudge also names up to three stored rules or facts the ruling may change, found by searching the note: supersede the one it changes, with the exception and the owner's reason.",
+                        "description": "Update a task: title (the rename surface: rewrites the task's content and re-embeds it, with the old and new wording appended to history), status (open/in_progress/blocked; while another session holds a live claim on the task, only that session may change it; moving to blocked, or from in_progress to open, releases the claim, and an assignee supplied on the same call is set afterward on the unheld task), a note appended to history (the Breath prompt lands here; open to every session), priority, assignee, labels, blockers, or the parent. A task that was replaced refuses every update and names its replacement: update that instead. parent_id sets, changes or clears (empty string) the parent: it must be an existing task (a replaced parent is stored as its live replacement), and a parent that is this task or one of its subtasks is refused; a move deletes only the old parent's CONTAINS edge and is recorded in history, as a blocker change is. The reply's task leaves out the description; neurostrata_task_get returns it. 'done' is rejected here on purpose: finish with neurostrata_task_complete. Notes are not searched: when a note records a decision or ruling, also save it with neurostrata_add_memory as a rule or fact (metadata.waits_on names the task it waits on). When a note reads as a ruling, the reply's ruling_nudge also names up to three stored rules or facts the ruling may change, found by searching the note: supersede the one it changes, with the exception and the owner's reason.",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
@@ -24584,6 +24584,96 @@ mod tests {
         }
         let (_, after) = store.get("probe", &id).await.unwrap().unwrap();
         assert_eq!(after.metadata, before.metadata);
+    }
+
+    /// The supersede closes the old row: every later write, the holder's own
+    /// release and notes included, is refused and names the replacement, so
+    /// the replacement keeps the claim and the work.
+    #[tokio::test]
+    async fn every_write_to_a_replaced_task_names_its_replacement() {
+        let (store, _) = store_with_one_rule("probe").await;
+        let id = task_titled(&store, "the task").await;
+        let other = task_titled(&store, "another task").await;
+        claim_as(store.clone(), id.clone(), "ses_a").await;
+        let reply = handle_supersede_memory(
+            serde_json::json!({ "id": id, "namespace": "probe", "content": "the task, reworded" }),
+            Arc::new(StubEmbedder),
+            store.clone(),
+            quiet_bus(),
+        )
+        .await;
+        let new_id = new_id_from(&reply);
+        let (_, before) = store.get("probe", &id).await.unwrap().unwrap();
+        let refusal =
+            format!("ERROR: task {id} was replaced by {new_id}. Update {new_id} instead.");
+        for change in [
+            serde_json::json!({ "status": "open" }),
+            serde_json::json!({ "status": "blocked", "note": "waiting" }),
+            serde_json::json!({ "note": "a handoff" }),
+            serde_json::json!({ "title": "a new title" }),
+            serde_json::json!({ "priority": 0 }),
+            serde_json::json!({ "assignee": "someone" }),
+            serde_json::json!({ "add_labels": ["x"] }),
+            serde_json::json!({ "blocked_by": [other] }),
+            serde_json::json!({ "parent_id": other }),
+            serde_json::json!({ "parent_id": "" }),
+        ] {
+            for session in [Some("ses_a"), Some("ses_b"), None] {
+                let mut args = serde_json::json!({ "namespace": "probe", "id": id });
+                args.as_object_mut()
+                    .unwrap()
+                    .extend(change.as_object().unwrap().clone());
+                if let Some(s) = session {
+                    args["session_id"] = serde_json::json!(s);
+                }
+                let updated =
+                    crate::task::handle_task_update(args, Arc::new(StubEmbedder), store.clone())
+                        .await;
+                assert_eq!(updated, refusal, "{change} as {session:?}");
+            }
+        }
+        let completed = crate::task::handle_task_complete(
+            serde_json::json!({
+                "namespace": "probe",
+                "id": id,
+                "session_id": "ses_a",
+                "memory": { "content": "the lesson of this work" }
+            }),
+            Arc::new(StubEmbedder),
+            store.clone(),
+            None,
+            quiet_bus(),
+        )
+        .await;
+        assert_eq!(
+            completed,
+            Err(format!(
+                "ERROR: task {id} was replaced by {new_id}. Complete {new_id} instead."
+            ))
+        );
+        let staged = crate::task::stage_task_transition_at(
+            &id,
+            &before,
+            "in_progress",
+            "a note",
+            &crate::task::TransitionBy {
+                actor: "agent",
+                session: "ses_a",
+                caller_session: Some("ses_a"),
+            },
+            chrono::Utc::now().timestamp(),
+        );
+        assert_eq!(
+            staged.err(),
+            Some(format!(
+                "task {id} was replaced by {new_id}; transition {new_id} instead"
+            ))
+        );
+        let (_, after) = store.get("probe", &id).await.unwrap().unwrap();
+        assert_eq!(after.metadata, before.metadata);
+        let (_, replacement) = store.get("probe", &new_id).await.unwrap().unwrap();
+        assert_eq!(replacement.metadata["task"]["status"], "in_progress");
+        assert_eq!(holder_of(&store, &new_id).await.as_deref(), Some("ses_a"));
     }
 
     /// The supersede reads the task again after its embed, so a claim made
