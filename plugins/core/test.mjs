@@ -19602,20 +19602,23 @@ describe('session start, end and compaction reports', () => {
     }
   })
 
-  it('a queued start answered after a later compaction leaves no old handoffs to show', async () => {
-    const state = { status: 503, delay: 0 }
+  // A queued report is sent again by another session's call and answered only
+  // after a later compaction, and maybe a start, of its own session.
+  const lateReplay = async (queue, meanwhile) => {
+    const state = { status: 503, delay: 0, note: 'OLD' }
     const server = http.createServer((req, res) => {
       let text = ''
       req.on('data', (c) => (text += c))
       req.on('end', async () => {
         const report = req.url === '/session/event' ? JSON.parse(text) : null
-        const { status, delay } = state
+        const { status, delay, note } = state
         if (report && delay) {
           state.delay = 0
+          state.reached()
           await new Promise((r) => setTimeout(r, delay))
         }
         const handoffs =
-          report?.kind === 'start' ? [{ task_id: 'task-h', note: 'OLD' }] : []
+          report?.kind === 'start' ? [{ task_id: 'task-h', note }] : []
         res.writeHead(report ? status : 200, {
           'Content-Type': 'application/json'
         })
@@ -19638,25 +19641,48 @@ describe('session start, end and compaction reports', () => {
         tool_input: { namespace: 'LifecycleNs', query: 'parser' }
       })
     try {
-      const event = { session_id: 'ses-b', source: 'startup' }
-      assert.equal((await reportSessionStart(event, {})).ok, false)
-      // Another session's call sends the queued start; its answer is slow.
+      await queue()
+      const reached = new Promise((r) => (state.reached = r))
       Object.assign(state, { status: 200, delay: 600 })
       const other = search('ses-c')
-      while (state.delay) await new Promise((r) => setTimeout(r, 5))
-      await writeSessionHandoff({
-        hook_event_name: 'PreCompact',
-        session_id: 'ses-b',
-        trigger: 'auto'
-      })
+      // The call ends without sending it if the replay is broken.
+      await Promise.race([reached, other])
+      assert.equal(state.delay, 0, 'the queued report was not sent again')
+      state.note = 'NEW'
+      await meanwhile(state, search)
       await other
-      assert.doesNotMatch(JSON.stringify(await search('ses-b')), /OLD/)
+      return JSON.stringify(await search('ses-b'))
     } finally {
       server.closeAllConnections?.()
       server.close()
       lifecycleReset()
       rmSync(root, { recursive: true, force: true })
     }
+  }
+  const startB = () =>
+    reportSessionStart({ session_id: 'ses-b', source: 'startup' }, {})
+  const compactB = () =>
+    writeSessionHandoff({
+      hook_event_name: 'PreCompact',
+      session_id: 'ses-b',
+      trigger: 'auto'
+    })
+
+  it('a queued start answered after a later compaction leaves no old handoffs to show', async () => {
+    const shown = await lateReplay(startB, compactB)
+    assert.doesNotMatch(shown, /OLD/)
+  })
+
+  it('a queued compaction answered after a later one keeps the new handoffs', async () => {
+    const shown = await lateReplay(compactB, async (state, search) => {
+      await compactB()
+      // A start that was queued too, so its handoffs wait for the next call.
+      state.status = 503
+      await startB()
+      state.status = 200
+      await search('ses-d')
+    })
+    assert.match(shown, /NEW/)
   })
 
   it('a per-event hook sends a queued handover twice before the guard, as the task listing did', async () => {

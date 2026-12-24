@@ -2321,7 +2321,8 @@ const SESSION_HANDOFFS_OPEN = '[NeuroStrata Handoffs]';
  *  the pending queue is answered after its frame went out. */
 const startHandoffsToShow = new Map();
 /** How often a session's handoffs became history, by session id: a queued
- *  start answered after that brings none back. */
+ *  report answered after that neither brings old ones back nor drops the
+ *  new ones. */
 const startHandoffsDropped = new Map();
 /** Keeps the handoffs a delivered start named until its session is shown
  *  them; after a compaction or an end they are history. */
@@ -2872,8 +2873,7 @@ export class NeuroStrataMCPClient {
                 return false;
             }
             dropPendingSessionEvent(projectRoot, e.id, now, owned);
-            if (e.body.kind !== 'start' ||
-                dropped === startHandoffsDropped.get(e.body.session_id))
+            if (dropped === startHandoffsDropped.get(e.body.session_id))
                 rememberStartHandoffs(e.body, result);
         }
         return true;
