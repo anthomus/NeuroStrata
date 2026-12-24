@@ -1767,8 +1767,12 @@ async fn store_created_task_prompt(
 ) {
     let claim_mutex = claim_lock(id);
     let _claim_guard = claim_mutex.lock().await;
-    let Ok((mut latest_task, latest_vec)) = load_task(store, namespace, id).await else {
-        return;
+    let (mut latest_task, latest_vec) = match load_task(store, namespace, id).await {
+        Ok(found) => found,
+        Err(e) => {
+            tracing::warn!(task = %id, error = %e, "task_create: could not reread the task to store its prompt block");
+            return;
+        }
     };
     if gate::is_retired(
         &latest_task.payload.metadata,
