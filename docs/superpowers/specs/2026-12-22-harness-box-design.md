@@ -54,8 +54,8 @@ amount of extra recording that it needs.
 
 ## How it lands
 
-1. **The smoke suite as built:** #152, with the follow-up cases (task
-   0q5c) folded in, as one PR from main.
+1. **The smoke suite as built:** upstream #946, with the follow-up cases (task
+   0q5c) folded in. Merged.
 2. **The harness pages:** a small PR from main, after the first one
    merges.
 
@@ -68,6 +68,7 @@ their verdicts don't change, and a test pins that.
 
 - **`run.json`, the run manifest.** It's written at the start and
   completed at the end. It holds:
+
   - `log_schema: 1`;
   - the UTC start time;
   - the tested and older NeuroStrata versions, each read separately;
@@ -80,6 +81,7 @@ their verdicts don't change, and a test pins that.
   The manifest only says whether each scenario ran. It holds no check
   verdicts, so a check failing for a known bug doesn't make the run
   incomplete.
+
 - **Request lines.** Each one gains:
   - an id, in order;
   - the scenario;
@@ -94,6 +96,7 @@ their verdicts don't change, and a test pins that.
     and `openai-beta`. Cache keys are stored as a short hash, so they can
     be compared without being kept.
 - **Call lines.** For each call the model made, the log records:
+
   - the call id;
   - the request it came from;
   - whether it is a NeuroStrata call, including one made from Code Mode
@@ -101,7 +104,9 @@ their verdicts don't change, and a test pins that.
   - the request in which its result came back.
 
   Today these links exist only in memory.
+
 - **Event lines.** These come from what the driver already knows:
+
   - a session id seen;
   - a prompt sent;
   - `/clear` sent;
@@ -111,6 +116,7 @@ their verdicts don't change, and a test pins that.
   - the store's state after the end (a claim, a handoff note).
 
   An event that produces no model request still gets its line.
+
 - **Token-count and unserved routes.** Each gets one line.
 - **A budget of its own.** The new lines have their own limits: 20,000
   lines and 20 MB per run. The existing request accounting is left exactly
@@ -144,10 +150,11 @@ node scripts/harness-pages.mjs --run DIR/neurostrata-smoke-XXXXXX \
   sees it, under the folder mounted at `/logs`. If the copy to `--logs`
   failed, the logs were inside the container and are gone; smoke says so
   and there is nothing to read. The page script
-needs no container, network or binary. It writes one page per harness and
-mode: `claude.md`, `codex.md`, `opencode.md`, `opencode-code.md`.
+  needs no container, network or binary. It writes one page per harness and
+  mode: `claude.md`, `codex.md`, `opencode.md`, `opencode-code.md`.
 
 **What the script refuses:**
+
 - a run without `run.json`;
 - a run with an older or newer `log_schema`;
 - a run with malformed or cut-off lines;
@@ -161,6 +168,7 @@ It writes every page to a temporary folder, checks them all, then moves
 them into place, so a failed or competing run never leaves a mix.
 
 **Each page has:**
+
 - **Header:** the harness, its version and mode, and the NeuroStrata
   version, taken from `run.json`. No date: two runs of the same versions
   must give the same page.
@@ -177,7 +185,7 @@ them into place, so a failed or competing run never leaves a mix.
     message, or the result of which call) and its UTF-8 size.
 - **How a piece's size is measured:** exactly, when the piece has its own
   limits, such as the `[NeuroStrata Active Context] … [NeuroStrata End
-  Active Context]` frame, a tagged block, or a NeuroStrata call result
+Active Context]` frame, a tagged block, or a NeuroStrata call result
   matched by call id. Otherwise the page gives the size of the message
   around it, labeled "inside a block of N bytes".
 - **Kinds of text:** text the model wrote in its own calls is never
@@ -197,7 +205,7 @@ them into place, so a failed or competing run never leaves a mix.
   - Chat Completions: `tools`, then `messages` in order. Entries with
     role `system` or `developer` there count as the harness's
     instructions. The
-  page shows:
+    page shows:
   - the first part that differs in the raw request;
   - the first part that differs once ids and markers are replaced. Each
     distinct value gets its own placeholder (`marker#1`, `marker#2`), so a
@@ -206,12 +214,14 @@ them into place, so a failed or competing run never leaves a mix.
     (subagents) or the previous session's. Keys are compared only when
     both sides have one.
 - **Subagents:** each child request is marked by how it was attributed:
+
   - `seen`: the request carries the child's id;
   - `inferred`: the existing check worked it out, for example a Codex
     request without the parent's prompt;
   - `unknown`: neither.
 
   Cache keys are compared only for requests marked `seen`.
+
 - **Not seen:** each fact the run couldn't show, with the reason:
   - Codex encrypts the child's task;
   - the Codex driver sends one prompt per run;
@@ -283,6 +293,7 @@ them into place, so a failed or competing run never leaves a mix.
 
 Review round 5 also asked for more exact rules on several points. The plan
 settles them as tests, without adding new parts:
+
 - the expected scenario matrix and the skip variants;
 - interleaved parent and child requests;
 - call ids that are reserved before a turn is awaited;

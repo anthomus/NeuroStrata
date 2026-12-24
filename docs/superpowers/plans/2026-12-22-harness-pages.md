@@ -6,6 +6,7 @@
 reaches the model, from one smoke run's logs.
 
 **Architecture:**
+
 - **Smoke run:** it writes a little more into its log folder: a run
   manifest, request lines with session and route, call links, and events.
   It writes these through a capture log that has a budget of its own. The
@@ -40,8 +41,8 @@ item on that list is a test below.
   refused.
 - Committed content uses podman. Nothing private: no names, paths or
   personal details.
-- This lands as its own PR, from main, after the smoke-suite PR. Commits
-  go on the fork branch `test/smoke-more-cases` and are not pushed
+- This lands as its own PR, from main (the smoke suite merged as #946).
+  Commits go on a new fork branch `test/harness-pages`, cut from main, and are not pushed
   upstream.
 
 ## Review Focus
@@ -65,15 +66,18 @@ item on that list is a test below.
 ### Task 1: Move the scripted model into an importable file
 
 **Files:**
+
 - Create: `scripts/smoke-model.mjs`: the `Model` class (from
-  `smoke-test.mjs` lines 708–912), `tokensFor`, `anthropicReply`,
-  `responsesReply` and `chatReply` (lines 913–1055), and the
+  `smoke-test.mjs` lines 741–937), `tokensFor`, `anthropicReply`,
+  `responsesReply` and `chatReply` (lines 942–1083), and the
   `MAX_REQUEST*`/`MAX_CAPTURE_BYTES` constants.
 - Modify: `scripts/smoke-test.mjs`: delete those lines and import them.
 - Test: `scripts/smoke-model.test.mjs`
 
 **Interfaces:**
+
 - Produces:
+
   - `export class Model`, with
     `static start(name, turns, { logDir, capture } = {}) → Promise<Model>`.
     `logDir` replaces the global `logs`. `capture` is a `CaptureLog`
@@ -110,14 +114,17 @@ item on that list is a test below.
 ### Task 2: Capture log with its own budget
 
 **Files:**
+
 - Create: `scripts/smoke-capture.mjs`
 - Modify: `scripts/smoke-model.mjs`. `answer()` calls the capture for
   every request: served, token-count, and unserved alike.
 - Test: `scripts/smoke-capture.test.mjs`
 
 **Interfaces:**
+
 - Consumes: `Model` from Task 1.
 - Produces:
+
   - `export class CaptureLog`:
     - constructor `(dir, { maxLines = 20000, maxBytes = 20e6 } = {})`;
     - `request({ model, scenario, session, route, headers, body, kind }) → number`
@@ -143,7 +150,7 @@ item on that list is a test below.
     - `/v1/messages/count_tokens` gives `count_tokens`;
     - `/etc/passwd` gives `other`.
   - `redactForDisk hides cache keys`: a body with `prompt_cache_key:
-    'SENTINEL-KEY-1'`, `metadata.user_id: 'SENTINEL-KEY-2'` and a nested
+'SENTINEL-KEY-1'`, `metadata.user_id: 'SENTINEL-KEY-2'` and a nested
     `cache_control` id. The file text contains no `SENTINEL`, and the
     original object is unchanged.
   - `drops auth headers`: headers `authorization`, `x-api-key` and
@@ -177,6 +184,7 @@ item on that list is a test below.
 ### Task 3: Manifest, markers, scenarios and events in the smoke run
 
 **Files:**
+
 - Create: `scripts/smoke-manifest.mjs`
 - Modify: `scripts/smoke-test.mjs`:
   - `marker()`;
@@ -187,8 +195,10 @@ item on that list is a test below.
 - Test: `scripts/smoke-manifest.test.mjs`
 
 **Interfaces:**
+
 - Consumes: `CaptureLog` (Task 2).
 - Produces:
+
   - `export class RunManifest(dir)`, with these methods:
     - `start({ newVersion, oldVersion, harnesses, planned, privateNames })`;
     - `ran(scenarioKey, outcome)`, where outcome is `ran`, `skipped` or
@@ -249,7 +259,7 @@ item on that list is a test below.
   - Run: `node --test scripts/smoke-manifest.test.mjs`
   - Expected: FAIL, because the module isn't found.
 - [ ] **Step 3: Implement `RunManifest`, then wire it into
-  `smoke-test.mjs`**
+      `smoke-test.mjs`**
   - `planned` is built at start from the same calls the main flow makes,
     minus `--skip` entries. `run.json` also records `options`: every
     `--skip` value and any harness filter given.
@@ -263,6 +273,7 @@ item on that list is a test below.
 ### Task 4: Page reader: load and refuse
 
 **Files:**
+
 - Create: `scripts/harness-pages.mjs`. It exports its functions, and
   `main()` runs only when it is called as a program.
 - Create: `scripts/harness-pages.test.mjs` and
@@ -270,9 +281,11 @@ item on that list is a test below.
   the tests' own helper.
 
 **Interfaces:**
+
 - Consumes: the `run.json` and `capture.jsonl` formats (Tasks 2–3), plus
   the existing `<model>-requests.jsonl` bodies.
 - Produces:
+
   - `export async function loadRun(dir, { partial = false }) → Run`.
     `Run` holds: `manifest`, `scenarios`, which is a `Map` from key to
     `{requests[], calls[], results[], events[]}`, and `missing[]`.
@@ -283,7 +296,7 @@ item on that list is a test below.
     to its parts' digests and sizes once it has been analyzed (Task 5).
 
 - [ ] **Step 1: Write the failing tests.** Each one builds a fixture
-  folder.
+      folder.
   - `reads only the given run`: two run folders under one parent. Loading
     one returns only its scenarios.
   - `fallback layout`: `run.json` sits under `logs/`, and it loads.
@@ -311,12 +324,15 @@ item on that list is a test below.
 ### Task 5: Page reader: analyze, render, check, publish
 
 **Files:**
+
 - Modify: `scripts/harness-pages.mjs`
 - Test: `scripts/harness-pages.test.mjs`
 
 **Interfaces:**
+
 - Consumes: `loadRun` (Task 4).
 - Produces:
+
   - `export function parts(body, api) → [{name, bytes, digest}]`:
     - for Anthropic: `tools`, `system`, then `messages[i]`;
     - for Responses: `instructions`, `tools`, then `input[i]`;
@@ -390,6 +406,7 @@ item on that list is a test below.
     - any word whose sha256 is in `private_names_sha256`.
   - `export async function publish(pages, outDir)`. It writes in four
     steps:
+
     1. take a lock, `outDir + '.lock'`, created exclusively;
     2. write every page into `outDir + '.tmp-' + pid`;
     3. run `privacyProblems` and the 200 KB check on each page;
@@ -399,10 +416,11 @@ item on that list is a test below.
     On any failure it puts the old folder back. A leftover `.tmp` or
     `.old` folder from an earlier crash is removed first, while the lock
     is held.
+
   - `main`: `node scripts/harness-pages.mjs --run DIR --out DIR [--partial]`.
 
 - [ ] **Step 1: Write the failing tests.** Fixtures are built by the test
-  helper, from trimmed bodies of a real smoke run (Task 6 adds those).
+      helper, from trimmed bodies of a real smoke run (Task 6 adds those).
   - `each section kind`: a fixture with start, prompt, tool result,
     compaction, subagent and end gets every section heading.
   - `A to B to A`: the second `A` request is compared with the first `A`
@@ -461,6 +479,7 @@ item on that list is a test below.
 ### Task 6: Real run, pages, docs
 
 **Files:**
+
 - Create: `docs/features-api/harness-specs/{claude,codex,opencode,opencode-code}.md`,
   generated.
 - Create: `scripts/fixtures/harness-pages/` additions: trimmed, cleaned
@@ -472,13 +491,12 @@ item on that list is a test below.
 - Modify: `docs/README.md`: link the harness pages.
 
 - [ ] **Step 1: Run the full smoke in a container, keeping the logs.**
-  Check that the host has 4 GB free first.
+      Check that the host has 4 GB free first.
   - Run, from Git Bash on this machine (Docker Desktop is allowed here;
     committed docs say podman):
     `MSYS_NO_PATHCONV=1 docker run --rm --init --memory 2g --memory-swap 2g --cpus 2 --pids-limit 512 --oom-score-adj 1000 -v "<scripts>:/scripts:ro" -v "<new>:/new:ro" -v "<old>:/old:ro" -v "<logs>:/logs" -v ns-smoke-trial-models:/models ns-smoke-trial:1 node /scripts/smoke-test.mjs --binary /new/neurostrata-mcp --old-binary /old/neurostrata-mcp --model-cache /models --logs /logs --keep`
-  - Expected: the same PASS and FAIL set as the smoke suite PR's last
-    run on the same build (`results/more5-143239`, 69/23, was before
-    upstream #927), and `run.json` with `state: complete` and
+  - Expected: the same PASS and FAIL set as a run of the unchanged script
+    on the same build (main `a33cbd964` gave 69/23, `results/night-main-a9ce`), and `run.json` with `state: complete` and
     `capture_incomplete: false`.
   - If the set differs, stop and use superpowers:systematic-debugging.
     The change must not alter verdicts.
@@ -495,14 +513,14 @@ item on that list is a test below.
     `diff -r`.
   - Expected: no difference.
 - [ ] **Step 4b: A second, independent smoke run of the same binaries.**
-  Run Step 1 again into a new logs folder, generate pages into `<tmp2>`,
-  then `diff -r` against Step 2's pages.
+      Run Step 1 again into a new logs folder, generate pages into `<tmp2>`,
+      then `diff -r` against Step 2's pages.
   - Expected: no difference. If something differs, name what varies
     (marker, path, time, id, request order), make `render` replace it with
     a placeholder or a stable sort, add that value to the test
     `two runs of the same versions give the same page`, and repeat this
     step.
 - [ ] **Step 5: Add trimmed fixtures from this run.** Re-run
-  `node --test scripts/*.test.mjs`.
+      `node --test scripts/*.test.mjs`.
   - Expected: PASS, including `fixtures are clean`.
 - [ ] **Step 6: Update the docs, then commit:** `docs: harness pages for Claude Code, Codex and OpenCode (f0vr, #743)`
