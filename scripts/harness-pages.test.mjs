@@ -1544,3 +1544,60 @@ test('a long token full of separators is checked quickly', () => {
   assert.ok(privacyProblems('a-'.repeat(2000) + 'dev-user', run).length > 0)
   assert.ok(Date.now() - started < 2000)
 })
+
+// ------------------------------------------------------------ panel round 7 fixes
+
+test('an inline body never stands in for a missing stored body', async () => {
+  const line = {
+    t: 'request',
+    id: 0,
+    model: 'claude',
+    scenario: 'claude/plain/first',
+    session: 'main',
+    route: 'messages',
+    kind: 'work',
+    headers: {},
+    bytes: 1,
+    line: 0,
+    body: { tools: [{ name: 'X' }] }
+  }
+  const dir = writeRun(tmp(), {
+    capture: [line],
+    requests: { claude: [{ kind: 'work' }] }
+  })
+  const run = await loadRun(dir, { partial: true })
+  const [r] = run.scenarios.get('claude/plain/first').requests
+  assert.equal(r.body, undefined)
+  assert.ok(run.problems.some((p) => p.includes('has no body in')))
+})
+
+test('a long private name joined to other words is found', () => {
+  const names = [
+    'dev--us--east--qa--01',
+    'my-big-pre-upstream-test-wt-168-round-6'
+  ]
+  const run = fakeRun({ scenarios: [], names })
+  for (const n of names)
+    assert.ok(privacyProblems(`mcp__${n}__read`, run).length > 0, n)
+})
+
+test('refuses a capture record of an unknown type', async () => {
+  const dir = writeRun(tmp(), {
+    capture: [
+      {
+        t: 'request',
+        id: 0,
+        model: 'claude',
+        scenario: 'claude/plain/first',
+        session: 'main',
+        route: 'messages',
+        kind: 'work',
+        headers: {},
+        bytes: 10,
+        line: 0
+      },
+      { t: 'evnt', model: 'claude', name: 'prompt' }
+    ]
+  })
+  await refuses(dir, 'unknown type', { partial: true })
+})

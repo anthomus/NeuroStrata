@@ -169,6 +169,10 @@ export async function loadRun(dir, { partial = false } = {}) {
     return bodies.get(model)[line]
   }
   for (const line of capture) {
+    if (!['request', 'event', 'call', 'result'].includes(line?.t))
+      throw new Refused(
+        `${dir}: capture has a record of unknown type ${line?.t}`
+      )
     if (line.t === 'request') {
       scenarioOf.set(line.model, line.scenario)
       if (!KINDS.includes(line.kind))
@@ -765,19 +769,19 @@ export function privacyProblems(text, run) {
   return problems
 }
 
-// A name from the run's machine (a user or folder name) has few pieces and
-// fits a file name, so longer spans are not checked; the whole token is.
-const MAX_SPAN_PIECES = 8
+// A name from the run's machine (a user or folder name) fits a file name,
+// so longer spans are not checked; the whole token is.
 const MAX_SPAN = 255
 
-/** A token and each run of up to 8 neighboring pieces, joined as written.
- *  Each separator splits, so a name that starts or ends with one is found. */
+/** A token and each run of neighboring pieces up to 255 characters, joined
+ *  as written. Each separator splits, so a name that starts or ends with
+ *  one is found. */
 function spans(token) {
   const parts = token.split(/([._-])/)
   const out = new Set([token])
   for (let i = 0; i < parts.length; i += 2) {
     let span = ''
-    for (let j = i; j < parts.length && j < i + 2 * MAX_SPAN_PIECES; j += 2) {
+    for (let j = i; j < parts.length; j += 2) {
       span += (j > i ? parts[j - 1] : '') + parts[j]
       if (span.length > MAX_SPAN) break
       if (span) out.add(span)
