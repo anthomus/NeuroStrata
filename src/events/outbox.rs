@@ -920,7 +920,16 @@ impl EventOutbox {
             }
         };
         let left = deadline.saturating_duration_since(std::time::Instant::now());
-        lock_instance_within(&self.instance_lock, left)?;
+        lock_instance_within(&self.instance_lock, left).map_err(|err| match err {
+            // Report the whole wait, not the part left after the gate.
+            EventOutboxError::Io(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+                EventOutboxError::Io(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!("outbox advisory lock: still held after {timeout:?}"),
+                ))
+            }
+            other => other,
+        })?;
         let _unlock = InstanceLockGuard(&self.instance_lock);
         f()
     }
