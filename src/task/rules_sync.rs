@@ -118,43 +118,55 @@ fn recorded_namespaces() -> Vec<String> {
         .collect()
 }
 
-/// Each checkout's `git worktree list`, with when it was read.
+/// Each checkout's last `git worktree list`, with when it was read. One entry
+/// per registry root the daemon has seen, kept as the fallback when git fails.
 static WORKTREE_LISTS: Shared<PathBuf, (Instant, Vec<PathBuf>)> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-/// Every spelling the store's namespace list has shown, grouped by the
-/// lowercase name. A spelling that has gone from the store stays here, which
-/// only ever makes the write check stricter.
-static STORE_SPELLINGS: LazyLock<Mutex<HashMap<String, std::collections::BTreeSet<String>>>> =
+/// The spellings in each store's latest namespace list, grouped by the
+/// lowercase name. Each successful listing replaces its store's entry whole,
+/// so a spelling whose last row is gone stops counting. Keyed by store, as
+/// tests run several stores in one process.
+type Spellings = HashMap<String, std::collections::BTreeSet<String>>;
+static STORE_SPELLINGS: LazyLock<Mutex<HashMap<usize, Spellings>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-fn learn_store_spellings(namespaces: &[String]) {
-    let mut spellings = STORE_SPELLINGS.lock().unwrap_or_else(|p| p.into_inner());
+fn store_key(store: &Arc<dyn VectorStore>) -> usize {
+    Arc::as_ptr(store) as *const () as usize
+}
+
+fn learn_store_spellings(store: &Arc<dyn VectorStore>, namespaces: &[String]) {
+    let mut spellings = Spellings::new();
     for namespace in namespaces {
         spellings
             .entry(namespace.to_lowercase())
             .or_default()
             .insert(namespace.clone());
     }
-}
-
-/// Whether a marker or session file that names `spelled` belongs to the store
-/// namespace `namespace`, by the rule snapshot and claim resolve a name with:
-/// the exact name, or a case variant when the store holds no other namespace
-/// of that name in any case. Two store namespaces that differ only in case
-/// never write each other's folders.
-fn names_this_namespace(spelled: &str, namespace: &str) -> bool {
-    if spelled == namespace {
-        return true;
-    }
-    if !spelled.eq_ignore_ascii_case(namespace) {
-        return false;
-    }
     STORE_SPELLINGS
         .lock()
         .unwrap_or_else(|p| p.into_inner())
-        .get(&namespace.to_lowercase())
+        .insert(store_key(store), spellings);
+}
+
+/// Whether a case variant of `namespace` may stand for it: the store's latest
+/// listing holds no other spelling of that name. Snapshot and claim resolve a
+/// name the same way, so two store namespaces that differ only in case never
+/// write each other's folders.
+fn case_variants_allowed(store: &Arc<dyn VectorStore>, namespace: &str) -> bool {
+    STORE_SPELLINGS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(&store_key(store))
+        .and_then(|spellings| spellings.get(&namespace.to_lowercase()))
         .is_some_and(|known| known.iter().all(|k| k == namespace))
+}
+
+/// Whether a marker or session file that names `spelled` belongs to the store
+/// namespace `namespace`: the exact name, or a case variant when
+/// [`case_variants_allowed`] said so before the write.
+fn names_this_namespace(spelled: &str, namespace: &str, variants_allowed: bool) -> bool {
+    spelled == namespace || (variants_allowed && spelled.eq_ignore_ascii_case(namespace))
 }
 
 /// The last registry error reported per namespace.
@@ -421,7 +433,7 @@ impl SweepGate {
                 return None;
             }
             let mut files = recorded_stamps();
-            let (mut report, mut checked) = recheck(&known.namespaces).await;
+            let (mut report, mut checked) = recheck(store, &known.namespaces).await;
             if !retry.is_empty() {
                 let (retried, retried_checked, fresh) = sweep_namespaces(store, &retry).await;
                 report.add(&retried);
@@ -473,7 +485,10 @@ impl SweepGate {
 
 /// Bring the known folders up to date against the rule rows the last full
 /// sweep read: no store read at all.
-async fn recheck(known: &[KnownNamespace]) -> (SyncReport, Vec<(PathBuf, FileStamp)>) {
+async fn recheck(
+    store: &Arc<dyn VectorStore>,
+    known: &[KnownNamespace],
+) -> (SyncReport, Vec<(PathBuf, FileStamp)>) {
     let started = Instant::now();
     let now = chrono::Utc::now().timestamp();
     let mut report = SyncReport::default();
@@ -484,7 +499,7 @@ async fn recheck(known: &[KnownNamespace]) -> (SyncReport, Vec<(PathBuf, FileSta
         };
         let rules = Arc::new(rules_from(&namespace.namespace, rows, now));
         let (namespace_report, stamps) =
-            sync_with_rules(&namespace.namespace, &namespace.folders, &rules).await;
+            sync_with_rules(store, &namespace.namespace, &namespace.folders, &rules).await;
         report.add(&namespace_report);
         checked.extend(stamps);
     }
@@ -556,7 +571,7 @@ async fn sweep_folders(store: &Arc<dyn VectorStore>, only: Option<&[&str]>) -> S
     let mut complete = true;
     let mut namespaces: Vec<String> = match store.list_namespaces().await {
         Ok(found) => {
-            learn_store_spellings(&found);
+            learn_store_spellings(store, &found);
             found
         }
         Err(err) => {
@@ -614,7 +629,7 @@ async fn sweep_namespaces(
                 Ok(rows) => {
                     let rules = Arc::new(rules_from(namespace, &rows, now));
                     let (namespace_report, stamps) =
-                        sync_with_rules(namespace, &entry.folders, &rules).await;
+                        sync_with_rules(store, namespace, &entry.folders, &rules).await;
                     report.add(&namespace_report);
                     checked.extend(stamps);
                     entry.rows = Some(rows);
@@ -909,11 +924,13 @@ fn check_folder(
 }
 
 /// The worktrees `git worktree list` reports for the checkout at `root`,
-/// cached for [`DISCOVERY_TTL`], and whether git answered. A git that ran and
-/// refused (not a repository) is an answer: none, cached, so a plain folder
-/// does not cost a `git` run every sweep. A git that could not run or took
-/// too long is not: the last list git gave is used, nothing is cached, and
-/// the caller reads this namespace again next tick.
+/// cached for [`DISCOVERY_TTL`], and whether that is a real answer. A folder
+/// that is not a git checkout (judged from its files, no git run) has none,
+/// so a plain folder costs no `git` run and no retry. For a checkout, any git
+/// failure (it could not run, took too long or exited non-zero) is not an
+/// answer: the last list git gave is used, nothing is cached, and the caller
+/// reads this namespace again next tick. Each checkout keeps its own last
+/// list however old, so one checkout's refresh never drops another's.
 async fn checkout_worktrees(root: &Path) -> (Vec<PathBuf>, bool) {
     let now = Instant::now();
     let last = WORKTREE_LISTS
@@ -935,6 +952,9 @@ async fn checkout_worktrees(root: &Path) -> (Vec<PathBuf>, bool) {
     if failing_list_for_test(root) {
         return (last_list(), false);
     }
+    if crate::paths::common_git_dir(&root.to_string_lossy()).is_none() {
+        return (Vec::new(), true);
+    }
     let run = tokio::process::Command::new("git")
         .arg("-C")
         .arg(root)
@@ -942,7 +962,7 @@ async fn checkout_worktrees(root: &Path) -> (Vec<PathBuf>, bool) {
         .stdin(std::process::Stdio::null())
         .kill_on_drop(true)
         .output();
-    let list = match tokio::time::timeout(WORKTREE_LIST_TIMEOUT, run).await {
+    let list: Vec<PathBuf> = match tokio::time::timeout(WORKTREE_LIST_TIMEOUT, run).await {
         Ok(Ok(out)) if out.status.success() => String::from_utf8_lossy(&out.stdout)
             .lines()
             .filter_map(|line| line.strip_prefix("worktree "))
@@ -953,9 +973,9 @@ async fn checkout_worktrees(root: &Path) -> (Vec<PathBuf>, bool) {
                 operation = "rules_sync",
                 root = %root.display(),
                 status = %out.status,
-                "git worktree list failed; using the other folder sources"
+                "git worktree list failed; using the last list it gave"
             );
-            Vec::new()
+            return (last_list(), false);
         }
         Ok(Err(err)) => {
             tracing::debug!(
@@ -975,9 +995,10 @@ async fn checkout_worktrees(root: &Path) -> (Vec<PathBuf>, bool) {
             return (last_list(), false);
         }
     };
-    let mut lists = WORKTREE_LISTS.lock().unwrap_or_else(|p| p.into_inner());
-    lists.retain(|_, (at, _)| now.duration_since(*at) < DISCOVERY_TTL);
-    lists.insert(root.to_path_buf(), (now, list.clone()));
+    WORKTREE_LISTS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(root.to_path_buf(), (now, list.clone()));
     (list, true)
 }
 
@@ -1096,15 +1117,17 @@ fn rules_from(namespace: &str, rows: &RuleRows, now: i64) -> Vec<SearchResult> {
 /// Bring each folder's file up to date with `rules`, which were read before
 /// any lock (no store read may run under the session-file lock).
 async fn sync_with_rules(
+    store: &Arc<dyn VectorStore>,
     namespace: &str,
     folders: &[Folder],
     rules: &Arc<Vec<SearchResult>>,
 ) -> (SyncReport, Vec<(PathBuf, FileStamp)>) {
     let mut report = SyncReport::default();
     let mut stamps = Vec::with_capacity(folders.len());
+    let variants_allowed = case_variants_allowed(store, namespace);
     for entry in folders {
         let folder = &entry.path;
-        let (outcome, stamp) = sync_folder(namespace, entry, rules).await;
+        let (outcome, stamp) = sync_folder(namespace, variants_allowed, entry, rules).await;
         stamps.push((folder.clone(), stamp));
         #[cfg(test)]
         after_folder_for_test(namespace, folder);
@@ -1213,6 +1236,7 @@ enum FolderOutcome {
 /// sweep.
 async fn sync_folder(
     namespace: &str,
+    variants_allowed: bool,
     folder: &Folder,
     rules: &Arc<Vec<SearchResult>>,
 ) -> (FolderOutcome, FileStamp) {
@@ -1236,6 +1260,7 @@ async fn sync_folder(
         let mut stamp = None;
         let outcome = rewrite_rules(
             &namespace,
+            variants_allowed,
             &folder,
             marker_only,
             common_git_dir.as_deref(),
@@ -1262,6 +1287,7 @@ async fn sync_folder(
 /// Caller holds [`SESSION_FILE_LOCK`].
 fn rewrite_rules(
     namespace: &str,
+    variants_allowed: bool,
     folder: &Path,
     marker_only: bool,
     common_git_dir: Option<&str>,
@@ -1291,7 +1317,9 @@ fn rewrite_rules(
     // keep another namespace's folder out, and a folder only its marker
     // proved needs that marker still there.
     match crate::root_marker::find_root_marker(folder) {
-        Ok(Some(found)) if !names_this_namespace(&found.config.namespace, namespace) => {
+        Ok(Some(found))
+            if !names_this_namespace(&found.config.namespace, namespace, variants_allowed) =>
+        {
             return FolderOutcome::Skipped(format!(
                 "a root marker for namespace '{}'",
                 found.config.namespace
@@ -1315,11 +1343,14 @@ fn rewrite_rules(
     // not let a write reach a different repository at the same path, nor one
     // the registry root no longer points into.
     let current = |path: &Path| crate::paths::common_git_dir(&path.to_string_lossy());
-    let root_still_points_here = || {
-        registry_root
-            .and_then(current)
-            .zip(common_git_dir)
-            .is_some_and(|(now, then)| crate::paths::same_location(&now, then))
+    // A root that is not a git checkout proved only itself: it still does
+    // while it names this same folder and has not become a checkout since.
+    let root_still_points_here = || match (registry_root.and_then(current), common_git_dir) {
+        (Some(now), Some(then)) => crate::paths::same_location(&now, then),
+        (None, None) => registry_root.is_some_and(|root| {
+            crate::paths::same_location(&root.to_string_lossy(), &folder.to_string_lossy())
+        }),
+        _ => false,
     };
     if !marker_only && (current(folder).as_deref() != common_git_dir || !root_still_points_here()) {
         return FolderOutcome::Skipped(
@@ -1365,7 +1396,8 @@ fn rewrite_rules(
     match active.get("namespace") {
         None => {}
         Some(Value::String(existing))
-            if existing.trim().is_empty() || names_this_namespace(existing.trim(), namespace) => {}
+            if existing.trim().is_empty()
+                || names_this_namespace(existing.trim(), namespace, variants_allowed) => {}
         Some(other) => {
             return FolderOutcome::Skipped(format!("the file names namespace {other}"));
         }
@@ -3233,6 +3265,187 @@ pub(crate) mod tests {
                 .flat_map(|k| k.folders.iter())
                 .any(|f| f.path == worktree));
         })
+    }
+
+    /// Moves every cached worktree list for `root` past the discovery TTL.
+    fn expire_worktree_list(root: &Path) {
+        let root = dunce::canonicalize(root).unwrap();
+        for (key, (at, _)) in WORKTREE_LISTS.lock().unwrap().iter_mut() {
+            if dunce::canonicalize(key).is_ok_and(|k| k == root) {
+                *at = Instant::now() - DISCOVERY_TTL * 2;
+            }
+        }
+    }
+
+    fn cached_worktree_list(root: &Path) -> Option<Vec<PathBuf>> {
+        let root = dunce::canonicalize(root).unwrap();
+        WORKTREE_LISTS
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(key, _)| dunce::canonicalize(key).is_ok_and(|k| k == root))
+            .map(|(_, (_, list))| list.clone())
+    }
+
+    /// A registered project folder that is not a git checkout is brought up
+    /// to date on every sweep, and its discovery is a complete answer.
+    #[test]
+    fn a_registered_folder_without_git_is_refreshed() {
+        locked(async {
+            let (_db, store) = temp_store().await;
+            let ns = unique_ns();
+            store.init(&ns).await.unwrap();
+            let rule = new_id();
+            put(
+                &store,
+                &ns,
+                &rule,
+                "rule",
+                "plain-old",
+                json!({ "pinned": true }),
+            )
+            .await;
+            let dir = marked_folder(
+                &ns,
+                Some(&json!({ "namespace": ns, "golden_rules": [] }).to_string()),
+            );
+            crate::registry::cache_project_root(
+                &store,
+                Some(&emb()),
+                &ns,
+                dir.path().to_str().unwrap(),
+            )
+            .await;
+            let pass = sweep_folders(&store, Some(&[&ns])).await;
+            assert_eq!(pass.report.written, 1, "{:?}", pass.report);
+            assert!(pass.known.iter().all(|k| !k.retry));
+            assert!(has_rule(dir.path(), "plain-old"), "{}", session(dir.path()));
+
+            correct_rule(&store, &ns, &rule, "plain-new").await;
+            let report = sweep_only(&store, &[&ns]).await;
+            assert_eq!(report.written, 1, "{report:?}");
+            assert!(has_rule(dir.path(), "plain-new"), "{}", session(dir.path()));
+        })
+    }
+
+    /// A checkout whose `git worktree list` exits non-zero keeps its last
+    /// list and is read again next tick, rather than being cached as empty.
+    #[test]
+    fn a_failing_git_keeps_the_last_worktree_list() {
+        locked(async {
+            let p = project(&[pinned_rule(&new_id(), "exit-rule")]).await;
+            let pass = sweep_folders(&p.store, Some(&[&p.ns])).await;
+            assert!(pass.known.iter().all(|k| !k.retry));
+            let before = cached_worktree_list(p.repo.path()).expect("a list");
+            assert!(before.len() >= 2, "{before:?}");
+            expire_worktree_list(p.repo.path());
+            // A config git cannot parse: every git command in the checkout
+            // exits non-zero.
+            std::fs::write(p.repo.path().join(".git").join("config"), "[core\n").unwrap();
+
+            let pass = sweep_folders(&p.store, Some(&[&p.ns])).await;
+            assert!(pass.known.iter().any(|k| k.namespace == p.ns && k.retry));
+            assert_eq!(cached_worktree_list(p.repo.path()), Some(before));
+        })
+    }
+
+    /// One checkout's refresh does not drop another checkout's last list.
+    #[test]
+    fn a_refresh_keeps_other_checkouts_last_lists() {
+        locked(async {
+            let (first, second) = (git_repo(), git_repo());
+            for repo in [&first, &second] {
+                let (list, answered) = checkout_worktrees(repo.path()).await;
+                assert!(answered && !list.is_empty(), "{list:?}");
+                expire_worktree_list(repo.path());
+            }
+            let kept = cached_worktree_list(second.path()).expect("a list");
+            assert!(checkout_worktrees(first.path()).await.1);
+            let failing = dunce::canonicalize(second.path()).unwrap();
+            FAILING_LISTS.lock().unwrap().push(failing.clone());
+            let (list, answered) = checkout_worktrees(second.path()).await;
+            FAILING_LISTS.lock().unwrap().retain(|f| f != &failing);
+            assert!(!answered);
+            assert_eq!(list, kept);
+        })
+    }
+
+    /// A case spelling counts against a variant only while the store still
+    /// lists it: once its last row is gone, the variant folder is written.
+    #[test]
+    fn a_spelling_gone_from_the_store_stops_counting() {
+        locked(async {
+            let (_db, store) = temp_store().await;
+            let upper =
+                format!("Rs{}", &uuid::Uuid::new_v4().simple().to_string()[..10]).replace('a', "A");
+            let lower = upper.to_lowercase();
+            let upper_row = new_id();
+            store.init(&upper).await.unwrap();
+            store.init(&lower).await.unwrap();
+            put(
+                &store,
+                &upper,
+                &upper_row,
+                "fact",
+                "upper exists",
+                json!({}),
+            )
+            .await;
+            put(
+                &store,
+                &lower,
+                &new_id(),
+                "rule",
+                "lower-rule",
+                json!({ "pinned": true }),
+            )
+            .await;
+            let body =
+                json!({ "namespace": upper, "golden_rules": ["[rule] old: stale"] }).to_string();
+            let dir = marked_folder(&upper, Some(&body));
+            record_session_folder(&lower, dir.path());
+
+            sweep_only(&store, &[&lower]).await;
+            assert!(
+                !has_rule(dir.path(), "lower-rule"),
+                "{}",
+                session(dir.path())
+            );
+
+            store.delete(&upper, &upper_row).await.unwrap();
+            assert!(!store.list_namespaces().await.unwrap().contains(&upper));
+            let report = sweep_only(&store, &[&lower]).await;
+            assert_eq!(report.written, 1, "{report:?}");
+            assert!(
+                has_rule(dir.path(), "lower-rule"),
+                "{}",
+                session(dir.path())
+            );
+        })
+    }
+
+    /// At the deadline nothing keeps reading the command's output: a process
+    /// git left behind that writes later finds the pipe closed.
+    #[cfg(unix)]
+    #[test]
+    fn git_output_lets_go_of_the_pipe_at_its_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let mark = dir.path().join("late-write-status");
+        let (out, timed_out) =
+            crate::paths::with_git_deadline(Instant::now() + Duration::from_millis(200), || {
+                crate::paths::git_output(std::process::Command::new("sh").args([
+                    "-c",
+                    "(sleep 1; echo late; echo $? > \"$1\") & exit 0",
+                    "sh",
+                    mark.to_str().unwrap(),
+                ]))
+            });
+        assert!(timed_out);
+        assert_eq!(out.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+        std::thread::sleep(Duration::from_millis(2000));
+        // Killed by SIGPIPE (no file) or a failed write (non-zero status).
+        let status = std::fs::read_to_string(&mark).unwrap_or_default();
+        assert_ne!(status.trim(), "0", "the late write found a reader");
     }
 
     /// A folder check whose git hangs is stopped at its limit; the other

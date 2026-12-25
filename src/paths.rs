@@ -549,7 +549,6 @@ pub(crate) fn with_git_deadline<R>(
 /// killed at the deadline and the answer is a `TimedOut` error. Its stderr is
 /// discarded in that case, as no caller here reads it.
 pub(crate) fn git_output(cmd: &mut std::process::Command) -> std::io::Result<std::process::Output> {
-    use std::io::Read;
     let Some(deadline) = GIT_DEADLINE.with(|d| d.get()) else {
         return cmd.output();
     };
@@ -558,10 +557,107 @@ pub(crate) fn git_output(cmd: &mut std::process::Command) -> std::io::Result<std
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .spawn()?;
-    // Read on another thread so a large answer cannot fill the pipe and stall
-    // the child while this thread waits for it. The answer comes back over a
-    // channel, so a process git left running that still holds the pipe open
-    // cannot keep this thread past the deadline.
+    let out = output_by(&mut child, deadline);
+    if out
+        .as_ref()
+        .is_err_and(|e| e.kind() == std::io::ErrorKind::TimedOut)
+    {
+        GIT_TIMED_OUT.with(|t| t.set(true));
+    }
+    out
+}
+
+fn git_timed_out() -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::TimedOut,
+        "git did not finish before its deadline",
+    )
+}
+
+/// The child's status and stdout by `deadline`. On unix the pipe is read
+/// without blocking on this thread, so nothing is left behind at the deadline:
+/// returning drops the read end, even while a process git left running still
+/// holds the write end.
+#[cfg(unix)]
+fn output_by(
+    child: &mut std::process::Child,
+    deadline: std::time::Instant,
+) -> std::io::Result<std::process::Output> {
+    use std::io::Read;
+    use std::os::fd::AsRawFd;
+    let mut pipe = child.stdout.take();
+    if let Some(pipe) = &pipe {
+        // SAFETY: fcntl on a descriptor `pipe` owns for this whole call; a
+        // failure leaves it blocking, and the deadline check below still runs
+        // between reads that return.
+        unsafe {
+            let flags = libc::fcntl(pipe.as_raw_fd(), libc::F_GETFL);
+            if flags >= 0 {
+                libc::fcntl(pipe.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK);
+            }
+        }
+    }
+    let mut bytes = Vec::new();
+    let mut chunk = [0u8; 16 * 1024];
+    let mut status = None;
+    loop {
+        let mut read_any = false;
+        if let Some(open) = pipe.as_mut() {
+            let mut ended = false;
+            loop {
+                match open.read(&mut chunk) {
+                    Ok(0) => {
+                        ended = true;
+                        break;
+                    }
+                    Ok(n) => {
+                        bytes.extend_from_slice(&chunk[..n]);
+                        read_any = true;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(_) => {
+                        ended = true;
+                        break;
+                    }
+                }
+            }
+            if ended {
+                pipe = None;
+            }
+        }
+        if status.is_none() {
+            status = child.try_wait()?;
+        }
+        if let (Some(status), None) = (status, &pipe) {
+            return Ok(std::process::Output {
+                status,
+                stdout: bytes,
+                stderr: Vec::new(),
+            });
+        }
+        if std::time::Instant::now() >= deadline {
+            if status.is_none() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            return Err(git_timed_out());
+        }
+        if !read_any {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+}
+
+/// [`output_by`] where a pipe cannot be read without blocking: a reader
+/// thread, whose answer is awaited only until the deadline. A thread whose
+/// pipe a leftover process still holds ends when that process does.
+#[cfg(not(unix))]
+fn output_by(
+    child: &mut std::process::Child,
+    deadline: std::time::Instant,
+) -> std::io::Result<std::process::Output> {
+    use std::io::Read;
     let reader = child.stdout.take().map(|mut out| {
         let (send, receive) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
@@ -571,13 +667,6 @@ pub(crate) fn git_output(cmd: &mut std::process::Command) -> std::io::Result<std
         });
         receive
     });
-    let timed_out = || {
-        GIT_TIMED_OUT.with(|t| t.set(true));
-        std::io::Error::new(
-            std::io::ErrorKind::TimedOut,
-            "git did not finish before its deadline",
-        )
-    };
     loop {
         if let Some(status) = child.try_wait()? {
             let stdout = match reader {
@@ -586,7 +675,9 @@ pub(crate) fn git_output(cmd: &mut std::process::Command) -> std::io::Result<std
                     let left = deadline.saturating_duration_since(std::time::Instant::now());
                     match receive.recv_timeout(left) {
                         Ok(bytes) => bytes,
-                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => return Err(timed_out()),
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                            return Err(git_timed_out())
+                        }
                         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Vec::new(),
                     }
                 }
@@ -600,7 +691,7 @@ pub(crate) fn git_output(cmd: &mut std::process::Command) -> std::io::Result<std
         if std::time::Instant::now() >= deadline {
             let _ = child.kill();
             let _ = child.wait();
-            return Err(timed_out());
+            return Err(git_timed_out());
         }
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
