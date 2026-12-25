@@ -29,10 +29,14 @@ pub(crate) const RULES_SYNC_INTERVAL: Duration = Duration::from_secs(10);
 #[cfg(not(test))]
 const LOCK_ATTEMPT: Duration = Duration::from_millis(200);
 /// Tests share the process-wide session-file lock with every other test, so
-/// they wait longer than the daemon would; still under the 10 s after which
-/// a held session lock counts as stale.
+/// they wait longer for it than the daemon would. Nothing is held while
+/// waiting for it.
 #[cfg(test)]
 const LOCK_ATTEMPT: Duration = Duration::from_secs(2);
+/// The wait for a folder's cross-process lock, which runs while the
+/// process-wide lock is held: the daemon's 200 ms in tests too, so a busy
+/// folder never holds up other tests' session-file writers for longer.
+const FILE_LOCK_ATTEMPT: Duration = Duration::from_millis(200);
 
 /// A slow or hung `git` must not stall the sweep.
 const WORKTREE_LIST_TIMEOUT: Duration = Duration::from_secs(2);
@@ -1228,7 +1232,7 @@ fn rewrite_rules(
             "the folder is no longer the checkout that proved it".to_string(),
         );
     }
-    let _file_lock = match SessionFileLock::acquire_blocking_within(&path, LOCK_ATTEMPT) {
+    let _file_lock = match SessionFileLock::acquire_blocking_within(&path, FILE_LOCK_ATTEMPT) {
         Ok(lock) => lock,
         Err(err) if err.kind() == std::io::ErrorKind::TimedOut => {
             return FolderOutcome::Busy("the session file is locked by another writer".to_string());
