@@ -14,7 +14,7 @@
 
 use super::claim::{self, EndReason, Holder};
 use super::machine::{annotate, Ctx, Status, Task};
-use super::{claim_lock, gate, is_admin_or_owner, load_task, redact_into, save_task, task_obj_mut};
+use super::{claim_lock, gate, is_admin_or_owner, redact_into, save_task, task_obj_mut};
 use crate::formal_kernel::{handover_allowed, KernelClaimState};
 use crate::traits::{SearchResult, VectorStore};
 use serde_json::{json, Map, Value};
@@ -1972,9 +1972,13 @@ pub(crate) fn handoffs_for(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::task::load_task;
+    mod replaced_task;
+    mod support;
     use crate::guard::testkit::StubEmbedder;
     use crate::traits::{Embedder, MemoryPayload};
     use std::sync::atomic::{AtomicBool, Ordering};
+    pub(crate) use support::FlakyStore;
 
     const NS: &str = "LifecycleNs";
     const NOW: i64 = 1_800_000_000;
@@ -2246,208 +2250,6 @@ pub(crate) mod tests {
         .await
     }
 
-    /// A store that fails its writes or its listing on demand. With
-    /// `fail_write_id` set, only that one task's write fails — the partial
-    /// landing an `error` reply mid-report produces (P2-12).
-    pub(crate) struct FlakyStore {
-        pub(crate) inner: Arc<dyn VectorStore>,
-        pub(crate) fail_writes: AtomicBool,
-        pub(crate) fail_list: AtomicBool,
-        pub(crate) fail_write_id: std::sync::Mutex<Option<String>>,
-        /// A listing taken earlier, returned instead of a fresh one.
-        pub(crate) stale_list: std::sync::Mutex<Option<Vec<crate::traits::SearchResult>>>,
-    }
-
-    impl crate::traits::AsAny for FlakyStore {
-        fn as_any(&self) -> &dyn std::any::Any {
-            self
-        }
-    }
-
-    #[async_trait::async_trait]
-    impl VectorStore for FlakyStore {
-        async fn init(&self, namespace: &str) -> anyhow::Result<()> {
-            self.inner.init(namespace).await
-        }
-
-        async fn active_generation_snapshot(
-            &self,
-            namespace: &str,
-        ) -> anyhow::Result<Vec<(String, u64, u64)>> {
-            self.inner.active_generation_snapshot(namespace).await
-        }
-
-        async fn upsert(
-            &self,
-            namespace: &str,
-            id: &str,
-            vector: Vec<f32>,
-            payload: crate::traits::MemoryPayload,
-        ) -> anyhow::Result<crate::traits::UpsertReport> {
-            let only_this = self
-                .fail_write_id
-                .lock()
-                .map(|held| held.as_deref() == Some(id))
-                .unwrap_or(false);
-            if self.fail_writes.load(Ordering::SeqCst) || only_this {
-                anyhow::bail!("injected write failure for {id}");
-            }
-            self.inner.upsert(namespace, id, vector, payload).await
-        }
-
-        async fn search(
-            &self,
-            namespace: &str,
-            vector: Vec<f32>,
-            limit: usize,
-            include_tasks: bool,
-            include_archived: bool,
-        ) -> anyhow::Result<Vec<crate::traits::SearchResult>> {
-            self.inner
-                .search(namespace, vector, limit, include_tasks, include_archived)
-                .await
-        }
-
-        async fn delete(&self, namespace: &str, id: &str) -> anyhow::Result<()> {
-            self.inner.delete(namespace, id).await
-        }
-
-        async fn clear_ingested(&self, namespace: &str) -> anyhow::Result<()> {
-            self.inner.clear_ingested(namespace).await
-        }
-
-        async fn reconcile_declared_edges(
-            &self,
-            namespace: &str,
-            id: &str,
-            rel_type: &str,
-            keep: &[String],
-        ) -> anyhow::Result<usize> {
-            self.inner
-                .reconcile_declared_edges(namespace, id, rel_type, keep)
-                .await
-        }
-
-        async fn relink_edges(&self, namespace: &str, source_key: &str) -> anyhow::Result<usize> {
-            self.inner.relink_edges(namespace, source_key).await
-        }
-
-        async fn begin_generation(&self, namespace: &str, source_key: &str) -> anyhow::Result<u64> {
-            self.inner.begin_generation(namespace, source_key).await
-        }
-
-        async fn publish_generation(
-            &self,
-            namespace: &str,
-            source_key: &str,
-            generation: u64,
-        ) -> anyhow::Result<()> {
-            self.inner
-                .publish_generation(namespace, source_key, generation)
-                .await
-        }
-
-        async fn abort_generation(
-            &self,
-            namespace: &str,
-            source_key: &str,
-            generation: u64,
-        ) -> anyhow::Result<()> {
-            self.inner
-                .abort_generation(namespace, source_key, generation)
-                .await
-        }
-
-        async fn active_generation(
-            &self,
-            namespace: &str,
-            source_key: &str,
-        ) -> anyhow::Result<u64> {
-            self.inner.active_generation(namespace, source_key).await
-        }
-
-        async fn generation_nodes(
-            &self,
-            namespace: &str,
-            generation: u64,
-        ) -> anyhow::Result<Vec<String>> {
-            self.inner.generation_nodes(namespace, generation).await
-        }
-
-        async fn list(
-            &self,
-            namespace: &str,
-            user_id: Option<&str>,
-            memory_type: Option<&str>,
-        ) -> anyhow::Result<Vec<crate::traits::SearchResult>> {
-            if self.fail_list.load(Ordering::SeqCst) {
-                anyhow::bail!("injected list failure");
-            }
-            if let Some(rows) = self.stale_list.lock().unwrap().clone() {
-                return Ok(rows);
-            }
-            self.inner.list(namespace, user_id, memory_type).await
-        }
-
-        async fn generation_summary(
-            &self,
-            namespace: &str,
-            generation: u64,
-        ) -> anyhow::Result<Vec<crate::traits::GenerationRow>> {
-            self.inner.generation_summary(namespace, generation).await
-        }
-
-        async fn get(
-            &self,
-            namespace: &str,
-            id: &str,
-        ) -> anyhow::Result<Option<(Vec<f32>, crate::traits::MemoryPayload)>> {
-            self.inner.get(namespace, id).await
-        }
-
-        async fn relocate(
-            &self,
-            id: &str,
-            from: &str,
-            to: &str,
-        ) -> anyhow::Result<crate::traits::RelocateOutcome> {
-            self.inner.relocate(id, from, to).await
-        }
-
-        async fn list_namespaces(&self) -> anyhow::Result<Vec<String>> {
-            self.inner.list_namespaces().await
-        }
-
-        async fn export_graph(
-            &self,
-            include_retired: bool,
-            include_archived: bool,
-            project_contexts: &std::collections::HashMap<String, std::path::PathBuf>,
-            anchor_override: Option<&crate::source_context::ScopedAnchorOverride>,
-        ) -> anyhow::Result<serde_json::Value> {
-            self.inner
-                .export_graph(
-                    include_retired,
-                    include_archived,
-                    project_contexts,
-                    anchor_override,
-                )
-                .await
-        }
-
-        async fn increment_access_count(&self, namespace: &str, id: &str) -> anyhow::Result<()> {
-            self.inner.increment_access_count(namespace, id).await
-        }
-
-        async fn export_database(&self, dir: &str) -> anyhow::Result<()> {
-            self.inner.export_database(dir).await
-        }
-
-        async fn checkpoint(&self) -> anyhow::Result<()> {
-            self.inner.checkpoint().await
-        }
-    }
-
     /// A start's word that it replaces a session is no proof: without the
     /// daemon's own record of that session's end, its live claim stays put.
     #[tokio::test]
@@ -2493,109 +2295,6 @@ pub(crate) mod tests {
         );
     }
 
-    /// A task replaced after the session listing is closed: an end or a
-    /// handover that reads it under the lock leaves it as it is, since its
-    /// claim lives on in the replacement. The end goes on to the replacement
-    /// in the same pass; the handover is not acknowledged, so its replay
-    /// finds the replacement.
-    #[tokio::test]
-    async fn session_writes_skip_a_task_replaced_after_the_listing() {
-        let f = fixture().await;
-        seed(&f.store, "t-1", ("ses-a", None), &f.root(), NOW).await;
-        seed(&f.store, "t-2", ("ses-b", None), &f.root(), NOW).await;
-        send(&f, "admin", event("end", "ses-b", &f.root()), NOW + 1).await;
-        let flaky = Arc::new(FlakyStore {
-            inner: f.store.clone(),
-            fail_writes: AtomicBool::new(false),
-            fail_list: AtomicBool::new(false),
-            fail_write_id: std::sync::Mutex::new(None),
-            stale_list: std::sync::Mutex::new(None),
-        });
-        let store: Arc<dyn VectorStore> = flaky.clone();
-        let listing = f.store.list(NS, None, Some("task")).await.unwrap();
-        // t-1's replacement carries the claim, as a supersede leaves it.
-        let (vector, row) = f.store.get(NS, "t-1").await.unwrap().unwrap();
-        f.store.upsert(NS, "t-1-new", vector, row).await.unwrap();
-        for id in ["t-1", "t-2"] {
-            let (vector, mut row) = f.store.get(NS, id).await.unwrap().unwrap();
-            row.metadata["valid_to"] = json!(NOW - 10);
-            row.metadata["superseded_by"] = json!(format!("{id}-new"));
-            f.store.upsert(NS, id, vector, row).await.unwrap();
-        }
-        *flaky.stale_list.lock().unwrap() = Some(listing);
-        let (_, t1) = f.store.get(NS, "t-1").await.unwrap().unwrap();
-        let (_, t2) = f.store.get(NS, "t-2").await.unwrap().unwrap();
-
-        let end = SessionEvent::from_json(&event("end", "ses-a", &f.root()));
-        let ended = handle_session_event_at(end, store.clone(), "admin", NOW + 5).await;
-        assert_eq!(
-            ended["ok"],
-            json!(true),
-            "the end reaches the replacement: {ended}"
-        );
-        assert!(
-            claim_of(&f.store, "t-1-new").await.ended.is_some(),
-            "the replacement's claim is ended: {ended}"
-        );
-        let mut start = event("start", "ses-c", &f.root());
-        start["replaces"] = json!("ses-b");
-        let started = handle_session_event_at(
-            SessionEvent::from_json(&start),
-            store.clone(),
-            "admin",
-            NOW + 6,
-        )
-        .await;
-        assert_eq!(
-            started["ok"],
-            json!(false),
-            "the start is replayed: {started}"
-        );
-
-        let (_, t1_after) = f.store.get(NS, "t-1").await.unwrap().unwrap();
-        let (_, t2_after) = f.store.get(NS, "t-2").await.unwrap().unwrap();
-        assert_eq!(t1_after.metadata, t1.metadata);
-        assert_eq!(t2_after.metadata, t2.metadata);
-    }
-
-    /// An end that follows a replaced row leaves a replacement another
-    /// session holds exactly as it is.
-    #[tokio::test]
-    async fn a_session_end_leaves_another_sessions_replacement_alone() {
-        let f = fixture().await;
-        seed(&f.store, "t-1", ("ses-a", None), &f.root(), NOW).await;
-        seed(&f.store, "t-1-new", ("ses-b", None), &f.root(), NOW).await;
-        let flaky = Arc::new(FlakyStore {
-            inner: f.store.clone(),
-            fail_writes: AtomicBool::new(false),
-            fail_list: AtomicBool::new(false),
-            fail_write_id: std::sync::Mutex::new(None),
-            stale_list: std::sync::Mutex::new(None),
-        });
-        let store: Arc<dyn VectorStore> = flaky.clone();
-        let listing = f.store.list(NS, None, Some("task")).await.unwrap();
-        let (vector, mut row) = f.store.get(NS, "t-1").await.unwrap().unwrap();
-        row.metadata["valid_to"] = json!(NOW - 10);
-        row.metadata["superseded_by"] = json!("t-1-new");
-        f.store.upsert(NS, "t-1", vector, row).await.unwrap();
-        *flaky.stale_list.lock().unwrap() = Some(listing);
-        let (_, before) = f.store.get(NS, "t-1-new").await.unwrap().unwrap();
-
-        let end = SessionEvent::from_json(&event("end", "ses-a", &f.root()));
-        let ended = handle_session_event_at(end, store, "admin", NOW + 5).await;
-        assert_eq!(ended["ok"], json!(true), "{ended}");
-        assert!(
-            !ended["did"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|d| d["task_id"] == json!("t-1-new")),
-            "{ended}"
-        );
-        let (_, after) = f.store.get(NS, "t-1-new").await.unwrap().unwrap();
-        assert_eq!(after.metadata, before.metadata);
-    }
-
     /// A write the store refuses is not acknowledged, so the plugin keeps
     /// the report; the replay finishes the work, and a replay of a report
     /// already applied changes nothing.
@@ -2603,13 +2302,8 @@ pub(crate) mod tests {
     async fn a_failed_write_is_not_acknowledged_and_a_replay_is_harmless() {
         let f = fixture().await;
         seed(&f.store, "t-1", ("ses-a", None), &f.root(), NOW).await;
-        let flaky = Arc::new(FlakyStore {
-            inner: f.store.clone(),
-            fail_writes: AtomicBool::new(true),
-            fail_list: AtomicBool::new(false),
-            fail_write_id: std::sync::Mutex::new(None),
-            stale_list: std::sync::Mutex::new(None),
-        });
+        let flaky = Arc::new(FlakyStore::over(f.store.clone()));
+        flaky.fail_writes.store(true, Ordering::SeqCst);
         let store: Arc<dyn VectorStore> = flaky.clone();
         let end = SessionEvent::from_json(&event("end", "ses-a", &f.root()));
         let reply = handle_session_event_at(end.clone(), store.clone(), "admin", NOW + 5).await;
@@ -3513,12 +3207,8 @@ pub(crate) mod tests {
         let now = chrono::Utc::now().timestamp();
         seed(&f.store, "t-1", ("ses-a", None), &f.root(), now).await;
         seed(&f.store, "t-2", ("ses-a", None), &f.root(), now).await;
-        let flaky = Arc::new(FlakyStore {
-            inner: f.store.clone(),
-            fail_writes: AtomicBool::new(true),
-            fail_list: AtomicBool::new(false),
-            fail_write_id: std::sync::Mutex::new(None),
-        });
+        let flaky = Arc::new(FlakyStore::over(f.store.clone()));
+        flaky.fail_writes.store(true, Ordering::SeqCst);
         let store: Arc<dyn VectorStore> = flaky.clone();
         let ledger = crate::context::delivered::DeliveredLedger::default();
         deliver_to(&ledger, "ses-a");
@@ -5651,13 +5341,8 @@ pub(crate) mod tests {
         let f = fixture().await;
         seed(&f.store, "t-1", ("ses-a", None), &f.root(), NOW).await;
         seed(&f.store, "t-2", ("ses-a", None), &f.root(), NOW).await;
-        let flaky = Arc::new(FlakyStore {
-            inner: f.store.clone(),
-            fail_writes: AtomicBool::new(false),
-            fail_list: AtomicBool::new(false),
-            fail_write_id: std::sync::Mutex::new(Some("t-2".to_string())),
-            stale_list: std::sync::Mutex::new(None),
-        });
+        let flaky = Arc::new(FlakyStore::over(f.store.clone()));
+        *flaky.fail_write_id.lock().unwrap() = Some("t-2".to_string());
         let store: Arc<dyn VectorStore> = flaky.clone();
         let end = SessionEvent::from_json(&event("end", "ses-a", &f.root()));
         let reply = handle_session_event_at(end.clone(), store.clone(), "admin", NOW + 5).await;
@@ -5692,13 +5377,8 @@ pub(crate) mod tests {
         let f = fixture().await;
         seed(&f.store, "t-1", ("ses-a", None), &f.root(), NOW).await;
         seed(&f.store, "t-2", ("ses-a", None), &f.root(), NOW).await;
-        let flaky = Arc::new(FlakyStore {
-            inner: f.store.clone(),
-            fail_writes: AtomicBool::new(false),
-            fail_list: AtomicBool::new(false),
-            fail_write_id: std::sync::Mutex::new(Some("t-2".to_string())),
-            stale_list: std::sync::Mutex::new(None),
-        });
+        let flaky = Arc::new(FlakyStore::over(f.store.clone()));
+        *flaky.fail_write_id.lock().unwrap() = Some("t-2".to_string());
         let store: Arc<dyn VectorStore> = flaky.clone();
         let end = SessionEvent::from_json(&event("end", "ses-a", &f.root()));
         let reply = handle_session_event_at(end.clone(), store.clone(), "admin", NOW + 5).await;

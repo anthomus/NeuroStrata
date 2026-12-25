@@ -1,0 +1,260 @@
+//! Tests of staged follow-up tasks taken up, noted or completed around recovery.
+
+use super::*;
+use crate::task::graph_credit::claim_holder_session;
+
+/// A committed parked child that is reopened and claimed before
+/// recovery runs keeps its holder: the reopening write drops the staged
+/// flag, and recovery opens only a row still parked at done.
+#[tokio::test]
+async fn recovery_leaves_a_committed_child_that_was_taken_up() {
+    let store = store_with_namespace("MyProj").await;
+    let parent = create_task(&store, "MyProj", "parent", 2).await;
+    let mut task_meta = Map::new();
+    task_meta.insert("spawned_from".to_string(), json!(parent));
+    task_meta.insert("follow_up_staged".to_string(), json!(true));
+    task_meta.insert("status".to_string(), json!("done"));
+    let (child, _) = store_new_task(TaskWrite {
+        store: &store,
+        emb: &emb(),
+        namespace: "MyProj",
+        content: "committed child",
+        user_id: "unknown",
+        agent_name: None,
+        task_meta,
+        top_level: Map::new(),
+        surface: "test_follow_up",
+    })
+    .await
+    .expect("a staged child");
+    let (pvec, mut prow) = store.get("MyProj", &parent).await.unwrap().unwrap();
+    prow.metadata["task"]["committed_follow_ups"] = json!([child]);
+    store.upsert("MyProj", &parent, pvec, prow).await.unwrap();
+
+    let reply = handle_task_update(
+        json!({ "namespace": "MyProj", "id": child, "status": "open", "note": "taking it up" }),
+        emb(),
+        store.clone(),
+    )
+    .await;
+    assert!(!reply.starts_with("ERROR"), "{reply}");
+    let (_, reopened) = store.get("MyProj", &child).await.unwrap().unwrap();
+    assert!(
+        reopened.metadata["task"].get("follow_up_staged").is_none(),
+        "the reopening update drops the flag"
+    );
+    claim(&store, &child).await;
+    let (_, held) = store.get("MyProj", &child).await.unwrap().unwrap();
+    assert!(held.metadata["task"].get("follow_up_staged").is_none());
+    let pass = activate_legacy_staged_follow_ups(&store).await;
+    assert!(!pass.activated.contains(&child), "{:?}", pass.activated);
+    let (_, after) = store.get("MyProj", &child).await.unwrap().unwrap();
+    assert_eq!(after.metadata, held.metadata);
+
+    // A row an older build moved on with the flag still set keeps its
+    // status and holder; recovery removes only the flag.
+    let (vector, mut row) = store.get("MyProj", &child).await.unwrap().unwrap();
+    row.metadata["task"]["follow_up_staged"] = json!(true);
+    store.upsert("MyProj", &child, vector, row).await.unwrap();
+    let pass = activate_legacy_staged_follow_ups(&store).await;
+    assert!(
+        !pass.activated.contains(&child),
+        "a flag-only repair opens nothing"
+    );
+    let (_, after) = store.get("MyProj", &child).await.unwrap().unwrap();
+    assert_eq!(after.metadata["task"]["status"], json!("in_progress"));
+    assert!(after.metadata["task"].get("follow_up_staged").is_none());
+    assert_eq!(
+        claim_holder_session(&after),
+        claim_holder_session(&held),
+        "the holder survives recovery"
+    );
+
+    // A repeat claim by the holder that changes nothing else still drops
+    // a flag an older build left.
+    let (vector, mut row) = store.get("MyProj", &child).await.unwrap().unwrap();
+    row.metadata["task"]["follow_up_staged"] = json!(true);
+    store.upsert("MyProj", &child, vector, row).await.unwrap();
+    claim(&store, &child).await;
+    let (_, after) = store.get("MyProj", &child).await.unwrap().unwrap();
+    assert!(after.metadata["task"].get("follow_up_staged").is_none());
+
+    // A flagged child its holder completes before recovery stays done.
+    let (vector, mut row) = store.get("MyProj", &child).await.unwrap().unwrap();
+    row.metadata["task"]["follow_up_staged"] = json!(true);
+    store.upsert("MyProj", &child, vector, row).await.unwrap();
+    handle_task_complete(
+        json!({ "namespace": "MyProj", "id": child, "session_id": "ses_a", "memory": { "content": "what the child taught" } }),
+        emb(),
+        store.clone(),
+        None,
+        quiet_bus(),
+    )
+    .await
+    .expect("the holder completes the child");
+    let (_, done) = store.get("MyProj", &child).await.unwrap().unwrap();
+    assert!(done.metadata["task"].get("follow_up_staged").is_none());
+    let pass = activate_legacy_staged_follow_ups(&store).await;
+    assert!(!pass.activated.contains(&child), "{:?}", pass.activated);
+    assert_eq!(status_of(&store, "MyProj", &child).await, Status::Done);
+}
+
+/// A child an older build completed while keeping the staged flag is
+/// finished work: recovery drops the flag and leaves it done.
+#[tokio::test]
+async fn recovery_leaves_a_child_completed_before_the_upgrade() {
+    let store = store_with_namespace("MyProj").await;
+    let parent = create_task(&store, "MyProj", "parent", 2).await;
+    let mut task_meta = Map::new();
+    task_meta.insert("spawned_from".to_string(), json!(parent));
+    task_meta.insert("follow_up_staged".to_string(), json!(true));
+    task_meta.insert("status".to_string(), json!("done"));
+    task_meta.insert(
+        "history".to_string(),
+        json!([
+            { "from": "done", "to": "open", "note": "reopened" },
+            { "from": "open", "to": "in_progress", "note": "claimed" },
+            { "from": "in_progress", "to": "done", "note": "finished" }
+        ]),
+    );
+    let (child, _) = store_new_task(TaskWrite {
+        store: &store,
+        emb: &emb(),
+        namespace: "MyProj",
+        content: "finished child",
+        user_id: "unknown",
+        agent_name: None,
+        task_meta,
+        top_level: Map::new(),
+        surface: "test_follow_up",
+    })
+    .await
+    .expect("a staged child");
+    let (pvec, mut prow) = store.get("MyProj", &parent).await.unwrap().unwrap();
+    prow.metadata["task"]["committed_follow_ups"] = json!([child]);
+    store.upsert("MyProj", &parent, pvec, prow).await.unwrap();
+    let pass = activate_legacy_staged_follow_ups(&store).await;
+    assert!(!pass.activated.contains(&child), "{:?}", pass.activated);
+    let (_, after) = store.get("MyProj", &child).await.unwrap().unwrap();
+    assert_eq!(after.metadata["task"]["status"], json!("done"));
+    assert!(after.metadata["task"].get("follow_up_staged").is_none());
+    let (_, replacement) = {
+        let (_, row) = store.get("MyProj", &child).await.unwrap().unwrap();
+        let mut row = row;
+        row.metadata["task"]["follow_up_staged"] = json!(true);
+        (
+            (),
+            open_committed_follow_up(&child, row).expect("a completed child stays done"),
+        )
+    };
+    assert_eq!(replacement.metadata["task"]["status"], json!("done"));
+    assert!(replacement.metadata["task"]
+        .get("follow_up_staged")
+        .is_none());
+}
+
+/// History that does not name a real source status proves no
+/// completion: the child stays parked and recovery opens it.
+#[tokio::test]
+async fn malformed_history_does_not_mark_a_parked_child_completed() {
+    let store = store_with_namespace("MyProj").await;
+    let id = create_task(&store, "MyProj", "parked", 2).await;
+    let (_, base) = store.get("MyProj", &id).await.unwrap().unwrap();
+    for history in [
+        json!([{ "to": "done" }]),
+        json!([{ "from": "bogus", "to": "done" }]),
+        json!([{ "from": 3, "to": "done" }]),
+    ] {
+        let mut payload = base.clone();
+        payload.metadata["task"]["status"] = json!("done");
+        payload.metadata["task"]["follow_up_staged"] = json!(true);
+        payload.metadata["task"]["history"] = history.clone();
+        assert!(!completed_after_staging(&payload), "{history}");
+        let opened = open_committed_follow_up(&id, payload).expect("opens");
+        assert_eq!(
+            opened.metadata["task"]["status"],
+            json!("open"),
+            "{history}"
+        );
+    }
+}
+
+/// A note or field change on a committed child still parked at done
+/// keeps it parked, so recovery opens it and it can be claimed.
+#[tokio::test]
+async fn a_note_leaves_a_committed_child_parked_for_recovery() {
+    let store = store_with_namespace("MyProj").await;
+    let parent = create_task(&store, "MyProj", "parent", 2).await;
+    let mut task_meta = Map::new();
+    task_meta.insert("spawned_from".to_string(), json!(parent));
+    task_meta.insert("follow_up_staged".to_string(), json!(true));
+    task_meta.insert("status".to_string(), json!("done"));
+    let (child, _) = store_new_task(TaskWrite {
+        store: &store,
+        emb: &emb(),
+        namespace: "MyProj",
+        content: "parked child",
+        user_id: "unknown",
+        agent_name: None,
+        task_meta,
+        top_level: Map::new(),
+        surface: "test_follow_up",
+    })
+    .await
+    .expect("a staged child");
+    let (pvec, mut prow) = store.get("MyProj", &parent).await.unwrap().unwrap();
+    prow.metadata["task"]["committed_follow_ups"] = json!([child]);
+    store.upsert("MyProj", &parent, pvec, prow).await.unwrap();
+    let reply = handle_task_update(
+        json!({ "namespace": "MyProj", "id": child, "note": "a note", "priority": 1 }),
+        emb(),
+        store.clone(),
+    )
+    .await;
+    assert!(!reply.starts_with("ERROR"), "{reply}");
+    let (_, noted) = store.get("MyProj", &child).await.unwrap().unwrap();
+    assert_eq!(noted.metadata["task"]["follow_up_staged"], json!(true));
+    let pass = activate_legacy_staged_follow_ups(&store).await;
+    assert!(pass.activated.contains(&child), "{:?}", pass.activated);
+    assert_eq!(status_of(&store, "MyProj", &child).await, Status::Open);
+    claim(&store, &child).await;
+}
+
+/// A staged row that names no parent is parked: no update reaches it.
+#[tokio::test]
+async fn a_staged_row_without_a_parent_refuses_updates() {
+    let store = store_with_namespace("MyProj").await;
+    let mut meta = Map::new();
+    meta.insert("follow_up_staged".to_string(), json!(true));
+    let (child, _) = store_new_task(TaskWrite {
+        store: &store,
+        emb: &emb(),
+        namespace: "MyProj",
+        content: "parentless staged row",
+        user_id: "unknown",
+        agent_name: None,
+        task_meta: meta,
+        top_level: Map::new(),
+        surface: "task_follow_up",
+    })
+    .await
+    .expect("staged row");
+    let (_, payload) = store.get("MyProj", &child).await.unwrap().unwrap();
+    assert!(!follow_up_may_proceed(&store, "MyProj", &child, &payload)
+        .await
+        .unwrap());
+    let before = payload_rows(&store, "MyProj").await;
+    let reply = handle_task_update(
+        json!({ "namespace": "MyProj", "id": child, "note": "a note" }),
+        emb(),
+        store.clone(),
+    )
+    .await;
+    assert_eq!(
+        reply,
+        format!(
+            "ERROR: task {child} is a staged follow-up with no parent task and cannot be mutated until that completion commits."
+        )
+    );
+    assert_eq!(payload_rows(&store, "MyProj").await, before);
+}

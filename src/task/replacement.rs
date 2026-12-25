@@ -1,0 +1,139 @@
+//! Replaced tasks: refusing work on a replaced row, and the locks a task supersede holds.
+
+use super::*;
+
+/// The task that replaced this one, as its row names it. A blank id names
+/// none.
+pub(crate) fn replaced_by(payload: &MemoryPayload, now: i64) -> Option<&str> {
+    payload
+        .metadata
+        .get("superseded_by")
+        .and_then(Value::as_str)
+        .filter(|new| !new.trim().is_empty())
+        .filter(|_| gate::is_retired(&payload.metadata, now))
+}
+
+/// Why a replaced task can be neither claimed nor started.
+pub(super) fn refuse_replaced(task: &Task, now: i64) -> Option<String> {
+    let new = replaced_by(&task.payload, now)?;
+    Some(format!(
+        "ERROR: task {} was replaced by {new}. Claim {new} instead.",
+        task.id
+    ))
+}
+
+/// Why a replaced task cannot be completed: the supersede closed it, and the
+/// work finishes on the replacement.
+pub(super) fn refuse_completing_replaced(
+    id: &str,
+    payload: &MemoryPayload,
+    now: i64,
+) -> Option<String> {
+    let new = replaced_by(payload, now)?;
+    Some(format!(
+        "ERROR: task {id} was replaced by {new}. Complete {new} instead."
+    ))
+}
+
+/// [`load_task`] under the claim lock taken on `locked`. The read resolves the
+/// id again, and another spelling can now find a different row (a canonical
+/// row stored since an older binary left this one), whose claims the lock does
+/// not hold: nothing is changed then.
+pub(super) async fn load_locked_task(
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+    locked: &str,
+) -> Result<(Task, Vec<f32>), String> {
+    let (task, vector) = load_task(store, namespace, locked).await?;
+    if task.id != locked {
+        return Err(format!(
+            "ERROR: task {locked} changed while it was read; nothing was changed. Retry."
+        ));
+    }
+    Ok((task, vector))
+}
+
+/// The locks a task supersede holds from its locked read through the
+/// retirement, with the embedding made before they were taken.
+pub(crate) struct SupersedeLocks {
+    /// The row the first read found: the locks hold its claims.
+    pub(crate) locked: String,
+    pub(crate) embedded: Option<Vec<f32>>,
+    _claims: tokio::sync::OwnedMutexGuard<()>,
+    _parents: tokio::sync::OwnedMutexGuard<()>,
+}
+
+/// Why a supersede stops when the row it read (`read`) is not the one its
+/// task locks name: another spelling can resolve to a different row now (a
+/// canonical row stored meanwhile), whose claims these locks do not hold.
+pub(crate) fn refuse_other_row(
+    locks: Option<&SupersedeLocks>,
+    read: &str,
+    id: &str,
+) -> Option<String> {
+    locks.filter(|l| l.locked != read).map(|_| {
+        format!(
+            "Memory {} changed while it was read; nothing was changed. Retry the supersede.",
+            id
+        )
+    })
+}
+
+/// Takes a task supersede's locks. A task's replacement copies the old row,
+/// which is then retired in favor of it. A claim or update saved in between
+/// would be missing from the copy, and a parent move could make a loop once
+/// the old id maps to the new one. So a task supersede holds the task's claim
+/// lock and the namespace's parent lock (task_update's order) from the read
+/// that follows through the retirement. The embed reads only the caller's
+/// content, so it runs first and never holds either lock. A row the
+/// supersede's checks would refuse is not embedded, so their refusal comes
+/// even when the embedder is down; such a row, and any row that is not a
+/// live task, takes no locks (`None`). The error is the supersede's reply.
+pub(crate) async fn lock_task_supersede(
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+    id: &str,
+    arguments: &Value,
+    principal: &str,
+    emb: &Arc<dyn crate::traits::Embedder>,
+    content: &str,
+) -> Result<Option<SupersedeLocks>, String> {
+    match crate::server::lookup_effective_row(store.as_ref(), namespace, id).await {
+        Err(e) => Err(format!("Failed to read memory {}: {}", id, e)),
+        Ok(Some((effective, _, payload)))
+            if payload.memory_type == "task"
+                && payload.metadata.is_object()
+                && !crate::store::ladybug::is_retired_at(
+                    &payload.metadata,
+                    chrono::Utc::now().timestamp(),
+                )
+                && arguments.get("contained_by").is_none_or(Value::is_null)
+                && (!crate::rebac::has_access_list(&payload.metadata)
+                    || crate::rebac::can_write_memory(
+                        principal,
+                        &payload.user_id,
+                        &payload.metadata,
+                    )) =>
+        {
+            let embedded = match emb.embed(content).await {
+                Ok(v) => v,
+                Err(e) => {
+                    return Err(format!(
+                        "Failed to embed the new content, nothing was changed: {}",
+                        e
+                    ));
+                }
+            };
+            let (claims, parents) = (claim_lock(&effective), parent_lock(namespace));
+            let _claims = claims.lock_owned().await;
+            let _parents = parents.lock_owned().await;
+            Ok(Some(SupersedeLocks {
+                locked: effective,
+                embedded: Some(embedded),
+                _claims,
+                _parents,
+            }))
+        }
+        _ => Ok(None),
+    }
+}

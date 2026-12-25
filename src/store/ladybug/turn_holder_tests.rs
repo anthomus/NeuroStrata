@@ -1134,7 +1134,8 @@ fn every_spawned_task_names_its_store_caller() {
     fn rust_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
         for entry in std::fs::read_dir(dir).expect("read a source folder") {
             let path = entry.expect("a source entry").path();
-            if path.is_dir() {
+            // A `tests/` folder holds test modules only.
+            if path.is_dir() && !path.ends_with("tests") {
                 rust_files(&path, out);
             } else if path.extension().is_some_and(|e| e == "rs") {
                 out.push(path);
