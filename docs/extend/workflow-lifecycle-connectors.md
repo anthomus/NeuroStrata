@@ -50,6 +50,8 @@ The shipped implementations are:
 - **`GitWorkflowConnector`** — the default, preserving the pre-existing hardwired behavior
 - **`ManifestWorkflowConnector`** — a non-git connector that reads `.NeuroStrata/workflow-connector.json`
 
+`GitWorkflowConnector` runs git through `crate::paths::git_output`. That kills a git call only when the calling thread has set a deadline; the daemon's Golden Rules check sets one so a hung git cannot stall it, and every other caller runs git as before.
+
 ## Configuring Non-Git Workspaces (`.NeuroStrata/workflow-connector.json`)
 
 Non-git workspaces declare their connector in `.NeuroStrata/workflow-connector.json` (or via `NEUROSTRATA_WORKFLOW_CONNECTOR_FILE`):
