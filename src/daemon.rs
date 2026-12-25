@@ -6813,6 +6813,9 @@ mod tests {
     /// wrote is brought up to date after a rule correction, with no call from
     /// that folder's session.
     #[tokio::test(flavor = "multi_thread")]
+    // The process-global test lock must stay held across the whole async test;
+    // dropping it at an await would let parallel tests race the environment.
+    #[allow(clippy::await_holding_lock)]
     async fn daemon_start_spawns_rules_sync() {
         use crate::task::rules_sync::tests as rs;
         let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());

@@ -513,15 +513,92 @@ fn main_checkout_of_common(common: &Path) -> Option<PathBuf> {
     common.join("HEAD").exists().then(|| parent.to_path_buf())
 }
 
+thread_local! {
+    /// When set, the git commands this module and the gate scope run on this
+    /// thread are stopped (killed) at this moment. Unset, they run as long as
+    /// git takes, as before.
+    static GIT_DEADLINE: std::cell::Cell<Option<std::time::Instant>> =
+        const { std::cell::Cell::new(None) };
+    /// Whether a git command on this thread was stopped at its deadline.
+    static GIT_TIMED_OUT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `f` with every git command it starts on this thread stopped at
+/// `deadline`, for a caller that must not wait on a hung git (the daemon's
+/// periodic session-file check). Answers `f`'s result and whether any git
+/// command was stopped. Callers that do not use it are unaffected.
+pub(crate) fn with_git_deadline<R>(
+    deadline: std::time::Instant,
+    f: impl FnOnce() -> R,
+) -> (R, bool) {
+    struct Restore(Option<std::time::Instant>, bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            GIT_DEADLINE.with(|d| d.set(self.0));
+            GIT_TIMED_OUT.with(|t| t.set(self.1));
+        }
+    }
+    let previous = GIT_DEADLINE.with(|d| d.replace(Some(deadline)));
+    let was_timed_out = GIT_TIMED_OUT.with(|t| t.replace(false));
+    let _restore = Restore(previous, was_timed_out);
+    let out = f();
+    (out, GIT_TIMED_OUT.with(|t| t.get()))
+}
+
+/// `cmd.output()`, except under [`with_git_deadline`]: then the command is
+/// killed at the deadline and the answer is a `TimedOut` error. Its stderr is
+/// discarded in that case, as no caller here reads it.
+pub(crate) fn git_output(cmd: &mut std::process::Command) -> std::io::Result<std::process::Output> {
+    use std::io::Read;
+    let Some(deadline) = GIT_DEADLINE.with(|d| d.get()) else {
+        return cmd.output();
+    };
+    let mut child = cmd
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()?;
+    // Read on another thread so a large answer cannot fill the pipe and stall
+    // the child while this thread waits for it.
+    let reader = child.stdout.take().map(|mut out| {
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            let _ = out.read_to_end(&mut bytes);
+            bytes
+        })
+    });
+    loop {
+        if let Some(status) = child.try_wait()? {
+            let stdout = reader.and_then(|r| r.join().ok()).unwrap_or_default();
+            return Ok(std::process::Output {
+                status,
+                stdout,
+                stderr: Vec::new(),
+            });
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            GIT_TIMED_OUT.with(|t| t.set(true));
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "git did not finish before its deadline",
+            ));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
 /// The first (main) worktree git reports for the common git directory, or
 /// `None` when git is unavailable or this is not a usable repository.
 fn git_main_worktree(common: &Path) -> Option<PathBuf> {
-    let out = std::process::Command::new("git")
-        .arg("--git-dir")
-        .arg(common)
-        .args(["worktree", "list", "--porcelain"])
-        .output()
-        .ok()?;
+    let out = git_output(
+        std::process::Command::new("git")
+            .arg("--git-dir")
+            .arg(common)
+            .args(["worktree", "list", "--porcelain"]),
+    )
+    .ok()?;
     if !out.status.success() {
         return None;
     }

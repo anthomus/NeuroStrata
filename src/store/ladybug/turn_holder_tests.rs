@@ -821,6 +821,11 @@ const SPAWNS_WITHOUT_STORE: &[(&str, &str, &str)] = &[
             "canonicalizing a directory path",
         ),
         (
+            "src/paths.rs",
+            "std::thread::spawn(move || {",
+            "reading a bounded git command's output: a pipe, no store",
+        ),
+        (
             "src/procmem.rs",
             "Some(every) => tokio::spawn(run_sampler(log_path(), every, stop)),",
             "the memory sampler task",
