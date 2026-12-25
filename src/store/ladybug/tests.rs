@@ -24103,6 +24103,111 @@ async fn process_crash_during_publication_recovers_old_or_committed_generation()
     }
 }
 
+const NON_CAS_CRASH_TEST_NAME: &str =
+    "store::ladybug::tests::process_crash_during_non_cas_publication_recovers_old_or_committed_generation";
+
+/// Child half of the non-CAS crash fixture: publish generation 1, stage
+/// generation 2, then publish it with `publish_generation` while a phase
+/// barrier is armed for generation 2.
+async fn non_cas_publication_crash_child() {
+    let db = std::env::var(CRASH_DB_VAR).expect("the child is given a database path");
+    let store = LadybugStore::for_testing(&db, 4).expect("open the child store");
+    store.init("crashprobe").await.expect("create the schema");
+
+    let first = publish_fixture_generation(
+        &store,
+        "crashprobe",
+        PROBE_SOURCE,
+        &[("src/a.rs", "first generation")],
+    )
+    .await;
+    assert_eq!(first, 1, "the fixture starts at generation 1");
+    publish_fixture_generation(
+        &store,
+        "crashprobe",
+        PROBE_SOURCE,
+        &[
+            ("src/a.rs", "second generation"),
+            ("src/b.rs", "second file"),
+        ],
+    )
+    .await;
+}
+
+/// The unconditional `publish_generation` path has its own two barriers. A
+/// process killed at either must reopen on a whole generation.
+#[tokio::test]
+async fn process_crash_during_non_cas_publication_recovers_old_or_committed_generation() {
+    if std::env::var(CRASH_CHILD_VAR).as_deref() == Ok("1") {
+        non_cas_publication_crash_child().await;
+        // Reaching here means the barrier did not fire; the parent sees
+        // the child exit without a marker and fails the test.
+        return;
+    }
+
+    let exe = std::env::current_exe().expect("the test binary has a path");
+    for (phase, expected, expected_nodes) in [("staged", 1, 1), ("postcommit", 2, 2)] {
+        let root = tempfile::tempdir().expect("create the crash fixture directory");
+        let db = root.path().join("crash.lbug");
+        let marker = root.path().join(format!("reached-{phase}"));
+        let mut child = std::process::Command::new(&exe)
+            .arg("--exact")
+            .arg(NON_CAS_CRASH_TEST_NAME)
+            .arg("--nocapture")
+            .env(CRASH_CHILD_VAR, "1")
+            .env(CRASH_PHASE_VAR, phase)
+            .env(CRASH_GENERATION_VAR, "2")
+            .env(CRASH_MARKER_VAR, &marker)
+            .env(CRASH_DB_VAR, &db)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("start the crash child");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while !marker.exists() {
+            if let Some(status) = child.try_wait().expect("wait on the crash child") {
+                panic!("the child exited before the {phase} barrier: {status:?}");
+            }
+            if std::time::Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("the child did not reach the {phase} barrier within the deadline");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        child.kill().expect("kill the child at the phase barrier");
+        let status = child.wait().expect("reap the killed child");
+        assert!(
+            !status.success(),
+            "the fixture must kill the child, not let it finish: {status:?}"
+        );
+
+        let reopened = LadybugStore::for_testing(&db, 4).expect("reopen the store after the crash");
+        let active = reopened
+            .active_generation("crashprobe", PROBE_SOURCE)
+            .await
+            .expect("read the recovered active generation");
+        assert_eq!(active, expected, "{phase}: wrong recovered generation");
+        let visible = reopened
+            .list("crashprobe", None, None)
+            .await
+            .expect("list the visible rows");
+        assert_eq!(
+            visible.len(),
+            expected_nodes,
+            "{phase}: the visible rows are exactly the recovered generation"
+        );
+        assert!(
+            visible.iter().all(|row| {
+                crate::parser::ingest::split_scoped_id(&row.id)
+                    .is_some_and(|(_, generation, _)| generation == active)
+            }),
+            "{phase}: every visible row belongs to the active generation"
+        );
+    }
+}
+
 /// Abort is namespace-scoped: a foreign row whose id happens to start with
 /// the aborted prefix (a namespace containing the separator, a corrupt
 /// import) is neither listed nor deleted.
@@ -30851,9 +30956,14 @@ fn strip_cfg_test_range(
                 if !strip_opaque_macros {
                     out.extend_from_slice(&bytes[i..macro_end]);
                 }
-                i = macro_end;
-                continue;
+            } else {
+                // Allowlisted macro invocation: preserve invocation bytes verbatim in both
+                // projections instead of descending into argument tokens that may contain
+                // #[cfg(test)] misinterpreted as real cfg attributes.
+                out.extend_from_slice(&bytes[i..macro_end]);
             }
+            i = macro_end;
+            continue;
         }
         if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
             if let Some(ident_end) = rust_ident_end(bytes, i) {
@@ -35417,6 +35527,18 @@ fn wal_recovery_negative_census_preserves_macro_arguments() {
         .expect_err("module-tree negative census must fail on macro-hidden open");
     let _ = std::fs::remove_dir_all(&tree);
     assert!(tree_error.contains("every production open"), "{tree_error}");
+}
+
+#[test]
+fn local_macro_pattern_allowlisted_vec_preserves_open() {
+    let valid_wal = wal_recovery_source_fixture();
+    let modules = vec![(
+        "ladybug.rs".to_string(),
+        format!("{valid_wal}\nfn extra() {{ vec!(#[cfg(test)] Database::new(path, config)); }}\n"),
+    )];
+    let error = check_wal_recovery_modules_contract(&modules)
+        .expect_err("allowlisted macro arguments must stay visible in the negative census");
+    assert!(error.contains("every production open"), "{error}");
 }
 
 #[test]

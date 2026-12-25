@@ -19,7 +19,9 @@ import {
 } from '../../tests/fixtures/root-marker-layout.mjs'
 import {
   assertLeanPreToolUse,
-  runHookAgainstRecordingDaemon
+  runHookAgainstRecordingDaemon,
+  sessionReportCall,
+  sessionReportReply
 } from '../../tests/fixtures/hook-runner-daemon.mjs'
 import plugin, {
   detectTaskIntentsLocal,
@@ -1680,7 +1682,8 @@ function lifecycleStandIn(mode) {
     let body = ''
     req.on('data', (c) => (body += c))
     req.on('end', () => {
-      if (req.url === '/session/event') {
+      const call = sessionReportCall(body)
+      if (call) {
         if (mode === 'hang') return
         if (typeof mode === 'number') {
           res.writeHead(mode)
@@ -1688,7 +1691,7 @@ function lifecycleStandIn(mode) {
           return
         }
         res.writeHead(200, { 'Content-Type': 'application/json' })
-        res.end(JSON.stringify(mode))
+        res.end(JSON.stringify(sessionReportReply(call.id, mode)))
         return
       }
       res.writeHead(503)
@@ -1802,10 +1805,15 @@ test("a pending report goes out before the agent's own prefixed MCP call", async
     let body = ''
     req.on('data', (c) => (body += c))
     req.on('end', () => {
-      seen.push(req.url === '/session/event' ? JSON.parse(body) : req.url)
-      if (req.url === '/session/event') {
+      const call = sessionReportCall(body)
+      seen.push(call ? call.report : req.url)
+      if (call) {
         res.writeHead(200, { 'Content-Type': 'application/json' })
-        res.end(JSON.stringify({ ok: true, did: [], skipped: null }))
+        res.end(
+          JSON.stringify(
+            sessionReportReply(call.id, { ok: true, did: [], skipped: null })
+          )
+        )
         return
       }
       res.writeHead(503)
