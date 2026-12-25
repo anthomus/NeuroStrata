@@ -183,5 +183,4 @@ a fix that cannot reasonably live elsewhere; say so in the pull request. Remove 
 | `src/graphql/mod.rs`                                | 3,220  |
 | `src/store/wal_accounting.rs`                       | 3,157  |
 | `src/paths.rs`                                      | 3,124  |
-| `scripts/smoke-test.mjs`                            | 3,109  |
 | `tests/lean_parity_test.rs`                         | 3,009  |

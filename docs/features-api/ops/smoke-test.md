@@ -205,9 +205,6 @@ script:
 - `opencode after-compact` and `opencode-code after-compact`: after OpenCode
   compacts, the next request does not
   carry the handoff note. Claude Code and Codex do.
-- `claude file-memory` and `codex file-memory`: the plugin sends a known epoch
-  of 0 from a process that has seen none, and Claude Code and Codex start a new
-  process for every hook, so the fact is sent again on every touch.
 - `mid-rule`, in every agent: NeuroStrata does not yet send a corrected
   rule to sessions that are already running.
 - `worktree-compact` and `worktree-end`, in Claude Code and OpenCode: the
