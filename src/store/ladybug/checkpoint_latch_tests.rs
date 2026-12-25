@@ -469,6 +469,14 @@ async fn a_storage_failure_of_our_checkpoint_latches() {
     );
     assert_eq!(setting(&store, "auto_checkpoint").await, "false");
     assert_eq!(setting(&store, "force_checkpoint_on_close").await, "false");
+
+    // The next checkpoint is skipped, and its error names the storage
+    // recovery, not the buffer pool's.
+    use crate::traits::VectorStore;
+    let skipped = store.checkpoint().await.expect_err("the latch skips it");
+    let text = skipped.to_string();
+    assert!(text.contains("storage error"), "{text}");
+    assert!(!text.contains("BUFFER_POOL"), "{text}");
 }
 
 /// A wait for open transactions is not a storage failure: it must not stop
@@ -495,8 +503,10 @@ async fn a_transaction_timeout_does_not_latch() {
     assert_eq!(setting(&store, "auto_checkpoint").await, "true");
 }
 
-/// A write whose post-commit checkpoint failed with a storage error latches,
-/// reached the way a real write reaches it: as the error `with_conn` returns.
+/// A write whose forced post-commit checkpoint failed with a storage error
+/// latches. The error is the one `with_conn` hands on, worded as lbug 0.23.1
+/// words it (transaction_manager.cpp). Unlike a pool failure, it arms no
+/// standalone probe: a retry would fail the same way and grow the files.
 #[tokio::test]
 async fn a_post_commit_storage_failure_reported_by_a_write_latches() {
     let _guard = counter_lock().await;
@@ -506,8 +516,10 @@ async fn a_post_commit_storage_failure_reported_by_a_write_latches() {
     let result: Result<()> = store
         .with_conn(|_| {
             Err(anyhow::anyhow!(
-                "post-commit checkpoint failed: Storage exception: String dictionary index is \
-                 outside the offset table."
+                "Query execution failed: Transaction committed successfully, but the checkpoint \
+                 it requires failed. Its changes are not in the WAL and may be lost on restart \
+                 unless a later CHECKPOINT succeeds; run CHECKPOINT rather than the statement \
+                 again: Storage exception: String dictionary index is outside the offset table."
             ))
         })
         .await;
@@ -515,6 +527,10 @@ async fn a_post_commit_storage_failure_reported_by_a_write_latches() {
     assert!(
         store.checkpoints.is_stopped(),
         "a post-commit storage failure must latch"
+    );
+    assert!(
+        !store.checkpoints.take_probe(),
+        "a storage failure arms no probe"
     );
     assert_eq!(setting(&store, "auto_checkpoint").await, "false");
     assert_eq!(setting(&store, "force_checkpoint_on_close").await, "false");

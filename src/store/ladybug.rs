@@ -484,18 +484,33 @@ impl Drop for LadybugStore {
             // Nothing retries the checkpoint: a retry is what grew
             // ladybug.db on the way into the latch (#198). Say what the
             // operator is left with, since this is a clean close.
-            eprintln!(
-                "WARNING: closing with checkpoints stopped after a buffer-pool failure. The writes \
-                 stay in the write-ahead log, so the next open replays them and reports an unclean \
-                 shutdown. That report is expected here: restart with a larger pool \
-                 (NEUROSTRATA_BUFFER_POOL_BYTES or store.buffer_pool_bytes; 0 lets the \
-                 engine size it) and the log is checkpointed. See docs/ops/checkpoint-latch.md."
-            );
+            let recovery = match self.checkpoints.cause() {
+                Some(checkpoint::LatchingFailure::Storage) => {
+                    "after a storage error. The writes stay in the write-ahead log, so the next \
+                     open replays them and reports an unclean shutdown. That report is expected \
+                     here: keep the log, and free disk space if the disk is full"
+                }
+                _ => {
+                    "after a buffer-pool failure. The writes stay in the write-ahead log, so the \
+                     next open replays them and reports an unclean shutdown. That report is \
+                     expected here: restart with a larger pool (NEUROSTRATA_BUFFER_POOL_BYTES or \
+                     store.buffer_pool_bytes; 0 lets the engine size it) and the log is \
+                     checkpointed"
+                }
+            };
+            crate::util::stderr_line(format_args!(
+                "WARNING: closing with checkpoints stopped {recovery}. See \
+                 docs/features-api/ops/checkpoint-latch.md."
+            ));
             return;
         }
         if dirty {
             if let Ok(conn) = Connection::new(&self.db) {
-                if let Err(e) = conn.query("CHECKPOINT;") {
+                // Through the latch, so a failure that latches also turns off
+                // the engine's own checkpoint on close instead of retrying it.
+                if let checkpoint::CheckpointRun::Attempted(Err(e)) =
+                    checkpoint::guarded_checkpoint(&conn, &self.checkpoints)
+                {
                     tracing::warn!("LadybugStore drop CHECKPOINT failed: {e}");
                 }
             }
@@ -635,16 +650,18 @@ impl LadybugStore {
                 "A copy was kept at {:?} in case recovery is incomplete.",
                 active
             );
-            // A checkpoint that ran out of buffer pool latches checkpointing
-            // off for the rest of that process (#198, #211), so a clean close
-            // then leaves exactly this WAL behind. The shutdown was not
-            // unclean, so name the likelier cause with its recovery step.
+            // A checkpoint that ran out of buffer pool or failed with a
+            // storage error latches checkpointing off for the rest of that
+            // process (#198, #211), so a clean close then leaves exactly this
+            // WAL behind. The shutdown was not unclean, so name the likelier
+            // cause with its recovery step.
             eprintln!(
-                "If that process logged `checkpoints_stopped` or a checkpoint running out of \
-                 buffer pool, it stopped checkpointing on purpose and this log is what it left. \
-                 Restart with a larger pool (NEUROSTRATA_BUFFER_POOL_BYTES or \
-                 store.buffer_pool_bytes; 0 lets the engine size it) so the replay is \
-                 checkpointed; see docs/features-api/ops/checkpoint-latch.md."
+                "If that process logged `checkpoints_stopped`, it stopped checkpointing on purpose \
+                 and this log is what it left. After a checkpoint ran out of buffer pool, restart \
+                 with a larger pool (NEUROSTRATA_BUFFER_POOL_BYTES or store.buffer_pool_bytes; 0 \
+                 lets the engine size it) so the replay is checkpointed. After a storage error, \
+                 keep this log and free disk space if the disk was full. See \
+                 docs/features-api/ops/checkpoint-latch.md."
             );
         }
         let pre = (

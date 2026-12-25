@@ -1723,10 +1723,10 @@ pub(crate) async fn start_daemon_on(
                         match crate::storage::compute_storage_status(ls.local_path(), &hygiene) {
                             status if status.wal_warn_threshold_exceeded => {
                                 if !wal_warned {
-                                    eprintln!(
+                                    crate::util::stderr_line(format_args!(
                                         "WARNING: the WAL has grown to {} bytes, beyond the configured warn threshold ({}). Checkpoints remove it; growth between checkpoints is what needs watching.",
                                         status.wal_bytes, hygiene.wal_warn_bytes
-                                    );
+                                    ));
                                     wal_warned = true;
                                 }
                             }
@@ -1734,10 +1734,10 @@ pub(crate) async fn start_daemon_on(
                         }
                     }
                     if failures > 0 {
-                        eprintln!(
+                        crate::util::stderr_line(format_args!(
                             "Checkpoint succeeded after {} failed attempts; those writes are on disk now.",
                             failures
-                        );
+                        ));
                     }
                     failures = 0;
                     wait = CHECKPOINT_INTERVAL;
@@ -1814,7 +1814,9 @@ pub(crate) async fn start_daemon_on(
     loop {
         match vector_store.checkpoint().await {
             Ok(()) => {
-                eprintln!("Checkpoint complete. NeuroStrata Daemon stopped.");
+                crate::util::stderr_line(format_args!(
+                    "Checkpoint complete. NeuroStrata Daemon stopped."
+                ));
                 // Release the store lock deterministically: drop our handle to
                 // the database so the engine closes its files before exit,
                 // rather than relying on process teardown or stale-lock
@@ -1826,10 +1828,10 @@ pub(crate) async fn start_daemon_on(
                 failures += 1;
                 let wait = checkpoint_backoff(failures);
                 if tokio::time::Instant::now() + wait > deadline {
-                    eprintln!(
+                    crate::util::stderr_line(format_args!(
                         "ERROR: final checkpoint failed {} time(s), recent writes may be lost: {}",
                         failures, e
-                    );
+                    ));
                     drop(vector_store);
                     return Err(anyhow::anyhow!(
                         "final checkpoint failed after {} attempt(s): {}",
@@ -1837,12 +1839,12 @@ pub(crate) async fn start_daemon_on(
                         e
                     ));
                 }
-                eprintln!(
+                crate::util::stderr_line(format_args!(
                     "Final checkpoint refused (attempt {}), retrying in {}s: {}",
                     failures,
                     wait.as_secs(),
                     e
-                );
+                ));
                 tokio::time::sleep(wait).await;
             }
         }

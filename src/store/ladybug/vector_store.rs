@@ -612,10 +612,7 @@ impl VectorStore for LadybugStore {
         match checkpoint_run {
             // A skip is not a failed checkpoint: nothing was attempted (#211).
             CheckpointRun::Skipped => {
-                anyhow::bail!(
-                    "checkpoint skipped: an earlier one ran out of buffer pool and a retry would \
-                     grow ladybug.db; raise NEUROSTRATA_BUFFER_POOL_BYTES and restart"
-                );
+                anyhow::bail!("{}", self.checkpoints.skip_message());
             }
             CheckpointRun::Attempted(result) => {
                 crate::storage::snapshot::record_checkpoint_outcome(
@@ -651,10 +648,7 @@ impl VectorStore for LadybugStore {
                 if had_writes {
                     self.dirty.mark();
                 }
-                anyhow::bail!(
-                    "checkpoint skipped: an earlier one ran out of buffer pool and a retry would \
-                     grow ladybug.db; raise NEUROSTRATA_BUFFER_POOL_BYTES and restart"
-                );
+                anyhow::bail!("{}", self.checkpoints.skip_message());
             }
             Ok(CheckpointRun::Attempted(result)) => {
                 crate::storage::snapshot::record_checkpoint_outcome(

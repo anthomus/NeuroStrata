@@ -31,6 +31,10 @@ pub(super) struct CheckpointLatch {
     /// taken (cleared) by the first attempt, so a second out-of-pool failure
     /// leaves the latch set and nothing retries -- the loop #198 removed.
     pub(super) probe: Arc<std::sync::atomic::AtomicBool>,
+    /// Why the latch engaged: 0 not engaged, 1 a full buffer pool, 2 a storage
+    /// error. Only the follow-up messages read it; each cause has its own
+    /// recovery.
+    cause: Arc<std::sync::atomic::AtomicU8>,
 }
 
 impl CheckpointLatch {
@@ -39,6 +43,32 @@ impl CheckpointLatch {
             store_path: Arc::new(store_path),
             stopped: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             probe: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            cause: Arc::new(std::sync::atomic::AtomicU8::new(0)),
+        }
+    }
+
+    /// The failure that engaged the latch, if it is set.
+    pub(super) fn cause(&self) -> Option<LatchingFailure> {
+        match self.cause.load(std::sync::atomic::Ordering::Acquire) {
+            1 => Some(LatchingFailure::PoolFull),
+            2 => Some(LatchingFailure::Storage),
+            _ => None,
+        }
+    }
+
+    /// The error a skipped checkpoint returns: what stopped checkpoints and
+    /// what the operator does about it.
+    pub(super) fn skip_message(&self) -> &'static str {
+        match self.cause() {
+            Some(LatchingFailure::Storage) => {
+                "checkpoint skipped: an earlier one failed with a storage error and a retry would \
+                 grow ladybug.db and its shadow file; keep the WAL, free disk space if the disk is \
+                 full, and restart"
+            }
+            _ => {
+                "checkpoint skipped: an earlier one ran out of buffer pool and a retry would \
+                 grow ladybug.db; raise NEUROSTRATA_BUFFER_POOL_BYTES and restart"
+            }
         }
     }
 
@@ -50,15 +80,27 @@ impl CheckpointLatch {
         self.stopped.load(std::sync::atomic::Ordering::Acquire)
     }
 
-    /// Latch after a buffer-pool failure. Returns whether this call engaged the
-    /// latch: a repeated failure finds it already set and changes nothing, so
-    /// the config CALLs and the warning stay once-per-process.
-    fn engage(&self, explicit: bool) -> bool {
+    /// Latch after a failure that latches. Returns whether this call engaged
+    /// the latch: a repeated failure finds it already set and changes nothing,
+    /// so the config CALLs and the warning stay once-per-process.
+    ///
+    /// The one standalone probe is armed only for a post-commit pool failure:
+    /// a standalone CHECKPOINT may fit a pool the write was also holding, but a
+    /// storage error fails it the same way and grows the files again.
+    fn engage(&self, kind: LatchingFailure, explicit: bool) -> bool {
         if self.stopped.swap(true, std::sync::atomic::Ordering::AcqRel) {
             return false;
         }
-        self.probe
-            .store(!explicit, std::sync::atomic::Ordering::Release);
+        let cause = match kind {
+            LatchingFailure::PoolFull => 1,
+            LatchingFailure::Storage => 2,
+        };
+        self.cause
+            .store(cause, std::sync::atomic::Ordering::Release);
+        self.probe.store(
+            !explicit && kind == LatchingFailure::PoolFull,
+            std::sync::atomic::Ordering::Release,
+        );
         crate::storage::snapshot::record_checkpoints_stopped(self.store_path(), true);
         true
     }
@@ -76,6 +118,7 @@ impl CheckpointLatch {
             .store(false, std::sync::atomic::Ordering::Release);
         self.stopped
             .store(false, std::sync::atomic::Ordering::Release);
+        self.cause.store(0, std::sync::atomic::Ordering::Release);
         crate::storage::snapshot::record_checkpoints_stopped(self.store_path(), false);
     }
 
@@ -109,6 +152,18 @@ pub(super) fn latching_failure(text: &str) -> Option<LatchingFailure> {
     }
 }
 
+/// Whether a write's error is the engine's post-commit checkpoint failing
+/// rather than the write itself. lbug 0.23.1 reports a forced post-commit
+/// checkpoint (COPY FROM, CREATE INDEX on a large ART) as "Transaction committed
+/// successfully, but the checkpoint it requires failed. ..."; the older marker
+/// is kept for callers that wrap the failure themselves. Its automatic
+/// post-commit checkpoint only prints a warning to stderr, which NeuroStrata
+/// cannot see.
+fn is_post_commit_checkpoint_failure(text: &str) -> bool {
+    text.contains("but the checkpoint it requires failed")
+        || text.contains("post-commit checkpoint failed")
+}
+
 /// After a checkpoint fails in a way a retry repeats, stop checkpointing for
 /// the rest of this process (see [`CheckpointLatch`] and [`latching_failure`]).
 ///
@@ -124,7 +179,7 @@ pub(super) fn stop_checkpoints_after_failure(
     let Some(kind) = latching_failure(&text) else {
         return;
     };
-    if !(explicit || text.contains("post-commit checkpoint failed")) || !latch.engage(explicit) {
+    if !(explicit || is_post_commit_checkpoint_failure(&text)) || !latch.engage(kind, explicit) {
         return;
     }
     if let Err(e) = conn.query("CALL auto_checkpoint=false") {
@@ -174,8 +229,8 @@ fn re_enable_checkpoints(conn: &Connection, latch: &CheckpointLatch) {
     }
     latch.clear();
     tracing::info!(
-        "a checkpoint fit the buffer pool again; the engine's checkpointing is back on and the \
-         buffer-pool latch is cleared"
+        "a checkpoint succeeded again; the engine's checkpointing is back on and the checkpoint \
+         latch is cleared"
     );
 }
 

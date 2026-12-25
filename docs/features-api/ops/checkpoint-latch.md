@@ -45,8 +45,8 @@ the recovery step.
 
 ### One standalone attempt is still allowed
 
-A failure that comes from a write's *post-commit* checkpoint leaves one
-standalone attempt armed, because that checkpoint runs inside the write with the
+A buffer-pool failure that comes from a write's *post-commit* checkpoint leaves
+one standalone attempt armed, because that checkpoint runs inside the write with the
 write's memory already held, while a standalone CHECKPOINT afterwards has the
 pool to itself and may well fit. If that one attempt succeeds, the engine's
 checkpointing is turned back on
@@ -54,7 +54,8 @@ checkpointing is turned back on
 latch is cleared.
 
 If it fails again, the latch stays and nothing retries. There is no retry loop:
-the attempt is armed once per latch, not per interval.
+the attempt is armed once per latch, not per interval. A storage failure arms no
+attempt: a standalone CHECKPOINT fails the same way and grows the files again.
 
 ## 2. What it costs while it is set
 
