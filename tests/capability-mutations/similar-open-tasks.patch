@@ -1,0 +1,11 @@
+--- a/src/task/mod.rs
++++ b/src/task/mod.rs
+@@ -8749,7 +8749,7 @@ pub async fn task_create_with_delivery(
+                     "task": task_summary(&id, &payload, false),
+                     "redactions": redactions_json(&redactions),
+                 });
+-                similar_tasks::insert_into_reply(&mut reply, similar);
++                let _ = similar; // mutation: drop the similar-task list
+                 return encode_task_reply(reply);
+             }
+             let (mut hits_json, subagent_prompt) =

@@ -320,7 +320,7 @@ impl StoreIdentityMarker {
         marker
     }
 
-    fn from_descriptor(descriptor: &crate::traits::EmbeddingDescriptor) -> Self {
+    pub(super) fn from_descriptor(descriptor: &crate::traits::EmbeddingDescriptor) -> Self {
         Self {
             marker_version: STORE_IDENTITY_MARKER_VERSION,
             provider: descriptor.provider.clone(),
