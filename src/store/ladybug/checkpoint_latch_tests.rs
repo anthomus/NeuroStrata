@@ -189,7 +189,7 @@ async fn a_skipped_checkpoint_counts_as_a_skip_not_a_failure() {
     let latch = store.checkpoints.clone();
     store
         .with_conn(move |conn| {
-            stop_checkpoints_after_pool_failure(conn, &latch, &pool_error(), true);
+            stop_checkpoints_after_failure(conn, &latch, &pool_error(), true);
             Ok(())
         })
         .await
@@ -239,7 +239,7 @@ async fn a_successful_checkpoint_after_the_latch_reenables_the_engine() {
     let latch = store.checkpoints.clone();
     store
         .with_conn(move |conn| {
-            stop_checkpoints_after_pool_failure(conn, &latch, &post_commit_pool_error(), false);
+            stop_checkpoints_after_failure(conn, &latch, &post_commit_pool_error(), false);
             Ok(())
         })
         .await
@@ -299,7 +299,7 @@ async fn a_repeated_out_of_pool_failure_keeps_the_latch() {
     let latch = store.checkpoints.clone();
     store
         .with_conn(move |conn| {
-            stop_checkpoints_after_pool_failure(conn, &latch, &post_commit_pool_error(), false);
+            stop_checkpoints_after_failure(conn, &latch, &post_commit_pool_error(), false);
             Ok(())
         })
         .await
@@ -311,7 +311,7 @@ async fn a_repeated_out_of_pool_failure_keeps_the_latch() {
     store
         .with_conn(move |conn| {
             assert!(latch.take_probe(), "the probe was armed");
-            stop_checkpoints_after_pool_failure(conn, &latch, &pool_error(), true);
+            stop_checkpoints_after_failure(conn, &latch, &pool_error(), true);
             Ok(())
         })
         .await
@@ -370,7 +370,7 @@ async fn a_clean_close_after_the_re_enable_leaves_no_write_ahead_log() {
                 conn.query("CALL auto_checkpoint=false")?;
                 conn.query("CREATE NODE TABLE L (id STRING, PRIMARY KEY (id))")?;
                 conn.query("CREATE (:L {id: 'a'})")?;
-                stop_checkpoints_after_pool_failure(conn, &latch, &post_commit_pool_error(), false);
+                stop_checkpoints_after_failure(conn, &latch, &post_commit_pool_error(), false);
                 Ok(())
             })
             .await
@@ -406,4 +406,93 @@ async fn a_clean_close_after_the_re_enable_leaves_no_write_ahead_log() {
         preserved.is_empty(),
         "the next open must not treat this close as unclean: {preserved:?}"
     );
+}
+
+/// Which checkpoint failures latch (neurostrata-i0oc). A pool failure did
+/// before; a storage failure now does too, because a retry repeats it and grows
+/// ladybug.db and its shadow file. A wait for open transactions does not.
+#[test]
+fn storage_and_disk_failures_latch_but_transaction_waits_do_not() {
+    use super::checkpoint::{latching_failure, LatchingFailure};
+    assert_eq!(
+        latching_failure(&pool_error().to_string()),
+        Some(LatchingFailure::PoolFull)
+    );
+    assert_eq!(
+        latching_failure(
+            "Query execution failed: Storage exception: String dictionary index is outside the \
+             offset table."
+        ),
+        Some(LatchingFailure::Storage)
+    );
+    assert_eq!(
+        latching_failure(
+            "IO exception: Cannot write to file. path: ladybug.db.shadow numBytesWritten: 0. \
+             Error 112: There is not enough space on the disk.."
+        ),
+        Some(LatchingFailure::Storage)
+    );
+    assert_eq!(
+        latching_failure(
+            "Timeout waiting for active transactions to leave the system before checkpointing."
+        ),
+        None
+    );
+    assert_eq!(latching_failure("the database is busy"), None);
+}
+
+/// Our CHECKPOINT failing with a storage error turns the engine's own
+/// checkpointing off, the same as a pool failure (neurostrata-i0oc). On
+/// 2026-12-24 the engine retried such a checkpoint after every commit and the
+/// shadow file reached 81 GB.
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn a_storage_failure_of_our_checkpoint_latches() {
+    let _guard = counter_lock().await;
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("ladybug.db");
+    let store = LadybugStore::for_testing(&path, 4).unwrap();
+    let latch = store.checkpoints.clone();
+    store
+        .with_conn(move |conn| {
+            let err = anyhow::anyhow!(
+                "Query execution failed: Storage exception: String dictionary index is outside \
+                 the offset table."
+            );
+            stop_checkpoints_after_failure(conn, &latch, &err, true);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert!(
+        store.checkpoints.is_stopped(),
+        "a storage failure must latch"
+    );
+    assert_eq!(setting(&store, "auto_checkpoint").await, "false");
+    assert_eq!(setting(&store, "force_checkpoint_on_close").await, "false");
+}
+
+/// A wait for open transactions is not a storage failure: it must not stop
+/// checkpoints, or one slow reader would switch them off until a restart.
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn a_transaction_timeout_does_not_latch() {
+    let _guard = counter_lock().await;
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("ladybug.db");
+    let store = LadybugStore::for_testing(&path, 4).unwrap();
+    let latch = store.checkpoints.clone();
+    store
+        .with_conn(move |conn| {
+            let err = anyhow::anyhow!(
+                "Timeout waiting for active transactions to leave the system before \
+                 checkpointing."
+            );
+            stop_checkpoints_after_failure(conn, &latch, &err, true);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert!(!store.checkpoints.is_stopped());
+    assert_eq!(setting(&store, "auto_checkpoint").await, "true");
 }

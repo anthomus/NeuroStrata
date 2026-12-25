@@ -188,7 +188,7 @@ pub struct LadybugStore {
     dimensions: usize,
     db: Arc<Database>,
     dirty: Arc<Dirty>,
-    /// Set by `stop_checkpoints_after_pool_failure`; no checkpoint runs after
+    /// Set by `stop_checkpoints_after_failure`; no checkpoint runs after
     /// it except one standalone probe (#198, #211).
     checkpoints: CheckpointLatch,
     /// LadybugDB allows exactly one write transaction and REFUSES a second
@@ -2418,7 +2418,7 @@ impl LadybugStore {
                 let _dirty = dirty.map(|dirty| MarkDirtyOnDrop { dirty });
                 let result = f(&conn);
                 if let Err(e) = &result {
-                    stop_checkpoints_after_pool_failure(&conn, &latch, e, false);
+                    stop_checkpoints_after_failure(&conn, &latch, e, false);
                 }
                 result
             })()
@@ -2538,7 +2538,7 @@ impl LadybugStore {
                 let conn = Connection::new(&db)?;
                 let result = f(&conn);
                 if let Err(e) = &result {
-                    stop_checkpoints_after_pool_failure(&conn, &latch, e, false);
+                    stop_checkpoints_after_failure(&conn, &latch, e, false);
                 }
                 result
             })()
@@ -7736,7 +7736,7 @@ pub use self::turn::{
 use self::wal_probe::{try_wal_pair_sizes, wal_pair_sizes, WalSide};
 
 use self::checkpoint::{
-    guarded_checkpoint, stop_checkpoints_after_pool_failure, CheckpointLatch, CheckpointRun,
+    guarded_checkpoint, stop_checkpoints_after_failure, CheckpointLatch, CheckpointRun,
 };
 
 pub(crate) use self::limits::StoreLimits;
