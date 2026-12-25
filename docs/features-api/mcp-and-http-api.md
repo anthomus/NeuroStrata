@@ -194,6 +194,8 @@ At startup the daemon refreshes the harness plugin files in the project it serve
 
 `storage status` has two provenance layers since #212. The path-only (no-open) surface — used by the CLI's dispatch and by callers that must not open the store — reports filesystem and store-state sidecar facts: `wal_bytes`, `wal_age_secs` (age of the active WAL, regular files only), `checkpoint_failures`, and the persisted `last_recovery { at, kind, wal_bytes }` history. The live-handle surface additionally owns `opened_via_recovery` and its kind _exclusively_: a verified live store never reports recovery because the sidecar holds a `last_recovery` entry. Identity writes (`has_data`, descriptor) and health writes (checkpoint health) are split (`write_store_state_identity` vs. the health writers), and a fresh process still reports the last real checkpoint because `record_checkpoint_outcome` persists to the sidecar (best effort, never propagated).
 
+`checkpoints_stopped` is true once this process has stopped checkpoints after a failure: a full buffer pool, or a `Storage exception` or `IO exception` from NeuroStrata's own CHECKPOINT. A CHECKPOINT that only times out waiting for open transactions does not stop them. A restart clears it; see [checkpoint-latch.md](ops/checkpoint-latch.md).
+
 ## Test-Only Model Environment Serialization
 
 Daemon-side tests that override the process-wide `NEUROSTRATA_MODEL` variable acquire the shared `MODEL_ENV_TEST_LOCK` for the whole test, so a parallel test cannot observe another test's model override. This is a test-harness guarantee only: no MCP tool or HTTP route changes.
