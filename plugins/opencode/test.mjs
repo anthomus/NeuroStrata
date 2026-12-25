@@ -2127,6 +2127,52 @@ test('opencode: an old stream that ends late leaves a newer one in charge', asyn
   }
 })
 
+for (const outcome of ['ended', 'failed'])
+  test(`opencode: an old stream that ends during a compaction leaves it to the newer one (${outcome})`, async () => {
+    const daemon = await handoffDaemon()
+    const root = canonicalTempDir('ns-opencode-compact-takeover-')
+    mkdirSync(join(root, '.git'))
+    mkdirSync(join(root, '.NeuroStrata'))
+    let newer
+    try {
+      const older = await openStreamSession(daemon, root)
+      older.send('session.created', {
+        sessionID: 'ses_kid',
+        parentID: 'ses_other',
+        location: { directory: tmpdir() }
+      })
+      await new Promise((r) => setTimeout(r, 50))
+      newer = await openStreamSession(daemon, root)
+      await newer.compacting('ses_h')
+      await older.close()
+      await new Promise((r) => setTimeout(r, 200))
+      assert.deepEqual(daemon.reports, [])
+      newer.send(`session.compaction.${outcome}`, { sessionID: 'ses_h' })
+      // A subagent only the old stream saw start, moved here.
+      newer.send('session.compaction.ended', { sessionID: 'ses_kid' })
+      newer.send('session.deleted', { sessionID: 'ses_kid' })
+      await settle(daemon.reports, outcome === 'ended' ? 3 : 1)
+      await new Promise((r) => setTimeout(r, 200))
+      assert.deepEqual(
+        daemon.reports.map((r) => [r.kind, r.session_id, r.recall_only]),
+        [
+          ...(outcome === 'ended'
+            ? [
+                ['compact', 'ses_h', undefined],
+                ['start', 'ses_h', undefined]
+              ]
+            : []),
+          ['compact', 'ses_kid', true]
+        ]
+      )
+    } finally {
+      daemon.close()
+      await newer?.close()
+      resetModuleState()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
 test('opencode: an event that comes during the wait does not hold up a second call', async () => {
   const daemon = await handoffDaemon({ state: { hang: true } })
   const root = canonicalTempDir('ns-opencode-compact-onewait-')

@@ -8933,9 +8933,12 @@ function memoriesForFileText(
  *  lifecycle (compaction included). */
 let openCodeSessionStream: unknown = null
 
-/** `stream` ended: the hook reports again, unless a newer stream took over. */
-function openCodeStreamEnded(stream: unknown): void {
-  if (openCodeSessionStream === stream) openCodeSessionStream = null
+/** `stream` ended: the hook reports again, unless a newer stream took over
+ *  (then false). */
+function openCodeStreamEnded(stream: unknown): boolean {
+  if (openCodeSessionStream !== stream) return false
+  openCodeSessionStream = null
+  return true
 }
 
 /** The session fields of a file-touch call; empty for a stateless one. */
@@ -13383,6 +13386,11 @@ const openCodeSessionsHere = new Set<string>()
  *  even after they move in. */
 const openCodeChildrenElsewhere = new Set<string>()
 
+/** Whether the stream or the saved parents told that this is a subagent. */
+function knownSubagent(session: string): boolean {
+  return sessionParents.has(session) || openCodeChildrenElsewhere.has(session)
+}
+
 export function openCodeSessionReport(
   event: unknown,
   folder: string,
@@ -13437,7 +13445,7 @@ export function openCodeSessionReport(
       // its file touches were recorded under its own id.
       if (
         elsewhere ||
-        sessionParents.has(session) ||
+        knownSubagent(session) ||
         notOurs.has(session) ||
         (!where && !openCodeSessionsHere.has(session))
       ) {
@@ -13448,8 +13456,9 @@ export function openCodeSessionReport(
       return report
     }
     case 'session.deleted': {
+      const subagent = knownSubagent(session)
       openCodeChildrenElsewhere.delete(session)
-      const notReported = notOurs.delete(session) || sessionParents.has(session)
+      const notReported = notOurs.delete(session) || subagent
       endedSessions.add(session)
       boundSessionParentCache(endedSessions)
       resolvedSessionRoots.delete(session)
@@ -13476,7 +13485,7 @@ export function openCodeSessionReport(
 }
 
 /** The report of a compaction no event tells of. As from the stream, a known
- *  subagent's resets its recall only, and no start follows it. */
+ *  subagent's is sent recall-only, and no start follows it. */
 function unstreamedCompaction(
   namespace: string,
   session: string,
@@ -13488,7 +13497,7 @@ function unstreamedCompaction(
     folder,
     kind: 'compact'
   }
-  if (sessionParents.has(session) || openCodeChildrenElsewhere.has(session))
+  if (knownSubagent(session))
     return { body: { ...body, recall_only: true }, startAfter: false }
   return { body, startAfter: sessionOwnsRootSlot(session) }
 }
@@ -13548,9 +13557,11 @@ export async function watchOpenCodeSessions(
   }
   // The compaction hook reports from here on, also while the last reports
   // still go out. No event will tell of the compactions still open, so they
-  // are reported now.
-  openCodeStreamEnded(stream)
-  for (const session of [...expectedCompactions.keys()]) {
+  // are reported now, unless a newer stream is there to tell.
+  const open = openCodeStreamEnded(stream)
+    ? [...expectedCompactions.keys()]
+    : []
+  for (const session of open) {
     const client = mcpClient
     const namespace = config.namespace
     if (!client || !namespace || notOurs.has(session)) {
