@@ -5,7 +5,6 @@
 crates/ontobug/src/ladybug.rs	4428
 plugins/core/index.ts	13529
 plugins/core/test.mjs	23003
-scripts/smoke-test.mjs	3109
 scripts/test_verify_store_split.py	10022
 scripts/verify-store-split.py	4873
 src/daemon.rs	8099
