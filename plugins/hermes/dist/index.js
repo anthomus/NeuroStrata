@@ -8697,6 +8697,7 @@ export function resetClientForTesting() {
     mcpClient = undefined;
     startHandoffsToShow.clear();
     openCodeSessionsHere.clear();
+    openCodeChildrenElsewhere.clear();
     pluginCtx = null;
     resetState();
 }
@@ -9122,7 +9123,9 @@ export async function sessionCompactionHandler(event, config) {
             namespace: config.namespace,
             session_id: sessionId,
             folder,
-            kind: 'compact'
+            kind: 'compact',
+            // As the stream does: a subagent's compaction resets its recall only.
+            ...(sessionParents.has(sessionId) ? { recall_only: true } : {})
         }, folder)
             .catch(() => undefined);
     }
@@ -10062,7 +10065,10 @@ export async function initialize(ctx) {
             // hook reports compactions again.
             const stream = ctx.event.subscribe();
             openCodeSessionStream = true;
-            void watchOpenCodeSessions(stream, projectRoot).finally(() => {
+            // Events name the folder a session runs in; `projectRoot` is the main
+            // checkout, so they differ in a linked worktree or a subfolder.
+            const sessionDir = asString(ctx?.location?.directory) ?? projectRoot;
+            void watchOpenCodeSessions(stream, projectRoot, sessionDir).finally(() => {
                 openCodeSessionStream = false;
             });
         }
@@ -10694,7 +10700,9 @@ export async function reportSessionStart(event, env = process.env) {
 }
 /**
  * Maps one OpenCode event-stream event to a lifecycle report for `folder`,
- * or undefined. `session.created` in the folder reports a start that
+ * or undefined. `sessionDir` is the folder this plugin instance's sessions
+ * run in, matched exactly: the stream carries every folder's events, and
+ * each folder has its own instance. `session.created` there reports a start that
  * replaces nothing (`/new` opens a new session beside the old one); a
  * subagent's child session (`parentID`) is not reported; its parent is
  * recorded, so its calls count as the parent's ([callerSession]). `session.compaction.ended` reports `compact`;
@@ -10709,7 +10717,10 @@ export async function reportSessionStart(event, env = process.env) {
  *  (#672 PR #631 P2-15) — never-seen sessions are reported under no
  *  folder at all. */
 const openCodeSessionsHere = new Set();
-export function openCodeSessionReport(event, folder, notOurs) {
+/** Subagent sessions seen starting in another folder: never reported here,
+ *  even after they move in. */
+const openCodeChildrenElsewhere = new Set();
+export function openCodeSessionReport(event, folder, notOurs, sessionDir = folder) {
     const e = asRecord(event);
     const data = asRecord(e.data);
     const session = asString(data.sessionID);
@@ -10717,8 +10728,12 @@ export function openCodeSessionReport(event, folder, notOurs) {
         return undefined;
     const where = asString(asRecord(data.location).directory) ??
         asString(asRecord(e.location).directory);
-    const elsewhere = where !== undefined && !sameFolder(where, folder);
+    const elsewhere = where !== undefined && !sameFolder(where, sessionDir);
     const base = { namespace: config.namespace, session_id: session, folder };
+    // An event that names this folder settles an earlier one that named
+    // another, or none. A subagent stays one wherever it moves.
+    if (where && !elsewhere && !openCodeChildrenElsewhere.has(session))
+        notOurs.delete(session);
     switch (asString(e.type)) {
         case 'session.created': {
             const parent = asString(data.parentID);
@@ -10734,6 +10749,8 @@ export function openCodeSessionReport(event, folder, notOurs) {
                 recordSessionParent(session, parent);
                 keepSessionParent(folder, session, parent);
             }
+            if (parent && elsewhere)
+                openCodeChildrenElsewhere.add(session);
             if (!where || elsewhere || parent) {
                 notOurs.add(session);
                 openCodeSessionsHere.delete(session);
@@ -10752,6 +10769,7 @@ export function openCodeSessionReport(event, folder, notOurs) {
             // session never seen here): only its recall epoch starts over, since
             // its file touches were recorded under its own id.
             if (elsewhere ||
+                sessionParents.has(session) ||
                 notOurs.has(session) ||
                 (!where && !openCodeSessionsHere.has(session))) {
                 notOurs.add(session);
@@ -10760,14 +10778,16 @@ export function openCodeSessionReport(event, folder, notOurs) {
             openCodeSessionsHere.add(session);
             return report;
         }
-        case 'session.deleted':
+        case 'session.deleted': {
+            openCodeChildrenElsewhere.delete(session);
+            const notReported = notOurs.delete(session) || sessionParents.has(session);
             endedSessions.add(session);
             boundSessionParentCache(endedSessions);
             resolvedSessionRoots.delete(session);
             unresolvedSessionLookups.delete(session);
             if (!elsewhere && sessionParents.delete(session))
                 keepSessionParent(folder, session, null);
-            if (elsewhere || notOurs.delete(session)) {
+            if (elsewhere || notReported) {
                 openCodeSessionsHere.delete(session);
                 return undefined;
             }
@@ -10780,6 +10800,7 @@ export function openCodeSessionReport(event, folder, notOurs) {
             }
             openCodeSessionsHere.delete(session);
             return { ...base, kind: 'end', reason: 'deleted' };
+        }
         default:
             return undefined;
     }
@@ -10789,7 +10810,7 @@ export function openCodeSessionReport(event, folder, notOurs) {
  * iterable) for the life of the plugin and reports each mapped event. A
  * stream that ends or fails stops the reports, never the plugin.
  */
-export async function watchOpenCodeSessions(stream, folder) {
+export async function watchOpenCodeSessions(stream, folder, sessionDir = folder) {
     const events = stream;
     if (!events || typeof events[Symbol.asyncIterator] !== 'function')
         return;
@@ -10801,7 +10822,7 @@ export async function watchOpenCodeSessions(stream, folder) {
     let sending = Promise.resolve();
     try {
         for await (const event of events) {
-            const body = openCodeSessionReport(event, folder, notOurs);
+            const body = openCodeSessionReport(event, folder, notOurs, sessionDir);
             const client = mcpClient;
             if (!body || !client)
                 continue;
@@ -10821,6 +10842,9 @@ export async function watchOpenCodeSessions(stream, folder) {
     catch {
         // The stream is a convenience: without it OpenCode claims age out.
     }
+    // The compaction hook reports from here on, also while the last reports
+    // still go out.
+    openCodeSessionStream = false;
     // A caller that awaits the watcher sees every report answered.
     await sending;
 }
