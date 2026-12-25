@@ -19612,6 +19612,220 @@ describe('session start, end and compaction reports', () => {
     }
   })
 
+  it('a queued start sent just before a compaction leaves no old handoffs to show', async () => {
+    const state = { status: 503 }
+    const kinds = []
+    const server = http.createServer((req, res) => {
+      let text = ''
+      req.on('data', (c) => (text += c))
+      req.on('end', () => {
+        const call = sessionReportCall(text)
+        const report = call?.report
+        if (report && state.status === 200) kinds.push(report.kind)
+        const handoffs =
+          report?.kind === 'start' ? [{ task_id: 'task-h', note: 'OLD' }] : []
+        res.writeHead(report ? state.status : 200, {
+          'Content-Type': 'application/json'
+        })
+        res.end(
+          JSON.stringify(
+            call
+              ? sessionReportReply(call.id, {
+                  ok: state.status === 200,
+                  did: [],
+                  skipped: null,
+                  handoffs
+                })
+              : { jsonrpc: '2.0', id: 1, result: {} }
+          )
+        )
+      })
+    })
+    await new Promise((done) => server.listen(0, '127.0.0.1', done))
+    const root = await project(`http://127.0.0.1:${server.address().port}/mcp`)
+    try {
+      const event = { session_id: 'ses-b', source: 'startup' }
+      assert.equal((await reportSessionStart(event, {})).ok, false)
+      state.status = 200
+      await writeSessionHandoff({
+        hook_event_name: 'PreCompact',
+        session_id: 'ses-b',
+        trigger: 'auto'
+      })
+      assert.deepEqual(kinds, ['start', 'compact'])
+      const reply = await handleHookEvent({
+        hook_event_name: 'PreToolUse',
+        tool_name: 'mcp__neurostrata__neurostrata_search_memory',
+        session_id: 'ses-b',
+        tool_input: { namespace: 'LifecycleNs', query: 'parser' }
+      })
+      assert.doesNotMatch(JSON.stringify(reply), /OLD/)
+    } finally {
+      server.closeAllConnections?.()
+      server.close()
+      lifecycleReset()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  // A queued report is sent again by another session's call and answered only
+  // after a later compaction, and maybe a start, of its own session.
+  const lateReplay = async (queue, meanwhile) => {
+    const state = { status: 503, delay: 0, note: 'OLD' }
+    const server = http.createServer((req, res) => {
+      let text = ''
+      req.on('data', (c) => (text += c))
+      req.on('end', async () => {
+        const call = sessionReportCall(text)
+        const report = call?.report
+        const { status, delay, note } = state
+        if (report && delay) {
+          state.delay = 0
+          state.reached()
+          await new Promise((r) => setTimeout(r, delay))
+        }
+        const handoffs =
+          report?.kind === 'start' ? [{ task_id: 'task-h', note }] : []
+        res.writeHead(report ? status : 200, {
+          'Content-Type': 'application/json'
+        })
+        res.end(
+          JSON.stringify(
+            call
+              ? sessionReportReply(call.id, {
+                  ok: status === 200,
+                  did: [],
+                  skipped: null,
+                  handoffs
+                })
+              : { jsonrpc: '2.0', id: 1, result: {} }
+          )
+        )
+      })
+    })
+    await new Promise((done) => server.listen(0, '127.0.0.1', done))
+    const root = await project(`http://127.0.0.1:${server.address().port}/mcp`)
+    const search = (session) =>
+      handleHookEvent({
+        hook_event_name: 'PreToolUse',
+        tool_name: 'mcp__neurostrata__neurostrata_search_memory',
+        session_id: session,
+        tool_input: { namespace: 'LifecycleNs', query: 'parser' }
+      })
+    try {
+      await queue()
+      const reached = new Promise((r) => (state.reached = r))
+      Object.assign(state, { status: 200, delay: 600 })
+      const other = search('ses-c')
+      // The call ends without sending it if the replay is broken.
+      await Promise.race([reached, other])
+      assert.equal(state.delay, 0, 'the queued report was not sent again')
+      state.note = 'NEW'
+      await meanwhile(state, search)
+      await other
+      return JSON.stringify(await search('ses-b'))
+    } finally {
+      server.closeAllConnections?.()
+      server.close()
+      lifecycleReset()
+      rmSync(root, { recursive: true, force: true })
+    }
+  }
+  const startB = () =>
+    reportSessionStart({ session_id: 'ses-b', source: 'startup' }, {})
+  const compactB = () =>
+    writeSessionHandoff({
+      hook_event_name: 'PreCompact',
+      session_id: 'ses-b',
+      trigger: 'auto'
+    })
+
+  it('a queued start answered after a later compaction leaves no old handoffs to show', async () => {
+    const shown = await lateReplay(startB, compactB)
+    assert.doesNotMatch(shown, /OLD/)
+  })
+
+  const compactAndQueueStart = async (state, search) => {
+    await compactB()
+    // A start that was queued too, so its handoffs wait for the next call.
+    state.status = 503
+    await startB()
+    state.status = 200
+    await search('ses-d')
+  }
+
+  it('a queued compaction answered after a later one keeps the new handoffs', async () => {
+    assert.match(await lateReplay(compactB, compactAndQueueStart), /NEW/)
+  })
+
+  it('a queued compaction another call delivered meanwhile is not sent again', async () => {
+    const shown = await lateReplay(async () => {
+      // The slow answer is for this one, ahead of the compaction.
+      await reportSessionStart({ session_id: 'ses-a', source: 'startup' }, {})
+      await compactB()
+    }, compactAndQueueStart)
+    assert.match(shown, /NEW/)
+  })
+
+  it('a queue that cannot be read between two reports leaves none of them out', async () => {
+    const sent = []
+    let answering = false
+    let root
+    const server = http.createServer((req, res) => {
+      let text = ''
+      req.on('data', (c) => (text += c))
+      req.on('end', () => {
+        const call = sessionReportCall(text)
+        const report = call?.report
+        if (report && answering) {
+          sent.push([report.kind, report.session_id])
+          // A break marker that is a folder: every lock is refused at once.
+          mkdirSync(
+            join(root, '.NeuroStrata', 'active_session.json.lock.break'),
+            { recursive: true }
+          )
+        }
+        res.writeHead(report && !answering ? 503 : 200, {
+          'Content-Type': 'application/json'
+        })
+        res.end(
+          JSON.stringify(
+            call
+              ? sessionReportReply(call.id, {
+                  ok: answering,
+                  did: [],
+                  skipped: null,
+                  handoffs: []
+                })
+              : { jsonrpc: '2.0', id: 1, result: {} }
+          )
+        )
+      })
+    })
+    await new Promise((done) => server.listen(0, '127.0.0.1', done))
+    root = await project(`http://127.0.0.1:${server.address().port}/mcp`)
+    try {
+      await reportSessionStart({ session_id: 'ses-a', source: 'startup' }, {})
+      await compactB()
+      answering = true
+      await handleHookEvent({
+        hook_event_name: 'PreToolUse',
+        tool_name: 'mcp__neurostrata__neurostrata_search_memory',
+        session_id: 'ses-c',
+        tool_input: { namespace: 'LifecycleNs', query: 'parser' }
+      })
+      assert.deepEqual(sent, [
+        ['start', 'ses-a'],
+        ['compact', 'ses-b']
+      ])
+    } finally {
+      server.closeAllConnections?.()
+      server.close()
+      lifecycleReset()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
   it('a per-event hook sends a queued handover twice before the guard, as the task listing did', async () => {
     // A clear queues the end of ses-a and the start of ses-b. In the next
     // hook process the first send fails once; the guard must still see ses-b,
@@ -21491,7 +21705,7 @@ describe('session reports go to the daemon as an MCP tool call', () => {
       }
     })
 
-    it('a start replayed and then a compact leaves the stale handoffs cached, as today', async () => {
+    it('a start replayed just before a compact leaves no stale handoffs to show', async () => {
       const d = await reportDaemon(olderDaemon)
       const root = folder()
       try {
@@ -21524,7 +21738,7 @@ describe('session reports go to the daemon as an MCP tool call', () => {
           tool_input: { namespace: 'LifecycleNs', query: 'parser' }
         })
         const shown = out.hookSpecificOutput?.additionalContext ?? ''
-        assert.ok(shown.includes(NOTE), 'the pre-compact handoffs still show')
+        assert.ok(!shown.includes(NOTE), 'the pre-compact handoffs are history')
       } finally {
         d.close()
         lifecycleReset()

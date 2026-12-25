@@ -1990,6 +1990,22 @@ function ensureSessionParentsLoaded(folder) {
 export async function resolveSessionParent(sessionId, folder) {
     if (!sessionId)
         return;
+    let lookup = sessionParentLookups.get(sessionId);
+    if (!lookup) {
+        lookup = lookUpSessionParent(sessionId, folder);
+        sessionParentLookups.set(sessionId, lookup);
+    }
+    try {
+        await lookup;
+    }
+    finally {
+        if (sessionParentLookups.get(sessionId) === lookup)
+            sessionParentLookups.delete(sessionId);
+    }
+}
+/** The lookups still out, by session id; a second caller waits for the same. */
+const sessionParentLookups = new Map();
+async function lookUpSessionParent(sessionId, folder) {
     if (sessionParents.has(sessionId))
         return;
     if (resolvedSessionRoots.has(sessionId) ||
@@ -2299,14 +2315,108 @@ const SESSION_HANDOFFS_OPEN = '[NeuroStrata Handoffs]';
  *  by session id: OpenCode has no start frame, and a start sent again from
  *  the pending queue is answered after its frame went out. */
 const startHandoffsToShow = new Map();
+/** How often a session's handoffs became history, by session id: a queued
+ *  report answered after that neither brings old ones back nor drops the
+ *  new ones. */
+const startHandoffsDropped = new Map();
 /** Keeps the handoffs a delivered start named until its session is shown
- *  them. */
+ *  them; after a compaction or an end they are history. */
 function rememberStartHandoffs(body, result) {
-    if (body.kind !== 'start' || !result.ok)
+    if (body.kind !== 'start') {
+        startHandoffsToShow.delete(body.session_id);
+        startHandoffsDropped.set(body.session_id, (startHandoffsDropped.get(body.session_id) ?? 0) + 1);
+        return;
+    }
+    if (!result.ok)
         return;
     const text = renderHandoffs(result.handoffs);
     if (text)
         startHandoffsToShow.set(body.session_id, text);
+}
+/** OpenCode: compactions being reported, by session id, until the start sent
+ *  after each is answered. Until then the handoffs held may be old and are
+ *  not shown. `waited`: a context waited for it as long as one may. */
+const compactionReports = new Map();
+/** OpenCode: compactions whose outcome the stream has not told yet, by
+ *  session id, with what ends the hold [expectCompactionEvent] began. */
+const expectedCompactions = new Map();
+/** Makes a session's next context wait for `report`. */
+function holdContextFor(sessionId, report) {
+    compactionReports.set(sessionId, { report, waited: false });
+    const done = () => {
+        if (compactionReports.get(sessionId)?.report === report)
+            compactionReports.delete(sessionId);
+    };
+    report.then(done, done);
+}
+/** The compaction hook ran: OpenCode asks for the next context right after
+ *  it publishes the end, maybe before the plugin reads that event, so the
+ *  wait begins here. */
+function expectCompactionEvent(sessionId) {
+    settleExpectedCompaction(sessionId);
+    holdContextFor(sessionId, new Promise((resolve) => expectedCompactions.set(sessionId, resolve)));
+}
+/** The stream told how a compaction went: the wait goes on until `report`
+ *  is answered, or ends when there is none. False when none was expected. */
+function settleExpectedCompaction(sessionId, report) {
+    expectedCompactions.get(sessionId)?.(report);
+    return expectedCompactions.delete(sessionId);
+}
+/** Marks a session's compaction as being reported: its earlier handoffs are
+ *  history at once, and its next context waits for the new ones. */
+function trackCompactionReport(sessionId, report) {
+    startHandoffsToShow.delete(sessionId);
+    // A hold the hook began goes on as it is, so one compaction holds up one
+    // call only.
+    if (!settleExpectedCompaction(sessionId, report))
+        holdContextFor(sessionId, report);
+}
+/** Waits for a session's compaction report and the start after it, at most
+ *  the time both may take; a late answer shows on a later call. */
+async function awaitCompactionReport(sessionId) {
+    const held = compactionReports.get(sessionId);
+    if (!held || held.waited)
+        return;
+    let timer;
+    await Promise.race([
+        held.report.catch(() => undefined),
+        new Promise((resolve) => {
+            timer = setTimeout(resolve, 2 * SESSION_EVENT_TIMEOUT_MS);
+        })
+    ]);
+    clearTimeout(timer);
+    held.waited = true;
+}
+/**
+ * Sends one OpenCode lifecycle report. OpenCode starts nothing after a
+ * compaction, and only a start's reply names handoffs, so a compaction is
+ * followed by a start with reason `compact`, as Claude Code sends one. A
+ * recall-only report or a subagent's compaction (`startAfter` false) starts
+ * nothing.
+ */
+async function sendOpenCodeReport(client, body, startAfter) {
+    rememberStartHandoffs(body, await client.sendSessionEvent(body, body.folder));
+    if (!startAfter)
+        return;
+    const start = {
+        namespace: body.namespace,
+        session_id: body.session_id,
+        folder: body.folder,
+        kind: 'start',
+        reason: 'compact'
+    };
+    rememberStartHandoffs(start, await client.sendSessionEvent(start, body.folder));
+}
+/** OpenCode: the reports going out, one after another, from the event stream
+ *  and from the compaction hook alike, so a late answer to an older report
+ *  never replaces what a newer one brought. */
+let openCodeReports = Promise.resolve();
+/** Sends a report once the earlier ones are answered. Never rejects. */
+function queueOpenCodeReport(send) {
+    openCodeReports = openCodeReports.then(send).catch((err) => {
+        console.error('neurostrata: session event report failed:', err);
+    });
+    return openCodeReports;
 }
 /** The handoffs a session has not been shown yet, given once. */
 function takeStartHandoffs(sessionId) {
@@ -2369,6 +2479,17 @@ function pendingPairPartner(a, b) {
  *  orphan end no start waits on — goes without breaking a pair. */
 function expendablePendingEvent(e, list) {
     return !list.some((o) => o !== e && pendingPairPartner(e, o));
+}
+/** Whether the queue was read and no longer holds this report. A queue that
+ *  cannot be read says nothing: the report is then sent, since one sent twice
+ *  does less harm than one lost. */
+function pendingSessionEventGone(projectRoot, id, now, owned) {
+    let gone = false;
+    mutateSessionFileLocked(projectRoot, sessionStatePath(projectRoot), (current) => {
+        gone = !livePendingEvents(current?.pending_events, now, Number.POSITIVE_INFINITY, undefined, owned).some((e) => e.id === id);
+        return undefined;
+    });
+    return gone;
 }
 /** The pending reports still worth sending, oldest first: a report queued
  *  again after a failure must not go out after one queued meanwhile.
@@ -2772,6 +2893,9 @@ export class NeuroStrataMCPClient {
             return { ok: false, status: 0 };
         }
         const result = await this.postSessionEvent(body);
+        // An older start replayed above may have named handoffs.
+        if (body.kind !== 'start')
+            rememberStartHandoffs(body, result);
         if (entry) {
             if (result.ok || !sessionEventRetriable(result.status)) {
                 dropPendingSessionEvent(projectRoot, entry.id, Date.now(), (e) => sessionEventOwned(e, auth, !this.token));
@@ -2817,13 +2941,19 @@ export class NeuroStrataMCPClient {
                 continue;
             if (!sessionEventOwned(e, binding, !this.token))
                 continue;
+            // Another flush may have delivered it while an earlier one was out.
+            if (e !== pending[0] &&
+                pendingSessionEventGone(projectRoot, e.id, now, owned))
+                continue;
+            const dropped = startHandoffsDropped.get(e.body.session_id);
             const result = await this.postSessionEvent(pendingBody(e));
             if (!result.ok && sessionEventRetriable(result.status)) {
                 this.pendingRoot = projectRoot;
                 return false;
             }
             dropPendingSessionEvent(projectRoot, e.id, now, owned);
-            rememberStartHandoffs(e.body, result);
+            if (dropped === startHandoffsDropped.get(e.body.session_id))
+                rememberStartHandoffs(e.body, result);
         }
         return true;
     }
@@ -7037,7 +7167,15 @@ function memoriesForFileText(namespace, path, maxChars = PREFETCH_MAX_CHARS, pro
 }
 /** Whether OpenCode's event stream reports this plugin's session
  *  lifecycle (compaction included). */
-let openCodeSessionStream = false;
+let openCodeSessionStream = null;
+/** `stream` ended: the hook reports again, unless a newer stream took over
+ *  (then false). */
+function openCodeStreamEnded(stream) {
+    if (openCodeSessionStream !== stream)
+        return false;
+    openCodeSessionStream = null;
+    return true;
+}
 /**
  * The file touches that recorded something as sent and have not been
  * delivered yet, by `namespace:request:path`: per call, so an overlapping
@@ -8685,10 +8823,11 @@ export function resetState() {
     clearPendingPrefetch();
     pendingPrefetchRefusals = 0;
     beforeHandledTouches.clear();
-    openCodeSessionStream = false;
+    openCodeSessionStream = null;
     sessionParents.clear();
     resolvedSessionRoots.clear();
     unresolvedSessionLookups.clear();
+    sessionParentLookups.clear();
     sessionParentFolders.clear();
     endedSessions.clear();
     resetAllSessionEpochs();
@@ -8696,6 +8835,10 @@ export function resetState() {
 export function resetClientForTesting() {
     mcpClient = undefined;
     startHandoffsToShow.clear();
+    startHandoffsDropped.clear();
+    compactionReports.clear();
+    expectedCompactions.clear();
+    openCodeReports = Promise.resolve();
     openCodeSessionsHere.clear();
     openCodeChildrenElsewhere.clear();
     pluginCtx = null;
@@ -8981,7 +9124,10 @@ export function resetAllSessionEpochs() {
  */
 export async function sessionContextHandler(event, config) {
     const sessionId = asString(event?.sessionID ?? event?.session_id);
-    injectStartHandoffs(event, sessionId);
+    if (sessionId && compactionReports.has(sessionId))
+        await awaitCompactionReport(sessionId);
+    if (!sessionId || !compactionReports.has(sessionId))
+        injectStartHandoffs(event, sessionId);
     if (sessionId &&
         sessionParentLookupNeeded(sessionId, effectiveProjectRoot(config)))
         await resolveSessionParent(sessionId, effectiveProjectRoot(config));
@@ -9110,24 +9256,25 @@ export async function sessionPromptHandler(event, config) {
 export async function sessionCompactionHandler(event, config) {
     const sessionId = asString(event?.sessionID ?? event?.session_id);
     incrementSessionEpoch(sessionId);
+    // Asked before the lookup below: a stream that closes during it reports the
+    // compaction itself.
+    const streamed = openCodeSessionStream !== null;
+    if (streamed && sessionId)
+        expectCompactionEvent(sessionId);
+    // A lookup that failed once is tried again at each compaction.
+    if (sessionId)
+        unresolvedSessionLookups.delete(sessionId);
     if (sessionId &&
         sessionParentLookupNeeded(sessionId, effectiveProjectRoot(config)))
         await resolveSessionParent(sessionId, effectiveProjectRoot(config));
     // The event stream reports the compaction (session.compaction.ended),
     // which starts the daemon's recall epoch over; without a stream this
     // hook reports it instead.
-    if (!openCodeSessionStream && sessionId && mcpClient && config.namespace) {
-        const folder = effectiveProjectRoot(config);
-        await mcpClient
-            .sendSessionEvent({
-            namespace: config.namespace,
-            session_id: sessionId,
-            folder,
-            kind: 'compact',
-            // As the stream does: a subagent's compaction resets its recall only.
-            ...(sessionParents.has(sessionId) ? { recall_only: true } : {})
-        }, folder)
-            .catch(() => undefined);
+    const client = mcpClient;
+    if (!streamed && sessionId && client && config.namespace) {
+        const { body, startAfter } = unstreamedCompaction(config.namespace, sessionId, effectiveProjectRoot(config));
+        trackCompactionReport(sessionId, queueOpenCodeReport(() => sendOpenCodeReport(client, body, startAfter)));
+        await awaitCompactionReport(sessionId);
     }
     const scope = workingSetHookScope(config, sessionId);
     if (!scope || wsReadParent(scope).status !== 'valid')
@@ -10064,13 +10211,11 @@ export async function initialize(ctx) {
             // Only while the stream lasts: once it ends or fails, the compaction
             // hook reports compactions again.
             const stream = ctx.event.subscribe();
-            openCodeSessionStream = true;
+            openCodeSessionStream = stream;
             // Events name the folder a session runs in; `projectRoot` is the main
             // checkout, so they differ in a linked worktree or a subfolder.
             const sessionDir = asString(ctx?.location?.directory) ?? projectRoot;
-            void watchOpenCodeSessions(stream, projectRoot, sessionDir).finally(() => {
-                openCodeSessionStream = false;
-            });
+            void watchOpenCodeSessions(stream, projectRoot, sessionDir).finally(() => openCodeStreamEnded(stream));
         }
         catch {
             // No stream: OpenCode claims age out.
@@ -10720,6 +10865,10 @@ const openCodeSessionsHere = new Set();
 /** Subagent sessions seen starting in another folder: never reported here,
  *  even after they move in. */
 const openCodeChildrenElsewhere = new Set();
+/** Whether the stream or the saved parents told that this is a subagent. */
+function knownSubagent(session) {
+    return sessionParents.has(session) || openCodeChildrenElsewhere.has(session);
+}
 export function openCodeSessionReport(event, folder, notOurs, sessionDir = folder) {
     const e = asRecord(event);
     const data = asRecord(e.data);
@@ -10769,7 +10918,7 @@ export function openCodeSessionReport(event, folder, notOurs, sessionDir = folde
             // session never seen here): only its recall epoch starts over, since
             // its file touches were recorded under its own id.
             if (elsewhere ||
-                sessionParents.has(session) ||
+                knownSubagent(session) ||
                 notOurs.has(session) ||
                 (!where && !openCodeSessionsHere.has(session))) {
                 notOurs.add(session);
@@ -10779,8 +10928,9 @@ export function openCodeSessionReport(event, folder, notOurs, sessionDir = folde
             return report;
         }
         case 'session.deleted': {
+            const subagent = knownSubagent(session);
             openCodeChildrenElsewhere.delete(session);
-            const notReported = notOurs.delete(session) || sessionParents.has(session);
+            const notReported = notOurs.delete(session) || subagent;
             endedSessions.add(session);
             boundSessionParentCache(endedSessions);
             resolvedSessionRoots.delete(session);
@@ -10805,6 +10955,30 @@ export function openCodeSessionReport(event, folder, notOurs, sessionDir = folde
             return undefined;
     }
 }
+/** The report of a compaction no event tells of. As from the stream, a known
+ *  subagent's is sent recall-only, and no start follows it. */
+function unstreamedCompaction(namespace, session, folder) {
+    const body = {
+        namespace,
+        session_id: session,
+        folder,
+        kind: 'compact'
+    };
+    if (knownSubagent(session))
+        return { body: { ...body, recall_only: true }, startAfter: false };
+    return { body, startAfter: sessionOwnsRootSlot(session) };
+}
+/** The session whose compaction an event says ended or failed, or which it
+ *  says is gone. */
+function compactionOutcomeSession(event) {
+    const e = asRecord(event);
+    const type = asString(e.type);
+    return type === 'session.compaction.ended' ||
+        type === 'session.compaction.failed' ||
+        type === 'session.deleted'
+        ? asString(asRecord(e.data).sessionID)
+        : undefined;
+}
 /**
  * Reads OpenCode's event stream (`ctx.event.subscribe()` returns an async
  * iterable) for the life of the plugin and reports each mapped event. A
@@ -10819,34 +10993,54 @@ export async function watchOpenCodeSessions(stream, folder, sessionDir = folder)
     // Reports go out in order, but the loop never waits on one: a subagent's
     // session.created must be mapped before its first task call, also while
     // the daemon is slow to take an earlier report.
-    let sending = Promise.resolve();
     try {
         for await (const event of events) {
             const body = openCodeSessionReport(event, folder, notOurs, sessionDir);
             const client = mcpClient;
-            if (!body || !client)
+            const told = compactionOutcomeSession(event);
+            if (!body || !client) {
+                if (told)
+                    settleExpectedCompaction(told);
                 continue;
-            sending = sending
-                .then(async () => {
-                const result = await client.sendSessionEvent(body, folder);
-                // After a compaction or an end the handoffs are history.
-                if (body.kind !== 'start')
-                    startHandoffsToShow.delete(body.session_id);
-                rememberStartHandoffs(body, result);
-            })
-                .catch((err) => {
-                console.error('neurostrata: session event report failed:', err);
-            });
+            }
+            // A session whose parent lookup failed may be a subagent.
+            const startAfter = body.kind === 'compact' &&
+                !body.recall_only &&
+                !unresolvedSessionLookups.has(body.session_id);
+            const report = queueOpenCodeReport(() => sendOpenCodeReport(client, body, startAfter));
+            if (body.kind === 'compact' && !body.recall_only)
+                trackCompactionReport(body.session_id, report);
+            else if (told)
+                settleExpectedCompaction(told);
         }
     }
     catch {
         // The stream is a convenience: without it OpenCode claims age out.
     }
     // The compaction hook reports from here on, also while the last reports
-    // still go out.
-    openCodeSessionStream = false;
+    // still go out. No event will tell of the compactions still open, so they
+    // are reported now, unless a newer stream is there to tell.
+    const open = openCodeStreamEnded(stream)
+        ? [...expectedCompactions.keys()]
+        : [];
+    for (const session of open) {
+        const client = mcpClient;
+        const namespace = config.namespace;
+        if (!client || !namespace || notOurs.has(session)) {
+            settleExpectedCompaction(session);
+            continue;
+        }
+        const report = queueOpenCodeReport(async () => {
+            // The hook's own lookup may still be out.
+            if (sessionParentLookupNeeded(session, folder))
+                await resolveSessionParent(session, folder);
+            const { body, startAfter } = unstreamedCompaction(namespace, session, folder);
+            await sendOpenCodeReport(client, body, startAfter);
+        });
+        trackCompactionReport(session, report);
+    }
     // A caller that awaits the watcher sees every report answered.
-    await sending;
+    await openCodeReports;
 }
 /**
  * A hook runner's lifecycle step, the same on every runner: SessionEnd and
