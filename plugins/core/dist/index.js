@@ -2281,21 +2281,16 @@ export const SESSION_EVENT_PENDING_TTL_MS = 10 * 60 * 1000;
  *  order, or a small clock step, must not drop a live report — but a
  *  far-future stamp is not live, occupies no slot, and never pairs. */
 export const SESSION_EVENT_FUTURE_SKEW_MS = 60 * 1000;
-/** The lifecycle route beside the MCP endpoint: its trailing `/mcp` replaced. */
-export function sessionEventEndpoint(endpoint) {
-    // A loop, not /\/+$/: that regex backtracks quadratically on many slashes.
-    let end = endpoint.length;
-    while (end > 0 && endpoint[end - 1] === '/')
-        end--;
-    const base = endpoint.slice(0, end);
-    return base.endsWith('/mcp')
-        ? `${base.slice(0, -'/mcp'.length)}/session/event`
-        : `${base}/session/event`;
-}
+/** The plugin-only MCP tool a lifecycle report is sent as; agents do not
+ *  see it in tools/list. */
+const SESSION_REPORT_TOOL = 'neurostrata_session_report';
+/** What a daemon without that tool answers, as a successful tool result. */
+const SESSION_REPORT_UNKNOWN = `Unknown tool: ${SESSION_REPORT_TOOL}`;
 /**
  * Whether a report the daemon did not accept is worth sending again: only
- * when the daemon did not answer or failed. A 404 is an older daemon without
- * the route, and any other answer would be the same next time.
+ * when the daemon did not answer, failed, or is too old to know the tool
+ * (status 0 or 5xx; see postSessionEventOnce). Any other answer would be
+ * the same next time.
  */
 function sessionEventRetriable(status) {
     return status === 0 || status >= 500;
@@ -2486,7 +2481,8 @@ function expendablePendingEvent(e, list) {
     return !list.some((o) => o !== e && pendingPairPartner(e, o));
 }
 /** Whether the queue was read and no longer holds this report. A queue that
- *  cannot be read says nothing, and the daemon takes a replay as a no-op. */
+ *  cannot be read says nothing: the report is then sent, since one sent twice
+ *  does less harm than one lost. */
 function pendingSessionEventGone(projectRoot, id, now, owned) {
     let gone = false;
     mutateSessionFileLocked(projectRoot, sessionStatePath(projectRoot), (current) => {
@@ -2630,6 +2626,65 @@ function pendingBody(e) {
         : { ...e.body, occurred_at: new Date(e.at).toISOString() };
     return excerpt ? { ...body, excerpt } : body;
 }
+/**
+ * Reads the daemon's answer to one `neurostrata_session_report` call (HTTP
+ * 2xx). In order: an envelope that is not a JSON-RPC 2.0 response with this
+ * id, a JSON-RPC error or `isError` is unread (200, dropped); the exact
+ * text of an older daemon without the tool, alone or with notices after a
+ * blank line, is 503 (kept); a first text content that is not a JSON
+ * object with a boolean `ok` is unread; `skipped: "folder not authorized"`
+ * is 403; a reply `error` that is present and not null is 503. Only the
+ * remaining case reads `ok`, and `handoffs` only when `ok` is true.
+ */
+function decodeSessionReportReply(envelope, id) {
+    const unread = { ok: false, status: 200 };
+    if (typeof envelope !== 'object' || envelope === null)
+        return unread;
+    const rpc = envelope;
+    if (rpc.jsonrpc !== '2.0' || rpc.id !== id)
+        return unread;
+    if (rpc.error !== undefined && rpc.error !== null)
+        return unread;
+    const result = rpc.result;
+    if (typeof result !== 'object' || result === null || Array.isArray(result))
+        return unread;
+    if (result.isError)
+        return unread;
+    const content = result.content;
+    // Only the first content block, and only as text: a notice may follow it.
+    const first = Array.isArray(content) ? content[0] : undefined;
+    if (typeof first !== 'object' || first === null)
+        return unread;
+    const block = first;
+    if (block.type !== 'text' || typeof block.text !== 'string')
+        return unread;
+    const text = block.text;
+    if (text === SESSION_REPORT_UNKNOWN ||
+        text.startsWith(`${SESSION_REPORT_UNKNOWN}\n\n`))
+        return { ok: false, status: 503 };
+    let reply;
+    try {
+        reply = JSON.parse(text);
+    }
+    catch {
+        return unread;
+    }
+    if (typeof reply !== 'object' || reply === null || Array.isArray(reply))
+        return unread;
+    const fields = reply;
+    if (typeof fields.ok !== 'boolean')
+        return unread;
+    if (fields.skipped === 'folder not authorized')
+        return { ok: false, status: 403 };
+    if (fields.error !== undefined && fields.error !== null)
+        return { ok: false, status: 503 };
+    if (fields.ok !== true)
+        return { ok: false, status: 200 };
+    if (!Array.isArray(fields.handoffs))
+        return { ok: true, status: 200 };
+    const handoffs = fields.handoffs.filter((h) => typeof h === 'object' && h !== null && !Array.isArray(h));
+    return { ok: true, status: 200, handoffs };
+}
 export class NeuroStrataMCPClient {
     endpoint;
     token;
@@ -2702,9 +2757,11 @@ export class NeuroStrataMCPClient {
         return text;
     }
     /**
-     * POSTs one lifecycle report. Never throws: a daemon that is down or hung
-     * gives `{ok: false, status: 0}` within SESSION_EVENT_TIMEOUT_MS, and an
-     * older daemon without the route gives `{ok: false, status: 404}`.
+     * Sends one lifecycle report as a `neurostrata_session_report` tool call
+     * to the MCP endpoint. Never throws: a daemon that is down or hung gives
+     * `{ok: false, status: 0}` within SESSION_EVENT_TIMEOUT_MS (per request),
+     * and an older daemon that does not know the tool gives
+     * `{ok: false, status: 503}`, so the report stays queued.
      */
     async postSessionEvent(body) {
         // Any report counts: which ones start a new epoch is the daemon's rule.
@@ -2745,35 +2802,37 @@ export class NeuroStrataMCPClient {
             this.contextEpochs.delete(oldest);
         }
     }
+    /** One report, one request: a JSON-RPC `tools/call` with the body under
+     *  `arguments.report`, posted to the endpoint every tool call uses. Not
+     *  through callTool, which flushes pending reports first. One abort
+     *  covers the headers and the body. */
     async postSessionEventOnce(body) {
         const controller = new AbortController();
         const timer = setTimeout(() => controller.abort(), SESSION_EVENT_TIMEOUT_MS);
+        const id = ++this.requestId;
         try {
-            const response = await fetch(sessionEventEndpoint(this.endpoint), {
-                method: 'POST',
-                headers: buildHeaders(this.token),
-                body: JSON.stringify(body),
-                signal: controller.signal
-            });
-            let accepted = false;
-            let handoffs;
-            if (response.ok) {
-                try {
-                    const reply = (await response.json());
-                    accepted = reply?.ok === true;
-                    if (Array.isArray(reply?.handoffs))
-                        handoffs = reply.handoffs.filter((h) => typeof h === 'object' && h !== null);
-                }
-                catch {
-                    accepted = false;
-                }
+            let response;
+            try {
+                response = await fetch(this.endpoint, {
+                    method: 'POST',
+                    headers: buildHeaders(this.token),
+                    body: JSON.stringify(buildToolCallRequest(id, SESSION_REPORT_TOOL, { report: body })),
+                    signal: controller.signal
+                });
             }
-            return handoffs
-                ? { ok: accepted, status: response.status, handoffs }
-                : { ok: accepted, status: response.status };
-        }
-        catch {
-            return { ok: false, status: 0 };
+            catch {
+                return { ok: false, status: 0 };
+            }
+            if (!response.ok)
+                return { ok: false, status: response.status };
+            let envelope;
+            try {
+                envelope = await response.json();
+            }
+            catch {
+                return { ok: false, status: 200 };
+            }
+            return decodeSessionReportReply(envelope, id);
         }
         finally {
             clearTimeout(timer);
@@ -2784,8 +2843,10 @@ export class NeuroStrataMCPClient {
      * `projectRoot`, keeping order. The report is persisted before it is
      * posted so a hook killed mid-request leaves it in `pending_events` for
      * the next start to flush. Once the daemon answers, the exact queued
-     * entry is removed (including a non-retriable answer such as 404 from an
-     * older daemon); only a retriable failure keeps it queued. When the
+     * entry is removed (including a non-retriable answer such as a 401, 403
+     * or 404, or a 2xx the plugin cannot read); only a retriable failure
+     * keeps it queued (no answer, a 5xx, a reply `error`, or an older daemon
+     * that does not know the tool). When the
      * queue is at its cap, earlier reports go out first so persisting this
      * one cannot evict a report the daemon can take now. A queue still full
      * of reports bound to another endpoint or token lets this one sit over
@@ -2852,10 +2913,14 @@ export class NeuroStrataMCPClient {
     }
     /**
      * Sends the reports pending for `projectRoot`, oldest first, removing each
-     * from the file once the daemon answers it. Returns false when the daemon
-     * is away; that report and the later ones stay. Two runners may send the
-     * same report: the daemon applies a replay as a no-op (an end finds the
-     * claim already ended, a start finds it already moved).
+     * from the file once the daemon answers it. Returns false when a report
+     * is still retriable (see sessionEventRetriable); that report and the
+     * later ones stay. Each request has its own SESSION_EVENT_TIMEOUT_MS, so
+     * a flush of several reports can take longer. A report is not resent
+     * once the daemon answered it 2xx, except for a reply `error` or an older
+     * daemon, because the daemon may have applied it; but two runners can
+     * still send the same report, and a replay is not always a no-op (a
+     * repeated start, compact or clear starts the recall epoch over again).
      *
      * `excludeId` skips one entry that the caller is already sending, so the
      * same report is not posted twice in one call while still letting earlier
@@ -7102,7 +7167,12 @@ function memoriesForFileText(namespace, path, maxChars = PREFETCH_MAX_CHARS, pro
 }
 /** Whether OpenCode's event stream reports this plugin's session
  *  lifecycle (compaction included). */
-let openCodeSessionStream = false;
+let openCodeSessionStream = null;
+/** `stream` ended: the hook reports again, unless a newer stream took over. */
+function openCodeStreamEnded(stream) {
+    if (openCodeSessionStream === stream)
+        openCodeSessionStream = null;
+}
 /**
  * The file touches that recorded something as sent and have not been
  * delivered yet, by `namespace:request:path`: per call, so an overlapping
@@ -8750,7 +8820,7 @@ export function resetState() {
     clearPendingPrefetch();
     pendingPrefetchRefusals = 0;
     beforeHandledTouches.clear();
-    openCodeSessionStream = false;
+    openCodeSessionStream = null;
     sessionParents.clear();
     resolvedSessionRoots.clear();
     unresolvedSessionLookups.clear();
@@ -8767,6 +8837,7 @@ export function resetClientForTesting() {
     expectedCompactions.clear();
     openCodeReports = Promise.resolve();
     openCodeSessionsHere.clear();
+    openCodeChildrenElsewhere.clear();
     pluginCtx = null;
     resetState();
 }
@@ -9184,7 +9255,7 @@ export async function sessionCompactionHandler(event, config) {
     incrementSessionEpoch(sessionId);
     // Asked before the lookup below: a stream that closes during it reports the
     // compaction itself.
-    const streamed = openCodeSessionStream;
+    const streamed = openCodeSessionStream !== null;
     if (streamed && sessionId)
         expectCompactionEvent(sessionId);
     // A lookup that failed once is tried again at each compaction.
@@ -9198,13 +9269,7 @@ export async function sessionCompactionHandler(event, config) {
     // hook reports it instead.
     const client = mcpClient;
     if (!streamed && sessionId && client && config.namespace) {
-        const body = {
-            namespace: config.namespace,
-            session_id: sessionId,
-            folder: effectiveProjectRoot(config),
-            kind: 'compact'
-        };
-        const startAfter = sessionOwnsRootSlot(sessionId);
+        const { body, startAfter } = unstreamedCompaction(config.namespace, sessionId, effectiveProjectRoot(config));
         trackCompactionReport(sessionId, queueOpenCodeReport(() => sendOpenCodeReport(client, body, startAfter)));
         await awaitCompactionReport(sessionId);
     }
@@ -10143,10 +10208,11 @@ export async function initialize(ctx) {
             // Only while the stream lasts: once it ends or fails, the compaction
             // hook reports compactions again.
             const stream = ctx.event.subscribe();
-            openCodeSessionStream = true;
-            void watchOpenCodeSessions(stream, projectRoot).finally(() => {
-                openCodeSessionStream = false;
-            });
+            openCodeSessionStream = stream;
+            // Events name the folder a session runs in; `projectRoot` is the main
+            // checkout, so they differ in a linked worktree or a subfolder.
+            const sessionDir = asString(ctx?.location?.directory) ?? projectRoot;
+            void watchOpenCodeSessions(stream, projectRoot, sessionDir).finally(() => openCodeStreamEnded(stream));
         }
         catch {
             // No stream: OpenCode claims age out.
@@ -10776,7 +10842,9 @@ export async function reportSessionStart(event, env = process.env) {
 }
 /**
  * Maps one OpenCode event-stream event to a lifecycle report for `folder`,
- * or undefined. `session.created` in the folder reports a start that
+ * or undefined. `sessionDir` is the folder this plugin instance's sessions
+ * run in, matched exactly: the stream carries every folder's events, and
+ * each folder has its own instance. `session.created` there reports a start that
  * replaces nothing (`/new` opens a new session beside the old one); a
  * subagent's child session (`parentID`) is not reported; its parent is
  * recorded, so its calls count as the parent's ([callerSession]). `session.compaction.ended` reports `compact`;
@@ -10791,7 +10859,10 @@ export async function reportSessionStart(event, env = process.env) {
  *  (#672 PR #631 P2-15) — never-seen sessions are reported under no
  *  folder at all. */
 const openCodeSessionsHere = new Set();
-export function openCodeSessionReport(event, folder, notOurs) {
+/** Subagent sessions seen starting in another folder: never reported here,
+ *  even after they move in. */
+const openCodeChildrenElsewhere = new Set();
+export function openCodeSessionReport(event, folder, notOurs, sessionDir = folder) {
     const e = asRecord(event);
     const data = asRecord(e.data);
     const session = asString(data.sessionID);
@@ -10799,8 +10870,12 @@ export function openCodeSessionReport(event, folder, notOurs) {
         return undefined;
     const where = asString(asRecord(data.location).directory) ??
         asString(asRecord(e.location).directory);
-    const elsewhere = where !== undefined && !sameFolder(where, folder);
+    const elsewhere = where !== undefined && !sameFolder(where, sessionDir);
     const base = { namespace: config.namespace, session_id: session, folder };
+    // An event that names this folder settles an earlier one that named
+    // another, or none. A subagent stays one wherever it moves.
+    if (where && !elsewhere && !openCodeChildrenElsewhere.has(session))
+        notOurs.delete(session);
     switch (asString(e.type)) {
         case 'session.created': {
             const parent = asString(data.parentID);
@@ -10816,6 +10891,8 @@ export function openCodeSessionReport(event, folder, notOurs) {
                 recordSessionParent(session, parent);
                 keepSessionParent(folder, session, parent);
             }
+            if (parent && elsewhere)
+                openCodeChildrenElsewhere.add(session);
             if (!where || elsewhere || parent) {
                 notOurs.add(session);
                 openCodeSessionsHere.delete(session);
@@ -10843,14 +10920,16 @@ export function openCodeSessionReport(event, folder, notOurs) {
             openCodeSessionsHere.add(session);
             return report;
         }
-        case 'session.deleted':
+        case 'session.deleted': {
+            openCodeChildrenElsewhere.delete(session);
+            const notReported = notOurs.delete(session) || sessionParents.has(session);
             endedSessions.add(session);
             boundSessionParentCache(endedSessions);
             resolvedSessionRoots.delete(session);
             unresolvedSessionLookups.delete(session);
             if (!elsewhere && sessionParents.delete(session))
                 keepSessionParent(folder, session, null);
-            if (elsewhere || notOurs.delete(session)) {
+            if (elsewhere || notReported) {
                 openCodeSessionsHere.delete(session);
                 return undefined;
             }
@@ -10863,9 +10942,23 @@ export function openCodeSessionReport(event, folder, notOurs) {
             }
             openCodeSessionsHere.delete(session);
             return { ...base, kind: 'end', reason: 'deleted' };
+        }
         default:
             return undefined;
     }
+}
+/** The report of a compaction no event tells of. As from the stream, a known
+ *  subagent's resets its recall only, and no start follows it. */
+function unstreamedCompaction(namespace, session, folder) {
+    const body = {
+        namespace,
+        session_id: session,
+        folder,
+        kind: 'compact'
+    };
+    if (sessionParents.has(session) || openCodeChildrenElsewhere.has(session))
+        return { body: { ...body, recall_only: true }, startAfter: false };
+    return { body, startAfter: sessionOwnsRootSlot(session) };
 }
 /** The session whose compaction an event says ended or failed, or which it
  *  says is gone. */
@@ -10883,7 +10976,7 @@ function compactionOutcomeSession(event) {
  * iterable) for the life of the plugin and reports each mapped event. A
  * stream that ends or fails stops the reports, never the plugin.
  */
-export async function watchOpenCodeSessions(stream, folder) {
+export async function watchOpenCodeSessions(stream, folder, sessionDir = folder) {
     const events = stream;
     if (!events || typeof events[Symbol.asyncIterator] !== 'function')
         return;
@@ -10894,7 +10987,7 @@ export async function watchOpenCodeSessions(stream, folder) {
     // the daemon is slow to take an earlier report.
     try {
         for await (const event of events) {
-            const body = openCodeSessionReport(event, folder, notOurs);
+            const body = openCodeSessionReport(event, folder, notOurs, sessionDir);
             const client = mcpClient;
             const told = compactionOutcomeSession(event);
             if (!body || !client) {
@@ -10919,7 +11012,7 @@ export async function watchOpenCodeSessions(stream, folder) {
     // The compaction hook reports from here on, also while the last reports
     // still go out. No event will tell of the compactions still open, so they
     // are reported now.
-    openCodeSessionStream = false;
+    openCodeStreamEnded(stream);
     for (const session of [...expectedCompactions.keys()]) {
         const client = mcpClient;
         const namespace = config.namespace;
@@ -10931,7 +11024,8 @@ export async function watchOpenCodeSessions(stream, folder) {
             // The hook's own lookup may still be out.
             if (sessionParentLookupNeeded(session, folder))
                 await resolveSessionParent(session, folder);
-            await sendOpenCodeReport(client, { namespace, session_id: session, folder, kind: 'compact' }, sessionOwnsRootSlot(session));
+            const { body, startAfter } = unstreamedCompaction(namespace, session, folder);
+            await sendOpenCodeReport(client, body, startAfter);
         });
         trackCompactionReport(session, report);
     }
