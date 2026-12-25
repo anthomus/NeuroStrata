@@ -122,6 +122,41 @@ fn recorded_namespaces() -> Vec<String> {
 static WORKTREE_LISTS: Shared<PathBuf, (Instant, Vec<PathBuf>)> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
+/// Every spelling the store's namespace list has shown, grouped by the
+/// lowercase name. A spelling that has gone from the store stays here, which
+/// only ever makes the write check stricter.
+static STORE_SPELLINGS: LazyLock<Mutex<HashMap<String, std::collections::BTreeSet<String>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn learn_store_spellings(namespaces: &[String]) {
+    let mut spellings = STORE_SPELLINGS.lock().unwrap_or_else(|p| p.into_inner());
+    for namespace in namespaces {
+        spellings
+            .entry(namespace.to_lowercase())
+            .or_default()
+            .insert(namespace.clone());
+    }
+}
+
+/// Whether a marker or session file that names `spelled` belongs to the store
+/// namespace `namespace`, by the rule snapshot and claim resolve a name with:
+/// the exact name, or a case variant when the store holds no other namespace
+/// of that name in any case. Two store namespaces that differ only in case
+/// never write each other's folders.
+fn names_this_namespace(spelled: &str, namespace: &str) -> bool {
+    if spelled == namespace {
+        return true;
+    }
+    if !spelled.eq_ignore_ascii_case(namespace) {
+        return false;
+    }
+    STORE_SPELLINGS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(&namespace.to_lowercase())
+        .is_some_and(|known| known.iter().all(|k| k == namespace))
+}
+
 /// The last registry error reported per namespace.
 static REGISTRY_TROUBLE: LazyLock<Mutex<HashMap<String, String>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -141,6 +176,10 @@ struct Folder {
     /// it: a write needs the folder to still belong to that repository, so a
     /// worktree path reused by another checkout is not written.
     common_git_dir: Option<String>,
+    /// The registry root that proved it, as the registry names it. The name
+    /// can be a link that now points at another checkout, so a write checks
+    /// that the root still shares the folder's repository.
+    registry_root: Option<PathBuf>,
 }
 
 /// Each candidate folder's resolved, authorized form (`None`: not to be
@@ -167,7 +206,10 @@ pub(crate) fn spawn_rules_sync(
         async move {
             let mut ticks = tokio::time::interval(interval);
             ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            let mut gate = SweepGate::default();
+            let mut gate = SweepGate {
+                slack: interval / 2,
+                ..SweepGate::default()
+            };
             loop {
                 ticks.tick().await;
                 let Some(only) = sweep_scope(&store) else {
@@ -252,13 +294,17 @@ type FileStamp = Option<(std::time::SystemTime, u64, u64)>;
 fn stamp_of(folder: &Path) -> FileStamp {
     use std::hash::{Hash, Hasher};
     let path = active_session_path(folder);
-    let meta = std::fs::metadata(&path).ok()?;
+    // Not followed: a link or a pipe in the file's place is never written by
+    // the sweep, and opening a pipe would wait for a writer that never comes.
+    let meta = std::fs::symlink_metadata(&path).ok()?;
     let modified = meta.modified().ok()?;
-    // A file past the plugins' limit is never written by the sweep; its time
-    // and size are enough to notice that it changed.
+    // A file past the plugins' limit is never written by the sweep either;
+    // time and size are enough to notice that such a file changed.
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    if let Ok(Some(text)) = read_bounded(&path) {
-        text.hash(&mut hasher);
+    if meta.is_file() {
+        if let Ok(Some(text)) = read_bounded(&path) {
+            text.hash(&mut hasher);
+        }
     }
     Some((modified, meta.len(), hasher.finish()))
 }
@@ -308,6 +354,10 @@ struct SweepGate {
     quiet: Option<std::collections::BTreeMap<PathBuf, FileStamp>>,
     last_sweep: Option<Instant>,
     full_sweep_every: Duration,
+    /// How early a full sweep may count as due. Timer ticks land a little
+    /// early or late; half a tick keeps a sweep that is due by a hair from
+    /// waiting a whole extra tick.
+    slack: Duration,
 }
 
 impl Default for SweepGate {
@@ -317,6 +367,7 @@ impl Default for SweepGate {
             quiet: None,
             last_sweep: None,
             full_sweep_every: FULL_SWEEP_EVERY,
+            slack: Duration::ZERO,
         }
     }
 }
@@ -334,7 +385,7 @@ impl SweepGate {
         let finished = store.writes_finished();
         let due = self
             .last_sweep
-            .is_none_or(|at| at.elapsed() >= self.full_sweep_every);
+            .is_none_or(|at| at.elapsed() + self.slack >= self.full_sweep_every);
         // Recorded folders a check does not reach are stamped before it, so
         // a change during the check costs at most one more check.
         let recorded_stamps = || -> std::collections::BTreeMap<PathBuf, FileStamp> {
@@ -504,7 +555,10 @@ async fn sweep_folders(store: &Arc<dyn VectorStore>, only: Option<&[&str]>) -> S
     let started = Instant::now();
     let mut complete = true;
     let mut namespaces: Vec<String> = match store.list_namespaces().await {
-        Ok(found) => found,
+        Ok(found) => {
+            learn_store_spellings(&found);
+            found
+        }
         Err(err) => {
             tracing::warn!(
                 operation = "rules_sync",
@@ -670,16 +724,19 @@ async fn namespace_folders(store: &Arc<dyn VectorStore>, namespace: &str) -> Dis
         .remove(namespace);
     // (candidate, whether it is a stored claim field that needs resolving)
     let mut candidates: Vec<(PathBuf, bool)> = Vec::new();
+    let mut listed = true;
     if let Some(root) = &registry_root {
         candidates.push((root.clone(), false));
-        for worktree in checkout_worktrees(root).await {
+        let (worktrees, answered) = checkout_worktrees(root).await;
+        listed = answered;
+        for worktree in worktrees {
             candidates.push((worktree, false));
         }
     }
     for folder in &recorded {
         candidates.push((folder.clone(), false));
     }
-    let mut complete = true;
+    let mut complete = listed;
     match in_progress_worktrees(store, namespace).await {
         Some(worktrees) => {
             for worktree in worktrees {
@@ -845,22 +902,38 @@ fn check_folder(
         path: folder,
         marker_only,
         common_git_dir,
+        registry_root: (!marker_only)
+            .then(|| registry_root.map(Path::to_path_buf))
+            .flatten(),
     })
 }
 
 /// The worktrees `git worktree list` reports for the checkout at `root`,
-/// cached for [`DISCOVERY_TTL`]. A failure or timeout gives none and is
-/// cached too, so a broken checkout does not cost a `git` run every sweep.
-async fn checkout_worktrees(root: &Path) -> Vec<PathBuf> {
+/// cached for [`DISCOVERY_TTL`], and whether git answered. A git that ran and
+/// refused (not a repository) is an answer: none, cached, so a plain folder
+/// does not cost a `git` run every sweep. A git that could not run or took
+/// too long is not: the last list git gave is used, nothing is cached, and
+/// the caller reads this namespace again next tick.
+async fn checkout_worktrees(root: &Path) -> (Vec<PathBuf>, bool) {
     let now = Instant::now();
-    if let Some((at, list)) = WORKTREE_LISTS
+    let last = WORKTREE_LISTS
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .get(root)
-    {
+        .cloned();
+    if let Some((at, list)) = &last {
         if now.duration_since(*at) < DISCOVERY_TTL {
-            return list.clone();
+            return (list.clone(), true);
         }
+    }
+    let last_list = || {
+        last.as_ref()
+            .map(|(_, list)| list.clone())
+            .unwrap_or_default()
+    };
+    #[cfg(test)]
+    if failing_list_for_test(root) {
+        return (last_list(), false);
     }
     let run = tokio::process::Command::new("git")
         .arg("-C")
@@ -889,23 +962,23 @@ async fn checkout_worktrees(root: &Path) -> Vec<PathBuf> {
                 operation = "rules_sync",
                 root = %root.display(),
                 error = %err,
-                "could not run git worktree list; using the other folder sources"
+                "could not run git worktree list; using the last list it gave"
             );
-            Vec::new()
+            return (last_list(), false);
         }
         Err(_) => {
             tracing::warn!(
                 operation = "rules_sync",
                 root = %root.display(),
-                "git worktree list took longer than 2 s; using the other folder sources"
+                "git worktree list took longer than 2 s; using the last list it gave"
             );
-            Vec::new()
+            return (last_list(), false);
         }
     };
     let mut lists = WORKTREE_LISTS.lock().unwrap_or_else(|p| p.into_inner());
     lists.retain(|_, (at, _)| now.duration_since(*at) < DISCOVERY_TTL);
     lists.insert(root.to_path_buf(), (now, list.clone()));
-    list
+    (list, true)
 }
 
 /// Each namespace's in-progress task worktrees, with when they were read.
@@ -1098,6 +1171,20 @@ fn after_folder_for_test(namespace: &str, folder: &Path) {
 #[cfg(test)]
 static HANGING_CHECKS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
+/// Checkouts whose `git worktree list` stands in for one that could not run.
+#[cfg(test)]
+static FAILING_LISTS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+#[cfg(test)]
+fn failing_list_for_test(root: &Path) -> bool {
+    let root = dunce::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    FAILING_LISTS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .iter()
+        .any(|failing| dunce::canonicalize(failing).is_ok_and(|f| f == root))
+}
+
 /// Stands in for a git command that never answers, under the same deadline
 /// the folder checks run with.
 #[cfg(test)]
@@ -1139,6 +1226,7 @@ async fn sync_folder(
     let namespace = namespace.to_string();
     let marker_only = folder.marker_only;
     let common_git_dir = folder.common_git_dir.clone();
+    let registry_root = folder.registry_root.clone();
     let folder = folder.path.clone();
     let rules = Arc::clone(rules);
     // The guard moves into the blocking task, so a sweep dropped mid-write
@@ -1151,6 +1239,7 @@ async fn sync_folder(
             &folder,
             marker_only,
             common_git_dir.as_deref(),
+            registry_root.as_deref(),
             &rules,
             &mut stamp,
         );
@@ -1176,6 +1265,7 @@ fn rewrite_rules(
     folder: &Path,
     marker_only: bool,
     common_git_dir: Option<&str>,
+    registry_root: Option<&Path>,
     rules: &[SearchResult],
     stamp: &mut FileStamp,
 ) -> FolderOutcome {
@@ -1201,9 +1291,7 @@ fn rewrite_rules(
     // keep another namespace's folder out, and a folder only its marker
     // proved needs that marker still there.
     match crate::root_marker::find_root_marker(folder) {
-        // Exactly this spelling: a namespace that differs only in case is
-        // another namespace.
-        Ok(Some(found)) if found.config.namespace != namespace => {
+        Ok(Some(found)) if !names_this_namespace(&found.config.namespace, namespace) => {
             return FolderOutcome::Skipped(format!(
                 "a root marker for namespace '{}'",
                 found.config.namespace
@@ -1224,10 +1312,16 @@ fn rewrite_rules(
         Ok(None) => {}
     }
     // Checked from the files alone, no git: a cached checkout verdict must
-    // not let a write reach a different repository at the same path.
-    if !marker_only
-        && crate::paths::common_git_dir(&folder.to_string_lossy()).as_deref() != common_git_dir
-    {
+    // not let a write reach a different repository at the same path, nor one
+    // the registry root no longer points into.
+    let current = |path: &Path| crate::paths::common_git_dir(&path.to_string_lossy());
+    let root_still_points_here = || {
+        registry_root
+            .and_then(current)
+            .zip(common_git_dir)
+            .is_some_and(|(now, then)| crate::paths::same_location(&now, then))
+    };
+    if !marker_only && (current(folder).as_deref() != common_git_dir || !root_still_points_here()) {
         return FolderOutcome::Skipped(
             "the folder is no longer the checkout that proved it".to_string(),
         );
@@ -1271,7 +1365,7 @@ fn rewrite_rules(
     match active.get("namespace") {
         None => {}
         Some(Value::String(existing))
-            if existing.trim().is_empty() || existing.trim() == namespace => {}
+            if existing.trim().is_empty() || names_this_namespace(existing.trim(), namespace) => {}
         Some(other) => {
             return FolderOutcome::Skipped(format!("the file names namespace {other}"));
         }
@@ -1331,7 +1425,23 @@ fn rules_match(active: &Map<String, Value>, lines: &[String]) -> bool {
 /// The file's text, or `None` when it is larger than the plugins accept.
 fn read_bounded(path: &Path) -> std::io::Result<Option<String>> {
     use std::io::Read;
-    let file = std::fs::File::open(path)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    // Something swapped into the file's place after the caller's check must
+    // not hold the sweep: a pipe opened without blocking returns at once and
+    // a link is refused.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
     let mut bytes = Vec::new();
     file.take(SESSION_FILE_MAX_BYTES as u64 + 1)
         .read_to_end(&mut bytes)?;
@@ -1393,6 +1503,29 @@ pub(crate) mod tests {
     use crate::task::try_collect_golden_rules_public;
     use crate::traits::{Embedder, MemoryPayload};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    /// Runs an async test body with the process-wide environment lock held.
+    /// The lock is a std guard, so it is held here, around the runtime,
+    /// rather than inside the async body across its awaits.
+    fn locked<F: std::future::Future<Output = ()>>(body: F) {
+        let _env = crate::daemon::project_root_env_test_lock();
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a test runtime")
+            .block_on(body);
+    }
+
+    /// [`locked`] on a multi-threaded runtime.
+    fn locked_multi_thread<F: std::future::Future<Output = ()>>(body: F) {
+        let _env = crate::daemon::project_root_env_test_lock();
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()
+            .expect("a test runtime")
+            .block_on(body);
+    }
 
     /// A fresh store in its own temp folder. Bind it as `let (_db, store)` so
     /// the store is dropped before its folder is removed.
@@ -1694,270 +1827,270 @@ pub(crate) mod tests {
         project
     }
 
-    #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
-    async fn correcting_a_rule_rewrites_both_folders() {
-        let _env = crate::daemon::project_root_env_test_lock();
-        let rule = new_id();
-        let p = project(&[pinned_rule(&rule, "Project Rule: podman-old-text")]).await;
-        for folder in p.folders() {
-            assert!(has_rule(folder, "podman-old-text"), "{}", session(folder));
-        }
-        correct_rule(&p.store, &p.ns, &rule, "Project Rule: podman-new-text").await;
-
-        let report = sweep_only(&p.store, &[&p.ns]).await;
-        assert_eq!(report.written, 2, "{report:?}");
-        for folder in p.folders() {
-            assert!(has_rule(folder, "podman-new-text"), "{}", session(folder));
-            assert!(!has_rule(folder, "podman-old-text"), "{}", session(folder));
-        }
-    }
-
-    #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
-    async fn archive_delete_move_remove_the_rule() {
-        let _env = crate::daemon::project_root_env_test_lock();
-        let (a, b, c) = (new_id(), new_id(), new_id());
-        let texts = ["rule-to-archive", "rule-to-delete", "rule-to-move"];
-        let p = project(&[
-            pinned_rule(&a, texts[0]),
-            pinned_rule(&b, texts[1]),
-            pinned_rule(&c, texts[2]),
-        ])
-        .await;
-        for folder in p.folders() {
-            for text in texts {
-                assert!(has_rule(folder, text), "{text}: {}", session(folder));
+    #[test]
+    fn correcting_a_rule_rewrites_both_folders() {
+        locked(async {
+            let rule = new_id();
+            let p = project(&[pinned_rule(&rule, "Project Rule: podman-old-text")]).await;
+            for folder in p.folders() {
+                assert!(has_rule(folder, "podman-old-text"), "{}", session(folder));
             }
-        }
-        edit_meta(&p.store, &p.ns, &a, |m| {
-            m.insert("archived".into(), json!(true));
-        })
-        .await;
-        p.store.delete(&p.ns, &b).await.unwrap();
-        let elsewhere = unique_ns();
-        p.store.init(&elsewhere).await.unwrap();
-        p.store.relocate(&c, &p.ns, &elsewhere).await.unwrap();
+            correct_rule(&p.store, &p.ns, &rule, "Project Rule: podman-new-text").await;
 
-        let report = sweep_only(&p.store, &[&p.ns]).await;
-        assert_eq!(report.written, 2, "{report:?}");
-        for folder in p.folders() {
-            for text in texts {
-                assert!(!has_rule(folder, text), "{text}: {}", session(folder));
+            let report = sweep_only(&p.store, &[&p.ns]).await;
+            assert_eq!(report.written, 2, "{report:?}");
+            for folder in p.folders() {
+                assert!(has_rule(folder, "podman-new-text"), "{}", session(folder));
+                assert!(!has_rule(folder, "podman-old-text"), "{}", session(folder));
             }
-        }
-    }
-
-    #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
-    async fn adding_and_pinning_add_it() {
-        let _env = crate::daemon::project_root_env_test_lock();
-        let plain = new_id();
-        let p = project(&[(plain.clone(), "fact", "fact-to-pin".into(), json!({}))]).await;
-        for folder in p.folders() {
-            assert!(!has_rule(folder, "fact-to-pin"), "{}", session(folder));
-        }
-        put(
-            &p.store,
-            &p.ns,
-            &new_id(),
-            "rule",
-            "rule-just-added",
-            json!({ "pinned": true }),
-        )
-        .await;
-        edit_meta(&p.store, &p.ns, &plain, |m| {
-            m.insert("pinned".into(), json!(true));
         })
-        .await;
-
-        let report = sweep_only(&p.store, &[&p.ns]).await;
-        assert_eq!(report.written, 2, "{report:?}");
-        for folder in p.folders() {
-            assert!(has_rule(folder, "rule-just-added"), "{}", session(folder));
-            assert!(has_rule(folder, "fact-to-pin"), "{}", session(folder));
-        }
     }
 
-    #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
-    async fn unpin_removes_only_pin_only_rules() {
-        let _env = crate::daemon::project_root_env_test_lock();
-        let (_db, store) = temp_store().await;
-        let global_rule = new_id();
-        let global_text = format!("global-rule-also-pinned-{global_rule}");
-        put(
-            &store,
-            "global",
-            &global_rule,
-            "rule",
-            &global_text,
-            json!({ "pinned": true }),
-        )
-        .await;
-        let pinned_fact = new_id();
-        let p = project_on(
-            store,
-            &[(
-                pinned_fact.clone(),
-                "fact",
-                "project-fact-pinned-only".into(),
+    #[test]
+    fn archive_delete_move_remove_the_rule() {
+        locked(async {
+            let (a, b, c) = (new_id(), new_id(), new_id());
+            let texts = ["rule-to-archive", "rule-to-delete", "rule-to-move"];
+            let p = project(&[
+                pinned_rule(&a, texts[0]),
+                pinned_rule(&b, texts[1]),
+                pinned_rule(&c, texts[2]),
+            ])
+            .await;
+            for folder in p.folders() {
+                for text in texts {
+                    assert!(has_rule(folder, text), "{text}: {}", session(folder));
+                }
+            }
+            edit_meta(&p.store, &p.ns, &a, |m| {
+                m.insert("archived".into(), json!(true));
+            })
+            .await;
+            p.store.delete(&p.ns, &b).await.unwrap();
+            let elsewhere = unique_ns();
+            p.store.init(&elsewhere).await.unwrap();
+            p.store.relocate(&c, &p.ns, &elsewhere).await.unwrap();
+
+            let report = sweep_only(&p.store, &[&p.ns]).await;
+            assert_eq!(report.written, 2, "{report:?}");
+            for folder in p.folders() {
+                for text in texts {
+                    assert!(!has_rule(folder, text), "{text}: {}", session(folder));
+                }
+            }
+        })
+    }
+
+    #[test]
+    fn adding_and_pinning_add_it() {
+        locked(async {
+            let plain = new_id();
+            let p = project(&[(plain.clone(), "fact", "fact-to-pin".into(), json!({}))]).await;
+            for folder in p.folders() {
+                assert!(!has_rule(folder, "fact-to-pin"), "{}", session(folder));
+            }
+            put(
+                &p.store,
+                &p.ns,
+                &new_id(),
+                "rule",
+                "rule-just-added",
                 json!({ "pinned": true }),
-            )],
-        )
-        .await;
-        for folder in p.folders() {
-            assert!(has_rule(folder, &global_text), "{}", session(folder));
-            assert!(
-                has_rule(folder, "project-fact-pinned-only"),
-                "{}",
-                session(folder)
-            );
-        }
-        edit_meta(&p.store, &p.ns, &pinned_fact, |m| {
-            m.insert("pinned".into(), json!(false));
-        })
-        .await;
-        edit_meta(&p.store, "global", &global_rule, |m| {
-            m.insert("pinned".into(), json!(false));
-        })
-        .await;
-
-        sweep_only(&p.store, &[&p.ns]).await;
-        for folder in p.folders() {
-            assert!(
-                !has_rule(folder, "project-fact-pinned-only"),
-                "{}",
-                session(folder)
-            );
-            assert!(has_rule(folder, &global_text), "{}", session(folder));
-        }
-    }
-
-    #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
-    async fn global_change_reaches_two_namespaces() {
-        let _env = crate::daemon::project_root_env_test_lock();
-        let p = project(&[]).await;
-        let other = unique_ns();
-        p.store.init(&other).await.unwrap();
-        let body = json!({ "namespace": other, "golden_rules": [] }).to_string();
-        let only_recorded = marked_folder(&other, Some(&body));
-        record_session_folder(&other, only_recorded.path());
-
-        let text = format!("RULE: global-rule-for-everyone-{}", new_id());
-        put(&p.store, "global", &new_id(), "rule", &text, json!({})).await;
-        let report = sweep_only(&p.store, &[&p.ns, &other]).await;
-        assert_eq!(report.written, 3, "{report:?}");
-        for folder in p.folders().into_iter().chain([only_recorded.path()]) {
-            assert!(has_rule(folder, &text), "{}", session(folder));
-        }
-    }
-
-    #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
-    async fn unchanged_rules_write_nothing() {
-        let _env = crate::daemon::project_root_env_test_lock();
-        let p = project(&[pinned_rule(&new_id(), "steady-rule")]).await;
-        sweep_only(&p.store, &[&p.ns]).await;
-        let stamp = |f: &Path| {
-            let path = active_session_path(f);
-            (
-                std::fs::read(&path).unwrap(),
-                std::fs::metadata(&path).unwrap().modified().unwrap(),
             )
-        };
-        let before: Vec<_> = p.folders().iter().map(|f| stamp(f)).collect();
-        std::thread::sleep(Duration::from_millis(20));
+            .await;
+            edit_meta(&p.store, &p.ns, &plain, |m| {
+                m.insert("pinned".into(), json!(true));
+            })
+            .await;
 
-        let report = sweep_only(&p.store, &[&p.ns]).await;
-        assert_eq!(
-            (report.written, report.unchanged, report.failed),
-            (0, 2, 0),
-            "{report:?}"
-        );
-        for (folder, was) in p.folders().iter().zip(before) {
-            assert_eq!(stamp(folder), was, "{}", folder.display());
-        }
+            let report = sweep_only(&p.store, &[&p.ns]).await;
+            assert_eq!(report.written, 2, "{report:?}");
+            for folder in p.folders() {
+                assert!(has_rule(folder, "rule-just-added"), "{}", session(folder));
+                assert!(has_rule(folder, "fact-to-pin"), "{}", session(folder));
+            }
+        })
     }
 
-    #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
-    async fn stale_snapshot_is_fixed_by_next_sweep() {
-        let _env = crate::daemon::project_root_env_test_lock();
-        let rule = new_id();
-        let p = project(&[pinned_rule(&rule, "snapshot-old-rule")]).await;
-        let old_rules = try_collect_golden_rules_public(&p.store, &p.ns)
-            .await
-            .unwrap();
-        correct_rule(&p.store, &p.ns, &rule, "snapshot-new-rule").await;
-        // A slower snapshot that collected the rules before the correction
-        // writes them after it, through the real refresh path.
-        super::super::refresh_active_session_file(
-            &p.store,
-            p.repo.path(),
-            &p.ns,
-            &old_rules,
-            None,
-            None,
-        )
-        .await;
-        assert!(
-            has_rule(p.repo.path(), "snapshot-old-rule"),
-            "{}",
-            session(p.repo.path())
-        );
+    #[test]
+    fn unpin_removes_only_pin_only_rules() {
+        locked(async {
+            let (_db, store) = temp_store().await;
+            let global_rule = new_id();
+            let global_text = format!("global-rule-also-pinned-{global_rule}");
+            put(
+                &store,
+                "global",
+                &global_rule,
+                "rule",
+                &global_text,
+                json!({ "pinned": true }),
+            )
+            .await;
+            let pinned_fact = new_id();
+            let p = project_on(
+                store,
+                &[(
+                    pinned_fact.clone(),
+                    "fact",
+                    "project-fact-pinned-only".into(),
+                    json!({ "pinned": true }),
+                )],
+            )
+            .await;
+            for folder in p.folders() {
+                assert!(has_rule(folder, &global_text), "{}", session(folder));
+                assert!(
+                    has_rule(folder, "project-fact-pinned-only"),
+                    "{}",
+                    session(folder)
+                );
+            }
+            edit_meta(&p.store, &p.ns, &pinned_fact, |m| {
+                m.insert("pinned".into(), json!(false));
+            })
+            .await;
+            edit_meta(&p.store, "global", &global_rule, |m| {
+                m.insert("pinned".into(), json!(false));
+            })
+            .await;
 
-        sweep_only(&p.store, &[&p.ns]).await;
-        for folder in p.folders() {
-            assert!(has_rule(folder, "snapshot-new-rule"), "{}", session(folder));
-            assert!(
-                !has_rule(folder, "snapshot-old-rule"),
-                "{}",
-                session(folder)
+            sweep_only(&p.store, &[&p.ns]).await;
+            for folder in p.folders() {
+                assert!(
+                    !has_rule(folder, "project-fact-pinned-only"),
+                    "{}",
+                    session(folder)
+                );
+                assert!(has_rule(folder, &global_text), "{}", session(folder));
+            }
+        })
+    }
+
+    #[test]
+    fn global_change_reaches_two_namespaces() {
+        locked(async {
+            let p = project(&[]).await;
+            let other = unique_ns();
+            p.store.init(&other).await.unwrap();
+            let body = json!({ "namespace": other, "golden_rules": [] }).to_string();
+            let only_recorded = marked_folder(&other, Some(&body));
+            record_session_folder(&other, only_recorded.path());
+
+            let text = format!("RULE: global-rule-for-everyone-{}", new_id());
+            put(&p.store, "global", &new_id(), "rule", &text, json!({})).await;
+            let report = sweep_only(&p.store, &[&p.ns, &other]).await;
+            assert_eq!(report.written, 3, "{report:?}");
+            for folder in p.folders().into_iter().chain([only_recorded.path()]) {
+                assert!(has_rule(folder, &text), "{}", session(folder));
+            }
+        })
+    }
+
+    #[test]
+    fn unchanged_rules_write_nothing() {
+        locked(async {
+            let p = project(&[pinned_rule(&new_id(), "steady-rule")]).await;
+            sweep_only(&p.store, &[&p.ns]).await;
+            let stamp = |f: &Path| {
+                let path = active_session_path(f);
+                (
+                    std::fs::read(&path).unwrap(),
+                    std::fs::metadata(&path).unwrap().modified().unwrap(),
+                )
+            };
+            let before: Vec<_> = p.folders().iter().map(|f| stamp(f)).collect();
+            std::thread::sleep(Duration::from_millis(20));
+
+            let report = sweep_only(&p.store, &[&p.ns]).await;
+            assert_eq!(
+                (report.written, report.unchanged, report.failed),
+                (0, 2, 0),
+                "{report:?}"
             );
-        }
+            for (folder, was) in p.folders().iter().zip(before) {
+                assert_eq!(stamp(folder), was, "{}", folder.display());
+            }
+        })
     }
 
-    #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
-    async fn failed_rules_read_leaves_files_as_is() {
-        let _env = crate::daemon::project_root_env_test_lock();
-        let rule = new_id();
-        let p = project(&[pinned_rule(&rule, "kept-on-failure")]).await;
-        correct_rule(&p.store, &p.ns, &rule, "never-written-on-failure").await;
-        let before: Vec<Vec<u8>> = p.folders().iter().map(|f| session_bytes(f)).collect();
-        let probe = ProbeStore::new(p.store.clone());
-        probe.fail_global.store(true, Ordering::SeqCst);
-        probe.fail_pinned.store(true, Ordering::SeqCst);
-        let failing: Arc<dyn VectorStore> = Arc::new(probe);
+    #[test]
+    fn stale_snapshot_is_fixed_by_next_sweep() {
+        locked(async {
+            let rule = new_id();
+            let p = project(&[pinned_rule(&rule, "snapshot-old-rule")]).await;
+            let old_rules = try_collect_golden_rules_public(&p.store, &p.ns)
+                .await
+                .unwrap();
+            correct_rule(&p.store, &p.ns, &rule, "snapshot-new-rule").await;
+            // A slower snapshot that collected the rules before the correction
+            // writes them after it, through the real refresh path.
+            super::super::refresh_active_session_file(
+                &p.store,
+                p.repo.path(),
+                &p.ns,
+                &old_rules,
+                None,
+                None,
+            )
+            .await;
+            assert!(
+                has_rule(p.repo.path(), "snapshot-old-rule"),
+                "{}",
+                session(p.repo.path())
+            );
 
-        let report = sweep_only(&failing, &[&p.ns]).await;
-        assert_eq!((report.written, report.failed), (0, 2), "{report:?}");
-        for (folder, bytes) in p.folders().iter().zip(before) {
-            assert_eq!(session_bytes(folder), bytes, "{}", folder.display());
-        }
+            sweep_only(&p.store, &[&p.ns]).await;
+            for folder in p.folders() {
+                assert!(has_rule(folder, "snapshot-new-rule"), "{}", session(folder));
+                assert!(
+                    !has_rule(folder, "snapshot-old-rule"),
+                    "{}",
+                    session(folder)
+                );
+            }
+        })
+    }
+
+    #[test]
+    fn failed_rules_read_leaves_files_as_is() {
+        locked(async {
+            let rule = new_id();
+            let p = project(&[pinned_rule(&rule, "kept-on-failure")]).await;
+            correct_rule(&p.store, &p.ns, &rule, "never-written-on-failure").await;
+            let before: Vec<Vec<u8>> = p.folders().iter().map(|f| session_bytes(f)).collect();
+            let probe = ProbeStore::new(p.store.clone());
+            probe.fail_global.store(true, Ordering::SeqCst);
+            probe.fail_pinned.store(true, Ordering::SeqCst);
+            let failing: Arc<dyn VectorStore> = Arc::new(probe);
+
+            let report = sweep_only(&failing, &[&p.ns]).await;
+            assert_eq!((report.written, report.failed), (0, 2), "{report:?}");
+            for (folder, bytes) in p.folders().iter().zip(before) {
+                assert_eq!(session_bytes(folder), bytes, "{}", folder.display());
+            }
+        })
     }
 
     /// The `global` rows read fine but the project's pinned rows do not: still
     /// a failed read, never "no project rules".
-    #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
-    async fn failed_pinned_read_leaves_files_as_is() {
-        let _env = crate::daemon::project_root_env_test_lock();
-        let rule = new_id();
-        let p = project(&[pinned_rule(&rule, "kept-on-pinned-failure")]).await;
-        correct_rule(&p.store, &p.ns, &rule, "never-written-on-pinned-failure").await;
-        let before: Vec<Vec<u8>> = p.folders().iter().map(|f| session_bytes(f)).collect();
-        let probe = ProbeStore::new(p.store.clone());
-        probe.fail_pinned.store(true, Ordering::SeqCst);
-        let failing: Arc<dyn VectorStore> = Arc::new(probe);
+    #[test]
+    fn failed_pinned_read_leaves_files_as_is() {
+        locked(async {
+            let rule = new_id();
+            let p = project(&[pinned_rule(&rule, "kept-on-pinned-failure")]).await;
+            correct_rule(&p.store, &p.ns, &rule, "never-written-on-pinned-failure").await;
+            let before: Vec<Vec<u8>> = p.folders().iter().map(|f| session_bytes(f)).collect();
+            let probe = ProbeStore::new(p.store.clone());
+            probe.fail_pinned.store(true, Ordering::SeqCst);
+            let failing: Arc<dyn VectorStore> = Arc::new(probe);
 
-        let report = sweep_only(&failing, &[&p.ns]).await;
-        assert_eq!((report.written, report.failed), (0, 2), "{report:?}");
-        for (folder, bytes) in p.folders().iter().zip(before) {
-            assert_eq!(session_bytes(folder), bytes, "{}", folder.display());
-        }
+            let report = sweep_only(&failing, &[&p.ns]).await;
+            assert_eq!((report.written, report.failed), (0, 2), "{report:?}");
+            for (folder, bytes) in p.folders().iter().zip(before) {
+                assert_eq!(session_bytes(folder), bytes, "{}", folder.display());
+            }
+        })
     }
 
     /// Tick `gate` until it leaves a sweep out: the claims that built the
@@ -1976,106 +2109,106 @@ pub(crate) mod tests {
         panic!("the gate never left a sweep out on an idle store");
     }
 
-    #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
-    async fn idle_tick_does_no_store_read() {
-        let _env = crate::daemon::project_root_env_test_lock();
-        let p = project(&[pinned_rule(&new_id(), "idle-rule")]).await;
-        let probe = Arc::new(ProbeStore::new(p.store.clone()));
-        let store: Arc<dyn VectorStore> = probe.clone();
-        assert!(store.writes_finished().is_some());
-        let mut gate = SweepGate::default();
-        settle(&mut gate, &store, &p.ns).await;
+    #[test]
+    fn idle_tick_does_no_store_read() {
+        locked(async {
+            let p = project(&[pinned_rule(&new_id(), "idle-rule")]).await;
+            let probe = Arc::new(ProbeStore::new(p.store.clone()));
+            let store: Arc<dyn VectorStore> = probe.clone();
+            assert!(store.writes_finished().is_some());
+            let mut gate = SweepGate::default();
+            settle(&mut gate, &store, &p.ns).await;
 
-        probe.reset();
-        assert!(gate.tick(&store, Some(&[&p.ns])).await.is_none());
-        assert_eq!(
-            probe.reads.load(Ordering::SeqCst),
-            0,
-            "{}",
-            probe.breakdown()
-        );
+            probe.reset();
+            assert!(gate.tick(&store, Some(&[&p.ns])).await.is_none());
+            assert_eq!(
+                probe.reads.load(Ordering::SeqCst),
+                0,
+                "{}",
+                probe.breakdown()
+            );
+        })
     }
 
-    #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
-    async fn store_write_makes_next_tick_sweep() {
-        let _env = crate::daemon::project_root_env_test_lock();
-        let rule = new_id();
-        let p = project(&[pinned_rule(&rule, "gate-old-rule")]).await;
-        let mut gate = SweepGate::default();
-        settle(&mut gate, &p.store, &p.ns).await;
+    #[test]
+    fn store_write_makes_next_tick_sweep() {
+        locked(async {
+            let rule = new_id();
+            let p = project(&[pinned_rule(&rule, "gate-old-rule")]).await;
+            let mut gate = SweepGate::default();
+            settle(&mut gate, &p.store, &p.ns).await;
 
-        correct_rule(&p.store, &p.ns, &rule, "gate-new-rule").await;
-        let report = gate.tick(&p.store, Some(&[&p.ns])).await.expect("a sweep");
-        assert_eq!(report.written, 2, "{report:?}");
-        for folder in p.folders() {
-            assert!(has_rule(folder, "gate-new-rule"), "{}", session(folder));
-        }
+            correct_rule(&p.store, &p.ns, &rule, "gate-new-rule").await;
+            let report = gate.tick(&p.store, Some(&[&p.ns])).await.expect("a sweep");
+            assert_eq!(report.written, 2, "{report:?}");
+            for folder in p.folders() {
+                assert!(has_rule(folder, "gate-new-rule"), "{}", session(folder));
+            }
+        })
     }
 
-    #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
-    async fn stale_file_without_store_write_makes_next_tick_sweep() {
-        let _env = crate::daemon::project_root_env_test_lock();
-        let rule = new_id();
-        let p = project(&[pinned_rule(&rule, "file-old")]).await;
-        let old_bytes = session_bytes(p.repo.path());
-        correct_rule(&p.store, &p.ns, &rule, "file-new-and-longer-rule-text").await;
-        let mut gate = SweepGate::default();
-        settle(&mut gate, &p.store, &p.ns).await;
-        assert!(has_rule(p.repo.path(), "file-new-and-longer-rule-text"));
+    #[test]
+    fn stale_file_without_store_write_makes_next_tick_sweep() {
+        locked(async {
+            let rule = new_id();
+            let p = project(&[pinned_rule(&rule, "file-old")]).await;
+            let old_bytes = session_bytes(p.repo.path());
+            correct_rule(&p.store, &p.ns, &rule, "file-new-and-longer-rule-text").await;
+            let mut gate = SweepGate::default();
+            settle(&mut gate, &p.store, &p.ns).await;
+            assert!(has_rule(p.repo.path(), "file-new-and-longer-rule-text"));
 
-        // A snapshot that read the rules before the correction writes them
-        // now: the store sees no write at all.
-        let finished = p.store.writes_finished();
-        std::fs::write(active_session_path(p.repo.path()), &old_bytes).unwrap();
-        assert_eq!(p.store.writes_finished(), finished);
+            // A snapshot that read the rules before the correction writes them
+            // now: the store sees no write at all.
+            let finished = p.store.writes_finished();
+            std::fs::write(active_session_path(p.repo.path()), &old_bytes).unwrap();
+            assert_eq!(p.store.writes_finished(), finished);
 
-        let report = gate.tick(&p.store, Some(&[&p.ns])).await.expect("a sweep");
-        assert_eq!(report.written, 1, "{report:?}");
-        assert!(has_rule(p.repo.path(), "file-new-and-longer-rule-text"));
-        assert!(!has_rule(p.repo.path(), "file-old"));
+            let report = gate.tick(&p.store, Some(&[&p.ns])).await.expect("a sweep");
+            assert_eq!(report.written, 1, "{report:?}");
+            assert!(has_rule(p.repo.path(), "file-new-and-longer-rule-text"));
+            assert!(!has_rule(p.repo.path(), "file-old"));
+        })
     }
 
-    #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
-    async fn failed_or_busy_folder_makes_next_tick_sweep() {
-        let _env = crate::daemon::project_root_env_test_lock();
-        let rule = new_id();
-        let p = project(&[pinned_rule(&rule, "retry-old")]).await;
-        let probe = Arc::new(ProbeStore::new(p.store.clone()));
-        let store: Arc<dyn VectorStore> = probe.clone();
-        let mut gate = SweepGate::default();
-        settle(&mut gate, &store, &p.ns).await;
+    #[test]
+    fn failed_or_busy_folder_makes_next_tick_sweep() {
+        locked(async {
+            let rule = new_id();
+            let p = project(&[pinned_rule(&rule, "retry-old")]).await;
+            let probe = Arc::new(ProbeStore::new(p.store.clone()));
+            let store: Arc<dyn VectorStore> = probe.clone();
+            let mut gate = SweepGate::default();
+            settle(&mut gate, &store, &p.ns).await;
 
-        // A failed rules read: the next tick sweeps again with no write.
-        correct_rule(&p.store, &p.ns, &rule, "retry-new").await;
-        probe.fail_pinned.store(true, Ordering::SeqCst);
-        let report = gate.tick(&store, Some(&[&p.ns])).await.expect("a sweep");
-        assert_eq!(report.failed, 2, "{report:?}");
-        probe.fail_pinned.store(false, Ordering::SeqCst);
-        let held = SessionFileLock::acquire_blocking(&active_session_path(p.repo.path()))
-            .expect("hold the cross-process lock");
-        let report = gate
-            .tick(&store, Some(&[&p.ns]))
-            .await
-            .expect("a sweep after a failure");
-        assert_eq!((report.written, report.busy), (1, 1), "{report:?}");
+            // A failed rules read: the next tick sweeps again with no write.
+            correct_rule(&p.store, &p.ns, &rule, "retry-new").await;
+            probe.fail_pinned.store(true, Ordering::SeqCst);
+            let report = gate.tick(&store, Some(&[&p.ns])).await.expect("a sweep");
+            assert_eq!(report.failed, 2, "{report:?}");
+            probe.fail_pinned.store(false, Ordering::SeqCst);
+            let held = SessionFileLock::acquire_blocking(&active_session_path(p.repo.path()))
+                .expect("hold the cross-process lock");
+            let report = gate
+                .tick(&store, Some(&[&p.ns]))
+                .await
+                .expect("a sweep after a failure");
+            assert_eq!((report.written, report.busy), (1, 1), "{report:?}");
 
-        // A busy folder: the next tick sweeps again although nothing changed.
-        drop(held);
-        let report = gate
-            .tick(&store, Some(&[&p.ns]))
-            .await
-            .expect("a sweep after a busy folder");
-        assert_eq!(report.written, 1, "{report:?}");
-        assert!(
-            has_rule(p.repo.path(), "retry-new"),
-            "{}",
-            session(p.repo.path())
-        );
-        assert!(gate.tick(&store, Some(&[&p.ns])).await.is_none());
+            // A busy folder: the next tick sweeps again although nothing changed.
+            drop(held);
+            let report = gate
+                .tick(&store, Some(&[&p.ns]))
+                .await
+                .expect("a sweep after a busy folder");
+            assert_eq!(report.written, 1, "{report:?}");
+            assert!(
+                has_rule(p.repo.path(), "retry-new"),
+                "{}",
+                session(p.repo.path())
+            );
+            assert!(gate.tick(&store, Some(&[&p.ns])).await.is_none());
+        })
     }
 
     /// A store write that holds its turn while a tick runs makes the tick
@@ -2083,154 +2216,154 @@ pub(crate) mod tests {
     /// turn ends, not when it starts. With a counter that moved at the start,
     /// the tick during the write would record the moved value and every tick
     /// after it would be left out.
-    #[tokio::test(flavor = "multi_thread")]
-    #[allow(clippy::await_holding_lock)]
-    async fn write_running_across_a_tick_is_swept_after_it_ends() {
-        let _env = crate::daemon::project_root_env_test_lock();
-        let p = project(&[pinned_rule(&new_id(), "inflight-rule")]).await;
-        let store = p.store.clone();
-        let mut gate = SweepGate::default();
-        settle(&mut gate, &store, &p.ns).await;
+    #[test]
+    fn write_running_across_a_tick_is_swept_after_it_ends() {
+        locked_multi_thread(async {
+            let p = project(&[pinned_rule(&new_id(), "inflight-rule")]).await;
+            let store = p.store.clone();
+            let mut gate = SweepGate::default();
+            settle(&mut gate, &store, &p.ns).await;
 
-        let entered = Arc::new(AtomicBool::new(false));
-        let release = Arc::new(AtomicBool::new(false));
-        let writer = {
-            let (store, entered, release) = (store.clone(), entered.clone(), release.clone());
-            tokio::spawn(async move {
-                let ladybug = crate::traits::AsAny::as_any(store.as_ref())
-                    .downcast_ref::<crate::store::LadybugStore>()
-                    .expect("the test store is a LadybugStore");
-                ladybug.hold_write_turn_for_test(entered, release).await
-            })
-        };
-        assert!(wait_for(Duration::from_secs(5), || entered.load(Ordering::SeqCst)).await);
-        // The tick runs while the write holds its turn; the write ends 200 ms
-        // later.
-        let releaser = {
-            let release = release.clone();
-            async move {
-                tokio::time::sleep(Duration::from_millis(200)).await;
-                release.store(true, Ordering::SeqCst);
-            }
-        };
-        let only = [p.ns.as_str()];
-        let (_during, ()) = tokio::join!(gate.tick(&store, Some(&only)), releaser);
-        writer.await.unwrap().expect("the held write ends");
+            let entered = Arc::new(AtomicBool::new(false));
+            let release = Arc::new(AtomicBool::new(false));
+            let writer = {
+                let (store, entered, release) = (store.clone(), entered.clone(), release.clone());
+                tokio::spawn(async move {
+                    let ladybug = crate::traits::AsAny::as_any(store.as_ref())
+                        .downcast_ref::<crate::store::LadybugStore>()
+                        .expect("the test store is a LadybugStore");
+                    ladybug.hold_write_turn_for_test(entered, release).await
+                })
+            };
+            assert!(wait_for(Duration::from_secs(5), || entered.load(Ordering::SeqCst)).await);
+            // The tick runs while the write holds its turn; the write ends 200 ms
+            // later.
+            let releaser = {
+                let release = release.clone();
+                async move {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    release.store(true, Ordering::SeqCst);
+                }
+            };
+            let only = [p.ns.as_str()];
+            let (_during, ()) = tokio::join!(gate.tick(&store, Some(&only)), releaser);
+            writer.await.unwrap().expect("the held write ends");
 
-        assert!(
-            gate.tick(&store, Some(&[&p.ns])).await.is_some(),
-            "the tick after the write ended reads the store again"
-        );
+            assert!(
+                gate.tick(&store, Some(&[&p.ns])).await.is_some(),
+                "the tick after the write ended reads the store again"
+            );
+        })
     }
 
     /// A stale write that lands in a folder after the sweep checked it, while
     /// the sweep goes on to the next folder, is seen by the next tick.
-    #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
-    async fn stale_write_mid_sweep_makes_next_tick_sweep() {
-        let _env = crate::daemon::project_root_env_test_lock();
-        let rule = new_id();
-        let p = project(&[pinned_rule(&rule, "midsweep-old")]).await;
-        let old_bytes = session_bytes(p.repo.path());
-        let mut gate = SweepGate::default();
-        settle(&mut gate, &p.store, &p.ns).await;
-        correct_rule(&p.store, &p.ns, &rule, "midsweep-new-and-longer").await;
+    #[test]
+    fn stale_write_mid_sweep_makes_next_tick_sweep() {
+        locked(async {
+            let rule = new_id();
+            let p = project(&[pinned_rule(&rule, "midsweep-old")]).await;
+            let old_bytes = session_bytes(p.repo.path());
+            let mut gate = SweepGate::default();
+            settle(&mut gate, &p.store, &p.ns).await;
+            correct_rule(&p.store, &p.ns, &rule, "midsweep-new-and-longer").await;
 
-        let repo = dunce::canonicalize(p.repo.path()).unwrap();
-        let fired = Arc::new(AtomicBool::new(false));
-        let hook: AfterFolder = {
-            let (repo, fired) = (repo.clone(), Arc::clone(&fired));
-            Arc::new(move |folder: &Path| {
-                if folder == repo && !fired.swap(true, Ordering::SeqCst) {
-                    std::fs::write(active_session_path(folder), &old_bytes).unwrap();
-                }
-            })
-        };
-        AFTER_FOLDER.lock().unwrap().push((p.ns.clone(), hook));
-        let report = gate.tick(&p.store, Some(&[&p.ns])).await.expect("a sweep");
-        AFTER_FOLDER.lock().unwrap().retain(|(ns, _)| ns != &p.ns);
-        assert!(fired.load(Ordering::SeqCst));
-        assert_eq!(report.written, 2, "{report:?}");
-        assert!(
-            has_rule(p.repo.path(), "midsweep-old"),
-            "the stale write landed"
-        );
+            let repo = dunce::canonicalize(p.repo.path()).unwrap();
+            let fired = Arc::new(AtomicBool::new(false));
+            let hook: AfterFolder = {
+                let (repo, fired) = (repo.clone(), Arc::clone(&fired));
+                Arc::new(move |folder: &Path| {
+                    if folder == repo && !fired.swap(true, Ordering::SeqCst) {
+                        std::fs::write(active_session_path(folder), &old_bytes).unwrap();
+                    }
+                })
+            };
+            AFTER_FOLDER.lock().unwrap().push((p.ns.clone(), hook));
+            let report = gate.tick(&p.store, Some(&[&p.ns])).await.expect("a sweep");
+            AFTER_FOLDER.lock().unwrap().retain(|(ns, _)| ns != &p.ns);
+            assert!(fired.load(Ordering::SeqCst));
+            assert_eq!(report.written, 2, "{report:?}");
+            assert!(
+                has_rule(p.repo.path(), "midsweep-old"),
+                "the stale write landed"
+            );
 
-        let report = gate
-            .tick(&p.store, Some(&[&p.ns]))
-            .await
-            .expect("the next tick sweeps");
-        assert_eq!(report.written, 1, "{report:?}");
-        assert!(has_rule(p.repo.path(), "midsweep-new-and-longer"));
-    }
-
-    #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
-    async fn full_sweep_runs_at_least_every_period() {
-        let _env = crate::daemon::project_root_env_test_lock();
-        let p = project(&[pinned_rule(&new_id(), "period-rule")]).await;
-        let mut gate = SweepGate {
-            full_sweep_every: Duration::from_millis(400),
-            ..SweepGate::default()
-        };
-        settle(&mut gate, &p.store, &p.ns).await;
-        assert!(gate.tick(&p.store, Some(&[&p.ns])).await.is_none());
-        tokio::time::sleep(Duration::from_millis(450)).await;
-        assert!(
-            gate.tick(&p.store, Some(&[&p.ns])).await.is_some(),
-            "a full sweep is due although nothing changed"
-        );
-        assert!(gate.tick(&p.store, Some(&[&p.ns])).await.is_none());
-        assert_eq!(FULL_SWEEP_EVERY, Duration::from_secs(60));
-    }
-
-    #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
-    async fn dropping_the_task_guard_stops_the_timer() {
-        let _env = crate::daemon::project_root_env_test_lock();
-        let rule = new_id();
-        let p = project(&[pinned_rule(&rule, "guard-old")]).await;
-        let _scope = scope_rules_sync_for_test(&p.store, &[&p.ns]);
-        let task = RulesSyncTask::start(p.store.clone(), Duration::from_millis(50));
-        tokio::time::sleep(Duration::from_millis(150)).await;
-        drop(task);
-        tokio::time::sleep(Duration::from_millis(50)).await;
-
-        correct_rule(&p.store, &p.ns, &rule, "guard-new").await;
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        for folder in p.folders() {
-            assert!(!has_rule(folder, "guard-new"), "{}", session(folder));
-        }
-    }
-
-    #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
-    async fn timer_runs_sweeps_until_dropped() {
-        let _env = crate::daemon::project_root_env_test_lock();
-        let rule = new_id();
-        let p = project(&[pinned_rule(&rule, "timer-old")]).await;
-        let _scope = scope_rules_sync_for_test(&p.store, &[&p.ns]);
-        let timer = spawn_rules_sync(p.store.clone(), Duration::from_millis(50));
-
-        let newer = correct_rule_id(&p.store, &p.ns, &rule, "timer-new").await;
-        let reached = wait_for(Duration::from_secs(1), || {
-            p.folders().iter().all(|f| has_rule(f, "timer-new"))
+            let report = gate
+                .tick(&p.store, Some(&[&p.ns]))
+                .await
+                .expect("the next tick sweeps");
+            assert_eq!(report.written, 1, "{report:?}");
+            assert!(has_rule(p.repo.path(), "midsweep-new-and-longer"));
         })
-        .await;
-        assert!(
-            reached,
-            "{} / {}",
-            session(p.repo.path()),
-            session(&p.worktree)
-        );
+    }
 
-        timer.abort();
-        assert!(timer.await.unwrap_err().is_cancelled());
-        correct_rule(&p.store, &p.ns, &newer, "timer-after-stop").await;
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        for folder in p.folders() {
-            assert!(!has_rule(folder, "timer-after-stop"), "{}", session(folder));
-        }
+    #[test]
+    fn full_sweep_runs_at_least_every_period() {
+        locked(async {
+            let p = project(&[pinned_rule(&new_id(), "period-rule")]).await;
+            let mut gate = SweepGate {
+                full_sweep_every: Duration::from_millis(400),
+                ..SweepGate::default()
+            };
+            settle(&mut gate, &p.store, &p.ns).await;
+            assert!(gate.tick(&p.store, Some(&[&p.ns])).await.is_none());
+            tokio::time::sleep(Duration::from_millis(450)).await;
+            assert!(
+                gate.tick(&p.store, Some(&[&p.ns])).await.is_some(),
+                "a full sweep is due although nothing changed"
+            );
+            assert!(gate.tick(&p.store, Some(&[&p.ns])).await.is_none());
+            assert_eq!(FULL_SWEEP_EVERY, Duration::from_secs(60));
+        })
+    }
+
+    #[test]
+    fn dropping_the_task_guard_stops_the_timer() {
+        locked(async {
+            let rule = new_id();
+            let p = project(&[pinned_rule(&rule, "guard-old")]).await;
+            let _scope = scope_rules_sync_for_test(&p.store, &[&p.ns]);
+            let task = RulesSyncTask::start(p.store.clone(), Duration::from_millis(50));
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            drop(task);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+
+            correct_rule(&p.store, &p.ns, &rule, "guard-new").await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            for folder in p.folders() {
+                assert!(!has_rule(folder, "guard-new"), "{}", session(folder));
+            }
+        })
+    }
+
+    #[test]
+    fn timer_runs_sweeps_until_dropped() {
+        locked(async {
+            let rule = new_id();
+            let p = project(&[pinned_rule(&rule, "timer-old")]).await;
+            let _scope = scope_rules_sync_for_test(&p.store, &[&p.ns]);
+            let timer = spawn_rules_sync(p.store.clone(), Duration::from_millis(50));
+
+            let newer = correct_rule_id(&p.store, &p.ns, &rule, "timer-new").await;
+            let reached = wait_for(Duration::from_secs(1), || {
+                p.folders().iter().all(|f| has_rule(f, "timer-new"))
+            })
+            .await;
+            assert!(
+                reached,
+                "{} / {}",
+                session(p.repo.path()),
+                session(&p.worktree)
+            );
+
+            timer.abort();
+            assert!(timer.await.unwrap_err().is_cancelled());
+            correct_rule(&p.store, &p.ns, &newer, "timer-after-stop").await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            for folder in p.folders() {
+                assert!(!has_rule(folder, "timer-after-stop"), "{}", session(folder));
+            }
+        })
     }
 
     /// Poll `done` every 25 ms until it holds or `limit` passes.
@@ -2245,281 +2378,282 @@ pub(crate) mod tests {
         done()
     }
 
-    #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
-    async fn empty_rules_result_clears_rules() {
-        let _env = crate::daemon::project_root_env_test_lock();
-        let rule = new_id();
-        let p = project(&[pinned_rule(&rule, "the-last-rule")]).await;
-        for folder in p.folders() {
-            assert!(has_rule(folder, "the-last-rule"), "{}", session(folder));
-        }
-        p.store.delete(&p.ns, &rule).await.unwrap();
-
-        let report = sweep_only(&p.store, &[&p.ns]).await;
-        assert_eq!(report.written, 2, "{report:?}");
-        for folder in p.folders() {
-            assert_eq!(
-                session(folder)["golden_rules"],
-                json!([]),
-                "{}",
-                session(folder)
-            );
-        }
-    }
-
-    #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
-    async fn other_fields_keep_their_values() {
-        let _env = crate::daemon::project_root_env_test_lock();
-        let p = project(&[pinned_rule(&new_id(), "fresh-rule-text")]).await;
-        // Compact, oddly ordered and spaced: the rewrite may re-serialize it,
-        // but every value other than the rules must survive.
-        let body = format!(
-            concat!(
-                "{{\"zeta\":{{\"nested\":[1,2.5,{{\"y\":null}}],\"flag\":true}},  ",
-                "\"golden_rules\":[\"[rule] gone: stale\"],\"namespace\":\"{ns}\",",
-                "\"handoff_note\":\"pick up where we left off\",\"task_id\":\"t-1\",",
-                "\"session_id\":\"ses_a\",\"updated_at\":1700000000123,\"sessions\":{{",
-                "\"ses_a\":{{\"task_id\":\"t-1\",\"task_ids\":[\"t-1\",\"t-2\"],",
-                "\"status\":\"in_progress\",\"updated_at\":5}},",
-                "\"ses_b\":{{\"task_id\":\"t-3\",\"status\":\"in_progress\",",
-                "\"attestation\":\"opaque\"}}}}}}"
-            ),
-            ns = p.ns
-        );
-        write_session(p.repo.path(), &body);
-        let before: Value = serde_json::from_str(&body).unwrap();
-
-        sweep_only(&p.store, &[&p.ns]).await;
-        let after = session(p.repo.path());
-        let (before, after) = (before.as_object().unwrap(), after.as_object().unwrap());
-        let keys = |m: &Map<String, Value>| m.keys().cloned().collect::<BTreeSet<_>>();
-        assert_eq!(keys(before), keys(after));
-        for (key, value) in before {
-            if key != "golden_rules" {
-                assert_eq!(&after[key], value, "{key}");
+    #[test]
+    fn empty_rules_result_clears_rules() {
+        locked(async {
+            let rule = new_id();
+            let p = project(&[pinned_rule(&rule, "the-last-rule")]).await;
+            for folder in p.folders() {
+                assert!(has_rule(folder, "the-last-rule"), "{}", session(folder));
             }
-        }
-        assert!(has_rule(p.repo.path(), "fresh-rule-text"), "{after:?}");
-        assert!(!has_rule(p.repo.path(), "stale"), "{after:?}");
+            p.store.delete(&p.ns, &rule).await.unwrap();
+
+            let report = sweep_only(&p.store, &[&p.ns]).await;
+            assert_eq!(report.written, 2, "{report:?}");
+            for folder in p.folders() {
+                assert_eq!(
+                    session(folder)["golden_rules"],
+                    json!([]),
+                    "{}",
+                    session(folder)
+                );
+            }
+        })
     }
 
-    #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
-    async fn skips_missing_nonobject_foreign_and_bad_handoff() {
-        let _env = crate::daemon::project_root_env_test_lock();
-        let (_db, store) = temp_store().await;
-        let ns = unique_ns();
-        store.init(&ns).await.unwrap();
-        put(
-            &store,
-            &ns,
-            &new_id(),
-            "rule",
-            "skip-test-rule",
-            json!({ "pinned": true }),
-        )
-        .await;
-        let stale = |extra: Value| {
-            let mut body = json!({ "golden_rules": ["[rule] old: stale"] });
-            body.as_object_mut()
-                .unwrap()
-                .extend(extra.as_object().unwrap().clone());
-            body.to_string()
-        };
-        let missing = marked_folder(&ns, None);
-        let non_object = marked_folder(&ns, Some("[]"));
-        let foreign = marked_folder(&ns, Some(&stale(json!({ "namespace": "SomeoneElse" }))));
-        let bad_handoff = marked_folder(
-            &ns,
-            Some(&stale(json!({ "namespace": ns, "handoff_note": 5 }))),
-        );
-        let no_handoff = marked_folder(&ns, Some(&stale(json!({ "namespace": ns }))));
-        let no_namespace = marked_folder(&ns, Some(&stale(json!({}))));
-        let kept = [&non_object, &foreign, &bad_handoff];
-        for dir in [&missing, &no_handoff, &no_namespace]
-            .iter()
-            .chain(kept.iter())
-        {
-            record_session_folder(&ns, dir.path());
-        }
-        let before: Vec<Vec<u8>> = kept.iter().map(|d| session_bytes(d.path())).collect();
-
-        let report = sweep_only(&store, &[&ns]).await;
-        assert_eq!((report.written, report.failed), (2, 0), "{report:?}");
-        assert!(
-            !active_session_path(missing.path()).exists(),
-            "a missing file is not created"
-        );
-        for (dir, bytes) in kept.iter().zip(before) {
-            assert_eq!(session_bytes(dir.path()), bytes, "{}", dir.path().display());
-        }
-        for dir in [&no_handoff, &no_namespace] {
-            assert!(
-                has_rule(dir.path(), "skip-test-rule"),
-                "{}",
-                session(dir.path())
+    #[test]
+    fn other_fields_keep_their_values() {
+        locked(async {
+            let p = project(&[pinned_rule(&new_id(), "fresh-rule-text")]).await;
+            // Compact, oddly ordered and spaced: the rewrite may re-serialize it,
+            // but every value other than the rules must survive.
+            let body = format!(
+                concat!(
+                    "{{\"zeta\":{{\"nested\":[1,2.5,{{\"y\":null}}],\"flag\":true}},  ",
+                    "\"golden_rules\":[\"[rule] gone: stale\"],\"namespace\":\"{ns}\",",
+                    "\"handoff_note\":\"pick up where we left off\",\"task_id\":\"t-1\",",
+                    "\"session_id\":\"ses_a\",\"updated_at\":1700000000123,\"sessions\":{{",
+                    "\"ses_a\":{{\"task_id\":\"t-1\",\"task_ids\":[\"t-1\",\"t-2\"],",
+                    "\"status\":\"in_progress\",\"updated_at\":5}},",
+                    "\"ses_b\":{{\"task_id\":\"t-3\",\"status\":\"in_progress\",",
+                    "\"attestation\":\"opaque\"}}}}}}"
+                ),
+                ns = p.ns
             );
-            assert!(!has_rule(dir.path(), "stale"), "{}", session(dir.path()));
-        }
-        assert_eq!(
-            session(no_namespace.path()).get("namespace"),
-            None,
-            "no field is added"
-        );
+            write_session(p.repo.path(), &body);
+            let before: Value = serde_json::from_str(&body).unwrap();
+
+            sweep_only(&p.store, &[&p.ns]).await;
+            let after = session(p.repo.path());
+            let (before, after) = (before.as_object().unwrap(), after.as_object().unwrap());
+            let keys = |m: &Map<String, Value>| m.keys().cloned().collect::<BTreeSet<_>>();
+            assert_eq!(keys(before), keys(after));
+            for (key, value) in before {
+                if key != "golden_rules" {
+                    assert_eq!(&after[key], value, "{key}");
+                }
+            }
+            assert!(has_rule(p.repo.path(), "fresh-rule-text"), "{after:?}");
+            assert!(!has_rule(p.repo.path(), "stale"), "{after:?}");
+        })
     }
 
-    #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
-    async fn oversize_result_is_skipped() {
-        let _env = crate::daemon::project_root_env_test_lock();
-        let (_db, store) = temp_store().await;
-        let ns = unique_ns();
-        store.init(&ns).await.unwrap();
-        put(
-            &store,
-            &ns,
-            &new_id(),
-            "rule",
-            "a rule long enough to push the file over its limit",
-            json!({ "pinned": true }),
-        )
-        .await;
-        // Just under the limit until the rule line is added.
-        let base = json!({ "namespace": ns, "golden_rules": [], "pad": "" });
-        let base_len = serde_json::to_string_pretty(&base).unwrap().len();
-        let mut near = base.clone();
-        near["pad"] = json!("x".repeat(SESSION_FILE_MAX_BYTES - base_len - 8));
-        let near_body = serde_json::to_string_pretty(&near).unwrap();
-        assert!(near_body.len() <= SESSION_FILE_MAX_BYTES);
-        let mut over = base;
-        over["pad"] = json!("x".repeat(SESSION_FILE_MAX_BYTES));
-        let over_body = serde_json::to_string_pretty(&over).unwrap();
-        let near_dir = marked_folder(&ns, Some(&near_body));
-        let over_dir = marked_folder(&ns, Some(&over_body));
-        record_session_folder(&ns, near_dir.path());
-        record_session_folder(&ns, over_dir.path());
+    #[test]
+    fn skips_missing_nonobject_foreign_and_bad_handoff() {
+        locked(async {
+            let (_db, store) = temp_store().await;
+            let ns = unique_ns();
+            store.init(&ns).await.unwrap();
+            put(
+                &store,
+                &ns,
+                &new_id(),
+                "rule",
+                "skip-test-rule",
+                json!({ "pinned": true }),
+            )
+            .await;
+            let stale = |extra: Value| {
+                let mut body = json!({ "golden_rules": ["[rule] old: stale"] });
+                body.as_object_mut()
+                    .unwrap()
+                    .extend(extra.as_object().unwrap().clone());
+                body.to_string()
+            };
+            let missing = marked_folder(&ns, None);
+            let non_object = marked_folder(&ns, Some("[]"));
+            let foreign = marked_folder(&ns, Some(&stale(json!({ "namespace": "SomeoneElse" }))));
+            let bad_handoff = marked_folder(
+                &ns,
+                Some(&stale(json!({ "namespace": ns, "handoff_note": 5 }))),
+            );
+            let no_handoff = marked_folder(&ns, Some(&stale(json!({ "namespace": ns }))));
+            let no_namespace = marked_folder(&ns, Some(&stale(json!({}))));
+            let kept = [&non_object, &foreign, &bad_handoff];
+            for dir in [&missing, &no_handoff, &no_namespace]
+                .iter()
+                .chain(kept.iter())
+            {
+                record_session_folder(&ns, dir.path());
+            }
+            let before: Vec<Vec<u8>> = kept.iter().map(|d| session_bytes(d.path())).collect();
 
-        let report = sweep_only(&store, &[&ns]).await;
-        assert_eq!(
-            (report.written, report.skipped, report.failed),
-            (0, 1, 0),
-            "the over-limit file is left out before any guard reads it: {report:?}"
-        );
-        assert_eq!(session_bytes(near_dir.path()), near_body.as_bytes());
-        assert_eq!(session_bytes(over_dir.path()), over_body.as_bytes());
+            let report = sweep_only(&store, &[&ns]).await;
+            assert_eq!((report.written, report.failed), (2, 0), "{report:?}");
+            assert!(
+                !active_session_path(missing.path()).exists(),
+                "a missing file is not created"
+            );
+            for (dir, bytes) in kept.iter().zip(before) {
+                assert_eq!(session_bytes(dir.path()), bytes, "{}", dir.path().display());
+            }
+            for dir in [&no_handoff, &no_namespace] {
+                assert!(
+                    has_rule(dir.path(), "skip-test-rule"),
+                    "{}",
+                    session(dir.path())
+                );
+                assert!(!has_rule(dir.path(), "stale"), "{}", session(dir.path()));
+            }
+            assert_eq!(
+                session(no_namespace.path()).get("namespace"),
+                None,
+                "no field is added"
+            );
+        })
     }
 
-    #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
-    async fn unauthorized_folder_is_not_written() {
-        let _env = crate::daemon::project_root_env_test_lock();
-        let p = project(&[pinned_rule(&new_id(), "authorized-only-rule")]).await;
-        let stale = json!({ "namespace": p.ns, "golden_rules": ["[rule] old: stale"] }).to_string();
-        // From the record: a markerless folder outside the registry checkout.
-        let recorded = tempfile::tempdir().unwrap();
-        write_session(recorded.path(), &stale);
-        record_session_folder(&p.ns, recorded.path());
-        // An older writer's file without a namespace proves nothing either.
-        let unnamed = tempfile::tempdir().unwrap();
-        let unnamed_body = json!({ "golden_rules": ["[rule] old: stale"] }).to_string();
-        write_session(unnamed.path(), &unnamed_body);
-        record_session_folder(&p.ns, unnamed.path());
-        // From a claim: another git checkout with no marker. The claim itself
-        // refuses to write there, so the file is put in place by hand.
-        let foreign_repo = git_repo();
-        let foreign_task = claim_in(&p.store, &p.ns, foreign_repo.path(), "ses_foreign").await;
-        let row = SearchResult {
-            id: foreign_task.clone(),
-            score: 0.0,
-            payload: payload(&p.store, &p.ns, &foreign_task).await,
-            evidence: None,
-        };
-        let claimed_in = gate::task_worktree(&row).expect("the claim records its worktree");
-        assert!(
-            crate::paths::same_location(&claimed_in, &foreign_repo.path().to_string_lossy()),
-            "{claimed_in}"
-        );
-        write_session(foreign_repo.path(), &stale);
+    #[test]
+    fn oversize_result_is_skipped() {
+        locked(async {
+            let (_db, store) = temp_store().await;
+            let ns = unique_ns();
+            store.init(&ns).await.unwrap();
+            put(
+                &store,
+                &ns,
+                &new_id(),
+                "rule",
+                "a rule long enough to push the file over its limit",
+                json!({ "pinned": true }),
+            )
+            .await;
+            // Just under the limit until the rule line is added.
+            let base = json!({ "namespace": ns, "golden_rules": [], "pad": "" });
+            let base_len = serde_json::to_string_pretty(&base).unwrap().len();
+            let mut near = base.clone();
+            near["pad"] = json!("x".repeat(SESSION_FILE_MAX_BYTES - base_len - 8));
+            let near_body = serde_json::to_string_pretty(&near).unwrap();
+            assert!(near_body.len() <= SESSION_FILE_MAX_BYTES);
+            let mut over = base;
+            over["pad"] = json!("x".repeat(SESSION_FILE_MAX_BYTES));
+            let over_body = serde_json::to_string_pretty(&over).unwrap();
+            let near_dir = marked_folder(&ns, Some(&near_body));
+            let over_dir = marked_folder(&ns, Some(&over_body));
+            record_session_folder(&ns, near_dir.path());
+            record_session_folder(&ns, over_dir.path());
 
-        sweep_only(&p.store, &[&p.ns]).await;
-        assert_eq!(session_bytes(recorded.path()), stale.as_bytes());
-        assert_eq!(session_bytes(unnamed.path()), unnamed_body.as_bytes());
-        assert_eq!(session_bytes(foreign_repo.path()), stale.as_bytes());
-        assert!(has_rule(p.repo.path(), "authorized-only-rule"));
+            let report = sweep_only(&store, &[&ns]).await;
+            assert_eq!(
+                (report.written, report.skipped, report.failed),
+                (0, 1, 0),
+                "the over-limit file is left out before any guard reads it: {report:?}"
+            );
+            assert_eq!(session_bytes(near_dir.path()), near_body.as_bytes());
+            assert_eq!(session_bytes(over_dir.path()), over_body.as_bytes());
+        })
     }
 
-    #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
-    async fn busy_folder_does_not_stop_others() {
-        let _env = crate::daemon::project_root_env_test_lock();
-        let rule = new_id();
-        let p = project(&[pinned_rule(&rule, "busy-old-rule")]).await;
-        correct_rule(&p.store, &p.ns, &rule, "busy-new-rule").await;
-        let held = SessionFileLock::acquire_blocking(&active_session_path(p.repo.path()))
-            .expect("hold the cross-process lock");
+    #[test]
+    fn unauthorized_folder_is_not_written() {
+        locked(async {
+            let p = project(&[pinned_rule(&new_id(), "authorized-only-rule")]).await;
+            let stale =
+                json!({ "namespace": p.ns, "golden_rules": ["[rule] old: stale"] }).to_string();
+            // From the record: a markerless folder outside the registry checkout.
+            let recorded = tempfile::tempdir().unwrap();
+            write_session(recorded.path(), &stale);
+            record_session_folder(&p.ns, recorded.path());
+            // An older writer's file without a namespace proves nothing either.
+            let unnamed = tempfile::tempdir().unwrap();
+            let unnamed_body = json!({ "golden_rules": ["[rule] old: stale"] }).to_string();
+            write_session(unnamed.path(), &unnamed_body);
+            record_session_folder(&p.ns, unnamed.path());
+            // From a claim: another git checkout with no marker. The claim itself
+            // refuses to write there, so the file is put in place by hand.
+            let foreign_repo = git_repo();
+            let foreign_task = claim_in(&p.store, &p.ns, foreign_repo.path(), "ses_foreign").await;
+            let row = SearchResult {
+                id: foreign_task.clone(),
+                score: 0.0,
+                payload: payload(&p.store, &p.ns, &foreign_task).await,
+                evidence: None,
+            };
+            let claimed_in = gate::task_worktree(&row).expect("the claim records its worktree");
+            assert!(
+                crate::paths::same_location(&claimed_in, &foreign_repo.path().to_string_lossy()),
+                "{claimed_in}"
+            );
+            write_session(foreign_repo.path(), &stale);
 
-        let report = sweep_only(&p.store, &[&p.ns]).await;
-        assert_eq!((report.written, report.skipped), (1, 1), "{report:?}");
-        assert!(
-            has_rule(&p.worktree, "busy-new-rule"),
-            "{}",
-            session(&p.worktree)
-        );
-        assert!(
-            has_rule(p.repo.path(), "busy-old-rule"),
-            "{}",
-            session(p.repo.path())
-        );
-
-        drop(held);
-        let report = sweep_only(&p.store, &[&p.ns]).await;
-        assert_eq!(report.written, 1, "{report:?}");
-        assert!(
-            has_rule(p.repo.path(), "busy-new-rule"),
-            "{}",
-            session(p.repo.path())
-        );
+            sweep_only(&p.store, &[&p.ns]).await;
+            assert_eq!(session_bytes(recorded.path()), stale.as_bytes());
+            assert_eq!(session_bytes(unnamed.path()), unnamed_body.as_bytes());
+            assert_eq!(session_bytes(foreign_repo.path()), stale.as_bytes());
+            assert!(has_rule(p.repo.path(), "authorized-only-rule"));
+        })
     }
 
-    #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
-    async fn claim_worktree_without_registry_row_is_checked() {
-        let _env = crate::daemon::project_root_env_test_lock();
-        let (_db, store) = temp_store().await;
-        let ns = unique_ns();
-        store.init(&ns).await.unwrap();
-        let rule = new_id();
-        put(
-            &store,
-            &ns,
-            &rule,
-            "rule",
-            "no-registry-old",
-            json!({ "pinned": true }),
-        )
-        .await;
-        let repo = git_repo();
-        mark_root(repo.path(), &ns);
-        claim_in(&store, &ns, repo.path(), "ses_noreg").await;
-        assert!(registry_project_root(&store, &ns).await.unwrap().is_none());
-        assert!(
-            has_rule(repo.path(), "no-registry-old"),
-            "{}",
-            session(repo.path())
-        );
-        // Only the claim's worktree can lead the sweep here.
-        forget_recorded_folders(&ns);
-        correct_rule(&store, &ns, &rule, "no-registry-new").await;
+    #[test]
+    fn busy_folder_does_not_stop_others() {
+        locked(async {
+            let rule = new_id();
+            let p = project(&[pinned_rule(&rule, "busy-old-rule")]).await;
+            correct_rule(&p.store, &p.ns, &rule, "busy-new-rule").await;
+            let held = SessionFileLock::acquire_blocking(&active_session_path(p.repo.path()))
+                .expect("hold the cross-process lock");
 
-        let report = sweep_only(&store, &[&ns]).await;
-        assert_eq!(report.written, 1, "{report:?}");
-        assert!(
-            has_rule(repo.path(), "no-registry-new"),
-            "{}",
-            session(repo.path())
-        );
+            let report = sweep_only(&p.store, &[&p.ns]).await;
+            assert_eq!((report.written, report.skipped), (1, 1), "{report:?}");
+            assert!(
+                has_rule(&p.worktree, "busy-new-rule"),
+                "{}",
+                session(&p.worktree)
+            );
+            assert!(
+                has_rule(p.repo.path(), "busy-old-rule"),
+                "{}",
+                session(p.repo.path())
+            );
+
+            drop(held);
+            let report = sweep_only(&p.store, &[&p.ns]).await;
+            assert_eq!(report.written, 1, "{report:?}");
+            assert!(
+                has_rule(p.repo.path(), "busy-new-rule"),
+                "{}",
+                session(p.repo.path())
+            );
+        })
+    }
+
+    #[test]
+    fn claim_worktree_without_registry_row_is_checked() {
+        locked(async {
+            let (_db, store) = temp_store().await;
+            let ns = unique_ns();
+            store.init(&ns).await.unwrap();
+            let rule = new_id();
+            put(
+                &store,
+                &ns,
+                &rule,
+                "rule",
+                "no-registry-old",
+                json!({ "pinned": true }),
+            )
+            .await;
+            let repo = git_repo();
+            mark_root(repo.path(), &ns);
+            claim_in(&store, &ns, repo.path(), "ses_noreg").await;
+            assert!(registry_project_root(&store, &ns).await.unwrap().is_none());
+            assert!(
+                has_rule(repo.path(), "no-registry-old"),
+                "{}",
+                session(repo.path())
+            );
+            // Only the claim's worktree can lead the sweep here.
+            forget_recorded_folders(&ns);
+            correct_rule(&store, &ns, &rule, "no-registry-new").await;
+
+            let report = sweep_only(&store, &[&ns]).await;
+            assert_eq!(report.written, 1, "{report:?}");
+            assert!(
+                has_rule(repo.path(), "no-registry-new"),
+                "{}",
+                session(repo.path())
+            );
+        })
     }
 
     /// The sweep shares one `global` read across namespaces; each namespace
@@ -2574,367 +2708,446 @@ pub(crate) mod tests {
     /// A pinned row that the snapshot leaves out of the session file (retired,
     /// tombstoned, mesh-conflicting) is left out by the sweep too, and the
     /// sweep leaves a file the real snapshot wrote exactly as it is.
-    #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
-    async fn sweep_keeps_the_rows_the_snapshot_keeps() {
-        let _env = crate::daemon::project_root_env_test_lock();
-        let p = project(&[pinned_rule(&new_id(), "kept-live-rule")]).await;
-        for (text, meta) in [
-            (
-                "retired-pinned-row",
-                json!({ "pinned": true, "retired": true }),
-            ),
-            (
-                "tombstoned-pinned-row",
-                json!({ "pinned": true, "lifecycle_state": "tombstoned" }),
-            ),
-            (
-                "string-valid-to-pinned-row",
-                json!({ "pinned": true, "valid_to": "2001-01-01T00:00:00Z" }),
-            ),
-            (
-                "conflicting-pinned-row",
-                json!({ "pinned": true, "mesh": { "conflict": true } }),
-            ),
-        ] {
-            put(&p.store, &p.ns, &new_id(), "rule", text, meta).await;
-        }
-        let excluded = [
-            "retired-pinned-row",
-            "tombstoned-pinned-row",
-            "string-valid-to-pinned-row",
-            "conflicting-pinned-row",
-        ];
-        crate::server::get_snapshot_for_test(
-            json!({ "namespace": p.ns, "project_root": p.repo.path().to_string_lossy() }),
-            p.store.clone(),
-        )
-        .await
-        .expect("snapshot");
-        assert!(
-            has_rule(p.repo.path(), "kept-live-rule"),
-            "{}",
-            session(p.repo.path())
-        );
-        let snapshot_bytes = session_bytes(p.repo.path());
-        let stale = json!({ "namespace": p.ns, "golden_rules": ["[rule] old: stale"] }).to_string();
-        write_session(&p.worktree, &stale);
-
-        let report = sweep_only(&p.store, &[&p.ns]).await;
-        assert_eq!((report.written, report.unchanged), (1, 1), "{report:?}");
-        assert_eq!(
-            session_bytes(p.repo.path()),
-            snapshot_bytes,
-            "the snapshot's file is left as it is"
-        );
-        for folder in p.folders() {
-            assert!(has_rule(folder, "kept-live-rule"), "{}", session(folder));
-            for text in excluded {
-                assert!(!has_rule(folder, text), "{text}: {}", session(folder));
+    #[test]
+    fn sweep_keeps_the_rows_the_snapshot_keeps() {
+        locked(async {
+            let p = project(&[pinned_rule(&new_id(), "kept-live-rule")]).await;
+            for (text, meta) in [
+                (
+                    "retired-pinned-row",
+                    json!({ "pinned": true, "retired": true }),
+                ),
+                (
+                    "tombstoned-pinned-row",
+                    json!({ "pinned": true, "lifecycle_state": "tombstoned" }),
+                ),
+                (
+                    "string-valid-to-pinned-row",
+                    json!({ "pinned": true, "valid_to": "2001-01-01T00:00:00Z" }),
+                ),
+                (
+                    "conflicting-pinned-row",
+                    json!({ "pinned": true, "mesh": { "conflict": true } }),
+                ),
+            ] {
+                put(&p.store, &p.ns, &new_id(), "rule", text, meta).await;
             }
-        }
+            let excluded = [
+                "retired-pinned-row",
+                "tombstoned-pinned-row",
+                "string-valid-to-pinned-row",
+                "conflicting-pinned-row",
+            ];
+            crate::server::get_snapshot_for_test(
+                json!({ "namespace": p.ns, "project_root": p.repo.path().to_string_lossy() }),
+                p.store.clone(),
+            )
+            .await
+            .expect("snapshot");
+            assert!(
+                has_rule(p.repo.path(), "kept-live-rule"),
+                "{}",
+                session(p.repo.path())
+            );
+            let snapshot_bytes = session_bytes(p.repo.path());
+            let stale =
+                json!({ "namespace": p.ns, "golden_rules": ["[rule] old: stale"] }).to_string();
+            write_session(&p.worktree, &stale);
+
+            let report = sweep_only(&p.store, &[&p.ns]).await;
+            assert_eq!((report.written, report.unchanged), (1, 1), "{report:?}");
+            assert_eq!(
+                session_bytes(p.repo.path()),
+                snapshot_bytes,
+                "the snapshot's file is left as it is"
+            );
+            for folder in p.folders() {
+                assert!(has_rule(folder, "kept-live-rule"), "{}", session(folder));
+                for text in excluded {
+                    assert!(!has_rule(folder, text), "{text}: {}", session(folder));
+                }
+            }
+        })
     }
 
     /// While no store write ends, a tick that finds only a changed file
     /// checks it against the kept rule rows and reads nothing from the store.
-    #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
-    async fn file_only_change_is_fixed_without_a_store_read() {
-        let _env = crate::daemon::project_root_env_test_lock();
-        let rule = new_id();
-        let p = project(&[pinned_rule(&rule, "cached-old")]).await;
-        let old_bytes = session_bytes(p.repo.path());
-        correct_rule(&p.store, &p.ns, &rule, "cached-new-and-longer").await;
-        let probe = Arc::new(ProbeStore::new(p.store.clone()));
-        let store: Arc<dyn VectorStore> = probe.clone();
-        let mut gate = SweepGate::default();
-        settle(&mut gate, &store, &p.ns).await;
+    #[test]
+    fn file_only_change_is_fixed_without_a_store_read() {
+        locked(async {
+            let rule = new_id();
+            let p = project(&[pinned_rule(&rule, "cached-old")]).await;
+            let old_bytes = session_bytes(p.repo.path());
+            correct_rule(&p.store, &p.ns, &rule, "cached-new-and-longer").await;
+            let probe = Arc::new(ProbeStore::new(p.store.clone()));
+            let store: Arc<dyn VectorStore> = probe.clone();
+            let mut gate = SweepGate::default();
+            settle(&mut gate, &store, &p.ns).await;
 
-        std::fs::write(active_session_path(p.repo.path()), &old_bytes).unwrap();
-        probe.reset();
-        let report = gate.tick(&store, Some(&[&p.ns])).await.expect("a check");
-        assert_eq!(report.written, 1, "{report:?}");
-        assert_eq!(
-            probe.reads.load(Ordering::SeqCst),
-            0,
-            "{}",
-            probe.breakdown()
-        );
-        assert!(has_rule(p.repo.path(), "cached-new-and-longer"));
-        assert!(gate.tick(&store, Some(&[&p.ns])).await.is_none());
+            std::fs::write(active_session_path(p.repo.path()), &old_bytes).unwrap();
+            probe.reset();
+            let report = gate.tick(&store, Some(&[&p.ns])).await.expect("a check");
+            assert_eq!(report.written, 1, "{report:?}");
+            assert_eq!(
+                probe.reads.load(Ordering::SeqCst),
+                0,
+                "{}",
+                probe.breakdown()
+            );
+            assert!(has_rule(p.repo.path(), "cached-new-and-longer"));
+            assert!(gate.tick(&store, Some(&[&p.ns])).await.is_none());
+        })
     }
 
     /// A failed task listing is a failed read: that namespace is marked for a
     /// retry, and the next tick reads it again instead of waiting for the
     /// full sweep.
-    #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
-    async fn failed_discovery_read_makes_next_tick_read_again() {
-        let _env = crate::daemon::project_root_env_test_lock();
-        let p = project(&[pinned_rule(&new_id(), "discovery-rule")]).await;
-        let probe = Arc::new(ProbeStore::new(p.store.clone()));
-        let store: Arc<dyn VectorStore> = probe.clone();
-        let mut gate = SweepGate::default();
-        probe.fail_tasks.store(true, Ordering::SeqCst);
-        TASK_WORKTREES.lock().unwrap().remove(&p.ns);
-        let retrying = |gate: &SweepGate| {
-            gate.known
-                .as_ref()
-                .is_some_and(|k| k.namespaces.iter().any(|n| n.namespace == p.ns && n.retry))
-        };
-        assert!(gate.tick(&store, Some(&[&p.ns])).await.is_some());
-        assert!(retrying(&gate), "the namespace is marked for a retry");
-        probe.fail_tasks.store(false, Ordering::SeqCst);
-        probe.reset();
-        assert!(gate.tick(&store, Some(&[&p.ns])).await.is_some());
-        assert!(probe.reads.load(Ordering::SeqCst) > 0);
-        assert!(!retrying(&gate));
-        assert!(gate.tick(&store, Some(&[&p.ns])).await.is_none());
+    #[test]
+    fn failed_discovery_read_makes_next_tick_read_again() {
+        locked(async {
+            let p = project(&[pinned_rule(&new_id(), "discovery-rule")]).await;
+            let probe = Arc::new(ProbeStore::new(p.store.clone()));
+            let store: Arc<dyn VectorStore> = probe.clone();
+            let mut gate = SweepGate::default();
+            probe.fail_tasks.store(true, Ordering::SeqCst);
+            TASK_WORKTREES.lock().unwrap().remove(&p.ns);
+            let retrying = |gate: &SweepGate| {
+                gate.known
+                    .as_ref()
+                    .is_some_and(|k| k.namespaces.iter().any(|n| n.namespace == p.ns && n.retry))
+            };
+            assert!(gate.tick(&store, Some(&[&p.ns])).await.is_some());
+            assert!(retrying(&gate), "the namespace is marked for a retry");
+            probe.fail_tasks.store(false, Ordering::SeqCst);
+            probe.reset();
+            assert!(gate.tick(&store, Some(&[&p.ns])).await.is_some());
+            assert!(probe.reads.load(Ordering::SeqCst) > 0);
+            assert!(!retrying(&gate));
+            assert!(gate.tick(&store, Some(&[&p.ns])).await.is_none());
+        })
     }
 
     /// An ambiguous registry is an answer: it does not keep the gate open for
     /// the other namespaces, and an idle tick still reads nothing.
-    #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
-    async fn ambiguous_registry_keeps_the_gate_closed() {
-        let _env = crate::daemon::project_root_env_test_lock();
-        let p = project(&[pinned_rule(&new_id(), "next-to-ambiguous")]).await;
-        let ambiguous = unique_ns();
-        p.store.init(&ambiguous).await.unwrap();
-        for _ in 0..2 {
-            put(
-                &p.store,
-                &ambiguous,
-                &new_id(),
-                "fact",
-                "a relocated registry row",
-                json!({ "domain_registry": { "version": 2, "domains": ["a"] } }),
-            )
-            .await;
-        }
-        let err = registry_project_root(&p.store, &ambiguous)
-            .await
-            .expect_err("two marked registry rows");
-        assert!(crate::registry::is_ambiguous_registry_error(&err), "{err}");
-        let probe = Arc::new(ProbeStore::new(p.store.clone()));
-        let store: Arc<dyn VectorStore> = probe.clone();
-        let mut gate = SweepGate::default();
-        settle_all(&mut gate, &store, &[&p.ns, &ambiguous]).await;
+    #[test]
+    fn ambiguous_registry_keeps_the_gate_closed() {
+        locked(async {
+            let p = project(&[pinned_rule(&new_id(), "next-to-ambiguous")]).await;
+            let ambiguous = unique_ns();
+            p.store.init(&ambiguous).await.unwrap();
+            for _ in 0..2 {
+                put(
+                    &p.store,
+                    &ambiguous,
+                    &new_id(),
+                    "fact",
+                    "a relocated registry row",
+                    json!({ "domain_registry": { "version": 2, "domains": ["a"] } }),
+                )
+                .await;
+            }
+            let err = registry_project_root(&p.store, &ambiguous)
+                .await
+                .expect_err("two marked registry rows");
+            assert!(crate::registry::is_ambiguous_registry_error(&err), "{err}");
+            let probe = Arc::new(ProbeStore::new(p.store.clone()));
+            let store: Arc<dyn VectorStore> = probe.clone();
+            let mut gate = SweepGate::default();
+            settle_all(&mut gate, &store, &[&p.ns, &ambiguous]).await;
 
-        probe.reset();
-        assert!(gate
-            .tick(&store, Some(&[&p.ns, &ambiguous]))
-            .await
-            .is_none());
-        assert_eq!(
-            probe.reads.load(Ordering::SeqCst),
-            0,
-            "{}",
-            probe.breakdown()
-        );
+            probe.reset();
+            assert!(gate
+                .tick(&store, Some(&[&p.ns, &ambiguous]))
+                .await
+                .is_none());
+            assert_eq!(
+                probe.reads.load(Ordering::SeqCst),
+                0,
+                "{}",
+                probe.breakdown()
+            );
+        })
     }
 
     /// A registry read that fails in one namespace is retried for that
     /// namespace alone; the others keep the rows already read.
-    #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
-    async fn transient_registry_failure_rereads_only_that_namespace() {
-        let _env = crate::daemon::project_root_env_test_lock();
-        let (_db, store) = temp_store().await;
-        let a = project_on(store.clone(), &[pinned_rule(&new_id(), "steady-a")]).await;
-        let b = project_on(store.clone(), &[pinned_rule(&new_id(), "flaky-b")]).await;
-        let probe = Arc::new(ProbeStore::new(store.clone()));
-        let counted: Arc<dyn VectorStore> = probe.clone();
-        let only = [a.ns.as_str(), b.ns.as_str()];
-        let mut gate = SweepGate::default();
-        *probe.fail_reads_in.lock().unwrap() = Some(b.ns.clone());
-        assert!(gate.tick(&counted, Some(&only)).await.is_some());
-        assert!(gate
-            .known
-            .as_ref()
-            .is_some_and(|k| k.namespaces.iter().any(|n| n.namespace == b.ns && n.retry)));
+    #[test]
+    fn transient_registry_failure_rereads_only_that_namespace() {
+        locked(async {
+            let (_db, store) = temp_store().await;
+            let a = project_on(store.clone(), &[pinned_rule(&new_id(), "steady-a")]).await;
+            let b = project_on(store.clone(), &[pinned_rule(&new_id(), "flaky-b")]).await;
+            let probe = Arc::new(ProbeStore::new(store.clone()));
+            let counted: Arc<dyn VectorStore> = probe.clone();
+            let only = [a.ns.as_str(), b.ns.as_str()];
+            let mut gate = SweepGate::default();
+            *probe.fail_reads_in.lock().unwrap() = Some(b.ns.clone());
+            assert!(gate.tick(&counted, Some(&only)).await.is_some());
+            assert!(gate
+                .known
+                .as_ref()
+                .is_some_and(|k| k.namespaces.iter().any(|n| n.namespace == b.ns && n.retry)));
 
-        *probe.fail_reads_in.lock().unwrap() = None;
-        probe.reset();
-        assert!(gate.tick(&counted, Some(&only)).await.is_some());
-        assert_eq!(
-            *probe.read_namespaces.lock().unwrap(),
-            BTreeSet::from([b.ns.clone()]),
-            "{}",
-            probe.breakdown()
-        );
-        assert!(gate.tick(&counted, Some(&only)).await.is_none());
+            *probe.fail_reads_in.lock().unwrap() = None;
+            probe.reset();
+            assert!(gate.tick(&counted, Some(&only)).await.is_some());
+            assert_eq!(
+                *probe.read_namespaces.lock().unwrap(),
+                BTreeSet::from([b.ns.clone()]),
+                "{}",
+                probe.breakdown()
+            );
+            assert!(gate.tick(&counted, Some(&only)).await.is_none());
+        })
     }
 
     /// A folder that only its project marker proved is not written once the
     /// marker is gone, even while the folder's verdict is still kept.
-    #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
-    async fn a_folder_whose_marker_is_removed_is_not_written() {
-        let _env = crate::daemon::project_root_env_test_lock();
-        let (_db, store) = temp_store().await;
-        let ns = unique_ns();
-        store.init(&ns).await.unwrap();
-        let rule = new_id();
-        put(
-            &store,
-            &ns,
-            &rule,
-            "rule",
-            "marker-old",
-            json!({ "pinned": true }),
-        )
-        .await;
-        let body = json!({ "namespace": ns, "golden_rules": ["[rule] old: stale"] }).to_string();
-        let dir = marked_folder(&ns, Some(&body));
-        record_session_folder(&ns, dir.path());
-        let report = sweep_only(&store, &[&ns]).await;
-        assert_eq!(report.written, 1, "{report:?}");
-        assert!(
-            has_rule(dir.path(), "marker-old"),
-            "{}",
-            session(dir.path())
-        );
+    #[test]
+    fn a_folder_whose_marker_is_removed_is_not_written() {
+        locked(async {
+            let (_db, store) = temp_store().await;
+            let ns = unique_ns();
+            store.init(&ns).await.unwrap();
+            let rule = new_id();
+            put(
+                &store,
+                &ns,
+                &rule,
+                "rule",
+                "marker-old",
+                json!({ "pinned": true }),
+            )
+            .await;
+            let body =
+                json!({ "namespace": ns, "golden_rules": ["[rule] old: stale"] }).to_string();
+            let dir = marked_folder(&ns, Some(&body));
+            record_session_folder(&ns, dir.path());
+            let report = sweep_only(&store, &[&ns]).await;
+            assert_eq!(report.written, 1, "{report:?}");
+            assert!(
+                has_rule(dir.path(), "marker-old"),
+                "{}",
+                session(dir.path())
+            );
 
-        std::fs::remove_file(dir.path().join(crate::root_marker::ROOT_CONFIG_REL)).unwrap();
-        correct_rule(&store, &ns, &rule, "marker-new").await;
-        let report = sweep_only(&store, &[&ns]).await;
-        assert_eq!(report.written, 0, "{report:?}");
-        assert!(
-            has_rule(dir.path(), "marker-old"),
-            "{}",
-            session(dir.path())
-        );
-        assert!(
-            !has_rule(dir.path(), "marker-new"),
-            "{}",
-            session(dir.path())
-        );
+            std::fs::remove_file(dir.path().join(crate::root_marker::ROOT_CONFIG_REL)).unwrap();
+            correct_rule(&store, &ns, &rule, "marker-new").await;
+            let report = sweep_only(&store, &[&ns]).await;
+            assert_eq!(report.written, 0, "{report:?}");
+            assert!(
+                has_rule(dir.path(), "marker-old"),
+                "{}",
+                session(dir.path())
+            );
+            assert!(
+                !has_rule(dir.path(), "marker-new"),
+                "{}",
+                session(dir.path())
+            );
+        })
     }
 
     /// Two namespaces that differ only in case are two namespaces: neither
     /// writes the other's rules, whichever is swept first, and a file-only
     /// recheck keeps them apart too.
-    #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
-    async fn case_distinct_namespaces_keep_their_own_rules() {
-        let _env = crate::daemon::project_root_env_test_lock();
-        let (_db, store) = temp_store().await;
-        let upper =
-            format!("Rs{}", &uuid::Uuid::new_v4().simple().to_string()[..10]).replace('a', "A");
-        let lower = upper.to_lowercase();
-        assert_ne!(upper, lower);
-        for (ns, text) in [(&upper, "upper-only-rule"), (&lower, "lower-only-rule")] {
-            store.init(ns).await.unwrap();
+    #[test]
+    fn case_distinct_namespaces_keep_their_own_rules() {
+        locked(async {
+            let (_db, store) = temp_store().await;
+            let upper =
+                format!("Rs{}", &uuid::Uuid::new_v4().simple().to_string()[..10]).replace('a', "A");
+            let lower = upper.to_lowercase();
+            assert_ne!(upper, lower);
+            for (ns, text) in [(&upper, "upper-only-rule"), (&lower, "lower-only-rule")] {
+                store.init(ns).await.unwrap();
+                put(
+                    &store,
+                    ns,
+                    &new_id(),
+                    "rule",
+                    text,
+                    json!({ "pinned": true }),
+                )
+                .await;
+            }
+            let stale = |ns: &str| {
+                json!({ "namespace": ns, "golden_rules": ["[rule] old: stale"] }).to_string()
+            };
+            let dir_upper = marked_folder(&upper, Some(&stale(&upper)));
+            let dir_lower = marked_folder(&lower, Some(&stale(&lower)));
+            record_session_folder(&upper, dir_upper.path());
+            record_session_folder(&lower, dir_lower.path());
+            // As if the other spelling had found it too: the write guard must
+            // still keep it out.
+            record_session_folder(&lower, dir_upper.path());
+            let check = || {
+                assert!(
+                    has_rule(dir_upper.path(), "upper-only-rule"),
+                    "{}",
+                    session(dir_upper.path())
+                );
+                assert!(
+                    !has_rule(dir_upper.path(), "lower-only-rule"),
+                    "{}",
+                    session(dir_upper.path())
+                );
+                assert!(
+                    has_rule(dir_lower.path(), "lower-only-rule"),
+                    "{}",
+                    session(dir_lower.path())
+                );
+                assert!(
+                    !has_rule(dir_lower.path(), "upper-only-rule"),
+                    "{}",
+                    session(dir_lower.path())
+                );
+            };
+            for order in [
+                [upper.as_str(), lower.as_str()],
+                [lower.as_str(), upper.as_str()],
+            ] {
+                write_session(dir_upper.path(), &stale(&upper));
+                write_session(dir_lower.path(), &stale(&lower));
+                sweep_only(&store, &order).await;
+                check();
+            }
+            let only = [upper.as_str(), lower.as_str()];
+            let mut gate = SweepGate::default();
+            settle_all(&mut gate, &store, &only).await;
+            write_session(dir_upper.path(), &stale(&upper));
+            let report = gate.tick(&store, Some(&only)).await.expect("a recheck");
+            assert_eq!(report.written, 1, "{report:?}");
+            check();
+        })
+    }
+
+    /// A folder whose marker and session file spell the namespace in another
+    /// case is the namespace's, as snapshot and claim take it, while the store
+    /// holds no namespace of that other spelling: the check refreshes it.
+    #[test]
+    fn a_case_variant_folder_of_one_namespace_is_refreshed() {
+        locked(async {
+            let (_db, store) = temp_store().await;
+            let upper =
+                format!("Rs{}", &uuid::Uuid::new_v4().simple().to_string()[..10]).replace('a', "A");
+            let lower = upper.to_lowercase();
+            store.init(&lower).await.unwrap();
             put(
                 &store,
-                ns,
+                &lower,
                 &new_id(),
                 "rule",
-                text,
+                "variant-rule",
                 json!({ "pinned": true }),
             )
             .await;
-        }
-        let stale = |ns: &str| {
-            json!({ "namespace": ns, "golden_rules": ["[rule] old: stale"] }).to_string()
-        };
-        let dir_upper = marked_folder(&upper, Some(&stale(&upper)));
-        let dir_lower = marked_folder(&lower, Some(&stale(&lower)));
-        record_session_folder(&upper, dir_upper.path());
-        record_session_folder(&lower, dir_lower.path());
-        // As if the other spelling had found it too: the write guard must
-        // still keep it out.
-        record_session_folder(&lower, dir_upper.path());
-        let check = || {
+            let body =
+                json!({ "namespace": upper, "golden_rules": ["[rule] old: stale"] }).to_string();
+            let dir = marked_folder(&upper, Some(&body));
+            record_session_folder(&lower, dir.path());
+
+            let report = sweep_only(&store, &[&lower]).await;
+            assert_eq!(report.written, 1, "{report:?}");
             assert!(
-                has_rule(dir_upper.path(), "upper-only-rule"),
+                has_rule(dir.path(), "variant-rule"),
                 "{}",
-                session(dir_upper.path())
+                session(dir.path())
             );
-            assert!(
-                !has_rule(dir_upper.path(), "lower-only-rule"),
-                "{}",
-                session(dir_upper.path())
-            );
-            assert!(
-                has_rule(dir_lower.path(), "lower-only-rule"),
-                "{}",
-                session(dir_lower.path())
-            );
-            assert!(
-                !has_rule(dir_lower.path(), "upper-only-rule"),
-                "{}",
-                session(dir_lower.path())
-            );
-        };
-        for order in [
-            [upper.as_str(), lower.as_str()],
-            [lower.as_str(), upper.as_str()],
-        ] {
-            write_session(dir_upper.path(), &stale(&upper));
-            write_session(dir_lower.path(), &stale(&lower));
-            sweep_only(&store, &order).await;
-            check();
-        }
-        let only = [upper.as_str(), lower.as_str()];
-        let mut gate = SweepGate::default();
-        settle_all(&mut gate, &store, &only).await;
-        write_session(dir_upper.path(), &stale(&upper));
-        let report = gate.tick(&store, Some(&only)).await.expect("a recheck");
-        assert_eq!(report.written, 1, "{report:?}");
-        check();
+        })
     }
 
     /// A linked worktree removed and its path reused by another checkout is
     /// not written, even while the old folder verdict is still kept.
-    #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
-    async fn a_replaced_worktree_is_not_written() {
-        let _env = crate::daemon::project_root_env_test_lock();
-        let rule = new_id();
-        let p = project(&[pinned_rule(&rule, "replace-old")]).await;
-        let report = sweep_only(&p.store, &[&p.ns]).await;
-        assert_eq!(report.failed, 0, "{report:?}");
-        git(
-            p.repo.path(),
-            &[
-                "worktree",
-                "remove",
-                "--force",
-                p.worktree.to_str().unwrap(),
-            ],
-        );
-        std::fs::create_dir_all(&p.worktree).unwrap();
-        git(&p.worktree, &["init", "-q"]);
-        let legacy = json!({ "golden_rules": ["[rule] old: stale"] }).to_string();
-        write_session(&p.worktree, &legacy);
-        correct_rule(&p.store, &p.ns, &rule, "replace-new").await;
+    #[test]
+    fn a_replaced_worktree_is_not_written() {
+        locked(async {
+            let rule = new_id();
+            let p = project(&[pinned_rule(&rule, "replace-old")]).await;
+            let report = sweep_only(&p.store, &[&p.ns]).await;
+            assert_eq!(report.failed, 0, "{report:?}");
+            git(
+                p.repo.path(),
+                &[
+                    "worktree",
+                    "remove",
+                    "--force",
+                    p.worktree.to_str().unwrap(),
+                ],
+            );
+            std::fs::create_dir_all(&p.worktree).unwrap();
+            git(&p.worktree, &["init", "-q"]);
+            let legacy = json!({ "golden_rules": ["[rule] old: stale"] }).to_string();
+            write_session(&p.worktree, &legacy);
+            correct_rule(&p.store, &p.ns, &rule, "replace-new").await;
 
-        sweep_only(&p.store, &[&p.ns]).await;
-        assert_eq!(session_bytes(&p.worktree), legacy.as_bytes());
-        assert!(
-            has_rule(p.repo.path(), "replace-new"),
-            "{}",
-            session(p.repo.path())
-        );
+            sweep_only(&p.store, &[&p.ns]).await;
+            assert_eq!(session_bytes(&p.worktree), legacy.as_bytes());
+            assert!(
+                has_rule(p.repo.path(), "replace-new"),
+                "{}",
+                session(p.repo.path())
+            );
+        })
+    }
+
+    /// A registry root named through a link that is pointed at another
+    /// checkout no longer proves the first one, even while its folder verdict
+    /// is still kept.
+    #[cfg(unix)]
+    #[test]
+    fn a_retargeted_registry_link_stops_the_write() {
+        locked(async {
+            let (_db, store) = temp_store().await;
+            let ns = unique_ns();
+            store.init(&ns).await.unwrap();
+            let rule = new_id();
+            put(
+                &store,
+                &ns,
+                &rule,
+                "rule",
+                "retarget-old",
+                json!({ "pinned": true }),
+            )
+            .await;
+            let (first, second) = (git_repo(), git_repo());
+            let links = tempfile::tempdir().unwrap();
+            let link = links.path().join("root");
+            std::os::unix::fs::symlink(first.path(), &link).unwrap();
+            crate::registry::cache_project_root(&store, Some(&emb()), &ns, link.to_str().unwrap())
+                .await;
+            let legacy = json!({ "golden_rules": ["[rule] old: stale"] }).to_string();
+            write_session(first.path(), &legacy);
+            record_session_folder(&ns, first.path());
+            let report = sweep_only(&store, &[&ns]).await;
+            assert_eq!(report.written, 1, "{report:?}");
+            assert!(has_rule(first.path(), "retarget-old"));
+
+            std::fs::remove_file(&link).unwrap();
+            std::os::unix::fs::symlink(second.path(), &link).unwrap();
+            write_session(first.path(), &legacy);
+            correct_rule(&store, &ns, &rule, "retarget-new").await;
+            sweep_only(&store, &[&ns]).await;
+            assert_eq!(session_bytes(first.path()), legacy.as_bytes());
+        })
     }
 
     /// A marker that cannot be read at write time stops the write, also for
     /// a folder the registry's checkout proved.
-    #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
-    async fn an_unreadable_marker_stops_the_write() {
-        let _env = crate::daemon::project_root_env_test_lock();
-        let rule = new_id();
-        let p = project(&[pinned_rule(&rule, "marker-read-old")]).await;
-        sweep_only(&p.store, &[&p.ns]).await;
-        std::fs::write(p.repo.path().join(crate::root_marker::ROOT_CONFIG_REL), "{").unwrap();
-        let before = session_bytes(p.repo.path());
-        correct_rule(&p.store, &p.ns, &rule, "marker-read-new").await;
+    #[test]
+    fn an_unreadable_marker_stops_the_write() {
+        locked(async {
+            let rule = new_id();
+            let p = project(&[pinned_rule(&rule, "marker-read-old")]).await;
+            sweep_only(&p.store, &[&p.ns]).await;
+            std::fs::write(p.repo.path().join(crate::root_marker::ROOT_CONFIG_REL), "{").unwrap();
+            let before = session_bytes(p.repo.path());
+            correct_rule(&p.store, &p.ns, &rule, "marker-read-new").await;
 
-        sweep_only(&p.store, &[&p.ns]).await;
-        assert_eq!(session_bytes(p.repo.path()), before);
+            sweep_only(&p.store, &[&p.ns]).await;
+            assert_eq!(session_bytes(p.repo.path()), before);
+        })
     }
 
     /// A git command past its deadline is killed and answers `TimedOut`.
@@ -2957,117 +3170,266 @@ pub(crate) mod tests {
         assert!(out.unwrap().status.success());
     }
 
+    /// A command that exits while a process it left behind still holds its
+    /// output open is answered at the deadline, not when that process ends.
+    #[cfg(unix)]
+    #[test]
+    fn git_output_does_not_wait_on_a_left_behind_process() {
+        let started = Instant::now();
+        let (out, timed_out) =
+            crate::paths::with_git_deadline(Instant::now() + Duration::from_millis(300), || {
+                crate::paths::git_output(
+                    std::process::Command::new("sh").args(["-c", "sleep 30 & exit 0"]),
+                )
+            });
+        assert!(timed_out);
+        assert_eq!(out.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    /// A worktree list that could not be read is not kept as an empty list:
+    /// the last list stays in use, nothing new is cached, and the namespace
+    /// is read again next tick.
+    #[test]
+    fn a_failed_worktree_list_is_not_cached() {
+        locked(async {
+            let p = project(&[pinned_rule(&new_id(), "list-rule")]).await;
+            let pass = sweep_folders(&p.store, Some(&[&p.ns])).await;
+            assert!(pass.known.iter().all(|k| !k.retry));
+            let root = dunce::canonicalize(p.repo.path()).unwrap();
+            let expire = |lists: &mut HashMap<PathBuf, (Instant, Vec<PathBuf>)>| {
+                for (key, (at, _)) in lists.iter_mut() {
+                    if dunce::canonicalize(key).is_ok_and(|k| k == root) {
+                        *at = Instant::now() - DISCOVERY_TTL * 2;
+                    }
+                }
+            };
+            expire(&mut WORKTREE_LISTS.lock().unwrap());
+            let kept = |lists: &HashMap<PathBuf, (Instant, Vec<PathBuf>)>| {
+                lists
+                    .iter()
+                    .filter(|(key, _)| dunce::canonicalize(key).is_ok_and(|k| k == root))
+                    .map(|(_, (at, list))| (*at, list.clone()))
+                    .collect::<Vec<_>>()
+            };
+            let before = kept(&WORKTREE_LISTS.lock().unwrap());
+            assert!(!before.is_empty() && before.iter().all(|(_, l)| !l.is_empty()));
+
+            FAILING_LISTS.lock().unwrap().push(root.clone());
+            let pass = sweep_folders(&p.store, Some(&[&p.ns])).await;
+            FAILING_LISTS.lock().unwrap().retain(|f| f != &root);
+            assert!(pass.known.iter().any(|k| k.namespace == p.ns && k.retry));
+            assert_eq!(kept(&WORKTREE_LISTS.lock().unwrap()), before);
+            let worktree = dunce::canonicalize(&p.worktree).unwrap();
+            assert!(pass
+                .known
+                .iter()
+                .flat_map(|k| k.folders.iter())
+                .any(|f| f.path == worktree));
+        })
+    }
+
     /// A folder check whose git hangs is stopped at its limit; the other
     /// namespaces in the same sweep are still brought up to date.
-    #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
-    async fn a_hung_git_check_does_not_stall_other_namespaces() {
-        let _env = crate::daemon::project_root_env_test_lock();
-        let (_db, store) = temp_store().await;
-        let (healthy, hung) = (unique_ns(), unique_ns());
-        let mut dirs = Vec::new();
-        for ns in [&healthy, &hung] {
-            store.init(ns).await.unwrap();
-            put(
-                &store,
-                ns,
-                &new_id(),
-                "rule",
-                &format!("rule-of-{ns}"),
-                json!({ "pinned": true }),
-            )
-            .await;
-            let body =
-                json!({ "namespace": ns, "golden_rules": ["[rule] old: stale"] }).to_string();
-            let dir = marked_folder(ns, Some(&body));
-            record_session_folder(ns, dir.path());
-            dirs.push(dir);
-        }
-        HANGING_CHECKS.lock().unwrap().push(hung.clone());
-        let started = Instant::now();
-        let report = sweep_only(&store, &[&hung, &healthy]).await;
-        let took = started.elapsed();
-        HANGING_CHECKS.lock().unwrap().retain(|ns| ns != &hung);
-        assert!(took < GIT_CHECK_LIMIT * 3, "{took:?}");
-        assert_eq!(report.written, 1, "{report:?}");
-        assert!(has_rule(dirs[0].path(), &format!("rule-of-{healthy}")));
-        assert!(!has_rule(dirs[1].path(), &format!("rule-of-{hung}")));
-        // The hung folder's verdict was not kept: the next sweep checks it.
-        let report = sweep_only(&store, &[&hung]).await;
-        assert_eq!(report.written, 1, "{report:?}");
+    #[test]
+    fn a_hung_git_check_does_not_stall_other_namespaces() {
+        locked(async {
+            let (_db, store) = temp_store().await;
+            let (healthy, hung) = (unique_ns(), unique_ns());
+            let mut dirs = Vec::new();
+            for ns in [&healthy, &hung] {
+                store.init(ns).await.unwrap();
+                put(
+                    &store,
+                    ns,
+                    &new_id(),
+                    "rule",
+                    &format!("rule-of-{ns}"),
+                    json!({ "pinned": true }),
+                )
+                .await;
+                let body =
+                    json!({ "namespace": ns, "golden_rules": ["[rule] old: stale"] }).to_string();
+                let dir = marked_folder(ns, Some(&body));
+                record_session_folder(ns, dir.path());
+                dirs.push(dir);
+            }
+            HANGING_CHECKS.lock().unwrap().push(hung.clone());
+            let started = Instant::now();
+            let report = sweep_only(&store, &[&hung, &healthy]).await;
+            let took = started.elapsed();
+            HANGING_CHECKS.lock().unwrap().retain(|ns| ns != &hung);
+            assert!(took < GIT_CHECK_LIMIT * 3, "{took:?}");
+            assert_eq!(report.written, 1, "{report:?}");
+            assert!(has_rule(dirs[0].path(), &format!("rule-of-{healthy}")));
+            assert!(!has_rule(dirs[1].path(), &format!("rule-of-{hung}")));
+            // The hung folder's verdict was not kept: the next sweep checks it.
+            let report = sweep_only(&store, &[&hung]).await;
+            assert_eq!(report.written, 1, "{report:?}");
+        })
+    }
+
+    /// A pipe in a session file's place is skipped without opening it, by the
+    /// sweep and by the gate's file check; the healthy namespace beside it is
+    /// still brought up to date.
+    #[cfg(unix)]
+    #[test]
+    fn a_pipe_in_place_of_a_session_file_does_not_hold_the_sweep() {
+        locked(async {
+            let (_db, store) = temp_store().await;
+            let (healthy, piped) = (unique_ns(), unique_ns());
+            let mut dirs = Vec::new();
+            for ns in [&healthy, &piped] {
+                store.init(ns).await.unwrap();
+                put(
+                    &store,
+                    ns,
+                    &new_id(),
+                    "rule",
+                    &format!("rule-of-{ns}"),
+                    json!({ "pinned": true }),
+                )
+                .await;
+                let body =
+                    json!({ "namespace": ns, "golden_rules": ["[rule] old: stale"] }).to_string();
+                let dir = marked_folder(ns, Some(&body));
+                record_session_folder(ns, dir.path());
+                dirs.push(dir);
+            }
+            let pipe = active_session_path(dirs[1].path());
+            std::fs::remove_file(&pipe).unwrap();
+            let made = std::process::Command::new("mkfifo")
+                .arg(&pipe)
+                .status()
+                .unwrap();
+            assert!(made.success());
+
+            let only = [piped.as_str(), healthy.as_str()];
+            let mut gate = SweepGate::default();
+            let started = Instant::now();
+            let report =
+                tokio::time::timeout(Duration::from_secs(20), gate.tick(&store, Some(&only)))
+                    .await
+                    .expect("the sweep finished")
+                    .expect("the first tick sweeps");
+            assert_eq!(report.written, 1, "{report:?}");
+            assert!(has_rule(dirs[0].path(), &format!("rule-of-{healthy}")));
+            // The next tick compares file stamps, the pipe's among them.
+            tokio::time::timeout(Duration::from_secs(20), gate.tick(&store, Some(&only)))
+                .await
+                .expect("the gate check finished");
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "{:?}",
+                started.elapsed()
+            );
+            use std::os::unix::fs::FileTypeExt;
+            assert!(std::fs::symlink_metadata(&pipe)
+                .unwrap()
+                .file_type()
+                .is_fifo());
+        })
     }
 
     /// The next full sweep is due a full period after the last one started:
     /// a slow sweep does not push it back by its own length.
-    #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
-    async fn full_sweep_period_counts_from_the_start() {
-        let _env = crate::daemon::project_root_env_test_lock();
-        let p = project(&[pinned_rule(&new_id(), "period-start-rule")]).await;
-        let probe = Arc::new(ProbeStore::new(p.store.clone()));
-        let store: Arc<dyn VectorStore> = probe.clone();
-        let mut gate = SweepGate {
-            full_sweep_every: Duration::from_millis(400),
-            ..SweepGate::default()
-        };
-        let hook: AfterFolder = Arc::new(|_: &Path| std::thread::sleep(Duration::from_millis(200)));
-        AFTER_FOLDER.lock().unwrap().push((p.ns.clone(), hook));
-        let started = Instant::now();
-        assert!(gate.tick(&store, Some(&[&p.ns])).await.is_some());
-        AFTER_FOLDER.lock().unwrap().retain(|(ns, _)| ns != &p.ns);
-        assert!(started.elapsed() >= Duration::from_millis(400));
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        probe.reset();
-        assert!(gate.tick(&store, Some(&[&p.ns])).await.is_some());
-        assert!(probe.reads.load(Ordering::SeqCst) > 0, "a full sweep ran");
+    #[test]
+    fn full_sweep_period_counts_from_the_start() {
+        locked(async {
+            let p = project(&[pinned_rule(&new_id(), "period-start-rule")]).await;
+            let probe = Arc::new(ProbeStore::new(p.store.clone()));
+            let store: Arc<dyn VectorStore> = probe.clone();
+            let mut gate = SweepGate {
+                full_sweep_every: Duration::from_millis(400),
+                ..SweepGate::default()
+            };
+            let hook: AfterFolder =
+                Arc::new(|_: &Path| std::thread::sleep(Duration::from_millis(200)));
+            AFTER_FOLDER.lock().unwrap().push((p.ns.clone(), hook));
+            let started = Instant::now();
+            assert!(gate.tick(&store, Some(&[&p.ns])).await.is_some());
+            AFTER_FOLDER.lock().unwrap().retain(|(ns, _)| ns != &p.ns);
+            assert!(started.elapsed() >= Duration::from_millis(400));
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            probe.reset();
+            assert!(gate.tick(&store, Some(&[&p.ns])).await.is_some());
+            assert!(probe.reads.load(Ordering::SeqCst) > 0, "a full sweep ran");
+        })
+    }
+
+    /// A tick that lands just short of the full-sweep period, within the
+    /// slack, still runs the full sweep rather than waiting a tick more.
+    #[test]
+    fn full_sweep_due_within_the_slack() {
+        locked(async {
+            let p = project(&[pinned_rule(&new_id(), "slack-rule")]).await;
+            let probe = Arc::new(ProbeStore::new(p.store.clone()));
+            let store: Arc<dyn VectorStore> = probe.clone();
+            let mut gate = SweepGate {
+                full_sweep_every: Duration::from_secs(4),
+                slack: Duration::from_millis(3500),
+                ..SweepGate::default()
+            };
+            settle(&mut gate, &store, &p.ns).await;
+            // Past the period less the slack: due, though short of the period.
+            let since = gate.last_sweep.expect("a sweep ran").elapsed();
+            tokio::time::sleep(Duration::from_millis(600).saturating_sub(since)).await;
+            probe.reset();
+            assert!(gate.tick(&store, Some(&[&p.ns])).await.is_some());
+            assert!(probe.reads.load(Ordering::SeqCst) > 0, "a full sweep ran");
+        })
     }
 
     /// A stale write of exactly the same size, with the same modification
     /// time, is still seen by the next tick.
-    #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
-    async fn equal_size_stale_write_in_the_same_mtime_is_seen() {
-        let _env = crate::daemon::project_root_env_test_lock();
-        let rule = new_id();
-        let p = project(&[pinned_rule(&rule, "equal-old-aa")]).await;
-        let newer = correct_rule_id(&p.store, &p.ns, &rule, "equal-new-bb").await;
-        let mut gate = SweepGate::default();
-        settle(&mut gate, &p.store, &p.ns).await;
-        let path = active_session_path(p.repo.path());
-        let current = std::fs::read_to_string(&path).unwrap();
-        assert!(current.contains("equal-new-bb"));
-        let mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
-        let stale = current
-            .replace(&newer, &rule)
-            .replace("equal-new-bb", "equal-old-aa");
-        assert_eq!(stale.len(), current.len());
-        std::fs::write(&path, &stale).unwrap();
-        std::fs::File::options()
-            .write(true)
-            .open(&path)
-            .unwrap()
-            .set_modified(mtime)
-            .unwrap();
+    #[test]
+    fn equal_size_stale_write_in_the_same_mtime_is_seen() {
+        locked(async {
+            let rule = new_id();
+            let p = project(&[pinned_rule(&rule, "equal-old-aa")]).await;
+            let newer = correct_rule_id(&p.store, &p.ns, &rule, "equal-new-bb").await;
+            let mut gate = SweepGate::default();
+            settle(&mut gate, &p.store, &p.ns).await;
+            let path = active_session_path(p.repo.path());
+            let current = std::fs::read_to_string(&path).unwrap();
+            assert!(current.contains("equal-new-bb"));
+            let mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
+            let stale = current
+                .replace(&newer, &rule)
+                .replace("equal-new-bb", "equal-old-aa");
+            assert_eq!(stale.len(), current.len());
+            std::fs::write(&path, &stale).unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(mtime)
+                .unwrap();
 
-        let report = gate.tick(&p.store, Some(&[&p.ns])).await.expect("a check");
-        assert_eq!(report.written, 1, "{report:?}");
-        assert!(has_rule(p.repo.path(), "equal-new-bb"));
+            let report = gate.tick(&p.store, Some(&[&p.ns])).await.expect("a check");
+            assert_eq!(report.written, 1, "{report:?}");
+            assert!(has_rule(p.repo.path(), "equal-new-bb"));
+        })
     }
 
-    #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
-    async fn a_claim_write_records_its_folder() {
-        let _env = crate::daemon::project_root_env_test_lock();
-        let p = project(&[]).await;
-        let recorded = recorded_folders(&p.ns);
-        for folder in p.folders() {
-            let canonical = dunce::canonicalize(folder).unwrap();
-            assert!(
-                recorded.contains(&canonical),
-                "{} in {recorded:?}",
-                canonical.display()
-            );
-        }
+    #[test]
+    fn a_claim_write_records_its_folder() {
+        locked(async {
+            let p = project(&[]).await;
+            let recorded = recorded_folders(&p.ns);
+            for folder in p.folders() {
+                let canonical = dunce::canonicalize(folder).unwrap();
+                assert!(
+                    recorded.contains(&canonical),
+                    "{} in {recorded:?}",
+                    canonical.display()
+                );
+            }
+        })
     }
 
     /// Claim and snapshot latency on a COPY of a real store, with no rules

@@ -6812,14 +6812,22 @@ mod tests {
     /// The daemon starts the session-file rules check: a folder a real claim
     /// wrote is brought up to date after a rule correction, with no call from
     /// that folder's session.
-    #[tokio::test(flavor = "multi_thread")]
-    // The process-global test lock must stay held across the whole async test;
-    // dropping it at an await would let parallel tests race the environment.
-    #[allow(clippy::await_holding_lock)]
-    async fn daemon_start_spawns_rules_sync() {
-        use crate::task::rules_sync::tests as rs;
+    #[test]
+    fn daemon_start_spawns_rules_sync() {
+        // The process-wide locks are std guards: held here, around the
+        // runtime, not across the body's awaits.
         let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _credential_guard = credential_file_test_lock();
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()
+            .expect("a test runtime")
+            .block_on(daemon_start_spawns_rules_sync_body());
+    }
+
+    async fn daemon_start_spawns_rules_sync_body() {
+        use crate::task::rules_sync::tests as rs;
         let rule = rs::new_id();
         let p = rs::project(&[rs::pinned_rule(&rule, "daemon-sync-old")]).await;
         rs::correct_rule(&p.store, &p.ns, &rule, "daemon-sync-new").await;

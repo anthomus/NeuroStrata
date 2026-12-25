@@ -559,17 +559,38 @@ pub(crate) fn git_output(cmd: &mut std::process::Command) -> std::io::Result<std
         .stderr(std::process::Stdio::null())
         .spawn()?;
     // Read on another thread so a large answer cannot fill the pipe and stall
-    // the child while this thread waits for it.
+    // the child while this thread waits for it. The answer comes back over a
+    // channel, so a process git left running that still holds the pipe open
+    // cannot keep this thread past the deadline.
     let reader = child.stdout.take().map(|mut out| {
+        let (send, receive) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let mut bytes = Vec::new();
             let _ = out.read_to_end(&mut bytes);
-            bytes
-        })
+            let _ = send.send(bytes);
+        });
+        receive
     });
+    let timed_out = || {
+        GIT_TIMED_OUT.with(|t| t.set(true));
+        std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "git did not finish before its deadline",
+        )
+    };
     loop {
         if let Some(status) = child.try_wait()? {
-            let stdout = reader.and_then(|r| r.join().ok()).unwrap_or_default();
+            let stdout = match reader {
+                None => Vec::new(),
+                Some(receive) => {
+                    let left = deadline.saturating_duration_since(std::time::Instant::now());
+                    match receive.recv_timeout(left) {
+                        Ok(bytes) => bytes,
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => return Err(timed_out()),
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Vec::new(),
+                    }
+                }
+            };
             return Ok(std::process::Output {
                 status,
                 stdout,
@@ -579,11 +600,7 @@ pub(crate) fn git_output(cmd: &mut std::process::Command) -> std::io::Result<std
         if std::time::Instant::now() >= deadline {
             let _ = child.kill();
             let _ = child.wait();
-            GIT_TIMED_OUT.with(|t| t.set(true));
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                "git did not finish before its deadline",
-            ));
+            return Err(timed_out());
         }
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
