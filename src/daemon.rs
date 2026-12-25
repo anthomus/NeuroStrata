@@ -1697,6 +1697,7 @@ pub(crate) async fn start_daemon_on(
         let mut wait = CHECKPOINT_INTERVAL;
         let mut failures: u32 = 0;
         let mut wal_warned = false;
+        let mut skip_noted = false;
 
         loop {
             tokio::select! {
@@ -1740,6 +1741,19 @@ pub(crate) async fn start_daemon_on(
                         ));
                     }
                     failures = 0;
+                    skip_noted = false;
+                    wait = CHECKPOINT_INTERVAL;
+                }
+                // Checkpoints are latched off: nothing was attempted, so this
+                // is not a failure. The latch printed its warning; note the
+                // skips once, then stay quiet until a checkpoint succeeds.
+                Err(e) if is_latch_skip(&e) => {
+                    if !skip_noted {
+                        crate::util::stderr_line(format_args!(
+                            "Periodic checkpoints are skipped until a restart: {e}"
+                        ));
+                        skip_noted = true;
+                    }
                     wait = CHECKPOINT_INTERVAL;
                 }
                 Err(e) => {
@@ -1825,12 +1839,10 @@ pub(crate) async fn start_daemon_on(
                 return Ok(());
             }
             // Checkpoints are latched off: every retry would be skipped the
-            // same way, and the writes are in the write-ahead log, which the
-            // next open replays. The store's close says what to do next.
-            Err(e) if e.to_string().starts_with("checkpoint skipped:") => {
+            // same way. The skip error and the store's close say what to do.
+            Err(e) if is_latch_skip(&e) => {
                 crate::util::stderr_line(format_args!(
-                    "Final checkpoint skipped, because checkpoints are stopped: {e}. Recent writes \
-                     are in the write-ahead log; the next open replays them."
+                    "Final checkpoint skipped, because checkpoints are stopped: {e}"
                 ));
                 drop(vector_store);
                 return Err(anyhow::anyhow!("final checkpoint skipped: {e}"));
@@ -1860,6 +1872,12 @@ pub(crate) async fn start_daemon_on(
             }
         }
     }
+}
+
+/// The error a checkpoint returns when the checkpoint latch skipped it; both
+/// of its wordings begin this way (`CheckpointLatch::skip_message`).
+fn is_latch_skip(e: &anyhow::Error) -> bool {
+    e.to_string().starts_with("checkpoint skipped:")
 }
 
 async fn handle_get_graph(

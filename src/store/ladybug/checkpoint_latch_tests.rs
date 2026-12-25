@@ -137,7 +137,7 @@ fn pool_error() -> anyhow::Error {
 /// failure leaves one standalone probe, because the standalone CHECKPOINT
 /// does not hold the write's memory.
 fn post_commit_pool_error() -> anyhow::Error {
-    anyhow::anyhow!("post-commit checkpoint failed: {}", pool_error())
+    forced_post_commit_error(&pool_error().to_string())
 }
 
 fn wal_path(store: &std::path::Path) -> PathBuf {
@@ -405,6 +405,44 @@ async fn a_clean_close_after_the_re_enable_leaves_no_write_ahead_log() {
     assert!(
         preserved.is_empty(),
         "the next open must not treat this close as unclean: {preserved:?}"
+    );
+}
+
+/// A dirty store closed while a storage latch is set does not checkpoint on
+/// the way out, and neither does the engine: the WAL is left for the next
+/// open, instead of one more failed checkpoint growing the files.
+#[tokio::test]
+async fn a_close_with_a_storage_latch_does_not_checkpoint() {
+    let _guard = counter_lock().await;
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("ladybug.db");
+    {
+        let store = LadybugStore::for_testing(&path, 4).unwrap();
+        let latch = store.checkpoints.clone();
+        store
+            .with_conn(move |conn| {
+                conn.query("CALL auto_checkpoint=false")?;
+                conn.query("CREATE NODE TABLE L (id STRING, PRIMARY KEY (id))")?;
+                conn.query("CREATE (:L {id: 'a'})")?;
+                let err = anyhow::anyhow!(
+                    "Query execution failed: Storage exception: String dictionary index is \
+                     outside the offset table."
+                );
+                stop_checkpoints_after_failure(conn, &latch, &err, true);
+                Ok(())
+            })
+            .await
+            .unwrap();
+        store.dirty.mark();
+        assert!(wal_len(&path) > 0, "the write is in the WAL");
+        assert_eq!(
+            store.checkpoints.cause(),
+            Some(super::checkpoint::LatchingFailure::Storage)
+        );
+    }
+    assert!(
+        wal_len(&path) > 0,
+        "neither our close nor the engine's checkpointed a latched store"
     );
 }
 

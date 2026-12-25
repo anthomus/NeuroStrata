@@ -175,13 +175,11 @@ pub(super) fn latching_failure(text: &str) -> Option<LatchingFailure> {
 /// Whether a write's error is the engine's post-commit checkpoint failing
 /// rather than the write itself. lbug 0.23.1 reports a forced post-commit
 /// checkpoint (COPY FROM, CREATE INDEX on a large ART) as "Transaction committed
-/// successfully, but the checkpoint it requires failed. ..."; the older marker
-/// is kept for callers that wrap the failure themselves. Its automatic
+/// successfully, but the checkpoint it requires failed. ...". Its automatic
 /// post-commit checkpoint only prints a warning to stderr, which NeuroStrata
 /// cannot see.
 fn is_post_commit_checkpoint_failure(text: &str) -> bool {
     text.contains("but the checkpoint it requires failed")
-        || text.contains("post-commit checkpoint failed")
 }
 
 /// After a checkpoint fails in a way a retry repeats, stop checkpointing for
