@@ -358,6 +358,8 @@ async fn store_caller_middleware(
     crate::store::ladybug::with_store_caller(tag, None, next.run(req)).await
 }
 
+mod checkpoint_notes;
+
 #[cfg(test)]
 mod store_caller_middleware_tests {
     use tower::ServiceExt;
@@ -1695,9 +1697,8 @@ pub(crate) async fn start_daemon_on(
     }
     let periodic = async move {
         let mut wait = CHECKPOINT_INTERVAL;
-        let mut failures: u32 = 0;
+        let mut notes = checkpoint_notes::PeriodicNotes::default();
         let mut wal_warned = false;
-        let mut skip_noted = false;
 
         loop {
             tokio::select! {
@@ -1734,46 +1735,10 @@ pub(crate) async fn start_daemon_on(
                             _ => wal_warned = false,
                         }
                     }
-                    if failures > 0 {
-                        crate::util::stderr_line(format_args!(
-                            "Checkpoint succeeded after {} failed attempts; those writes are on disk now.",
-                            failures
-                        ));
-                    }
-                    failures = 0;
-                    skip_noted = false;
+                    notes.succeeded();
                     wait = CHECKPOINT_INTERVAL;
                 }
-                // Checkpoints are latched off: nothing was attempted, so this
-                // is not a failure. The latch printed its warning; note the
-                // skips once, then stay quiet until a checkpoint succeeds.
-                Err(e) if crate::store::ladybug::is_checkpoint_skip(&e) => {
-                    if !skip_noted {
-                        crate::util::stderr_line(format_args!(
-                            "Periodic checkpoints are skipped until a restart: {e}"
-                        ));
-                        skip_noted = true;
-                    }
-                    wait = CHECKPOINT_INTERVAL;
-                }
-                Err(e) => {
-                    failures += 1;
-                    // Say it once, then only occasionally: a busy database can
-                    // refuse the quiet moment for a while, and a warning per
-                    // attempt would bury the log without adding anything.
-                    if failures == 1 {
-                        crate::util::stderr_line(format_args!(
-                            "WARNING: checkpoint failed, so recent writes stay in the log until one succeeds. Retrying: {}",
-                            e
-                        ));
-                    } else if failures % 10 == 0 {
-                        crate::util::stderr_line(format_args!(
-                            "WARNING: {} checkpoints in a row have failed -- everything written since the last success would be lost to a hard kill: {}",
-                            failures, e
-                        ));
-                    }
-                    wait = checkpoint_backoff(failures);
-                }
+                Err(e) => wait = notes.failed(&e, CHECKPOINT_INTERVAL, checkpoint_backoff),
             }
         }
     };
@@ -1838,16 +1803,11 @@ pub(crate) async fn start_daemon_on(
                 drop(vector_store);
                 return Ok(());
             }
-            // Checkpoints are latched off: every retry would be skipped the
-            // same way. The skip error and the store's close say what to do.
-            Err(e) if crate::store::ladybug::is_checkpoint_skip(&e) => {
-                crate::util::stderr_line(format_args!(
-                    "Final checkpoint skipped, because checkpoints are stopped: {e}"
-                ));
-                drop(vector_store);
-                return Err(anyhow::anyhow!("final checkpoint skipped: {e}"));
-            }
             Err(e) => {
+                if let Some(skipped) = checkpoint_notes::final_skip(&e) {
+                    drop(vector_store);
+                    return Err(skipped);
+                }
                 failures += 1;
                 let wait = checkpoint_backoff(failures);
                 if tokio::time::Instant::now() + wait > deadline {

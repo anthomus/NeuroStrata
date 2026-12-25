@@ -56,6 +56,26 @@ impl CheckpointLatch {
         }
     }
 
+    /// What a dirty store closing with checkpoints stopped prints: its writes
+    /// stay in the WAL, and the recovery for the latch's cause.
+    pub(super) fn close_warning(&self) -> &'static str {
+        match self.cause() {
+            Some(LatchingFailure::Storage) => {
+                "WARNING: closing with checkpoints stopped after a storage error. The writes stay \
+                 in the write-ahead log, so the next open replays them and reports an unclean \
+                 shutdown. That report is expected here: keep the log, and free disk space if the \
+                 disk is full. See docs/features-api/ops/checkpoint-latch.md."
+            }
+            _ => {
+                "WARNING: closing with checkpoints stopped after a buffer-pool failure. The writes \
+                 stay in the write-ahead log, so the next open replays them and reports an unclean \
+                 shutdown. That report is expected here: restart with a larger pool \
+                 (NEUROSTRATA_BUFFER_POOL_BYTES or store.buffer_pool_bytes; 0 lets the engine size \
+                 it) and the log is checkpointed. See docs/features-api/ops/checkpoint-latch.md."
+            }
+        }
+    }
+
     /// The error a skipped checkpoint returns: what stopped checkpoints and
     /// what the operator does about it. Both wordings begin with
     /// [`SKIPPED_PREFIX`], which [`is_checkpoint_skip`] looks for.
@@ -138,6 +158,15 @@ impl CheckpointLatch {
         crate::storage::snapshot::record_checkpoint_skip(self.store_path());
     }
 }
+
+/// What an open that found a WAL left behind adds: a process whose
+/// checkpoints were latched off leaves exactly that WAL on a clean close.
+pub(super) const LATCHED_CLOSE_OPEN_HINT: &str =
+    "If that process logged `checkpoints_stopped`, it stopped checkpointing on purpose and this \
+     log is what it left. After a checkpoint ran out of buffer pool, restart with a larger pool \
+     (NEUROSTRATA_BUFFER_POOL_BYTES or store.buffer_pool_bytes; 0 lets the engine size it) so the \
+     replay is checkpointed. After a storage error, keep this log and free disk space if the disk \
+     was full. See docs/features-api/ops/checkpoint-latch.md.";
 
 /// How every skipped-checkpoint error begins.
 const SKIPPED_PREFIX: &str = "checkpoint skipped:";
