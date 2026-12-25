@@ -188,7 +188,7 @@ pub struct LadybugStore {
     dimensions: usize,
     db: Arc<Database>,
     dirty: Arc<Dirty>,
-    /// Set by `stop_checkpoints_after_pool_failure`; no checkpoint runs after
+    /// Set by `stop_checkpoints_after_failure`; no checkpoint runs after
     /// it except one standalone probe (#198, #211).
     checkpoints: CheckpointLatch,
     /// LadybugDB allows exactly one write transaction and REFUSES a second
@@ -484,18 +484,16 @@ impl Drop for LadybugStore {
             // Nothing retries the checkpoint: a retry is what grew
             // ladybug.db on the way into the latch (#198). Say what the
             // operator is left with, since this is a clean close.
-            eprintln!(
-                "WARNING: closing with checkpoints stopped after a buffer-pool failure. The writes \
-                 stay in the write-ahead log, so the next open replays them and reports an unclean \
-                 shutdown. That report is expected here: restart with a larger pool \
-                 (NEUROSTRATA_BUFFER_POOL_BYTES or store.buffer_pool_bytes; 0 lets the \
-                 engine size it) and the log is checkpointed. See docs/ops/checkpoint-latch.md."
-            );
+            crate::util::stderr_line(format_args!("{}", self.checkpoints.close_warning()));
             return;
         }
         if dirty {
             if let Ok(conn) = Connection::new(&self.db) {
-                if let Err(e) = conn.query("CHECKPOINT;") {
+                // Through the latch, so a failure that latches also turns off
+                // the engine's own checkpoint on close instead of retrying it.
+                if let checkpoint::CheckpointRun::Attempted(Err(e)) =
+                    checkpoint::guarded_checkpoint(&conn, &self.checkpoints)
+                {
                     tracing::warn!("LadybugStore drop CHECKPOINT failed: {e}");
                 }
             }
@@ -635,17 +633,10 @@ impl LadybugStore {
                 "A copy was kept at {:?} in case recovery is incomplete.",
                 active
             );
-            // A checkpoint that ran out of buffer pool latches checkpointing
-            // off for the rest of that process (#198, #211), so a clean close
-            // then leaves exactly this WAL behind. The shutdown was not
-            // unclean, so name the likelier cause with its recovery step.
-            eprintln!(
-                "If that process logged `checkpoints_stopped` or a checkpoint running out of \
-                 buffer pool, it stopped checkpointing on purpose and this log is what it left. \
-                 Restart with a larger pool (NEUROSTRATA_BUFFER_POOL_BYTES or \
-                 store.buffer_pool_bytes; 0 lets the engine size it) so the replay is \
-                 checkpointed; see docs/features-api/ops/checkpoint-latch.md."
-            );
+            // A latched process (#198, #211) leaves exactly this WAL behind
+            // on a clean close. The shutdown was not unclean, so name the
+            // likelier cause with its recovery step.
+            eprintln!("{}", checkpoint::LATCHED_CLOSE_OPEN_HINT);
         }
         let pre = (
             observe_wal_side(&local_path, WalSide::Active),
@@ -2422,7 +2413,7 @@ impl LadybugStore {
                 let _dirty = dirty.map(|dirty| MarkDirtyOnDrop { dirty });
                 let result = f(&conn);
                 if let Err(e) = &result {
-                    stop_checkpoints_after_pool_failure(&conn, &latch, e, false);
+                    stop_checkpoints_after_failure(&conn, &latch, e, false);
                 }
                 result
             })()
@@ -2542,7 +2533,7 @@ impl LadybugStore {
                 let conn = Connection::new(&db)?;
                 let result = f(&conn);
                 if let Err(e) = &result {
-                    stop_checkpoints_after_pool_failure(&conn, &latch, e, false);
+                    stop_checkpoints_after_failure(&conn, &latch, e, false);
                 }
                 result
             })()
@@ -7702,7 +7693,7 @@ macro_rules! fault_injected {
     }};
 }
 
-mod checkpoint;
+pub(crate) mod checkpoint;
 mod files;
 mod graph_read;
 mod identity;
@@ -7740,7 +7731,7 @@ pub use self::turn::{
 use self::wal_probe::{try_wal_pair_sizes, wal_pair_sizes, WalSide};
 
 use self::checkpoint::{
-    guarded_checkpoint, stop_checkpoints_after_pool_failure, CheckpointLatch, CheckpointRun,
+    guarded_checkpoint, stop_checkpoints_after_failure, CheckpointLatch, CheckpointRun,
 };
 
 pub(crate) use self::limits::StoreLimits;

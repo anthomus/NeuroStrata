@@ -1,7 +1,8 @@
-# The Buffer-Pool Checkpoint Latch
+# The Checkpoint Latch
 
 > **Why you care:** When a checkpoint cannot fit in the database engine's buffer
-> pool, NeuroStrata stops retrying it for the rest of the process. Writes keep
+> pool, or fails with a storage error (damaged data, a full disk), NeuroStrata
+> stops retrying it for the rest of the process. Writes keep
 > landing, but they stay in the write-ahead log (WAL) until a checkpoint
 > succeeds or the process is restarted with a bigger pool. Status now says so
 > (`checkpoints_stopped`, `checkpoint_skips`), and this page is the recovery
@@ -22,13 +23,21 @@ The engine retries a checkpoint after each write commit once the WAL is past its
 interval. On exactly the workload that exhausted the pool, that is a retry loop
 that only grows the database.
 
-So the first time a checkpoint runs out of buffer pool, NeuroStrata latches:
+So the first time a checkpoint runs out of buffer pool, NeuroStrata latches.
+It does the same when our own CHECKPOINT fails with a storage error (the engine
+reports `Storage exception` or `IO exception`): a retry fails the same way, and
+each attempt grows `ladybug.db` and its `ladybug.db.shadow` file
+(LadybugDB/ladybug#1595). On 2026-12-24 such a checkpoint was retried after
+every commit until the shadow file reached 81 GB and filled the disk. A timeout
+waiting for open transactions does not latch; it is retried as before.
+
+When it latches:
 
 - `CALL auto_checkpoint=false` and `CALL force_checkpoint_on_close=false` are
   issued on the shared database config;
 - no further checkpoint is attempted, and each request the latch skips is
   counted;
-- a warning is printed naming the settings to raise.
+- a warning is printed naming the error and its recovery.
 
 The latch is **in memory and per process**. Nothing persists it: a restart
 starts with the engine's checkpointing at its defaults, which is why restart is
@@ -36,8 +45,8 @@ the recovery step.
 
 ### One standalone attempt is still allowed
 
-A failure that comes from a write's *post-commit* checkpoint leaves one
-standalone attempt armed, because that checkpoint runs inside the write with the
+A buffer-pool failure that comes from a write's *post-commit* checkpoint leaves
+one standalone attempt armed, because that checkpoint runs inside the write with the
 write's memory already held, while a standalone CHECKPOINT afterwards has the
 pool to itself and may well fit. If that one attempt succeeds, the engine's
 checkpointing is turned back on
@@ -45,7 +54,15 @@ checkpointing is turned back on
 latch is cleared.
 
 If it fails again, the latch stays and nothing retries. There is no retry loop:
-the attempt is armed once per latch, not per interval.
+the attempt is armed once per latch, not per interval. A storage failure arms no
+attempt: a standalone CHECKPOINT fails the same way and grows the files again.
+If the attempt itself fails with a storage error (a full disk, say), storage
+becomes the latch's cause and its warning is printed.
+
+A forced post-commit checkpoint (COPY FROM, CREATE INDEX) that fails with a
+storage error does not latch at all: lbug reports that the commit's changes are
+not in the WAL, so only a later CHECKPOINT keeps them. The next CHECKPOINT is
+that one, and it latches if it fails the same way.
 
 ## 2. What it costs while it is set
 
@@ -62,7 +79,7 @@ the attempt is armed once per latch, not per interval.
 
 ## 3. Seeing it in status
 
-`storage_status` (the MCP tool and the daemon's `/health`) reports two fields
+`storage_status` (the MCP tool and the daemon's `/storage/status`) reports two fields
 for this. The path-only `neurostrata-mcp storage status` cannot see an
 in-process latch, so it reports the defaults; `neurostrata-mcp status` probes
 the daemon/store and does not report these fields.
@@ -83,7 +100,10 @@ absent, and a status payload written before they existed still parses.
 
 1. Note the warning/status, then stop the process. The WAL is intact; the next
    open replays it.
-2. Raise the pool and restart:
+2. For a storage error: free disk space if the disk is full, then restart. If
+   the failure is a damaged store rather than a full disk, keep the WAL and see
+   [`wal-recovery.md`](wal-recovery.md).
+   For a buffer-pool failure, raise the pool and restart:
 
    ```bash
    # ~/.config/neurostrata/config.json
@@ -105,7 +125,7 @@ absent, and a status payload written before they existed still parses.
 
 Do **not** delete a `*.wal` file to "fix" this. It holds the writes that are not
 in `ladybug.db` yet. If a recovery open refuses, follow
-[`docs/runbooks/wal-recovery.md`](../runbooks/wal-recovery.md) — the refused
+[`wal-recovery.md`](wal-recovery.md) — the refused
 bytes are preserved, not discarded.
 
 ### Why the next open says "the last shutdown was not clean"
@@ -113,8 +133,9 @@ bytes are preserved, not discarded.
 A clean close normally checkpoints on the way out. With the latch set, the
 checkpoint is skipped by design, so the WAL is still there and the next open
 reports an unclean shutdown and preserves a copy of the log. That report is
-expected in this one case; the open also says that a checkpoint ran out of
-buffer pool, and points at the larger-pool restart above. The preserved copy is
+expected in this one case; the open also names both causes and their recovery:
+a larger-pool restart after a buffer-pool failure, or keeping the log and
+freeing disk space after a storage error. The preserved copy is
 a forensic artifact, not evidence of a crash.
 
 When the latch cleared before the close (the standalone attempt succeeded), both
