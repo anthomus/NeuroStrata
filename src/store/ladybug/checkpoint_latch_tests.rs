@@ -446,7 +446,6 @@ fn storage_and_disk_failures_latch_but_transaction_waits_do_not() {
 /// 2026-12-24 the engine retried such a checkpoint after every commit and the
 /// shadow file reached 81 GB.
 #[tokio::test]
-#[allow(clippy::await_holding_lock)]
 async fn a_storage_failure_of_our_checkpoint_latches() {
     let _guard = counter_lock().await;
     let root = tempfile::tempdir().unwrap();
@@ -475,7 +474,6 @@ async fn a_storage_failure_of_our_checkpoint_latches() {
 /// A wait for open transactions is not a storage failure: it must not stop
 /// checkpoints, or one slow reader would switch them off until a restart.
 #[tokio::test]
-#[allow(clippy::await_holding_lock)]
 async fn a_transaction_timeout_does_not_latch() {
     let _guard = counter_lock().await;
     let root = tempfile::tempdir().unwrap();
@@ -500,7 +498,6 @@ async fn a_transaction_timeout_does_not_latch() {
 /// A write whose post-commit checkpoint failed with a storage error latches,
 /// reached the way a real write reaches it: as the error `with_conn` returns.
 #[tokio::test]
-#[allow(clippy::await_holding_lock)]
 async fn a_post_commit_storage_failure_reported_by_a_write_latches() {
     let _guard = counter_lock().await;
     let root = tempfile::tempdir().unwrap();
@@ -526,7 +523,6 @@ async fn a_post_commit_storage_failure_reported_by_a_write_latches() {
 /// An ordinary query that fails with a storage error (a damaged row, say) is
 /// not a checkpoint failure: it must not switch checkpoints off.
 #[tokio::test]
-#[allow(clippy::await_holding_lock)]
 async fn an_ordinary_query_storage_failure_does_not_latch() {
     let _guard = counter_lock().await;
     let root = tempfile::tempdir().unwrap();
