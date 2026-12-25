@@ -2024,7 +2024,9 @@ pub(crate) mod tests {
                 .unwrap();
             correct_rule(&p.store, &p.ns, &rule, "snapshot-new-rule").await;
             // A slower snapshot that collected the rules before the correction
-            // writes them after it, through the real refresh path.
+            // writes them after it, through the real refresh path. The refresh
+            // re-checks each rule and drops the replaced one, but it cannot add
+            // the correction it never collected: the file is still stale.
             super::super::refresh_active_session_file(
                 &p.store,
                 p.repo.path(),
@@ -2035,7 +2037,7 @@ pub(crate) mod tests {
             )
             .await;
             assert!(
-                has_rule(p.repo.path(), "snapshot-old-rule"),
+                !has_rule(p.repo.path(), "snapshot-new-rule"),
                 "{}",
                 session(p.repo.path())
             );
