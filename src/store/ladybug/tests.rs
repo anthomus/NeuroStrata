@@ -461,14 +461,18 @@ pub(super) static RETENTION_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mute
 #[test]
 fn configured_snapshot_retention_count_honors_small_and_zero_values() {
     let _env_guard = RETENTION_ENV_LOCK.blocking_lock();
+    // The retention lookup falls back to `Config::from_default_path`, which
+    // writes a default config when none exists. A home of its own, with a
+    // config already in it, keeps that from landing in another test's home.
+    let _home_lock = crate::test_support::env_test_lock();
+    let home = crate::rebac::tests::HomeGuard::empty();
+    // Seven differs from the built-in default of five, so the fallback
+    // assertions below prove the config was read.
+    home.publish_config(
+        r#"{"db_path":"test.db","storage_hygiene":{"snapshot_retention_count":7}}"#,
+    );
     let previous = std::env::var("NEUROSTRATA_SNAPSHOT_RETENTION_COUNT").ok();
-    let default_keep = crate::config::Config::from_default_path()
-        .ok()
-        .map(|c| c.storage_hygiene.snapshot_retention_count)
-        .unwrap_or_else(|| {
-            crate::storage::snapshot::StorageHygieneConfig::default().snapshot_retention_count
-        })
-        .max(1);
+    let configured_keep = 7;
 
     std::env::set_var("NEUROSTRATA_SNAPSHOT_RETENTION_COUNT", "2");
     assert_eq!(
@@ -485,19 +489,19 @@ fn configured_snapshot_retention_count_honors_small_and_zero_values() {
     std::env::set_var("NEUROSTRATA_SNAPSHOT_RETENTION_COUNT", "not-a-number");
     assert_eq!(
         LadybugStore::configured_snapshot_retention_count(),
-        default_keep,
+        configured_keep,
         "an unparseable override falls back to the hygiene config"
     );
-
-    match previous {
-        Some(value) => std::env::set_var("NEUROSTRATA_SNAPSHOT_RETENTION_COUNT", value),
-        None => std::env::remove_var("NEUROSTRATA_SNAPSHOT_RETENTION_COUNT"),
-    }
+    std::env::remove_var("NEUROSTRATA_SNAPSHOT_RETENTION_COUNT");
     assert_eq!(
         LadybugStore::configured_snapshot_retention_count(),
-        default_keep,
-        "without an override the hygiene config default applies"
+        configured_keep,
+        "without an override the hygiene config applies"
     );
+
+    if let Some(value) = previous {
+        std::env::set_var("NEUROSTRATA_SNAPSHOT_RETENTION_COUNT", value);
+    }
 }
 
 #[tokio::test]
@@ -3190,10 +3194,16 @@ fn a_failed_size_measurement_is_an_error_not_zero() {
     let root = tempfile::tempdir().unwrap();
     let blocker = root.path().join("not-a-directory");
     std::fs::write(&blocker, b"x").unwrap();
-    let path = blocker.join("ladybug.db");
+    // Windows answers "not found" for a path below a file, as it does for a
+    // missing folder, so use a name that no file can have there.
+    let path = blocker.join(if cfg!(windows) {
+        "bad\0name"
+    } else {
+        "ladybug.db"
+    });
     assert!(
         measure_store_bytes_at(&path).is_err(),
-        "an ENOTDIR stat must surface as an error"
+        "a stat that fails must surface as an error"
     );
     assert_eq!(
         current_store_bytes_at(&path),
@@ -19660,6 +19670,8 @@ async fn first_data_write_preserves_health_recorded_after_the_cache_loaded() {
 /// live status and on a path-only query alike.
 #[tokio::test]
 async fn verified_reopen_reports_live_state_while_path_only_status_keeps_history() {
+    // Other tests set NEUROSTRATA_MODEL too; hold their lock until it is restored.
+    let _model_env = crate::model_choice::model_env_test_lock().await;
     let root = std::env::temp_dir().join(format!(
         "lbug-prov-live-{}-{}",
         std::process::id(),
@@ -19770,6 +19782,8 @@ async fn verified_reopen_reports_live_state_while_path_only_status_keeps_history
 /// fields the sidecar already held are untouched.
 #[tokio::test]
 async fn recovery_provenance_is_persisted_for_a_fresh_path_only_status() {
+    // Other tests set NEUROSTRATA_MODEL too; hold their lock until it is restored.
+    let _model_env = crate::model_choice::model_env_test_lock().await;
     let root = std::env::temp_dir().join(format!(
         "lbug-prov-{}-{}",
         std::process::id(),
@@ -19891,6 +19905,8 @@ async fn recovery_provenance_is_persisted_for_a_fresh_path_only_status() {
 /// pre-replay WAL stays preserved at `.wal.unclean.<ts>`.
 #[tokio::test]
 async fn unverified_wal_recovery_reopens_with_verifying_config_after_checkpoint() {
+    // Other tests set NEUROSTRATA_MODEL too; hold their lock until it is restored.
+    let _model_env = crate::model_choice::model_env_test_lock().await;
     let root = std::env::temp_dir().join(format!(
         "lbug-wal-reopen-{}-{}",
         std::process::id(),
@@ -20043,6 +20059,8 @@ async fn unverified_wal_recovery_reopens_with_verifying_config_after_checkpoint(
 /// `.wal.unclean.<ts>` intact, and must report its real path.
 #[tokio::test]
 async fn zero_record_wal_replay_on_preexisting_store_refuses_and_preserves_wal() {
+    // Other tests set NEUROSTRATA_MODEL too; hold their lock until it is restored.
+    let _model_env = crate::model_choice::model_env_test_lock().await;
     let root = std::env::temp_dir().join(format!(
         "lbug-wal-zero-record-{}-{}",
         std::process::id(),
@@ -24085,6 +24103,111 @@ async fn process_crash_during_publication_recovers_old_or_committed_generation()
     }
 }
 
+const NON_CAS_CRASH_TEST_NAME: &str =
+    "store::ladybug::tests::process_crash_during_non_cas_publication_recovers_old_or_committed_generation";
+
+/// Child half of the non-CAS crash fixture: publish generation 1, stage
+/// generation 2, then publish it with `publish_generation` while a phase
+/// barrier is armed for generation 2.
+async fn non_cas_publication_crash_child() {
+    let db = std::env::var(CRASH_DB_VAR).expect("the child is given a database path");
+    let store = LadybugStore::for_testing(&db, 4).expect("open the child store");
+    store.init("crashprobe").await.expect("create the schema");
+
+    let first = publish_fixture_generation(
+        &store,
+        "crashprobe",
+        PROBE_SOURCE,
+        &[("src/a.rs", "first generation")],
+    )
+    .await;
+    assert_eq!(first, 1, "the fixture starts at generation 1");
+    publish_fixture_generation(
+        &store,
+        "crashprobe",
+        PROBE_SOURCE,
+        &[
+            ("src/a.rs", "second generation"),
+            ("src/b.rs", "second file"),
+        ],
+    )
+    .await;
+}
+
+/// The unconditional `publish_generation` path has its own two barriers. A
+/// process killed at either must reopen on a whole generation.
+#[tokio::test]
+async fn process_crash_during_non_cas_publication_recovers_old_or_committed_generation() {
+    if std::env::var(CRASH_CHILD_VAR).as_deref() == Ok("1") {
+        non_cas_publication_crash_child().await;
+        // Reaching here means the barrier did not fire; the parent sees
+        // the child exit without a marker and fails the test.
+        return;
+    }
+
+    let exe = std::env::current_exe().expect("the test binary has a path");
+    for (phase, expected, expected_nodes) in [("staged", 1, 1), ("postcommit", 2, 2)] {
+        let root = tempfile::tempdir().expect("create the crash fixture directory");
+        let db = root.path().join("crash.lbug");
+        let marker = root.path().join(format!("reached-{phase}"));
+        let mut child = std::process::Command::new(&exe)
+            .arg("--exact")
+            .arg(NON_CAS_CRASH_TEST_NAME)
+            .arg("--nocapture")
+            .env(CRASH_CHILD_VAR, "1")
+            .env(CRASH_PHASE_VAR, phase)
+            .env(CRASH_GENERATION_VAR, "2")
+            .env(CRASH_MARKER_VAR, &marker)
+            .env(CRASH_DB_VAR, &db)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("start the crash child");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while !marker.exists() {
+            if let Some(status) = child.try_wait().expect("wait on the crash child") {
+                panic!("the child exited before the {phase} barrier: {status:?}");
+            }
+            if std::time::Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("the child did not reach the {phase} barrier within the deadline");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        child.kill().expect("kill the child at the phase barrier");
+        let status = child.wait().expect("reap the killed child");
+        assert!(
+            !status.success(),
+            "the fixture must kill the child, not let it finish: {status:?}"
+        );
+
+        let reopened = LadybugStore::for_testing(&db, 4).expect("reopen the store after the crash");
+        let active = reopened
+            .active_generation("crashprobe", PROBE_SOURCE)
+            .await
+            .expect("read the recovered active generation");
+        assert_eq!(active, expected, "{phase}: wrong recovered generation");
+        let visible = reopened
+            .list("crashprobe", None, None)
+            .await
+            .expect("list the visible rows");
+        assert_eq!(
+            visible.len(),
+            expected_nodes,
+            "{phase}: the visible rows are exactly the recovered generation"
+        );
+        assert!(
+            visible.iter().all(|row| {
+                crate::parser::ingest::split_scoped_id(&row.id)
+                    .is_some_and(|(_, generation, _)| generation == active)
+            }),
+            "{phase}: every visible row belongs to the active generation"
+        );
+    }
+}
+
 /// Abort is namespace-scoped: a foreign row whose id happens to start with
 /// the aborted prefix (a namespace containing the separator, a corrupt
 /// import) is neither listed nor deleted.
@@ -27802,6 +27925,11 @@ fn check_module_path_components(path: &std::path::Path) -> Result<(), String> {
     let mut anchor_cur = std::path::PathBuf::new();
     for component in anchor.components() {
         anchor_cur.push(component.as_os_str());
+        // A Windows drive prefix such as `\\?\C:` is not a file; the check
+        // starts at the root that follows it.
+        if matches!(component, std::path::Component::Prefix(_)) {
+            continue;
+        }
         let meta = std::fs::symlink_metadata(&anchor_cur).map_err(|e| {
             format!(
                 "module path anchor component {} is unreadable: {e}",
