@@ -1824,6 +1824,17 @@ pub(crate) async fn start_daemon_on(
                 drop(vector_store);
                 return Ok(());
             }
+            // Checkpoints are latched off: every retry would be skipped the
+            // same way, and the writes are in the write-ahead log, which the
+            // next open replays. The store's close says what to do next.
+            Err(e) if e.to_string().starts_with("checkpoint skipped:") => {
+                crate::util::stderr_line(format_args!(
+                    "Final checkpoint skipped, because checkpoints are stopped: {e}. Recent writes \
+                     are in the write-ahead log; the next open replays them."
+                ));
+                drop(vector_store);
+                return Err(anyhow::anyhow!("final checkpoint skipped: {e}"));
+            }
             Err(e) => {
                 failures += 1;
                 let wait = checkpoint_backoff(failures);

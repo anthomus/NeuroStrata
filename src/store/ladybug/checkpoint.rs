@@ -80,29 +80,38 @@ impl CheckpointLatch {
         self.stopped.load(std::sync::atomic::Ordering::Acquire)
     }
 
-    /// Latch after a failure that latches. Returns whether this call engaged
-    /// the latch: a repeated failure finds it already set and changes nothing,
-    /// so the config CALLs and the warning stay once-per-process.
+    /// Latch after a failure that latches. Says whether this call engaged the
+    /// latch: a repeated failure finds it already set and changes nothing, so
+    /// the config CALLs and the warning stay once-per-process.
     ///
     /// The one standalone probe is armed only for a post-commit pool failure:
     /// a standalone CHECKPOINT may fit a pool the write was also holding, but a
     /// storage error fails it the same way and grows the files again.
-    fn engage(&self, kind: LatchingFailure, explicit: bool) -> bool {
-        if self.stopped.swap(true, std::sync::atomic::Ordering::AcqRel) {
-            return false;
-        }
-        let cause = match kind {
+    fn engage(&self, kind: LatchingFailure, explicit: bool) -> Engaged {
+        let code = match kind {
             LatchingFailure::PoolFull => 1,
             LatchingFailure::Storage => 2,
         };
-        self.cause
-            .store(cause, std::sync::atomic::Ordering::Release);
+        // The cause is stored before the latch is set, so a reader that sees
+        // the latch also sees why. It only rises: a storage failure while a
+        // pool latch is set (the probe failing on a full disk) makes storage
+        // the cause, since freeing disk is then the recovery that matters.
+        let before = self
+            .cause
+            .fetch_max(code, std::sync::atomic::Ordering::AcqRel);
+        if self.stopped.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            return if code > before {
+                Engaged::Promoted
+            } else {
+                Engaged::Unchanged
+            };
+        }
         self.probe.store(
             !explicit && kind == LatchingFailure::PoolFull,
             std::sync::atomic::Ordering::Release,
         );
         crate::storage::snapshot::record_checkpoints_stopped(self.store_path(), true);
-        true
+        Engaged::New
     }
 
     /// Consume the one allowed standalone attempt, if there is one.
@@ -127,6 +136,17 @@ impl CheckpointLatch {
     fn record_skip(&self) {
         crate::storage::snapshot::record_checkpoint_skip(self.store_path());
     }
+}
+
+/// What [`CheckpointLatch::engage`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Engaged {
+    /// The latch was off and is now set.
+    New,
+    /// The latch was already set for a full pool; the cause is now storage.
+    Promoted,
+    /// The latch was already set for this cause or a stronger one.
+    Unchanged,
 }
 
 /// The checkpoint failures that latch. Each one leaves the WAL as it was and
@@ -167,8 +187,13 @@ fn is_post_commit_checkpoint_failure(text: &str) -> bool {
 /// After a checkpoint fails in a way a retry repeats, stop checkpointing for
 /// the rest of this process (see [`CheckpointLatch`] and [`latching_failure`]).
 ///
-/// `explicit` is our own CHECKPOINT; otherwise only the engine's post-commit
-/// checkpoint counts, not an ordinary query that failed.
+/// `explicit` is our own CHECKPOINT; otherwise only the engine's forced
+/// post-commit checkpoint counts, not an ordinary query that failed.
+///
+/// A forced post-commit checkpoint that fails with a storage error does not
+/// latch: lbug says that commit's changes are not in the WAL, so only a later
+/// CHECKPOINT keeps them. Our next CHECKPOINT is that one, and it latches if it
+/// fails the same way.
 pub(super) fn stop_checkpoints_after_failure(
     conn: &Connection,
     latch: &CheckpointLatch,
@@ -179,8 +204,18 @@ pub(super) fn stop_checkpoints_after_failure(
     let Some(kind) = latching_failure(&text) else {
         return;
     };
-    if !(explicit || is_post_commit_checkpoint_failure(&text)) || !latch.engage(kind, explicit) {
+    if !explicit && (!is_post_commit_checkpoint_failure(&text) || kind == LatchingFailure::Storage)
+    {
         return;
+    }
+    match latch.engage(kind, explicit) {
+        Engaged::Unchanged => return,
+        // The engine's checkpointing is already off; say what changed.
+        Engaged::Promoted => {
+            warn_latched(kind, &text);
+            return;
+        }
+        Engaged::New => {}
     }
     if let Err(e) = conn.query("CALL auto_checkpoint=false") {
         tracing::warn!("could not turn off the engine's auto-checkpoint: {e}");
@@ -189,6 +224,11 @@ pub(super) fn stop_checkpoints_after_failure(
     if let Err(e) = conn.query("CALL force_checkpoint_on_close=false") {
         tracing::warn!("could not turn off the engine's checkpoint on close: {e}");
     }
+    warn_latched(kind, &text);
+}
+
+/// The warning printed when checkpoints stop: what failed and its recovery.
+fn warn_latched(kind: LatchingFailure, text: &str) {
     match kind {
         LatchingFailure::PoolFull => crate::util::stderr_line(format_args!(
             "WARNING: a checkpoint ran out of buffer pool. Each failed attempt leaves pages behind \

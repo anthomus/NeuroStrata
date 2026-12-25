@@ -37,7 +37,7 @@ When it latches:
   issued on the shared database config;
 - no further checkpoint is attempted, and each request the latch skips is
   counted;
-- a warning is printed naming the settings to raise.
+- a warning is printed naming the error and its recovery.
 
 The latch is **in memory and per process**. Nothing persists it: a restart
 starts with the engine's checkpointing at its defaults, which is why restart is
@@ -56,6 +56,13 @@ latch is cleared.
 If it fails again, the latch stays and nothing retries. There is no retry loop:
 the attempt is armed once per latch, not per interval. A storage failure arms no
 attempt: a standalone CHECKPOINT fails the same way and grows the files again.
+If the attempt itself fails with a storage error (a full disk, say), storage
+becomes the latch's cause and its warning is printed.
+
+A forced post-commit checkpoint (COPY FROM, CREATE INDEX) that fails with a
+storage error does not latch at all: lbug reports that the commit's changes are
+not in the WAL, so only a later CHECKPOINT keeps them. The next CHECKPOINT is
+that one, and it latches if it fails the same way.
 
 ## 2. What it costs while it is set
 
@@ -126,8 +133,9 @@ bytes are preserved, not discarded.
 A clean close normally checkpoints on the way out. With the latch set, the
 checkpoint is skipped by design, so the WAL is still there and the next open
 reports an unclean shutdown and preserves a copy of the log. That report is
-expected in this one case; the open also says that a checkpoint ran out of
-buffer pool, and points at the larger-pool restart above. The preserved copy is
+expected in this one case; the open also names both causes and their recovery:
+a larger-pool restart after a buffer-pool failure, or keeping the log and
+freeing disk space after a storage error. The preserved copy is
 a forensic artifact, not evidence of a crash.
 
 When the latch cleared before the close (the standalone attempt succeeded), both

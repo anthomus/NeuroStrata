@@ -503,37 +503,74 @@ async fn a_transaction_timeout_does_not_latch() {
     assert_eq!(setting(&store, "auto_checkpoint").await, "true");
 }
 
-/// A write whose forced post-commit checkpoint failed with a storage error
-/// latches. The error is the one `with_conn` hands on, worded as lbug 0.23.1
-/// words it (transaction_manager.cpp). Unlike a pool failure, it arms no
-/// standalone probe: a retry would fail the same way and grow the files.
+/// lbug 0.23.1's wording for a forced post-commit checkpoint that failed
+/// (transaction_manager.cpp), around the engine error it carries.
+fn forced_post_commit_error(inner: &str) -> anyhow::Error {
+    anyhow::anyhow!(
+        "Query execution failed: Transaction committed successfully, but the checkpoint it \
+         requires failed. Its changes are not in the WAL and may be lost on restart unless a \
+         later CHECKPOINT succeeds; run CHECKPOINT rather than the statement again: {inner}"
+    )
+}
+
+/// A forced post-commit checkpoint that failed with a storage error does not
+/// latch: lbug says the commit's changes are not in the WAL, so only a later
+/// CHECKPOINT keeps them, and ours must still run.
 #[tokio::test]
-async fn a_post_commit_storage_failure_reported_by_a_write_latches() {
+async fn a_forced_post_commit_storage_failure_does_not_latch() {
     let _guard = counter_lock().await;
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("ladybug.db");
     let store = LadybugStore::for_testing(&path, 4).unwrap();
     let result: Result<()> = store
         .with_conn(|_| {
-            Err(anyhow::anyhow!(
-                "Query execution failed: Transaction committed successfully, but the checkpoint \
-                 it requires failed. Its changes are not in the WAL and may be lost on restart \
-                 unless a later CHECKPOINT succeeds; run CHECKPOINT rather than the statement \
-                 again: Storage exception: String dictionary index is outside the offset table."
+            Err(forced_post_commit_error(
+                "Storage exception: String dictionary index is outside the offset table.",
             ))
         })
         .await;
     assert!(result.is_err(), "the write's own error is still returned");
+    assert!(!store.checkpoints.is_stopped());
+    assert_eq!(setting(&store, "auto_checkpoint").await, "true");
+}
+
+/// lbug's real wording of a forced post-commit pool failure latches and arms
+/// the one standalone attempt. If that attempt then fails with a storage error,
+/// storage becomes the cause, so the skip names the storage recovery.
+#[tokio::test]
+async fn a_storage_failure_of_the_probe_makes_storage_the_cause() {
+    use super::checkpoint::LatchingFailure;
+    let _guard = counter_lock().await;
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("ladybug.db");
+    let store = LadybugStore::for_testing(&path, 4).unwrap();
+    let result: Result<()> = store
+        .with_conn(|_| Err(forced_post_commit_error(&pool_error().to_string())))
+        .await;
+    assert!(result.is_err());
     assert!(
         store.checkpoints.is_stopped(),
-        "a post-commit storage failure must latch"
+        "a post-commit pool failure latches"
     );
-    assert!(
-        !store.checkpoints.take_probe(),
-        "a storage failure arms no probe"
-    );
-    assert_eq!(setting(&store, "auto_checkpoint").await, "false");
-    assert_eq!(setting(&store, "force_checkpoint_on_close").await, "false");
+    assert_eq!(store.checkpoints.cause(), Some(LatchingFailure::PoolFull));
+    assert!(store.checkpoints.take_probe(), "it arms the one attempt");
+
+    let latch = store.checkpoints.clone();
+    store
+        .with_conn(move |conn| {
+            let err = anyhow::anyhow!(
+                "IO exception: Cannot write to file. path: ladybug.db.shadow numBytesWritten: 0. \
+                 Error 112: There is not enough space on the disk.."
+            );
+            stop_checkpoints_after_failure(conn, &latch, &err, true);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert_eq!(store.checkpoints.cause(), Some(LatchingFailure::Storage));
+    use crate::traits::VectorStore;
+    let text = store.checkpoint().await.expect_err("skipped").to_string();
+    assert!(text.contains("storage error"), "{text}");
 }
 
 /// An ordinary query that fails with a storage error (a damaged row, say) is
