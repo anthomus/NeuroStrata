@@ -1864,6 +1864,10 @@ async function nextSession(a) {
   p.oldRule = p.rule
   p.rule = marker('newrule')
   await correctRule(p, p.rule, 'corrected by the smoke test')
+  // The daemon rewrites the session file's rules on its own timer; the next
+  // session starts only once the file holds the corrected word, so the check
+  // does not race that timer.
+  p.ruleInFile = await waitForRuleInFile(p, p.rule, 20000)
   const turns = [() => a.look(p, p.plain), { say: 'Looked.' }]
   return runSession(a, p, turns, false)
 }
@@ -1910,6 +1914,11 @@ const nextChecks = {
     )
   },
   'corrected-rule'(s, a, p) {
+    judge(
+      s,
+      p.ruleInFile === true,
+      'the session file did not hold the corrected rule within 20 s'
+    )
     judge(s, s.model.work.length > 0, 'the model was never asked')
     const old = s.model.requests.some((r) =>
       JSON.stringify(r.body).includes(p.oldRule)
@@ -1922,6 +1931,24 @@ const nextChecks = {
     )
     judge(s, firstAt(s, p.rule) === 0, late(s, p.rule, 'the corrected rule'))
   }
+}
+
+/** Polls the folder's session file until its golden_rules name `word`;
+ *  false on timeout. */
+async function waitForRuleInFile(p, word, limitMs) {
+  const file = path.join(p.dir, '.NeuroStrata', 'active_session.json')
+  const end = Date.now() + limitMs
+  while (Date.now() < end) {
+    try {
+      const rules = JSON.parse(fs.readFileSync(file, 'utf8')).golden_rules
+      if (Array.isArray(rules) && rules.some((r) => String(r).includes(word)))
+        return true
+    } catch {
+      // The file is being rewritten or not there yet; look again.
+    }
+    await sleep(250)
+  }
+  return false
 }
 
 /** A third session, on a stopped daemon: the agent starts it. Mid-session
@@ -1948,6 +1975,10 @@ async function liveSession(a) {
       p.liveRule = marker('liverule')
       await correctRule(p, p.liveRule, 'corrected during a session')
       s.at.ruleChanged = index
+      // The daemon rewrites the session file's rules on its own timer; the
+      // next request is checked only once the file holds the new word.
+      s.ruleInFile = await waitForRuleInFile(p, p.liveRule, 20000)
+      s.at.ruleInFile = index
       return a.look(p, p.plain)
     },
     async (index) => {
@@ -2005,12 +2036,20 @@ const liveChecks = {
     )
   },
   'mid-rule'(s, a, p) {
-    const at = s.at.ruleChanged
+    const at = s.at.ruleInFile
     judge(s, at !== undefined, 'the session did not reach the correction')
     judge(
       s,
-      s.model.work.some((_, i) => i > at && s.model.added(i, p.liveRule) > 0),
-      'no request after the correction carried the corrected rule'
+      s.ruleInFile === true,
+      'the session file did not hold the corrected rule within 20 s'
+    )
+    // This turn runs inside the server's answer to request `at`, before any
+    // reply byte is sent, and each agent sends one request at a time. So
+    // request `at + 1` is the first one built after the file held the rule.
+    judge(
+      s,
+      s.model.work.length > at + 1 && s.model.added(at + 1, p.liveRule) > 0,
+      'the first request after the rewrite did not carry the corrected rule'
     )
   },
   'across-restart'(s, a, p) {

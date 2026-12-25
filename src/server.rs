@@ -7822,6 +7822,15 @@ fn snapshot_row_live(r: &SearchResult, now: i64) -> bool {
     !crate::store::ladybug::is_retired_at(&r.payload.metadata, now)
 }
 
+/// The rows `get_snapshot` hands the Golden Rules collector when it writes the
+/// session file: the visible rows (no archived, mesh-conflicting, audit-only
+/// or registry row), then only the live ones. The session files' rules check
+/// keeps the same rows, so it never undoes a snapshot's write.
+pub(crate) fn snapshot_rule_rows(rows: &mut Vec<SearchResult>, now: i64) {
+    snapshot_visible_rows(rows, false);
+    rows.retain(|r| snapshot_row_live(r, now));
+}
+
 fn snapshot_access_count(r: &SearchResult) -> i64 {
     r.payload
         .metadata
@@ -8110,6 +8119,15 @@ async fn snapshot_migration_notice(
             }
         }
     }
+}
+
+/// `get_snapshot` as the MCP tool runs it, for tests outside this module.
+#[cfg(test)]
+pub(crate) async fn get_snapshot_for_test(
+    arguments: Value,
+    store: Arc<dyn VectorStore>,
+) -> Result<String, String> {
+    handle_get_snapshot(arguments, store).await
 }
 
 // Retained for its unit tests; the live path reads through the delivery seam.

@@ -18,6 +18,7 @@ pub mod push_namespaces;
 pub mod receipt;
 pub mod resolve;
 pub mod routing;
+pub mod rules_sync;
 pub mod session_events;
 pub mod snapshot_readiness;
 pub mod tool_receipts;
@@ -4325,13 +4326,18 @@ fn persist_session_file_classified(
     }
 
     if let Ok(serialized) = serde_json::to_string_pretty(&Value::Object(active)) {
-        if let Err(err) = harness_plugins::write_atomically(&session_path, &serialized) {
-            tracing::warn!(
-                operation = "persist_active_session",
-                path = %session_path.display(),
-                error = %err,
-                "could not write the session file"
-            );
+        match harness_plugins::write_atomically(&session_path, &serialized) {
+            // A folder the daemon has written to is one whose rules it keeps
+            // current from now on.
+            Ok(()) => rules_sync::record_session_folder(namespace, project_root),
+            Err(err) => {
+                tracing::warn!(
+                    operation = "persist_active_session",
+                    path = %session_path.display(),
+                    error = %err,
+                    "could not write the session file"
+                );
+            }
         }
     }
 }
@@ -6506,6 +6512,7 @@ pub(crate) async fn clear_finished_task_from_session_file(
         let write_path = session_path.clone();
         let write_ns_dir = ns_dir.clone();
         let write_task = task_id.to_string();
+        let write_namespace = namespace.to_string();
         match tokio::task::spawn_blocking(move || -> std::io::Result<()> {
             // The file may have been removed or replaced since the read
             // phase: nothing to clear, and never recreate state to look. A
@@ -6596,13 +6603,20 @@ pub(crate) async fn clear_finished_task_from_session_file(
             }
             active.insert("updated_at".to_string(), json!(machine::timestamp_millis()));
             if let Ok(serialized) = serde_json::to_string_pretty(&Value::Object(active)) {
-                if let Err(err) = harness_plugins::write_atomically(&write_path, &serialized) {
-                    tracing::warn!(
-                        operation = "clear_finished_task",
-                        path = %write_path.display(),
-                        error = %err,
-                        "could not write the cleaned session file"
-                    );
+                match harness_plugins::write_atomically(&write_path, &serialized) {
+                    Ok(()) => {
+                        if let Some(root) = write_ns_dir.parent() {
+                            rules_sync::record_session_folder(&write_namespace, root);
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            operation = "clear_finished_task",
+                            path = %write_path.display(),
+                            error = %err,
+                            "could not write the cleaned session file"
+                        );
+                    }
                 }
             }
             Ok(())

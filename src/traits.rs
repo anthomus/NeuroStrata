@@ -1207,6 +1207,15 @@ pub trait VectorStore: Send + Sync + AsAny {
         true
     }
 
+    /// A counter that moves each time a write the store admitted has ended
+    /// (committed or rolled back), or `None` when the store keeps none. A
+    /// reader that saw the same value before and after its reads knows that
+    /// no write ended in between, and that a write still running then will
+    /// move it when it ends; with `None` it must assume something changed.
+    fn writes_finished(&self) -> Option<u64> {
+        None
+    }
+
     /// Whether this store was opened through a recovery fallback in
     /// `with_system_config` — the checksum-mismatch reopen, the
     /// unverified-WAL replay, or the WAL-discard reopen — rather than

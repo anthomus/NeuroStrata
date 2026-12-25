@@ -15621,6 +15621,181 @@ describe('working-set GC hook, recall, and fail-soft integration', () => {
     }
   })
 
+  it('delivers a rules file that gained or lost a rule at the next context hook', async () => {
+    const root = canonicalTempDir('ns-core-ws-rules-file-delta-')
+    try {
+      const scope = wsScope(root)
+      const parentPath = wsParent(root, wsState(scope), {
+        golden_rules: ['alpha rule', 'bravo rule']
+      })
+      const config = {
+        projectRoot: root,
+        namespace: 'NeuroStrata',
+        intentDetection: { enabled: false, injectReminder: false }
+      }
+      const rewrite = (rules) => {
+        const parent = JSON.parse(readFileSync(parentPath, 'utf8'))
+        parent.golden_rules = rules
+        writeFileSync(parentPath, JSON.stringify(parent, null, 2))
+      }
+      let context = ['host context']
+      const hook = async () => {
+        const event = { sessionID: scope.sessionId, context: [...context] }
+        await sessionContextHandler(event, config)
+        context = event.context
+        return event.context[0]
+      }
+      const first = await hook()
+      assert.ok(first.includes('alpha rule') && first.includes('bravo rule'))
+
+      // A rule added: the next hook carries all three, whole.
+      rewrite(['alpha rule', 'bravo rule', 'charlie rule'])
+      const added = await hook()
+      for (const rule of ['alpha rule', 'bravo rule', 'charlie rule'])
+        assert.ok(added.includes(rule), rule)
+
+      // A rule removed: the next hook drops it and keeps the others.
+      rewrite(['alpha rule', 'charlie rule'])
+      const removed = await hook()
+      assert.ok(removed.includes('alpha rule'))
+      assert.ok(removed.includes('charlie rule'))
+      assert.ok(!removed.includes('bravo rule'))
+      assert.equal(
+        context.filter((v) => String(v).includes(WORKING_SET_FRAME_OPEN))
+          .length,
+        1
+      )
+
+      // A rule corrected in place: the old text is gone.
+      rewrite(['alpha rule, corrected', 'charlie rule'])
+      const corrected = await hook()
+      assert.ok(corrected.includes('alpha rule, corrected'))
+      assert.ok(!corrected.includes('bravo rule'))
+      assert.ok(!/alpha rule(?!, corrected)/.test(corrected))
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+      resetModuleState()
+    }
+  })
+
+  it('puts a rules file that gained or lost a rule into the OpenCode system prefix', async () => {
+    const root = canonicalTempDir('ns-core-ws-opencode-rules-delta-')
+    try {
+      const scope = wsScope(root)
+      const parentPath = wsParent(root, wsState(scope), {
+        golden_rules: ['alpha rule', 'bravo rule']
+      })
+      const config = {
+        projectRoot: root,
+        namespace: 'NeuroStrata',
+        intentDetection: { enabled: false, injectReminder: false }
+      }
+      const prefix = async () => {
+        const event = {
+          sessionID: scope.sessionId,
+          system: [{ type: 'text', text: 'host system' }],
+          messages: [OpenCodeMessage.user('one')]
+        }
+        await sessionContextHandler(event, config)
+        assert.equal(event.system.length, 2)
+        return event.system[1].text
+      }
+      const rewrite = (rules) => {
+        const parent = JSON.parse(readFileSync(parentPath, 'utf8'))
+        parent.golden_rules = rules
+        writeFileSync(parentPath, JSON.stringify(parent, null, 2))
+      }
+      const first = await prefix()
+      assert.ok(first.includes('alpha rule') && first.includes('bravo rule'))
+
+      rewrite(['alpha rule', 'bravo rule', 'charlie rule'])
+      const added = await prefix()
+      for (const rule of ['alpha rule', 'bravo rule', 'charlie rule'])
+        assert.ok(added.includes(rule), rule)
+
+      rewrite(['alpha rule', 'charlie rule'])
+      const removed = await prefix()
+      assert.ok(removed.includes('charlie rule'))
+      assert.ok(!removed.includes('bravo rule'))
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+      resetModuleState()
+    }
+  })
+
+  it('creates no golden_rule root from any hook, so the rules file is always read whole', async () => {
+    const core = await import('./dist/index.js')
+    const root = canonicalTempDir('ns-core-ws-no-golden-root-')
+    try {
+      const scope = wsScope(root)
+      const parentPath = wsParent(root, wsState(scope), {
+        golden_rules: ['alpha rule', 'bravo rule']
+      })
+      const config = {
+        projectRoot: root,
+        namespace: 'NeuroStrata',
+        intentDetection: { enabled: false, injectReminder: false }
+      }
+      const goldenRoots = async () => {
+        const state = await loadWorkingSet(scope)
+        return [
+          ...state.roots,
+          ...state.young_gen,
+          ...state.evicted_stubs
+        ].filter((node) => node.kind === 'golden_rule')
+      }
+      await sessionContextHandler(
+        { sessionID: scope.sessionId, context: ['host'] },
+        config
+      )
+      await sessionContextHandler(
+        {
+          sessionID: scope.sessionId,
+          system: [{ type: 'text', text: 'host system' }],
+          messages: [OpenCodeMessage.user('one')]
+        },
+        config
+      )
+      await core.runWorkingSetContextCycle(scope)
+      await core.runWorkingSetTurnBoundary(scope, 'event-1', 'turn-1')
+      // Prompt text naming a rule id, a snapshot id and the rule text itself
+      // anchors nothing: only memory, file and symbol ids become touches.
+      await core.runWorkingSetPromptCycle({
+        scope,
+        promptText:
+          'rule:abc golden_rule alpha rule mem:m1 file:src/a.ts neurostrata_get_snapshot',
+        turnId: 'prompt-1'
+      })
+      await core.runWorkingSetToolCycle({
+        scope,
+        toolName: 'neurostrata_get_snapshot',
+        toolInput: {},
+        rawText: JSON.stringify({
+          id: 'rule:abc',
+          kind: 'golden_rule',
+          summary: 'alpha rule'
+        }),
+        outputIsText: true,
+        isError: false,
+        advanceTurn: true,
+        turnId: 'turn-2'
+      })
+      assert.deepEqual(await goldenRoots(), [])
+
+      // With no root, a changed file still reaches the next frame.
+      const parent = JSON.parse(readFileSync(parentPath, 'utf8'))
+      parent.golden_rules = ['delta rule']
+      writeFileSync(parentPath, JSON.stringify(parent, null, 2))
+      const next = await core.runWorkingSetContextCycle(scope)
+      assert.ok(next.frame.includes('delta rule'))
+      assert.ok(!next.frame.includes('alpha rule'))
+      assert.deepEqual(await goldenRoots(), [])
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+      resetModuleState()
+    }
+  })
+
   it('V2 tier-0 that names some rules instead of showing them does not persist golden mark', async () => {
     const root = canonicalTempDir('ns-core-ws-v2-manifest-golden-')
     try {

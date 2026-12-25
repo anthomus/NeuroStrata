@@ -1657,6 +1657,16 @@ pub(crate) async fn start_daemon_on(
         watch_service.run(watch_shutdown_rx),
     ));
 
+    // A rule corrected in one session reaches the sessions already running
+    // through their folders' session files; nothing else rewrites them when a
+    // rule changes.
+    // Held as a guard: any early return below (a failed bind included)
+    // drops it, and that stops the timer.
+    let rules_sync = crate::task::rules_sync::RulesSyncTask::start(
+        vector_store.clone(),
+        crate::task::rules_sync::RULES_SYNC_INTERVAL,
+    );
+
     let app = daemon_router(state.clone());
 
     // Bound the loss window for anything that kills us without warning.
@@ -1785,6 +1795,7 @@ pub(crate) async fn start_daemon_on(
     if let Err(e) = watch_handle.await {
         tracing::warn!("watch service task join error: {e}");
     }
+    drop(rules_sync);
 
     serve_result?;
 
@@ -7188,6 +7199,65 @@ mod tests {
             out.0.get("state").is_some(),
             "the handler answers with the ingest progress: {}",
             out.0
+        );
+    }
+
+    /// The daemon starts the session-file rules check: a folder a real claim
+    /// wrote is brought up to date after a rule correction, with no call from
+    /// that folder's session.
+    #[test]
+    fn daemon_start_spawns_rules_sync() {
+        // The process-wide locks are std guards: held here, around the
+        // runtime, not across the body's awaits.
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _credential_guard = credential_file_test_lock();
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()
+            .expect("a test runtime")
+            .block_on(daemon_start_spawns_rules_sync_body());
+    }
+
+    async fn daemon_start_spawns_rules_sync_body() {
+        use crate::task::rules_sync::tests as rs;
+        let rule = rs::new_id();
+        let p = rs::project(&[rs::pinned_rule(&rule, "daemon-sync-old")]).await;
+        rs::correct_rule(&p.store, &p.ns, &rule, "daemon-sync-new").await;
+        for folder in p.folders() {
+            assert!(
+                rs::has_rule(folder, "daemon-sync-old"),
+                "{}",
+                rs::session(folder)
+            );
+        }
+        let _scope = crate::task::rules_sync::scope_rules_sync_for_test(&p.store, &[&p.ns]);
+
+        let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = probe.local_addr().unwrap().to_string();
+        drop(probe);
+        let daemon = tokio::spawn(start_daemon_on(
+            addr.clone(),
+            Arc::new(StubEmbedder { dimensions: 4 }),
+            p.store.clone(),
+            None,
+        ));
+        let base = format!("http://{addr}");
+        wait_for_serving(&reqwest::Client::new(), &addr).await;
+
+        // The timer's first tick runs at start.
+        let reached = rs::wait_for(Duration::from_secs(10), || {
+            p.folders()
+                .iter()
+                .all(|f| rs::has_rule(f, "daemon-sync-new") && !rs::has_rule(f, "daemon-sync-old"))
+        })
+        .await;
+        stop_test_daemon(&base, daemon).await;
+        assert!(
+            reached,
+            "{} / {}",
+            rs::session(p.folders()[0]),
+            rs::session(p.folders()[1])
         );
     }
 

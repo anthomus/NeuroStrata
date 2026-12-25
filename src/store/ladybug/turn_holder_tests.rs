@@ -821,6 +821,11 @@ const SPAWNS_WITHOUT_STORE: &[(&str, &str, &str)] = &[
             "canonicalizing a directory path",
         ),
         (
+            "src/paths.rs",
+            "std::thread::spawn(move || {",
+            "reading a bounded git command's output: a pipe, no store",
+        ),
+        (
             "src/procmem.rs",
             "Some(every) => tokio::spawn(run_sampler(log_path(), every, stop)),",
             "the memory sampler task",
@@ -984,6 +989,16 @@ const SPAWNS_WITHOUT_STORE: &[(&str, &str, &str)] = &[
             "src/task/mod.rs",
             "match tokio::task::spawn_blocking(move || -> std::io::Result<()> {",
             "writing the session file",
+        ),
+        (
+            "src/task/rules_sync.rs",
+            "let folders = match tokio::task::spawn_blocking(move || {",
+            "checking candidate session folders: files and git, no store",
+        ),
+        (
+            "src/task/rules_sync.rs",
+            "match tokio::task::spawn_blocking(move || {",
+            "rewriting a session file's rules: files only, no store",
         ),
         (
             "src/store/ladybug.rs",

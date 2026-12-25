@@ -934,6 +934,72 @@ test('Golden Rules go out once per session start, not on every tool call', () =>
   }
 })
 
+test('a rules file edited in place, with its sent marks kept, reaches the next tool call', () => {
+  const root = canonicalTempDir('ns-claude-gr-inplace-')
+  try {
+    writeClaudeWorkingSetParent(root, 'claim before editing')
+    const file = join(root, '.NeuroStrata', 'active_session.json')
+    const start = runClaudeReply(
+      {
+        hook_event_name: 'SessionStart',
+        session_id: 'ses-claude-gc',
+        source: 'startup',
+        cwd: root
+      },
+      root
+    )
+
+    const touch = (id, name) =>
+      runClaudeReply(
+        {
+          hook_event_name: 'PostToolUse',
+          session_id: 'ses-claude-gc',
+          tool_name: 'Read',
+          tool_use_id: id,
+          tool_input: { file_path: name },
+          tool_response: 'ok',
+          cwd: root
+        },
+        root
+      )
+    const rewrite = (rules) => {
+      const session = JSON.parse(readFileSync(file, 'utf8'))
+      session.golden_rules = rules
+      writeFileSync(file, JSON.stringify(session))
+    }
+    const first = start.hookSpecificOutput.additionalContext
+    assert.match(first, /claim before editing/)
+    // The marks stay through every edit below: only golden_rules changes.
+    const marked = JSON.parse(readFileSync(file, 'utf8')).working_set
+    assert.match(marked.golden_injected_fingerprint, /^[0-9a-f]{64}$/)
+    assert.notEqual(marked.golden_injected_fingerprint, '0'.repeat(64))
+    assert.ok(
+      !(
+        touch('t0', 'src/a.ts').hookSpecificOutput.additionalContext ?? ''
+      ).includes('claim before editing')
+    )
+
+    rewrite(['claim before editing', 'verify before claiming'])
+    const added = touch('t1', 'src/b.ts').hookSpecificOutput.additionalContext
+    assert.match(added, /claim before editing/)
+    assert.match(added, /verify before claiming/)
+
+    rewrite(['verify before claiming'])
+    const removed = touch('t2', 'src/c.ts').hookSpecificOutput.additionalContext
+    assert.match(removed, /verify before claiming/)
+    assert.ok(!removed.includes('claim before editing'))
+
+    rewrite(['verify before claiming, corrected'])
+    const corrected = touch('t3', 'src/d.ts').hookSpecificOutput
+      .additionalContext
+    assert.match(corrected, /verify before claiming, corrected/)
+    assert.ok(!/verify before claiming(?!, corrected)/.test(corrected))
+  } finally {
+    resetModuleState()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
 test('a subagent PostToolUse gets a changed rule but the main agent still does too', () => {
   const root = canonicalTempDir('ns-claude-gr-sub-')
   try {

@@ -98,15 +98,16 @@ impl WorkflowConnector for GitWorkflowConnector {
         // Exact logic from historical GateScope::capture.
         let root = root.canonicalize().ok();
         let git_root = root.as_ref().and_then(|root| {
-            std::process::Command::new("git")
-                .arg("-C")
-                .arg(root)
-                .args(["rev-parse", "--show-toplevel"])
-                .output()
-                .ok()
-                .filter(|out| out.status.success())
-                .and_then(|out| String::from_utf8(out.stdout).ok())
-                .map(|path| std::path::PathBuf::from(path.trim()))
+            crate::paths::git_output(
+                std::process::Command::new("git")
+                    .arg("-C")
+                    .arg(root)
+                    .args(["rev-parse", "--show-toplevel"]),
+            )
+            .ok()
+            .filter(|out| out.status.success())
+            .and_then(|out| String::from_utf8(out.stdout).ok())
+            .map(|path| std::path::PathBuf::from(path.trim()))
         });
         git_root
             .map(|git_root| {
@@ -115,14 +116,17 @@ impl WorkflowConnector for GitWorkflowConnector {
                     .ok()
                     .map(|path| path.to_string_lossy().into_owned());
                 let branch = worktree.as_ref().and_then(|worktree| {
-                    std::process::Command::new("git")
-                        .args(["-C", worktree, "branch", "--show-current"])
-                        .output()
-                        .ok()
-                        .filter(|out| out.status.success())
-                        .and_then(|out| String::from_utf8(out.stdout).ok())
-                        .map(|name| name.trim().to_string())
-                        .filter(|name| !name.is_empty())
+                    crate::paths::git_output(std::process::Command::new("git").args([
+                        "-C",
+                        worktree,
+                        "branch",
+                        "--show-current",
+                    ]))
+                    .ok()
+                    .filter(|out| out.status.success())
+                    .and_then(|out| String::from_utf8(out.stdout).ok())
+                    .map(|name| name.trim().to_string())
+                    .filter(|name| !name.is_empty())
                 });
                 GateScope { branch, worktree }
             })
