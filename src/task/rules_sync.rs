@@ -1248,26 +1248,14 @@ async fn sync_folder(
         );
     };
     let namespace = namespace.to_string();
-    let marker_only = folder.marker_only;
-    let common_git_dir = folder.common_git_dir.clone();
-    let registry_root = folder.registry_root.clone();
-    let folder = folder.path.clone();
+    let folder = folder.clone();
     let rules = Arc::clone(rules);
     // The guard moves into the blocking task, so a sweep dropped mid-write
     // (at shutdown) cannot release the lock while the rewrite still runs.
     match tokio::task::spawn_blocking(move || {
         let _session_guard = session_guard;
         let mut stamp = None;
-        let outcome = rewrite_rules(
-            &namespace,
-            variants_allowed,
-            &folder,
-            marker_only,
-            common_git_dir.as_deref(),
-            registry_root.as_deref(),
-            &rules,
-            &mut stamp,
-        );
+        let outcome = rewrite_rules(&namespace, variants_allowed, &folder, &rules, &mut stamp);
         (outcome, stamp)
     })
     .await
@@ -1288,13 +1276,14 @@ async fn sync_folder(
 fn rewrite_rules(
     namespace: &str,
     variants_allowed: bool,
-    folder: &Path,
-    marker_only: bool,
-    common_git_dir: Option<&str>,
-    registry_root: Option<&Path>,
+    proved: &Folder,
     rules: &[SearchResult],
     stamp: &mut FileStamp,
 ) -> FolderOutcome {
+    let folder = proved.path.as_path();
+    let marker_only = proved.marker_only;
+    let common_git_dir = proved.common_git_dir.as_deref();
+    let registry_root = proved.registry_root.as_deref();
     let ns_dir = folder.join(".NeuroStrata");
     let path = active_session_path(folder);
     *stamp = stamp_of(folder);
