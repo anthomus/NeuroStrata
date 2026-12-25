@@ -53,7 +53,7 @@ impl PeriodicNotes {
             stderr_line(format_args!(
                 "WARNING: checkpoint failed, so recent writes stay in the log until one succeeds. Retrying: {e}"
             ));
-        } else if self.failures % 10 == 0 {
+        } else if self.failures.is_multiple_of(10) {
             stderr_line(format_args!(
                 "WARNING: {} checkpoints in a row have failed -- everything written since the last success would be lost to a hard kill: {e}",
                 self.failures
@@ -74,4 +74,54 @@ pub(super) fn final_skip(e: &anyhow::Error) -> Option<anyhow::Error> {
         "Final checkpoint skipped, because checkpoints are stopped: {e}"
     ));
     Some(anyhow::anyhow!("final checkpoint skipped: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const INTERVAL: Duration = Duration::from_secs(30);
+
+    fn backoff(failures: u32) -> Duration {
+        Duration::from_secs(100 + u64::from(failures))
+    }
+
+    fn skip() -> anyhow::Error {
+        anyhow::anyhow!(
+            "checkpoint skipped: an earlier one failed with a storage error and a retry would grow \
+             ladybug.db and its shadow file; keep the WAL, free disk space if the disk is full, \
+             and restart"
+        )
+    }
+
+    /// A latch skip keeps the normal interval and is not counted, however
+    /// many come in a row; a real failure is counted and backs off.
+    #[test]
+    fn a_skip_is_not_a_failure() {
+        let mut notes = PeriodicNotes::default();
+        for _ in 0..25 {
+            assert_eq!(notes.failed(&skip(), INTERVAL, backoff), INTERVAL);
+        }
+        assert_eq!(notes.failures, 0);
+        assert!(notes.skip_noted);
+
+        let busy = anyhow::anyhow!("the database is busy");
+        assert_eq!(notes.failed(&busy, INTERVAL, backoff), backoff(1));
+        assert_eq!(notes.failures, 1);
+
+        notes.succeeded();
+        assert_eq!(notes.failures, 0);
+        assert!(!notes.skip_noted);
+    }
+
+    /// At shutdown a skip ends the wait at once; anything else is retried.
+    #[test]
+    fn a_final_skip_stops_the_retries() {
+        let stop = final_skip(&skip()).expect("a skip stops the final checkpoint");
+        assert!(
+            stop.to_string().starts_with("final checkpoint skipped:"),
+            "{stop}"
+        );
+        assert!(final_skip(&anyhow::anyhow!("the database is busy")).is_none());
+    }
 }
