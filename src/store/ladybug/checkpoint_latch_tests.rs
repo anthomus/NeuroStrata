@@ -496,3 +496,51 @@ async fn a_transaction_timeout_does_not_latch() {
     assert!(!store.checkpoints.is_stopped());
     assert_eq!(setting(&store, "auto_checkpoint").await, "true");
 }
+
+/// A write whose post-commit checkpoint failed with a storage error latches,
+/// reached the way a real write reaches it: as the error `with_conn` returns.
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn a_post_commit_storage_failure_reported_by_a_write_latches() {
+    let _guard = counter_lock().await;
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("ladybug.db");
+    let store = LadybugStore::for_testing(&path, 4).unwrap();
+    let result: Result<()> = store
+        .with_conn(|_| {
+            Err(anyhow::anyhow!(
+                "post-commit checkpoint failed: Storage exception: String dictionary index is \
+                 outside the offset table."
+            ))
+        })
+        .await;
+    assert!(result.is_err(), "the write's own error is still returned");
+    assert!(
+        store.checkpoints.is_stopped(),
+        "a post-commit storage failure must latch"
+    );
+    assert_eq!(setting(&store, "auto_checkpoint").await, "false");
+    assert_eq!(setting(&store, "force_checkpoint_on_close").await, "false");
+}
+
+/// An ordinary query that fails with a storage error (a damaged row, say) is
+/// not a checkpoint failure: it must not switch checkpoints off.
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn an_ordinary_query_storage_failure_does_not_latch() {
+    let _guard = counter_lock().await;
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("ladybug.db");
+    let store = LadybugStore::for_testing(&path, 4).unwrap();
+    let result: Result<()> = store
+        .with_conn(|_| {
+            Err(anyhow::anyhow!(
+                "Query execution failed: Storage exception: String dictionary index is outside \
+                 the offset table."
+            ))
+        })
+        .await;
+    assert!(result.is_err());
+    assert!(!store.checkpoints.is_stopped());
+    assert_eq!(setting(&store, "auto_checkpoint").await, "true");
+}

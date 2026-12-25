@@ -1748,15 +1748,15 @@ pub(crate) async fn start_daemon_on(
                     // refuse the quiet moment for a while, and a warning per
                     // attempt would bury the log without adding anything.
                     if failures == 1 {
-                        eprintln!(
+                        crate::util::stderr_line(format_args!(
                             "WARNING: checkpoint failed, so recent writes stay in the log until one succeeds. Retrying: {}",
                             e
-                        );
+                        ));
                     } else if failures % 10 == 0 {
-                        eprintln!(
+                        crate::util::stderr_line(format_args!(
                             "WARNING: {} checkpoints in a row have failed -- everything written since the last success would be lost to a hard kill: {}",
                             failures, e
-                        );
+                        ));
                     }
                     wait = checkpoint_backoff(failures);
                 }

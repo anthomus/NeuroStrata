@@ -135,21 +135,21 @@ pub(super) fn stop_checkpoints_after_failure(
         tracing::warn!("could not turn off the engine's checkpoint on close: {e}");
     }
     match kind {
-        LatchingFailure::PoolFull => eprintln!(
+        LatchingFailure::PoolFull => crate::util::stderr_line(format_args!(
             "WARNING: a checkpoint ran out of buffer pool. Each failed attempt leaves pages behind \
              in ladybug.db, so checkpoints are off until one succeeds or the process restarts; \
              writes still reach the write-ahead log, which is why storage status now reports \
              checkpoints_stopped and counts skipped checkpoints in checkpoint_skips. Raise \
              NEUROSTRATA_BUFFER_POOL_BYTES (or store.buffer_pool_bytes; 0 lets the engine size it) \
              and restart to checkpoint them. See docs/features-api/ops/checkpoint-latch.md."
-        ),
-        LatchingFailure::Storage => eprintln!(
+        )),
+        LatchingFailure::Storage => crate::util::stderr_line(format_args!(
             "WARNING: a checkpoint failed with a storage error: {text}. Each failed attempt grows \
              ladybug.db and its shadow file, so checkpoints are off until one succeeds or the \
              process restarts; writes still reach the write-ahead log, and storage status reports \
              checkpoints_stopped. Do not delete the WAL. Free disk space if the disk is full, then \
              restart. See docs/features-api/ops/checkpoint-latch.md."
-        ),
+        )),
     }
 }
 
