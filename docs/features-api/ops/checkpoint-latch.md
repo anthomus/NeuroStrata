@@ -79,7 +79,7 @@ that one, and it latches if it fails the same way.
 
 ## 3. Seeing it in status
 
-`storage_status` (the MCP tool and the daemon's `/health`) reports two fields
+`storage_status` (the MCP tool and the daemon's `/storage/status`) reports two fields
 for this. The path-only `neurostrata-mcp storage status` cannot see an
 in-process latch, so it reports the defaults; `neurostrata-mcp status` probes
 the daemon/store and does not report these fields.

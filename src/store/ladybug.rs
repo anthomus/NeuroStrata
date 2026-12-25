@@ -7716,6 +7716,7 @@ macro_rules! fault_injected {
 }
 
 mod checkpoint;
+pub(crate) use self::checkpoint::is_checkpoint_skip;
 mod files;
 mod graph_read;
 mod identity;

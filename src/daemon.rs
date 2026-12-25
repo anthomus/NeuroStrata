@@ -1747,7 +1747,7 @@ pub(crate) async fn start_daemon_on(
                 // Checkpoints are latched off: nothing was attempted, so this
                 // is not a failure. The latch printed its warning; note the
                 // skips once, then stay quiet until a checkpoint succeeds.
-                Err(e) if is_latch_skip(&e) => {
+                Err(e) if crate::store::ladybug::is_checkpoint_skip(&e) => {
                     if !skip_noted {
                         crate::util::stderr_line(format_args!(
                             "Periodic checkpoints are skipped until a restart: {e}"
@@ -1840,7 +1840,7 @@ pub(crate) async fn start_daemon_on(
             }
             // Checkpoints are latched off: every retry would be skipped the
             // same way. The skip error and the store's close say what to do.
-            Err(e) if is_latch_skip(&e) => {
+            Err(e) if crate::store::ladybug::is_checkpoint_skip(&e) => {
                 crate::util::stderr_line(format_args!(
                     "Final checkpoint skipped, because checkpoints are stopped: {e}"
                 ));
@@ -1872,12 +1872,6 @@ pub(crate) async fn start_daemon_on(
             }
         }
     }
-}
-
-/// The error a checkpoint returns when the checkpoint latch skipped it; both
-/// of its wordings begin this way (`CheckpointLatch::skip_message`).
-fn is_latch_skip(e: &anyhow::Error) -> bool {
-    e.to_string().starts_with("checkpoint skipped:")
 }
 
 async fn handle_get_graph(

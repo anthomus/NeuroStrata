@@ -57,7 +57,8 @@ impl CheckpointLatch {
     }
 
     /// The error a skipped checkpoint returns: what stopped checkpoints and
-    /// what the operator does about it.
+    /// what the operator does about it. Both wordings begin with
+    /// [`SKIPPED_PREFIX`], which [`is_checkpoint_skip`] looks for.
     pub(super) fn skip_message(&self) -> &'static str {
         match self.cause() {
             Some(LatchingFailure::Storage) => {
@@ -136,6 +137,15 @@ impl CheckpointLatch {
     fn record_skip(&self) {
         crate::storage::snapshot::record_checkpoint_skip(self.store_path());
     }
+}
+
+/// How every skipped-checkpoint error begins.
+const SKIPPED_PREFIX: &str = "checkpoint skipped:";
+
+/// Whether a checkpoint's error is the latch skipping it, not a failed
+/// attempt: nothing ran, so callers neither count it nor retry it.
+pub(crate) fn is_checkpoint_skip(err: &anyhow::Error) -> bool {
+    err.to_string().starts_with(SKIPPED_PREFIX)
 }
 
 /// What [`CheckpointLatch::engage`] did.

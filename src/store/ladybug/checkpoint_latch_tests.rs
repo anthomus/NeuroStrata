@@ -512,6 +512,10 @@ async fn a_storage_failure_of_our_checkpoint_latches() {
     // recovery, not the buffer pool's.
     use crate::traits::VectorStore;
     let skipped = store.checkpoint().await.expect_err("the latch skips it");
+    assert!(
+        super::checkpoint::is_checkpoint_skip(&skipped),
+        "the daemon must see it as a skip"
+    );
     let text = skipped.to_string();
     assert!(text.contains("storage error"), "{text}");
     assert!(!text.contains("BUFFER_POOL"), "{text}");
@@ -592,6 +596,15 @@ async fn a_storage_failure_of_the_probe_makes_storage_the_cause() {
     );
     assert_eq!(store.checkpoints.cause(), Some(LatchingFailure::PoolFull));
     assert!(store.checkpoints.take_probe(), "it arms the one attempt");
+    use crate::traits::VectorStore;
+    let pool_skip = store
+        .checkpoint()
+        .await
+        .expect_err("the probe is spent, so skipped");
+    assert!(
+        super::checkpoint::is_checkpoint_skip(&pool_skip),
+        "the daemon must see the pool wording as a skip too: {pool_skip}"
+    );
 
     let latch = store.checkpoints.clone();
     store
@@ -606,7 +619,6 @@ async fn a_storage_failure_of_the_probe_makes_storage_the_cause() {
         .await
         .unwrap();
     assert_eq!(store.checkpoints.cause(), Some(LatchingFailure::Storage));
-    use crate::traits::VectorStore;
     let text = store.checkpoint().await.expect_err("skipped").to_string();
     assert!(text.contains("storage error"), "{text}");
 }
