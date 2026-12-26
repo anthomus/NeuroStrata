@@ -220,27 +220,143 @@ async fn ruling_nudge_drops_a_row_restricted_between_the_search_and_the_reread()
     );
 }
 
-/// Rows the caller may not read take none of task_setup's three places, so
-/// a readable rule further down still reaches the caller; and every rule is
-/// quoted whole, pinned or not.
+/// Fleet P3 (`4ee42395`): three unreadable rules used to fill the whole
+/// `similar_existing` page before the visibility filter ran, so a fourth
+/// readable overlapping rule never reached `similar_existing` or `conflicts`
+/// for a scoped caller.
 #[tokio::test]
 // The process-global test lock must stay held across the whole async test;
 // dropping it at an await would let parallel tests race the environment.
 #[allow(clippy::await_holding_lock)]
-async fn task_setup_fills_its_places_with_readable_rows_and_quotes_rules_whole() {
+async fn task_setup_backfills_similar_and_conflicts_past_unreadable_hits() {
     let _env_guard = crate::daemon::project_root_env_test_lock();
-    let root = std::env::temp_dir().join(format!("ns-setup-places-{}", uuid::Uuid::new_v4()));
+    let root = std::env::temp_dir().join(format!("ns-setup-backfill-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(root.join(".git/hooks")).unwrap();
     std::fs::write(root.join("package.json"), "{}").unwrap();
 
     let store = store_with_namespace("webproj").await;
-    // The suggestion's own text: these rows are the closest there can be.
-    let suggestion = "JavaScript/TypeScript project: install from the lockfile and keep the package scripts (test, lint) green before pushing.";
-    let mut hidden = Vec::new();
-    for _ in 0..3 {
-        let meta = json!({ "visible_to": ["alice"] });
-        hidden.push(seed_ruling_row(&store, "webproj", "rule", suggestion, meta).await);
+    let suggested = "JavaScript/TypeScript project: install from the lockfile and keep the \
+                     package scripts (test, lint) green before pushing.";
+    let q = StubEmbedder.embed(suggested).await.unwrap();
+    let rule_payload = |content: &str, metadata: Value| MemoryPayload {
+        content: content.to_string(),
+        user_id: "kenton".to_string(),
+        memory_type: "rule".to_string(),
+        agent_name: None,
+        location: String::new(),
+        location_lines: String::new(),
+        metadata,
+    };
+    // Three rows the caller may not read, each an exact vector match for the
+    // suggestion, so they always take the first three slots by distance.
+    for i in 0..3 {
+        store
+            .upsert(
+                "webproj",
+                &format!("restricted-{i}"),
+                q.clone(),
+                rule_payload(
+                    suggested,
+                    json!({ "pinned": true, "visible_to": ["alice"] }),
+                ),
+            )
+            .await
+            .expect("seed restricted rule");
     }
+    // Four readable Golden Rules that rank below all three restricted rows
+    // and above the stray seeded row, so only a backfill reaches them.
+    let mut readable: Vec<(String, String)> = Vec::new();
+    for i in 0..4u32 {
+        let content = format!(
+            "Readable project rule {i}: install dependencies cleanly {} and keep scripts green.",
+            "with full lockfile verification ".repeat(8)
+        );
+        assert!(content.chars().count() > 160, "{content}");
+        let id = format!("readable-{i}");
+        store
+            .upsert(
+                "webproj",
+                &id,
+                vec![q[0] + 500.0 + (i as f32 * 100.0), q[1], q[2], q[3]],
+                rule_payload(&content, json!({ "pinned": true })),
+            )
+            .await
+            .expect("seed readable rule");
+        readable.push((id, content));
+    }
+
+    let bob = setup_reply_for_reader(&store, &root, "bob").await;
+    let bob_text = bob.to_string();
+    for i in 0..3 {
+        assert!(
+            !bob_text.contains(&format!("restricted-{i}")),
+            "a non-reader must not see a restricted rule: {bob}"
+        );
+    }
+
+    let suggestion = bob["suggested_rules"]
+        .as_array()
+        .expect("suggested rules")
+        .iter()
+        .find(|r| r["content"].as_str() == Some(suggested))
+        .unwrap_or_else(|| panic!("the package.json rule is suggested: {bob}"));
+    let similar = suggestion["similar_existing"]
+        .as_array()
+        .expect("similar_existing");
+    assert_eq!(similar.len(), 3, "backfill caps at 3 readable hits: {bob}");
+    for hit in similar {
+        let id = hit["id"].as_str().expect("a hit id");
+        assert!(
+            id.starts_with("readable-"),
+            "only readable hits fill the page: {bob}"
+        );
+        let expected = readable
+            .iter()
+            .find(|(row, _)| row == id)
+            .map(|(_, content)| content.as_str())
+            .unwrap_or_else(|| panic!("a seeded readable rule: {id}"));
+        assert_eq!(hit["content"].as_str(), Some(expected), "sent whole: {hit}");
+    }
+
+    let conflicts = bob["conflicts"].as_array().expect("conflicts list");
+    for hit in similar {
+        let id = hit["id"].as_str().expect("a hit id");
+        let overlap = conflicts
+            .iter()
+            .find(|c| c["existing_id"].as_str() == Some(id))
+            .unwrap_or_else(|| panic!("every page rule reaches conflicts: {bob}"));
+        assert_eq!(overlap["kind"].as_str(), Some("suggested_rule_overlap"));
+        assert_eq!(
+            overlap["existing"].as_str(),
+            hit["content"].as_str(),
+            "{overlap}"
+        );
+    }
+    assert!(
+        conflicts.iter().all(|c| !c["existing_id"]
+            .as_str()
+            .unwrap_or_default()
+            .starts_with("restricted-")),
+        "no restricted rule reaches conflicts: {bob}"
+    );
+
+    std::fs::remove_dir_all(&root).ok();
+}
+
+/// task_setup quotes every matching rule whole, as the ruling nudge does,
+/// not only a Golden Rule: an unpinned project rule is not cut to 160
+/// characters (rule daae1465).
+#[tokio::test]
+// The process-global test lock must stay held across the whole async test;
+// dropping it at an await would let parallel tests race the environment.
+#[allow(clippy::await_holding_lock)]
+async fn task_setup_quotes_an_unpinned_rule_whole() {
+    let _env_guard = crate::daemon::project_root_env_test_lock();
+    let root = std::env::temp_dir().join(format!("ns-setup-whole-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(root.join(".git/hooks")).unwrap();
+    std::fs::write(root.join("package.json"), "{}").unwrap();
+
+    let store = store_with_namespace("webproj").await;
     let rule = format!(
         "Install from the lockfile {} and never skip the package scripts before pushing.",
         "and keep the scripts green ".repeat(10)
@@ -248,9 +364,9 @@ async fn task_setup_fills_its_places_with_readable_rows_and_quotes_rules_whole()
     assert!(rule.chars().count() > 160);
     let rule_id = seed_ruling_row(&store, "webproj", "rule", &rule, json!({})).await;
 
-    let bob = setup_reply_for_reader(&store, &root, "bob").await;
+    let reply = setup_reply_for_reader(&store, &root, "kenton").await;
     std::fs::remove_dir_all(&root).ok();
-    let similar: Vec<&Value> = bob["suggested_rules"]
+    let similar: Vec<&Value> = reply["suggested_rules"]
         .as_array()
         .expect("suggested rules")
         .iter()
@@ -259,9 +375,16 @@ async fn task_setup_fills_its_places_with_readable_rows_and_quotes_rules_whole()
     let hit = similar
         .iter()
         .find(|h| h["id"].as_str() == Some(rule_id.as_str()))
-        .unwrap_or_else(|| panic!("the readable rule keeps a place: {bob}"));
+        .unwrap_or_else(|| panic!("the rule matched: {reply}"));
     assert_eq!(hit["content"].as_str(), Some(rule.as_str()), "{hit}");
-    for id in &hidden {
-        assert!(!bob.to_string().contains(id.as_str()), "{bob}");
-    }
+    let conflicts = reply["conflicts"].as_array().expect("conflicts list");
+    let overlap = conflicts
+        .iter()
+        .find(|c| c["existing_id"].as_str() == Some(rule_id.as_str()))
+        .unwrap_or_else(|| panic!("the overlap is listed: {reply}"));
+    assert_eq!(
+        overlap["existing"].as_str(),
+        Some(rule.as_str()),
+        "{overlap}"
+    );
 }

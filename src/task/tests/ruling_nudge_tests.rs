@@ -1,6 +1,5 @@
 use super::*;
 
-/// The session these tests update tasks from.
 const SESSION: &str = "ses_a";
 
 #[tokio::test]
