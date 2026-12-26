@@ -79,11 +79,11 @@ fi
 
 # Lean 4 Formal Verification Sync & Integrity Check: governed state-machine /
 # gate / CRDT modules must keep proofs/NeuroStrata/*.lean and the parity test
-# in step with src/formal_kernel.rs.
+# in step with src/formal_kernel.rs and its src/formal_kernel_shell.rs module.
 ALL_CHANGED=$(git diff --name-only "$RANGE" || true)
 GOVERNED_ALT='src/task/machine\.rs|src/task/gate\.rs|src/task/mod\.rs|src/workflow/machine\.rs|src/synaptic_mesh/record\.rs|src/synaptic_mesh/frame\.rs|src/synaptic_mesh/import\.rs|src/synaptic_mesh/reactor\.rs|src/tools/procedure\.rs|src/retention/gate\.rs|src/kernel/mod\.rs'
 GOVERNED_RE="^(${GOVERNED_ALT})$"
-if echo "$ALL_CHANGED" | grep -qE "^(src/formal_kernel\.rs|proofs/|${GOVERNED_ALT})"; then
+if echo "$ALL_CHANGED" | grep -qE "^(src/formal_kernel(_shell)?\.rs|proofs/|${GOVERNED_ALT})"; then
     # 1. Standalone Aeneas/rustc check for the extracted kernel, when the extractor is present.
     if [ -f "$ROOT/proofs/scripts/extract-aeneas.sh" ]; then
         bash "$ROOT/proofs/scripts/extract-aeneas.sh" >/dev/null \
@@ -94,19 +94,19 @@ if echo "$ALL_CHANGED" | grep -qE "^(src/formal_kernel\.rs|proofs/|${GOVERNED_AL
         echo "lean-formal-gate: ERROR: forbidden sorry/axiom found in proofs/" >&2
         exit 1
     fi
-    if git diff --diff-filter=D --name-only "$RANGE" | grep -qE '^(proofs/NeuroStrata/.*\.lean|tests/lean_parity_test\.rs|src/formal_kernel\.rs)$'; then
+    if git diff --diff-filter=D --name-only "$RANGE" | grep -qE '^(proofs/NeuroStrata/.*\.lean|tests/lean_parity_test\.rs|tests/lean_parity_helpers/.*\.rs|src/formal_kernel(_shell)?\.rs)$'; then
         echo "lean-formal-gate: ERROR: deleting formal kernel, Lean proof modules, or parity test suite is forbidden" >&2
         exit 1
     fi
-    # 3. formal_kernel.rs changes must be accompanied by proofs/ and parity-test changes.
-    if echo "$ALL_CHANGED" | grep -q '^src/formal_kernel\.rs$'; then
-        if ! echo "$ALL_CHANGED" | grep -q '^proofs/' || ! echo "$ALL_CHANGED" | grep -q '^tests/lean_parity_test\.rs$'; then
-            echo "lean-formal-gate: ERROR: src/formal_kernel.rs was modified without updating proofs/ and tests/lean_parity_test.rs" >&2
+    # 3. formal kernel changes must be accompanied by proofs/ and parity-test changes.
+    if echo "$ALL_CHANGED" | grep -qE '^src/formal_kernel(_shell)?\.rs$'; then
+        if ! echo "$ALL_CHANGED" | grep -q '^proofs/' || ! echo "$ALL_CHANGED" | grep -qE '^tests/(lean_parity_test\.rs|lean_parity_helpers/)'; then
+            echo "lean-formal-gate: ERROR: src/formal_kernel.rs or src/formal_kernel_shell.rs was modified without updating proofs/ and tests/lean_parity_test.rs (or tests/lean_parity_helpers/)" >&2
             exit 1
         fi
     fi
     # 4. Governed production modules changed without the kernel changing: advisory notice.
-    if echo "$ALL_CHANGED" | grep -qE "$GOVERNED_RE" && ! echo "$ALL_CHANGED" | grep -q '^src/formal_kernel\.rs$'; then
+    if echo "$ALL_CHANGED" | grep -qE "$GOVERNED_RE" && ! echo "$ALL_CHANGED" | grep -qE '^src/formal_kernel(_shell)?\.rs$'; then
         echo "lean-formal-gate: NOTICE: formally governed module(s) changed — verify whether new state-machine/gate/CRDT/invariant logic needs a Lean 4 proof in proofs/NeuroStrata/ and parity row in tests/lean_parity_test.rs."
     fi
 fi
