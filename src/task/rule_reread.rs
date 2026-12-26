@@ -14,9 +14,11 @@ use crate::traits::{MemoryPayload, SearchResult, VectorStore};
 
 static NEXT_TICKET: AtomicU64 = AtomicU64::new(1);
 
-/// The newest re-read list saved for each session file, with its ticket.
-static NEWEST_SAVED: LazyLock<Mutex<HashMap<(PathBuf, String), (u64, Vec<SearchResult>)>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+/// The newest re-read list saved for each session file (project root and
+/// namespace), with its ticket.
+type NewestByFile = HashMap<(PathBuf, String), (u64, Vec<SearchResult>)>;
+
+static NEWEST_SAVED: LazyLock<Mutex<NewestByFile>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// Taken just before a refresh re-reads the rules: a later ticket means a
 /// later re-read.
