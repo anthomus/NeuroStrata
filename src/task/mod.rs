@@ -17,6 +17,7 @@ pub mod precheck;
 pub mod push_namespaces;
 pub mod receipt;
 mod receipt_renewal;
+mod rule_reread;
 pub use receipt_renewal::record_tool_receipt_renewing_in;
 pub mod resolve;
 pub mod routing;
@@ -5572,64 +5573,6 @@ async fn revalidated_refresh_write(
     inactive
 }
 
-/// Re-read the Golden Rule rows just before the shared session file is
-/// saved: a rule restricted, retired or no longer qualifying since it was
-/// collected must not be written into `.NeuroStrata/active_session.json`.
-/// `None` when a read fails: the caller leaves the file as it is, because
-/// every hook and the OpenCode prefix read their rules from it (rule 361a8ae3).
-async fn revalidate_public_golden_rules(
-    store: &Arc<dyn VectorStore>,
-    namespace: &str,
-    golden_rules: &[SearchResult],
-) -> Option<Vec<SearchResult>> {
-    if golden_rules.is_empty() {
-        return Some(Vec::new());
-    }
-    let ids: Vec<String> = golden_rules.iter().map(|r| r.id.clone()).collect();
-    let mut kept: std::collections::HashMap<String, MemoryPayload> =
-        std::collections::HashMap::new();
-    let mut namespaces: Vec<&str> = vec!["global"];
-    if namespace != "global" {
-        namespaces.push(namespace);
-    }
-    for ns in namespaces {
-        match store.get_many(&[ns], &ids).await {
-            Ok(rows) => {
-                for (id, payload) in rows {
-                    if !kept.contains_key(&id)
-                        && qualifies_as_golden_rule(ns, &payload)
-                        && !crate::rebac::is_restricted(&payload.metadata)
-                    {
-                        kept.insert(id, payload);
-                    }
-                }
-            }
-            Err(err) => {
-                tracing::warn!(
-                    namespace = %namespace,
-                    error = %err,
-                    "could not re-verify Golden Rules; leaving the session file as it is"
-                );
-                return None;
-            }
-        }
-    }
-    Some(
-        golden_rules
-            .iter()
-            .filter_map(|r| {
-                let payload = kept.get(&r.id)?;
-                Some(SearchResult {
-                    id: r.id.clone(),
-                    score: r.score,
-                    payload: payload.clone(),
-                    evidence: None,
-                })
-            })
-            .collect(),
-    )
-}
-
 /// Run [`persist_session_file_dropping_stale`] on the blocking pool: the
 /// shared lock protocol may sleep through its bounded retry window, and an
 /// async caller must not block a runtime worker. The file lock itself is
@@ -5686,8 +5629,10 @@ pub(crate) async fn refresh_active_session_file(
 ) {
     // Re-read the Golden Rule rows just before saving: a rule restricted,
     // retired or no longer qualifying since it was collected must not be
-    // written into the shared file.
-    let Some(golden_rules) = revalidate_public_golden_rules(store, namespace, golden_rules).await
+    // written into the shared file. The ticket orders the re-reads.
+    let ticket = rule_reread::take_ticket();
+    let Some(golden_rules) =
+        rule_reread::revalidate_public_golden_rules(store, namespace, golden_rules).await
     else {
         return;
     };
@@ -5723,6 +5668,9 @@ pub(crate) async fn refresh_active_session_file(
     // nor strips their evidence on uncertain evidence.
     let mut scan = scan_session_claims(store, namespace, project_root).await;
     let _session_guard = SESSION_FILE_LOCK.lock().await;
+    // A refresh that re-read the rules before a newer one already saved
+    // writes the newer list, never its own older one.
+    let golden_rules = rule_reread::newest(project_root, namespace, ticket, golden_rules);
     // The file is only ever this namespace's: a root that carries another
     // project's marker or session state -- including a different git checkout
     // than the registry root -- must not receive it.
