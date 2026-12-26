@@ -21,7 +21,7 @@ async fn truncates_multibyte_titles_on_grapheme_boundary() {
     let row = &rows(&found)[0];
     assert_eq!(row["title"], json!(family.repeat(13)));
     assert_eq!(row["title_truncated"], json!(true));
-    assert_eq!(row["assignee"], json!("\u{00FC}".repeat(32)));
+    assert_eq!(row.get("assignee"), Some(&json!("\u{00FC}".repeat(32))));
     let text = serde_json::to_string(row).unwrap();
     let back: Value = serde_json::from_str(&text).unwrap();
     assert_eq!(&back, row);
@@ -229,8 +229,9 @@ async fn held_matches_task_get_claim() {
     .await;
     let found = run(&store).await;
     assert_eq!(names(&found), vec!["simns-live"]);
-    assert_eq!(rows(&found)[0]["held"], json!(true));
-    assert_eq!(rows(&found)[0]["assignee"], json!("agent-a"));
+    let row = &rows(&found)[0];
+    assert_eq!(row["held"], json!(true));
+    assert_eq!(row.get("assignee"), Some(&json!("agent-a")));
 }
 
 // ---- failures and time -------------------------------------------------
