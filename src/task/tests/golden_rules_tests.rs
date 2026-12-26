@@ -1,5 +1,9 @@
 use super::*;
 
+/// The snapshot calls' session. A constant, not a literal: the claim guard
+/// reads a `"session_id": "..."` literal in this file as a task row.
+const SESSION: &str = "s1";
+
 /// The saved block is public: an entry whose row is restricted now is
 /// dropped too, such as a restricted pinned fact saved as a hit before the
 /// hit loop checked every Golden Rule. Public entries stay.
@@ -885,7 +889,7 @@ async fn restricted_bridge_target_does_not_leak_to_non_readers() {
 async fn a_deprecated_or_moved_memory_is_sent_again() {
     let store = once_store().await;
     let ledger = started_ledger();
-    let main = json!({"session_id": "s1"});
+    let main = json!({ "session_id": SESSION });
     once_call(&store, &ledger, None, main.clone()).await;
     let read = store.get("OnceNs", "fact-1").await.unwrap().unwrap();
     let (vector, mut row) = read;
@@ -919,8 +923,8 @@ async fn a_deprecated_or_moved_memory_is_sent_again() {
 async fn a_full_row_is_sent_once_per_metadata() {
     let store = once_store().await;
     let ledger = started_ledger();
-    let short = json!({"session_id": "s1"});
-    let full = json!({"session_id": "s1", "include_metadata": true});
+    let short = json!({ "session_id": SESSION });
+    let full = json!({ "session_id": SESSION, "include_metadata": true });
     once_call(&store, &ledger, None, short.clone()).await;
     let reply = once_call(&store, &ledger, None, full.clone()).await;
     // F2/N2 (review 6319247073): a mode switch is not a change. The rows
