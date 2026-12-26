@@ -378,11 +378,11 @@ async fn ruling_search_round(
 /// The rows a ruling note may change: up to four times
 /// [`RULING_RELATED_LIMIT`] rows of the hybrid search on the (capped) note
 /// that [`ruling_may_name`] accepts, de-duplicated across widening rounds;
-/// in each round the closest nameable rows by meaning come first, the rest
-/// in the search's order. F0453: with no hybrid search this falls back to a
+/// in each round the two closest nameable rows by meaning come first, the
+/// rest in the search's order. F0453: with no hybrid search this falls back to a
 /// vector-only search, so the order may differ. The surplus lets the re-read
 /// backfill rows a candidate lost after the search. The search widens until
-/// it holds that many, runs out of rows (a short page or no new hits), or
+/// it holds that many, runs out of rows (a round with no new hits), or
 /// reaches [`RULING_SEARCH_FETCH_MAX`]; a later round's hard error keeps
 /// earlier rounds' rows, and at `deadline` it likewise keeps what it found,
 /// but with nothing found at all an error or timeout is an error.

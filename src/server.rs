@@ -19825,9 +19825,9 @@ mod tests {
         );
     }
 
-    /// Through the handler with a type filter: the rule closest by meaning,
-    /// with no keyword match, survives rows found by both lists, and the reply
-    /// shows no ranking tag.
+    /// Through the handler with a type filter: the two rules closest by
+    /// meaning, with no keyword match, survive rows found by both lists and
+    /// two closer facts, and the reply shows no ranking tag.
     #[tokio::test]
     async fn search_handler_keeps_the_closest_rule_by_meaning_after_type_filter() {
         let ns = "probe";
@@ -19862,15 +19862,21 @@ mod tests {
                 .await
                 .expect("seed a dual-track row");
         }
-        store
-            .upsert(
-                ns,
-                "closest-rule",
-                tilt(0.01),
-                payload("Ship releases only after the owner signs off."),
-            )
-            .await
-            .expect("seed the closest rule");
+        // Two facts lie closer than both rules, so a reservation made before
+        // the type filter would spend both kept places on rows it then drops.
+        for (id, theta, kind) in [
+            ("closer-fact-a", 0.002, "fact"),
+            ("closer-fact-b", 0.004, "fact"),
+            ("closest-rule", 0.01, "rule"),
+            ("second-rule", 0.012, "rule"),
+        ] {
+            let mut p = payload("Ship releases only after the owner signs off.");
+            p.memory_type = kind.to_string();
+            store
+                .upsert(ns, id, tilt(theta), p)
+                .await
+                .expect("seed a meaning-only row");
+        }
         let text = handle_search_memory(
             serde_json::json!({
                 "namespace": ns,
@@ -19882,6 +19888,7 @@ mod tests {
         )
         .await;
         assert!(text.contains("closest-rule"), "{text}");
+        assert!(text.contains("second-rule"), "{text}");
         assert!(!text.contains("meaning-"), "{text}");
     }
 
