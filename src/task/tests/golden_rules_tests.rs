@@ -1326,3 +1326,57 @@ async fn task_payload_keeps_entry_when_global_same_id_fact_is_not_golden() {
         json!(block)
     );
 }
+
+/// A failed re-read of the Golden Rule rows leaves the session file as it
+/// is: every hook and the OpenCode prefix read their rules from it, so it
+/// is never written with no rules (rule 361a8ae3).
+#[test]
+fn session_file_refresh_leaves_the_rules_when_the_rule_reread_fails() {
+    // The environment lock is held across the whole run without holding
+    // a guard across an await: the runtime runs inside the lock.
+    let _env_guard = crate::daemon::project_root_env_test_lock();
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let base = store_with_namespace("MyProj").await;
+            let root = git_checkout();
+            let content = "ALWAYS: kept refresh rule";
+            base.upsert(
+                "MyProj",
+                "kept-refresh",
+                StubEmbedder.embed(content).await.unwrap(),
+                MemoryPayload {
+                    content: content.to_string(),
+                    user_id: "kenton".to_string(),
+                    memory_type: "rule".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: json!({ "pinned": true }),
+                },
+            )
+            .await
+            .unwrap();
+            let golden = try_collect_golden_rules_public(&base, "MyProj")
+                .await
+                .unwrap();
+            assert!(golden.iter().any(|r| r.id == "kept-refresh"), "{golden:?}");
+            refresh_active_session_file(&base, root.path(), "MyProj", &golden, None, None).await;
+            let before = stored_session(root.path());
+            assert!(
+                before["golden_rules"]
+                    .to_string()
+                    .contains("kept refresh rule"),
+                "{before}"
+            );
+
+            let mut faulty = FaultStore::new(base.clone());
+            faulty.fail_get_id = Some("kept-refresh".to_string());
+            let faulty: Arc<dyn VectorStore> = Arc::new(faulty);
+            refresh_active_session_file(&faulty, root.path(), "MyProj", &golden, None, None).await;
+            let after = stored_session(root.path());
+            assert_eq!(after["golden_rules"], before["golden_rules"], "{after}");
+        });
+}

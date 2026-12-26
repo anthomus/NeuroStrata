@@ -5575,49 +5575,30 @@ async fn revalidated_refresh_write(
 /// Re-read the Golden Rule rows just before the shared session file is
 /// saved: a rule restricted, retired or no longer qualifying since it was
 /// collected must not be written into `.NeuroStrata/active_session.json`.
+/// `None` when a read fails: the caller leaves the file as it is, because
+/// every hook and the OpenCode prefix read their rules from it (rule 361a8ae3).
 async fn revalidate_public_golden_rules(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
     golden_rules: &[SearchResult],
-) -> Vec<SearchResult> {
+) -> Option<Vec<SearchResult>> {
     if golden_rules.is_empty() {
-        return Vec::new();
+        return Some(Vec::new());
     }
     let ids: Vec<String> = golden_rules.iter().map(|r| r.id.clone()).collect();
     let mut kept: std::collections::HashMap<String, MemoryPayload> =
         std::collections::HashMap::new();
-    match store.get_many(&["global"], &ids).await {
-        Ok(rows) => {
-            for (id, payload) in rows {
-                let public_active = is_active_golden_payload(&payload)
-                    && !crate::rebac::is_restricted(&payload.metadata);
-                let qualifies = is_pinned_memory(&payload.metadata)
-                    || payload.memory_type == "rule"
-                    || payload.memory_type == "guard_rule"
-                    || is_rule_prefixed_content(&payload.content);
-                if public_active && qualifies {
-                    kept.insert(id, payload);
-                }
-            }
-        }
-        Err(err) => {
-            tracing::warn!(
-                namespace = %namespace,
-                error = %err,
-                "could not re-verify Golden Rules; writing the session file without them"
-            );
-            return Vec::new();
-        }
-    }
+    let mut namespaces: Vec<&str> = vec!["global"];
     if namespace != "global" {
-        match store.get_many(&[namespace], &ids).await {
+        namespaces.push(namespace);
+    }
+    for ns in namespaces {
+        match store.get_many(&[ns], &ids).await {
             Ok(rows) => {
                 for (id, payload) in rows {
-                    let public_active = is_active_golden_payload(&payload)
-                        && !crate::rebac::is_restricted(&payload.metadata);
                     if !kept.contains_key(&id)
-                        && public_active
-                        && is_pinned_memory(&payload.metadata)
+                        && qualifies_as_golden_rule(ns, &payload)
+                        && !crate::rebac::is_restricted(&payload.metadata)
                     {
                         kept.insert(id, payload);
                     }
@@ -5627,24 +5608,26 @@ async fn revalidate_public_golden_rules(
                 tracing::warn!(
                     namespace = %namespace,
                     error = %err,
-                    "could not re-verify Golden Rules; writing the session file without them"
+                    "could not re-verify Golden Rules; leaving the session file as it is"
                 );
-                return Vec::new();
+                return None;
             }
         }
     }
-    golden_rules
-        .iter()
-        .filter_map(|r| {
-            let payload = kept.get(&r.id)?;
-            Some(SearchResult {
-                id: r.id.clone(),
-                score: r.score,
-                payload: payload.clone(),
-                evidence: None,
+    Some(
+        golden_rules
+            .iter()
+            .filter_map(|r| {
+                let payload = kept.get(&r.id)?;
+                Some(SearchResult {
+                    id: r.id.clone(),
+                    score: r.score,
+                    payload: payload.clone(),
+                    evidence: None,
+                })
             })
-        })
-        .collect()
+            .collect(),
+    )
 }
 
 /// Run [`persist_session_file_dropping_stale`] on the blocking pool: the
@@ -5704,7 +5687,10 @@ pub(crate) async fn refresh_active_session_file(
     // Re-read the Golden Rule rows just before saving: a rule restricted,
     // retired or no longer qualifying since it was collected must not be
     // written into the shared file.
-    let golden_rules = revalidate_public_golden_rules(store, namespace, golden_rules).await;
+    let Some(golden_rules) = revalidate_public_golden_rules(store, namespace, golden_rules).await
+    else {
+        return;
+    };
     // Read the registry root before taking the file lock: a slow store must
     // not extend the lock's hold, and the root is needed for the cross-checkout
     // guard below.
