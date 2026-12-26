@@ -464,8 +464,10 @@ async fn deleted_new_row_still_answers() {
     for include_context in [true, false] {
         let inner = seeded().await;
         let emb = wiring_embedder();
-        mcp_create(&inner, &emb, "Fix the login timeout", include_context).await;
+        let first = mcp_create(&inner, &emb, "Fix the login timeout", include_context).await;
         let hook = HookStore::wrap(inner);
+        // Gone before the ancestor walk starts, so the walk's first read of
+        // the new id finds nothing.
         let delete_new: Mutation = Box::new(|s: Arc<dyn VectorStore>| {
             Box::pin(async move {
                 for row in s.list(NS, None, Some("task")).await.unwrap() {
@@ -475,7 +477,7 @@ async fn deleted_new_row_still_answers() {
                 }
             })
         });
-        hook.set(|h| h.after_first_page = vec![delete_new]);
+        hook.set(|h| h.at_identity_read = vec![delete_new]);
         let reply = mcp_create(
             &as_dyn(&hook),
             &emb,
@@ -484,16 +486,39 @@ async fn deleted_new_row_still_answers() {
         )
         .await;
         assert!(reply["id"].is_string(), "{reply}");
-        assert_one_of_list_or_error(&reply);
+        let new_id = reply["id"].as_str().unwrap().to_string();
+        assert!(
+            hook.reads().contains(&("get_resolved", new_id.clone())),
+            "the walk read the new id: {:?}",
+            hook.reads()
+        );
+        assert!(
+            hook.inner.get(NS, &new_id).await.unwrap().is_none(),
+            "the new row is gone"
+        );
+        assert!(reply.get("similar_tasks_error").is_none(), "{reply}");
+        assert_eq!(
+            reply["similar_tasks"][0]["id"], first["id"],
+            "include_context={include_context}: {reply}"
+        );
     }
+}
+
+/// The same case without the MCP layer: detection for an id that has no
+/// row still names the matching task.
+#[tokio::test]
+async fn absent_new_row_still_lists() {
+    let store = nomic_identity_store().await;
+    put_near(&store, "simns-x", 0.9).await;
+    assert_eq!(names(&run(&store).await), vec!["simns-x"]);
 }
 
 // ---- live measurement (ignored; needs the real model and measurement files) ----
 //
 // Run on the build box with the paths in the environment:
-//   SB2B_MANIFEST  the reference manifest (cosines per probe pair)
-//   SB2B_EXPORT    the frozen task export the manifest was made from
-//   SB2B_STORE     a COPY of a store directory holding `ladybug.db` (timing only)
+//   SIMILAR_TASKS_MANIFEST  the reference manifest (cosines per probe pair)
+//   SIMILAR_TASKS_EXPORT    the frozen task export the manifest was made from
+//   SIMILAR_TASKS_STORE     a COPY of a store directory holding `ladybug.db` (timing only)
 // None of the files ships with the repository.
 
 const LIVE_NS: &str = "NeuroStrata";
@@ -525,7 +550,7 @@ fn sha256_file(path: &std::path::Path) -> String {
 /// The export and ONNX hashes must match what the manifest recorded.
 fn check_live_inputs(manifest: &Value) {
     let want = manifest["export_sha256"].as_str().expect("export_sha256");
-    let got = sha256_file(std::path::Path::new(&live_env("SB2B_EXPORT")));
+    let got = sha256_file(std::path::Path::new(&live_env("SIMILAR_TASKS_EXPORT")));
     assert_eq!(
         got, want,
         "the export is not the one the manifest was made from"
@@ -547,7 +572,7 @@ fn real_embedder() -> Arc<dyn Embedder> {
 }
 
 async fn live_store(dims: usize) -> Arc<dyn VectorStore> {
-    let dir = std::env::temp_dir().join(format!("ns-sb2b-live-{}", uuid::Uuid::new_v4()));
+    let dir = std::env::temp_dir().join(format!("ns-similar-tasks-live-{}", uuid::Uuid::new_v4()));
     let store = LadybugStore::for_testing(&dir, dims).expect("open temp database");
     store.init("global").await.expect("create the schema");
     store
@@ -621,11 +646,11 @@ async fn live_call(
 
 /// Step 1: the shipped scoring reproduces the reference cosines.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs the real model and SB2B_MANIFEST / SB2B_EXPORT"]
+#[ignore = "needs the real model and SIMILAR_TASKS_MANIFEST / SIMILAR_TASKS_EXPORT"]
 async fn live_parity_with_manifest() {
-    let manifest = live_json(&live_env("SB2B_MANIFEST"));
+    let manifest = live_json(&live_env("SIMILAR_TASKS_MANIFEST"));
     check_live_inputs(&manifest);
-    let export = live_json(&live_env("SB2B_EXPORT"));
+    let export = live_json(&live_env("SIMILAR_TASKS_EXPORT"));
     let by_id: HashMap<String, (String, String)> = live_tasks(&export)
         .into_iter()
         .map(|(id, created, title)| (id, (created, title)))
@@ -687,9 +712,9 @@ async fn live_parity_with_manifest() {
 /// Step 2 body: for each probe, a store of every earlier task, then
 /// `task_create` with the probe's title.
 async fn live_recall(titles: &HashMap<String, String>, label: &str) {
-    let manifest = live_json(&live_env("SB2B_MANIFEST"));
+    let manifest = live_json(&live_env("SIMILAR_TASKS_MANIFEST"));
     check_live_inputs(&manifest);
-    let export = live_json(&live_env("SB2B_EXPORT"));
+    let export = live_json(&live_env("SIMILAR_TASKS_EXPORT"));
     let tasks = live_tasks(&export);
     let emb = real_embedder();
     let title_of_short = |short: &str, frozen: &str| -> String {
@@ -810,18 +835,18 @@ async fn live_recall(titles: &HashMap<String, String>, label: &str) {
 
 /// Step 2: recall with the export's frozen titles.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs the real model and SB2B_MANIFEST / SB2B_EXPORT"]
+#[ignore = "needs the real model and SIMILAR_TASKS_MANIFEST / SIMILAR_TASKS_EXPORT"]
 async fn live_recall_frozen_titles() {
     live_recall(&HashMap::new(), "frozen").await;
 }
 
 /// Step 2, second run: titles as the store copy holds them now.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs the real model, SB2B_MANIFEST / SB2B_EXPORT and SB2B_STORE"]
+#[ignore = "needs the real model, SIMILAR_TASKS_MANIFEST / SIMILAR_TASKS_EXPORT and SIMILAR_TASKS_STORE"]
 async fn live_recall_current_titles() {
     let emb = real_embedder();
     let store = open_store_copy(&emb).await;
-    let export = live_json(&live_env("SB2B_EXPORT"));
+    let export = live_json(&live_env("SIMILAR_TASKS_EXPORT"));
     let mut current = HashMap::new();
     let (mut present, mut changed) = (0, 0);
     for (short, _, frozen) in live_tasks(&export) {
@@ -838,11 +863,11 @@ async fn live_recall_current_titles() {
     live_recall(&current, "current").await;
 }
 
-/// Copies the store directory named by `SB2B_STORE` (never the original)
+/// Copies the store directory named by `SIMILAR_TASKS_STORE` (never the original)
 /// and opens the copy as the daemon would.
 async fn open_store_copy(emb: &Arc<dyn Embedder>) -> Arc<dyn VectorStore> {
-    let from = std::path::PathBuf::from(live_env("SB2B_STORE"));
-    let to = std::env::temp_dir().join(format!("ns-sb2b-copy-{}", uuid::Uuid::new_v4()));
+    let from = std::path::PathBuf::from(live_env("SIMILAR_TASKS_STORE"));
+    let to = std::env::temp_dir().join(format!("ns-similar-tasks-copy-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&to).expect("copy dir");
     fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
         for entry in std::fs::read_dir(from).expect("read dir") {
@@ -882,10 +907,10 @@ fn summary(label: &str, mut v: Vec<Duration>) -> (Duration, Duration) {
 /// Step 3: `task_create` with and without detection on a copy of a store,
 /// and `task_list` running at the same time.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs the real model, SB2B_MANIFEST and SB2B_STORE (a copy of a store)"]
+#[ignore = "needs the real model, SIMILAR_TASKS_MANIFEST and SIMILAR_TASKS_STORE (a copy of a store)"]
 async fn live_timing_on_store_copy() {
     use std::sync::atomic::{AtomicBool, AtomicU8, Ordering as O};
-    let manifest = live_json(&live_env("SB2B_MANIFEST"));
+    let manifest = live_json(&live_env("SIMILAR_TASKS_MANIFEST"));
     let emb = real_embedder();
     let store = open_store_copy(&emb).await;
     let open = store
@@ -915,7 +940,7 @@ async fn live_timing_on_store_copy() {
             list_errors.clone(),
         );
         tokio::spawn(async move {
-            while running.load(O::SeqCst) && std::env::var("SB2B_NO_LIST").is_err() {
+            while running.load(O::SeqCst) && std::env::var("SIMILAR_TASKS_NO_LIST").is_err() {
                 let m = usize::from(mode.load(O::SeqCst));
                 let t = std::time::Instant::now();
                 let text = live_call(
@@ -1035,10 +1060,10 @@ async fn live_timing_on_store_copy() {
 /// lookup, per-row checks, assembly). Each sample is a fresh task written
 /// with detection off, then detected against and deleted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs the real model, SB2B_MANIFEST and SB2B_STORE (a copy of a store)"]
+#[ignore = "needs the real model, SIMILAR_TASKS_MANIFEST and SIMILAR_TASKS_STORE (a copy of a store)"]
 async fn live_phase_split_on_store_copy() {
     use std::sync::atomic::Ordering as O;
-    let manifest = live_json(&live_env("SB2B_MANIFEST"));
+    let manifest = live_json(&live_env("SIMILAR_TASKS_MANIFEST"));
     let emb = real_embedder();
     let store = open_store_copy(&emb).await;
     let titles: Vec<String> = manifest["pairs"]
@@ -1047,7 +1072,7 @@ async fn live_phase_split_on_store_copy() {
         .iter()
         .map(|p| p["new_title"].as_str().unwrap().to_string())
         .collect();
-    let samples: usize = std::env::var("SB2B_SAMPLES")
+    let samples: usize = std::env::var("SIMILAR_TASKS_SAMPLES")
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(30);

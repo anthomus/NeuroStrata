@@ -1,7 +1,7 @@
 use super::*;
 use crate::store::ladybug::StoreBusy;
 use crate::store::LadybugStore;
-use crate::traits::Embedder;
+use crate::traits::{Embedder, SearchResult};
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
@@ -254,10 +254,15 @@ struct Hooks {
     lookup_error: Option<String>,
     /// Rows merged into every page, as if the store held them.
     injected: Vec<RawDistanceCandidate>,
+    /// Run once when detection reads the embedding identity, its first
+    /// read: after the create's write, before the ancestor walk.
+    at_identity_read: Vec<Mutation>,
     after_first_page: Vec<Mutation>,
     after_fresh_read: HashMap<String, Vec<Mutation>>,
     fail_reads: HashSet<String>,
     fail_fresh: HashSet<String>,
+    /// The error every fresh read answers with, as a store would.
+    fresh_error: Option<String>,
     stall_resolved: HashSet<String>,
     stall_fresh: HashSet<String>,
     /// A qualified id answered by a bare row: (asked, physical).
@@ -521,6 +526,9 @@ impl VectorStore for HookStore {
         if fail {
             anyhow::bail!("injected fresh-read failure for {id}");
         }
+        if let Some(e) = self.hooks.lock().unwrap().fresh_error.clone() {
+            anyhow::bail!(e);
+        }
         if stall {
             tokio::time::sleep(Duration::from_secs(3)).await;
         }
@@ -594,10 +602,13 @@ impl VectorStore for HookStore {
         }
         Ok(Some(out))
     }
-    async fn embedding_identity(&self) -> Option<String> {
+    async fn embedding_identity(&self) -> anyhow::Result<Option<String>> {
+        self.busy_for("identity")?;
+        let mutations = std::mem::take(&mut self.hooks.lock().unwrap().at_identity_read);
+        self.apply(mutations).await;
         let forced = self.hooks.lock().unwrap().identity.clone();
         match forced {
-            Some(identity) => identity,
+            Some(identity) => Ok(identity),
             None => self.inner.embedding_identity().await,
         }
     }

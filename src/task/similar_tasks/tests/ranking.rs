@@ -388,7 +388,7 @@ async fn ancestor_walk_past_max_chain_fails() {
         )
         .await;
     }
-    assert_eq!(reason(&run(&store).await), TREE_UNREADABLE);
+    assert_eq!(reason(&run(&store).await), TREE_UNWALKED);
 }
 
 #[tokio::test]
@@ -675,6 +675,15 @@ async fn unsupported_store_is_named_by_the_trait_default_text() {
     let hook = HookStore::wrap(inner);
     hook.set(|h| h.lookup_error = Some("scan is not supported right now".to_string()));
     assert_eq!(reason(&run(&as_dyn(&hook)).await), LOOKUP_FAILED);
+}
+
+#[tokio::test]
+async fn store_without_the_fresh_read_is_named_unsupported() {
+    let inner = fresh().await;
+    put_near(&inner, "simns-x", 0.9).await;
+    let hook = HookStore::wrap(inner);
+    hook.set(|h| h.fresh_error = Some(TASK_LOOKUP_UNSUPPORTED.to_string()));
+    assert_eq!(reason(&run(&as_dyn(&hook)).await), LOOKUP_UNSUPPORTED);
 }
 
 #[tokio::test]

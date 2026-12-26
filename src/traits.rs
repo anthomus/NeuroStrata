@@ -842,9 +842,10 @@ pub trait VectorStore: Send + Sync + AsAny {
     }
 
     /// The embedding identity the store has recorded (`provider:model`), the
-    /// one `identity_gate` checks. `None` when nothing is recorded.
-    async fn embedding_identity(&self) -> Option<String> {
-        None
+    /// one `identity_gate` checks. `Ok(None)` when nothing is recorded; a
+    /// failed read is an error, so a busy store turn can be retried.
+    async fn embedding_identity(&self) -> Result<Option<String>> {
+        Ok(None)
     }
 
     /// Exact UTF-8 content lookup over eligible active rows, independent of

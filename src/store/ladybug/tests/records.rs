@@ -5,4 +5,5 @@ pub(in crate::store::ladybug::tests) use support::{
 
 mod legacy_rows;
 mod machine_records;
+mod point_reads;
 mod support;

@@ -563,19 +563,18 @@ impl VectorStore for LadybugStore {
         .await
     }
 
-    async fn embedding_identity(&self) -> Option<String> {
+    async fn embedding_identity(&self) -> Result<Option<String>> {
         // The persisted marker is authoritative; the store-state sidecar is
         // the only other record `identity_gate` consults.
-        let descriptor = match self.read_store_identity_marker().await {
-            Ok(Some(marker)) => Some(marker.descriptor()),
-            Ok(None) => None,
-            Err(_) => return None,
-        }
-        .or_else(|| match self.cached_store_state() {
-            CachedStoreState::Recorded(recorded) => Some(recorded.descriptor),
-            _ => None,
-        })?;
-        Some(format!("{}:{}", descriptor.provider, descriptor.model))
+        let descriptor = self
+            .read_store_identity_marker()
+            .await?
+            .map(|marker| marker.descriptor())
+            .or_else(|| match self.cached_store_state() {
+                CachedStoreState::Recorded(recorded) => Some(recorded.descriptor),
+                _ => None,
+            });
+        Ok(descriptor.map(|d| format!("{}:{}", d.provider, d.model)))
     }
 
     async fn find_active_exact_content(

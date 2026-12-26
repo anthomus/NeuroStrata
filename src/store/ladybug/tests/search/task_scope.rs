@@ -397,19 +397,19 @@ async fn trait_default_task_scope_is_unsupported() {
         .await
         .expect("domain scope defaults to an empty page");
     assert!(page.rows.is_empty() && !page.exhausted);
-    assert_eq!(store.embedding_identity().await, None);
+    assert_eq!(store.embedding_identity().await.unwrap(), None);
 }
 
 #[tokio::test]
 async fn embedding_identity_reports_the_recorded_model() {
     let store = retired_test_store().await;
-    assert_eq!(store.embedding_identity().await, None);
+    assert_eq!(store.embedding_identity().await.unwrap(), None);
     store
         .mark_builtin_embedding_identity_for_test("probe")
         .await
         .unwrap();
     assert_eq!(
-        store.embedding_identity().await.as_deref(),
+        store.embedding_identity().await.unwrap().as_deref(),
         Some(crate::traits::BUILTIN_EMBEDDING_IDENTITY)
     );
 }

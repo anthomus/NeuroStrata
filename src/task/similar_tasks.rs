@@ -1,4 +1,4 @@
-//! The open tasks that look like the same work as a task just created (sb2b).
+//! The open tasks that look like the same work as a task just created.
 //!
 //! `task_create` only warns: the new task is always created, and this module
 //! answers with the matching open tasks or a short reason it could not look.
@@ -15,8 +15,8 @@ use super::machine::Status;
 use super::typed_reads::AncestorSets;
 use super::{claim, gate};
 use crate::traits::{
-    DedupCandidateScope, MemoryPayload, RawDistanceCandidate, SearchResult, TaskCheckRead,
-    TaskCheckRequest, VectorStore, BUILTIN_EMBEDDING_IDENTITY, TASK_LOOKUP_UNSUPPORTED,
+    DedupCandidateScope, MemoryPayload, RawDistanceCandidate, TaskCheckRead, TaskCheckRequest,
+    VectorStore, BUILTIN_EMBEDDING_IDENTITY, TASK_LOOKUP_UNSUPPORTED,
 };
 
 pub(crate) const MIN_COSINE: f32 = 0.75;
@@ -38,7 +38,8 @@ const OTHER_MODEL: &str =
     "the similarity cutoff was measured only for the built-in embedding model";
 const UNCALIBRATED: &str = "the similarity cutoff is not calibrated for this embedder";
 const TIMED_OUT: &str = "the similar-task search timed out";
-const TREE_UNREADABLE: &str = "could not read the new task's parent tree";
+/// The walk failed a read or went past `MAX_PARENT_CHAIN`.
+const TREE_UNWALKED: &str = "could not walk the new task's parent tree";
 const LOOKUP_FAILED: &str = "the similar-task lookup failed";
 const LOOKUP_UNSUPPORTED: &str = "this store does not support the similar-task lookup";
 const NO_NORMS: &str = "the store did not report the stored vector lengths";
@@ -273,7 +274,19 @@ async fn search(
 ) -> Result<Found, SimilarTasks> {
     #[cfg(test)]
     let started = std::time::Instant::now();
-    let identity = store.embedding_identity().await;
+    // A failed identity read is a store error, not another model: it is
+    // retried like every other read and reported as the lookup failing.
+    let identity = retry
+        .read("reading the embedding identity", || {
+            store.embedding_identity()
+        })
+        .await
+        .map_err(|e| {
+            failed(
+                LOOKUP_FAILED,
+                &format!("reading the embedding identity: {e:#}"),
+            )
+        })?;
     #[cfg(test)]
     phase_done("identity", started);
     if identity.as_deref() != Some(BUILTIN_EMBEDDING_IDENTITY) {
@@ -290,7 +303,7 @@ async fn search(
     let ancestors =
         super::typed_reads::task_ancestors_retrying(store, namespace, new_id, Some(retry))
             .await
-            .map_err(|e| failed(TREE_UNREADABLE, &e))?;
+            .map_err(|e| failed(TREE_UNWALKED, &e))?;
     #[cfg(test)]
     phase_done("ancestors", started);
     let screen = Screen {
@@ -335,7 +348,10 @@ async fn search(
         } else {
             LOOKUP_FAILED
         };
-        return Err(failed(reason, &e));
+        return Err(failed(
+            reason,
+            nearest.lookup_error_chain.as_deref().unwrap_or(&e),
+        ));
     }
     for c in &nearest.last_page {
         let Some(norm) = c.stored_norm else {
@@ -469,13 +485,9 @@ impl Screen<'_> {
         let Some(cosine) = cosine.filter(|c| *c >= MIN_COSINE) else {
             return Verdict::Ineligible;
         };
-        let as_row = SearchResult {
-            id: id.to_string(),
-            score: cosine,
-            payload: payload.clone(),
-            evidence: None,
-        };
-        let eligible = gate::is_task(&as_row)
+        // Borrowed, not copied into a search result: the lookup screens up
+        // to 500 rows several times each, outside any blocking bound.
+        let eligible = gate::is_task_payload(payload)
             && strict_status(payload).is_some_and(|s| s != Status::Done)
             && !gate::is_retired(&payload.metadata, self.now)
             && !crate::lexical::archived_flag(&payload.metadata)
@@ -538,7 +550,7 @@ async fn read_ahead(
         })
         .await
     {
-        Err(e) => return Err(failed(ROW_UNREADABLE, &e.to_string())),
+        Err(e) => return Err(failed(ROW_UNREADABLE, &format!("{e:#}"))),
         Ok(None) => return Ok(none()),
         Ok(Some(batch)) => batch,
     };
@@ -599,7 +611,7 @@ async fn check(
         ),
     };
     match lookup {
-        Err(e) => return Err(failed(ROW_UNREADABLE, &e.to_string())),
+        Err(e) => return Err(failed(ROW_UNREADABLE, &format!("{e:#}"))),
         Ok(super::TaskLookup::Found { spelling, .. }) if spelling == id => {}
         Ok(_) => return Ok(None),
     }
@@ -617,6 +629,10 @@ async fn check(
         }
     };
     let (vector, fresh) = match fresh_read {
+        // The trait default for a store with the lookup but not this read.
+        Err(e) if e.to_string() == TASK_LOOKUP_UNSUPPORTED => {
+            return Err(failed(LOOKUP_UNSUPPORTED, &format!("{e:#}")))
+        }
         Err(e) => return Err(failed(ROW_UNREADABLE, &format!("{e:#}"))),
         Ok(None) => return Ok(None),
         Ok(Some(row)) => row,

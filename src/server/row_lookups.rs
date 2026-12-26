@@ -38,7 +38,10 @@ pub(crate) struct NearestRows {
     /// A stopping distance was set and every vector's final page was either
     /// exhausted or reached past it.
     pub proven_complete: bool,
+    /// The failed read's outermost text, which the rule/fact replies show.
     pub lookup_error: Option<String>,
+    /// The same failure with its cause chain, for logs.
+    pub lookup_error_chain: Option<String>,
     /// The id of the row `abort_on` stopped the lookup at.
     pub aborted_on: Option<String>,
 }
@@ -65,6 +68,7 @@ where
     };
     let mut candidates: Vec<crate::traits::RawDistanceCandidate> = Vec::new();
     let mut lookup_error = None;
+    let mut lookup_error_chain = None;
     let mut last_page: Vec<crate::traits::RawDistanceCandidate> = Vec::new();
     let mut proven_complete = q.stop_distance.is_some();
     let mut aborted_on = None;
@@ -111,6 +115,7 @@ where
                     page.clear();
                     proven = false;
                     lookup_error = Some(e.to_string());
+                    lookup_error_chain = Some(format!("{e:#}"));
                     break;
                 }
             }
@@ -149,6 +154,7 @@ where
         last_page,
         proven_complete,
         lookup_error,
+        lookup_error_chain,
         aborted_on,
     }
 }

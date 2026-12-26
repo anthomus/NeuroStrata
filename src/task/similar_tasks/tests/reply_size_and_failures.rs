@@ -274,7 +274,7 @@ async fn read_error_in_check_fails_not_empty() {
     hook.set(|h| h.fail_reads = HashSet::from(["simns-par0".to_string()]));
     assert_eq!(reason(&run(&store).await), PARENT_UNREADABLE, "parent read");
     hook.set(|h| h.fail_reads = HashSet::from([NEW.to_string()]));
-    assert_eq!(reason(&run(&store).await), TREE_UNREADABLE, "ancestor walk");
+    assert_eq!(reason(&run(&store).await), TREE_UNWALKED, "ancestor walk");
     hook.set(|h| {
         h.fail_reads.clear();
         h.lookup_error = Some("engine exploded".to_string());
@@ -291,8 +291,8 @@ async fn read_error_in_check_fails_not_empty() {
 }
 
 /// A store with a listed row and a staged follow-up, so every read site
-/// of the check runs: the row read, the fresh read, the parent read, the
-/// ancestor walk and the lookup page.
+/// of the check runs: the identity read, the row read, the fresh read, the
+/// parent read, the ancestor walk and the lookup page.
 async fn busy_fixture() -> Arc<HookStore> {
     let inner = fresh().await;
     put_near(&inner, "simns-x", 0.9).await;
@@ -320,10 +320,11 @@ async fn busy_fixture() -> Arc<HookStore> {
 /// the read cannot be made.
 fn busy_sites() -> Vec<(&'static str, &'static str)> {
     vec![
+        ("identity", LOOKUP_FAILED),
         ("get:simns-x", ROW_UNREADABLE),
         ("fresh:simns-x", ROW_UNREADABLE),
         ("get:simns-par0", PARENT_UNREADABLE),
-        ("get_resolved:simns-new0", TREE_UNREADABLE),
+        ("get_resolved:simns-new0", TREE_UNWALKED),
         ("lookup", LOOKUP_FAILED),
     ]
 }
