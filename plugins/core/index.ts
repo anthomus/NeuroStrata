@@ -3089,7 +3089,7 @@ export class NeuroStrataMCPClient {
   private pendingRoot: string | null = null
   /** Lifecycle reports that empty context, sent but not answered yet. */
   private reportsInFlight = 0
-  /** Daemon context epoch last seen per bounded session key.
+  /** Daemon context epoch per bounded session key (its generation counter):
    *  a clear or compaction in another process advances it, so a touch
    *  sends the stale known_epoch and the daemon re-sends what the caller
    *  may have lost (F0373). Empty after a restart: the first touch then
