@@ -41,11 +41,16 @@ const CLAUDE_CLI_HOOK_RUNNER_MJS: &str = include_str!("../../plugins/claude/cli-
 const CODEX_CLI_HOOK_RUNNER_MJS: &str = include_str!("../../plugins/codex/cli-hook.mjs");
 const GITHUB_CLI_CLI_HOOK_RUNNER_MJS: &str = include_str!("../../plugins/github-cli/cli-hook.mjs");
 
-// @neurostrata/plugin-core, bundled once so the harness adapters' relative
-// `../../core/dist/index.js` imports resolve on disk under
-// `.NeuroStrata/plugins/core/dist/index.js`.
+// @neurostrata/plugin-core, installed once under `.NeuroStrata/plugins/core/` so the
+// adapters' `../../core/dist/index.js` imports and every file it imports resolve.
 const CORE_INDEX_JS: &str = include_str!("../../plugins/core/dist/index.js");
+const CORE_SHELL_EXEMPT_JS: &str = include_str!("../../plugins/core/dist/shell_exempt.js");
 const CORE_PKG_JSON: &str = include_str!("../../plugins/core/package.json");
+const CORE_FILES: [(&str, &str); 3] = [
+    ("dist/index.js", CORE_INDEX_JS),
+    ("dist/shell_exempt.js", CORE_SHELL_EXEMPT_JS),
+    ("package.json", CORE_PKG_JSON),
+];
 
 const CLI_HOOK_RUNNER_MJS: &str = r#"#!/usr/bin/env node
 import { execFileSync } from "node:child_process";
@@ -2692,20 +2697,10 @@ pub fn auto_install_detected_plugins(
         let core_dist = core_dir.join("dist");
         match std::fs::create_dir_all(&core_dist) {
             Ok(()) => {
-                let core_index = core_dist.join("index.js");
-                let core_pkg = core_dir.join("package.json");
-                note_write(
-                    &core_index,
-                    CORE_INDEX_JS,
-                    "write core bundle",
-                    &mut warnings,
-                );
-                note_write(
-                    &core_pkg,
-                    CORE_PKG_JSON,
-                    "write core package",
-                    &mut warnings,
-                );
+                for (name, body) in CORE_FILES {
+                    let path = core_dir.join(name);
+                    note_write(&path, body, "write core bundle", &mut warnings);
+                }
             }
             Err(e) => warnings.push(format!(
                 "create core plugin dir {}: {e}",
@@ -5663,11 +5658,13 @@ mod tests {
         );
         assert_eq!(report["active_harness"], json!("opencode"));
 
-        // Core plugin-core bundle must be present so relative imports resolve.
-        assert!(tmp
-            .path()
-            .join(".NeuroStrata/plugins/core/dist/index.js")
-            .exists());
+        // The core bundle and every relative file it imports must be present.
+        let core_dist = tmp.path().join(".NeuroStrata/plugins/core/dist");
+        let body = std::fs::read_to_string(core_dist.join("index.js")).unwrap();
+        for file in body.split(['\'', '"']).filter_map(|s| s.strip_prefix("./")) {
+            let missing = file.ends_with(".js") && !core_dist.join(file).exists();
+            assert!(!missing, "core/dist/index.js imports missing ./{file}");
+        }
         assert!(tmp
             .path()
             .join(".NeuroStrata/plugins/core/package.json")
