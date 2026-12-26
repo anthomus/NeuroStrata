@@ -434,7 +434,9 @@ async fn batched_and_one_by_one_checks_answer_alike() {
     });
     type Fixture = Vec<(String, f64, Value)>;
     let row = |id: &str, c: f64, task: &Value| (id.to_string(), c, task.clone());
-    let fixtures: Vec<(&str, Fixture)> = vec![
+    // (label, rows, ids listed, (dropped, incomplete))
+    type Expect = (&'static str, Fixture, Vec<&'static str>, (usize, bool));
+    let fixtures: Vec<Expect> = vec![
         (
             "five rejected, then two",
             (0..5)
@@ -444,6 +446,8 @@ async fn batched_and_one_by_one_checks_answer_alike() {
                     row("simns-ok1", 0.84, &json!({})),
                 ])
                 .collect(),
+            vec!["simns-ok0", "simns-ok1"],
+            (0, false),
         ),
         (
             "committed follow-up between open rows",
@@ -454,6 +458,8 @@ async fn batched_and_one_by_one_checks_answer_alike() {
                 row("simns-b", 0.90, &json!({"status": "blocked"})),
                 row("simns-c", 0.89, &json!({"status": "in_progress"})),
             ],
+            vec!["simns-a", "simns-kid", "simns-b"],
+            (0, false),
         ),
         (
             "twelve rejected",
@@ -466,6 +472,8 @@ async fn batched_and_one_by_one_checks_answer_alike() {
                     )
                 })
                 .collect(),
+            vec![],
+            (0, true),
         ),
         (
             "four open",
@@ -475,9 +483,11 @@ async fn batched_and_one_by_one_checks_answer_alike() {
                 row("simns-o3", 0.88, &json!({})),
                 row("simns-o4", 0.87, &json!({})),
             ],
+            vec!["simns-o1", "simns-o2", "simns-o3"],
+            (0, false),
         ),
     ];
-    for (label, rows) in fixtures {
+    for (label, rows, listed, outcome) in fixtures {
         let store = fresh().await;
         put(
             &store,
@@ -500,12 +510,30 @@ async fn batched_and_one_by_one_checks_answer_alike() {
         for (id, c, task) in rows {
             put_with(&store, &id, c, task, json!({})).await;
         }
+        // The plain store batches its point reads; without this the
+        // comparison below could be two one-by-one runs.
+        let probe = crate::traits::TaskCheckRequest {
+            id: "simns-par0".to_string(),
+            spellings: vec!["simns-par0".to_string()],
+        };
+        assert!(
+            matches!(store.task_check_reads(NS, &[probe]).await, Ok(Some(_))),
+            "{label}: the plain store batches"
+        );
         let batched = run(&store).await;
+        assert_eq!(names(&batched), listed, "{label}: batched ids");
+        assert_eq!(dropped_and_incomplete(&batched), outcome, "{label}: batched");
         let hook = HookStore::wrap(store.clone());
         let one_by_one = run(&as_dyn(&hook)).await;
         assert!(
             hook.reads().iter().any(|(kind, _)| *kind == "fresh"),
             "{label}: the wrapper reads one by one"
+        );
+        assert_eq!(names(&one_by_one), listed, "{label}: one-by-one ids");
+        assert_eq!(
+            dropped_and_incomplete(&one_by_one),
+            outcome,
+            "{label}: one-by-one"
         );
         assert_eq!(format!("{batched:?}"), format!("{one_by_one:?}"), "{label}");
     }

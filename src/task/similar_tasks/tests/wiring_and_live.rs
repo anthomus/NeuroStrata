@@ -522,15 +522,54 @@ async fn absent_new_row_still_lists() {
 // None of the files ships with the repository.
 
 const LIVE_NS: &str = "NeuroStrata";
-const LIVE_GROUPS: [&[&str]; 7] = [
-    &["3b30", "9irx", "m7s2", "r3yl", "vkvo"],
-    &["drut", "c55i"],
-    &["qyex", "bmdc"],
-    &["y1bx", "4iwp"],
-    &["i402", "vo0e"],
-    &["kat0", "xzko", "f5vm"],
-    &["um0e", "2a4p"],
-];
+/// The groups of tasks the manifest's pairs link to each other (a pair's two
+/// short ids are in one group), so no task id is written into the code.
+fn live_groups(manifest: &Value) -> Vec<Vec<String>> {
+    let mut groups: Vec<Vec<String>> = Vec::new();
+    for pair in manifest["pairs"].as_array().expect("pairs") {
+        let short = |key: &str| {
+            pair[key]
+                .as_str()
+                .expect("pair id")
+                .split_once('-')
+                .expect("prefix")
+                .1
+                .to_string()
+        };
+        let (new, old) = (short("new"), short("old"));
+        let at = |id: &String, g: &[Vec<String>]| g.iter().position(|m| m.contains(id));
+        match (at(&new, &groups), at(&old, &groups)) {
+            (Some(a), Some(b)) if a != b => {
+                let moved = groups.remove(a.max(b));
+                groups[a.min(b)].extend(moved);
+            }
+            (Some(_), Some(_)) => {}
+            (Some(g), None) => groups[g].push(old),
+            (None, Some(g)) => groups[g].push(new),
+            (None, None) => groups.push(vec![new, old]),
+        }
+    }
+    groups
+}
+
+/// The detection switch is process-wide, so the tests that flip it run one
+/// at a time. Holding the guard keeps the lock; dropping it, also on a
+/// panic, turns detection back on.
+static DETECTION_SWITCH: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+struct DetectionSwitch(#[allow(dead_code)] tokio::sync::MutexGuard<'static, ()>);
+
+impl DetectionSwitch {
+    async fn take() -> Self {
+        Self(DETECTION_SWITCH.lock().await)
+    }
+}
+
+impl Drop for DetectionSwitch {
+    fn drop(&mut self) {
+        DETECTION_OFF.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
 
 fn live_env(name: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| panic!("set {name} to run this test"))
@@ -745,8 +784,8 @@ async fn live_recall(titles: &HashMap<String, String>, label: &str) {
         .map(|(i, (s, _, _))| (s.as_str(), i))
         .collect();
     let mut probes: HashMap<usize, Vec<usize>> = HashMap::new();
-    for g in LIVE_GROUPS {
-        let mut m: Vec<usize> = g.iter().filter_map(|s| pos.get(s).copied()).collect();
+    for g in live_groups(&manifest) {
+        let mut m: Vec<usize> = g.iter().filter_map(|s| pos.get(s.as_str()).copied()).collect();
         m.sort_unstable();
         for k in 1..m.len() {
             probes.insert(m[k], m[..k].to_vec());
@@ -768,6 +807,10 @@ async fn live_recall(titles: &HashMap<String, String>, label: &str) {
             let took = before.elapsed();
             let reply: Value =
                 serde_json::from_str(&text).unwrap_or_else(|e| panic!("not JSON: {text} -- {e}"));
+            assert!(
+                reply.get("similar_tasks_error").is_none(),
+                "probe neurostrata-{short}: {reply}"
+            );
             let target_ids: HashSet<String> = targets
                 .iter()
                 .map(|t| format!("neurostrata-{}", tasks[*t].0))
@@ -831,6 +874,10 @@ async fn live_recall(titles: &HashMap<String, String>, label: &str) {
         noise as f64 / total.max(1) as f64
     );
     assert_eq!(total, 11, "expected 11 probes");
+    // Measured 9 of 11 on 25 Dec 2026 with frozen and with current titles
+    // (builds/measure/sb2b_live_results.md); the two misses sit below the
+    // 0.75 cutoff. The floor is one below the measurement.
+    assert!(hits >= 8, "recall fell to {hits}/{total}");
 }
 
 /// Step 2: recall with the export's frozen titles.
@@ -850,7 +897,11 @@ async fn live_recall_current_titles() {
     let mut current = HashMap::new();
     let (mut present, mut changed) = (0, 0);
     for (short, _, frozen) in live_tasks(&export) {
-        if let Ok(Some((_, payload))) = store.get(LIVE_NS, &format!("neurostrata-{short}")).await {
+        if let Some((_, payload)) = store
+            .get(LIVE_NS, &format!("neurostrata-{short}"))
+            .await
+            .expect("read the exported task from the store copy")
+        {
             present += 1;
             if payload.content != frozen {
                 changed += 1;
@@ -859,6 +910,7 @@ async fn live_recall_current_titles() {
         }
     }
     println!("CURRENT titles: {present} exported tasks found in the store copy; {changed} titles differ from the export");
+    assert!(present > 0, "no exported task is in the store copy");
     drop(store);
     live_recall(&current, "current").await;
 }
@@ -910,6 +962,7 @@ fn summary(label: &str, mut v: Vec<Duration>) -> (Duration, Duration) {
 #[ignore = "needs the real model, SIMILAR_TASKS_MANIFEST and SIMILAR_TASKS_STORE (a copy of a store)"]
 async fn live_timing_on_store_copy() {
     use std::sync::atomic::{AtomicBool, AtomicU8, Ordering as O};
+    let _switch = DetectionSwitch::take().await;
     let manifest = live_json(&live_env("SIMILAR_TASKS_MANIFEST"));
     let emb = real_embedder();
     let store = open_store_copy(&emb).await;
@@ -1063,6 +1116,7 @@ async fn live_timing_on_store_copy() {
 #[ignore = "needs the real model, SIMILAR_TASKS_MANIFEST and SIMILAR_TASKS_STORE (a copy of a store)"]
 async fn live_phase_split_on_store_copy() {
     use std::sync::atomic::Ordering as O;
+    let _switch = DetectionSwitch::take().await;
     let manifest = live_json(&live_env("SIMILAR_TASKS_MANIFEST"));
     let emb = real_embedder();
     let store = open_store_copy(&emb).await;
