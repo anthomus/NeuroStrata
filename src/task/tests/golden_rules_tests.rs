@@ -1342,3 +1342,97 @@ async fn task_payload_keeps_entry_when_global_same_id_fact_is_not_golden() {
         json!(block)
     );
 }
+
+/// Stores a Golden Rule row: a pinned rule in a project, or a plain rule in
+/// `global`.
+async fn put_golden_rule(store: &Arc<dyn VectorStore>, ns: &str, id: &str, metadata: Value) {
+    let content = format!("ALWAYS: {id}");
+    let payload = MemoryPayload {
+        content: content.clone(),
+        user_id: "kenton".to_string(),
+        memory_type: "rule".to_string(),
+        agent_name: None,
+        location: String::new(),
+        location_lines: String::new(),
+        metadata,
+    };
+    let vector = StubEmbedder.embed(&content).await.unwrap();
+    store.upsert(ns, id, vector, payload).await.unwrap();
+}
+
+/// Which of the two test rules the session file's Golden Rules quote.
+fn session_rule_ids(root: &std::path::Path) -> Vec<&'static str> {
+    let rules = stored_session(root)["golden_rules"].to_string();
+    ["global-rule", "project-rule"]
+        .into_iter()
+        .filter(|id| rules.contains(&format!("ALWAYS: {id}")))
+        .collect()
+}
+
+/// A failed re-read of the Golden Rule rows never writes the session file
+/// with no rules: every hook and the OpenCode prefix read their rules from
+/// it (rule 361a8ae3). A rule whose namespace cannot be read keeps the
+/// version just collected; a rule that a read which did succeed shows
+/// restricted is still dropped.
+#[test]
+fn session_file_refresh_keeps_the_rules_when_the_rule_reread_fails() {
+    // The environment lock is held across the whole run without holding
+    // a guard across an await: the runtime runs inside the lock.
+    let _env_guard = crate::daemon::project_root_env_test_lock();
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let base = store_with_namespace("MyProj").await;
+            base.init("global").await.ok();
+            let root = git_checkout();
+            put_golden_rule(&base, "MyProj", "project-rule", json!({ "pinned": true })).await;
+            put_golden_rule(&base, "global", "global-rule", json!({})).await;
+            let golden = try_collect_golden_rules_public(&base, "MyProj")
+                .await
+                .unwrap();
+            let both = vec!["global-rule".to_string(), "project-rule".to_string()];
+            assert!(
+                both.iter().all(|id| golden.iter().any(|r| &r.id == id)),
+                "{golden:?}"
+            );
+
+            // Each refresh first empties the file's rules, so a scenario
+            // passes only if the faulty refresh itself wrote the rules.
+            let refresh_failing = |failing_namespace: Option<&str>| {
+                let mut faulty = FaultStore::new(base.clone());
+                faulty.fail_get_id = Some("project-rule".to_string());
+                faulty.fail_get_namespace = failing_namespace.map(str::to_string);
+                let faulty: Arc<dyn VectorStore> = Arc::new(faulty);
+                let (root, golden, base) = (root.path(), golden.clone(), base.clone());
+                async move {
+                    refresh_active_session_file(&base, root, "MyProj", &[], None, None).await;
+                    assert!(session_rule_ids(root).is_empty());
+                    refresh_active_session_file(&faulty, root, "MyProj", &golden, None, None).await;
+                    session_rule_ids(root)
+                }
+            };
+            // Both lookups fail, then only the project's after the global
+            // one succeeded: the collected rules are written, never none.
+            assert_eq!(refresh_failing(None).await, both);
+            assert_eq!(refresh_failing(Some("MyProj")).await, both);
+
+            // The global rule is restricted after it was collected, and the
+            // project lookup fails: the global read shows the restriction,
+            // so that rule goes while the unverifiable project rule stays.
+            put_golden_rule(
+                &base,
+                "global",
+                "global-rule",
+                json!({ "visible_to": ["alice"] }),
+            )
+            .await;
+            assert_eq!(refresh_failing(Some("MyProj")).await, ["project-rule"]);
+
+            // Deleted instead: the global read no longer returns it, and an
+            // unpinned rule can count only in `global`, which was read.
+            base.delete("global", "global-rule").await.unwrap();
+            assert_eq!(refresh_failing(Some("MyProj")).await, ["project-rule"]);
+        });
+}

@@ -20,9 +20,11 @@ mod receipt_renewal;
 pub use receipt_renewal::record_tool_receipt_renewing_in;
 pub mod resolve;
 pub mod routing;
+mod rule_reread;
 mod ruling_text;
 pub mod session_events;
 
+use rule_reread::revalidate_public_golden_rules;
 use ruling_text::ruling_nudge;
 #[cfg(test)]
 use ruling_text::{ruling_preview, RULING_ID_MAX_CHARS};
@@ -270,11 +272,10 @@ struct RulingRelated {
     meaning_rank: Option<usize>,
 }
 
-/// Whether the nudge quotes a named row whole. The nudge names only rules
-/// and facts ([`ruling_may_name`]): every rule is quoted whole, and so is a
-/// fact that counts as a Golden Rule ([`qualifies_as_golden_rule`]: a pinned
-/// fact, or in `global` a fact whose text starts with `RULE:`, `RULE (` or
-/// `Project Rule:`). Other facts keep the preview.
+/// Whether the nudge or task_setup quotes a row whole: every `rule` row,
+/// and a fact that counts as a Golden Rule ([`qualifies_as_golden_rule`]: a
+/// pinned fact, or in `global` a fact whose text starts with `RULE:`,
+/// `RULE (` or `Project Rule:`). Other rows keep the preview.
 fn ruling_quotes_whole(namespace: &str, payload: &MemoryPayload) -> bool {
     payload.memory_type == "rule" || qualifies_as_golden_rule(namespace, payload)
 }
@@ -401,18 +402,17 @@ async fn ruling_search_round(
 }
 
 /// The rows a ruling note may change: up to four times
-/// [`RULING_RELATED_LIMIT`] rows of the hybrid search on the (capped) note.
-/// F0453 contract: when hybrid search is unavailable, this falls back to a
-/// vector-only search (no hybrid/domain ranking), so related-row ordering may
-/// differ from the Ladybug hybrid path.
-/// that [`ruling_may_name`] accepts, in the search's own order, de-duplicated
-/// across widening rounds. The surplus lets the re-read backfill rows a
-/// candidate lost after the search. A row the caller may not read is dropped
-/// here, so it never uses up a surplus slot. The search widens until it holds
-/// that many, runs out of rows (a short page or no new hits), or reaches
-/// [`RULING_SEARCH_FETCH_MAX`]; a later round's hard error keeps earlier
-/// rounds' rows, and at `deadline` it likewise keeps what it found, but
-/// with nothing found at all an error or timeout is an error.
+/// [`RULING_RELATED_LIMIT`] rows of the hybrid search on the (capped) note
+/// that [`ruling_may_name`] accepts, de-duplicated across widening rounds;
+/// in each round the two closest nameable rows by meaning come first, the
+/// rest in the search's order. F0453: with no hybrid search this falls back
+/// to a vector-only search, so the order may differ. The surplus lets the
+/// re-read backfill rows a candidate lost after the search. A row the caller
+/// may not read is dropped here, so it never uses up a surplus slot. The
+/// search widens until it holds that many, runs out of rows (a round with no
+/// new hits), or reaches [`RULING_SEARCH_FETCH_MAX`]; a later round's hard
+/// error keeps earlier rounds' rows, and at `deadline` it likewise keeps what
+/// it found, but with nothing found at all an error or timeout is an error.
 async fn rules_a_ruling_may_change(
     emb: &Arc<dyn Embedder>,
     store: &Arc<dyn VectorStore>,
@@ -5486,81 +5486,6 @@ async fn revalidated_refresh_write(
         }
     }
     inactive
-}
-
-/// Re-read the Golden Rule rows just before the shared session file is
-/// saved: a rule restricted, retired or no longer qualifying since it was
-/// collected must not be written into `.NeuroStrata/active_session.json`.
-async fn revalidate_public_golden_rules(
-    store: &Arc<dyn VectorStore>,
-    namespace: &str,
-    golden_rules: &[SearchResult],
-) -> Vec<SearchResult> {
-    if golden_rules.is_empty() {
-        return Vec::new();
-    }
-    let ids: Vec<String> = golden_rules.iter().map(|r| r.id.clone()).collect();
-    let mut kept: std::collections::HashMap<String, MemoryPayload> =
-        std::collections::HashMap::new();
-    match store.get_many(&["global"], &ids).await {
-        Ok(rows) => {
-            for (id, payload) in rows {
-                let public_active = is_active_golden_payload(&payload)
-                    && !crate::rebac::is_restricted(&payload.metadata);
-                let qualifies = is_pinned_memory(&payload.metadata)
-                    || payload.memory_type == "rule"
-                    || payload.memory_type == "guard_rule"
-                    || is_rule_prefixed_content(&payload.content);
-                if public_active && qualifies {
-                    kept.insert(id, payload);
-                }
-            }
-        }
-        Err(err) => {
-            tracing::warn!(
-                namespace = %namespace,
-                error = %err,
-                "could not re-verify Golden Rules; writing the session file without them"
-            );
-            return Vec::new();
-        }
-    }
-    if namespace != "global" {
-        match store.get_many(&[namespace], &ids).await {
-            Ok(rows) => {
-                for (id, payload) in rows {
-                    let public_active = is_active_golden_payload(&payload)
-                        && !crate::rebac::is_restricted(&payload.metadata);
-                    if !kept.contains_key(&id)
-                        && public_active
-                        && is_pinned_memory(&payload.metadata)
-                    {
-                        kept.insert(id, payload);
-                    }
-                }
-            }
-            Err(err) => {
-                tracing::warn!(
-                    namespace = %namespace,
-                    error = %err,
-                    "could not re-verify Golden Rules; writing the session file without them"
-                );
-                return Vec::new();
-            }
-        }
-    }
-    golden_rules
-        .iter()
-        .filter_map(|r| {
-            let payload = kept.get(&r.id)?;
-            Some(SearchResult {
-                id: r.id.clone(),
-                score: r.score,
-                payload: payload.clone(),
-                evidence: None,
-            })
-        })
-        .collect()
 }
 
 /// Run [`persist_session_file_dropping_stale`] on the blocking pool: the
@@ -16389,10 +16314,9 @@ pub async fn handle_task_setup(
                         if !seen_similar.insert(hit.id.clone()) {
                             continue;
                         }
-                        // A Golden Rule is sent whole, never as a cut
-                        // preview (rule daae1465); other rows keep the cut.
-                        let preview: String = if qualifies_as_golden_rule(&namespace, &hit.payload)
-                        {
+                        // A rule, or a row that counts as a Golden Rule, is
+                        // sent whole (rule daae1465); other rows keep the cut.
+                        let preview: String = if ruling_quotes_whole(&namespace, &hit.payload) {
                             hit.payload.content.clone()
                         } else {
                             hit.payload.content.chars().take(160).collect()
@@ -46765,6 +46689,8 @@ mod tests {
         /// Fail the next `reconcile_contains_parents` call once, then forward.
         fail_reconcile_contains_parents_once: std::sync::atomic::AtomicBool,
         fail_get_id: Option<String>,
+        /// Limits `fail_get_id` to this namespace's lookups.
+        fail_get_namespace: Option<String>,
         fail_namespaces: bool,
         /// Clears this session's context while the namespaces are read.
         clear_on_namespaces: Option<(
@@ -46792,6 +46718,7 @@ mod tests {
                 fail_task_rows: false,
                 fail_reconcile_contains_parents_once: std::sync::atomic::AtomicBool::new(false),
                 fail_get_id: None,
+                fail_get_namespace: None,
                 fail_namespaces: false,
                 clear_on_namespaces: None,
             }
@@ -46940,7 +46867,12 @@ mod tests {
             namespace: &str,
             id: &str,
         ) -> anyhow::Result<Option<(Vec<f32>, MemoryPayload)>> {
-            if self.fail_get_id.as_deref() == Some(id) {
+            if self.fail_get_id.as_deref() == Some(id)
+                && self
+                    .fail_get_namespace
+                    .as_deref()
+                    .is_none_or(|ns| ns == namespace)
+            {
                 anyhow::bail!("injected get failure");
             }
             self.inner.get(namespace, id).await
