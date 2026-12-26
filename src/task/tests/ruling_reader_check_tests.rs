@@ -601,8 +601,8 @@ async fn task_setup_backfills_similar_and_conflicts_past_unreadable_hits() {
 }
 
 /// task_setup quotes every matching `rule` row whole, as the ruling nudge
-/// does, not only a Golden Rule: an unpinned project rule is not cut to 160
-/// characters (rule daae1465).
+/// does, and any row that counts as a Golden Rule: an unpinned project rule
+/// and a pinned fact are not cut to 160 characters (rule daae1465).
 #[test]
 fn task_setup_quotes_an_unpinned_rule_whole() {
     // The environment lock is held across the whole run without holding
@@ -625,6 +625,14 @@ fn task_setup_quotes_an_unpinned_rule_whole() {
             );
             assert!(rule.chars().count() > 160);
             let rule_id = seed_ruling_row(&store, "webproj", "rule", &rule, json!({})).await;
+            // A pinned fact counts as a Golden Rule: whole too, but it is not
+            // a rule, so `conflicts` leaves it out.
+            let fact = format!(
+                "Package notes: install from the lockfile {}end.",
+                "x".repeat(200)
+            );
+            let pinned = json!({ "pinned": true });
+            let fact_id = seed_ruling_row(&store, "webproj", "fact", &fact, pinned).await;
 
             let reply = setup_reply_for_reader(&store, &root, "kenton").await;
             std::fs::remove_dir_all(&root).ok();
@@ -639,6 +647,15 @@ fn task_setup_quotes_an_unpinned_rule_whole() {
                 .find(|h| h["id"].as_str() == Some(rule_id.as_str()))
                 .unwrap_or_else(|| panic!("the rule matched: {reply}"));
             assert_eq!(hit["content"].as_str(), Some(rule.as_str()), "{hit}");
+            let fact_hit = similar
+                .iter()
+                .find(|h| h["id"].as_str() == Some(fact_id.as_str()))
+                .unwrap_or_else(|| panic!("the pinned fact matched: {reply}"));
+            assert_eq!(
+                fact_hit["content"].as_str(),
+                Some(fact.as_str()),
+                "{fact_hit}"
+            );
             let conflicts = reply["conflicts"].as_array().expect("conflicts list");
             let overlap = conflicts
                 .iter()
@@ -648,6 +665,13 @@ fn task_setup_quotes_an_unpinned_rule_whole() {
                 overlap["existing"].as_str(),
                 Some(rule.as_str()),
                 "{overlap}"
+            );
+            let fact_id = Some(fact_id.as_str());
+            assert!(
+                !conflicts
+                    .iter()
+                    .any(|c| c["existing_id"].as_str() == fact_id),
+                "{reply}"
             );
         });
 }

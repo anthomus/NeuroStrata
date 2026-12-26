@@ -913,7 +913,7 @@ async fn _with_watch_inner(call: McpCall) -> Value {
                     },
                     {
                         "name": "neurostrata_task_setup",
-                        "description": "Existing project setup: reads the repo (git remote, languages, CI, .beads, hooks, AGENTS.md) and returns suggested rules, migration tasks, conflicts, and instructions. It creates the setup tasks it lists in tasks_created (replace a legacy pre-push hook, import .beads issues, wire the gate point) and writes nothing else -- execute the returned instructions.",
+                        "description": "Existing project setup: reads the repo (git remote, languages, CI, .beads, hooks, AGENTS.md) and returns suggested rules, migration tasks, conflicts, and instructions. It also writes the project's root marker and namespace root, installs the detected harness plugins, records the setup state on the namespace registry, and creates the setup tasks it lists in tasks_created; execute the returned instructions for the rest.",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
