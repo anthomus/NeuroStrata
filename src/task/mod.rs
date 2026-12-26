@@ -271,10 +271,9 @@ struct RulingRelated {
 }
 
 /// Whether the nudge or task_setup quotes a row whole: every `rule` row, and
-/// any row that counts as a Golden Rule ([`qualifies_as_golden_rule`]: an
-/// active pinned row, or in `global` a `guard_rule` or a row whose text
-/// starts with `RULE:`, `RULE (` or `Project Rule:`). Other rows keep the
-/// preview.
+/// any active row that counts as a Golden Rule ([`qualifies_as_golden_rule`]:
+/// pinned, or in `global` a `guard_rule` or a row whose text starts with
+/// `RULE:`, `RULE (` or `Project Rule:`). Other rows keep the preview.
 fn ruling_quotes_whole(namespace: &str, payload: &MemoryPayload) -> bool {
     payload.memory_type == "rule" || qualifies_as_golden_rule(namespace, payload)
 }
@@ -42273,8 +42272,9 @@ mod tests {
         );
         assert_eq!(parsed["suggested_rules"][0]["memory_type"], json!("rule"));
 
-        // A matching Golden Rule is quoted whole in `similar_existing` and
-        // `conflicts`; other rows keep the 160-character preview.
+        // A matching rule, or a row that counts as a Golden Rule, is quoted
+        // whole in `similar_existing` and `conflicts`; other rows keep the
+        // 160-character preview.
         let long_rule = format!(
             "Install from the lockfile {} and never skip the package scripts before pushing.",
             "and keep the scripts green ".repeat(10)
