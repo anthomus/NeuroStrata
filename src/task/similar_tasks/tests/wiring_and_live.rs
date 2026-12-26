@@ -785,7 +785,10 @@ async fn live_recall(titles: &HashMap<String, String>, label: &str) {
         .collect();
     let mut probes: HashMap<usize, Vec<usize>> = HashMap::new();
     for g in live_groups(&manifest) {
-        let mut m: Vec<usize> = g.iter().filter_map(|s| pos.get(s.as_str()).copied()).collect();
+        let mut m: Vec<usize> = g
+            .iter()
+            .filter_map(|s| pos.get(s.as_str()).copied())
+            .collect();
         m.sort_unstable();
         for k in 1..m.len() {
             probes.insert(m[k], m[..k].to_vec());
@@ -992,26 +995,29 @@ async fn live_timing_on_store_copy() {
             list_times.clone(),
             list_errors.clone(),
         );
-        tokio::spawn(async move {
-            while running.load(O::SeqCst) && std::env::var("SIMILAR_TASKS_NO_LIST").is_err() {
-                let m = usize::from(mode.load(O::SeqCst));
-                let t = std::time::Instant::now();
-                let text = live_call(
-                    &store,
-                    &emb,
-                    "neurostrata_task_list",
-                    json!({ "namespace": LIVE_NS, "status": "open" }),
-                )
-                .await;
-                let took = t.elapsed();
-                if text.starts_with("ERROR") || serde_json::from_str::<Value>(&text).is_err() {
-                    errors.fetch_add(1, O::SeqCst);
-                } else {
-                    times.lock().unwrap()[m].push(took);
+        tokio::spawn(crate::store::ladybug::in_background(
+            "similar-tasks-live-lister",
+            async move {
+                while running.load(O::SeqCst) && std::env::var("SIMILAR_TASKS_NO_LIST").is_err() {
+                    let m = usize::from(mode.load(O::SeqCst));
+                    let t = std::time::Instant::now();
+                    let text = live_call(
+                        &store,
+                        &emb,
+                        "neurostrata_task_list",
+                        json!({ "namespace": LIVE_NS, "status": "open" }),
+                    )
+                    .await;
+                    let took = t.elapsed();
+                    if text.starts_with("ERROR") || serde_json::from_str::<Value>(&text).is_err() {
+                        errors.fetch_add(1, O::SeqCst);
+                    } else {
+                        times.lock().unwrap()[m].push(took);
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
                 }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
+            },
+        ))
     };
 
     let create = |i: usize| {

@@ -1,5 +1,5 @@
 use super::*;
-use crate::task::typed_reads::task_ancestors;
+use crate::task::typed_reads::task_ancestors_retrying;
 
 // ---- Task 4 helpers: typed lookup, follow-up status, ancestors, vector ----
 
@@ -329,7 +329,9 @@ async fn task_ancestors_physical_id_behind_qualified_alias() {
         fail_get: false,
         alias: Some(("MyProj::legacy-bare".to_string(), "legacy-bare".to_string())),
     });
-    let sets = task_ancestors(&store, "MyProj", "kid").await.unwrap();
+    let sets = task_ancestors_retrying(&store, "MyProj", "kid", None)
+        .await
+        .unwrap();
     assert!(sets.spellings.contains("kid"));
     assert!(sets.spellings.contains("MyProj::legacy-bare"));
     assert!(sets.physical.contains("kid"));
@@ -348,7 +350,9 @@ async fn task_ancestors_errors_past_max_parent_chain() {
     for i in 0..(MAX_PARENT_CHAIN + 1) {
         prev = create_child(&store, &format!("chain-{i}"), &prev).await;
     }
-    let err = task_ancestors(&store, "MyProj", &prev).await.unwrap_err();
+    let err = task_ancestors_retrying(&store, "MyProj", &prev, None)
+        .await
+        .unwrap_err();
     assert!(err.contains("MAX_PARENT_CHAIN"), "{err}");
 }
 

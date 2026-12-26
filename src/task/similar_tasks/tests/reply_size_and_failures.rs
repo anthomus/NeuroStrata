@@ -522,7 +522,11 @@ async fn batched_and_one_by_one_checks_answer_alike() {
         );
         let batched = run(&store).await;
         assert_eq!(names(&batched), listed, "{label}: batched ids");
-        assert_eq!(dropped_and_incomplete(&batched), outcome, "{label}: batched");
+        assert_eq!(
+            dropped_and_incomplete(&batched),
+            outcome,
+            "{label}: batched"
+        );
         let hook = HookStore::wrap(store.clone());
         let one_by_one = run(&as_dyn(&hook)).await;
         assert!(

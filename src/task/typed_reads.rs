@@ -200,16 +200,8 @@ pub(super) async fn walk_task_tree(
     Ok((sets, false))
 }
 
-/// The ids and physical rows of `start` and everything above it.
-pub(super) async fn task_ancestors(
-    store: &Arc<dyn VectorStore>,
-    namespace: &str,
-    start: &str,
-) -> Result<AncestorSets, String> {
-    task_ancestors_retrying(store, namespace, start, None).await
-}
-
-/// [`task_ancestors`] that retries busy reads inside the caller's window.
+/// The ids and physical rows of `start` and everything above it, retrying
+/// busy reads inside the caller's window when one is given.
 pub(super) async fn task_ancestors_retrying(
     store: &Arc<dyn VectorStore>,
     namespace: &str,

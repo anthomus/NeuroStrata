@@ -75,7 +75,7 @@ where
     'vectors: for vector in vectors {
         let mut limit = NEAREST_CLAIMS_POOL;
         let mut page: Vec<crate::traits::RawDistanceCandidate> = Vec::new();
-        let mut proven = false;
+        let mut proven;
         loop {
             let read_page = || {
                 store.nearest_page_by_raw_distance(
