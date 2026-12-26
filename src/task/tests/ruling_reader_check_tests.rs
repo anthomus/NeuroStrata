@@ -219,3 +219,49 @@ async fn ruling_nudge_drops_a_row_restricted_between_the_search_and_the_reread()
         "the listed reader keeps the row: {kept:?}"
     );
 }
+
+/// Rows the caller may not read take none of task_setup's three places, so
+/// a readable rule further down still reaches the caller; and every rule is
+/// quoted whole, pinned or not.
+#[tokio::test]
+// The process-global test lock must stay held across the whole async test;
+// dropping it at an await would let parallel tests race the environment.
+#[allow(clippy::await_holding_lock)]
+async fn task_setup_fills_its_places_with_readable_rows_and_quotes_rules_whole() {
+    let _env_guard = crate::daemon::project_root_env_test_lock();
+    let root = std::env::temp_dir().join(format!("ns-setup-places-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(root.join(".git/hooks")).unwrap();
+    std::fs::write(root.join("package.json"), "{}").unwrap();
+
+    let store = store_with_namespace("webproj").await;
+    // The suggestion's own text: these rows are the closest there can be.
+    let suggestion = "JavaScript/TypeScript project: install from the lockfile and keep the package scripts (test, lint) green before pushing.";
+    let mut hidden = Vec::new();
+    for _ in 0..3 {
+        let meta = json!({ "visible_to": ["alice"] });
+        hidden.push(seed_ruling_row(&store, "webproj", "rule", suggestion, meta).await);
+    }
+    let rule = format!(
+        "Install from the lockfile {} and never skip the package scripts before pushing.",
+        "and keep the scripts green ".repeat(10)
+    );
+    assert!(rule.chars().count() > 160);
+    let rule_id = seed_ruling_row(&store, "webproj", "rule", &rule, json!({})).await;
+
+    let bob = setup_reply_for_reader(&store, &root, "bob").await;
+    std::fs::remove_dir_all(&root).ok();
+    let similar: Vec<&Value> = bob["suggested_rules"]
+        .as_array()
+        .expect("suggested rules")
+        .iter()
+        .flat_map(|r| r["similar_existing"].as_array().into_iter().flatten())
+        .collect();
+    let hit = similar
+        .iter()
+        .find(|h| h["id"].as_str() == Some(rule_id.as_str()))
+        .unwrap_or_else(|| panic!("the readable rule keeps a place: {bob}"));
+    assert_eq!(hit["content"].as_str(), Some(rule.as_str()), "{hit}");
+    for id in &hidden {
+        assert!(!bob.to_string().contains(id.as_str()), "{bob}");
+    }
+}

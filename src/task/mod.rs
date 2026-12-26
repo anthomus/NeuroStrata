@@ -262,7 +262,7 @@ struct RulingRelated {
     id_only: bool,
 }
 
-/// Whether the nudge quotes a named row whole. The nudge names only rules
+/// Whether the nudge or task_setup quotes a row whole. The nudge names only rules
 /// and facts ([`ruling_may_name`]): every rule is quoted whole, and so is a
 /// fact that counts as a Golden Rule ([`qualifies_as_golden_rule`]: a pinned
 /// fact, or in `global` a fact whose text starts with `RULE:`, `RULE (` or
@@ -16382,18 +16382,17 @@ pub async fn handle_task_setup(
             .to_string();
         let mut similar: Vec<Value> = Vec::new();
         match emb.embed(&content).await {
-            Ok(vec) => match store.search(&namespace, vec, 3, false, false).await {
+            Ok(vec) => match store.search(&namespace, vec, 20, false, false).await {
                 Ok(hits) => {
-                    for hit in hits {
-                        // A row this caller may not read is not quoted at all:
-                        // no id, no preview, no text.
-                        if !reader_may_see(reply_principal, &hit.payload) {
-                            continue;
-                        }
-                        // A Golden Rule is sent whole, never as a cut
-                        // preview (rule daae1465); other rows keep the cut.
-                        let preview: String = if qualifies_as_golden_rule(&namespace, &hit.payload)
-                        {
+                    // A row this caller may not read is not quoted at all (no
+                    // id, no preview, no text) and takes none of the 3 places.
+                    let readable = hits
+                        .into_iter()
+                        .filter(|h| reader_may_see(reply_principal, &h.payload));
+                    for hit in readable.take(3) {
+                        // A rule, or a row that counts as a Golden Rule, is
+                        // sent whole (rule daae1465); other rows keep the cut.
+                        let preview: String = if ruling_quotes_whole(&namespace, &hit.payload) {
                             hit.payload.content.clone()
                         } else {
                             hit.payload.content.chars().take(160).collect()
