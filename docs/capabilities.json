@@ -296,7 +296,7 @@
       "witness": {
         "runner": "rust-bin",
         "target": "neurostrata-mcp",
-        "test": "task::similar_tasks::tests::create_reply_names_similar_open_task"
+        "test": "task::similar_tasks::tests::wiring_and_live::create_reply_names_similar_open_task"
       },
       "persistence": null,
       "mutation": {
