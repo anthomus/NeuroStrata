@@ -249,7 +249,6 @@ function createMockDaemonServer(port = 0, { taskListMode = 'error' } = {}) {
                           tasks: [
                             {
                               id: 'task-h1',
-                              session_id: 'ses-h1',
                               status: 'in_progress',
                               subagent_prompt_injection:
                                 '### Hermes daemon injection'
@@ -1267,7 +1266,7 @@ test('a with-session file touch is still sent stateless', async () => {
     })
     assert.equal(counters.memoriesForFile, 1)
     // Hermes reports no compaction, so the touch stays stateless even though
-    // the host session is named and credited.
+    // the host session is named on its ledger row and receipt.
     assert.equal(counters.fileTouchArgs.stateless, true)
     assert.equal(counters.fileTouchArgs.session_id, 'ses-hermes-gc')
     mod.resetState()

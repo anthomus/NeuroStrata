@@ -469,7 +469,8 @@ function createOpenClawShim() {
       const injection = await guardSubagentPromptInjection(
         targets,
         config.namespace,
-        activeTaskId
+        activeTaskId,
+        hostSession ?? activeSessionId
       )
       if (!injection.ok) {
         return {
@@ -579,7 +580,7 @@ function createOpenClawShim() {
           {
             projectRoot: sessionProjectDir,
             stateless: true,
-            // Credits the host session's claimed task.
+            // Names the host session on the ledger row and receipt; the receipt can renew its claim.
             sessionId: activeSessionId
           }
         )

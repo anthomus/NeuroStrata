@@ -22,7 +22,8 @@ const NO_DECISION_EVENTS = {
   sessionstart: 'SessionStart',
   sessionend: 'SessionEnd',
   precompact: 'PreCompact',
-  posttooluse: 'PostToolUse'
+  posttooluse: 'PostToolUse',
+  subagentstart: 'SubagentStart'
 }
 // The working-set bundle marks itself with this constant; a stand-in bundle
 // without it still gets the #425 route through the plugin's own handlers.
@@ -31,9 +32,11 @@ const hasWorkingSet = typeof mod.WORKING_SET_FRAME_OPEN === 'string'
 let failedEventName
 let currentEvent = null
 
+// Rejects when the write fails, so a reply that was not written is never
+// confirmed (hookReplyWritten runs only after a successful write).
 const writeStdout = (text) =>
-  new Promise((resolve) => {
-    process.stdout.write(text, () => resolve())
+  new Promise((resolve, reject) => {
+    process.stdout.write(text, (err) => (err ? reject(err) : resolve()))
   })
 
 function asString(value) {
@@ -360,7 +363,10 @@ async function main() {
     SessionEnd: typeof mod.writeSessionHandoff === 'function' || hasWorkingSet,
     PreCompact: typeof mod.writeSessionHandoff === 'function' || hasWorkingSet,
     PostToolUse:
-      typeof mod.handlePostToolUseEvent === 'function' || hasWorkingSet
+      typeof mod.handlePostToolUseEvent === 'function' || hasWorkingSet,
+    SubagentStart:
+      typeof plugin?.handleHookEvent === 'function' ||
+      typeof plugin?.handleClaudeHookEvent === 'function'
   }[noDecisionEvent]
   if (noDecisionEvent && !handled) {
     await writeStdout('{}')
@@ -375,8 +381,12 @@ async function main() {
       ...envConfig,
       ...readHarnessConfig(HARNESS, projectDir, RUNNER_DIR)
     },
+    // One process per event: skip the capability probe (see initialize).
+    perEventProcess: true,
     projectDir
   })
+  // One event per process: confirm file memory only once the reply is out.
+  mod.deferHookReplyConfirmation?.()
   const handler =
     plugin.handleHookEvent ?? plugin.handleClaudeHookEvent ?? plugin
   // A bundle without working-set helpers keeps the plugin's own handling of
@@ -384,6 +394,7 @@ async function main() {
   if (!hasWorkingSet && typeof handler === 'function') {
     const out = await handler(event)
     await writeStdout(JSON.stringify(out))
+    await mod.hookReplyWritten?.()
     return
   }
   const name = eventName(event)
@@ -414,6 +425,18 @@ async function main() {
     out = {}
   } else if (name === 'Stop') {
     out = stopReply(await handler(event))
+  } else if (name === 'subagentStart' || name === 'SubagentStart') {
+    // The launch's Golden Rules, in Copilot's shape: a top-level
+    // additionalContext. The event has no agent id, and the general-purpose
+    // agent may not fire it.
+    const reply = await handler({
+      ...event,
+      hook_event_name: 'SubagentStart',
+      session_id: event.sessionId ?? event.session_id
+    })
+    const context =
+      reply?.hookSpecificOutput?.additionalContext ?? reply?.additionalContext
+    out = context ? { additionalContext: context } : {}
   } else {
     out = noOpReply(name)
   }
@@ -425,6 +448,7 @@ ${lifecycleText}`
       : lifecycleText
   }
   await writeStdout(JSON.stringify(out))
+  await mod.hookReplyWritten?.()
 }
 main().catch(async (err) => {
   const reason = String(err)

@@ -9,6 +9,10 @@ import {
   canonicalTempDir,
   writeMarker
 } from '../../tests/fixtures/root-marker-layout.mjs'
+import {
+  assertLeanPreToolUse,
+  runHookAgainstRecordingDaemon
+} from '../../tests/fixtures/hook-runner-daemon.mjs'
 import plugin, {
   detectTaskIntentsLocal,
   parseGuardValidate,
@@ -977,6 +981,7 @@ test('hook runner replies in the shape of the failing event (#400)', async () =>
     for (const name of [
       'sessionStart',
       'postToolUse',
+      'subagentStart',
       'sessionEnd',
       'preCompact'
     ]) {
@@ -989,6 +994,26 @@ test('hook runner replies in the shape of the failing event (#400)', async () =>
     assert.equal(copilotPre.hookSpecificOutput, undefined)
   } finally {
     rmSync(base, { recursive: true, force: true })
+  }
+})
+
+test('subagentStart reaches the launch context instead of a no-op', () => {
+  const root = canonicalTempDir('ns-github-subagent-start-')
+  try {
+    writeGithubWorkingSetParent(root)
+    const { reply } = runGithubReply(
+      { cwd: root, sessionId: 'ses-github-gc' },
+      'subagentStart',
+      root
+    )
+    // The daemon is unreachable: the fail-closed advisory still proves the
+    // event reached the plugin handler rather than the no-op reply.
+    assert.match(
+      reply.additionalContext ?? '',
+      /task context unavailable for subagent/
+    )
+  } finally {
+    rmSync(root, { recursive: true, force: true })
   }
 })
 
@@ -1023,4 +1048,40 @@ test('cli-hook truncation cuts on grapheme clusters (F0229)', () => {
   const keptMarks = marked.slice(0, -marker.length)
   assert.equal(keptMarks, base)
   assert.ok(!/[\u0300-\u036f]/.test(keptMarks), 'lone combining mark kept')
+})
+
+test('a PreToolUse through the runner, in the Copilot CLI spelling, skips the task listing and the capability probe', async () => {
+  // One process per event: the guard resolves the session's task itself.
+  const run = await runHookAgainstRecordingDaemon({
+    runner: GITHUB_RUNNER,
+    event: (root) => ({
+      sessionId: 'ses-github-lean',
+      cwd: root,
+      toolName: 'bash',
+      toolArgs: JSON.stringify({ command: 'cargo build' })
+    }),
+    env: { NEUROSTRATA_HOOK_EVENT: 'preToolUse' }
+  })
+  assertLeanPreToolUse(assert, run, 'ses-github-lean')
+})
+
+test('session start, compact and end through the runner each post one neurostrata_session_report', async () => {
+  for (const [hook, kind] of [
+    ['sessionStart', 'start'],
+    ['preCompact', 'compact'],
+    ['sessionEnd', 'end']
+  ]) {
+    const run = await runHookAgainstRecordingDaemon({
+      runner: GITHUB_RUNNER,
+      event: (root) => ({ sessionId: 'ses-lc', cwd: root }),
+      env: { NEUROSTRATA_HOOK_EVENT: hook }
+    })
+    assert.equal(run.status, 0, run.stderr)
+    const reports = run.calls.filter(
+      (c) =>
+        c.method === 'tools/call' && c.name === 'neurostrata_session_report'
+    )
+    assert.equal(reports.length, 1, `${hook}: ${JSON.stringify(run.calls)}`)
+    assert.equal(reports[0].args.kind, kind, hook)
+  }
 })

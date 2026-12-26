@@ -127,6 +127,10 @@ impl JsonRpcResponse<Value> {
     }
 }
 
+/// The plugin-only MCP call that carries a session lifecycle report. Served by
+/// `tools/call` but absent from `tools/list`.
+pub(crate) const SESSION_REPORT_TOOL: &str = "neurostrata_session_report";
+
 tokio::task_local! {
     static REQUEST_AUTHENTICATED_PRINCIPAL: String;
 }
@@ -620,6 +624,7 @@ async fn _with_watch_inner(call: McpCall) -> Value {
                                 "namespace": { "type": "string", "description": "The exact project name (e.g., 'NeuroStrata')." },
                                 "path": { "type": "string", "description": "The file path (e.g. src/lib.rs), normalized the same way ingestion normalizes it." },
                                 "project_root": { "type": "string", "description": "Optional absolute path to the project root." },
+                                "session_id": { "type": "string", "description": "The caller's session id. The call's receipt uses it to renew that session's claim; the lookup itself never changes the task." },
                                 "symbol": { "type": "string", "description": "Optional code symbol (e.g. startSync()) to look up governance for." },
                                 "include_ancestors": { "type": "boolean", "description": "Include memories governing ancestor directories. Default true." },
                                 "memory_types": { "type": "array", "items": { "type": "string" }, "description": "Memory types to return. Default [\"rule\",\"fact\",\"procedure\"]." },
@@ -712,7 +717,7 @@ async fn _with_watch_inner(call: McpCall) -> Value {
                     },
                     {
                         "name": "neurostrata_task_create",
-                        "description": "Create a tracked unit of work. Zero-Action Start: no file edits before a task exists and is claimed by this session. Task recognition: a statement of future/deferred work (TODO:, FIXME:, 'we should also', 'later we need to', 'remaining work:', 'defer'/'deferred') is a task, not a note — capture it here instead of letting it evaporate. With session_id, auto_retrieved_context leaves out the memories this session's context already holds and names them in already_delivered; neurostrata_get_memory returns one whole. This needs a client that reports session starts and compactions; others, and a subagent (agent_id), get everything. Nothing is left out of subagent_prompt_injection as already delivered. Lost-reply give-back uses the same request_id/pending/settled/forget_request semantics as neurostrata_context_plan file-touch; omitting them preserves existing once-per-context behavior. Golden Rules are delivered whole in rank order up to a 6,500-byte rendered-text budget per reply; rules that do not fit are omitted and may appear on a later call (a single oversized first rule is shown whole).",
+                        "description": "Create a tracked unit of work. Zero-Action Start: no file edits before a task exists and is claimed by this session. Task recognition: a statement of future/deferred work (TODO:, FIXME:, 'we should also', 'later we need to', 'remaining work:', 'defer'/'deferred') is a task, not a note — capture it here instead of letting it evaporate. With session_id, auto_retrieved_context leaves out the memories this session's context already holds and names them in already_delivered; neurostrata_get_memory returns one whole. This needs a client that reports session starts and compactions; others, and a subagent (agent_id), get everything. Nothing is left out of subagent_prompt_injection as already delivered. Lost-reply give-back uses the same request_id/pending/settled/forget_request semantics as neurostrata_context_plan file-touch; omitting them preserves existing once-per-context behavior. Golden Rules are delivered whole in rank order up to a 6,500-byte rendered-text budget per reply; rules that do not fit are omitted and may appear on a later call (a single oversized first rule is shown whole). Set include_context:false to file a task for later without auto-retrieved memory context (saves tokens); default true preserves existing behavior.",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
@@ -734,6 +739,7 @@ async fn _with_watch_inner(call: McpCall) -> Value {
                                 "settled": { "type": "array", "items": { "type": "string" }, "description": "Request ids whose pending delivery keys are now confirmed delivered; applied before planning." },
                                 "forget_request": { "description": "Request id(s) whose recorded delivery keys should be given back before planning (e.g. after a lost MCP response).", "oneOf": [ { "type": "string" }, { "type": "array", "items": { "type": "string" } } ] },
                                 "include_metadata": { "type": "boolean", "description": "Defaults to false: each memory in auto_retrieved_context is one short row (id, memory_type, location, snippet, banners, a code row's symbol string, and a rule or fact's refs entries that name a symbol, as {file, symbol} objects as in the memory's metadata). Pass true to get every memory's full row with its metadata. subagent_prompt_injection is the same either way." },
+                                "include_context": { "type": "boolean", "description": "Defaults to true. Set false to omit auto_retrieved_context and subagent_prompt_injection when filing a task for later (saves tokens). Existing callers omit this and get full context." },
                             },
                             "required": ["namespace", "title"]
                         }
@@ -1397,7 +1403,7 @@ async fn _with_watch_inner(call: McpCall) -> Value {
                                 "query": { "type": "string", "description": "GraphQL query document." },
                                 "variables": { "type": "object", "description": "Optional GraphQL variables object." },
                                 "principal": { "type": "string", "description": "Optional ReBAC principal (defaults to 'admin')." },
-                                "namespace": { "type": "string", "description": "The project namespace to query against." }
+                                "namespace": { "type": "string", "description": "The project namespace to query against. Only a call that names it is recorded in the session ledger and counted on a task." }
                             },
                             "required": ["query"]
                         }
@@ -1501,9 +1507,9 @@ async fn _with_watch_inner(call: McpCall) -> Value {
                                 "session_id": { "type": "string", "description": "file_touch only: the caller's session. The daemon leaves out what it sent the session whole this epoch, naming the ids in already_delivered, and remembers what it sends whole now. The reply names the epoch in context_epoch. Without it the call is stateless." },
                                 "agent_id": { "type": "string", "description": "file_touch only: a subagent's id; a subagent has its own context, so its own delivered set." },
                                 "known_epoch": { "type": "integer", "description": "file_touch only: the context_epoch the caller last saw for this session. When it differs from the daemon's current epoch (a clear or compaction from another process), nothing is suppressed for this reply so a stale view cannot hide memories; the reply's context_epoch re-derives the caller's value." },
-                                "pending": { "type": "boolean", "description": "file_touch only: the guard may still deny this call (a mutating tool). What it sends keeps no other call from sending the same memories until it is settled, or for 60 seconds. Requires request_id; inert with stateless." },
-                                "stateless": { "type": "boolean", "description": "file_touch only: session_id only credits the lookup; nothing is left out or recorded as delivered." },
-                                "settled": { "type": "array", "items": { "type": "string" }, "description": "file_touch only: request_id values of pending calls the guard allowed; what they sent now counts as delivered." },
+                                "pending": { "type": "boolean", "description": "file_touch only: what this call sends counts as delivered only once it is settled (the guard may still deny the call, or the reply may not reach the agent). Until then it holds nothing back: another call still gets the same memories. An unsettled call is dropped after 60 seconds. Requires request_id; inert with stateless." },
+                                "stateless": { "type": "boolean", "description": "file_touch only: nothing is left out or recorded as delivered. session_id still names the session on the lookup's session_queries.json row, and the call's receipt still renews that session's claim when it holds one in the call's project_root (or either names no folder) and at least one file was looked up." },
+                                "settled": { "type": "array", "items": { "type": "string" }, "description": "file_touch only: request_id values of pending calls whose reply reached the agent; what they sent now counts as delivered." },
                                 "request_id": { "type": "string", "description": "file_touch only: names this request, so a caller that gives up waiting can send forget_request with it, or settle it; required when pending is true unless the call is stateless or is a control-only give-back (settled/forget_request and no files to look up), which the handler enforces because JSON Schema cannot express those exceptions against the other arguments." },
                                 "forget_request": { "type": ["string", "array"], "items": { "type": "string" }, "description": "file_touch only: a request_id (or several) whose reply never reached the agent: what it recorded is forgotten, and if it has not finished it records nothing. The value \"*\" forgets everything recorded for the session, a recovery path when a caller lost a request_id." }
                             },
@@ -1886,8 +1892,13 @@ async fn _with_watch_inner(call: McpCall) -> Value {
                     let is_file_touch = name == "neurostrata_context_plan"
                         && arguments.get("trigger").and_then(Value::as_str) == Some("file_touch");
 
-                    crate::synaptic_mesh::attention::global_attention_filter()
-                        .record_mcp_tool_call(name, &arguments);
+                    // A session report is a plugin's lifecycle call, not agent
+                    // work: its top-level arguments never touch the working
+                    // set (the nested report names the session).
+                    if name != SESSION_REPORT_TOOL {
+                        crate::synaptic_mesh::attention::global_attention_filter()
+                            .record_mcp_tool_call(name, &arguments);
+                    }
 
                     // Logs the call if it left the daemon markedly larger
                     // (see procmem). Held until the handler below returns.
@@ -2426,6 +2437,20 @@ async fn _with_watch_inner(call: McpCall) -> Value {
                                 );
                             }
                         }
+                        // Plugin-only: dispatched here but never listed in
+                        // tools/list, so agents do not see it. The literal (equal to
+                        // SESSION_REPORT_TOOL) lets the release-reference and
+                        // capability checks find the tool from its arm.
+                        "neurostrata_session_report" => {
+                            let reply = crate::task::session_events::handle_report(
+                                arguments.get("report").unwrap_or(&Value::Null),
+                                store.clone(),
+                                &delivered,
+                                &current_authenticated_principal(),
+                            )
+                            .await;
+                            result_text = reply.to_string();
+                        }
                         _ => {
                             result_text = format!("Unknown tool: {}", name);
                         }
@@ -2545,7 +2570,25 @@ async fn _with_watch_inner(call: McpCall) -> Value {
                                         fields.trigger_id = followed_trigger;
                                     }
                                 }
-                                crate::task::record_tool_receipt(&store, fields, caller_root).await;
+                                // A file lookup picks and renews its claim by
+                                // the folder it names; naming none, it renews
+                                // the session's folderless pick and its claim
+                                // in the proxy's `cwd`. Other tools use the
+                                // caller root.
+                                let renewal_folder = if name == "neurostrata_memories_for_file" {
+                                    args_ref
+                                        .and_then(|a| a.get("project_root"))
+                                        .and_then(Value::as_str)
+                                } else {
+                                    caller_root
+                                };
+                                crate::task::record_tool_receipt_renewing_in(
+                                    &store,
+                                    fields,
+                                    caller_root,
+                                    renewal_folder,
+                                )
+                                .await;
                             }
                         }
                     } else if matches!(
@@ -2605,10 +2648,20 @@ async fn _with_watch_inner(call: McpCall) -> Value {
             if let Some(err) = error_response {
                 return err;
             }
+            // A session report takes no mesh notice: its reply must stay
+            // plain JSON for the plugin, and the notice stays for the next
+            // ordinary call.
+            let is_session_report = request
+                .params
+                .as_ref()
+                .and_then(|p| p.get("name"))
+                .and_then(Value::as_str)
+                == Some(SESSION_REPORT_TOOL);
             let drained_notices = request
                 .params
                 .as_ref()
                 .and_then(|p| p.get("arguments"))
+                .filter(|_| !is_session_report)
                 .map(|args| {
                     crate::synaptic_mesh::attention::global_attention_filter()
                         .drain_notices_for_mcp_call(args)
@@ -3471,8 +3524,8 @@ async fn file_touch_plan(
             }
         },
     };
-    // A stateless call names its session only to credit the lookup: the
-    // ledger is neither read nor written.
+    // A stateless call names its session only on the lookup's session-ledger
+    // row: the delivered ledger is neither read nor written.
     let stateless = arguments.get("stateless").and_then(Value::as_bool) == Some(true);
     // The ledger scope binds the request principal inside SessionScope::new
     // (#794), so a caller-supplied session/agent id can only reach scopes
@@ -3528,7 +3581,7 @@ async fn file_touch_plan(
             _ => {}
         }
         // A new epoch begins with the session's lifecycle report
-        // (POST /session/event); here the epoch is kept, or a session's
+        // (`neurostrata_session_report`); here the epoch is kept, or a session's
         // first one opened. A call with nothing to look up and nothing to
         // give back records nothing, so it must not open (and LRU-evict)
         // a scope either (F0386).
@@ -3582,7 +3635,7 @@ async fn file_touch_plan(
     };
     let memory_types: Vec<String> = DEFAULT_MEMORY_TYPES.iter().map(|s| s.to_string()).collect();
     // As in `neurostrata_memories_for_file`: the caller's worktree pins the
-    // generation read and the task credited.
+    // generation read and the session ledger the lookup is recorded in.
     let project_root = text_arg("project_root");
     let source =
         project_root.map(|root| crate::parser::ingest::source_key_for(std::path::Path::new(root)));
@@ -4054,6 +4107,9 @@ async fn forward_mcp_request(
 }
 
 pub async fn start_mcp_proxy(origin: DaemonOrigin) -> io::Result<()> {
+    let addr = crate::daemon_addr::current_result()
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+    let mcp_url = addr.url("/mcp");
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut reader = BufReader::new(stdin).lines();
@@ -4098,8 +4154,7 @@ pub async fn start_mcp_proxy(origin: DaemonOrigin) -> io::Result<()> {
         // reports every tool as broken.
         let waiting_since = std::time::Instant::now();
         let response = loop {
-            let attempt =
-                forward_mcp_request(&client, "http://127.0.0.1:34343/mcp", &request).await;
+            let attempt = forward_mcp_request(&client, &mcp_url, &request).await;
 
             let still_starting = should_wait_for_startup(
                 daemon_has_answered,
@@ -4158,13 +4213,16 @@ pub async fn start_mcp_proxy(origin: DaemonOrigin) -> io::Result<()> {
             }
             Err(e) => {
                 let cause = if e.is_connect() && !daemon_has_answered {
-                    "this process started one, but it has not begun listening on                      127.0.0.1:34343 within the startup budget -- a first run                      downloads the embedding model, which can take several                      minutes; raise NEUROSTRATA_DAEMON_STARTUP_SECS, or run                      `neurostrata-mcp daemon` in a terminal to watch it start"
+                    format!(
+                        "this process started one, but it has not begun listening on {} within the startup budget -- a first run downloads the embedding model, which can take several minutes; raise NEUROSTRATA_DAEMON_STARTUP_SECS, or run `neurostrata-mcp daemon` in a terminal to watch it start",
+                        addr.addr()
+                    )
                 } else if e.is_connect() {
-                    "it is not running or is not listening on 127.0.0.1:34343"
+                    format!("it is not running or is not listening on {}", addr.addr())
                 } else if e.is_timeout() {
-                    "it did not answer in time; the work may still be running"
+                    "it did not answer in time; the work may still be running".to_string()
                 } else {
-                    "the request to it failed"
+                    "the request to it failed".to_string()
                 };
                 answer_with_error(
                     &mut writer,
@@ -4869,13 +4927,12 @@ fn receipt_session(args: Option<&Value>) -> String {
     .unwrap_or_else(crate::task::current_session_id)
 }
 
-/// Stamp one graph-first lookup on the caller's own in-progress task.
-///
-/// The shared recorder attributes a lookup to the lowest-id in-progress row in
-/// the namespace. With two worktrees active that credits the wrong task, so
-/// resolve the row pinned to `caller_root` (and the caller's session) first and
-/// update only that row. The `queries[]` ledger row still goes through the
-/// shared recorder, which preserves #383's pre-commit ledger contract.
+/// Record one file lookup in its session ledger (`queries[]`, which
+/// the pre-commit check reads; #383). A file lookup writes no task row: it
+/// neither counts on a task nor renews a claim here. The dispatch receipt
+/// renews the named session's claim in the call's `project_root`, else its
+/// folderless pick and its claim in the caller's folder
+/// (`record_tool_receipt_renewing_in`).
 async fn record_graph_query_for_caller_root(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
@@ -4884,15 +4941,9 @@ async fn record_graph_query_for_caller_root(
     caller_root: Option<&str>,
     caller_session: Option<&str>,
 ) {
-    // A search hint is free text: redact it before it is stamped into the
-    // task's recent_queries or the session ledger, so a pasted credential
-    // cannot survive either write. The redacted form is what gets recorded,
-    // mirroring the task-side recorder.
-    let hint = crate::secrets::redact(query_hint).0;
     if check_namespace_arg(namespace).is_err() {
         return;
     }
-    // Legacy queries[] row (+ test ledger entry) without a counter bump.
     crate::task::record_session_query_path(
         store,
         namespace,
@@ -4902,120 +4953,6 @@ async fn record_graph_query_for_caller_root(
         caller_session,
     )
     .await;
-
-    let ns = resolve_namespace(store, namespace).await;
-    let Ok(rows) = store.list(&ns, None, Some("task")).await else {
-        return;
-    };
-    let now = chrono::Utc::now().timestamp();
-    let is_active = |r: &SearchResult| {
-        crate::task::gate::is_task(r)
-            && !crate::task::gate::is_retired(&r.payload.metadata, now)
-            && crate::task::gate::task_status(r) == crate::task::machine::Status::InProgress
-    };
-    let root = caller_root.map(str::trim).filter(|s| !s.is_empty());
-    // A lookup that names its session is credited to that session's own task
-    // (the one resolver), or to none; without a session: root > lowest id.
-    // The last tier keeps the one-task (no worktree stamped) case working.
-    let session = crate::task::caller_session_id(caller_session);
-    let chosen = match session.as_deref() {
-        Some(session_id) => {
-            let caller = crate::task::resolve::Caller {
-                session_id,
-                folder: root,
-                agent_id: None,
-            };
-            let own = crate::task::resolve::active_task_for(&rows, &caller, &is_active);
-            // A lookup credited to the holder's task is working on it, so it
-            // may revive (P2-6); the folder binds the renewal (P2-9).
-            if let Some(row) = own.filter(|r| {
-                crate::task::resolve::renewal_due(
-                    r,
-                    &caller,
-                    now,
-                    crate::task::claim::ReviveCall::Write,
-                )
-            }) {
-                crate::task::resolve::renew_seen_at(
-                    store,
-                    &ns,
-                    &row.id,
-                    session_id,
-                    now,
-                    root,
-                    crate::task::claim::ReviveCall::Write,
-                )
-                .await;
-            }
-            own
-        }
-        None => root
-            .and_then(|w| {
-                rows.iter()
-                    .find(|r| is_active(r) && crate::task::gate::task_in_worktree(r, w))
-            })
-            .or_else(|| {
-                rows.iter()
-                    .filter(|r| is_active(r))
-                    .min_by(|a, b| a.id.cmp(&b.id))
-            }),
-    };
-    let Some(chosen) = chosen else {
-        return;
-    };
-    let task_id = chosen.id.clone();
-
-    static STAMP_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
-    let _guard = STAMP_LOCK
-        .get_or_init(|| tokio::sync::Mutex::new(()))
-        .lock()
-        .await;
-
-    // Re-read under the lock and re-check the state; the task may have left
-    // in_progress while the lookup ran.
-    if let Ok(Some((vec, mut payload))) = store.get(&ns, &task_id).await {
-        {
-            let Some(task_obj) = payload
-                .metadata
-                .get_mut("task")
-                .and_then(|v| v.as_object_mut())
-            else {
-                return;
-            };
-            if task_obj.get("status").and_then(|v| v.as_str())
-                != Some(crate::task::machine::Status::InProgress.as_str())
-            {
-                return;
-            }
-            let count = task_obj
-                .get("graph_queries_count")
-                .and_then(|v| v.as_i64())
-                .unwrap_or(0)
-                + 1;
-            task_obj.insert("graph_queries_count".to_string(), json!(count));
-            task_obj.insert("graph_queried".to_string(), json!(true));
-            let mut recent: Vec<String> = task_obj
-                .get("recent_queries")
-                .and_then(|v| v.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|x| x.as_str().map(String::from))
-                        .collect()
-                })
-                .unwrap_or_default();
-            recent.push(format!(
-                "{}:{}",
-                tool_name,
-                hint.chars().take(80).collect::<String>()
-            ));
-            if recent.len() > 10 {
-                let drop_n = recent.len() - 10;
-                recent.drain(0..drop_n);
-            }
-            task_obj.insert("recent_queries".to_string(), json!(recent));
-        }
-        let _ = store.upsert(&ns, &task_id, vec, payload).await;
-    }
 }
 
 /// The `neurostrata_memories_for_file` handler. Returns a JSON object carrying
@@ -5032,9 +4969,9 @@ async fn handle_memories_for_file(arguments: Value, store: Arc<dyn VectorStore>)
         Some(p) => p,
         None => return "Missing 'path' parameter.".to_string(),
     };
-    // A successful lookup stamps this path into the caller's task metadata.
-    // Judge it before the lookup and the stamp so a secret-bearing path is
-    // refused rather than persisted in recent_queries.
+    // A successful lookup records this path in the session ledger. Judge it
+    // before the lookup and the record so a secret-bearing path is refused
+    // rather than persisted there.
     if let Some(rejection) =
         crate::secrets::scan_entry_point(path, &serde_json::Value::Null, "memories_for_file")
     {
@@ -5124,8 +5061,8 @@ async fn handle_memories_for_file(arguments: Value, store: Arc<dyn VectorStore>)
     };
     let original_path = path;
     // The post-dispatch receipt recorder writes `events[]` only (digests, no
-    // path string). The legacy `queries[]` row and task counter belong to this
-    // lookup, so keep the trait object before the downcast shadows `store`.
+    // path string). The `queries[]` ledger row belongs to this lookup, so
+    // keep the trait object before the downcast shadows `store`.
     let ledger_store = store.clone();
 
     // The graph-read capability is optional per backend: only LadybugStore
@@ -5161,11 +5098,10 @@ async fn handle_memories_for_file(arguments: Value, store: Arc<dyn VectorStore>)
     {
         Ok(retrieval) => {
             // §3d Graph-First: every successful lookup records the exact path
-            // in queries[] and increments the *caller's* active task's
-            // graph_queries_count so the pre-commit recorded-lookup check sees
-            // it. The post-dispatch events[] receipt alone cannot -- it keeps
-            // digests, not paths. Attribute by caller_root/session so another
-            // worktree's in-progress task is never credited with this lookup.
+            // in queries[] so the pre-commit recorded-lookup check sees it.
+            // The post-dispatch events[] receipt alone cannot -- it keeps
+            // digests, not paths. The ledger is the caller root's; the lookup
+            // changes no task row.
             let caller_session = arguments.get("session_id").and_then(Value::as_str);
             record_graph_query_for_caller_root(
                 &ledger_store,
@@ -8009,15 +7945,21 @@ fn snapshot_rows_suffice(
 /// The visible rows of the whole namespace and the registry row's domains,
 /// for the readers that need every row (the throttled doctor pass, or a
 /// snapshot whose knowledge rows cannot decide the top five or the strap).
+/// Visibility is applied before any derivation so restricted registry rows
+/// cannot leak domains or doctor input.
 async fn snapshot_full_rows(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
     include_archived: bool,
+    principal: &str,
 ) -> Result<(Vec<SearchResult>, Vec<String>), String> {
     let mut rows = store
         .list(namespace, None, None)
         .await
         .map_err(|_| "Failed to list memories or namespace does not exist.".to_string())?;
+    rows.retain(|r| {
+        crate::rebac::can_read_memory(principal, &r.payload.user_id, &r.payload.metadata)
+    });
     let registered_domains = snapshot_visible_rows(&mut rows, include_archived);
     Ok((rows, registered_domains))
 }
@@ -8032,14 +7974,21 @@ async fn snapshot_migration_notice(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
     include_archived: bool,
+    principal: &str,
 ) -> Option<String> {
     let narrow = async {
         let mut stale = store.list_unqualified_ingested(namespace).await?;
+        stale.retain(|r| {
+            crate::rebac::can_read_memory(principal, &r.payload.user_id, &r.payload.metadata)
+        });
         snapshot_visible_rows(&mut stale, include_archived);
         if stale.is_empty() {
             return anyhow::Ok(None);
         }
         let mut ingested = store.list(namespace, Some("auto-ingestor"), None).await?;
+        ingested.retain(|r| {
+            crate::rebac::can_read_memory(principal, &r.payload.user_id, &r.payload.metadata)
+        });
         snapshot_visible_rows(&mut ingested, include_archived);
         Ok(unmigrated_ids_notice(namespace, &ingested))
     };
@@ -8049,7 +7998,7 @@ async fn snapshot_migration_notice(
             tracing::warn!(
                 "unqualified ingested ids read failed for '{namespace}', reading the whole namespace: {e}"
             );
-            match snapshot_full_rows(store, namespace, include_archived).await {
+            match snapshot_full_rows(store, namespace, include_archived, principal).await {
                 Ok((rows, _)) => unmigrated_ids_notice(namespace, &rows),
                 Err(e) => {
                     tracing::warn!("migration notice skipped for '{namespace}': {e}");
@@ -8116,6 +8065,8 @@ async fn get_snapshot_reading_with_delivery(
     let namespace = namespace.as_str();
     let session_id =
         crate::task::caller_session_id(arguments.get("session_id").and_then(|v| v.as_str()));
+    let snapshot_principal =
+        resolve_request_principal(arguments.get("principal").and_then(|v| v.as_str()));
 
     // project_root: prefer explicit arg, fall back to cached registry value.
     let project_root_arg = arguments
@@ -8135,8 +8086,11 @@ async fn get_snapshot_reading_with_delivery(
         Ok(v) => v,
         Err(e) => return Err(crate::registry::registry_error_message(namespace, &e)),
     };
+    let registry_row_visible = registry_row_active.as_ref().filter(|(_, _, p)| {
+        crate::rebac::can_read_memory(&snapshot_principal, &p.user_id, &p.metadata)
+    });
     let cached_root = if project_root_arg.is_none() {
-        registry_row_active.as_ref().and_then(|(_, _, p)| {
+        registry_row_visible.and_then(|(_, _, p)| {
             p.metadata
                 .get("project_root")
                 .and_then(|v| v.as_str())
@@ -8196,6 +8150,11 @@ async fn get_snapshot_reading_with_delivery(
             .await
     }
     .map_err(|_| "Failed to list memories or namespace does not exist.".to_string())?;
+    // Visibility gate before any caller-facing derivation (root/hooks/domains/
+    // lists/communities). Admin/owner unchanged by can_read_memory.
+    all_memories.retain(|r| {
+        crate::rebac::can_read_memory(&snapshot_principal, &r.payload.user_id, &r.payload.metadata)
+    });
     // The store's read order changes from call to call. Every section below
     // that walks this list in order (conflicts, stale rows, claimed tasks,
     // the root guess, ties in the top five) must give the same reply each
@@ -8265,7 +8224,7 @@ async fn get_snapshot_reading_with_delivery(
     // domain strap on their own is read whole, as before.
     if !full_read && !snapshot_rows_suffice(&all_memories, now, mode, &requested_slugs) {
         (all_memories, registered_domains) =
-            snapshot_full_rows(&store, namespace, include_archived).await?;
+            snapshot_full_rows(&store, namespace, include_archived, &snapshot_principal).await?;
         all_memories.sort_by(|a, b| a.id.cmp(&b.id));
         full_read = true;
     }
@@ -8276,8 +8235,9 @@ async fn get_snapshot_reading_with_delivery(
     let migration = if full_read {
         unmigrated_ids_notice(namespace, &all_memories)
     } else {
-        snapshot_migration_notice(&store, namespace, include_archived).await
+        snapshot_migration_notice(&store, namespace, include_archived, &snapshot_principal).await
     };
+
     // Computed before the top-5 cut below: tasks are never the highest-access
     // rows, and section 6.1 requires the Zero-Action Start header on every
     // snapshot regardless of what the body holds.
@@ -8321,8 +8281,13 @@ async fn get_snapshot_reading_with_delivery(
     };
     // Computed off the pre-truncation list too: global and pinned Golden Rules
     // must surface regardless of whether they made the top-5 by access_count.
-    let golden_rules =
-        crate::task::collect_golden_rules(&store, namespace, Some(&all_memories)).await;
+    let golden_rules = crate::task::collect_golden_rules_for_principal(
+        &store,
+        namespace,
+        Some(&all_memories),
+        &snapshot_principal,
+    )
+    .await;
     let golden_section = crate::task::format_golden_rules_section(&golden_rules);
     // A session is shown where its own work stopped: the latest handoff of
     // the tasks it holds (one it inherited on `/clear` included) and of the
@@ -8393,15 +8358,35 @@ async fn get_snapshot_reading_with_delivery(
         }
         // Serialized with claims and with the cleanup after a task ends; a
         // task is named only if its row is still in progress at write time.
-        crate::task::refresh_active_session_file(
+        // Session file is shared: store public-only Golden Rules, never the
+        // caller's restricted view. A failed read leaves the file as it is
+        // rather than replacing its rules with an empty list.
+        match crate::task::try_collect_golden_rules_public_with_local(
             &store,
-            std::path::Path::new(root_str),
             namespace,
-            &golden_rules,
-            None,
-            active_task.as_deref(),
+            Some(&all_memories),
         )
-        .await;
+        .await
+        {
+            Ok(public_golden_rules) => {
+                crate::task::refresh_active_session_file(
+                    &store,
+                    std::path::Path::new(root_str),
+                    namespace,
+                    &public_golden_rules,
+                    None,
+                    active_task.as_deref(),
+                )
+                .await;
+            }
+            Err(err) => {
+                tracing::warn!(
+                    operation = "get_snapshot",
+                    error = %err,
+                    "could not read public Golden Rules; leaving the session file as it is"
+                );
+            }
+        }
     }
     // F10: detect conflicts AFTER active-row filtering (valid_to, archived,
     // mesh-conflicting, registry) so expired rows never participate.
@@ -8456,7 +8441,8 @@ async fn get_snapshot_reading_with_delivery(
 
     // ── Doctor scheduling (in-memory, throttled) ──────────────────────────
     // Reuse the single active registry-row lookup (P2-2: no repeated scan).
-    let (reg_vec_opt, reg_payload_opt) = match &registry_row_active {
+    // Gate caller-facing registry-derived state by visibility.
+    let (reg_vec_opt, reg_payload_opt) = match registry_row_visible {
         Some((_, vector, payload)) => (Some(vector.clone()), Some(payload.clone())),
         None => (None, None),
     };
@@ -8522,8 +8508,9 @@ async fn get_snapshot_reading_with_delivery(
                 "doctor",
                 || {
                     let store = Arc::clone(&read_store);
+                    let principal = snapshot_principal.clone();
                     async move {
-                        snapshot_full_rows(&store, namespace, include_archived)
+                        snapshot_full_rows(&store, namespace, include_archived, &principal)
                             .await
                             .map(|(mut rows, _)| {
                                 rows.retain(|r| snapshot_row_live(r, now));
@@ -8684,7 +8671,7 @@ async fn get_snapshot_reading_with_delivery(
             findings.push(format!("  ontology warnings: {}", ontology_warnings.len()));
         }
         // Enrichment state (F12/F14/F24): warn-first.
-        if let Some((_, _, reg_payload)) = &registry_row_active {
+        if let Some((_, _, reg_payload)) = registry_row_visible {
             let es = crate::registry::enrichment_state(&reg_payload.metadata);
             if es.get("state").and_then(|v| v.as_str()) == Some("failed") {
                 findings.push("  enrichment state: failed".to_string());
@@ -8773,13 +8760,16 @@ async fn get_snapshot_reading_with_delivery(
 
     // Communities (N) section (§5.6): partition community_summary out of all_memories,
     // and render a section when communities exist.
-    let communities_rows = match store.list(namespace, None, Some("community_summary")).await {
+    let mut communities_rows = match store.list(namespace, None, Some("community_summary")).await {
         Ok(rows) => rows,
         Err(e) => {
             tracing::warn!("community_summary list failed for '{namespace}': {e}");
             Vec::new()
         }
     };
+    communities_rows.retain(|r| {
+        crate::rebac::can_read_memory(&snapshot_principal, &r.payload.user_id, &r.payload.metadata)
+    });
     // Communities (N) section (§5.6): render when communities exist.
     let communities_section = if communities_rows.is_empty() {
         String::new()
@@ -8974,9 +8964,15 @@ async fn get_snapshot_reading_with_delivery(
         crate::task::snapshot_readiness::active_task_ids(&active_task_status_rows);
     // P1-8: snapshot readiness must read the SAME root the recorder writes.
     // Route the hint through the shared receipt_ledger_root policy (validated
-    // worktree marker -> registry -> directory rows -> daemon CWD).
-    let ledger_root =
-        crate::task::receipt_ledger_root(inferred_root.as_deref(), &store, namespace).await;
+    // worktree marker -> registry -> directory rows -> daemon CWD), resolving
+    // registry/directory rows as the snapshot caller's principal.
+    let ledger_root = crate::task::receipt_ledger_root_for_caller(
+        inferred_root.as_deref(),
+        &store,
+        namespace,
+        &snapshot_principal,
+    )
+    .await;
     let readiness_input = crate::task::snapshot_readiness::ReadinessInput {
         concepts: readiness_concepts,
         graph_tool_names: ledger_root
@@ -9666,14 +9662,19 @@ async fn handle_export_canonical_rdf(arguments: &Value, store: Arc<dyn VectorSto
         Some(n) => n.to_string(),
         None => {
             if arguments.get("memory_id").is_some() {
-                return serde_json::json!({"ok":false,"error":"namespace required when memory_id given"}).to_string();
+                return serde_json::json!({"ok":false,"error":"namespace required when memory_id given","ordering_metadata":"none"}).to_string();
             }
-            return serde_json::json!({"ok":false,"error":"namespace or memory_id required"})
+            return serde_json::json!({"ok":false,"error":"namespace or memory_id required","ordering_metadata":"none"})
                 .to_string();
         }
     };
     if let Err(e) = check_namespace_arg(&namespace) {
-        return e;
+        return serde_json::json!({
+            "ok": false,
+            "error": e,
+            "ordering_metadata": "none"
+        })
+        .to_string();
     }
     // The id target is an address, so it is parsed and validated before
     // resolve_namespace consults the catalog. A malformed id must not cost a
@@ -9690,12 +9691,12 @@ async fn handle_export_canonical_rdf(arguments: &Value, store: Arc<dyn VectorSto
             if let Err(e) = crate::domain::validate_id(id) {
                 // This handler's error contract is the JSON envelope, so the
                 // typed ID refusal travels inside it rather than as plain text.
-                return serde_json::json!({"ok":false,"error":e.to_string()}).to_string();
+                return serde_json::json!({"ok":false,"error":e.to_string(),"ordering_metadata":"none"}).to_string();
             }
             match Uuid::parse_str(id) {
                 Ok(u) => Some(u.to_string()),
                 Err(e) => {
-                    return serde_json::json!({"ok":false,"error":format!("invalid memory_id: {e}")})
+                    return serde_json::json!({"ok":false,"error":format!("invalid memory_id: {e}"),"ordering_metadata":"none"})
                         .to_string();
                 }
             }
@@ -9712,7 +9713,7 @@ async fn handle_export_canonical_rdf(arguments: &Value, store: Arc<dyn VectorSto
     // ok:false error instead of burning a per-memory project for every row
     // before the unsupported profile is discovered at render time.
     if profile != "mesh" && profile != "local" {
-        return serde_json::json!({"ok":false,"error":format!("unsupported profile: {profile}")})
+        return serde_json::json!({"ok":false,"error":format!("unsupported profile: {profile}"),"ordering_metadata":"none"})
             .to_string();
     }
     let format = arguments
@@ -9722,7 +9723,7 @@ async fn handle_export_canonical_rdf(arguments: &Value, store: Arc<dyn VectorSto
     // N-Quads is the canonical serialization (spec §5.2d); TriG is a lossless
     // re-grouping of the same canonical quads into named graphs.
     if format != "n-quads" && format != "trig" {
-        return serde_json::json!({"ok":false,"error":format!("unsupported format: {format}")})
+        return serde_json::json!({"ok":false,"error":format!("unsupported format: {format}"),"ordering_metadata":"none"})
             .to_string();
     }
     // Canonical export targets: an explicit memory_id exports exactly that
@@ -9732,7 +9733,10 @@ async fn handle_export_canonical_rdf(arguments: &Value, store: Arc<dyn VectorSto
         Some(id) => vec![id],
         None => match store.list(namespace_str, None, None).await {
             Ok(rows) => rows.into_iter().map(|r| r.id).collect(),
-            Err(e) => return serde_json::json!({"ok":false,"error":e.to_string()}).to_string(),
+            Err(e) => {
+                return serde_json::json!({"ok":false,"error":e.to_string(),"ordering_metadata":"none"})
+                    .to_string();
+            }
         },
     };
 
@@ -9753,7 +9757,8 @@ async fn handle_export_canonical_rdf(arguments: &Value, store: Arc<dyn VectorSto
                     None => {
                         export_errors.push(serde_json::json!({
                             "memory_id": id_str,
-                            "error": "created_at missing from memory metadata"
+                            "error": "created_at missing from memory metadata",
+                            "ordering_metadata": "none"
                         }));
                         continue;
                     }
@@ -9890,18 +9895,20 @@ async fn handle_export_canonical_rdf(arguments: &Value, store: Arc<dyn VectorSto
                         })
                     }
                     other => {
-                        serde_json::json!({"ok":false,"error":format!("unsupported profile: {other}")})
+                        serde_json::json!({"ok":false,"error":format!("unsupported profile: {other}"),"ordering_metadata":"none"})
                     }
                 };
                 exports.push(result_obj);
             }
             Ok(None) => export_errors.push(serde_json::json!({
                 "memory_id": id_str,
-                "error": "memory not found"
+                "error": "memory not found",
+                "ordering_metadata": "none"
             })),
             Err(e) => export_errors.push(serde_json::json!({
                 "memory_id": id_str,
-                "error": e.to_string()
+                "error": e.to_string(),
+                "ordering_metadata": "none"
             })),
         }
     }
@@ -9914,6 +9921,7 @@ async fn handle_export_canonical_rdf(arguments: &Value, store: Arc<dyn VectorSto
             "format":format,
             "memory_count":0,
             "errors":export_errors,
+            "ordering_metadata":"none",
         })
         .to_string();
     }
@@ -9924,6 +9932,7 @@ async fn handle_export_canonical_rdf(arguments: &Value, store: Arc<dyn VectorSto
                 failed["error"] = e.clone();
                 failed["memory_id"] = mid.clone();
             }
+            failed["ordering_metadata"] = serde_json::json!("none");
             return failed.to_string();
         }
         return exports[0].to_string();
@@ -9936,6 +9945,7 @@ async fn handle_export_canonical_rdf(arguments: &Value, store: Arc<dyn VectorSto
         "memory_count": exports.len(),
         "memories": exports,
         "errors": export_errors,
+        "ordering_metadata": "none",
     })
     .to_string()
 }
@@ -10026,14 +10036,14 @@ async fn handle_validate_canonical_rdf(arguments: &Value, store: Arc<dyn VectorS
     let namespace = match arguments.get("namespace").and_then(|v| v.as_str()) {
         Some(n) => n.to_string(),
         None => {
-            return serde_json::json!({"ok":false,"valid":false,"violations":["namespace missing"]})
+            return serde_json::json!({"ok":false,"valid":false,"ordering_metadata":"none","violations":["namespace missing"]})
                 .to_string();
         }
     };
     let memory_id = match arguments.get("memory_id").and_then(|v| v.as_str()) {
         Some(i) => i.to_string(),
         None => {
-            return serde_json::json!({"ok":false,"valid":false,"violations":["memory_id missing"]})
+            return serde_json::json!({"ok":false,"valid":false,"ordering_metadata":"none","violations":["memory_id missing"]})
                 .to_string();
         }
     };
@@ -10043,15 +10053,21 @@ async fn handle_validate_canonical_rdf(arguments: &Value, store: Arc<dyn VectorS
     // and before resolve_namespace lists the catalog. The handler's error
     // contract is the JSON envelope, so the typed refusal travels inside it.
     if let Err(e) = crate::domain::validate_id(&memory_id) {
-        return serde_json::json!({"ok":false,"valid":false,"violations":[e.to_string()]})
+        return serde_json::json!({"ok":false,"valid":false,"ordering_metadata":"none","violations":[e.to_string()]})
             .to_string();
     }
     let id = match Uuid::parse_str(&memory_id) {
         Ok(u) => u,
-        Err(e) => return serde_json::json!({"ok":false,"valid":false,"violations":[format!("invalid memory_id: {e}")]}).to_string(),
+        Err(e) => return serde_json::json!({"ok":false,"valid":false,"ordering_metadata":"none","violations":[format!("invalid memory_id: {e}")]}).to_string(),
     };
     if let Err(e) = check_namespace_arg(&namespace) {
-        return e;
+        return serde_json::json!({
+            "ok": false,
+            "valid": false,
+            "ordering_metadata": "none",
+            "violations": [e]
+        })
+        .to_string();
     }
     let namespace = resolve_namespace(&store, &namespace).await;
     let namespace = namespace.as_str();
@@ -10074,6 +10090,7 @@ async fn handle_validate_canonical_rdf(arguments: &Value, store: Arc<dyn VectorS
                         return serde_json::json!({
                             "ok":false,
                             "valid":false,
+                            "ordering_metadata":"none",
                             "violations":[format!("invalid lifecycle_state: {lifecycle_state}")]
                         })
                         .to_string();
@@ -10082,7 +10099,7 @@ async fn handle_validate_canonical_rdf(arguments: &Value, store: Arc<dyn VectorS
             // created_at is required for deterministic canonical RDF (fail closed).
             let created_at = match meta.get("created_at").and_then(|v| v.as_str()) {
                 Some(t) => t.to_string(),
-                None => return serde_json::json!({"ok":false,"valid":false,"violations":["created_at missing from memory metadata"]}).to_string(),
+                None => return serde_json::json!({"ok":false,"valid":false,"ordering_metadata":"none","violations":["created_at missing from memory metadata"]}).to_string(),
             };
             // Fail closed: a non-RFC3339 created_at breaks deterministic
             // canonical ordering, so it is reported before any record is built.
@@ -10092,6 +10109,7 @@ async fn handle_validate_canonical_rdf(arguments: &Value, store: Arc<dyn VectorS
                     return serde_json::json!({
                         "ok":false,
                         "valid":false,
+                        "ordering_metadata":"none",
                         "violations":[format!("invalid created_at (not RFC3339): {e}")]
                     })
                     .to_string();
@@ -10267,10 +10285,10 @@ async fn handle_validate_canonical_rdf(arguments: &Value, store: Arc<dyn VectorS
                 Err(violations) => serde_json::json!({"ok":true,"valid":false,"namespace":namespace,"memory_id":memory_id,"ordering_metadata":"none","violations":violations}).to_string(),
             }
         }
-        Ok(None) => serde_json::json!({"ok":false,"valid":false,"violations":["memory not found"]})
+        Ok(None) => serde_json::json!({"ok":false,"valid":false,"ordering_metadata":"none","violations":["memory not found"]})
             .to_string(),
         Err(e) => {
-            serde_json::json!({"ok":false,"valid":false,"violations":[e.to_string()]}).to_string()
+            serde_json::json!({"ok":false,"valid":false,"ordering_metadata":"none","violations":[e.to_string()]}).to_string()
         }
     }
 }
@@ -17702,13 +17720,91 @@ mod tests {
         assert_eq!(guard_bucket(&reply), idle_bucket, "{reply}");
     }
 
-    /// The rule reads use the call's window, not one of their own: with the
-    /// window over, a rule listing that is busy once rejects, and with time
-    /// left the same listing is retried and the call is allowed.
+    /// The task-list read and the rule reads use the call's window, not one of
+    /// their own: with the window over a busy listing rejects, with time left
+    /// the same listing is retried and the call continues, and a listing that
+    /// stays busy past the attempt limit is finite exhaustion. A fresh window
+    /// per read would ignore the passed window and let the window-zero cases
+    /// through.
     #[tokio::test]
     async fn guard_validate_gives_its_retry_window_to_the_rule_reads() {
         use crate::guard::testkit::{ListFailure, MockStore};
-        for (window_secs, rejected) in [(0, true), (3600, false)] {
+
+        // Task-list read (mutating call): window 0 => busy rejects on the
+        // first attempt; wide window => one busy attempt + one successful
+        // retry, then the empty task list falls through to rule validation,
+        // which performs four rule listings (probe then global; rule then
+        // guard_rule), for six calls total. A fresh window per read would
+        // retry despite the passed zero window.
+        for (window_secs, rejected, expected_list_calls) in [(0u64, true, 1usize), (3600, false, 6)]
+        {
+            let mock = Arc::new(MockStore::new());
+            mock.fail_list("probe", "task", ListFailure::Busy, 1);
+            let args = serde_json::json!({
+                "namespace": "probe", "action_type": "write", "payload": "/tmp/scratch.txt"
+            });
+            let window = std::time::Duration::from_secs(window_secs);
+            let reply = handle_guard_validate_within(
+                args,
+                mock.clone(),
+                Arc::new(StubEmbedder),
+                recording_bus().0,
+                crate::store::ladybug::BusyRetry::with_window(window),
+            )
+            .await;
+            assert_eq!(
+                reply.contains("busy"),
+                rejected,
+                "task list {window:?}: {reply}"
+            );
+            assert_eq!(
+                guard_bucket(&reply) == "DeterministicReject",
+                rejected,
+                "task list {window:?}: {reply}"
+            );
+            assert_eq!(
+                mock.list_calls(),
+                expected_list_calls,
+                "task list {window:?}: list call count"
+            );
+        }
+
+        // Finite exhaustion: a task-list read that stays busy past the attempt
+        // limit fails closed even with a wide window.
+        let mock = Arc::new(MockStore::new());
+        mock.fail_list(
+            "probe",
+            "task",
+            ListFailure::Busy,
+            crate::store::ladybug::BUSY_READ_ATTEMPTS as usize,
+        );
+        let args = serde_json::json!({
+            "namespace": "probe", "action_type": "write", "payload": "/tmp/scratch.txt"
+        });
+        let reply = handle_guard_validate_within(
+            args,
+            mock.clone(),
+            Arc::new(StubEmbedder),
+            recording_bus().0,
+            crate::store::ladybug::BusyRetry::with_window(std::time::Duration::from_secs(3600)),
+        )
+        .await;
+        assert!(
+            reply.contains("busy") && guard_bucket(&reply) == "DeterministicReject",
+            "exhausted task list: {reply}"
+        );
+        assert_eq!(
+            mock.list_calls(),
+            crate::store::ladybug::BUSY_READ_ATTEMPTS as usize,
+            "exhausted task list: list call count"
+        );
+
+        // Rule read: same window contract on the guard-rule listing. Listing
+        // order is fixed (probe then global; rule then guard_rule), so the
+        // global/guard_rule busy slot is reached at call 4 and, when retried,
+        // completes at call 5.
+        for (window_secs, rejected, expected_list_calls) in [(0u64, true, 4usize), (3600, false, 5)]
+        {
             let mock = Arc::new(MockStore::new());
             let mut rule = payload("never use docker");
             rule.memory_type = "guard_rule".to_string();
@@ -17726,7 +17822,7 @@ mod tests {
             let window = std::time::Duration::from_secs(window_secs);
             let reply = handle_guard_validate_within(
                 args,
-                mock,
+                mock.clone(),
                 Arc::new(StubEmbedder),
                 recording_bus().0,
                 crate::store::ladybug::BusyRetry::with_window(window),
@@ -17735,9 +17831,18 @@ mod tests {
             assert_eq!(
                 guard_bucket(&reply) == "DeterministicReject",
                 rejected,
-                "{window:?}: {reply}"
+                "rule list {window:?}: {reply}"
             );
-            assert_eq!(reply.contains("busy"), rejected, "{window:?}: {reply}");
+            assert_eq!(
+                reply.contains("busy"),
+                rejected,
+                "rule list {window:?}: {reply}"
+            );
+            assert_eq!(
+                mock.list_calls(),
+                expected_list_calls,
+                "rule list {window:?}: list call count"
+            );
         }
     }
 
@@ -18300,6 +18405,22 @@ mod tests {
     /// against the token-enforcing daemon -- the proxy is the product's
     /// primary client surface. A recording stub stands in for the daemon
     /// and captures the Authorization header of the forwarded request.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn proxy_refuses_a_non_loopback_address_before_reading_stdin() {
+        let _lock = crate::test_support::env_test_lock();
+        let _addr =
+            crate::rebac::tests::EnvGuard::set(crate::daemon_addr::ENV_ADDR, "0.0.0.0:34343");
+        let err = super::start_mcp_proxy(super::DaemonOrigin::AlreadyRunning)
+            .await
+            .expect_err("non-loopback proxy address must be refused");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        let said = err.to_string();
+        assert!(
+            said.contains("loopback-only") && said.contains("non-loopback"),
+            "the proxy refusal must name the loopback restriction: {said}"
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn proxy_forwards_the_daemon_bearer_token() {
         let _lock = token_file_test_lock();
@@ -20827,9 +20948,9 @@ mod tests {
         );
     }
 
-    /// #527: a graph-query hint carrying a secret is redacted into the
-    /// caller-root task stamp instead of dropping the whole record, so the
-    /// dispatch still lands in `recent_queries` and `graph_queries_count`.
+    /// #527: a file-lookup hint carrying a secret is redacted in the session
+    /// ledger row instead of dropping the row. The lookup leaves the task
+    /// row unchanged: it neither counts nor stamps the hint there.
     #[tokio::test]
     async fn graph_query_caller_root_redacts_a_free_text_hint_without_dropping_the_write() {
         let store: Arc<dyn VectorStore> = Arc::new(crate::guard::testkit::MockStore::new());
@@ -20843,6 +20964,7 @@ mod tests {
             .upsert(ns, "task-a", vector, task)
             .await
             .expect("seed task");
+        let before = store.get(ns, "task-a").await.unwrap().unwrap().1.metadata;
 
         let tmp = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(tmp.path().join(".NeuroStrata")).unwrap();
@@ -20859,70 +20981,23 @@ mod tests {
         )
         .await;
 
-        let row = store.get(ns, "task-a").await.unwrap().unwrap().1;
-        let recent = row.metadata["task"]["recent_queries"]
-            .as_array()
-            .expect("recent_queries written");
-        assert_eq!(recent.len(), 1, "the redacted query is still recorded");
-        let stamped = recent[0].as_str().unwrap();
-        assert!(!stamped.contains(&key), "{stamped}");
-        assert!(stamped.contains("[REDACTED:github_pat]"), "{stamped}");
-        assert_eq!(
-            row.metadata["task"]["graph_queries_count"].as_i64(),
-            Some(1),
-            "the dispatch is still counted, not dropped"
-        );
-    }
-
-    /// #517/#433 point 2: a lookup is credited to the caller's own session
-    /// task, not to the first in-progress row in the folder.
-    #[tokio::test]
-    async fn graph_query_credits_the_caller_session_task() {
-        let store: Arc<dyn VectorStore> = Arc::new(crate::guard::testkit::MockStore::new());
-        let ns = "CallerSessionQueryCredit";
-        for (id, session, updated) in [
-            ("task-a", "ses-a", "2026-01-01T00:00:00Z"),
-            ("task-b", "ses-b", "2026-01-02T00:00:00Z"),
-        ] {
-            let vector = StubEmbedder.embed(id).await.unwrap();
-            let mut task = payload("a task");
-            task.memory_type = "task".to_string();
-            task.metadata = serde_json::json!({
-                "task": {
-                    "status": "in_progress",
-                    "title": "a task",
-                    "session_id": session,
-                    "updated_at": updated,
-                }
-            });
-            store.upsert(ns, id, vector, task).await.expect("seed task");
-        }
-        let tmp = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(tmp.path().join(".NeuroStrata")).unwrap();
-        let caller_root = tmp.path().to_str().unwrap().to_string();
-
-        record_graph_query_for_caller_root(
-            &store,
-            ns,
-            "neurostrata_memories_for_file",
-            "src/lib.rs",
-            Some(&caller_root),
-            Some("ses-b"),
+        let ledger: Value = serde_json::from_str(
+            &std::fs::read_to_string(tmp.path().join(".NeuroStrata/session_queries.json"))
+                .expect("session ledger written"),
         )
-        .await;
+        .expect("valid ledger JSON");
+        let rows = ledger["queries"].as_array().expect("queries[] exists");
+        assert_eq!(rows.len(), 1, "the redacted lookup is still recorded");
+        let query = rows[0]["query"].as_str().unwrap();
+        assert!(!query.contains(&key), "{query}");
+        assert!(query.contains("[REDACTED:github_pat]"), "{query}");
+        for prefix in rows[0]["governed_prefixes"].as_array().unwrap() {
+            let p = prefix.as_str().unwrap();
+            assert!(!p.contains(&key), "{p}");
+        }
 
-        let b = store.get(ns, "task-b").await.unwrap().unwrap().1;
-        assert_eq!(
-            b.metadata["task"]["graph_queries_count"].as_i64(),
-            Some(1),
-            "the caller's own session task is credited"
-        );
-        let a = store.get(ns, "task-a").await.unwrap().unwrap().1;
-        assert_eq!(
-            a.metadata["task"]["graph_queries_count"].as_i64(),
-            None,
-            "another session's task is never credited"
-        );
+        let after = store.get(ns, "task-a").await.unwrap().unwrap().1.metadata;
+        assert_eq!(after, before, "a file lookup leaves the task row unchanged");
     }
 
     // ── the bus, as the request handlers see it ────────────────────────────────
@@ -21588,6 +21663,7 @@ mod tests {
         assert_eq!(reply["ok"], json!(true), "{text}");
         assert_eq!(reply["valid"], json!(true), "{text}");
         assert_eq!(reply["memory_id"], json!(id), "{text}");
+        assert_eq!(reply["ordering_metadata"], json!("none"), "{text}");
         assert_eq!(
             mock.list_namespaces_calls(),
             1,
@@ -21598,6 +21674,183 @@ mod tests {
             1,
             "the valid path reads the row exactly once"
         );
+    }
+
+    #[tokio::test]
+    async fn canonical_rdf_handlers_mark_ordering_metadata_on_error_replies() {
+        let mock = Arc::new(crate::guard::testkit::MockStore::new());
+        let store: Arc<dyn VectorStore> = mock.clone();
+        let id = uuid::Uuid::new_v4().to_string();
+
+        for bad in ["team:proj", ".hidden"] {
+            let text =
+                handle_export_canonical_rdf(&json!({ "namespace": bad }), store.clone()).await;
+            let reply: Value = serde_json::from_str(&text).expect("export namespace error is JSON");
+            assert_eq!(reply["ok"], json!(false), "{bad}: {text}");
+            assert_eq!(reply["ordering_metadata"], json!("none"), "{bad}: {text}");
+            assert!(
+                reply["error"]
+                    .as_str()
+                    .is_some_and(|e| e.contains("not a valid namespace")),
+                "{bad}: {text}"
+            );
+
+            let text = handle_validate_canonical_rdf(
+                &json!({ "namespace": bad, "memory_id": id }),
+                store.clone(),
+            )
+            .await;
+            let reply: Value =
+                serde_json::from_str(&text).expect("validation namespace error is JSON");
+            assert_eq!(reply["ok"], json!(false), "{bad}: {text}");
+            assert_eq!(reply["valid"], json!(false), "{bad}: {text}");
+            assert_eq!(reply["ordering_metadata"], json!("none"), "{bad}: {text}");
+            assert!(
+                reply["violations"].as_array().is_some_and(|v| v.len() == 1
+                    && v[0]
+                        .as_str()
+                        .is_some_and(|s| s.contains("not a valid namespace"))),
+                "{bad}: {text}"
+            );
+        }
+        assert_eq!(
+            mock.list_namespaces_calls(),
+            0,
+            "invalid namespaces must be refused before catalog access"
+        );
+        assert_eq!(mock.get_calls(), 0, "invalid namespaces must not read rows");
+
+        let text = handle_export_canonical_rdf(
+            &json!({ "namespace": "probe", "profile": "bogus" }),
+            store.clone(),
+        )
+        .await;
+        let reply: Value = serde_json::from_str(&text).expect("export error is JSON");
+        assert_eq!(reply["ok"], json!(false), "{text}");
+        assert_eq!(reply["ordering_metadata"], json!("none"), "{text}");
+
+        for args in [
+            json!({ "memory_id": uuid::Uuid::new_v4().to_string() }),
+            json!({}),
+            json!({ "namespace": "probe", "format": "bogus" }),
+            json!({ "namespace": "probe", "memory_id": "bad id" }),
+            json!({ "namespace": "probe", "memory_id": "not-a-uuid" }),
+        ] {
+            let text = handle_export_canonical_rdf(&args, store.clone()).await;
+            let reply: Value = serde_json::from_str(&text).expect("export early error is JSON");
+            assert_eq!(reply["ok"], json!(false), "{text}");
+            assert_eq!(reply["ordering_metadata"], json!("none"), "{args}: {text}");
+        }
+
+        let text = handle_export_canonical_rdf(
+            &json!({ "namespace": "probe", "memory_id": id }),
+            store.clone(),
+        )
+        .await;
+        let reply: Value = serde_json::from_str(&text).expect("single export error is JSON");
+        assert_eq!(reply["ok"], json!(false), "{text}");
+        assert_eq!(reply["ordering_metadata"], json!("none"), "{text}");
+        let errors = reply["errors"].as_array().expect("single errors array");
+        assert_eq!(errors.len(), 1, "{text}");
+        assert_eq!(errors[0]["memory_id"], json!(id), "{text}");
+        assert_eq!(errors[0]["ordering_metadata"], json!("none"), "{text}");
+
+        let mut incomplete = payload("canonical export without timestamp");
+        incomplete.metadata = serde_json::json!({});
+        let incomplete_id = uuid::Uuid::new_v4().to_string();
+        store
+            .upsert("probe", &incomplete_id, vec![0.0; 4], incomplete)
+            .await
+            .expect("seed incomplete row");
+        let text =
+            handle_export_canonical_rdf(&json!({ "namespace": "probe" }), store.clone()).await;
+        let reply: Value = serde_json::from_str(&text).expect("namespace export error is JSON");
+        assert_eq!(reply["ok"], json!(false), "{text}");
+        assert_eq!(reply["ordering_metadata"], json!("none"), "{text}");
+        let errors = reply["errors"].as_array().expect("errors array");
+        assert_eq!(errors.len(), 1, "{text}");
+        assert_eq!(errors[0]["ordering_metadata"], json!("none"), "{text}");
+
+        for args in [
+            json!({ "namespace": "probe" }),
+            json!({ "memory_id": id }),
+            json!({ "namespace": "probe", "memory_id": "bad id" }),
+            json!({ "namespace": "probe", "memory_id": "not-a-uuid" }),
+        ] {
+            let text = handle_validate_canonical_rdf(&args, store.clone()).await;
+            let reply: Value = serde_json::from_str(&text).expect("validation early error is JSON");
+            assert_eq!(reply["ok"], json!(false), "{text}");
+            assert_eq!(reply["ordering_metadata"], json!("none"), "{args}: {text}");
+        }
+
+        let text = handle_validate_canonical_rdf(
+            &json!({ "namespace": "probe", "memory_id": id }),
+            store.clone(),
+        )
+        .await;
+        let reply: Value = serde_json::from_str(&text).expect("validation missing reply is JSON");
+        assert_eq!(reply["ok"], json!(false), "{text}");
+        assert_eq!(reply["ordering_metadata"], json!("none"), "{text}");
+
+        let text = handle_validate_canonical_rdf(
+            &json!({ "namespace": "probe", "memory_id": incomplete_id }),
+            store.clone(),
+        )
+        .await;
+        let reply: Value =
+            serde_json::from_str(&text).expect("validation missing created_at is JSON");
+        assert_eq!(reply["ok"], json!(false), "{text}");
+        assert_eq!(reply["ordering_metadata"], json!("none"), "{text}");
+
+        let mut bad_lifecycle = payload("canonical validation bad lifecycle");
+        bad_lifecycle.metadata = serde_json::json!({ "created_at": "2026-01-01T00:00:00+00:00", "lifecycle_state": "bogus" });
+        let bad_lifecycle_id = uuid::Uuid::new_v4().to_string();
+        store
+            .upsert("probe", &bad_lifecycle_id, vec![0.0; 4], bad_lifecycle)
+            .await
+            .expect("seed bad lifecycle row");
+        let text = handle_validate_canonical_rdf(
+            &json!({ "namespace": "probe", "memory_id": bad_lifecycle_id }),
+            store.clone(),
+        )
+        .await;
+        let reply: Value = serde_json::from_str(&text).expect("validation lifecycle error is JSON");
+        assert_eq!(reply["ok"], json!(false), "{text}");
+        assert_eq!(reply["ordering_metadata"], json!("none"), "{text}");
+
+        let mut bad_created_at = payload("canonical validation bad created_at");
+        bad_created_at.metadata = serde_json::json!({ "created_at": "not-rfc3339" });
+        let bad_created_at_id = uuid::Uuid::new_v4().to_string();
+        store
+            .upsert("probe", &bad_created_at_id, vec![0.0; 4], bad_created_at)
+            .await
+            .expect("seed bad created_at row");
+        let text = handle_validate_canonical_rdf(
+            &json!({ "namespace": "probe", "memory_id": bad_created_at_id }),
+            store.clone(),
+        )
+        .await;
+        let reply: Value =
+            serde_json::from_str(&text).expect("validation created_at error is JSON");
+        assert_eq!(reply["ok"], json!(false), "{text}");
+        assert_eq!(reply["ordering_metadata"], json!("none"), "{text}");
+
+        mock.set_get_fails(true);
+        let text = handle_validate_canonical_rdf(
+            &json!({ "namespace": "probe", "memory_id": id }),
+            store.clone(),
+        )
+        .await;
+        let reply: Value = serde_json::from_str(&text).expect("validation store error is JSON");
+        assert_eq!(reply["ok"], json!(false), "{text}");
+        assert_eq!(reply["ordering_metadata"], json!("none"), "{text}");
+
+        let text =
+            handle_export_canonical_rdf(&json!({ "namespace": "probe", "memory_id": id }), store)
+                .await;
+        let reply: Value = serde_json::from_str(&text).expect("export store error is JSON");
+        assert_eq!(reply["ok"], json!(false), "{text}");
+        assert_eq!(reply["ordering_metadata"], json!("none"), "{text}");
     }
 
     #[tokio::test]
@@ -22218,202 +22471,7 @@ mod tests {
         assert_eq!(parsed["path"], serde_json::json!("src/lib.rs"));
     }
 
-    /// Regression for #383: a successful memories_for_file lookup must write a
-    /// queries[] row (the pre-commit Graph-First check reads only queries[]) and
-    /// increment the active task's graph_queries_count. The post-dispatch
-    /// events[] receipt keeps digests only, so it cannot substitute for either.
-    #[tokio::test]
-    async fn memories_for_file_records_query_row_and_increments_count() {
-        let (store, _rule_id) = store_with_one_rule("probe").await;
-        let vector = StubEmbedder.embed("task").await.unwrap();
-        let mut task_payload = payload("task");
-        task_payload.memory_type = "task".to_string();
-        task_payload.metadata = serde_json::json!({
-            "task": { "status": "in_progress", "title": "active" }
-        });
-        store
-            .upsert("probe", "task-active", vector, task_payload)
-            .await
-            .expect("seed active task");
-
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path();
-        std::fs::create_dir_all(root.join(".NeuroStrata")).unwrap();
-        let ledger = root.join(".NeuroStrata/session_queries.json");
-
-        let arguments = serde_json::json!({
-            "namespace": "probe",
-            "path": "src/lib.rs",
-            "project_root": root.to_string_lossy(),
-        });
-        let text = handle_memories_for_file(arguments, store.clone()).await;
-        let parsed: Value = serde_json::from_str(&text).expect("valid JSON");
-        assert_eq!(parsed["unsupported"], serde_json::json!(false), "{text}");
-
-        let doc: Value = serde_json::from_str(
-            &std::fs::read_to_string(&ledger).expect("session ledger written"),
-        )
-        .expect("valid ledger JSON");
-        let rows = doc["queries"].as_array().expect("queries[] exists");
-        let row = rows
-            .iter()
-            .find(|q| q["tool"] == "neurostrata_memories_for_file")
-            .unwrap_or_else(|| panic!("memories_for_file query row missing: {doc}"));
-        assert_eq!(row["query"], serde_json::json!("src/lib.rs"));
-        assert_eq!(row["governed_prefixes"], serde_json::json!(["src/lib.rs"]));
-
-        let (_, task) = store
-            .get("probe", "task-active")
-            .await
-            .unwrap()
-            .expect("active task still present");
-        assert_eq!(
-            task.metadata["task"]["graph_queries_count"],
-            serde_json::json!(1)
-        );
-    }
-
-    /// A file touch counts once per looked-up file, as memories_for_file
-    /// did; a control call with no files counts nothing.
-    #[tokio::test]
-    async fn file_touch_counts_each_looked_up_file_and_control_calls_nothing() {
-        let (store, _rule_id) = store_with_one_rule("probe").await;
-        let vector = StubEmbedder.embed("task").await.unwrap();
-        let mut task_payload = payload("task");
-        task_payload.memory_type = "task".to_string();
-        task_payload.metadata = serde_json::json!({
-            "task": { "status": "in_progress", "title": "active" }
-        });
-        store
-            .upsert("probe", "task-active", vector, task_payload)
-            .await
-            .expect("seed active task");
-        let tmp = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(tmp.path().join(".NeuroStrata")).unwrap();
-        let count = || async {
-            let (_, task) = store.get("probe", "task-active").await.unwrap().unwrap();
-            task.metadata["task"]["graph_queries_count"].clone()
-        };
-        for (files, expected) in [(vec!["src/lib.rs"], 1), (vec![], 1)] {
-            let request = JsonRpcRequest {
-                jsonrpc: "2.0".to_string(),
-                id: Some(serde_json::json!(1)),
-                method: "tools/call".to_string(),
-                params: Some(serde_json::json!({
-                    "name": "neurostrata_context_plan",
-                    "arguments": {
-                        "namespace": "probe", "trigger": "file_touch", "files": files,
-                        "project_root": tmp.path().to_string_lossy(),
-                    }
-                })),
-            };
-            let ingests = Arc::new(crate::ingest_jobs::IngestJobs::new());
-            let (bus, _seen) = recording_bus();
-            let reply = process_mcp_request(
-                request,
-                Arc::new(StubEmbedder),
-                store.clone(),
-                ingests,
-                None,
-                bus,
-            )
-            .await;
-            assert_eq!(count().await, serde_json::json!(expected), "{reply}");
-        }
-    }
-
-    /// Two in-progress tasks in one namespace must not cross-attribute a
-    /// graph-first lookup: the caller root selects the task, even when the
-    /// other row has a lower id.
-    #[tokio::test]
-    async fn memories_for_file_stamps_caller_worktree_task_not_lowest_id() {
-        let (store, _rule_id) = store_with_one_rule("probe").await;
-        let vector = StubEmbedder.embed("task").await.unwrap();
-        let tmp = tempfile::tempdir().unwrap();
-        let root_a = tmp.path().join("wt-a");
-        let root_b = tmp.path().join("wt-b");
-        std::fs::create_dir_all(root_b.join(".NeuroStrata")).unwrap();
-        let ledger = root_b.join(".NeuroStrata/session_queries.json");
-
-        let task_payload = |wt: &std::path::Path| {
-            let mut p = payload("task");
-            p.memory_type = "task".to_string();
-            let wt = wt.to_string_lossy();
-            p.metadata = serde_json::json!({
-                "task": {
-                    "status": "in_progress",
-                    "worktree": wt,
-                    "session_id": wt,
-                }
-            });
-            p
-        };
-        // "task-A" sorts before "task-B": the old lowest-id fallback credited A.
-        store
-            .upsert("probe", "task-A", vector.clone(), task_payload(&root_a))
-            .await
-            .unwrap();
-        store
-            .upsert("probe", "task-B", vector, task_payload(&root_b))
-            .await
-            .unwrap();
-
-        let arguments = serde_json::json!({
-            "namespace": "probe",
-            "path": "src/lib.rs",
-            "project_root": root_b.to_string_lossy(),
-        });
-        let text = handle_memories_for_file(arguments, store.clone()).await;
-        let parsed: Value = serde_json::from_str(&text).expect("valid JSON");
-        assert_eq!(parsed["unsupported"], serde_json::json!(false), "{text}");
-
-        // #383 ledger row is still written for the queried path.
-        let doc: Value = serde_json::from_str(
-            &std::fs::read_to_string(&ledger).expect("session ledger written"),
-        )
-        .expect("valid ledger JSON");
-        assert!(
-            doc["queries"].as_array().unwrap().iter().any(|q| {
-                q["tool"] == "neurostrata_memories_for_file" && q["query"] == "src/lib.rs"
-            }),
-            "queries[] row missing: {doc}"
-        );
-
-        // The matched task is stamped; the unrelated lower-id task is not.
-        let (_, a) = store.get("probe", "task-A").await.unwrap().unwrap();
-        let (_, b) = store.get("probe", "task-B").await.unwrap().unwrap();
-        assert_eq!(
-            a.metadata["task"]["graph_queries_count"]
-                .as_i64()
-                .unwrap_or(0),
-            0
-        );
-        assert_eq!(
-            b.metadata["task"]["graph_queries_count"],
-            serde_json::json!(1)
-        );
-        assert_eq!(b.metadata["task"]["graph_queried"], serde_json::json!(true));
-
-        // A file touch with the same root credits the same task.
-        let touch = serde_json::json!({
-            "namespace": "probe", "trigger": "file_touch", "files": ["src/lib.rs"],
-            "project_root": root_b.to_string_lossy(),
-        });
-        let ledger = crate::context::delivered::DeliveredLedger::default();
-        file_touch_plan(&touch, &store, &ledger).await;
-        let (_, a) = store.get("probe", "task-A").await.unwrap().unwrap();
-        let (_, b) = store.get("probe", "task-B").await.unwrap().unwrap();
-        assert_eq!(
-            a.metadata["task"]["graph_queries_count"]
-                .as_i64()
-                .unwrap_or(0),
-            0
-        );
-        assert_eq!(
-            b.metadata["task"]["graph_queries_count"],
-            serde_json::json!(2)
-        );
-    }
+    mod lookup_tests;
 
     /// `include_ast_edges: true` bundles `related_memories` and `ast_summary`
     /// into the response; `false` (or omission relies on the default `true`)
@@ -27682,8 +27740,12 @@ mod tests {
         assert_eq!(registry_of(&store, "probe").await, None);
     }
 
+    /// Stored scalar metadata decodes to the fail-closed damaged-metadata
+    /// sentinel, which carries an access list no caller principal is admitted
+    /// by. Supersede therefore refuses with the exact missing-row sentence
+    /// (never revealing that the row exists) and leaves the row active.
     #[tokio::test]
-    async fn non_object_metadata_on_supersede_is_rejected() {
+    async fn damaged_metadata_on_supersede_fails_closed() {
         let (store, old_id) = store_with_one_rule("probe").await;
         let emb: Arc<dyn Embedder> = Arc::new(StubEmbedder);
 
@@ -27700,7 +27762,53 @@ mod tests {
             quiet_bus(),
         )
         .await;
-        assert!(reply.contains("legacy-shaped"), "got {}", reply);
+        assert_eq!(
+            reply,
+            format!("No memory with id {} in namespace probe.", old_id),
+            "damaged metadata must fail closed with the missing-row sentence"
+        );
+        assert!(!reply.contains("Successfully"), "got {}", reply);
+        assert!(!reply.contains("supersed"), "got {}", reply);
+
+        // Original still active — no silent no-op with no lineage stamps.
+        let (_, still) = store.get("probe", &old_id).await.unwrap().unwrap();
+        assert!(
+            crate::rebac::is_damaged_metadata(&still.metadata),
+            "scalar metadata must decode to the fail-closed sentinel: {:?}",
+            still.metadata
+        );
+        assert!(
+            still.metadata.get("valid_to").is_none(),
+            "must not be retired"
+        );
+    }
+
+    /// Null/empty stored metadata is the input that reaches the legacy-shaped
+    /// refusal: `parse_metadata_or_warn` keeps JSON `null` as `Value::Null`, so
+    /// `!metadata.is_object()` is true here. A non-null non-object maps to the
+    /// damaged sentinel and is denied earlier instead.
+    #[tokio::test]
+    async fn null_metadata_on_supersede_is_rejected_as_legacy_shaped() {
+        let (store, old_id) = store_with_one_rule("probe").await;
+        let emb: Arc<dyn Embedder> = Arc::new(StubEmbedder);
+
+        let mut legacy = payload("old rule");
+        legacy.metadata = serde_json::Value::Null;
+        let v = StubEmbedder.embed("old rule").await.unwrap();
+        store.upsert("probe", &old_id, v, legacy).await.unwrap();
+
+        let reply = handle_supersede_memory(
+            serde_json::json!({ "id": old_id, "namespace": "probe", "content": "new rule" }),
+            emb,
+            store.clone(),
+            quiet_bus(),
+        )
+        .await;
+        assert!(
+            reply.contains("legacy-shaped metadata (not a JSON object)"),
+            "got {}",
+            reply
+        );
 
         // Original still active — no silent no-op with no lineage stamps.
         let (_, still) = store.get("probe", &old_id).await.unwrap().unwrap();
@@ -29926,7 +30034,7 @@ mod tests {
     /// The T_DIFF escalation trigger is fed by a caller-supplied scope count,
     /// so `staged_file_count` must be a declared (optional) schema property.
     #[tokio::test]
-    async fn memories_for_file_schema_declares_optional_staged_file_count() {
+    async fn memories_for_file_schema_declares_optional_staged_file_count_and_session_id() {
         let (store, _) = store_with_one_rule("probe").await;
         let ingests = Arc::new(crate::ingest_jobs::IngestJobs::new());
         let request = JsonRpcRequest {
@@ -29953,6 +30061,16 @@ mod tests {
                 .iter()
                 .any(|v| v.as_str() == Some("staged_file_count")),
             "staged_file_count must stay optional (absent = no diff-tour trigger)"
+        );
+        // The dispatch receipt renews the claim of the session a lookup
+        // names, so a schema-driven client must be able to send `session_id`.
+        assert_eq!(
+            schema["properties"]["session_id"]["type"], "string",
+            "{schema}"
+        );
+        assert!(
+            !required.iter().any(|v| v.as_str() == Some("session_id")),
+            "session_id stays optional: {schema}"
         );
     }
 
@@ -33979,6 +34097,107 @@ mod tests {
             text.contains("Registered domains (3): auth, database-access, storage"),
             "registered domains are named: {text}"
         );
+    }
+
+    #[tokio::test]
+    async fn snapshot_hides_restricted_rows_registry_and_communities() {
+        let store: Arc<dyn VectorStore> = Arc::new(MockStore::new());
+        let embedder = StubEmbedder;
+
+        let mut public_rule = payload("public rule text");
+        public_rule.user_id = "owner".to_string();
+        public_rule.metadata = serde_json::json!({"pinned": true});
+        store
+            .upsert(
+                "probe",
+                "public-rule",
+                embedder.embed("public rule text").await.unwrap(),
+                public_rule,
+            )
+            .await
+            .unwrap();
+
+        let mut secret_rule = payload("secret rule text");
+        secret_rule.user_id = "owner".to_string();
+        secret_rule.metadata = serde_json::json!({"pinned": true, "visible_to": ["bob"]});
+        store
+            .upsert(
+                "probe",
+                "secret-rule",
+                embedder.embed("secret rule text").await.unwrap(),
+                secret_rule,
+            )
+            .await
+            .unwrap();
+
+        let registry_id = crate::registry::registry_row_id("probe");
+        let mut registry = payload("Domain registry for probe");
+        registry.user_id = "owner".to_string();
+        registry.memory_type = "fact".to_string();
+        registry.metadata = crate::registry::registry_metadata(&["restricted-domain".to_string()]);
+        registry.metadata["visible_to"] = serde_json::json!(["bob"]);
+        store
+            .upsert(
+                "probe",
+                &registry_id,
+                embedder.embed("Domain registry for probe").await.unwrap(),
+                registry,
+            )
+            .await
+            .unwrap();
+
+        let mut community = payload("restricted community summary");
+        community.user_id = "owner".to_string();
+        community.memory_type = "community_summary".to_string();
+        community.metadata = serde_json::json!({
+            "visible_to": ["bob"],
+            "community_id": 7,
+            "size": 2,
+            "top_domains": ["secret"]
+        });
+        store
+            .upsert(
+                "probe",
+                "secret-community",
+                embedder
+                    .embed("restricted community summary")
+                    .await
+                    .unwrap(),
+                community,
+            )
+            .await
+            .unwrap();
+
+        // Alice (not admin, not owner) sees only the public rule; the restricted
+        // registry row, its domain, the restricted rule and community stay hidden.
+        let alice_store = store.clone();
+        let alice_text = with_authenticated_principal_for_test("alice", async move {
+            handle_get_snapshot(serde_json::json!({ "namespace": "probe" }), alice_store)
+                .await
+                .expect("alice snapshot")
+        })
+        .await;
+        assert!(alice_text.contains("public rule text"), "{alice_text}");
+        assert!(!alice_text.contains("secret rule text"), "{alice_text}");
+        assert!(!alice_text.contains("restricted-domain"), "{alice_text}");
+        assert!(
+            !alice_text.contains("restricted community summary"),
+            "{alice_text}"
+        );
+        assert!(
+            alice_text.contains("Registered domains (0): none"),
+            "{alice_text}"
+        );
+
+        // Admin still sees the restricted registry row and its domain.
+        let admin_store = store.clone();
+        let admin_text = with_authenticated_principal_for_test("admin", async move {
+            handle_get_snapshot(serde_json::json!({ "namespace": "probe" }), admin_store)
+                .await
+                .expect("admin snapshot")
+        })
+        .await;
+        assert!(admin_text.contains("restricted-domain"), "{admin_text}");
     }
 
     #[tokio::test]
@@ -38050,6 +38269,265 @@ mod context_plan_tests {
         assert!(content.starts_with("[DEPRECATED"), "{banner}");
     }
 
+    /// A Golden Rule not visible to the caller must not be delivered (#836).
+    #[tokio::test]
+    async fn task_create_hides_golden_rule_not_visible_to_principal() {
+        let (_tmp, store, ledger) = touch_fixture().await;
+        let (vector, mut row) = store.get("ns", "rule:a").await.expect("get").expect("row");
+        row.metadata["pinned"] = json!(true);
+        store
+            .upsert("ns", "rule:a", vector, row)
+            .await
+            .expect("pin visible");
+        let restricted = MemoryPayload {
+            content: "RULE: secret rule".to_string(),
+            user_id: "alice".to_string(),
+            memory_type: "rule".to_string(),
+            agent_name: None,
+            location: "src/secret.rs".to_string(),
+            location_lines: "1-1".to_string(),
+            metadata: json!({"pinned": true, "visible_to": ["alice"]}),
+        };
+        store
+            .upsert("ns", "rule:secret", vec![0.1f32; 4], restricted)
+            .await
+            .expect("pin restricted");
+
+        // Authenticated non-admin, no principal arg: must not see restricted rule.
+        let created = with_authenticated_principal("bob", async {
+            crate::task::task_create_with_delivery(
+                json!({"namespace": "ns", "title": "check visibility"}),
+                Arc::new(LocalStubEmbedder),
+                store.clone(),
+                &ledger,
+            )
+            .await
+        })
+        .await;
+        let created: Value = serde_json::from_str(&created).expect("create json");
+        let rules = created["auto_retrieved_context"]["golden_rules"]
+            .as_array()
+            .expect("rules");
+        let ids: Vec<&str> = rules.iter().filter_map(|r| r["id"].as_str()).collect();
+        assert!(ids.contains(&"rule:a"), "visible rule missing: {ids:?}");
+        assert!(
+            !ids.contains(&"rule:secret"),
+            "restricted rule leaked to bob: {ids:?}"
+        );
+
+        // Authenticated non-admin spoofing principal=admin must still not see it.
+        let spoofed = with_authenticated_principal("bob", async {
+            crate::task::task_create_with_delivery(
+                json!({"namespace": "ns", "title": "check visibility spoof", "principal": "admin"}),
+                Arc::new(LocalStubEmbedder),
+                store.clone(),
+                &ledger,
+            )
+            .await
+        })
+        .await;
+        let spoofed: Value = serde_json::from_str(&spoofed).expect("spoof json");
+        let rules = spoofed["auto_retrieved_context"]["golden_rules"]
+            .as_array()
+            .expect("rules");
+        let ids: Vec<&str> = rules.iter().filter_map(|r| r["id"].as_str()).collect();
+        assert!(
+            !ids.contains(&"rule:secret"),
+            "restricted rule leaked via principal spoof: {ids:?}"
+        );
+
+        let created_admin = with_authenticated_principal("admin", async {
+            crate::task::task_create_with_delivery(
+                json!({"namespace": "ns", "title": "check visibility admin"}),
+                Arc::new(LocalStubEmbedder),
+                store.clone(),
+                &ledger,
+            )
+            .await
+        })
+        .await;
+        let created_admin: Value = serde_json::from_str(&created_admin).expect("create json");
+        let rules_admin = created_admin["auto_retrieved_context"]["golden_rules"]
+            .as_array()
+            .expect("rules");
+        let ids_admin: Vec<&str> = rules_admin
+            .iter()
+            .filter_map(|r| r["id"].as_str())
+            .collect();
+        assert!(
+            ids_admin.contains(&"rule:a"),
+            "visible rule missing for admin: {ids_admin:?}"
+        );
+        assert!(
+            ids_admin.contains(&"rule:secret"),
+            "restricted rule should be visible to admin: {ids_admin:?}"
+        );
+    }
+
+    /// A restricted Golden Rule must not leak to non-admin task_claim caller (#836).
+    #[tokio::test]
+    async fn task_claim_hides_golden_rule_not_visible_to_principal() {
+        let (_tmp, store, ledger) = touch_fixture().await;
+        let (vector, mut row) = store.get("ns", "rule:a").await.expect("get").expect("row");
+        row.metadata["pinned"] = json!(true);
+        store
+            .upsert("ns", "rule:a", vector, row)
+            .await
+            .expect("pin visible");
+        let restricted = MemoryPayload {
+            content: "RULE: secret rule".to_string(),
+            user_id: "alice".to_string(),
+            memory_type: "rule".to_string(),
+            agent_name: None,
+            location: "src/secret.rs".to_string(),
+            location_lines: "1-1".to_string(),
+            metadata: json!({"pinned": true, "visible_to": ["alice"]}),
+        };
+        store
+            .upsert("ns", "rule:secret", vec![0.1f32; 4], restricted)
+            .await
+            .expect("pin restricted");
+        let created = crate::task::task_create_with_delivery(
+            json!({"namespace": "ns", "title": "claim vis"}),
+            Arc::new(LocalStubEmbedder),
+            store.clone(),
+            &ledger,
+        )
+        .await;
+        let created: Value = serde_json::from_str(&created).expect("create json");
+        let id = created["id"].as_str().expect("id");
+
+        let claimed = with_authenticated_principal("bob", async {
+            crate::task::task_claim_with_delivery(
+                json!({"namespace": "ns", "id": id, "assignee": "bob", "session_id": "sess-bob"}),
+                store.clone(),
+                &ledger,
+            )
+            .await
+        })
+        .await;
+        let claimed: Value = serde_json::from_str(&claimed).expect("claim json");
+        let rules = claimed["auto_retrieved_context"]["golden_rules"]
+            .as_array()
+            .expect("rules");
+        let ids: Vec<&str> = rules.iter().filter_map(|r| r["id"].as_str()).collect();
+        assert!(ids.contains(&"rule:a"), "visible rule missing: {ids:?}");
+        assert!(
+            !ids.contains(&"rule:secret"),
+            "restricted rule leaked to bob: {ids:?}"
+        );
+    }
+
+    /// Asserts no memory id appears in two of the four context lists (#743),
+    /// and returns how many rows the lists hold.
+    fn assert_no_dupe_context_ids(ctx: &Value) -> usize {
+        let mut seen = std::collections::HashSet::new();
+        for list in [
+            "golden_rules",
+            "items",
+            "normative_memories",
+            "structural_anchors",
+        ] {
+            if let Some(arr) = ctx.get(list).and_then(Value::as_array) {
+                for row in arr {
+                    if let Some(id) = row.get("id").and_then(Value::as_str) {
+                        assert!(
+                            seen.insert(id.to_string()),
+                            "duplicate id {id} across context lists: {ctx}"
+                        );
+                    }
+                }
+            }
+        }
+        seen.len()
+    }
+
+    /// No memory id appears in two of the four context lists (#743).
+    #[tokio::test]
+    async fn task_create_and_claim_context_lists_have_no_duplicate_memory_ids() {
+        // Scoped to a principal: unscoped calls may see no rows at all, and a
+        // dedupe check over empty lists proves nothing.
+        with_authenticated_principal_for_test("admin", async {
+            let (_tmp, store, ledger) = touch_fixture().await;
+            let norm = MemoryPayload {
+                content: "RULE: norm".to_string(),
+                user_id: "u".to_string(),
+                memory_type: "rule".to_string(),
+                agent_name: None,
+                location: "src/one.rs".to_string(),
+                location_lines: "1-1".to_string(),
+                metadata: json!({"pinned": true}),
+            };
+            store
+                .upsert("ns", "rule:norm", vec![0.1f32; 4], norm)
+                .await
+                .unwrap();
+            let ast = MemoryPayload {
+                content: "fn f() {}".to_string(),
+                user_id: "u".to_string(),
+                memory_type: "code_ast".to_string(),
+                agent_name: None,
+                location: "src/one.rs".to_string(),
+                location_lines: "1-2".to_string(),
+                metadata: json!({"symbol":"f"}),
+            };
+            store
+                .upsert("ns", "ast:1", vec![0.1f32; 4], ast)
+                .await
+                .unwrap();
+
+            let created = crate::task::task_create_with_delivery(
+                json!({"namespace":"ns","title":"dedupe check"}),
+                Arc::new(LocalStubEmbedder),
+                store.clone(),
+                &ledger,
+            )
+            .await;
+            let created: Value = serde_json::from_str(&created).unwrap();
+            assert!(
+                assert_no_dupe_context_ids(&created["auto_retrieved_context"]) > 0,
+                "the context exercises the lists: {created}"
+            );
+
+            let id = created["id"].as_str().unwrap();
+            let claimed = crate::task::task_claim_with_delivery(
+                json!({"namespace":"ns","id":id,"assignee":"a","session_id":"s1"}),
+                store.clone(),
+                &ledger,
+            )
+            .await;
+            let claimed: Value = serde_json::from_str(&claimed).unwrap();
+            assert!(
+                assert_no_dupe_context_ids(&claimed["auto_retrieved_context"]) > 0,
+                "the claim context exercises the lists: {claimed}"
+            );
+        })
+        .await;
+    }
+
+    /// task_create can omit auto-retrieved context when filing for later (#743).
+    #[tokio::test]
+    async fn task_create_omits_context_when_include_context_false() {
+        let (_tmp, store, ledger) = touch_fixture().await;
+        let created = crate::task::task_create_with_delivery(
+            json!({"namespace": "ns", "title": "later task", "include_context": false}),
+            Arc::new(LocalStubEmbedder),
+            store.clone(),
+            &ledger,
+        )
+        .await;
+        let created: Value = serde_json::from_str(&created).expect("create json");
+        assert!(
+            created.get("auto_retrieved_context").is_none(),
+            "context should be omitted: {created}"
+        );
+        assert!(
+            created.get("subagent_prompt_injection").is_none(),
+            "injection should be omitted: {created}"
+        );
+        assert_eq!(created["task"]["title"], "later task");
+    }
+
     /// A Golden Rule a task_create sent whole is not sent again when the
     /// agent touches a file it governs.
     #[tokio::test]
@@ -38267,13 +38745,11 @@ mod context_plan_tests {
         assert!(touched_ids(&after, 0, "memories").is_empty(), "{after}");
     }
 
-    /// A stateless call with a session credits that session's lookup but
-    /// leaves nothing out and records nothing.
+    /// A stateless call leaves nothing out and records nothing; its lookups
+    /// leave every task row unchanged.
     #[tokio::test]
     async fn file_touch_stateless_records_nothing() {
         let (_tmp, store, ledger) = touch_fixture().await;
-        // Another session's task with a lower id: the one a lookup naming
-        // no session would credit.
         for (id, session) in [("task-0", "s2"), ("task-1", "s1")] {
             let claimed = json!({"task": {"status": "in_progress", "session_id": session}});
             seed_typed(&store, id, vec![0.1f32; 4], "task", claimed, "task").await;
@@ -38285,11 +38761,12 @@ mod context_plan_tests {
             assert!(reply.get("already_delivered").is_none(), "{reply}");
         }
         assert_eq!(ledger.epoch(&touch_scope("s1")), 0);
-        for (id, count) in [("task-0", Value::Null), ("task-1", 2.into())] {
+        for id in ["task-0", "task-1"] {
             let (_, task) = store.get("ns", id).await.unwrap().unwrap();
             assert_eq!(
-                task.metadata["task"]["graph_queries_count"], count,
-                "only the session's task is credited: {id} {}",
+                task.metadata["task"]["graph_queries_count"],
+                Value::Null,
+                "a file lookup credits no task: {id} {}",
                 task.metadata
             );
         }
@@ -39641,6 +40118,7 @@ mod snapshot_narrow_read_tests {
         full_lists: AtomicUsize,
         marked_registry_lookups: AtomicUsize,
         fail_full_lists: std::sync::atomic::AtomicBool,
+        fail_global_lists: std::sync::atomic::AtomicBool,
         /// The next N whole-namespace listings fail, then succeed. Lets a test
         /// script a transient row-read failure followed by recovery.
         fail_full_lists_remaining: AtomicUsize,
@@ -39709,6 +40187,13 @@ mod snapshot_narrow_read_tests {
             u: Option<&str>,
             mt: Option<&str>,
         ) -> anyhow::Result<Vec<SearchResult>> {
+            if ns == "global"
+                && u.is_none()
+                && mt.is_none()
+                && self.fail_global_lists.load(Ordering::SeqCst)
+            {
+                anyhow::bail!("injected global list failure");
+            }
             if ns == NS && u.is_none() && mt.is_none() {
                 self.full_lists.fetch_add(1, Ordering::SeqCst);
                 self.bracket_events
@@ -39868,6 +40353,7 @@ mod snapshot_narrow_read_tests {
             full_lists: AtomicUsize::new(0),
             marked_registry_lookups: AtomicUsize::new(0),
             fail_full_lists: std::sync::atomic::AtomicBool::new(false),
+            fail_global_lists: std::sync::atomic::AtomicBool::new(false),
             fail_full_lists_remaining: AtomicUsize::new(0),
             fail_unqualified: std::sync::atomic::AtomicBool::new(false),
             flip_generations: std::sync::atomic::AtomicBool::new(false),
@@ -39984,6 +40470,39 @@ mod snapshot_narrow_read_tests {
         assert_ne!(state["last_run_ts"], json!(last_run_ts), "the doctor ran");
     }
 
+    /// A snapshot whose public Golden Rules read fails leaves the shared
+    /// session file untouched instead of overwriting its rules with an empty
+    /// list.
+    #[tokio::test]
+    async fn a_failed_public_golden_rules_read_keeps_the_session_file() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().join("repo");
+        std::fs::create_dir_all(root.join(".NeuroStrata")).unwrap();
+        let session_file = root.join(".NeuroStrata").join("active_session.json");
+        let before = json!({
+            "task_id": "kept-task",
+            "golden_rules": ["KEEP THIS RULE"],
+        });
+        std::fs::write(&session_file, serde_json::to_string(&before).unwrap()).unwrap();
+
+        let store = counting_store_with(6, true).await;
+        store.fail_global_lists.store(true, Ordering::SeqCst);
+        let dyn_store: Arc<dyn VectorStore> = store.clone();
+        let reply = handle_get_snapshot(
+            json!({ "namespace": NS, "project_root": root.to_string_lossy() }),
+            dyn_store,
+        )
+        .await
+        .expect("the snapshot answers although the global read failed");
+        assert!(
+            reply.contains("probe::src/hot.rs#functions:hot@cc"),
+            "{reply}"
+        );
+        let after: Value =
+            serde_json::from_str(&std::fs::read_to_string(&session_file).unwrap()).unwrap();
+        assert_eq!(after, before, "a failed read must not clear the rules");
+    }
+
     /// When the generation bracket never settles, only the target section is
     /// skipped: the rest of the doctor still runs and reports (here the
     /// lifecycle delta and a failed enrichment state), and the doctor state is
@@ -40058,6 +40577,138 @@ mod snapshot_narrow_read_tests {
             state["last_run_version"],
             json!("0.0.1"),
             "the version is not advanced either"
+        );
+    }
+
+    /// The doctor report gates the enrichment state on the caller's read
+    /// access to the registry row (#932): a restricted row must not leak its
+    /// state to a stranger, while the owner and admin still see it.
+    #[tokio::test]
+    async fn snapshot_doctor_enrichment_state_requires_readable_registry_row() {
+        for (principal, expected) in [("bob", false), ("kenton", true), ("admin", true)] {
+            let inner = test_store().await;
+            let last_run_ts = chrono::Utc::now().timestamp() - 3_600;
+            put_registry(&inner, 19, last_run_ts).await;
+            let rid = crate::registry::registry_row_id(NS);
+            let (_, mut registry) = inner.get(NS, &rid).await.unwrap().expect("registry");
+            registry.user_id = "kenton".to_string();
+            registry.metadata["visible_to"] = json!(["alice"]);
+            registry.metadata["enrichment_state"] = json!({ "state": "failed" });
+            put(&inner, &rid, registry).await;
+            seed_mixed(&inner, 6).await;
+
+            let store = wrap_counting(inner);
+            let dyn_store: Arc<dyn VectorStore> = store.clone();
+            let reply = with_authenticated_principal(
+                principal,
+                handle_get_snapshot(json!({ "namespace": NS }), dyn_store),
+            )
+            .await
+            .expect("snapshot answers");
+
+            assert!(reply.contains("DOCTOR REPORT:"), "{principal}: {reply}");
+            assert_eq!(
+                reply.contains("enrichment state: failed"),
+                expected,
+                "{principal}: {reply}"
+            );
+        }
+    }
+
+    /// Snapshot readiness under authenticated admin + principal "bob" must
+    /// discover the ledger root as bob, not as admin, so a restricted root's
+    /// session ledger is never read to compute readiness counts.
+    #[tokio::test]
+    async fn snapshot_readiness_root_follows_delegated_principal() {
+        let _env = crate::daemon::project_root_env_test_lock();
+        let daemon_dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(daemon_dir.path().join(".git")).unwrap();
+        let daemon_canon = std::fs::canonicalize(daemon_dir.path()).unwrap();
+        let _root = crate::rebac::tests::EnvGuard::set(
+            "NEUROSTRATA_PROJECT_ROOT",
+            &daemon_canon.to_string_lossy(),
+        );
+
+        let project_dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(project_dir.path().join(".git")).unwrap();
+        let ledger_dir = project_dir.path().join(".NeuroStrata");
+        std::fs::create_dir_all(&ledger_dir).unwrap();
+        let ledger = json!({
+            "events": [
+                {
+                    "event_id": "f3-e1",
+                    "task_id": "task-1",
+                    "tool": "neurostrata_related",
+                    "status": "success"
+                },
+                {
+                    "event_id": "f3-e2",
+                    "task_id": "task-1",
+                    "tool": "neurostrata_search_memory",
+                    "status": "success"
+                }
+            ]
+        });
+        std::fs::write(ledger_dir.join("session_queries.json"), ledger.to_string()).unwrap();
+        let project_root = std::fs::canonicalize(project_dir.path()).unwrap();
+
+        async fn ready_store(project_root: &str) -> Arc<dyn VectorStore> {
+            let inner = test_store().await;
+            let now = chrono::Utc::now().timestamp();
+            put_registry(&inner, 1, now).await;
+            let rid = crate::registry::registry_row_id(NS);
+            let (_, mut registry) = inner.get(NS, &rid).await.unwrap().expect("registry");
+            registry.user_id = "kenton".to_string();
+            registry.metadata["visible_to"] = json!(["alice"]);
+            registry.metadata["project_root"] = json!(project_root);
+            put(&inner, &rid, registry).await;
+            seed_mixed(&inner, 6).await;
+            put(
+                &inner,
+                "f3-concept",
+                row(
+                    "concept",
+                    "kenton",
+                    "f3 visible concept",
+                    json!({"concept": {
+                        "slug": "f3-concept",
+                        "pref_label": "F3",
+                        "definition": "a readiness repro concept"
+                    }}),
+                ),
+            )
+            .await;
+            Arc::new(inner)
+        }
+
+        let bob_store = ready_store(&project_root.to_string_lossy()).await;
+        let delegated_store = ready_store(&project_root.to_string_lossy()).await;
+        let args = json!({ "namespace": NS, "principal": "bob" });
+        let bob_reply =
+            with_authenticated_principal("bob", handle_get_snapshot(args.clone(), bob_store))
+                .await
+                .expect("bob snapshot");
+        let delegated_reply =
+            with_authenticated_principal("admin", handle_get_snapshot(args, delegated_store))
+                .await
+                .expect("admin-delegated bob snapshot");
+        let line = |text: &str, needle: &str| {
+            text.lines()
+                .find(|l| l.contains(needle))
+                .map(|l| l.trim().to_string())
+                .unwrap_or_else(|| format!("<missing {needle}>"))
+        };
+        let bob_div = line(&bob_reply, "active_task_graph_tool_diversity:");
+        let delegated_div = line(&delegated_reply, "active_task_graph_tool_diversity:");
+        let bob_reads = line(&bob_reply, "recommended_reads:");
+        let delegated_reads = line(&delegated_reply, "recommended_reads:");
+        assert_eq!(
+            delegated_div, bob_div,
+            "admin-delegated bob readiness must use bob's ledger root"
+        );
+        assert_eq!(
+            delegated_reads, bob_reads,
+            "admin-delegated bob recommended_reads must match bob's"
         );
     }
 
@@ -40706,7 +41357,7 @@ mod snapshot_narrow_read_tests {
                 timed!("list_edges", store.list_edges(ns).await);
                 timed!(
                     "golden_global",
-                    crate::task::collect_golden_rules(&store, ns, Some(&[])).await
+                    crate::task::collect_golden_rules_public(&store, ns, Some(&[])).await
                 );
                 timed!(
                     "registry_get",

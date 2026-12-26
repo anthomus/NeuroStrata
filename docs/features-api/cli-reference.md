@@ -10,11 +10,36 @@ NeuroStrata provides a standalone compiled CLI binary (`neurostrata-mcp`) alongs
 
 ### `daemon`
 
-Starts the NeuroStrata MCP server (HTTP loopback on `127.0.0.1:34343` and/or stdio transport). Only one daemon instance may hold the store lock at a time. When a CLI command auto-starts the daemon, the detached process does not inherit the starting session's identity environment; caller session identity is supplied per request; a task held by a live session cannot be claimed again, and the OpenCode, Claude, Codex, OpenClaw and Hermes plugins stamp the caller's real id (the GitHub CLI install wires no `preToolUse`). File-governance MCP calls accept absolute paths, resolving equivalent relative and absolute spellings against the caller and registered project roots; pending file-touch recall requires `request_id` unless control-only (settled/forget only, no files). The daemon's startup completion-outbox recovery pass stays armed after a clean pass so a later emit failure is replayed without restart (ns-748). See [MCP & HTTP API](mcp-and-http-api.md).
+Starts the NeuroStrata MCP server (HTTP loopback on `127.0.0.1:34343` by default and/or stdio transport). The daemon and every first-party client (CLI commands, MCP proxy, setup health checks) resolve one bind/dial address: global `--addr <host:port>` (accepted before or after the subcommand) > `NEUROSTRATA_DAEMON_ADDR` > `NEUROSTRATA_DAEMON_PORT` (port-only override applied to the config-file host, or to the default host when no config field is set) > config `daemon_addr` > default `127.0.0.1:34343`. Only numeric loopback addresses (`127.0.0.0/8` and `::1`) are accepted; `localhost` and non-loopback values are refused with a `loopback-only` error naming the source before the daemon binds or a client dials. Port 0 is refused at every rung, because clients and health checks cannot reach the OS-assigned ephemeral port. `status` and daemon startup report the resolved address and deciding source as `<addr> (source: <source>)`. A CLI or environment override is recorded as `--addr` in the service unit installed by `setup`, because a service does not inherit the shell environment; a config-file or default address is resolved by the daemon itself. Only one daemon instance may hold the store lock at a time. When a CLI command auto-starts the daemon, the detached process does not inherit the starting session's identity environment; caller session identity is supplied per request; a task held by a live session cannot be claimed again, and the OpenCode, Claude, Codex, OpenClaw and Hermes plugins stamp the caller's real id (the GitHub CLI install wires no `preToolUse`). File-governance MCP calls accept absolute paths, resolving equivalent relative and absolute spellings against the caller and registered project roots; pending file-touch recall requires `request_id` unless control-only (settled/forget only, no files). The daemon's startup completion-outbox recovery pass stays armed after a clean pass so a later emit failure is replayed without restart (ns-748). See [MCP & HTTP API](mcp-and-http-api.md).
 
 ```bash
 neurostrata-mcp daemon
+neurostrata-mcp daemon --addr 127.0.0.1:34344
+NEUROSTRATA_DAEMON_ADDR=127.0.0.1:34344 neurostrata-mcp daemon
 ```
+
+#### Running two instances on one host
+
+Each instance needs its own store and token/config directory (a separate `HOME` is the simplest isolation) and a distinct loopback address. A default instance and a second instance on `127.0.0.1:34344` can run at the same time; neither reads the other's store:
+
+```bash
+# Instance A: default HOME, store, token, and address 127.0.0.1:34343
+neurostrata-mcp daemon
+
+# Instance B: isolated HOME/config/store and address 127.0.0.1:34344
+mkdir -p /tmp/neurostrata-b/.config/neurostrata
+cat > /tmp/neurostrata-b/.config/neurostrata/config.json <<'JSON'
+{"db_path": "/tmp/neurostrata-b/store.db", "daemon_addr": "127.0.0.1:34344"}
+JSON
+HOME=/tmp/neurostrata-b neurostrata-mcp --addr 127.0.0.1:34344 daemon
+
+# Clients for instance B use the same HOME and address:
+HOME=/tmp/neurostrata-b neurostrata-mcp --addr 127.0.0.1:34344 status
+```
+
+`NEUROSTRATA_DAEMON_ADDR` or `NEUROSTRATA_DAEMON_PORT` can replace `--addr`/`daemon_addr` for instance B; the config field alone also works when the clients share that `HOME`. The MCP proxy (no subcommand) uses the same resolved address, so `HOME=/tmp/neurostrata-b neurostrata-mcp --addr 127.0.0.1:34344` proxies to instance B. Never point two daemons at the same store file.
+
+Two pieces stay default-port only (a known limitation, scoped out of this change). The systemd backup timer (`scripts/backup.sh`) reads only `NEUROSTRATA_DAEMON_PORT` (default `34343`) for its health check and does not use the shared resolver, so an instance on an alternate address must not rely on that timer until `scripts/backup.sh` resolves the shared address: use the default-port instance for backups, or disable or adjust the backup timer for the alternate instance. Harness plugins also default their `endpoint` to `http://127.0.0.1:34343/mcp`; for a second instance, configure each harness plugin's `endpoint` setting to the alternate address (see [Harness Plugins](../extend/harness-plugins.md)).
 
 Startup fails before any hook, daemon, or database work when the retired `NEUROSTRATA_BUFFER_POOL_MB` variable is set or the loaded config contains `storage_hygiene.buffer_pool_mb`. The error names the exact byte replacement: `NEUROSTRATA_BUFFER_POOL_BYTES=<mb * 1048576>` or `store.buffer_pool_bytes=<mb * 1048576>`. The megabyte spellings are recognized only to produce that error, never as pool configuration; bytes-only settings govern (`neurostrata-o6d1`, `#414`). See [Building](ops/building.md).
 
@@ -22,7 +47,7 @@ The daemon keeps its idle database threads until it stops, because the engine do
 
 ### `status`
 
-Read-only preflight check reporting store health, lock holder, and whether the running daemon matches the on-disk binary build.
+Read-only preflight check reporting store health, lock holder, and whether the running daemon matches the on-disk binary build. The daemon line names the resolved address and deciding source, for example `daemon: listening on 127.0.0.1:34344 (source: --addr), answering`.
 
 ```bash
 neurostrata-mcp status
@@ -197,6 +222,14 @@ neurostrata-mcp hooks install [--force] [--namespace <ns>]
 It also writes the project marker `.NeuroStrata/config.json` at the main checkout's top, for `--namespace` or, without it, for the one namespace the harness configs, `NEUROSTRATA_NAMESPACE` and `.NeuroStrata/session_queries.json` agree on (never the folder name). When they name none or disagree, it writes no marker, still installs the hooks, and lists the candidates. When the namespace's cached root is a subfolder, or the change would stop memories matching, it writes no marker and says which `root set` to run. When another namespace's marker covers the folder, or it runs inside a split subfolder of another namespace, it installs nothing (exit 1). When the marker is in place but the cached root could not be set, it installs the hooks, prints why on stderr and exits 1. `--namespace` is also written into every harness config; without it, a namespace that a marker now covers the checkout for goes into configs that name none. Detected harness hook files (`.claude/settings.local.json`, `.codex/hooks.json`, `.github/hooks/neurostrata.json`, and `.opencode/opencode.json`) are wired idempotently for tool-guard, session lifecycle, and Working-Set GC prompt/context hooks. See [Project root](ops/project-root.md).
 The pre-push hook gates the project's configured namespace (see `namespace resolve`) and the checkout's folder name when that is a valid namespace; the pre-commit hook records against the configured namespace. The pre-push hook blocks the push when `neurostrata-mcp` is missing, when `namespace resolve` fails, or when the gate exits with anything other than 0 or 1.
 
+### `hooks install-pre-commit`
+
+Installs only the pre-commit hook in the folder git runs hooks from (`core.hooksPath` is honored). The hook warns when a staged file has no recorded lookup in `.NeuroStrata/session_queries.json`. When the project has `scripts/check-staged-quality.sh`, the hook runs it first, and a nonzero exit blocks the commit. It writes no task row.
+
+```bash
+neurostrata-mcp hooks install-pre-commit
+```
+
 ### `namespace resolve`
 
 Prints the namespace configured for a project. Order: the `namespace` of the project marker `.NeuroStrata/config.json` found from `dir` upward, then the primary CLI-agent harness's plugin config `.NeuroStrata/plugins/<harness>/neurostrata.json`, else `NEUROSTRATA_NAMESPACE` in that harness's local settings JSON (its `env` block, else a hook command in the installer's exact form `NEUROSTRATA_NAMESPACE=<ns> node "<runner>"` that runs the installer's plugin hook), then `namespace` in the other detected CLI-agent harness plugin configs, read from `dir` itself, then its checkout, else from the main checkout of a linked worktree; then `NEUROSTRATA_NAMESPACE` in the environment (surrounding quotes dropped); then the `namespace` field of `.NeuroStrata/session_queries.json`; the main checkout's folder name last (outside git, the same files in `dir` itself, then its folder name). A namespace is letters, digits, `-`, `_`, `.` and `:`, starting with a letter or digit; any other value is skipped, and a config value in quotes is not one. When harness configs name different namespaces and no marker decides, it prints a warning on stderr and uses the first in the order above (the primary harness, then the other detected harnesses in detection order). Namespaces that differ only in letter case are the same namespace. It exits non-zero with an error on stderr, so the `pre-push` hook blocks the push, when `dir` does not exist, when the project marker or a harness config exists but cannot be read or parsed (a UTF-8 byte order mark included; the error names the file), or when nothing names a namespace and the folder name is not one (a space in it, say). A relative `dir` is taken against the current directory. It opens no database and starts no daemon. The `pre-push` and `pre-commit` hooks use it; the `pre-commit` hook also sets the ledger's `namespace` field to its answer, and when the lookup fails it falls back to the ledger's field, then the folder name, with the lookup's error left on stderr.
@@ -307,6 +340,8 @@ neurostrata-mcp bus-metrics
 ### Logging
 
 All `tracing` output goes to **stderr**, never stdout. Stdout is the MCP stdio channel, so a log line there would corrupt the protocol; the process installs one subscriber at startup with ANSI escapes off, and a second install is a no-op. `RUST_LOG` sets the filter. When it is unset or cannot be parsed (for example `RUST_LOG=neurostrata_mcp=lolwut`), the filter falls back to `info` rather than failing startup or going silent.
+
+On Linux and macOS, crash breadcrumbs are files, not log lines: they go to a `crash` folder beside the database ([Crash Recovery & WAL Integrity](ops/crashes.md)).
 
 ```bash
 RUST_LOG=debug neurostrata-mcp status

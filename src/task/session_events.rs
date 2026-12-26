@@ -1,4 +1,4 @@
-//! Session lifecycle reports, served as `POST /session/event`.
+//! Session lifecycle reports, served by the MCP tool `neurostrata_session_report`.
 //!
 //! A harness plugin reports that a session started (perhaps replacing an
 //! earlier session in the same harness process, as `/clear` does), ended, or
@@ -58,7 +58,7 @@ const OCCURRED_AT_MAX_CEILING_SECS: i64 = 86_400;
 /// A reason is a short opaque label; a longer one is cut, not refused.
 const REASON_MAX_CHARS: usize = 64;
 /// The `skipped` reason of a report whose folder the namespace does not own;
-/// the route answers it with HTTP 403.
+/// the plugin reads it as a report to drop, not to retry.
 pub const FOLDER_NOT_AUTHORIZED: &str = "folder not authorized";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -158,7 +158,17 @@ impl SessionEvent {
                 .unwrap_or(false),
             excerpt: text("excerpt"),
             occurred_at: epoch_of(v.get("occurred_at")),
-            event_id: text("event_id"),
+            // The id is the replay key, compared whole and kept in handoff
+            // notes as ` [event_id:<id>]`. Only ASCII letters, digits and
+            // `.`, `_`, `:` and `-` are accepted (a UUID fits), at most 128:
+            // whitespace, brackets or control characters could make one id's
+            // marker end like another's, so such an id reads as absent and
+            // the report is judged like an older plugin's.
+            event_id: v
+                .get("event_id")
+                .and_then(Value::as_str)
+                .filter(|id| valid_event_id(id))
+                .map(str::to_string),
         }
     }
 }
@@ -251,19 +261,62 @@ pub fn begin_recall_epoch(
     ledger.begin_session_epoch(&scope, start);
 }
 
-/// The HTTP status for a reply of [`handle_session_event`]: 403 for a folder
-/// the namespace does not own; 503 when the store failed a read or a write,
-/// so the plugin keeps the report and sends it again (a replay of what did
-/// land is a no-op); else 200 (a skipped report is still accepted, so the
-/// plugin does not retry what can never succeed).
-pub fn http_status(reply: &Value) -> u16 {
-    if reply.get("skipped").and_then(Value::as_str) == Some(FOLDER_NOT_AUTHORIZED) {
-        403
-    } else if reply.get("error").is_some_and(|e| !e.is_null()) {
-        503
-    } else {
-        200
+/// Applies one lifecycle report (the `report` argument of
+/// `neurostrata_session_report`): the report itself, then the recall epoch
+/// reset. The report is read leniently: a value that is not an object reads as
+/// `{}`, which is skipped with `missing namespace` and resets nothing, so a
+/// malformed report never fails the hook that sent it.
+pub(crate) async fn handle_report(
+    req: &Value,
+    store: Arc<dyn VectorStore>,
+    delivered: &crate::context::delivered::DeliveredLedger,
+    principal: &str,
+) -> Value {
+    let empty = json!({});
+    let req = if req.is_object() { req } else { &empty };
+    let event = SessionEvent::from_json(req);
+    let recall_only = req.get("recall_only").and_then(Value::as_bool) == Some(true);
+    if recall_only {
+        // A session the plugin does not report on (a child, another folder):
+        // its recall epoch starts over and nothing else is applied. The
+        // folder check runs first: a report from a folder the namespace does
+        // not own neither resets an epoch nor is applied (F0374).
+        return match report_namespace_checked(&event, &store).await {
+            Ok(resolved_namespace) => {
+                // As the caller, like a tool call: both must reach the
+                // same scope. Resolved to the stored namespace id so the
+                // reset reaches the scope a file touch recorded (#666 V20).
+                crate::server::as_principal(principal, || {
+                    begin_recall_epoch(&event, &resolved_namespace, delivered)
+                });
+                json!({"ok": true, "recall_only": true})
+            }
+            Err(reason) => json!({
+                "ok": reason != FOLDER_NOT_AUTHORIZED,
+                "did": [],
+                "skipped": reason,
+                "recall_only": true,
+            }),
+        };
     }
+    let reply = handle_session_event(event.clone(), store.clone(), principal).await;
+    // The reset runs only for a report the daemon did not refuse: a skipped
+    // report applies nothing, not even an epoch reset (F0374). Resolve to
+    // the stored namespace id so it reaches the scope a file touch recorded
+    // (#666 V20).
+    if reply.get("skipped").is_none_or(Value::is_null) {
+        if let Some(namespace) = event
+            .namespace
+            .as_deref()
+            .filter(|ns| crate::server::check_namespace_arg(ns).is_ok())
+        {
+            let resolved_namespace = crate::server::resolve_namespace(&store, namespace).await;
+            crate::server::as_principal(principal, || {
+                begin_recall_epoch(&event, &resolved_namespace, delivered)
+            });
+        }
+    }
+    reply
 }
 
 fn reply(did: Vec<Value>, skipped: Option<&str>) -> Value {
@@ -434,7 +487,8 @@ async fn session_authorized_for_mutation(
         return Ok(false);
     }
     // Propagate scan failures so the caller returns a retryable store error
-    // (503) instead of a skipped 200 that would discard the report.
+    // (an `error` reply, which the plugin keeps) instead of a `skipped` reply
+    // that would discard the report.
     let rows = in_progress_tasks(store, namespace, now).await?;
     // The folder is already authorized for the namespace. Require that the
     // named session actually holds an in-progress claim in this namespace so
@@ -666,7 +720,17 @@ async fn replace_session(
     if moved.is_empty() && elsewhere.is_empty() {
         return;
     }
-    let golden = super::collect_golden_rules(store, namespace, None).await;
+    let golden = match super::try_collect_golden_rules_public(store, namespace).await {
+        Ok(g) => g,
+        Err(err) => {
+            tracing::warn!(
+                operation = "handover_sweep",
+                error = %err,
+                "could not read Golden Rules; leaving session files unchanged"
+            );
+            return;
+        }
+    };
     // Another folder's session file may still map `old` to a claim that
     // moved: a refresh there drops that stale entry. It adds none for `new`,
     // whose session file is the start folder's. A folder with no session
@@ -757,42 +821,48 @@ fn quoted_excerpt(excerpt: &str) -> String {
     format!("\"{}\"", cut(neutral.trim(), HANDOFF_EXCERPT_MAX_CHARS))
 }
 
-/// The bounded, control-stripped event identity written into a handoff note.
+/// The longest event id the daemon accepts; a longer one reads as absent.
+const EVENT_ID_MAX_CHARS: usize = 128;
+
+/// Whether `id` is an event id the daemon accepts: 1 to 128 ASCII letters,
+/// digits, `.`, `_`, `:` or `-`.
+fn valid_event_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= EVENT_ID_MAX_CHARS
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
+}
+
+/// The event identity written into a handoff note and kept on the claim.
+/// `SessionEvent::from_json` already refused an over-long id or one with
+/// control characters, so for a report this returns the id unchanged.
 fn safe_event_id(event_id: &str) -> String {
     event_id
         .chars()
         .filter(|c| !c.is_control())
-        .take(128)
+        .take(EVENT_ID_MAX_CHARS)
         .collect()
 }
 
-/// Whether any task the session holds already carries a handoff note for this
-/// untimed end event: a repeated end report must spare a revived claim even
-/// when that claim got no handoff on the first report.
-fn session_saw_event(rows: &[SearchResult], session: &str, event_id: &str) -> bool {
-    let safe = safe_event_id(event_id);
-    if safe.is_empty() {
+/// Whether `task` already carries a handoff note by `session` marked with
+/// this event id.
+fn task_has_event_note(task: &Value, session: &str, event_id: &str) -> bool {
+    if event_id.is_empty() {
         return false;
     }
-    let suffix = format!(" [event_id:{safe}]");
-    rows.iter().any(|row| {
-        row.payload
-            .metadata
-            .get("task")
-            .and_then(|task| task.get("history"))
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .any(|entry| {
-                entry.get("session").and_then(Value::as_str) == Some(session)
-                    && entry
-                        .get("note")
-                        .and_then(Value::as_str)
-                        .is_some_and(|note| {
-                            note.starts_with("handoff (") && note.ends_with(&suffix)
-                        })
-            })
-    })
+    let suffix = format!(" [event_id:{event_id}]");
+    task.get("history")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .any(|entry| {
+            entry.get("session").and_then(Value::as_str) == Some(session)
+                && entry
+                    .get("note")
+                    .and_then(Value::as_str)
+                    .is_some_and(|note| note.starts_with("handoff (") && note.ends_with(&suffix))
+        })
 }
 
 impl Handoff<'_> {
@@ -1392,9 +1462,6 @@ async fn note_session_tasks(
     } else {
         worked_on(&rows, session, &at)
     };
-    let saw_event = handoff
-        .event_id
-        .is_some_and(|event_id| session_saw_event(&rows, session, event_id));
     let mut rows = rows;
     // The handoff target first: a harness that exits can drop the request
     // after the first write, and a replay lands the remaining ends.
@@ -1449,6 +1516,15 @@ async fn note_session_tasks(
                         .and_then(handoff_parts)
                         .is_some_and(|(_, stamp, _)| stamp == at);
             }
+            // A report sent again under its event id is the same report even
+            // when its text changed (a compaction's excerpt is read again
+            // from a transcript that grew): this task's own note with that
+            // id makes it a repeat, so the accepted handoff stays.
+            if !repeat {
+                if let Some(id) = handoff.event_id.filter(|s| !s.is_empty()) {
+                    repeat = task_has_event_note(&value, session, &safe_event_id(id));
+                }
+            }
         }
         // A replayed end from before the claim's latest revival or claim cycle
         // is ignored: it must not re-end a claim that is active again. An
@@ -1465,22 +1541,38 @@ async fn note_session_tasks(
         let saw_claim_event = safe_end_event
             .as_deref()
             .is_some_and(|event_id| claim::saw_end_event(&held, event_id));
+        // An end whose event id this claim already applied is a replay at any
+        // stamp: a client clock ahead can make a resent end look later than
+        // the revival. One with an id this claim has not applied is a new
+        // end, even in the revival's own second (stamps are whole seconds).
+        // Both are judged from this claim's own ids and notes, never the
+        // session's other tasks, timed or untimed: after a partial write the
+        // claim that missed the end must still take it on the retry.
+        let new_end_event = safe_end_event.is_some() && !saw_claim_event;
         let replayed_end = end
-            && (claim::is_replayed_end(&held, event_at)
+            && (saw_claim_event
+                || claim::is_replayed_end(&held, event_at, new_end_event)
                 || (event_at.is_none()
                     && held.revived_at.is_some()
                     && safe_end_event.is_some()
-                    && (saw_claim_event || repeat || saw_event)));
+                    && repeat));
         let ending = end && live && !replayed_end;
-        if !is_target && !ending {
+        // Every held claim an identified end reaches keeps its id, even one
+        // it does not end (stale, or a replay): a stale claim renewed by its
+        // holder's next call reads as live, and a resend of this end must
+        // still be a replay. Only the id is recorded; neither `ended` nor the
+        // lease changes. A legacy claim has no place for it and is skipped.
+        let record_event = end && !ending && !held.legacy && !saw_claim_event;
+        let record_event = record_event.then_some(safe_end_event.as_deref()).flatten();
+        if !is_target && !ending && record_event.is_none() {
             continue;
         }
-        if repeat && !ending {
+        if repeat && !ending && record_event.is_none() {
             continue;
         }
         let write_handoff =
             is_target && !repeat && !replayed_end && replaces_handoff(&value, w.now);
-        if !write_handoff && !ending {
+        if !write_handoff && !ending && record_event.is_none() {
             continue;
         }
         let mut noted = if write_handoff {
@@ -1573,12 +1665,19 @@ async fn note_session_tasks(
                 }
             }
             claim::write_claim(task_obj_mut(&mut noted.payload), &held, None);
+        } else if let Some(event_id) = record_event {
+            claim::note_end_event(&mut held, event_id);
+            claim::write_claim(task_obj_mut(&mut noted.payload), &held, None);
         }
         keep_legacy_lease(&task, &mut noted);
         let task = noted;
         if let Err(e) = save_task(w.store, w.namespace, &task.id, vector, task.payload).await {
             tracing::warn!("session {session}: handoff on {} not saved: {e}", task.id);
             w.did.failed.push(format!("{}: {e}", task.id));
+            continue;
+        }
+        if !write_handoff && !ending {
+            // Only the event id was recorded: nothing to report.
             continue;
         }
         let mut entry = Map::new();
@@ -1886,7 +1985,8 @@ pub(crate) fn handoffs_for(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+    mod late_end_tests;
     use super::*;
     use crate::guard::testkit::StubEmbedder;
     use crate::traits::{Embedder, MemoryPayload};
@@ -2164,12 +2264,12 @@ mod tests {
 
     /// A store that fails its writes or its listing on demand. With
     /// `fail_write_id` set, only that one task's write fails — the partial
-    /// landing a 503 mid-report produces (P2-12).
-    struct FlakyStore {
-        inner: Arc<dyn VectorStore>,
-        fail_writes: AtomicBool,
-        fail_list: AtomicBool,
-        fail_write_id: std::sync::Mutex<Option<String>>,
+    /// landing an `error` reply mid-report produces (P2-12).
+    pub(crate) struct FlakyStore {
+        pub(crate) inner: Arc<dyn VectorStore>,
+        pub(crate) fail_writes: AtomicBool,
+        pub(crate) fail_list: AtomicBool,
+        pub(crate) fail_write_id: std::sync::Mutex<Option<String>>,
     }
 
     impl crate::traits::AsAny for FlakyStore {
@@ -2421,13 +2521,13 @@ mod tests {
         let end = SessionEvent::from_json(&event("end", "ses-a", &f.root()));
         let reply = handle_session_event_at(end.clone(), store.clone(), "admin", NOW + 5).await;
         assert_eq!(reply["ok"], json!(false), "{reply}");
-        assert_eq!(http_status(&reply), 503, "{reply}");
+        assert!(reply["error"].is_string(), "{reply}");
         assert!(claim_of(&f.store, "t-1").await.ended.is_none());
 
         flaky.fail_writes.store(false, Ordering::SeqCst);
         flaky.fail_list.store(true, Ordering::SeqCst);
         let reply = handle_session_event_at(end.clone(), store.clone(), "admin", NOW + 5).await;
-        assert_eq!(http_status(&reply), 503, "a failed listing: {reply}");
+        assert!(reply["error"].is_string(), "a failed listing: {reply}");
 
         flaky.fail_list.store(false, Ordering::SeqCst);
         let reply = handle_session_event_at(end.clone(), store.clone(), "admin", NOW + 6).await;
@@ -3207,6 +3307,140 @@ mod tests {
         assert!(c.ended.is_none());
     }
 
+    /// The ledger scope a /mcp file touch of `session` reads, as `admin`.
+    fn report_scope(session: &str) -> crate::context::delivered::SessionScope {
+        crate::server::as_principal("admin", || {
+            crate::context::delivered::SessionScope::new(NS, session, None)
+        })
+    }
+
+    /// Marks one key as delivered to `session`, as a file touch would.
+    fn deliver_to(ledger: &crate::context::delivered::DeliveredLedger, session: &str) {
+        use crate::context::delivered::EpochStart;
+        let scope = report_scope(session);
+        ledger.begin_epoch(&scope, EpochStart::Resume);
+        ledger.mark_delivered(&scope, &["m1#abc".to_string()]);
+    }
+
+    fn is_delivered_to(ledger: &crate::context::delivered::DeliveredLedger, s: &str) -> bool {
+        ledger.is_delivered(&report_scope(s), "m1#abc")
+    }
+
+    /// A report that is not an object reads as `{}`: skipped for a missing
+    /// namespace, and the ledger is left alone.
+    #[tokio::test]
+    async fn session_report_malformed_shapes_skip_without_a_reset() {
+        let f = fixture().await;
+        let ledger = crate::context::delivered::DeliveredLedger::default();
+        deliver_to(&ledger, "ses-a");
+        for bad in [json!(null), json!(1), json!("x"), json!([]), json!({})] {
+            let reply = handle_report(&bad, f.store.clone(), &ledger, "admin").await;
+            assert_eq!(reply["skipped"], json!("missing namespace"), "{bad}");
+            assert!(is_delivered_to(&ledger, "ses-a"), "{bad}: ledger changed");
+        }
+    }
+
+    /// A compaction through the report call stores the handoff, keeps the
+    /// claim and empties the session's delivered set.
+    #[tokio::test]
+    async fn session_report_compact_stores_a_handoff_and_clears_the_ledger() {
+        let f = fixture().await;
+        let now = chrono::Utc::now().timestamp();
+        seed(&f.store, "t-1", ("ses-a", None), &f.root(), now).await;
+        let ledger = crate::context::delivered::DeliveredLedger::default();
+        deliver_to(&ledger, "ses-a");
+        let mut ev = event("compact", "ses-a", &f.root());
+        ev["reason"] = json!("manual");
+        let reply = handle_report(&ev, f.store.clone(), &ledger, "admin").await;
+        assert_eq!(reply["ok"], json!(true), "{reply}");
+        let task = task_of(&f.store, "t-1").await;
+        assert!(notes(&task).pop().unwrap().starts_with("handoff (manual, "));
+        assert!(claim_of(&f.store, "t-1").await.ended.is_none());
+        assert!(!is_delivered_to(&ledger, "ses-a"));
+    }
+
+    /// An end through the report call ends the claim; the reply has the
+    /// report reply's fields (ok, did, skipped) and the session's set is
+    /// dropped.
+    #[tokio::test]
+    async fn session_report_end_ends_the_claim_with_the_report_reply() {
+        let f = fixture().await;
+        let now = chrono::Utc::now().timestamp();
+        seed(&f.store, "t-1", ("ses-a", None), &f.root(), now).await;
+        let ledger = crate::context::delivered::DeliveredLedger::default();
+        deliver_to(&ledger, "ses-a");
+        let reply = handle_report(
+            &event("end", "ses-a", &f.root()),
+            f.store.clone(),
+            &ledger,
+            "admin",
+        )
+        .await;
+        assert_eq!(reply["ok"], json!(true), "{reply}");
+        assert_eq!(reply["did"].as_array().unwrap().len(), 1, "{reply}");
+        assert!(reply["skipped"].is_null(), "{reply}");
+        assert!(claim_of(&f.store, "t-1").await.ended.is_some());
+        assert!(reply["error"].is_null(), "{reply}");
+    }
+
+    /// A replacing start moves the ended session's claim, answers with
+    /// handoffs as an array of objects, and clears the new session's set.
+    #[tokio::test]
+    async fn session_report_replacement_start_transfers_the_claim() {
+        let f = fixture().await;
+        let now = chrono::Utc::now().timestamp();
+        seed(&f.store, "t-1", ("ses-a", None), &f.root(), now).await;
+        let ledger = crate::context::delivered::DeliveredLedger::default();
+        let end = handle_report(
+            &event("end", "ses-a", &f.root()),
+            f.store.clone(),
+            &ledger,
+            "admin",
+        )
+        .await;
+        assert_eq!(end["ok"], json!(true), "{end}");
+        deliver_to(&ledger, "ses-c");
+        let mut start = event("start", "ses-c", &f.root());
+        start["replaces"] = json!("ses-a");
+        start["reason"] = json!("clear");
+        let reply = handle_report(&start, f.store.clone(), &ledger, "admin").await;
+        assert_eq!(reply["ok"], json!(true), "{reply}");
+        assert_eq!(claim_of(&f.store, "t-1").await.holder.session_id, "ses-c");
+        let handoffs = reply["handoffs"].as_array().expect("handoffs array");
+        assert!(handoffs.iter().all(Value::is_object), "{reply}");
+        assert!(!is_delivered_to(&ledger, "ses-c"));
+    }
+
+    /// A compaction whose write fails for one task answers with an error
+    /// (the plugin retries), still clears the ledger, and a retry that lands
+    /// clears it again.
+    #[tokio::test]
+    async fn session_report_partial_compact_clears_and_a_retry_clears_again() {
+        let f = fixture().await;
+        let now = chrono::Utc::now().timestamp();
+        seed(&f.store, "t-1", ("ses-a", None), &f.root(), now).await;
+        seed(&f.store, "t-2", ("ses-a", None), &f.root(), now).await;
+        let flaky = Arc::new(FlakyStore {
+            inner: f.store.clone(),
+            fail_writes: AtomicBool::new(true),
+            fail_list: AtomicBool::new(false),
+            fail_write_id: std::sync::Mutex::new(None),
+        });
+        let store: Arc<dyn VectorStore> = flaky.clone();
+        let ledger = crate::context::delivered::DeliveredLedger::default();
+        deliver_to(&ledger, "ses-a");
+        let mut ev = event("compact", "ses-a", &f.root());
+        ev["reason"] = json!("manual");
+        let reply = handle_report(&ev, store.clone(), &ledger, "admin").await;
+        assert!(reply["error"].is_string(), "{reply}");
+        assert!(!is_delivered_to(&ledger, "ses-a"), "cleared on a partial");
+        flaky.fail_writes.store(false, Ordering::SeqCst);
+        deliver_to(&ledger, "ses-a");
+        let reply = handle_report(&ev, store, &ledger, "admin").await;
+        assert!(reply["error"].is_null(), "{reply}");
+        assert!(!is_delivered_to(&ledger, "ses-a"), "cleared on the retry");
+    }
+
     /// REF-2: an excerpt is untrusted text from another session. It renders
     /// as one quoted line, with the delimiters chat markers are built from
     /// removed and its length reduced to the cross-session cap.
@@ -3249,7 +3483,7 @@ mod tests {
             .count()
     }
 
-    /// A report sent again (a lost answer, a 503 after part of it landed,
+    /// A report sent again (a lost answer, an `error` reply after part of it landed,
     /// two runners flushing one queue) writes its handoff once: for a
     /// compaction, which keeps the claim, and for the end of a claim that was
     /// already stale, which is noted but not ended.
@@ -3710,14 +3944,18 @@ mod tests {
         let mut ev = event("start", "ses-c", &wt);
         ev["replaces"] = json!("ses-a");
         let ok = send(&f, "admin", ev, NOW + 5).await;
-        assert_eq!(http_status(&ok), 200, "{ok}");
+        assert!(ok["error"].is_null() && ok["ok"] == json!(true), "{ok}");
         assert_eq!(claim_of(&f.store, "t-wt").await.holder.session_id, "ses-c");
 
         let foreign = git_repo();
         let fr = foreign.path().to_string_lossy().into_owned();
         seed(&f.store, "t-foreign", ("ses-x", None), &fr, NOW).await;
         let refused = send(&f, "admin", event("end", "ses-x", &fr), NOW + 5).await;
-        assert_eq!(http_status(&refused), 403, "{refused}");
+        assert_eq!(
+            refused["skipped"],
+            json!(FOLDER_NOT_AUTHORIZED),
+            "{refused}"
+        );
         assert_eq!(refused["ok"], json!(false));
         assert!(claim_of(&f.store, "t-foreign").await.ended.is_none());
         assert!(!foreign.path().join(".NeuroStrata").exists());
@@ -3754,7 +3992,7 @@ mod tests {
             let reply = send(&f, "admin", body.clone(), NOW).await;
             assert_eq!(reply["ok"], json!(true), "{body}: {reply}");
             assert_eq!(reply["skipped"], json!(why), "{body}: {reply}");
-            assert_eq!(http_status(&reply), 200);
+            assert!(reply["error"].is_null(), "{body}: {reply}");
         }
     }
 
@@ -4953,69 +5191,6 @@ mod tests {
         assert!(c.ended.is_none(), "still live after the replayed end");
         assert_eq!(handoff_count(&task_of(&f.store, "t-1").await), 1);
     }
-
-    /// A revived claim that got no handoff is still spared a repeated timed
-    /// end report.
-    #[tokio::test]
-    async fn a_replayed_end_spares_a_revived_claim_that_has_no_handoff() {
-        let f = fixture().await;
-        seed(&f.store, "t-1", ("ses-a", None), &f.root(), NOW - 60).await;
-        seed(&f.store, "t-2", ("ses-a", None), &f.root(), NOW).await;
-        let mut end = event("end", "ses-a", &f.root());
-        end["excerpt"] = json!("Done");
-        end["occurred_at"] = json!(utc(NOW + 5));
-        send(&f, "admin", end.clone(), NOW + 5).await;
-        assert_eq!(handoff_count(&task_of(&f.store, "t-1").await), 0);
-        let root = f.root();
-        assert!(
-            crate::task::resolve::renew_seen_at(
-                &f.store,
-                NS,
-                "t-1",
-                "ses-a",
-                NOW + 30,
-                Some(root.as_str()),
-                crate::task::claim::ReviveCall::Write,
-            )
-            .await,
-            "the holder's call revives"
-        );
-        let again = send(&f, "admin", end, NOW + 40).await;
-        assert_eq!(again["did"], json!([]), "{again}");
-        assert!(claim_of(&f.store, "t-1").await.ended.is_none());
-    }
-
-    /// An untimed end replayed with its event id spares a revived claim that
-    /// got no handoff on the first end.
-    #[tokio::test]
-    async fn an_untimed_replayed_end_spares_a_revived_claim_that_has_no_handoff() {
-        let f = fixture().await;
-        seed(&f.store, "t-1", ("ses-a", None), &f.root(), NOW - 60).await;
-        seed(&f.store, "t-2", ("ses-a", None), &f.root(), NOW).await;
-        let mut end = event("end", "ses-a", &f.root());
-        end["event_id"] = json!("evt-1");
-        end["excerpt"] = json!("Done");
-        send(&f, "admin", end.clone(), NOW + 5).await;
-        assert_eq!(handoff_count(&task_of(&f.store, "t-1").await), 0);
-        let root = f.root();
-        assert!(
-            crate::task::resolve::renew_seen_at(
-                &f.store,
-                NS,
-                "t-1",
-                "ses-a",
-                NOW + 30,
-                Some(root.as_str()),
-                crate::task::claim::ReviveCall::Write,
-            )
-            .await,
-            "the holder's call revives"
-        );
-        let again = send(&f, "admin", end, NOW + 40).await;
-        assert_eq!(again["did"], json!([]), "{again}");
-        assert!(claim_of(&f.store, "t-1").await.ended.is_none());
-    }
-
     /// An untimed second end with a new event id is a real second end after
     /// the claim revived.
     #[tokio::test]
@@ -5329,7 +5504,7 @@ mod tests {
         let store: Arc<dyn VectorStore> = flaky.clone();
         let end = SessionEvent::from_json(&event("end", "ses-a", &f.root()));
         let reply = handle_session_event_at(end.clone(), store.clone(), "admin", NOW + 5).await;
-        assert_eq!(http_status(&reply), 503, "{reply}");
+        assert!(reply["error"].is_string(), "{reply}");
         assert_eq!(reply["did"].as_array().unwrap().len(), 1, "{reply}");
         assert!(reply["error"].as_str().unwrap().contains("t-2"), "{reply}");
         assert!(
@@ -5369,7 +5544,7 @@ mod tests {
         let store: Arc<dyn VectorStore> = flaky.clone();
         let end = SessionEvent::from_json(&event("end", "ses-a", &f.root()));
         let reply = handle_session_event_at(end.clone(), store.clone(), "admin", NOW + 5).await;
-        assert_eq!(http_status(&reply), 503, "{reply}");
+        assert!(reply["error"].is_string(), "{reply}");
         assert_eq!(
             handoff_count(&task_of(&f.store, "t-1").await),
             1,
@@ -5447,7 +5622,7 @@ mod tests {
     }
 
     /// P3-15: a start that races the predecessor's in-flight end applies
-    /// nothing, answers retryably (503), and hands over on replay.
+    /// nothing, answers with an `error` reply (kept and retried), and hands over on replay.
     #[tokio::test]
     async fn a_start_racing_an_in_flight_end_is_retried_not_lost() {
         let f = fixture().await;
@@ -5455,7 +5630,7 @@ mod tests {
         let mut start = event("start", "ses-c", &f.root());
         start["replaces"] = json!("ses-a");
         let reply = send(&f, "admin", start.clone(), NOW + 5).await;
-        assert_eq!(http_status(&reply), 503, "{reply}");
+        assert!(reply["error"].is_string(), "{reply}");
         assert_eq!(reply["did"], json!([]), "{reply}");
         assert_eq!(claim_of(&f.store, "t-1").await.holder.session_id, "ses-a");
 

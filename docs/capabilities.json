@@ -63,7 +63,7 @@
         },
         {
           "kind": "rust_fn",
-          "file": "src/store/ladybug.rs",
+          "file": "src/store/ladybug",
           "symbol": "ontology_catalog_project"
         }
       ],
@@ -230,9 +230,9 @@
           "symbol": "note_session_tasks"
         },
         {
-          "kind": "http_route",
-          "file": "src/daemon.rs",
-          "symbol": "/session/event"
+          "kind": "mcp_tool",
+          "file": "src/server.rs",
+          "symbol": "neurostrata_session_report"
         }
       ],
       "write_path": [

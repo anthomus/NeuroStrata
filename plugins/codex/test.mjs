@@ -17,6 +17,10 @@ import {
   canonicalTempDir,
   writeMarker
 } from '../../tests/fixtures/root-marker-layout.mjs'
+import {
+  assertLeanPreToolUse,
+  runHookAgainstRecordingDaemon
+} from '../../tests/fixtures/hook-runner-daemon.mjs'
 import plugin, {
   detectTaskIntentsLocal,
   parseGuardValidate,
@@ -986,6 +990,7 @@ test('working-set GC failures and unknown events return neutral success', () => 
       'PostToolUse',
       'SessionStart',
       'UserPromptSubmit',
+      'SubagentStart',
       'UnknownEvent'
     ]) {
       assert.deepEqual(
@@ -1069,6 +1074,29 @@ test('hook runner replies in the shape of the failing event (#400)', async () =>
   }
 })
 
+test('SubagentStart reaches the launch context instead of a no-op', () => {
+  const root = canonicalTempDir('ns-codex-subagent-start-')
+  try {
+    writeCodexWorkingSetParent(root)
+    const { reply } = runCodexReply(
+      {
+        hook_event_name: 'SubagentStart',
+        session_id: 'ses-codex-gc',
+        cwd: root
+      },
+      root
+    )
+    // The daemon is unreachable: the fail-closed advisory still proves the
+    // event reached the plugin handler rather than the no-op reply.
+    assert.match(
+      reply.hookSpecificOutput?.additionalContext ?? '',
+      /task context unavailable for subagent/
+    )
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
 test('Codex manifest paths resolve from the repository root', () => {
   const repoRoot = join(dirname(CODEX_RUNNER), '..', '..')
   const manifest = JSON.parse(
@@ -1120,4 +1148,43 @@ test('cli-hook truncation cuts on grapheme clusters (F0229)', () => {
   const keptMarks = marked.slice(0, -marker.length)
   assert.equal(keptMarks, base)
   assert.ok(!/[\u0300-\u036f]/.test(keptMarks), 'lone combining mark kept')
+})
+
+test('a PreToolUse through the runner, in the Codex spelling, skips the task listing and the capability probe', async () => {
+  // One process per event: the guard resolves the session's task itself.
+  const run = await runHookAgainstRecordingDaemon({
+    runner: CODEX_RUNNER,
+    event: (root) => ({
+      hook_event_name: 'PreToolUse',
+      session_id: 'ses-codex-lean',
+      cwd: root,
+      tool_name: 'Bash',
+      tool_input: { command: 'cargo build' }
+    })
+  })
+  assertLeanPreToolUse(assert, run, 'ses-codex-lean')
+})
+
+test('session start, compact and end through the runner each post one neurostrata_session_report', async () => {
+  for (const [hook, kind] of [
+    ['SessionStart', 'start'],
+    ['PreCompact', 'compact'],
+    ['SessionEnd', 'end']
+  ]) {
+    const run = await runHookAgainstRecordingDaemon({
+      runner: CODEX_RUNNER,
+      event: (root) => ({
+        hook_event_name: hook,
+        session_id: 'ses-lc',
+        cwd: root
+      })
+    })
+    assert.equal(run.status, 0, run.stderr)
+    const reports = run.calls.filter(
+      (c) =>
+        c.method === 'tools/call' && c.name === 'neurostrata_session_report'
+    )
+    assert.equal(reports.length, 1, `${hook}: ${JSON.stringify(run.calls)}`)
+    assert.equal(reports[0].args.kind, kind, hook)
+  }
 })

@@ -127,6 +127,9 @@ pub fn resolve_principal(
 
 /// §5.6 / metadata helper — extract visible_to array as Vec<String>.
 pub fn extract_visible_to(metadata: &Value) -> Vec<String> {
+    if is_damaged_metadata(metadata) {
+        return vec![DAMAGED_METADATA_PRINCIPAL.to_string()];
+    }
     let Some(v) = metadata.get("visible_to") else {
         return Vec::new(); // absent => unrestricted
     };
@@ -162,6 +165,9 @@ pub fn extract_visible_to(metadata: &Value) -> Vec<String> {
 /// default to role "viewer"; {principal, role} objects carry their role
 /// (unknown/missing roles coerce to "viewer").
 pub fn extract_acl_with_roles(metadata: &Value) -> Vec<(String, String)> {
+    if is_damaged_metadata(metadata) {
+        return vec![(DAMAGED_METADATA_PRINCIPAL.to_string(), "viewer".to_string())];
+    }
     let Some(v) = metadata.get("visible_to") else {
         return Vec::new(); // absent => unrestricted
     };
@@ -357,8 +363,33 @@ pub fn can_execute_action_on_row(
     )
 }
 
+/// Marker key placed on a synthetic metadata object when the stored JSON was
+/// damaged/non-empty but unparseable. This must never be treated as public.
+pub const DAMAGED_METADATA_SENTINEL_KEY: &str = "__ns_damaged_metadata__";
+/// Principal token used in the synthetic ACL for damaged metadata.
+pub const DAMAGED_METADATA_PRINCIPAL: &str = "__damaged_metadata__";
+
+/// A metadata value that fails closed for non-admin visibility checks.
+pub fn damaged_metadata_sentinel() -> Value {
+    serde_json::json!({
+        DAMAGED_METADATA_SENTINEL_KEY: true,
+        "visible_to": [DAMAGED_METADATA_PRINCIPAL]
+    })
+}
+
+/// True when `metadata` is the synthetic fail-closed sentinel for damaged JSON.
+pub fn is_damaged_metadata(metadata: &Value) -> bool {
+    metadata
+        .get(DAMAGED_METADATA_SENTINEL_KEY)
+        .and_then(Value::as_bool)
+        == Some(true)
+}
+
 /// §5.6 — restricted when visible_to non-empty and lacks wildcard.
 pub fn is_restricted(metadata: &Value) -> bool {
+    if is_damaged_metadata(metadata) {
+        return true;
+    }
     let acl = extract_visible_to(metadata);
     !acl.is_empty() && !acl.iter().any(|e| e == "*")
 }
@@ -393,6 +424,24 @@ pub(crate) mod tests {
     fn allowed_stranger_restricted() {
         assert!(!allowed("bob", "alice", "viewer", &["alice".into()]));
         assert!(!allowed("bob", "alice", "editor", &["alice".into()]));
+    }
+
+    #[test]
+    fn damaged_metadata_is_fail_closed_but_admin_and_owner_pass() {
+        let damaged = damaged_metadata_sentinel();
+        assert!(is_damaged_metadata(&damaged));
+        assert!(is_restricted(&damaged));
+        assert_eq!(
+            extract_visible_to(&damaged),
+            vec![DAMAGED_METADATA_PRINCIPAL.to_string()]
+        );
+        assert_eq!(
+            extract_acl_with_roles(&damaged),
+            vec![(DAMAGED_METADATA_PRINCIPAL.to_string(), "viewer".to_string())]
+        );
+        assert!(!can_read_memory("stranger", "alice", &damaged));
+        assert!(can_read_memory("admin", "alice", &damaged));
+        assert!(can_read_memory("alice", "alice", &damaged));
     }
 
     #[test]
@@ -520,7 +569,7 @@ pub(crate) mod tests {
         pub(crate) fn empty() -> Self {
             let dir = tempfile::tempdir().expect("tempdir");
             let home = dir.path().to_path_buf();
-            let real_home = dirs::home_dir();
+            let real_home = crate::util::home_dir();
             let prev_home = std::env::var_os("HOME");
             let prev_userprofile = std::env::var_os("USERPROFILE");
             std::env::set_var("HOME", &home);
@@ -553,7 +602,7 @@ pub(crate) mod tests {
                 "USERPROFILE must resolve to the isolated test home"
             );
             assert_eq!(
-                dirs::home_dir().as_deref(),
+                crate::util::home_dir().as_deref(),
                 Some(self.home.as_path()),
                 "home resolution must not read the real user home"
             );
@@ -567,14 +616,21 @@ pub(crate) mod tests {
         }
         pub(crate) fn with_default_principal(principal: &str) -> Self {
             let g = Self::empty();
-            let cfg_dir = g.home.join(".config").join("neurostrata");
-            std::fs::create_dir_all(&cfg_dir).expect("mkdir config");
-            std::fs::write(
-                cfg_dir.join("config.json"),
-                format!(r#"{{"default_principal":"{}"}}"#, principal),
-            )
-            .expect("write config");
+            g.publish_default_principal(principal);
             g
+        }
+        pub(crate) fn publish_default_principal(&self, principal: &str) {
+            self.publish_config(&format!(r#"{{"default_principal":"{}"}}"#, principal));
+        }
+        /// Write the user config beside its final name and rename it into
+        /// place: a store opening in another test must never read it half
+        /// written.
+        pub(crate) fn publish_config(&self, contents: &str) {
+            let cfg_dir = self.home.join(".config").join("neurostrata");
+            std::fs::create_dir_all(&cfg_dir).expect("mkdir config");
+            let staged = cfg_dir.join("config.json.tmp");
+            std::fs::write(&staged, contents).expect("write config");
+            std::fs::rename(&staged, cfg_dir.join("config.json")).expect("publish config");
         }
     }
     impl Drop for HomeGuard {
@@ -600,12 +656,7 @@ pub(crate) mod tests {
         let _p = EnvGuard::unset("NEUROSTRATA_PRINCIPAL");
         let _s = EnvGuard::unset("NEUROSTRATA_STRICT_REBAC");
         assert_eq!(current_authenticated_principal(), "first-principal");
-        let cfg = home
-            .home()
-            .join(".config")
-            .join("neurostrata")
-            .join("config.json");
-        std::fs::write(&cfg, r#"{"default_principal":"second-principal"}"#).unwrap();
+        home.publish_default_principal("second-principal");
         assert_eq!(current_authenticated_principal(), "second-principal");
         home.assert_isolated();
     }
