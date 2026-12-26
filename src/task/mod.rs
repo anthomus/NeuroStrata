@@ -270,10 +270,10 @@ struct RulingRelated {
     meaning_rank: Option<usize>,
 }
 
-/// Whether the nudge or task_setup quotes a row whole: every rule, and a
-/// fact that counts as a Golden Rule ([`qualifies_as_golden_rule`]: a pinned
-/// fact, or in `global` a fact whose text starts with `RULE:`, `RULE (` or
-/// `Project Rule:`). Other rows keep the preview.
+/// Whether the nudge or task_setup quotes a row whole: every `rule` row,
+/// and a fact that counts as a Golden Rule ([`qualifies_as_golden_rule`]: a
+/// pinned fact, or in `global` a fact whose text starts with `RULE:`,
+/// `RULE (` or `Project Rule:`). Other rows keep the preview.
 fn ruling_quotes_whole(namespace: &str, payload: &MemoryPayload) -> bool {
     payload.memory_type == "rule" || qualifies_as_golden_rule(namespace, payload)
 }
@@ -46669,6 +46669,8 @@ mod tests {
         /// Fail the next `reconcile_contains_parents` call once, then forward.
         fail_reconcile_contains_parents_once: std::sync::atomic::AtomicBool,
         fail_get_id: Option<String>,
+        /// Limits `fail_get_id` to this namespace's lookups.
+        fail_get_namespace: Option<String>,
         fail_namespaces: bool,
         /// Clears this session's context while the namespaces are read.
         clear_on_namespaces: Option<(
@@ -46696,6 +46698,7 @@ mod tests {
                 fail_task_rows: false,
                 fail_reconcile_contains_parents_once: std::sync::atomic::AtomicBool::new(false),
                 fail_get_id: None,
+                fail_get_namespace: None,
                 fail_namespaces: false,
                 clear_on_namespaces: None,
             }
@@ -46844,7 +46847,12 @@ mod tests {
             namespace: &str,
             id: &str,
         ) -> anyhow::Result<Option<(Vec<f32>, MemoryPayload)>> {
-            if self.fail_get_id.as_deref() == Some(id) {
+            if self.fail_get_id.as_deref() == Some(id)
+                && self
+                    .fail_get_namespace
+                    .as_deref()
+                    .is_none_or(|ns| ns == namespace)
+            {
                 anyhow::bail!("injected get failure");
             }
             self.inner.get(namespace, id).await

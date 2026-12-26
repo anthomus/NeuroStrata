@@ -1396,10 +1396,16 @@ fn session_file_refresh_leaves_the_rules_when_the_rule_reread_fails() {
             std::fs::write(&path, serde_json::to_vec_pretty(&marked).unwrap()).unwrap();
             let bytes_before = std::fs::read(&path).unwrap();
 
-            let mut faulty = FaultStore::new(base.clone());
-            faulty.fail_get_id = Some("kept-refresh".to_string());
-            let faulty: Arc<dyn VectorStore> = Arc::new(faulty);
-            refresh_active_session_file(&faulty, root.path(), "MyProj", &golden, None, None).await;
-            assert_eq!(std::fs::read(&path).unwrap(), bytes_before);
+            // The read fails in both lookups, then only in the project's,
+            // after the global lookup succeeded.
+            for failing_namespace in [None, Some("MyProj")] {
+                let mut faulty = FaultStore::new(base.clone());
+                faulty.fail_get_id = Some("kept-refresh".to_string());
+                faulty.fail_get_namespace = failing_namespace.map(str::to_string);
+                let faulty: Arc<dyn VectorStore> = Arc::new(faulty);
+                refresh_active_session_file(&faulty, root.path(), "MyProj", &golden, None, None)
+                    .await;
+                assert_eq!(std::fs::read(&path).unwrap(), bytes_before);
+            }
         });
 }
