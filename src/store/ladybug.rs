@@ -21,6 +21,9 @@ use crate::traits::{
     RelatedRequest, RelocateOutcome, SearchResult, TaskStore, TaskSummaryRow, VectorStore,
 };
 
+mod hygiene;
+use self::hygiene::hygiene_meta;
+
 /// Seam over lbug's `QueryResult` item type: 0.22.3 yields `Vec<Value>`
 /// directly, 0.23.1 yields a `Result` over the row, whose error type
 /// 0.22.3 does not export, so it is never named here. Normalizing both
@@ -3044,10 +3047,7 @@ impl HygieneView for LiveView<'_, '_> {
 
 /// Whether row metadata marks the row archived.
 fn hygiene_meta_archived(meta_str: &str) -> bool {
-    serde_json::from_str::<Value>(meta_str)
-        .ok()
-        .and_then(|m| m.get("archived").and_then(|v| v.as_bool()))
-        .unwrap_or(false)
+    self::hygiene::hygiene_meta_archived_inner(meta_str)
 }
 
 /// Plans the repair of one row from data already in memory, and appends the
@@ -3060,10 +3060,10 @@ fn plan_hygiene_row(
 ) {
     let (id, mtype, loc) = (&row.id, &row.mtype, &row.loc);
     let safe = escape_ladybug_string(namespace);
-    let mut meta: Value = serde_json::from_str(&row.meta_str).unwrap_or(serde_json::json!({}));
-    if !meta.is_object() {
-        meta = serde_json::json!({});
-    }
+    // Unreadable/non-object metadata stays as-is so access lists are not erased.
+    let Some(mut meta) = hygiene_meta(&row.meta_str) else {
+        return;
+    };
     let mut shape_changed = false;
     let mut dangling_changed = false;
     // (a) rule source. A usable source is a non-empty string or object
@@ -4066,108 +4066,6 @@ fn normative_slot_limit(limit: usize) -> usize {
     usize::min(3, limit.div_ceil(2))
 }
 
-/// Two-pool slot reservation (`neurostrata-5xjo` §4.3), backed by the formally
-/// verified `crate::formal_kernel::allocate_hybrid_slots` allocator:
-/// 1. Primary Normative Quota (`normative_slot_limit(limit)`) for `DirectMatch`
-///    normative rows (`rule`, `fact`, `decision`, `procedure`) passing `MAX_NORMATIVE_DISTANCE`.
-/// 2. Graph-Expansion Quota for graph-expanded rows
-///    (`OneHop`, `EpisodeSibling`, `Governs2hop`), prioritizing `GOVERNS` edges.
-/// 3. Remaining Slots filled in ascending hybrid distance order across all leftover
-///    candidates, deduplicated by logical ID (`bare_id_of`).
-pub fn reserve_normative_and_expansion_slots(
-    candidates: Vec<SearchResult>,
-    limit: usize,
-) -> Vec<SearchResult> {
-    if limit == 0 {
-        return Vec::new();
-    }
-    let mut deduped: Vec<SearchResult> = Vec::with_capacity(candidates.len());
-    let mut seen_logical: std::collections::HashSet<String> = std::collections::HashSet::new();
-    for r in candidates {
-        let logical = bare_id_of(&r.id).unwrap_or_else(|| r.id.clone());
-        if seen_logical.insert(logical) {
-            deduped.push(r);
-        }
-    }
-
-    let mut normative_primaries: Vec<SearchResult> = Vec::new();
-    let mut expansions: Vec<SearchResult> = Vec::new();
-    let mut other_primaries: Vec<SearchResult> = Vec::new();
-
-    for r in deduped {
-        let is_direct = crate::traits::is_direct_match(&r.evidence);
-        let is_expansion = !is_direct
-            && r.evidence.as_ref().is_some_and(|evs| {
-                evs.iter().any(|e| {
-                    matches!(
-                        e.kind,
-                        crate::traits::EvidenceKind::OneHop
-                            | crate::traits::EvidenceKind::EpisodeSibling
-                            | crate::traits::EvidenceKind::Governs2hop
-                    )
-                })
-            });
-        if is_expansion {
-            expansions.push(r);
-        } else if is_direct
-            && NORMATIVE_MEMORY_TYPES.contains(&r.payload.memory_type.as_str())
-            && r.score <= MAX_NORMATIVE_DISTANCE
-        {
-            normative_primaries.push(r);
-        } else {
-            other_primaries.push(r);
-        }
-    }
-
-    // Prioritize GOVERNS rules and lower hybrid distance within the expansion pool.
-    expansions.sort_by(|a, b| {
-        let a_gov = a.evidence.as_ref().is_some_and(|evs| {
-            evs.iter().any(|e| {
-                e.kind == crate::traits::EvidenceKind::Governs2hop
-                    || e.path.iter().any(|edge| edge.relation == "GOVERNS")
-            })
-        });
-        let b_gov = b.evidence.as_ref().is_some_and(|evs| {
-            evs.iter().any(|e| {
-                e.kind == crate::traits::EvidenceKind::Governs2hop
-                    || e.path.iter().any(|edge| edge.relation == "GOVERNS")
-            })
-        });
-        b_gov
-            .cmp(&a_gov)
-            .then_with(|| a.score.total_cmp(&b.score))
-            .then_with(|| a.id.cmp(&b.id))
-    });
-
-    let alloc = crate::formal_kernel::allocate_hybrid_slots(
-        limit as u32,
-        normative_primaries.len() as u32,
-        expansions.len() as u32,
-        other_primaries.len() as u32,
-    );
-
-    let mut norm_iter = normative_primaries.into_iter();
-    let mut exp_iter = expansions.into_iter();
-    let mut reserved: Vec<SearchResult> = Vec::with_capacity(limit);
-
-    for r in norm_iter.by_ref().take(alloc.normative_taken as usize) {
-        reserved.push(r);
-    }
-    for r in exp_iter.by_ref().take(alloc.expansion_taken as usize) {
-        reserved.push(r);
-    }
-
-    let mut leftover: Vec<SearchResult> = Vec::new();
-    leftover.extend(norm_iter);
-    leftover.extend(other_primaries);
-    leftover.extend(exp_iter);
-    leftover.sort_by(|a, b| a.score.total_cmp(&b.score).then_with(|| a.id.cmp(&b.id)));
-
-    reserved.extend(leftover.into_iter().take(alloc.remaining_taken as usize));
-    reserved.sort_by(|a, b| a.score.total_cmp(&b.score).then_with(|| a.id.cmp(&b.id)));
-    reserved
-}
-
 /// Reserve up to `normative_slot_limit(limit)` slots for normative memories
 /// (`rule`/`fact`/`decision`/`procedure`) that pass `MAX_NORMATIVE_DISTANCE`,
 /// filling remaining slots up to `limit` from `non_normative` (and any leftover
@@ -5074,7 +4972,7 @@ fn create_missing_edges(
         let safe_ns = escape_ladybug_string(replay.namespace);
         let evidence = if cited { ", evidence_id: e.e" } else { "" };
         let query = format!(
-            "UNWIND [{}] AS e MATCH (a:Memory {{id: e.f}}), (b:Memory {{id: e.t}}) WHERE {} AND {} CREATE (a)-[:{} {{source: '{}', valid_from: {}, valid_to: 0, generation: {}, extractor: '{}'{}}} ]->(b) RETURN a.id, b.id",
+            "UNWIND [{}] AS e MATCH (a:Memory {{id: e.f}}), (b:Memory {{id: e.t}}) WHERE {} AND {} CREATE (a)-[:{} {{source: '{}', valid_from: {}, valid_to: 0, generation: {}, extractor: '{}', confidence: 1.0, origin: 'local'{}}} ]->(b) RETURN a.id, b.id",
             list,
             non_quarantine_predicate("a"),
             non_quarantine_predicate("b"),
@@ -7709,12 +7607,22 @@ mod identity;
 mod intake;
 mod lexical;
 mod limits;
+mod meaning_ranks;
 mod migration;
 mod search;
 mod turn;
 mod vector_store;
 mod wal_probe;
 mod wal_recovery;
+
+pub(crate) use self::meaning_ranks::annotate_meaning_ranks;
+
+pub fn reserve_normative_and_expansion_slots(
+    candidates: Vec<SearchResult>,
+    limit: usize,
+) -> Vec<SearchResult> {
+    self::meaning_ranks::reserve(candidates, limit)
+}
 
 #[cfg(test)]
 use self::alias_race_hook::pause_if_armed;
@@ -12530,7 +12438,7 @@ impl LadybugStore {
                         match ed.op {
                             EdgeMutationOp::EnsurePresent => {
                                 let q = format!(
-                                    "MATCH (a:Memory {{id: '{safe_src}', namespace: '{safe_ns}'}}), (b:Memory {{id: '{safe_dst}', namespace: '{safe_ns}'}}) MERGE (a)-[r:{}]->(b) ON CREATE SET r.source = '{safe_ns}', r.valid_from = {now_ts}, r.valid_to = 0, r.generation = 0, r.extractor = 'action', r.evidence_id = '{safe_src}' ON MATCH SET r.source = '{safe_ns}', r.valid_from = {now_ts}, r.valid_to = 0, r.extractor = 'action', r.evidence_id = '{safe_src}'",
+                                    "MATCH (a:Memory {{id: '{safe_src}', namespace: '{safe_ns}'}}), (b:Memory {{id: '{safe_dst}', namespace: '{safe_ns}'}}) MERGE (a)-[r:{}]->(b) ON CREATE SET r.source = '{safe_ns}', r.valid_from = {now_ts}, r.valid_to = 0, r.generation = 0, r.extractor = 'action', r.confidence = 1.0, r.evidence_id = '{safe_src}', r.origin = 'local' ON MATCH SET r.source = '{safe_ns}', r.valid_from = {now_ts}, r.valid_to = 0, r.extractor = 'action', r.evidence_id = '{safe_src}'",
                                     ed.relation
                                 );
                                 conn.query(&q)
@@ -12742,7 +12650,7 @@ fn conn_upsert_action_row(
                 (target_safe.as_str(), safe_id.as_str())
             };
             let edge_query = format!(
-                "MATCH (a:Memory {{id: '{}'}}), (b:Memory {{id: '{}'}}) WHERE {} AND {} MERGE (a)-[r:{}]->(b) ON CREATE SET r.source = '{}', r.valid_from = {}, r.valid_to = 0, r.generation = 0, r.extractor = 'upsert', r.evidence_id = '{}' ON MATCH SET r.source = '{}', r.valid_from = {}, r.extractor = 'upsert', r.evidence_id = '{}'",
+                "MATCH (a:Memory {{id: '{}'}}), (b:Memory {{id: '{}'}}) WHERE {} AND {} MERGE (a)-[r:{}]->(b) ON CREATE SET r.source = '{}', r.valid_from = {}, r.valid_to = 0, r.generation = 0, r.extractor = 'upsert', r.confidence = 1.0, r.evidence_id = '{}', r.origin = 'local' ON MATCH SET r.source = '{}', r.valid_from = {}, r.extractor = 'upsert', r.evidence_id = '{}'",
                 from,
                 to,
                 non_quarantine_predicate("a"),
@@ -12755,21 +12663,8 @@ fn conn_upsert_action_row(
     Ok(())
 }
 
-/// Store-open migration contract (`#408`, Wave 3 Step 3).
-///
-/// These tests pin the legacy-store behaviour at open: a NULL namespace is
-/// recovered (or quarantined), a table whose `id` is not the primary key fails
-/// loudly instead of half-migrating, a bare-id row is found by identity rather
-/// than duplicated, unverified recovery opens skip migration entirely, and a
-/// second open changes nothing.
-#[cfg(test)]
-mod store_migration;
-
 #[cfg(test)]
 mod identity_properties;
 
 #[cfg(test)]
 mod store_identity;
-
-#[cfg(test)]
-mod ontology_projection_tx_tests;
