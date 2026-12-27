@@ -1021,6 +1021,46 @@ const SPAWNS_WITHOUT_STORE: &[(&str, &str, &str)] = &[
             "the blocking producer walks and parses files",
         ),
         (
+            "src/server/tests/task_supersede.rs",
+            "let supersede = tokio::spawn(handle_supersede_memory(",
+            "a test supersede held at a gate while a claim races it",
+        ),
+        (
+            "src/server/tests/task_supersede.rs",
+            "let other = tokio::spawn(crate::task::handle_task_update(",
+            "a test update that waits on the supersede's locks",
+        ),
+        (
+            "src/server/tests/task_supersede.rs",
+            "let moves = tokio::spawn(async move {",
+            "a test parent move that waits on the supersede's locks",
+        ),
+        (
+            "src/server/tests/task_supersede.rs",
+            "let supersede = tokio::spawn(handle_supersede_memory(",
+            "a test supersede held during its embed",
+        ),
+        (
+            "src/server/tests/task_supersede.rs",
+            "let claim = tokio::spawn(claim_as(store.clone(), id.clone(), \"ses_b\"));",
+            "a test claim made while the supersede embeds",
+        ),
+        (
+            "src/server/tests/task_supersede.rs",
+            "let supersede = tokio::spawn(handle_supersede_memory(",
+            "a test supersede held at a gate",
+        ),
+        (
+            "src/server/tests/task_supersede.rs",
+            "let supersede = tokio::spawn(handle_supersede_memory(",
+            "a test supersede held at a gate",
+        ),
+        (
+            "src/server/tests/task_supersede.rs",
+            "let slow = tokio::spawn(handle_supersede_memory(",
+            "a test supersede slowed at a gate",
+        ),
+        (
             "src/task/tests/ruling_nudge_tests.rs",
             "std::thread::spawn(move || {",
             "a test thread with its own runtime, to show hooks stay per runtime",
@@ -1144,8 +1184,7 @@ fn every_spawned_task_names_its_store_caller() {
     fn rust_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
         for entry in std::fs::read_dir(dir).expect("read a source folder") {
             let path = entry.expect("a source entry").path();
-            // A `tests/` folder holds test modules only.
-            if path.is_dir() && !path.ends_with("tests") {
+            if path.is_dir() {
                 rust_files(&path, out);
             } else if path.extension().is_some_and(|e| e == "rs") {
                 out.push(path);

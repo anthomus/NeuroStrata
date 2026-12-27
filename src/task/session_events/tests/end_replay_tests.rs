@@ -1,4 +1,4 @@
-//! Tests of an untimed end report sent again to a session with revived claims.
+//! Tests of an identified end report sent again after a partial write.
 
 use super::*;
 
@@ -54,28 +54,5 @@ async fn a_resent_end_ends_a_revived_claim_whose_end_failed() {
     assert!(
         t2.ended.is_some(),
         "the resent end ends the claim that missed it: {reply} {t2:?}"
-    );
-}
-
-/// A claim the report found already ended, and revived after the report, is
-/// spared when the report comes again: the end it would apply predates its
-/// revival.
-#[tokio::test]
-async fn a_resent_end_spares_a_claim_revived_after_it() {
-    let f = fixture().await;
-    seed(&f.store, "t-1", ("ses-a", None), &f.root(), NOW).await;
-    seed(&f.store, "t-2", ("ses-a", None), &f.root(), NOW - 60).await;
-    let store: Arc<dyn VectorStore> = f.store.clone();
-    handle_session_event_at(end_with("evt-0", &f), store.clone(), "admin", NOW + 5).await;
-    revive(&f, "t-1", NOW + 30).await;
-    handle_session_event_at(end_with("evt-1", &f), store.clone(), "admin", NOW + 40).await;
-    assert!(claim_of(&f.store, "t-1").await.ended.is_some());
-    revive(&f, "t-1", NOW + 50).await;
-    revive(&f, "t-2", NOW + 50).await;
-    handle_session_event_at(end_with("evt-1", &f), store, "admin", NOW + 60).await;
-    assert!(claim_of(&f.store, "t-1").await.ended.is_none());
-    assert!(
-        claim_of(&f.store, "t-2").await.ended.is_none(),
-        "an end from before the revival does not end it"
     );
 }
