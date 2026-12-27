@@ -40,10 +40,13 @@ import plugin, {
   WORKING_SET_FRAME_CLOSE,
   __workingSetTest
 } from './dist/index.js'
-
-function resetModuleState() {
-  resetClientForTesting()
-}
+import {
+  handoffDaemon,
+  openStreamSession,
+  resetModuleState,
+  settle
+} from './test-support.mjs'
+import './compaction_handoff_tests.mjs'
 
 test('Plugin.define exports V2 setup and registers execute.before hook', async () => {
   assert.equal(plugin.id, 'neurostrata')
@@ -1362,11 +1365,6 @@ function stream(events) {
   }
 }
 
-async function settle(reports, count) {
-  for (let i = 0; i < 100 && reports.length < count; i++)
-    await new Promise((r) => setTimeout(r, 20))
-}
-
 test('opencode subscribes in initialize and maps end and compaction', async () => {
   const daemon = await lifecycleDaemon()
   const root = canonicalTempDir('ns-opencode-lifecycle-')
@@ -1407,12 +1405,13 @@ test('opencode subscribes in initialize and maps end and compaction', async () =
           ])
       }
     })
-    await settle(daemon.reports, 3)
+    await settle(daemon.reports, 4)
     assert.deepEqual(
       daemon.reports.map((r) => [r.kind, r.session_id, r.reason]),
       [
         ['start', 'ses_a', undefined],
         ['compact', 'ses_a', 'manual'],
+        ['start', 'ses_a', 'compact'],
         ['end', 'ses_a', 'deleted']
       ]
     )
@@ -1447,7 +1446,11 @@ test('opencode compaction without an event stream sends the nested report', asyn
     await sessionHooks.get('compaction')({ sessionID: 'ses_n' })
     assert.deepEqual(
       daemon.reports.map((r) => [r.kind, r.session_id, r.folder]),
-      [['compact', 'ses_n', root]]
+      [
+        ['compact', 'ses_n', root],
+        // The start that brings the new handoff.
+        ['start', 'ses_n', root]
+      ]
     )
   } finally {
     daemon.close()
@@ -1500,6 +1503,7 @@ test('opencode /new reports a start that replaces nothing', async () => {
 test('opencode: the hook reports a compaction once the stream has closed, also while a report is unanswered', async () => {
   const reports = []
   const held = []
+  let holding = true
   const server = http.createServer((req, res) => {
     let body = ''
     req.on('data', (c) => (body += c))
@@ -1514,7 +1518,7 @@ test('opencode: the hook reports a compaction once the stream has closed, also w
       }
       if (call) reports.push(call.report)
       // The start is left unanswered until the compaction hook has run.
-      if (call?.report?.kind === 'start') held.push(send)
+      if (holding && call?.report?.kind === 'start') held.push(send)
       else send()
     })
   })
@@ -1545,6 +1549,12 @@ test('opencode: the hook reports a compaction once the stream has closed, also w
               type: 'session.created',
               location: { directory: root },
               data: { sessionID: 'ses_kid', parentID: 'ses_c' }
+            },
+            // A subagent that started in another folder and moved here.
+            {
+              type: 'session.created',
+              location: { directory: tmpdir() },
+              data: { sessionID: 'ses_far', parentID: 'ses_other' }
             }
           ])
       }
@@ -1555,16 +1565,20 @@ test('opencode: the hook reports a compaction once the stream has closed, also w
     // before the first one is answered.
     await settle(reports, 2)
     assert.equal(reports.length, 2)
+    holding = false
     held.forEach((send) => send())
     await compacting
     await sessionHooks.get('compaction')({ sessionID: 'ses_kid' })
+    await sessionHooks.get('compaction')({ sessionID: 'ses_far' })
     assert.deepEqual(
       reports.map((r) => [r.kind, r.session_id, r.recall_only]),
       [
         ['start', 'ses_c', undefined],
         ['start', 'ses_c', undefined],
         ['compact', 'ses_c', undefined],
-        ['compact', 'ses_kid', true]
+        ['start', 'ses_c', undefined],
+        ['compact', 'ses_kid', true],
+        ['compact', 'ses_far', true]
       ]
     )
   } finally {
@@ -1648,6 +1662,40 @@ test('an opencode session sees the handoffs its start reply names', async () => 
   }
 })
 
+test('opencode starts nothing for a subagent it knows only from the saved parents', async () => {
+  const daemon = await handoffDaemon()
+  const root = canonicalTempDir('ns-opencode-compact-child-')
+  mkdirSync(join(root, '.git'))
+  mkdirSync(join(root, '.NeuroStrata'))
+  let oc
+  try {
+    oc = await openStreamSession(daemon, root)
+    oc.send('session.created', { sessionID: 'ses_child', parentID: 'ses_h' })
+    await new Promise((r) => setTimeout(r, 50))
+    await oc.close()
+    // The plugin loads again; the stream names the child only when it ends a
+    // compaction.
+    resetModuleState()
+    oc = await openStreamSession(daemon, root)
+    oc.send('session.compaction.ended', { sessionID: 'ses_child' })
+    oc.send('session.compaction.ended', { sessionID: 'ses_h' })
+    await settle(daemon.reports, 3)
+    assert.deepEqual(
+      daemon.reports.map((r) => [r.kind, r.session_id, r.recall_only]),
+      [
+        ['compact', 'ses_child', true],
+        ['compact', 'ses_h', undefined],
+        ['start', 'ses_h', undefined]
+      ]
+    )
+  } finally {
+    daemon.close()
+    await oc?.close()
+    resetModuleState()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
 test('opencode reports compaction and deletion of a session it did not see start', async () => {
   const daemon = await lifecycleDaemon()
   const root = canonicalTempDir('ns-opencode-resumed-')
@@ -1680,7 +1728,7 @@ test('opencode reports compaction and deletion of a session it did not see start
           ])
       }
     })
-    await settle(daemon.reports, 3)
+    await settle(daemon.reports, 4)
     assert.deepEqual(
       daemon.reports.map((r) => [
         r.kind,
@@ -1690,6 +1738,7 @@ test('opencode reports compaction and deletion of a session it did not see start
       ]),
       [
         ['compact', 'ses_r', 'auto', undefined],
+        ['start', 'ses_r', 'compact', undefined],
         ['compact', 'ses_x', undefined, true],
         ['end', 'ses_r', 'deleted', undefined]
       ]
@@ -1750,11 +1799,12 @@ for (const [where, sub] of [
             ])
         }
       })
-      await settle(daemon.reports, 5)
+      await settle(daemon.reports, 6)
       assert.deepEqual(
         daemon.reports.map((r) => [r.kind, r.session_id, r.recall_only]),
         [
           ['compact', 'ses_w', undefined],
+          ['start', 'ses_w', undefined],
           ['compact', 'ses_main', true],
           ['compact', 'ses_x', true],
           ['end', 'ses_w', undefined],
@@ -1798,7 +1848,7 @@ test('opencode matches events on the project folder when the context names no se
           stream([compacted('ses_here', root), compacted('ses_x', tmpdir())])
       }
     })
-    await settle(daemon.reports, 2)
+    await settle(daemon.reports, 3)
     assert.deepEqual(
       daemon.reports.map((r) => [
         r.kind,
@@ -1808,6 +1858,7 @@ test('opencode matches events on the project folder when the context names no se
       ]),
       [
         ['compact', 'ses_here', root, undefined],
+        ['start', 'ses_here', root, undefined],
         ['compact', 'ses_x', root, true]
       ]
     )
@@ -1880,21 +1931,24 @@ test('opencode reports a session as ours once an event places it here, and never
           ])
       }
     })
-    await settle(daemon.reports, 11)
+    await settle(daemon.reports, 14)
     assert.deepEqual(
       daemon.reports.map((r) => [r.kind, r.session_id, r.recall_only]),
       [
         ['compact', 'ses_late', true],
         ['compact', 'ses_late', undefined],
+        ['start', 'ses_late', undefined],
         ['end', 'ses_late', undefined],
         ['compact', 'ses_moved', true],
         ['compact', 'ses_moved', undefined],
+        ['start', 'ses_moved', undefined],
         ['end', 'ses_moved', undefined],
         ['compact', 'ses_ended', true],
         ['end', 'ses_ended', undefined],
         ['compact', 'ses_sub', true],
         ['compact', 'ses_sub3', true],
-        ['compact', 'ses_last', undefined]
+        ['compact', 'ses_last', undefined],
+        ['start', 'ses_last', undefined]
       ]
     )
     const file = join(root, '.NeuroStrata', 'active_session.json')
