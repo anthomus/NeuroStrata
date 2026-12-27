@@ -13,14 +13,21 @@ pub(crate) fn replaced_by(payload: &MemoryPayload, now: i64) -> Option<&str> {
         .filter(|_| gate::is_retired(&payload.metadata, now))
 }
 
-/// How a refusal names the task that replaced this one: its id, or, for a
-/// retired row whose `superseded_by` is set but is no task id (an array, an
-/// object, a number from a hand-edited or imported row), that marker as
-/// written. The store counts any such marker as a replacement, so the row is
-/// history either way and takes no writes.
-pub(super) fn replacement_named(payload: &MemoryPayload, now: i64) -> Option<String> {
+/// Why a write to a replaced row is refused, ending with what to do next:
+/// `verb` the replacement (Claim, Update, Complete). A retired row whose
+/// `superseded_by` is set but is no task id (an array, an object, a number
+/// from a hand-edited or imported row) is replaced too, as the store reads
+/// it, but names nothing to go to, so the refusal says so instead.
+pub(super) fn refuse_write_to_replaced(
+    id: &str,
+    payload: &MemoryPayload,
+    now: i64,
+    verb: &str,
+) -> Option<String> {
     if let Some(new) = replaced_by(payload, now) {
-        return Some(new.to_string());
+        return Some(format!(
+            "ERROR: task {id} was replaced by {new}. {verb} {new} instead."
+        ));
     }
     let marker = payload.metadata.get("superseded_by")?;
     let unreadable = match marker {
@@ -28,17 +35,17 @@ pub(super) fn replacement_named(payload: &MemoryPayload, now: i64) -> Option<Str
         Value::String(s) => !s.trim().is_empty(),
         _ => true,
     };
-    (unreadable && gate::is_retired(&payload.metadata, now))
-        .then(|| format!("an unreadable replacement (superseded_by: {marker})"))
+    (unreadable && gate::is_retired(&payload.metadata, now)).then(|| {
+        format!(
+            "ERROR: task {id} was replaced, but its superseded_by ({marker}) names no task id, \
+             so it takes no writes. Fix that field to name the replacement."
+        )
+    })
 }
 
 /// Why a replaced task can be neither claimed nor started.
 pub(super) fn refuse_replaced(task: &Task, now: i64) -> Option<String> {
-    let new = replacement_named(&task.payload, now)?;
-    Some(format!(
-        "ERROR: task {} was replaced by {new}. Claim {new} instead.",
-        task.id
-    ))
+    refuse_write_to_replaced(&task.id, &task.payload, now, "Claim")
 }
 
 /// Why a replaced task cannot be completed: the supersede closed it, and the
@@ -48,10 +55,7 @@ pub(super) fn refuse_completing_replaced(
     payload: &MemoryPayload,
     now: i64,
 ) -> Option<String> {
-    let new = replacement_named(payload, now)?;
-    Some(format!(
-        "ERROR: task {id} was replaced by {new}. Complete {new} instead."
-    ))
+    refuse_write_to_replaced(id, payload, now, "Complete")
 }
 
 /// [`load_task`] under the claim lock taken on `locked`. The read resolves the

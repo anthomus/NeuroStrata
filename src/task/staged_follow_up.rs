@@ -2,11 +2,11 @@
 
 use super::*;
 
-/// True when the parent has committed this follow-up. Reads the parent's
-/// commit list, not its current status, so reopening a parent cannot strand
-/// work the earlier completion already made visible. A missing parent keeps
-/// the child uncommitted -- the conservative default; a failed read is an
-/// error, not "not committed".
+/// True when the parent has committed this follow-up, by the rule recovery,
+/// the supersede and listings use ([`parent_commits_follow_up`]): its commit
+/// list names the child, or, with no list at all (an older completion), it is
+/// done. A missing parent keeps the child uncommitted -- the conservative
+/// default; a failed read is an error, not "not committed".
 pub(super) async fn follow_up_committed(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
@@ -14,13 +14,7 @@ pub(super) async fn follow_up_committed(
     parent_id: &str,
 ) -> Result<bool, String> {
     match store.get(namespace, parent_id).await {
-        Ok(Some((_, parent))) => Ok(parent.memory_type == "task"
-            && parent
-                .metadata
-                .get("task")
-                .and_then(|t| t.get("committed_follow_ups"))
-                .and_then(Value::as_array)
-                .is_some_and(|ids| ids.iter().any(|v| v.as_str() == Some(child_id)))),
+        Ok(Some((_, parent))) => Ok(parent_commits_follow_up(child_id, Some(&parent))),
         Ok(None) => Ok(false),
         Err(e) => Err(format!(
             "ERROR: could not read parent task {} of {}: {}",

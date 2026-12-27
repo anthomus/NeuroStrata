@@ -271,14 +271,17 @@ async fn writes_to_a_row_with_an_unreadable_replacement_are_refused() {
             store.clone(),
         )
         .await;
-        assert!(note.contains("unreadable replacement"), "{marker}: {note}");
+        assert!(
+            note.contains("names no task id") && !note.contains("instead"),
+            "{marker}: {note}"
+        );
         let claim = handle_task_claim(
             json!({ "namespace": "MyProj", "id": id, "assignee": "a", "session_id": "ses_a" }),
             store.clone(),
         )
         .await;
         assert!(
-            claim.contains("unreadable replacement"),
+            claim.contains("names no task id") && !claim.contains("instead"),
             "{marker}: {claim}"
         );
         let complete = handle_task_complete(
@@ -291,7 +294,7 @@ async fn writes_to_a_row_with_an_unreadable_replacement_are_refused() {
         .await;
         let complete = format!("{complete:?}");
         assert!(
-            complete.contains("unreadable replacement"),
+            complete.contains("names no task id") && !complete.contains("instead"),
             "{marker}: {complete}"
         );
     }

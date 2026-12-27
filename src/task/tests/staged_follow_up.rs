@@ -309,3 +309,66 @@ async fn another_parents_list_does_not_list_a_staged_child() {
         "its own parent's list commits it: {listed}"
     );
 }
+
+async fn staged_child(store: &Arc<dyn VectorStore>, parent: &str, status: &str) -> String {
+    let mut task_meta = Map::new();
+    task_meta.insert("spawned_from".to_string(), json!(parent));
+    task_meta.insert("follow_up_staged".to_string(), json!(true));
+    task_meta.insert("status".to_string(), json!(status));
+    let (child, _) = store_new_task(TaskWrite {
+        store,
+        emb: &emb(),
+        namespace: "MyProj",
+        content: "staged child",
+        user_id: "unknown",
+        agent_name: None,
+        task_meta,
+        top_level: Map::new(),
+        surface: "test_follow_up",
+    })
+    .await
+    .expect("a staged child");
+    child
+}
+
+/// A child an older build left open and flagged, under a done parent that
+/// keeps no commit list, is committed by the shared rule: listed as ready
+/// and claimable before recovery runs, as recovery would treat it.
+#[tokio::test]
+async fn a_legacy_child_listed_as_ready_can_be_claimed() {
+    let store = store_with_namespace("MyProj").await;
+    let parent = create_task(&store, "MyProj", "parent", 2).await;
+    let (vector, mut row) = store.get("MyProj", &parent).await.unwrap().unwrap();
+    row.metadata["task"]["status"] = json!("done");
+    store.upsert("MyProj", &parent, vector, row).await.unwrap();
+    let child = staged_child(&store, &parent, "open").await;
+    let ready = handle_task_list(
+        json!({ "namespace": "MyProj", "ready": true }),
+        store.clone(),
+    )
+    .await;
+    assert!(ready.contains(&child), "{ready}");
+    let claim = handle_task_claim(
+        json!({ "namespace": "MyProj", "id": child, "assignee": "a", "session_id": "ses_a" }),
+        store.clone(),
+    )
+    .await;
+    assert!(!claim.starts_with("ERROR"), "{claim}");
+}
+
+/// The snapshot hides an uncommitted staged child even when it reads in
+/// progress, as listings do, and shows its committed sibling.
+#[tokio::test]
+async fn the_snapshot_hides_an_uncommitted_claimed_child() {
+    let store = store_with_namespace("MyProj").await;
+    let parent = create_task(&store, "MyProj", "parent", 2).await;
+    let hidden = staged_child(&store, &parent, "in_progress").await;
+    let shown = staged_child(&store, &parent, "in_progress").await;
+    let (vector, mut row) = store.get("MyProj", &parent).await.unwrap().unwrap();
+    row.metadata["task"]["committed_follow_ups"] = json!([shown]);
+    store.upsert("MyProj", &parent, vector, row).await.unwrap();
+    let rows = store.list("MyProj", None, Some("task")).await.unwrap();
+    let prefix = snapshot_prefix(&rows);
+    assert!(!prefix.contains(&hidden), "{prefix}");
+    assert!(prefix.contains(&shown), "{prefix}");
+}

@@ -10358,11 +10358,13 @@ pub async fn handle_task_update(
     // included, belongs on the replacement, which is the row anyone reading
     // the work sees. Checked before the holder check, whose refusal would
     // send the caller to wait for a task that is history.
-    if let Some(new) = replacement_named(&task.payload, read_at) {
-        if target == Some(Status::InProgress) && from != Status::InProgress {
-            return format!("ERROR: task {id} was replaced by {new}. Claim {new} instead.");
-        }
-        return format!("ERROR: task {id} was replaced by {new}. Update {new} instead.");
+    let verb = if target == Some(Status::InProgress) && from != Status::InProgress {
+        "Claim"
+    } else {
+        "Update"
+    };
+    if let Some(refused) = refuse_write_to_replaced(&id, &task.payload, read_at, verb) {
+        return refused;
     }
     // A staged follow-up can still be deleted by its parent's rollback. Refuse
     // every mutation until that completion commits, so an update cannot turn
@@ -13936,6 +13938,11 @@ pub fn snapshot_prefix(memories: &[SearchResult]) -> String {
         // not judge them. Offering one as claimed work would send an agent
         // to release a claim that no longer blocks anything.
         if gate::is_retired(&m.payload.metadata, now) {
+            continue;
+        }
+        // Uncommitted staged work is hidden here as in listings: claimed or
+        // not, every write to it is refused until its parent commits it.
+        if follow_up_is_staged(&m.payload) && !committed.contains(&m.id) {
             continue;
         }
         match gate::task_status(m) {
