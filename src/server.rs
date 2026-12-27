@@ -8159,6 +8159,10 @@ async fn get_snapshot_reading_with_delivery(
             .await
     }
     .map_err(|_| "Failed to list memories or namespace does not exist.".to_string())?;
+    // Which staged children their parents committed is judged before any
+    // row is filtered out: a parent the caller cannot see, or an archived
+    // one, still commits its child.
+    let committed_follow_ups = crate::task::committed_follow_ups(&all_memories);
     // Visibility gate before any caller-facing derivation (root/hooks/domains/
     // lists/communities). Admin/owner unchanged by can_read_memory.
     all_memories.retain(|r| {
@@ -8250,7 +8254,7 @@ async fn get_snapshot_reading_with_delivery(
     // Computed before the top-5 cut below: tasks are never the highest-access
     // rows, and section 6.1 requires the Zero-Action Start header on every
     // snapshot regardless of what the body holds.
-    let task_head = crate::task::snapshot_prefix(&all_memories);
+    let task_head = crate::task::snapshot_prefix_with(&all_memories, &committed_follow_ups);
 
     // Computed off the pre-truncation list too: a procedure is worth surfacing
     // whether or not it made the top-5 by access count, and a procedure nobody
@@ -8365,8 +8369,13 @@ async fn get_snapshot_reading_with_delivery(
         // Computed after the renewal above (P3-16): one reply must not show
         // a task as both an ended folder claim and the caller's kept claim.
         if let Some(session) = session_id.as_deref() {
-            let handoffs =
-                crate::task::session_events::handoffs_for(&all_memories, session, root_str, now);
+            let handoffs = crate::task::session_events::handoffs_for(
+                &all_memories,
+                session,
+                root_str,
+                now,
+                Some(&committed_follow_ups),
+            );
             handoffs_line = format!(
                 "handoffs: {}",
                 serde_json::to_string(&handoffs).unwrap_or_else(|_| "[]".to_string())

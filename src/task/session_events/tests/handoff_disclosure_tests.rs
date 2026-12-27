@@ -248,7 +248,7 @@ fn handoff_snapshot_ordering_preserves_input_order() {
     let older = handoff_row("t-older", "ses-a", Some("/repo/one"), Some(NOW - 10), NOW);
     let newer = handoff_row("t-newer", "ses-b", Some("/repo/one"), Some(NOW - 1), NOW);
     // newer appears first in input; output must not re-sort by recency.
-    let shown = handoffs_for(&[newer, older], "ses-x", "/repo/one", NOW);
+    let shown = handoffs_for(&[newer, older], "ses-x", "/repo/one", NOW, None);
     let ids: Vec<&str> = shown.iter().filter_map(|h| h["task_id"].as_str()).collect();
     assert_eq!(ids, vec!["t-newer", "t-older"], "input order preserved");
 }
@@ -292,7 +292,7 @@ fn handoffs_for_bounds_disclosure_by_folder_age_and_count() {
         own_ended,
         other_ended_elsewhere,
     ];
-    let shown = handoffs_for(&rows, "ses-new", "/repo/one", NOW);
+    let shown = handoffs_for(&rows, "ses-new", "/repo/one", NOW, None);
     let ids: Vec<&str> = shown.iter().filter_map(|h| h["task_id"].as_str()).collect();
     // A stored empty worktree is no folder, not a folder named "" (#746).
     assert_eq!(
@@ -315,7 +315,31 @@ fn handoffs_for_bounds_disclosure_by_folder_age_and_count() {
         .map(|i| handoff_row(&format!("t-{i}"), "ses-new", Some("/repo/one"), None, NOW))
         .collect();
     assert_eq!(
-        handoffs_for(&many, "ses-new", "/repo/one", NOW).len(),
+        handoffs_for(&many, "ses-new", "/repo/one", NOW, None).len(),
         HANDOFF_MAX_ITEMS
     );
+}
+
+/// An uncommitted staged child's handoff stays hidden, as its task line
+/// does; a committed sibling's is shown. With no commit set (unread), the
+/// filter is skipped.
+#[test]
+fn handoffs_leave_out_an_uncommitted_staged_child() {
+    let staged = |id: &str| {
+        let mut row = handoff_row(id, "ses-a", Some("/repo/one"), Some(NOW - 10), NOW);
+        row.payload.metadata["task"]["follow_up_staged"] = json!(true);
+        row
+    };
+    let rows = [staged("t-hidden"), staged("t-shown")];
+    let committed: std::collections::HashSet<String> = ["t-shown".to_string()].into();
+    let ids = |shown: Vec<Value>| -> Vec<String> {
+        shown
+            .iter()
+            .filter_map(|h| h["task_id"].as_str().map(String::from))
+            .collect()
+    };
+    let shown = handoffs_for(&rows, "ses-x", "/repo/one", NOW, Some(&committed));
+    assert_eq!(ids(shown), vec!["t-shown"]);
+    let unread = handoffs_for(&rows, "ses-x", "/repo/one", NOW, None);
+    assert_eq!(ids(unread), vec!["t-hidden", "t-shown"]);
 }

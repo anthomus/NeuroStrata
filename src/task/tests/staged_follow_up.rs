@@ -372,3 +372,20 @@ async fn the_snapshot_hides_an_uncommitted_claimed_child() {
     assert!(!prefix.contains(&hidden), "{prefix}");
     assert!(prefix.contains(&shown), "{prefix}");
 }
+
+/// The snapshot judges commitment from rows read before any filter, so a
+/// committed child stays listed when the caller cannot see its parent.
+#[tokio::test]
+async fn the_snapshot_keeps_a_child_whose_parent_is_filtered_out() {
+    let store = store_with_namespace("MyProj").await;
+    let parent = create_task(&store, "MyProj", "parent", 2).await;
+    let child = staged_child(&store, &parent, "in_progress").await;
+    let (vector, mut row) = store.get("MyProj", &parent).await.unwrap().unwrap();
+    row.metadata["task"]["committed_follow_ups"] = json!([child]);
+    store.upsert("MyProj", &parent, vector, row).await.unwrap();
+    let all = store.list("MyProj", None, Some("task")).await.unwrap();
+    let committed = committed_follow_ups(&all);
+    let without_parent: Vec<_> = all.into_iter().filter(|r| r.id != parent).collect();
+    assert!(!snapshot_prefix(&without_parent).contains(&child));
+    assert!(snapshot_prefix_with(&without_parent, &committed).contains(&child));
+}

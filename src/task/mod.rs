@@ -1080,7 +1080,7 @@ fn task_statuses(memories: &[SearchResult]) -> HashMap<String, Status> {
 /// parent does not clear it, so a committed child stays eligible even when
 /// its parent is no longer done. An id missing here is staged work from an
 /// uncommitted completion and must stay invisible and unclaimable.
-fn committed_follow_ups(memories: &[SearchResult]) -> HashSet<String> {
+pub(crate) fn committed_follow_ups(memories: &[SearchResult]) -> HashSet<String> {
     let by_id: HashMap<&str, &MemoryPayload> = memories
         .iter()
         .filter(|m| gate::is_task(m))
@@ -13925,8 +13925,17 @@ pub async fn handle_task_validate(args: Value, store: Arc<dyn VectorStore>) -> S
 /// claimed and ready work. Every session starts inside the task system
 /// because the mandatory pre-flight tool carries it.
 pub fn snapshot_prefix(memories: &[SearchResult]) -> String {
+    snapshot_prefix_with(memories, &committed_follow_ups(memories))
+}
+
+/// [`snapshot_prefix`] with the committed staged children judged beforehand,
+/// from rows read before any visibility or archive filter, so a parent the
+/// caller cannot see still commits its child.
+pub(crate) fn snapshot_prefix_with(
+    memories: &[SearchResult],
+    committed: &HashSet<String>,
+) -> String {
     let statuses = task_statuses(memories);
-    let committed = committed_follow_ups(memories);
     let now = chrono::Utc::now().timestamp();
     let mut claimed: Vec<&SearchResult> = Vec::new();
     let mut ready: Vec<&SearchResult> = Vec::new();
@@ -13947,7 +13956,7 @@ pub fn snapshot_prefix(memories: &[SearchResult]) -> String {
         }
         match gate::task_status(m) {
             Status::InProgress => claimed.push(m),
-            Status::Open if is_ready(&m.id, &m.payload, &statuses, &committed) => ready.push(m),
+            Status::Open if is_ready(&m.id, &m.payload, &statuses, committed) => ready.push(m),
             _ => {}
         }
     }

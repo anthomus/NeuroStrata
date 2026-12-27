@@ -652,7 +652,21 @@ pub(crate) async fn handle_session_event_at(
                 }
             };
             let mut out = did.into_reply();
-            out["handoffs"] = json!(handoffs_for(&rows, session, &root.to_string_lossy(), now));
+            // Parents are not in progress, so the commit lists come from a
+            // listing of every task; unread, the filter is skipped.
+            let committed = store
+                .list(&namespace, None, Some("task"))
+                .await
+                .ok()
+                .map(|all| super::committed_follow_ups(&all));
+            let folder = root.to_string_lossy();
+            out["handoffs"] = json!(handoffs_for(
+                &rows,
+                session,
+                &folder,
+                now,
+                committed.as_ref()
+            ));
             return out;
         }
         SessionEventKind::End => {
@@ -1975,10 +1989,18 @@ pub(crate) fn handoffs_for(
     session: &str,
     folder: &str,
     now: i64,
+    committed: Option<&std::collections::HashSet<String>>,
 ) -> Vec<Value> {
     let mut out = Vec::new();
     for row in rows {
         if gate::task_status(row) != Status::InProgress {
+            continue;
+        }
+        // Uncommitted staged work stays hidden, as in listings and the
+        // snapshot's task lines; `None` when the commit lists were unread.
+        if committed
+            .is_some_and(|c| super::follow_up_is_staged(&row.payload) && !c.contains(&row.id))
+        {
             continue;
         }
         let Some(value) = row.payload.metadata.get("task") else {

@@ -39,11 +39,11 @@ pub(super) fn follow_up_is_staged(payload: &MemoryPayload) -> bool {
 
 /// True when a follow-up may be read as work. A child with no staged flag is
 /// already committed work (a legacy child from before the protocol: hiding it
-/// after an upgrade would strand it). A flagged child needs its parent's
-/// commit list to name it, so a flagged row with no parent stays parked; a
-/// flagged child of a done parent with no list waits for recovery, which
-/// opens it. A failed read of the parent is returned as the error, so the
-/// caller reports it instead of a staged-child refusal.
+/// after an upgrade would strand it). A flagged child is judged by
+/// [`parent_commits_follow_up`], including its done-parent fallback when the
+/// parent keeps no list; a flagged row with no parent stays parked. A failed
+/// read of the parent is returned as the error, so the caller reports it
+/// instead of a staged-child refusal.
 pub(super) async fn follow_up_may_proceed(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
@@ -104,9 +104,8 @@ pub(super) fn staged_parent_phrase(payload: &MemoryPayload) -> String {
 }
 
 /// Whether a parent row commits the staged child `child_id`: the one rule
-/// shared by recovery and the supersede. Claims, updates and completions
-/// require the commit list to name the child (see [`follow_up_may_proceed`]).
-/// Only a task row can be a parent. The parent's commit
+/// shared by recovery, the supersede, claims, updates, completions, listings,
+/// the board and the snapshot. Only a task row can be a parent. The parent's commit
 /// list decides when it has one: the child is committed when the list names
 /// it, and a list that leaves it out means the completion that staged it
 /// never committed. A list that is not an array is unreadable and commits
