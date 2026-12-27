@@ -1299,3 +1299,45 @@ async fn guard_validate_does_not_count_a_replaced_task() {
         "{replaced}"
     );
 }
+
+/// The snapshot judges staged children before it drops archived rows: a
+/// committed child whose parent is archived stays in its task lines, while
+/// an uncommitted sibling is left out.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_snapshot_keeps_a_committed_child_of_an_archived_parent() {
+    let (store, _) = store_with_one_rule("ns").await;
+    let vector = StubEmbedder.embed("task").await.unwrap();
+    let row = |content: &str, task: Value| {
+        let mut p = payload(content);
+        p.memory_type = "task".to_string();
+        p.metadata = serde_json::json!({ "task": task });
+        p
+    };
+    let mut parent = row(
+        "parent",
+        serde_json::json!({ "status": "done", "committed_follow_ups": ["child-kept"] }),
+    );
+    parent.metadata["archived"] = serde_json::json!(true);
+    store
+        .upsert("ns", "parent", vector.clone(), parent)
+        .await
+        .unwrap();
+    for id in ["child-kept", "child-hidden"] {
+        let child = row(
+            id,
+            serde_json::json!({
+                "status": "in_progress", "assignee": "a", "session_id": "ses-s",
+                "follow_up_staged": true, "spawned_from": "parent"
+            }),
+        );
+        store.upsert("ns", id, vector.clone(), child).await.unwrap();
+    }
+    let text = handle_get_snapshot(serde_json::json!({ "namespace": "ns" }), store.clone())
+        .await
+        .expect("snapshot");
+    // The task lines sit before the readiness section; the body after it
+    // lists top rows, tasks among them, which this test does not judge.
+    let head = text.split("### Graph & Ontology Readiness").next().unwrap();
+    assert!(head.contains("child-kept"), "{text}");
+    assert!(!head.contains("child-hidden"), "{text}");
+}

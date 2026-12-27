@@ -643,30 +643,22 @@ pub(crate) async fn handle_session_event_at(
                 )
                 .await;
             }
-            // The start frame shows where this session's work stopped.
-            let rows = match in_progress_tasks(&store, &namespace, now).await {
-                Ok(rows) => rows,
+            // The start frame shows where this session's work stopped. One
+            // listing gives both the held rows and the parents' commit lists,
+            // so a failed read reports and shows nothing.
+            let (rows, committed) = match store.list(&namespace, None, Some("task")).await {
+                Ok(all) => {
+                    let committed = super::committed_follow_ups(&all);
+                    (in_progress_of(all, now), committed)
+                }
                 Err(e) => {
-                    did.failed.push(e);
-                    Vec::new()
+                    did.failed.push(format!("listing the tasks failed: {e}"));
+                    (Vec::new(), Default::default())
                 }
             };
             let mut out = did.into_reply();
-            // Parents are not in progress, so the commit lists come from a
-            // listing of every task; unread, the filter is skipped.
-            let committed = store
-                .list(&namespace, None, Some("task"))
-                .await
-                .ok()
-                .map(|all| super::committed_follow_ups(&all));
             let folder = root.to_string_lossy();
-            out["handoffs"] = json!(handoffs_for(
-                &rows,
-                session,
-                &folder,
-                now,
-                committed.as_ref()
-            ));
+            out["handoffs"] = json!(handoffs_for(&rows, session, &folder, now, &committed));
             return out;
         }
         SessionEventKind::End => {
@@ -1415,14 +1407,18 @@ async fn in_progress_tasks(
         .list(namespace, None, Some("task"))
         .await
         .map_err(|e| format!("listing the tasks failed: {e}"))?;
-    Ok(rows
-        .into_iter()
+    Ok(in_progress_of(rows, now))
+}
+
+/// The live, in-progress task rows of a listing.
+fn in_progress_of(rows: Vec<SearchResult>, now: i64) -> Vec<SearchResult> {
+    rows.into_iter()
         .filter(|r| {
             gate::is_task(r)
                 && !gate::is_retired(&r.payload.metadata, now)
                 && gate::task_status(r) == Status::InProgress
         })
-        .collect())
+        .collect()
 }
 
 /// What a handoff reports: `ended` only when the session's end was actually
@@ -1989,7 +1985,7 @@ pub(crate) fn handoffs_for(
     session: &str,
     folder: &str,
     now: i64,
-    committed: Option<&std::collections::HashSet<String>>,
+    committed: &std::collections::HashSet<String>,
 ) -> Vec<Value> {
     let mut out = Vec::new();
     for row in rows {
@@ -1997,10 +1993,8 @@ pub(crate) fn handoffs_for(
             continue;
         }
         // Uncommitted staged work stays hidden, as in listings and the
-        // snapshot's task lines; `None` when the commit lists were unread.
-        if committed
-            .is_some_and(|c| super::follow_up_is_staged(&row.payload) && !c.contains(&row.id))
-        {
+        // snapshot's task lines.
+        if super::follow_up_is_staged(&row.payload) && !committed.contains(&row.id) {
             continue;
         }
         let Some(value) = row.payload.metadata.get("task") else {
@@ -2050,6 +2044,7 @@ pub(crate) mod tests {
     mod replaced_task_tests;
     mod session_file_evidence_tests;
     mod session_file_read_tests;
+    mod staged_child_tests;
     use super::*;
     use crate::guard::testkit::StubEmbedder;
     use crate::task::load_task;

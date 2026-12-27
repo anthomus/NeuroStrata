@@ -7962,15 +7962,36 @@ async fn snapshot_full_rows(
     include_archived: bool,
     principal: &str,
 ) -> Result<(Vec<SearchResult>, Vec<String>), String> {
+    let (rows, domains, _) =
+        snapshot_full_read(store, namespace, include_archived, principal).await?;
+    Ok((rows, domains))
+}
+
+/// [`snapshot_full_rows`] plus the staged children their parents committed,
+/// judged from the same read before any row is filtered out.
+async fn snapshot_full_read(
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+    include_archived: bool,
+    principal: &str,
+) -> Result<
+    (
+        Vec<SearchResult>,
+        Vec<String>,
+        std::collections::HashSet<String>,
+    ),
+    String,
+> {
     let mut rows = store
         .list(namespace, None, None)
         .await
         .map_err(|_| "Failed to list memories or namespace does not exist.".to_string())?;
+    let committed = crate::task::committed_follow_ups(&rows);
     rows.retain(|r| {
         crate::rebac::can_read_memory(principal, &r.payload.user_id, &r.payload.metadata)
     });
     let registered_domains = snapshot_visible_rows(&mut rows, include_archived);
-    Ok((rows, registered_domains))
+    Ok((rows, registered_domains, committed))
 }
 
 /// The migration notice for a narrow-read snapshot. Unqualified ids are only
@@ -8162,7 +8183,7 @@ async fn get_snapshot_reading_with_delivery(
     // Which staged children their parents committed is judged before any
     // row is filtered out: a parent the caller cannot see, or an archived
     // one, still commits its child.
-    let committed_follow_ups = crate::task::committed_follow_ups(&all_memories);
+    let mut committed_follow_ups = crate::task::committed_follow_ups(&all_memories);
     // Visibility gate before any caller-facing derivation (root/hooks/domains/
     // lists/communities). Admin/owner unchanged by can_read_memory.
     all_memories.retain(|r| {
@@ -8236,8 +8257,10 @@ async fn get_snapshot_reading_with_delivery(
     // A namespace whose knowledge rows cannot decide the top five or the
     // domain strap on their own is read whole, as before.
     if !full_read && !snapshot_rows_suffice(&all_memories, now, namespace, mode, &requested_slugs) {
-        (all_memories, registered_domains) =
-            snapshot_full_rows(&store, namespace, include_archived, &snapshot_principal).await?;
+        // The reread brings its own commit evidence: a parent may have
+        // changed since the narrow read.
+        (all_memories, registered_domains, committed_follow_ups) =
+            snapshot_full_read(&store, namespace, include_archived, &snapshot_principal).await?;
         all_memories.sort_by(|a, b| a.id.cmp(&b.id));
         full_read = true;
     }
@@ -8374,7 +8397,7 @@ async fn get_snapshot_reading_with_delivery(
                 session,
                 root_str,
                 now,
-                Some(&committed_follow_ups),
+                &committed_follow_ups,
             );
             handoffs_line = format!(
                 "handoffs: {}",
