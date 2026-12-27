@@ -1252,3 +1252,50 @@ async fn task_rows_the_supersede_refuses_are_not_embedded() {
         "No memory with id task-restricted in namespace probe."
     );
 }
+
+/// A replaced row that still reads in progress is history, not active
+/// work: guard validation does not let it pass Zero-Action Start.
+#[tokio::test(flavor = "multi_thread")]
+async fn guard_validate_does_not_count_a_replaced_task() {
+    let (store, _) = store_with_one_rule("probe").await;
+    let vector = StubEmbedder.embed("task").await.unwrap();
+    let mut old = payload("task-old");
+    old.memory_type = "task".to_string();
+    old.metadata = serde_json::json!({
+        "task": { "status": "in_progress", "assignee": "a", "session_id": "ses_A" }
+    });
+    store
+        .upsert("probe", "task-old", vector.clone(), old.clone())
+        .await
+        .unwrap();
+    let guard = |store: Arc<dyn VectorStore>| async move {
+        handle_guard_validate(
+            serde_json::json!({
+                "namespace": "probe",
+                "action_type": "bash",
+                "payload": serde_json::json!({ "command": "rm x" }).to_string(),
+                "cwd": "/wt/a",
+                "session_id": "ses_A",
+                "worktree": "/wt/a"
+            }),
+            store,
+            Arc::new(StubEmbedder),
+            recording_bus().0,
+        )
+        .await
+    };
+    let live = guard(store.clone()).await;
+    assert!(!live.contains("Zero-Action Start: no claimed"), "{live}");
+
+    old.metadata["valid_to"] = serde_json::json!(chrono::Utc::now().timestamp() - 60);
+    old.metadata["superseded_by"] = serde_json::json!("task-new");
+    store
+        .upsert("probe", "task-old", vector, old)
+        .await
+        .unwrap();
+    let replaced = guard(store.clone()).await;
+    assert!(
+        replaced.contains("Zero-Action Start: no claimed"),
+        "{replaced}"
+    );
+}

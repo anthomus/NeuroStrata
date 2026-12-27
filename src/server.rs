@@ -16216,10 +16216,15 @@ async fn handle_guard_validate_within(
         };
         let has_any_task = memories.iter().any(|m| crate::task::gate::is_task(m));
         if has_any_task {
-            let has_in_progress = memories.iter().any(|m| {
+            // A replaced or expired row is history: its claim is no active
+            // work, so it neither passes Zero-Action nor binds the caller.
+            let listed_at = chrono::Utc::now().timestamp();
+            let in_progress = |m: &SearchResult| {
                 crate::task::gate::is_task(m)
                     && crate::task::gate::task_status(m) == crate::task::machine::Status::InProgress
-            });
+                    && !crate::task::gate::is_retired(&m.payload.metadata, listed_at)
+            };
+            let has_in_progress = memories.iter().any(in_progress);
             if !has_in_progress {
                 let trace_id = format!(
                     "guard-validate-{}-{}",
@@ -16258,10 +16263,6 @@ async fn handle_guard_validate_within(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .or_else(|| (!cwd.trim().is_empty()).then_some(cwd.trim()));
-            let in_progress = |m: &SearchResult| {
-                crate::task::gate::is_task(m)
-                    && crate::task::gate::task_status(m) == crate::task::machine::Status::InProgress
-            };
             let named_row = arguments
                 .get("active_task_id")
                 .and_then(|v| v.as_str())

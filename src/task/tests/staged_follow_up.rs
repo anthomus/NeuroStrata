@@ -258,3 +258,54 @@ async fn a_staged_row_without_a_parent_refuses_updates() {
     );
     assert_eq!(payload_rows(&store, "MyProj").await, before);
 }
+
+/// A listing judges a staged child by its own parent's commit list, as
+/// recovery and the task writers do: another parent naming the child does
+/// not make it visible work, which a claim would then refuse.
+#[tokio::test]
+async fn another_parents_list_does_not_list_a_staged_child() {
+    let store = store_with_namespace("MyProj").await;
+    let parent = create_task(&store, "MyProj", "parent", 2).await;
+    let bystander = create_task(&store, "MyProj", "bystander", 2).await;
+    let mut task_meta = Map::new();
+    task_meta.insert("spawned_from".to_string(), json!(parent));
+    task_meta.insert("follow_up_staged".to_string(), json!(true));
+    task_meta.insert("status".to_string(), json!("done"));
+    let (child, _) = store_new_task(TaskWrite {
+        store: &store,
+        emb: &emb(),
+        namespace: "MyProj",
+        content: "staged child",
+        user_id: "unknown",
+        agent_name: None,
+        task_meta,
+        top_level: Map::new(),
+        surface: "test_follow_up",
+    })
+    .await
+    .expect("a staged child");
+    for (id, list) in [(&parent, json!([])), (&bystander, json!([child]))] {
+        let (vector, mut row) = store.get("MyProj", id).await.unwrap().unwrap();
+        row.metadata["task"]["committed_follow_ups"] = list;
+        store.upsert("MyProj", id, vector, row).await.unwrap();
+    }
+    let listed = handle_task_list(
+        json!({ "namespace": "MyProj", "include_done": true }),
+        store.clone(),
+    )
+    .await;
+    assert!(!listed.contains(&child), "{listed}");
+
+    let (vector, mut row) = store.get("MyProj", &parent).await.unwrap().unwrap();
+    row.metadata["task"]["committed_follow_ups"] = json!([child]);
+    store.upsert("MyProj", &parent, vector, row).await.unwrap();
+    let listed = handle_task_list(
+        json!({ "namespace": "MyProj", "include_done": true }),
+        store.clone(),
+    )
+    .await;
+    assert!(
+        listed.contains(&child),
+        "its own parent's list commits it: {listed}"
+    );
+}

@@ -1073,25 +1073,29 @@ fn task_statuses(memories: &[SearchResult]) -> HashMap<String, Status> {
     statuses
 }
 
-/// Ids of follow-ups whose parent completion committed. The parent's row
-/// carries this list when it is saved as done; reopening the parent does not
-/// clear it, so a committed child stays eligible even when its parent is no
-/// longer done. An id missing here is staged work from an uncommitted
-/// completion and must stay invisible and unclaimable.
+/// Ids of staged follow-ups whose own parent's completion committed them,
+/// judged by the rule recovery and the task writers use
+/// ([`parent_commits_follow_up`]): another parent's list does not count. The
+/// parent's row carries the list when it is saved as done; reopening the
+/// parent does not clear it, so a committed child stays eligible even when
+/// its parent is no longer done. An id missing here is staged work from an
+/// uncommitted completion and must stay invisible and unclaimable.
 fn committed_follow_ups(memories: &[SearchResult]) -> HashSet<String> {
-    let mut out = HashSet::new();
-    for m in memories.iter().filter(|m| gate::is_task(m)) {
-        if let Some(ids) = m
-            .payload
-            .metadata
-            .get("task")
-            .and_then(|t| t.get("committed_follow_ups"))
-            .and_then(Value::as_array)
-        {
-            out.extend(ids.iter().filter_map(Value::as_str).map(String::from));
-        }
-    }
-    out
+    let by_id: HashMap<&str, &MemoryPayload> = memories
+        .iter()
+        .filter(|m| gate::is_task(m))
+        .map(|m| (m.id.as_str(), &m.payload))
+        .collect();
+    memories
+        .iter()
+        .filter(|m| gate::is_task(m) && follow_up_is_staged(&m.payload))
+        .filter(|m| {
+            let parent = spawned_from_of(&m.payload);
+            let parent = parent.as_deref().and_then(|p| by_id.get(p).copied());
+            parent_commits_follow_up(&m.id, parent)
+        })
+        .map(|m| m.id.clone())
+        .collect()
 }
 
 /// Stores a new task's public prompt block. The freshest row is read again
@@ -10354,7 +10358,7 @@ pub async fn handle_task_update(
     // included, belongs on the replacement, which is the row anyone reading
     // the work sees. Checked before the holder check, whose refusal would
     // send the caller to wait for a task that is history.
-    if let Some(new) = replaced_by(&task.payload, read_at) {
+    if let Some(new) = replacement_named(&task.payload, read_at) {
         if target == Some(Status::InProgress) && from != Status::InProgress {
             return format!("ERROR: task {id} was replaced by {new}. Claim {new} instead.");
         }
