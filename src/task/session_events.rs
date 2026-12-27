@@ -820,33 +820,27 @@ fn safe_event_id(event_id: &str) -> String {
         .collect()
 }
 
-/// Whether any task the session holds already carries a handoff note for this
-/// untimed end event: a repeated end report must spare a revived claim even
-/// when that claim got no handoff on the first report.
-fn session_saw_event(rows: &[SearchResult], session: &str, event_id: &str) -> bool {
-    let safe = safe_event_id(event_id);
-    if safe.is_empty() {
-        return false;
+/// When this untimed end event was first applied to any task the session
+/// holds, by the stamp in its earliest handoff note. A revived claim is
+/// spared a repeat only if it was revived after that: a claim revived before
+/// it missed the end (its write failed), so the repeat must still end it.
+fn session_saw_event(rows: &[SearchResult], session: &str, event_id: &str) -> Option<i64> {
+    let suffix = format!(" [event_id:{}]", safe_event_id(event_id));
+    if suffix == " [event_id:]" {
+        return None;
     }
-    let suffix = format!(" [event_id:{safe}]");
-    rows.iter().any(|row| {
-        row.payload
-            .metadata
-            .get("task")
-            .and_then(|task| task.get("history"))
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .any(|entry| {
-                entry.get("session").and_then(Value::as_str) == Some(session)
-                    && entry
-                        .get("note")
-                        .and_then(Value::as_str)
-                        .is_some_and(|note| {
-                            note.starts_with("handoff (") && note.ends_with(&suffix)
-                        })
-            })
-    })
+    let history = rows
+        .iter()
+        .filter_map(|row| row.payload.metadata.get("task")?.get("history")?.as_array());
+    // The note's own stamp: a later handoff can replace the note in place,
+    // keeping the entry's first `at`.
+    history
+        .flatten()
+        .filter(|entry| entry.get("session").and_then(Value::as_str) == Some(session))
+        .filter_map(|entry| entry.get("note")?.as_str())
+        .filter(|note| note.ends_with(&suffix))
+        .filter_map(|note| stamp_epoch(handoff_parts(note)?.1))
+        .min()
 }
 
 impl Handoff<'_> {
@@ -1446,9 +1440,9 @@ async fn note_session_tasks(
     } else {
         worked_on(&rows, session, &at)
     };
-    let saw_event = handoff
+    let event_applied_at = handoff
         .event_id
-        .is_some_and(|event_id| session_saw_event(&rows, session, event_id));
+        .and_then(|event_id| session_saw_event(&rows, session, event_id));
     let mut rows = rows;
     let mut target = target;
     // The handoff target first: a harness that exits can drop the request
@@ -1538,6 +1532,9 @@ async fn note_session_tasks(
             .filter(|s| !s.is_empty())
             .map(safe_event_id)
             .filter(|s| !s.is_empty());
+        let saw_event = event_applied_at
+            .zip(held.revived_at.as_deref().and_then(stamp_epoch))
+            .is_some_and(|(applied, revived)| revived > applied);
         let saw_claim_event = safe_end_event
             .as_deref()
             .is_some_and(|event_id| claim::saw_end_event(&held, event_id));
@@ -1973,6 +1970,7 @@ pub(crate) fn handoffs_for(
 pub(crate) mod tests {
     use super::*;
     use crate::task::load_task;
+    mod end_replay;
     mod replaced_task;
     mod support;
     use crate::guard::testkit::StubEmbedder;
