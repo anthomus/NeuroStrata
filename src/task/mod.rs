@@ -22,12 +22,14 @@ pub mod resolve;
 pub mod routing;
 mod ruling_text;
 pub mod session_events;
+pub mod similar_tasks;
 
 use ruling_text::ruling_nudge;
 #[cfg(test)]
 use ruling_text::{ruling_preview, RULING_ID_MAX_CHARS};
 pub mod snapshot_readiness;
 pub mod tool_receipts;
+mod typed_reads;
 pub mod wiring;
 
 use crate::formal_kernel::{
@@ -42,6 +44,7 @@ use machine::{annotate, apply, Ctx, Status, Task};
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock, Weak};
+use typed_reads::{follow_up_status, resolve_task_row, walk_task_tree, FollowUp, TaskLookup};
 use unicode_segmentation::UnicodeSegmentation;
 
 static TASK_RECEIPTS: std::sync::LazyLock<std::sync::Mutex<crate::receipts::store::ReceiptStore>> =
@@ -1095,16 +1098,10 @@ async fn follow_up_committed(
     child_id: &str,
     parent_id: &str,
 ) -> bool {
-    match store.get(namespace, parent_id).await {
-        Ok(Some((_, parent))) => parent
-            .metadata
-            .get("task")
-            .and_then(|t| t.get("committed_follow_ups"))
-            .and_then(Value::as_array)
-            .map(|ids| ids.iter().any(|v| v.as_str() == Some(child_id)))
-            .unwrap_or(false),
-        _ => false,
-    }
+    matches!(
+        follow_up_status(store, namespace, child_id, parent_id).await,
+        Ok(FollowUp::Committed) | Ok(FollowUp::ParentNotTask { names_child: true })
+    )
 }
 
 /// A child row written by a completion that has not committed yet. The flag
@@ -1399,36 +1396,25 @@ async fn load_task_for_read(
     namespace: &str,
     id: &str,
 ) -> Result<(String, MemoryPayload), String> {
-    let canonical = crate::domain::canonicalize_id_for_namespace(id, namespace)
-        .unwrap_or_else(|_| id.to_string());
-    let mut spellings = vec![canonical.clone()];
-    if canonical != id {
-        spellings.push(id.to_string());
+    match resolve_task_row(store, namespace, id)
+        .await
+        .map_err(|e| format!("Failed to read task '{}': {}", id, e))?
+    {
+        TaskLookup::Found { spelling, payload } => Ok((spelling, payload)),
+        TaskLookup::WrongType {
+            spelling,
+            memory_type,
+        } => Err(format!(
+            "ERROR: '{}' is a {} memory, not a task. Task tools only act on memory_type 'task' rows.",
+            spelling, memory_type
+        )),
+        TaskLookup::Missing => Err(format!(
+            "ERROR: no task with id '{}' in namespace '{}'. List the work with neurostrata_task_list; ids look like '{}-xxxx'.",
+            id,
+            namespace,
+            ns_key(namespace)
+        )),
     }
-    for spelling in spellings {
-        let found = match store.task_store() {
-            Some(tasks) => tasks.load_task_row(namespace, &spelling).await,
-            None => store
-                .get(namespace, &spelling)
-                .await
-                .map(|opt| opt.map(|(_, payload)| payload)),
-        }
-        .map_err(|e| format!("Failed to read task '{}': {}", id, e))?;
-        let Some(payload) = found else { continue };
-        if payload.memory_type != "task" {
-            return Err(format!(
-                "ERROR: '{}' is a {} memory, not a task. Task tools only act on memory_type 'task' rows.",
-                spelling, payload.memory_type
-            ));
-        }
-        return Ok((spelling, payload));
-    }
-    Err(format!(
-        "ERROR: no task with id '{}' in namespace '{}'. List the work with neurostrata_task_list; ids look like '{}-xxxx'.",
-        id,
-        namespace,
-        ns_key(namespace)
-    ))
 }
 
 async fn save_task(
@@ -1655,6 +1641,16 @@ struct TaskWrite<'a> {
 }
 
 async fn write_task_row(write: TaskWrite<'_>, id: &str) -> Result<(MemoryPayload, usize), String> {
+    write_task_row_with_vector(write, id)
+        .await
+        .map(|(payload, redactions, _)| (payload, redactions))
+}
+
+/// [`write_task_row`], also returning the vector the row was stored with.
+async fn write_task_row_with_vector(
+    write: TaskWrite<'_>,
+    id: &str,
+) -> Result<(MemoryPayload, usize, Vec<f32>), String> {
     let TaskWrite {
         store,
         emb,
@@ -1683,14 +1679,23 @@ async fn write_task_row(write: TaskWrite<'_>, id: &str) -> Result<(MemoryPayload
         .await
         .map_err(|e| format!("Failed to embed the task title: {}", e))?;
     store
-        .upsert(namespace, id, vector, payload.clone())
+        .upsert(namespace, id, vector.clone(), payload.clone())
         .await
         .map_err(|e| format!("Failed to store task '{}': {}", id, e))?;
-    Ok((payload, redactions))
+    Ok((payload, redactions, vector))
 }
 
 /// Allocates a collision-free id and writes the task.
 async fn store_new_task(write: TaskWrite<'_>) -> Result<(String, MemoryPayload), String> {
+    store_new_task_with_vector(write)
+        .await
+        .map(|(id, payload, _)| (id, payload))
+}
+
+/// [`store_new_task`], also returning the vector the row was stored with.
+async fn store_new_task_with_vector(
+    write: TaskWrite<'_>,
+) -> Result<(String, MemoryPayload, Vec<f32>), String> {
     let TaskWrite {
         store,
         emb,
@@ -1722,7 +1727,7 @@ async fn store_new_task(write: TaskWrite<'_>) -> Result<(String, MemoryPayload),
             key, ID_ATTEMPTS
         )
     })?;
-    let (payload, _redactions) = write_task_row(
+    let (payload, _redactions, vector) = write_task_row_with_vector(
         TaskWrite {
             store,
             emb,
@@ -1737,7 +1742,7 @@ async fn store_new_task(write: TaskWrite<'_>) -> Result<(String, MemoryPayload),
         &id,
     )
     .await?;
-    Ok((id, payload))
+    Ok((id, payload, vector))
 }
 
 /// Removes follow-up rows a failed completion created, so a mid-loop error
@@ -2396,61 +2401,21 @@ async fn resolve_parent_task(
 /// parent move uses to refuse making a task its own ancestor. Each step reads
 /// the stored parent links, following a retired row to its live replacement so
 /// a replaced link cannot hide the tree; the walk is bounded and cycle-safe,
-/// and a missing or non-task row ends it (no loop can be proven through a
-/// broken tree). Exceeding the parent-chain depth bound fails closed.
+/// and a missing row ends that branch (no loop can be proven through a
+/// broken tree). It does not check memory type: any row's links are followed.
+/// Exceeding the parent-chain depth bound fails closed.
 async fn task_is_within(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
     start: &str,
     target: &str,
 ) -> Result<bool, String> {
-    let now = chrono::Utc::now().timestamp();
     if start == target {
         return Ok(true);
     }
-    let mut seen: HashSet<String> = HashSet::new();
-    seen.insert(start.to_string());
-    let mut queue: std::collections::VecDeque<(String, usize)> = std::collections::VecDeque::new();
-    queue.push_back((start.to_string(), 0));
-    while let Some((current, depth)) = queue.pop_front() {
-        if depth >= MAX_PARENT_CHAIN {
-            return Err(format!(
-                "ERROR: task ancestry walk exceeded MAX_PARENT_CHAIN ({}) while checking for a cycle.",
-                MAX_PARENT_CHAIN
-            ));
-        }
-        let nexts: Vec<String> =
-            match crate::server::lookup_effective_row(store.as_ref(), namespace, &current).await {
-                Ok(Some((effective, _, row))) => {
-                    if effective == target {
-                        return Ok(true);
-                    }
-                    if gate::is_retired(&row.metadata, now) {
-                        row.metadata
-                            .get("superseded_by")
-                            .and_then(Value::as_str)
-                            .map(|s| vec![s.to_string()])
-                            .unwrap_or_default()
-                    } else {
-                        task_parents(&row)
-                            .into_iter()
-                            .map(|s| s.to_string())
-                            .collect()
-                    }
-                }
-                Ok(None) => Vec::new(),
-                Err(e) => return Err(format!("ERROR: could not read the task tree: {}", e)),
-            };
-        for next in nexts {
-            if next == target {
-                return Ok(true);
-            }
-            if seen.insert(next.clone()) {
-                queue.push_back((next, depth + 1));
-            }
-        }
-    }
-    Ok(false)
+    walk_task_tree(store, namespace, start, Some(target), None)
+        .await
+        .map(|(_, found)| found)
 }
 
 /// The task's labels, trimmed; a blank label names no group, so it never
@@ -8472,7 +8437,7 @@ pub async fn task_create_with_delivery(
         top_level.insert("contained_by".to_string(), json!([parent]));
     }
 
-    match store_new_task(TaskWrite {
+    match store_new_task_with_vector(TaskWrite {
         store: &store,
         emb: &emb,
         namespace: &namespace,
@@ -8485,16 +8450,23 @@ pub async fn task_create_with_delivery(
     })
     .await
     {
-        Ok((id, mut payload)) => {
+        Ok((id, mut payload, vector)) => {
+            // Before the reply is planned, so no later step can leave it out.
+            // The vector is the one the row was stored with: one embedding per
+            // create. The stored prompt copy below never carries the result.
+            let similar =
+                similar_tasks::find_similar_tasks(&store, &namespace, &id, &vector, &principal)
+                    .await;
             if !include_context {
-                return encode_task_reply(json!({
+                let mut reply = json!({
                     "id": id,
                     "namespace": namespace,
                     "task": task_summary(&id, &payload, false),
                     "redactions": redactions_json(&redactions),
-                }));
+                });
+                similar_tasks::insert_into_reply(&mut reply, similar);
+                return encode_task_reply(reply);
             }
-            let vector = emb.embed(&payload.content).await.unwrap_or_default();
             let (mut hits_json, subagent_prompt) =
                 build_task_graph_context_with_delivery_for_principal(
                     &store,
@@ -8688,14 +8660,16 @@ pub async fn task_create_with_delivery(
                     }
                 }
             }
-            encode_task_reply(json!({
+            let mut reply = json!({
                 "id": id,
                 "namespace": namespace,
                 "task": task_summary(&id, &payload, false),
                 "auto_retrieved_context": hits_for_reply,
                 "subagent_prompt_injection": subagent_prompt,
                 "redactions": redactions_json(&redactions),
-            }))
+            });
+            similar_tasks::insert_into_reply(&mut reply, similar);
+            encode_task_reply(reply)
         }
         Err(e) => e,
     }
@@ -49951,4 +49925,6 @@ mod tests {
             "{task}"
         );
     }
+
+    mod typed_reads_tests;
 }

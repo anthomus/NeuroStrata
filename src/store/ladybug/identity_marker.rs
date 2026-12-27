@@ -12,6 +12,8 @@ use super::memory_table_ddl;
 use super::read_store_identity_marker;
 use super::read_store_state_for_path;
 use super::store_has_real_vector;
+#[cfg(test)]
+use super::write_store_identity_marker;
 use super::write_timeout;
 use super::AuditInFlight;
 use super::CachedStoreState;
@@ -75,6 +77,34 @@ impl LadybugStore {
         &self,
     ) -> Result<crate::traits::EmbeddingDescriptor> {
         configured_embedding_descriptor_in(&self.embed_config_dir, self.dimensions)
+    }
+
+    /// Test-only: record the built-in Nomic v1.5 identity as this store's
+    /// persisted marker and bind it as the serving descriptor, so
+    /// `embedding_identity` reports `BUILTIN_EMBEDDING_IDENTITY` and vector
+    /// queries pass the identity gate. Creates the schema first.
+    #[cfg(test)]
+    pub(crate) async fn mark_builtin_embedding_identity_for_test(
+        &self,
+        namespace: &str,
+    ) -> Result<()> {
+        crate::traits::VectorStore::init(self, namespace).await?;
+        let descriptor = crate::traits::EmbeddingDescriptor {
+            provider: "fastembed".into(),
+            model: "NomicEmbedTextV15".into(),
+            revision: "onnx".into(),
+            dims: self.dimensions,
+            normalization: "unknown".into(),
+            preprocessing: "unknown".into(),
+            distance_metric: "cosine".into(),
+        };
+        *self
+            .serving_descriptor
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(descriptor.clone());
+        let marker = StoreIdentityMarker::from_descriptor(&descriptor);
+        self.with_conn(move |conn| write_store_identity_marker(conn, &marker))
+            .await
     }
 
     /// The conn-local identity gate handle for this store.

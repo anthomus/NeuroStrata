@@ -30,6 +30,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{self, json, Value};
 use std::cmp::Ordering;
 use std::sync::Arc;
+
+mod row_lookups;
+pub(crate) use row_lookups::{lookup_effective_row_resolved, nearest_rows, NearestRowsQuery};
 use tokio::io::{self, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use uuid::Uuid;
 
@@ -717,7 +720,7 @@ async fn _with_watch_inner(call: McpCall) -> Value {
                     },
                     {
                         "name": "neurostrata_task_create",
-                        "description": "Create a tracked unit of work. Zero-Action Start: no file edits before a task exists and is claimed by this session. Task recognition: a statement of future/deferred work (TODO:, FIXME:, 'we should also', 'later we need to', 'remaining work:', 'defer'/'deferred') is a task, not a note — capture it here instead of letting it evaporate. With session_id, auto_retrieved_context leaves out the memories this session's context already holds and names them in already_delivered; neurostrata_get_memory returns one whole. This needs a client that reports session starts and compactions; others, and a subagent (agent_id), get everything. Nothing is left out of subagent_prompt_injection as already delivered. Lost-reply give-back uses the same request_id/pending/settled/forget_request semantics as neurostrata_context_plan file-touch; omitting them preserves existing once-per-context behavior. Golden Rules are delivered whole in rank order up to a 6,500-byte rendered-text budget per reply; rules that do not fit are omitted and may appear on a later call (a single oversized first rule is shown whole). Set include_context:false to file a task for later without auto-retrieved memory context (saves tokens); default true preserves existing behavior.",
+                        "description": "Create a tracked unit of work. Zero-Action Start: no file edits before a task exists and is claimed by this session. Task recognition: a statement of future/deferred work (TODO:, FIXME:, 'we should also', 'later we need to', 'remaining work:', 'defer'/'deferred') is a task, not a note — capture it here instead of letting it evaporate. With session_id, auto_retrieved_context leaves out the memories this session's context already holds and names them in already_delivered; neurostrata_get_memory returns one whole. This needs a client that reports session starts and compactions; others, and a subagent (agent_id), get everything. Nothing is left out of subagent_prompt_injection as already delivered. Lost-reply give-back uses the same request_id/pending/settled/forget_request semantics as neurostrata_context_plan file-touch; omitting them preserves existing once-per-context behavior. Golden Rules are delivered whole in rank order up to a 6,500-byte rendered-text budget per reply; rules that do not fit are omitted and may appear on a later call (a single oversized first rule is shown whole). Set include_context:false to file a task for later without auto-retrieved memory context (saves tokens); default true preserves existing behavior. The task is always created; the reply also lists open tasks that look like the same work in similar_tasks (id, title, similarity, status, assignee, held; at most 3, similarity at least 0.75; [] when none) with similar_tasks_note, so read those with neurostrata_task_get before going on. similar_tasks_dropped counts matches left out of the list for size, similar_tasks_incomplete:true means the search stopped before ruling out every task, and similar_tasks_error (instead of similar_tasks) means the check could not run; the cutoff was measured for the built-in embedding model only, so other models always get that error.",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
@@ -13704,71 +13707,30 @@ async fn nearest_live_claims(
     let procedures = matches!(scope, crate::traits::DedupCandidateScope::Procedure { .. });
     let eligible = |c: &crate::traits::RawDistanceCandidate| {
         let kind = c.payload.memory_type.as_str();
-        !exclude.contains(&c.id.as_str())
-            && (procedures || matches!(kind, "rule" | "fact") || also_type == Some(kind))
+        (procedures || matches!(kind, "rule" | "fact") || also_type == Some(kind))
             && c.payload.metadata.get("mesh").is_none()
             && !crate::attempt::is_failed_attempt(&c.payload.metadata)
             // The store drops registry rows by their mark; an older one has none.
             && !crate::registry::is_registry_row_payload(&c.id, namespace, &c.payload)
             && crate::rebac::can_read_memory(principal, &c.payload.user_id, &c.payload.metadata)
     };
-    let mut candidates: Vec<crate::traits::RawDistanceCandidate> = Vec::new();
-    // One failed query keeps what the others found; the error is reported.
-    let mut lookup_error = None;
-    for vector in vectors {
-        let mut limit = NEAREST_CLAIMS_POOL;
-        // Each read replaces the one before it: a row retired or restricted
-        // between two reads is not listed from the older one.
-        let mut page: Vec<crate::traits::RawDistanceCandidate> = Vec::new();
-        loop {
-            let found = store
-                .nearest_by_raw_distance(
-                    namespace,
-                    vector.clone(),
-                    crate::traits::RawDistanceQuery {
-                        limit,
-                        scope: scope.clone(),
-                    },
-                )
-                .await;
-            match found {
-                Ok(rows) => page = rows,
-                Err(e) => {
-                    // The failed read replaces the older page too: a row
-                    // retired or restricted since it was read must not be
-                    // listed from it.
-                    page.clear();
-                    lookup_error = Some(e.to_string());
-                    break;
-                }
-            }
-            // A short page proves nothing: the store drops retired, archived
-            // and ingested rows after its SQL cap, so only the cap stops this.
-            let enough = page.iter().filter(|c| eligible(c)).count() >= NEAREST_CLAIMS_LISTED;
-            if enough || limit >= NEAREST_CLAIMS_POOL_MAX {
-                break;
-            }
-            limit = (limit * 5).min(NEAREST_CLAIMS_POOL_MAX);
-        }
-        for c in page {
-            match candidates.iter_mut().find(|seen| seen.id == c.id) {
-                Some(seen) => {
-                    seen.raw_distance = seen.raw_distance.min(c.raw_distance);
-                    seen.payload = c.payload;
-                }
-                None => candidates.push(c),
-            }
-        }
-    }
-    let mut nearest: Vec<crate::traits::RawDistanceCandidate> =
-        candidates.into_iter().filter(|c| eligible(c)).collect();
-    nearest.sort_by(|a, b| {
-        a.raw_distance
-            .partial_cmp(&b.raw_distance)
-            .unwrap_or(Ordering::Equal)
-            .then_with(|| a.id.cmp(&b.id))
-    });
-    let listed = nearest
+    let found = nearest_rows(
+        store,
+        namespace,
+        vectors,
+        NearestRowsQuery {
+            scope,
+            target: NEAREST_CLAIMS_LISTED,
+            eligible,
+            stop_distance: None,
+            exclude,
+            abort_on: None,
+            retry: None,
+        },
+    )
+    .await;
+    let listed = found
+        .rows
         .into_iter()
         .take(NEAREST_CLAIMS_LISTED)
         .map(|c| {
@@ -13779,7 +13741,7 @@ async fn nearest_live_claims(
             })
         })
         .collect();
-    (listed, lookup_error)
+    (listed, found.lookup_error)
 }
 
 /// What add_memory may say about the stored row that a duplicate-judgment
@@ -15510,17 +15472,9 @@ pub(crate) async fn lookup_effective_row(
     namespace: &str,
     id: &str,
 ) -> anyhow::Result<Option<(String, Vec<f32>, crate::traits::MemoryPayload)>> {
-    let canonical = crate::domain::canonicalize_id_for_namespace(id, namespace)
-        .unwrap_or_else(|_| id.to_string());
-    if let Some((vector, payload)) = store.get(namespace, &canonical).await? {
-        return Ok(Some((canonical, vector, payload)));
-    }
-    if canonical != id {
-        if let Some((vector, payload)) = store.get(namespace, id).await? {
-            return Ok(Some((id.to_string(), vector, payload)));
-        }
-    }
-    Ok(None)
+    Ok(lookup_effective_row_resolved(store, namespace, id)
+        .await?
+        .map(|(spelling, _, vector, payload)| (spelling, vector, payload)))
 }
 
 pub(crate) async fn resolve_namespace(store: &Arc<dyn VectorStore>, requested: &str) -> String {
@@ -16647,6 +16601,8 @@ mod tests {
     mod shell_exemption_tests;
     use crate::guard::testkit::MockStore;
     use crate::traits::{EvidenceEdge, EvidenceKind, SearchEvidence};
+
+    mod nearest_rows_tests;
 
     // resolve_mcp_principal removed (dead in production; server::resolve_request_principal
     // is the request-path resolver). F12: split responsibilities documented at server resolver.
@@ -26204,6 +26160,26 @@ mod tests {
             }
             self.inner.nearest_by_raw_distance(ns, v, q).await
         }
+        async fn nearest_page_by_raw_distance(
+            &self,
+            ns: &str,
+            v: Vec<f32>,
+            q: crate::traits::RawDistanceQuery,
+        ) -> anyhow::Result<crate::traits::RawDistancePage> {
+            if self.only_for.as_ref().is_none_or(|f| *f == v) {
+                anyhow::bail!("injected nearest lookup failure");
+            }
+            if self.gone_on_reread && q.limit > NEAREST_CLAIMS_POOL {
+                return Ok(crate::traits::RawDistancePage {
+                    rows: Vec::new(),
+                    exhausted: false,
+                });
+            }
+            if self.fail_on_reread && q.limit > NEAREST_CLAIMS_POOL {
+                anyhow::bail!("injected nearest reread failure");
+            }
+            self.inner.nearest_page_by_raw_distance(ns, v, q).await
+        }
         async fn find_active_exact_content(
             &self,
             ns: &str,
@@ -35333,6 +35309,8 @@ async fn handle_distill(arguments: Value, store: Arc<dyn VectorStore>) -> String
 #[cfg(test)]
 mod context_plan_tests {
     use super::*;
+
+    mod lookup_resolved;
 
     struct LocalStubEmbedder;
     #[async_trait::async_trait]

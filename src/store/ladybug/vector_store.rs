@@ -2,12 +2,13 @@ use super::{
     active_generation_of_source, active_generation_snapshot_of, async_trait, bounded,
     bump_access_count, cypher_float_array, escape_ladybug_string, estimate_bulk_delete_bytes,
     estimate_edge_targets_bytes, estimate_field_row_bytes, estimate_maintenance_wal_bytes,
-    guarded_checkpoint, is_archived, is_mesh_conflicting, is_retired_at, memory_payload_from_row,
-    parse_metadata_or_warn, reconcile_contains_parents_on, reconcile_declared_edges_on,
-    reject_embedded_namespace, reject_quarantine_namespace, search_inner, search_lexical_paged,
-    write_timeout, write_turn_budget, ActiveGenerations, CheckpointRun, DomainSearchOutcome,
-    DomainSearchRequest, HashMap, HashSet, HybridDomainSearchRequest, LadybugStore,
-    LexicalSearchRequest, MemoryPayload, ProvenancedEdge, RelocateOutcome, RowResult,
+    explain_engine_error, get_row_in_conn, guarded_checkpoint, is_archived, is_mesh_conflicting,
+    is_retired_at, memory_payload_from_row, parse_metadata_or_warn, raw_distance_row_passes,
+    reconcile_contains_parents_on, reconcile_declared_edges_on, reject_embedded_namespace,
+    reject_quarantine_namespace, search_inner, search_lexical_paged, vector_from_value,
+    write_timeout, write_turn_budget, ActiveGenerations, CachedStoreState, CheckpointRun,
+    DomainSearchOutcome, DomainSearchRequest, HashMap, HashSet, HybridDomainSearchRequest,
+    LadybugStore, LexicalSearchRequest, MemoryPayload, ProvenancedEdge, RelocateOutcome, RowResult,
     SearchInnerRequest, SearchResult, VectorStore, QUARANTINE_NAMESPACE, READ_TURN_BUDGET,
     STRUCTURAL_MEMORY_TYPES,
 };
@@ -275,9 +276,23 @@ impl VectorStore for LadybugStore {
         vector: Vec<f32>,
         query: crate::traits::RawDistanceQuery,
     ) -> Result<Vec<crate::traits::RawDistanceCandidate>> {
+        self.nearest_page_by_raw_distance(namespace, vector, query)
+            .await
+            .map(|page| page.rows)
+    }
+
+    async fn nearest_page_by_raw_distance(
+        &self,
+        namespace: &str,
+        vector: Vec<f32>,
+        query: crate::traits::RawDistanceQuery,
+    ) -> Result<crate::traits::RawDistancePage> {
         // `#8`: quarantined rows never compete as dedup candidates.
         if namespace == QUARANTINE_NAMESPACE {
-            return Ok(Vec::new());
+            return Ok(crate::traits::RawDistancePage {
+                rows: Vec::new(),
+                exhausted: true,
+            });
         }
         // This path runs ARRAY_DISTANCE too. The marker and sidecar checks
         // must share the query's store turn, otherwise a concurrent first
@@ -289,6 +304,7 @@ impl VectorStore for LadybugStore {
         let namespace = namespace.to_string();
         let is_procedure_scope =
             matches!(scope, crate::traits::DedupCandidateScope::Procedure { .. });
+        let is_task_scope = matches!(scope, crate::traits::DedupCandidateScope::Task);
         let proc_trigger = match &scope {
             crate::traits::DedupCandidateScope::Procedure { trigger } => Some(trigger.clone()),
             _ => None,
@@ -309,7 +325,7 @@ impl VectorStore for LadybugStore {
 
             // Excluded memory types for Domain scope (structural + task + procedure + symbol/code_ast).
             // Procedure scope restricts to memory_type = 'procedure' instead.
-            let excluded_types_str = if is_procedure_scope {
+            let excluded_types_str = if is_procedure_scope || is_task_scope {
                 // exclude everything; we filter to procedure in Rust + SQL
                 String::new()
             } else {
@@ -330,21 +346,29 @@ impl VectorStore for LadybugStore {
 
             let type_filter = if is_procedure_scope {
                 "AND m.memory_type = 'procedure'".to_string()
+            } else if is_task_scope {
+                "AND m.memory_type = 'task'".to_string()
             } else {
                 format!("AND NOT m.memory_type IN [{}]", excluded_types_str)
             };
 
+            // The task scope also returns the stored vector, for its length.
+            let embedding_column = if is_task_scope { ", m.embedding" } else { "" };
             let search_query = format!(
-                "MATCH (m:Memory) WHERE m.namespace = '{}' {} RETURN m.id, array_distance(m.embedding, {}) AS dist, m.content, m.user_id, m.memory_type, m.agent_name, m.location, m.location_lines, m.metadata ORDER BY dist ASC, m.id ASC LIMIT {}",
-                safe_ns, type_filter, vec_str, fetch_limit
+                "MATCH (m:Memory) WHERE m.namespace = '{}' {} RETURN m.id, array_distance(m.embedding, {}) AS dist, m.content, m.user_id, m.memory_type, m.agent_name, m.location, m.location_lines, m.metadata{} ORDER BY dist ASC, m.id ASC LIMIT {}",
+                safe_ns, type_filter, vec_str, embedding_column, fetch_limit
             );
 
             let result = conn.query(&search_query)?;
             let mut out = Vec::new();
+            let mut sql_rows = 0usize;
+            let mut stopped_at_limit = false;
             for row in result {
                 if out.len() >= limit {
+                    stopped_at_limit = true;
                     break;
                 }
+                sql_rows += 1;
                 let row = row.row_result()?;
                 let id: String = format!("{}", row[0]);
                 let distance: f32 = match &row[1] {
@@ -363,23 +387,15 @@ impl VectorStore for LadybugStore {
                     parse_metadata_or_warn(&metadata_str, "metadata");
 
                 // Lifecycle filters (Rust side).
-                if is_retired_at(&metadata_val, now) {
-                    continue;
-                }
-                if is_archived(&metadata_val) {
-                    continue;
-                }
-                if is_mesh_conflicting(&metadata_val) {
-                    continue;
-                }
-                if crate::registry::is_registry_row(&metadata_val) {
-                    continue;
-                }
-                if memory_type != "procedure" && user_id == "auto-ingestor" {
-                    continue;
-                }
-                // ns-748: exclude superseded/staged-unpublished scoped rows.
-                if !active.reaches(&id, &namespace, &memory_type, &metadata_val) {
+                if !raw_distance_row_passes(
+                    &id,
+                    &namespace,
+                    &user_id,
+                    &memory_type,
+                    &metadata_val,
+                    &active,
+                    now,
+                ) {
                     continue;
                 }
 
@@ -410,6 +426,13 @@ impl VectorStore for LadybugStore {
                     }
                 }
 
+                let stored_norm = if is_task_scope {
+                    let stored = vector_from_value(&row[9])?;
+                    Some(stored.iter().map(|x| f64::from(*x).powi(2)).sum::<f64>().sqrt() as f32)
+                } else {
+                    None
+                };
+
                 out.push(crate::traits::RawDistanceCandidate {
                     id,
                     raw_distance: distance,
@@ -426,11 +449,132 @@ impl VectorStore for LadybugStore {
                         location_lines,
                         metadata: metadata_val,
                     },
+                    stored_norm,
                 });
             }
-            Ok(out)
+            // Both conditions: the SQL fetch came back short of its cap (no
+            // row hidden by the cut) and the row limit did not stop the scan.
+            let exhausted = sql_rows < fetch_limit && !stopped_at_limit;
+            Ok(crate::traits::RawDistancePage {
+                rows: out,
+                exhausted,
+            })
         })
         .await
+    }
+
+    async fn task_row_still_eligible(
+        &self,
+        namespace: &str,
+        id: &str,
+    ) -> Result<Option<(Vec<f32>, MemoryPayload)>> {
+        if namespace == QUARANTINE_NAMESPACE {
+            return Ok(None);
+        }
+        let namespace = namespace.to_string();
+        let id = id.to_string();
+        self.with_conn(move |conn| {
+            let active = ActiveGenerations::read_checked(conn, &namespace)?;
+            let now = chrono::Utc::now().timestamp();
+            task_row_still_eligible_in_conn(conn, &namespace, &id, &active, now)
+        })
+        .await
+    }
+
+    async fn task_check_reads(
+        &self,
+        namespace: &str,
+        requests: &[crate::traits::TaskCheckRequest],
+    ) -> Result<Option<Vec<crate::traits::TaskCheckRead>>> {
+        if namespace == QUARANTINE_NAMESPACE {
+            // As `get` and `task_row_still_eligible` answer there: no rows.
+            return Ok(Some(
+                requests
+                    .iter()
+                    .map(|_| crate::traits::TaskCheckRead {
+                        answered: Ok(None),
+                        fresh: Some(Ok(None)),
+                    })
+                    .collect(),
+            ));
+        }
+        // The alias step of each point read runs before the turn, as `get`
+        // runs it; the reads themselves share one turn.
+        let mut plans = Vec::with_capacity(requests.len());
+        for request in requests {
+            let mut spellings = Vec::with_capacity(request.spellings.len());
+            for spelling in &request.spellings {
+                let plan = self.row_read_plan(namespace, spelling, false).await;
+                spellings.push((spelling.clone(), plan));
+            }
+            plans.push((request.id.clone(), spellings));
+        }
+        let namespace = namespace.to_string();
+        self.with_conn(move |conn| {
+            // Read once, and only if a fresh read needs it, so a row the point
+            // reads skip never fails on it.
+            let mut active: Option<ActiveGenerations> = None;
+            let now = chrono::Utc::now().timestamp();
+            let mut out = Vec::with_capacity(plans.len());
+            for (id, spellings) in plans {
+                let mut answered = Ok(None);
+                for (spelling, plan) in spellings {
+                    match get_row_in_conn(conn, &namespace, plan) {
+                        Ok(Some((_, _, payload))) => {
+                            answered = Ok(Some((spelling, payload)));
+                            break;
+                        }
+                        Ok(None) => {}
+                        Err(e) => {
+                            // As the turn maps a failed closure for `get`.
+                            answered = Err(explain_engine_error(e));
+                            break;
+                        }
+                    }
+                }
+                if answered.is_err() {
+                    out.push(crate::traits::TaskCheckRead {
+                        answered,
+                        fresh: None,
+                    });
+                    break;
+                }
+                let fresh = match &active {
+                    Some(active) => {
+                        task_row_still_eligible_in_conn(conn, &namespace, &id, active, now)
+                    }
+                    None => match ActiveGenerations::read_checked(conn, &namespace) {
+                        Ok(read) => {
+                            let fresh =
+                                task_row_still_eligible_in_conn(conn, &namespace, &id, &read, now);
+                            active = Some(read);
+                            fresh
+                        }
+                        Err(e) => Err(e),
+                    },
+                };
+                out.push(crate::traits::TaskCheckRead {
+                    answered,
+                    fresh: Some(fresh.map_err(explain_engine_error)),
+                });
+            }
+            Ok(Some(out))
+        })
+        .await
+    }
+
+    async fn embedding_identity(&self) -> Result<Option<String>> {
+        // The persisted marker is authoritative; the store-state sidecar is
+        // the only other record `identity_gate` consults.
+        let descriptor = self
+            .read_store_identity_marker()
+            .await?
+            .map(|marker| marker.descriptor())
+            .or_else(|| match self.cached_store_state() {
+                CachedStoreState::Recorded(recorded) => Some(recorded.descriptor),
+                _ => None,
+            });
+        Ok(descriptor.map(|d| format!("{}:{}", d.provider, d.model)))
     }
 
     async fn find_active_exact_content(
@@ -1261,6 +1405,14 @@ impl VectorStore for LadybugStore {
         self.get_row(namespace, id, false).await
     }
 
+    async fn get_resolved(
+        &self,
+        namespace: &str,
+        id: &str,
+    ) -> Result<Option<(String, Vec<f32>, MemoryPayload)>> {
+        self.get_row_resolved(namespace, id, false).await
+    }
+
     async fn get_many(
         &self,
         namespaces: &[&str],
@@ -1557,4 +1709,60 @@ pub(super) fn retire_replaced_stubs(
         removed += 1;
     }
     Ok(removed)
+}
+
+/// `task_row_still_eligible` inside a store turn, with the turn's active
+/// generations and clock.
+fn task_row_still_eligible_in_conn(
+    conn: &Connection,
+    namespace: &str,
+    id: &str,
+    active: &ActiveGenerations,
+    now: i64,
+) -> Result<Option<(Vec<f32>, MemoryPayload)>> {
+    let query = format!(
+        "MATCH (m:Memory) WHERE m.namespace = '{}' AND m.id = '{}' AND m.memory_type = 'task' RETURN m.embedding, m.content, m.user_id, m.memory_type, m.agent_name, m.location, m.location_lines, m.metadata LIMIT 1",
+        escape_ladybug_string(namespace),
+        escape_ladybug_string(id)
+    );
+    let mut result = conn.query(&query)?;
+    let Some(row) = result.next().map(|r| r.row_result()).transpose()? else {
+        return Ok(None);
+    };
+    let vec = vector_from_value(&row[0])?;
+    let content: String = format!("{}", row[1]);
+    let user_id: String = format!("{}", row[2]);
+    let memory_type: String = format!("{}", row[3]);
+    let agent_name: String = format!("{}", row[4]);
+    let location: String = format!("{}", row[5]);
+    let location_lines: String = format!("{}", row[6]);
+    let metadata_str: String = format!("{}", row[7]);
+    let metadata: Value = parse_metadata_or_warn(&metadata_str, "metadata");
+    if !raw_distance_row_passes(
+        id,
+        namespace,
+        &user_id,
+        &memory_type,
+        &metadata,
+        active,
+        now,
+    ) {
+        return Ok(None);
+    }
+    Ok(Some((
+        vec,
+        MemoryPayload {
+            content,
+            user_id,
+            memory_type,
+            agent_name: if agent_name == "unknown" || agent_name.is_empty() {
+                None
+            } else {
+                Some(agent_name)
+            },
+            location,
+            location_lines,
+            metadata,
+        },
+    )))
 }

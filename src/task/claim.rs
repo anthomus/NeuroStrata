@@ -2377,6 +2377,11 @@ mod tests {
             r#"payload.insert("worktree")"#,
             "secret scan of task_update's arguments and of the resolved scope",
         ),
+        (
+            "src/task/similar_tasks/tests/reply_size_and_failures.rs",
+            r#"row.get("assignee")"#,
+            "a similar_tasks reply row, not a task row",
+        ),
     ];
 
     /// `"key": "value"` literals with one of the four keys that are not
@@ -2396,6 +2401,56 @@ mod tests {
             "src/task/mod.rs",
             r#""session_id":"this-session""#,
             "task_claim arguments in the setup instructions",
+        ),
+        (
+            "src/task/similar_tasks/tests/reply_size_and_failures.rs",
+            r#""assignee":"agent-a""#,
+            "similar-tasks fixture: rows in the legacy, malformed and claimed shapes the holder read must judge",
+        ),
+        (
+            "src/task/similar_tasks/tests/reply_size_and_failures.rs",
+            r#""session_id":"sess-a""#,
+            "similar-tasks fixture: rows in the legacy, malformed and claimed shapes the holder read must judge",
+        ),
+        (
+            "src/task/similar_tasks/tests/reply_size_and_failures.rs",
+            r#""assignee":"agent-b""#,
+            "similar-tasks fixture: rows in the legacy, malformed and claimed shapes the holder read must judge",
+        ),
+        (
+            "src/task/similar_tasks/tests/reply_size_and_failures.rs",
+            r#""session_id":"sess-b""#,
+            "similar-tasks fixture: rows in the legacy, malformed and claimed shapes the holder read must judge",
+        ),
+        (
+            "src/task/similar_tasks/tests/reply_size_and_failures.rs",
+            r#""assignee":"agent-c""#,
+            "similar-tasks fixture: rows in the legacy, malformed and claimed shapes the holder read must judge",
+        ),
+        (
+            "src/task/similar_tasks/tests/reply_size_and_failures.rs",
+            r#""session_id":"sess-e""#,
+            "similar-tasks fixture: rows in the legacy, malformed and claimed shapes the holder read must judge",
+        ),
+        (
+            "src/task/similar_tasks/tests/reply_size_and_failures.rs",
+            r#""assignee":"agent-f""#,
+            "similar-tasks fixture: rows in the legacy, malformed and claimed shapes the holder read must judge",
+        ),
+        (
+            "src/task/similar_tasks/tests/reply_size_and_failures.rs",
+            r#""session_id":"sess-f""#,
+            "similar-tasks fixture: rows in the legacy, malformed and claimed shapes the holder read must judge",
+        ),
+        (
+            "src/task/similar_tasks/tests/reply_size_and_failures.rs",
+            r#""assignee":"agent-g""#,
+            "similar-tasks fixture: rows in the legacy, malformed and claimed shapes the holder read must judge",
+        ),
+        (
+            "src/task/similar_tasks/tests/reply_size_and_failures.rs",
+            r#""session_id":"sess-g""#,
+            "similar-tasks fixture: rows in the legacy, malformed and claimed shapes the holder read must judge",
         ),
     ];
 

@@ -263,6 +263,47 @@
         "docs/features-api/mcp-and-http-api.md",
         "docs/extend/harness-plugins.md"
       ]
+    },
+    {
+      "id": "similar-open-tasks",
+      "claim": "neurostrata_task_create always creates the task, and its reply lists up to three open tasks that look like the same work, or says why it could not look; the cutoff is measured for the built-in embedding model only.",
+      "entrypoints": [
+        {
+          "kind": "mcp_tool",
+          "file": "src/server.rs",
+          "symbol": "neurostrata_task_create"
+        },
+        {
+          "kind": "rust_fn",
+          "file": "src/task/mod.rs",
+          "symbol": "task_create_with_delivery"
+        }
+      ],
+      "write_path": [
+        {
+          "kind": "rust_fn",
+          "file": "src/task/similar_tasks.rs",
+          "symbol": "find_similar_tasks"
+        }
+      ],
+      "read_path": [
+        {
+          "kind": "rust_fn",
+          "file": "src/task/similar_tasks.rs",
+          "symbol": "insert_into_reply"
+        }
+      ],
+      "witness": {
+        "runner": "rust-bin",
+        "target": "neurostrata-mcp",
+        "test": "task::similar_tasks::tests::wiring_and_live::create_reply_names_similar_open_task"
+      },
+      "persistence": null,
+      "mutation": {
+        "patch": "tests/capability-mutations/similar-open-tasks.patch",
+        "expected_failure": "SIMILAR_OPEN_TASKS_WITNESS"
+      },
+      "docs": ["docs/features-api/mcp-and-http-api.md"]
     }
   ]
 }

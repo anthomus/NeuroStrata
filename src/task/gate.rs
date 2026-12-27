@@ -148,7 +148,12 @@ impl GateReport {
 }
 
 pub fn is_task(result: &SearchResult) -> bool {
-    result.payload.memory_type == "task"
+    is_task_payload(&result.payload)
+}
+
+/// [`is_task`] for a payload that is not wrapped in a search result.
+pub(crate) fn is_task_payload(payload: &MemoryPayload) -> bool {
+    payload.memory_type == "task"
 }
 
 /// Capability C: advisory stale-SLA scan across ALL active rows (not just

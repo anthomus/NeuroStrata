@@ -426,13 +426,11 @@ use self::turn::{
 };
 pub(crate) use self::turn::{as_current_caller, in_background, with_store_caller};
 use self::turn::{bounded, HolderSlot, READ_TURN_BUDGET};
-pub use self::turn::{is_store_busy, BusyRetry};
-#[cfg(test)]
-pub use self::turn::{
-    is_store_busy_pre_dispatch, StoreBusy, BUSY_READ_ATTEMPTS, BUSY_RETRY_WINDOW,
-};
+pub use self::turn::{is_store_busy, is_store_busy_pre_dispatch, BusyRetry};
 #[cfg(test)]
 use self::turn::{wait_for_turn, warn_if_still_held, HolderMark, StoreTurn};
+#[cfg(test)]
+pub use self::turn::{StoreBusy, BUSY_READ_ATTEMPTS, BUSY_RETRY_WINDOW};
 use self::wal_probe::{try_wal_pair_sizes, wal_pair_sizes, WalSide};
 
 use self::checkpoint::{
@@ -650,10 +648,12 @@ use self::search::finalize_prefilter;
 use self::search::is_archived;
 use self::search::is_mesh_conflicting;
 use self::search::is_registry_row;
+pub(crate) use self::search::is_unit_norm;
 #[cfg(test)]
 use self::search::prefilter_query;
 #[cfg(test)]
 use self::search::push_bounded_score;
+use self::search::raw_distance_row_passes;
 #[cfg(test)]
 use self::search::recheck_rows;
 use self::search::rows_by_id;
@@ -786,6 +786,7 @@ pub(crate) use self::ontology::OntobugCatalogOnConn;
 use self::ontology::OntologyLoad;
 use self::records::active_registry_row_in_conn;
 pub(crate) use self::records::effective_valid_to;
+use self::records::get_row_in_conn;
 pub(crate) use self::records::has_foreign_mesh_origin;
 use self::records::is_retired;
 pub(crate) use self::records::is_retired_at;

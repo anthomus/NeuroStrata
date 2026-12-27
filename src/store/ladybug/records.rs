@@ -509,9 +509,37 @@ impl LadybugStore {
         id: &str,
         include_quarantine: bool,
     ) -> Result<Option<(Vec<f32>, MemoryPayload)>> {
+        Ok(self
+            .get_row_resolved(namespace, id, include_quarantine)
+            .await?
+            .map(|(_, vector, payload)| (vector, payload)))
+    }
+
+    /// `get_row`, also reporting the physical id that answered: the asked id,
+    /// or the bare id a qualified id resolves to through the legacy alias.
+    pub(super) async fn get_row_resolved(
+        &self,
+        namespace: &str,
+        id: &str,
+        include_quarantine: bool,
+    ) -> Result<Option<(String, Vec<f32>, MemoryPayload)>> {
         if namespace == QUARANTINE_NAMESPACE && !include_quarantine {
             return Ok(None);
         }
+        let read = self.row_read_plan(namespace, id, include_quarantine).await;
+        let namespace = namespace.to_string();
+        self.with_conn(move |conn| get_row_in_conn(conn, &namespace, read))
+            .await
+    }
+
+    /// The ids a point read for `id` tries, in order: `id` itself, then the
+    /// bare row a qualified id resolves to through the legacy alias.
+    pub(super) async fn row_read_plan(
+        &self,
+        namespace: &str,
+        id: &str,
+        include_quarantine: bool,
+    ) -> RowReadPlan {
         let aliased = if include_quarantine {
             Ok(None)
         } else {
@@ -526,59 +554,79 @@ impl LadybugStore {
             Ok(aliased) => (aliased, None),
             Err(error) => (None, Some(error)),
         };
-        let namespace = namespace.to_string();
-        let id = id.to_string();
-        let mut candidates = vec![id.clone()];
+        let mut candidates = vec![id.to_string()];
         if let Some(aliased) = aliased {
             if aliased != id {
                 candidates.push(aliased);
             }
         }
-        self.with_conn(move |conn| {
-            let safe_ns = escape_ladybug_string(&namespace);
-            for (index, candidate) in candidates.into_iter().enumerate() {
-                let safe_id = escape_ladybug_string(&candidate);
-                let query = format!("MATCH (m:Memory) WHERE m.namespace = '{}' AND m.id = '{}' RETURN m.embedding, m.content, m.user_id, m.memory_type, m.agent_name, m.location, m.location_lines, m.metadata", safe_ns, safe_id);
-                let mut result = conn.query(&query)?;
-                let Some(row) = result.next().map(|r| r.row_result()).transpose()? else { continue };
-                if index == 0 {
-                    if let Some(error) = &alias_error {
-                        tracing::warn!(
-                            "legacy alias lookup failed during read; the direct row answered: {error:#}"
-                        );
-                    }
-                }
-                let vec = vector_from_value(&row[0])?;
-                let content: String = format!("{}", row[1]);
-                let uid: String = format!("{}", row[2]);
-                let memory_type: String = format!("{}", row[3]);
-                let agent_name: String = format!("{}", row[4]);
-                let location: String = format!("{}", row[5]);
-                let location_lines: String = format!("{}", row[6]);
-                let metadata_str: String = format!("{}", row[7]);
-                let metadata_val: Value = parse_metadata_or_warn(&metadata_str, "metadata");
-                return Ok(Some((
-                    vec,
-                    MemoryPayload {
-                        content,
-                        user_id: uid,
-                        memory_type,
-                        agent_name: Some(agent_name),
-                        location,
-                        location_lines,
-                        metadata: metadata_val,
-                    },
-                )));
+        RowReadPlan {
+            candidates,
+            alias_error,
+        }
+    }
+}
+
+/// The ids one point read tries, and a failed legacy alias lookup.
+pub(super) struct RowReadPlan {
+    candidates: Vec<String>,
+    alias_error: Option<anyhow::Error>,
+}
+
+/// A point read inside a store turn: the first of the plan's ids with a row.
+pub(super) fn get_row_in_conn(
+    conn: &Connection,
+    namespace: &str,
+    read: RowReadPlan,
+) -> Result<Option<(String, Vec<f32>, MemoryPayload)>> {
+    let RowReadPlan {
+        candidates,
+        alias_error,
+    } = read;
+    let safe_ns = escape_ladybug_string(namespace);
+    for (index, candidate) in candidates.into_iter().enumerate() {
+        let safe_id = escape_ladybug_string(&candidate);
+        let query = format!("MATCH (m:Memory) WHERE m.namespace = '{}' AND m.id = '{}' RETURN m.embedding, m.content, m.user_id, m.memory_type, m.agent_name, m.location, m.location_lines, m.metadata", safe_ns, safe_id);
+        let mut result = conn.query(&query)?;
+        let Some(row) = result.next().map(|r| r.row_result()).transpose()? else {
+            continue;
+        };
+        if index == 0 {
+            if let Some(error) = &alias_error {
+                tracing::warn!(
+                    "legacy alias lookup failed during read; the direct row answered: {error:#}"
+                );
             }
-            // A failed alias lookup is only forgiven when the direct row was
-            // found above: turning it into a read miss would be silent. The
-            // original error (with its source chain) is what the caller gets.
-            match alias_error {
-                Some(error) => Err(error.context("legacy alias lookup failed during read")),
-                None => Ok(None),
-            }
-        })
-        .await
+        }
+        let vec = vector_from_value(&row[0])?;
+        let content: String = format!("{}", row[1]);
+        let uid: String = format!("{}", row[2]);
+        let memory_type: String = format!("{}", row[3]);
+        let agent_name: String = format!("{}", row[4]);
+        let location: String = format!("{}", row[5]);
+        let location_lines: String = format!("{}", row[6]);
+        let metadata_str: String = format!("{}", row[7]);
+        let metadata_val: Value = parse_metadata_or_warn(&metadata_str, "metadata");
+        return Ok(Some((
+            candidate,
+            vec,
+            MemoryPayload {
+                content,
+                user_id: uid,
+                memory_type,
+                agent_name: Some(agent_name),
+                location,
+                location_lines,
+                metadata: metadata_val,
+            },
+        )));
+    }
+    // A failed alias lookup is only forgiven when the direct row was
+    // found above: turning it into a read miss would be silent. The
+    // original error (with its source chain) is what the caller gets.
+    match alias_error {
+        Some(error) => Err(error.context("legacy alias lookup failed during read")),
+        None => Ok(None),
     }
 }
 
