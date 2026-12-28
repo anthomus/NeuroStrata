@@ -246,6 +246,13 @@ const RULING_SEARCH_TIMEOUT: std::time::Duration = std::time::Duration::from_sec
 const RULING_REREAD_MIN_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
 /// Max note chars used for embed/lexical search input.
 const RULING_NOTE_MAX_CHARS: usize = 2000;
+/// The largest cosine distance between the ruling sentences and a stored row
+/// that still lets the nudge name the row. Without it the nudge always named
+/// three rows, however unrelated (neurostrata-9s2a); naming none is right
+/// when nothing is close. Fitted to the default embedding model on real
+/// notes: the nearest row to a status note sat at 0.289 and the farthest
+/// rule a ruling changes at 0.281. Another model may need another limit.
+const RULING_MAX_DISTANCE: f32 = 0.285;
 /// Characters of each named memory shown in the nudge.
 const RULING_RULE_PREVIEW_CHARS: usize = 120;
 /// Candidate ids one re-read call carries: a failed chunk loses only its own
@@ -284,6 +291,308 @@ fn capped_note(note: &str) -> &str {
     match note.char_indices().nth(RULING_NOTE_MAX_CHARS) {
         Some((idx, _)) => &note[..idx],
         None => note,
+    }
+}
+
+/// What the ruling search embeds and matches: each sentence of the note that
+/// reads as a ruling on its own, whole (so "X, the owner said." keeps X), in
+/// note order, capped at [`RULING_NOTE_MAX_CHARS`]. The rest of the note is
+/// left out: a long status note covers many topics, and searching all of it
+/// named rows that matched those topics, not the ruling (neurostrata-9s2a).
+/// A note with no such sentence falls back to the capped note.
+fn ruling_query(note: &str) -> String {
+    let mut query = String::new();
+    for sentence in note_sentences(note) {
+        // The earliest marker in the text, whatever the detector's order.
+        let Some(sig) = crate::task::intent::detect_ruling_signals(sentence)
+            .into_iter()
+            .min_by_key(|sig| sig.start)
+        else {
+            continue;
+        };
+        // A sentence longer than the cap starts at its ruling marker, so
+        // the cap never cuts the ruling off.
+        let sentence = if sentence.chars().count() > RULING_NOTE_MAX_CHARS {
+            sentence.get(sig.start..).unwrap_or(sentence)
+        } else {
+            sentence
+        };
+        if !query.is_empty() {
+            query.push('\n');
+        }
+        query.push_str(sentence);
+    }
+    if query.is_empty() {
+        // The detector read a ruling across sentences that none of them
+        // holds alone: search its own excerpts, not the whole note.
+        for sig in crate::task::intent::detect_ruling_signals(note) {
+            if !query.is_empty() {
+                query.push('\n');
+            }
+            query.push_str(&sig.excerpt);
+        }
+    }
+    if query.is_empty() {
+        return capped_ruling_note(note);
+    }
+    match query.char_indices().nth(RULING_NOTE_MAX_CHARS) {
+        Some((idx, _)) => query[..idx].to_string(),
+        None => query,
+    }
+}
+
+/// The note's sentences, trimmed and non-empty, as the ruling search reads
+/// them. Lines are joined into logical lines first: a line continues the
+/// one before when it starts in lower case after a line that did not end a
+/// sentence and neither the line so far nor this line reads as a ruling, or
+/// when the line before ends right at a marker that needs an object ("Owner
+/// wants", "No need to"). A ruling wrapped mid-clause after its object began
+/// ("Owner wants to require" / "CI checks") keeps only its first line, and a
+/// ruling line keeps out the line before it ("X,\nthe owner said." searches
+/// "the owner said."): a hard-wrapped ruling can lose words on its other
+/// line, which tends to name fewer rows. Notes reach the nudge as single
+/// tool-call strings, rarely hard-wrapped. Each logical line is split at `.`,
+/// `!`, `?` or `;` followed by whitespace, except after an abbreviation that
+/// does not end a sentence there, so a version such as `0.24.1` does not
+/// split one. A sentence that reads as a ruling and ends in `:` takes the
+/// rest of its paragraph, whole, so "Owner ruled:" keeps the lines under it.
+/// When the line under it is a list item, it takes the list alone: items
+/// and indented lines, up to the first line that is neither, so a status
+/// line right under the list stays out. A marker that ends its line over a
+/// list item ("Owner wants" over "- signed releases") takes its list the
+/// same way. A blank line always ends a sentence.
+fn note_sentences(note: &str) -> Vec<&str> {
+    // Logical lines as byte spans, with the paragraph each belongs to and,
+    // for a line joined after an open marker, where that marker's line ends.
+    let mut lines: Vec<(usize, usize, usize, Option<usize>)> = Vec::new();
+    let mut paragraph = 0;
+    let mut blank_before = true;
+    // The previous physical line: each line is scanned once, so a long note
+    // costs time linear in its length.
+    let mut prev_line = "";
+    let mut prev_start = 0;
+    // Whether the logical line built so far reads as a ruling, carried
+    // across joins ("No need to" + "rerun CI" is one).
+    let mut logical_is_ruling = false;
+    let mut offset = 0;
+    for line in note.split_inclusive('\n') {
+        let start = offset;
+        offset += line.len();
+        let text = line.trim();
+        if text.is_empty() {
+            if !blank_before {
+                paragraph += 1;
+            }
+            blank_before = true;
+            continue;
+        }
+        let is_ruling = !crate::task::intent::detect_ruling_signals(text).is_empty();
+        let open_marker = ends_at_open_marker(prev_line);
+        let joins = !blank_before
+            && !lines.is_empty()
+            && ((text.starts_with(|c: char| c.is_lowercase())
+                && !prev_line.ends_with(['.', '!', '?', ';', ':'])
+                && !logical_is_ruling
+                && !is_ruling)
+                || open_marker);
+        match lines.last_mut() {
+            Some(last) if joins => {
+                // The detector's own negation check decides whether the
+                // marker over the list is a ruling ("Not sure what owner
+                // wants" over a list is not): a signal must start at the
+                // marker itself, not earlier on its line or in the item.
+                let marker_at = open_marker_start(&note[prev_start..start]);
+                if last.3.is_none()
+                    && is_list_item(text)
+                    && marker_at.is_some_and(|at| {
+                        crate::task::intent::detect_ruling_signals(&note[prev_start..offset])
+                            .iter()
+                            .any(|sig| sig.start >= at && sig.start < start - prev_start)
+                    })
+                {
+                    last.3 = Some(start);
+                }
+                last.1 = offset;
+            }
+            _ => lines.push((start, offset, paragraph, None)),
+        }
+        logical_is_ruling = if joins {
+            logical_is_ruling || is_ruling || open_marker
+        } else {
+            is_ruling
+        };
+        blank_before = false;
+        prev_line = text;
+        prev_start = start;
+    }
+    // The last logical line of each line's paragraph, found in one pass from
+    // the end, so a note of many lists reads in linear time.
+    let mut para_last = vec![0; lines.len()];
+    for i in (0..lines.len()).rev() {
+        para_last[i] = if i + 1 < lines.len() && lines[i + 1].2 == lines[i].2 {
+            para_last[i + 1]
+        } else {
+            i
+        };
+    }
+    let mut out = Vec::new();
+    let mut k = 0;
+    while k < lines.len() {
+        let (start, end, _, open_at) = lines[k];
+        // Over a list, only the open marker's own line is split: the
+        // sentence holding the marker takes the list whole, so an item
+        // ("1. signed releases") is never cut at its number.
+        let sentences = split_sentences(note, start, open_at.unwrap_or(end));
+        let last = sentences.len().saturating_sub(1);
+        for (n, &(s, e)) in sentences.iter().enumerate() {
+            let text = note[s..e].trim();
+            let takes_rest = n == last
+                && (open_at.is_some()
+                    || (text.ends_with(':')
+                        && !crate::task::intent::detect_ruling_signals(text).is_empty()));
+            if !takes_rest {
+                out.push(text);
+                continue;
+            }
+            let j = para_last[k];
+            let para_end = if j > k {
+                lines[j].1
+            } else if open_at.is_some() {
+                end
+            } else {
+                e
+            };
+            let list_start = match open_at {
+                Some(at) => Some(at),
+                None if j > k && is_list_item(&note[lines[k + 1].0..lines[k + 1].1]) => {
+                    Some(lines[k + 1].0)
+                }
+                None => None,
+            };
+            let rest_end = match list_start {
+                Some(from) => list_end(note, from, para_end),
+                None => para_end,
+            };
+            out.push(note[s..rest_end].trim());
+            // Lines after the list are read as sentences of their own; a
+            // line joined onto the last item is split off at the list's end.
+            if rest_end < end {
+                for (a, b) in split_sentences(note, rest_end, end) {
+                    out.push(note[a..b].trim());
+                }
+            }
+            let mut m = k + 1;
+            while m <= j && lines[m].1 <= rest_end {
+                m += 1;
+            }
+            if m <= j && lines[m].0 < rest_end {
+                for (a, b) in split_sentences(note, rest_end, lines[m].1) {
+                    out.push(note[a..b].trim());
+                }
+                m += 1;
+            }
+            k = m - 1;
+        }
+        k += 1;
+    }
+    out.retain(|s| !s.is_empty());
+    out
+}
+
+/// The sentence spans of `note[start..end]`, split at `.`, `!`, `?` or `;`
+/// followed by whitespace or the end, except after an abbreviation that
+/// does not end a sentence there.
+fn split_sentences(note: &str, start: usize, end: usize) -> Vec<(usize, usize)> {
+    let unit = &note[start..end];
+    let mut out = Vec::new();
+    let mut from = 0;
+    let mut chars = unit.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        if !matches!(c, '.' | '!' | '?' | ';') {
+            continue;
+        }
+        let at_break = chars.peek().is_none_or(|(_, next)| next.is_whitespace());
+        if !at_break || (c == '.' && abbreviation_continues(&unit[from..i], &unit[i + 1..])) {
+            continue;
+        }
+        let to = i + c.len_utf8();
+        if !unit[from..to].trim().is_empty() {
+            out.push((start + from, start + to));
+        }
+        from = to;
+    }
+    if !unit[from..].trim().is_empty() {
+        out.push((start + from, end));
+    }
+    out
+}
+
+/// Whether a line ends right at a ruling marker that needs an object, so
+/// the next line holds what was decided ("Owner wants", "No need to").
+/// Matched as whole words at the end of the line.
+fn ends_at_open_marker(line: &str) -> bool {
+    open_marker_start(line).is_some()
+}
+
+/// Where the open marker that ends `line` starts, as a byte index into
+/// `line`, if it ends at one ([`ends_at_open_marker`]).
+fn open_marker_start(line: &str) -> Option<usize> {
+    let t = line.trim_end();
+    [
+        "owner wants",
+        "owner said",
+        "owner ruled",
+        "no need to",
+        "skip the",
+    ]
+    .iter()
+    .find_map(|marker| {
+        let at = t.len().checked_sub(marker.len())?;
+        let whole_word = t.is_char_boundary(at)
+            && t[at..].eq_ignore_ascii_case(marker)
+            && !t[..at].ends_with(|c: char| c.is_alphanumeric());
+        whole_word.then_some(at)
+    })
+}
+
+/// Where the list starting at `from` ends, within `note[..to]`: after its
+/// last line that is a list item or indented (a wrapped item). The first
+/// line is always in the list.
+fn list_end(note: &str, from: usize, to: usize) -> usize {
+    let mut end = from;
+    for (n, line) in note[from..to].split_inclusive('\n').enumerate() {
+        if n > 0 && !(is_list_item(line) || line.starts_with([' ', '\t'])) {
+            break;
+        }
+        end += line.len();
+    }
+    end
+}
+
+/// Whether a line starts a list item: `-`, `*`, `+` or `•` then a space, or
+/// a number then `.` or `)` and a space.
+fn is_list_item(line: &str) -> bool {
+    let t = line.trim_start();
+    if ["- ", "* ", "+ ", "• "].iter().any(|m| t.starts_with(m)) {
+        return true;
+    }
+    let digits = t.chars().take_while(|c| c.is_ascii_digit()).count();
+    digits > 0 && (t[digits..].starts_with(". ") || t[digits..].starts_with(") "))
+}
+
+/// Whether the full stop after `before` belongs to an abbreviation and the
+/// sentence goes on: "e.g", "i.e", "cf" and "vs" never end one; "etc" ends
+/// one when the next word starts in upper case.
+fn abbreviation_continues(before: &str, after: &str) -> bool {
+    let word = before
+        .rsplit(|c: char| c.is_whitespace() || c == '(')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match word.as_str() {
+        "e.g" | "i.e" | "cf" | "vs" => true,
+        "etc" => !after.trim_start().starts_with(|c: char| c.is_uppercase()),
+        _ => false,
     }
 }
 
@@ -400,12 +709,43 @@ async fn ruling_search_round(
     }
 }
 
+/// The cosine distance from the ruling clauses to each listed row,
+/// read from the stored embeddings (the hybrid score is a fused rank, not a
+/// distance). A row with no distance is beyond the floor, so a store that
+/// cannot measure distance names nothing: an unmeasured row is never named
+/// as related.
+async fn ruling_distances(
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+    ids: Vec<String>,
+    vector: &[f32],
+    deadline: tokio::time::Instant,
+) -> anyhow::Result<HashMap<String, f32>> {
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let store2 = Arc::clone(store);
+    let ns = namespace.to_string();
+    let vector = vector.to_vec();
+    let mut handle = tokio::spawn(crate::store::ladybug::as_current_caller(async move {
+        store2.embedding_cosine_distances(&ns, &ids, &vector).await
+    }));
+    match tokio::time::timeout_at(deadline, &mut handle).await {
+        Ok(Ok(result)) => result.map(Option::unwrap_or_default),
+        Ok(Err(e)) => Err(anyhow::anyhow!(
+            "measuring the rule distances panicked: {e}"
+        )),
+        Err(_) => {
+            handle.abort();
+            anyhow::bail!("measuring the rule distances timed out")
+        }
+    }
+}
+
 /// The rows a ruling note may change: up to four times
-/// [`RULING_RELATED_LIMIT`] rows of the hybrid search on the (capped) note.
-/// F0453 contract: when hybrid search is unavailable, this falls back to a
-/// vector-only search (no hybrid/domain ranking), so related-row ordering may
-/// differ from the Ladybug hybrid path.
-/// that [`ruling_may_name`] accepts, in the search's own order, de-duplicated
+/// [`RULING_RELATED_LIMIT`] rows of the hybrid search on the ruling sentences
+/// ([`ruling_query`]) that [`ruling_may_name`] accepts and that lie within
+/// [`RULING_MAX_DISTANCE`] of them, in the search's own order, de-duplicated
 /// across widening rounds. The surplus lets the re-read backfill rows a
 /// candidate lost after the search. A row the caller may not read is dropped
 /// here, so it never uses up a surplus slot. The search widens until it holds
@@ -413,6 +753,9 @@ async fn ruling_search_round(
 /// [`RULING_SEARCH_FETCH_MAX`]; a later round's hard error keeps earlier
 /// rounds' rows, and at `deadline` it likewise keeps what it found, but
 /// with nothing found at all an error or timeout is an error.
+/// F0453 contract: when hybrid search is unavailable, this falls back to a
+/// vector-only search; a store that cannot measure distance names nothing
+/// ([`ruling_distances`]).
 async fn rules_a_ruling_may_change(
     emb: &Arc<dyn Embedder>,
     store: &Arc<dyn VectorStore>,
@@ -421,7 +764,7 @@ async fn rules_a_ruling_may_change(
     principal: Option<&str>,
     deadline: tokio::time::Instant,
 ) -> anyhow::Result<Vec<RulingRelated>> {
-    let note = capped_ruling_note(note);
+    let note = ruling_query(note);
     let emb2 = Arc::clone(emb);
     let note_owned = note.clone();
     let mut embed_handle = tokio::spawn(async move { emb2.embed(&note_owned).await });
@@ -443,6 +786,7 @@ async fn rules_a_ruling_may_change(
             anyhow::bail!("embedding the note timed out")
         }
     };
+    let unit_query = (vector.iter().map(|x| x * x).sum::<f32>().sqrt() - 1.0).abs() < 1e-3;
     let mut fetch = RULING_SEARCH_FETCH;
     let mut previous_hits = 0usize;
     let mut found: Vec<RulingRelated> = Vec::new();
@@ -486,18 +830,50 @@ async fn rules_a_ruling_may_change(
         };
         let hit_count = hits.len();
         let now = chrono::Utc::now().timestamp();
+        let nameable = |r: &SearchResult| {
+            ruling_may_name(&r.payload, now) && reader_may_see(principal, &r.payload)
+        };
+        // The round's closest row by meaning, of any type: the hybrid page
+        // always keeps the closest rows by meaning, so when even this one is
+        // beyond the floor no row of the namespace is within it.
+        let closest = hits
+            .iter()
+            .filter_map(|r| crate::traits::meaning_rank(&r.evidence).map(|rank| (rank, &r.id)))
+            .min()
+            .map(|(_, id)| id.clone());
+        let mut measured: Vec<String> = hits
+            .iter()
+            .filter(|r| nameable(r))
+            .map(|r| r.id.clone())
+            .collect();
+        if let Some(id) = closest.as_ref().filter(|id| !measured.contains(id)) {
+            measured.push(id.clone());
+        }
+        let distances = match ruling_distances(store, namespace, measured, &vector, deadline).await
+        {
+            Ok(d) => d,
+            Err(e) if found.is_empty() => return Err(e),
+            Err(e) => {
+                tracing::warn!(error = %e, "ruling nudge: measuring a later round failed; keeping earlier rows");
+                break;
+            }
+        };
+        // A row is close enough when its distance is within the floor.
+        let close = |r: &SearchResult| {
+            distances
+                .get(&r.id)
+                .is_some_and(|&x| x <= RULING_MAX_DISTANCE)
+        };
         // The closest rows by meaning that may be named come first, as in a
         // search page, so the three-row nudge does not drop them by score.
         let mut hits = hits;
-        crate::traits::put_meaning_kept_first(&mut hits, |r| {
-            ruling_may_name(&r.payload, now) && reader_may_see(principal, &r.payload)
-        });
+        crate::traits::put_meaning_kept_first(&mut hits, |r| nameable(r) && close(r));
         // The round's kept rows lead the eligible rows; the cap waits until
         // both are taken so a full list never drops the second one.
         let mut eligible_in_round = 0usize;
         for r in hits {
             let rank = crate::traits::meaning_rank(&r.evidence);
-            if !ruling_may_name(&r.payload, now) || !reader_may_see(principal, &r.payload) {
+            if !nameable(&r) || !close(&r) {
                 continue;
             }
             eligible_in_round += 1;
@@ -530,7 +906,20 @@ async fn rules_a_ruling_may_change(
         // exhaustion -- a backend may cap a page below the requested limit
         // while later rows exist -- so only a round with nothing new (or the
         // widest fetch) ends the loop.
+        // A round whose closest row by meaning is measured beyond the floor
+        // ends the search too: a wider page only adds rows further away.
+        // Meaning rank orders rows by straight-line distance, which matches
+        // cosine order only for unit-length vectors (one store holds one
+        // model, so rows share the query's length). Other embedders, a round
+        // without meaning ranks (no hybrid search) and a closest row that
+        // could not be measured get no early stop.
+        let nothing_closer = unit_query
+            && closest
+                .as_ref()
+                .and_then(|id| distances.get(id))
+                .is_some_and(|&x| x > RULING_MAX_DISTANCE);
         if found.len() >= RULING_RELATED_LIMIT * 4
+            || nothing_closer
             || hit_count <= previous_hits
             || fetch >= RULING_SEARCH_FETCH_MAX
         {
