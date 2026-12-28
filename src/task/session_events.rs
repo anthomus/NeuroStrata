@@ -2267,6 +2267,12 @@ pub(crate) mod tests {
         pub(crate) fail_write_id: std::sync::Mutex<Option<String>>,
         /// A listing taken earlier, returned instead of a fresh one.
         pub(crate) stale_list: std::sync::Mutex<Option<Vec<crate::traits::SearchResult>>>,
+        /// Listings made so far.
+        pub(crate) list_calls: std::sync::atomic::AtomicUsize,
+        /// The first listing (counted from 0) that fails; none by default.
+        pub(crate) fail_list_from: std::sync::atomic::AtomicUsize,
+        /// How many listings get `stale_list`; all by default.
+        pub(crate) stale_list_for: std::sync::atomic::AtomicUsize,
     }
 
     impl FlakyStore {
@@ -2278,6 +2284,9 @@ pub(crate) mod tests {
                 fail_list: AtomicBool::new(false),
                 fail_write_id: std::sync::Mutex::new(None),
                 stale_list: std::sync::Mutex::new(None),
+                list_calls: std::sync::atomic::AtomicUsize::new(0),
+                fail_list_from: std::sync::atomic::AtomicUsize::new(usize::MAX),
+                stale_list_for: std::sync::atomic::AtomicUsize::new(usize::MAX),
             }
         }
     }
@@ -2404,13 +2413,26 @@ pub(crate) mod tests {
             user_id: Option<&str>,
             memory_type: Option<&str>,
         ) -> anyhow::Result<Vec<crate::traits::SearchResult>> {
-            if self.fail_list.load(Ordering::SeqCst) {
+            let call = self.list_calls.fetch_add(1, Ordering::SeqCst);
+            if self.fail_list.load(Ordering::SeqCst)
+                || call >= self.fail_list_from.load(Ordering::SeqCst)
+            {
                 anyhow::bail!("injected list failure");
             }
-            if let Some(rows) = self.stale_list.lock().unwrap().clone() {
-                return Ok(rows);
+            if call < self.stale_list_for.load(Ordering::SeqCst) {
+                if let Some(rows) = self.stale_list.lock().unwrap().clone() {
+                    return Ok(rows);
+                }
             }
             self.inner.list(namespace, user_id, memory_type).await
+        }
+
+        async fn list_marked_registry_rows(
+            &self,
+            namespace: &str,
+            limit: usize,
+        ) -> anyhow::Result<Vec<crate::traits::SearchResult>> {
+            self.inner.list_marked_registry_rows(namespace, limit).await
         }
 
         async fn generation_summary(

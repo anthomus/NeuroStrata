@@ -1341,3 +1341,58 @@ async fn the_snapshot_keeps_a_committed_child_of_an_archived_parent() {
     assert!(head.contains("child-kept"), "{text}");
     assert!(!head.contains("child-hidden"), "{text}");
 }
+
+/// The whole-namespace reread judges staged children from its own rows: a
+/// parent's commit list changed after the narrow read decides, not the
+/// narrow read's stale copy.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_snapshot_reread_follows_its_own_commit_lists() {
+    use crate::task::session_events::tests::FlakyStore;
+    use std::sync::atomic::Ordering;
+    let (store, _) = store_with_one_rule("ns").await;
+    let vector = StubEmbedder.embed("task").await.unwrap();
+    let row = |content: &str, task: Value| {
+        let mut p = payload(content);
+        p.memory_type = "task".to_string();
+        p.metadata = serde_json::json!({ "task": task });
+        p
+    };
+    for id in ["child-kept", "child-hidden"] {
+        let child = row(
+            id,
+            serde_json::json!({
+                "status": "in_progress", "assignee": "a", "session_id": "ses-s",
+                "follow_up_staged": true, "spawned_from": "parent"
+            }),
+        );
+        store.upsert("ns", id, vector.clone(), child).await.unwrap();
+    }
+    let parent = |committed: &str| {
+        row(
+            "parent",
+            serde_json::json!({ "status": "done", "committed_follow_ups": [committed] }),
+        )
+    };
+    store
+        .upsert("ns", "parent", vector.clone(), parent("child-hidden"))
+        .await
+        .unwrap();
+    let before = store.list("ns", None, None).await.unwrap();
+    store
+        .upsert("ns", "parent", vector.clone(), parent("child-kept"))
+        .await
+        .unwrap();
+    let flaky = Arc::new(FlakyStore::over(store.clone()));
+    *flaky.stale_list.lock().unwrap() = Some(before);
+    flaky.stale_list_for.store(1, Ordering::SeqCst);
+    let text = handle_get_snapshot(serde_json::json!({ "namespace": "ns" }), flaky.clone())
+        .await
+        .expect("snapshot");
+    assert!(
+        flaky.list_calls.load(Ordering::SeqCst) >= 2,
+        "the reread ran"
+    );
+    let head = text.split("### Graph & Ontology Readiness").next().unwrap();
+    assert!(head.contains("child-kept"), "{text}");
+    assert!(!head.contains("child-hidden"), "{text}");
+}
