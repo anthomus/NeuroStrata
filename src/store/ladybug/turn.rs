@@ -1277,6 +1277,16 @@ impl LadybugStore {
             .await
     }
 
+    /// Tests only: the busy error a refused read of `part` returns, while
+    /// `refused_part` names it.
+    #[cfg(test)]
+    pub(crate) fn refuse_part_for_tests(&self, part: &str) -> anyhow::Result<()> {
+        if *self.refused_part.lock().unwrap() == part {
+            return Err(StoreBusy::for_tests("reading the database", false));
+        }
+        Ok(())
+    }
+
     /// Tests only: take the store turn, as a long read elsewhere would.
     #[cfg(test)]
     pub(crate) async fn hold_turn_for_tests(&self) -> tokio::sync::OwnedMutexGuard<()> {

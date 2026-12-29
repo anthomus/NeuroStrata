@@ -363,6 +363,9 @@ pub struct DomainSearchOutcome {
     /// Set true when the FETCH_MULTIPLIER budget was exhausted and more
     /// candidates remain — callers must paginate to avoid losing matches.
     pub incomplete: bool,
+    /// The store was too busy for the keyword reads, so `results` lack their
+    /// matches.
+    pub keyword_busy: bool,
 }
 
 /// The request one domain-filtered search carries. Borrowed so a caller keeps
@@ -1328,6 +1331,7 @@ pub trait VectorStore: Send + Sync + AsAny {
             results,
             mode: DomainMatchMode::Vector,
             incomplete: false,
+            keyword_busy: false,
         })
     }
 

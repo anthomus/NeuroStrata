@@ -348,6 +348,7 @@ pub(super) async fn search_inner_with_prefilter(
             results: Vec::new(),
             mode: crate::traits::DomainMatchMode::Vector,
             incomplete: false,
+            keyword_busy: false,
         });
     }
     // Every vector search funnels through
@@ -453,12 +454,13 @@ pub(super) async fn search_inner_with_prefilter(
     }
 
     let mut hybrid_lexical_primaries: Vec<SearchResult> = Vec::new();
+    let mut keyword_busy = false;
     if search_mode == crate::traits::SearchMode::Hybrid {
         if let Some(ref q) = query_text {
             if !q.trim().is_empty() {
                 let domain_vec: Vec<String> = domain_keys.iter().cloned().collect();
                 let lex_fetch = (limit.max(5) * 4).max(20);
-                if let Ok(tantivy_out) = store
+                match store
                     .search_tantivy_lexical_with_options(TantivyLexicalRequest {
                         namespace: &namespace,
                         query: q,
@@ -471,10 +473,14 @@ pub(super) async fn search_inner_with_prefilter(
                     })
                     .await
                 {
-                    hybrid_lexical_primaries = tantivy_out.results;
+                    Ok(tantivy_out) => hybrid_lexical_primaries = tantivy_out.results,
+                    Err(error) => {
+                        tracing::warn!("hybrid search: keyword read failed: {error:#}");
+                        keyword_busy |= crate::store::ladybug::is_store_busy(&error);
+                    }
                 }
                 if hybrid_lexical_primaries.is_empty() {
-                    if let Ok(fts_out) = store
+                    match store
                         .search_lexical(crate::traits::LexicalSearchRequest {
                             namespace: &namespace,
                             query: q,
@@ -487,17 +493,27 @@ pub(super) async fn search_inner_with_prefilter(
                         })
                         .await
                     {
-                        hybrid_lexical_primaries = fts_out
-                            .results
-                            .into_iter()
-                            .filter(|r| {
-                                include_code_ast
-                                    || (r.payload.memory_type != "code_ast"
-                                        && r.payload.memory_type != "doc_section")
-                            })
-                            .collect();
+                        Ok(fts_out) => {
+                            hybrid_lexical_primaries = fts_out
+                                .results
+                                .into_iter()
+                                .filter(|r| {
+                                    include_code_ast
+                                        || (r.payload.memory_type != "code_ast"
+                                            && r.payload.memory_type != "doc_section")
+                                })
+                                .collect();
+                        }
+                        Err(error) => {
+                            tracing::warn!(
+                                "hybrid search: in-house keyword read failed: {error:#}"
+                            );
+                            keyword_busy |= crate::store::ladybug::is_store_busy(&error);
+                        }
                     }
                 }
+                // Either index's matches will do.
+                keyword_busy &= hybrid_lexical_primaries.is_empty();
             }
         }
     }
@@ -1813,7 +1829,12 @@ let incomplete = budget_exhausted || lost_a_row;
                 results = reserve_normative_and_expansion_slots(hybrid_results, limit);
             }
 
-            Ok(DomainSearchOutcome { results, mode, incomplete })
+            Ok(DomainSearchOutcome {
+                results,
+                mode,
+                incomplete,
+                keyword_busy,
+            })
         })
         .await;
     let outcome = outcome?;

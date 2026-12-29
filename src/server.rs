@@ -1945,6 +1945,38 @@ async fn handle_context_plan(
     }
 }
 
+/// What a search reply says when a busy store refused its keyword reads.
+const KEYWORD_MATCHES_MISSING: &str = "Keyword matches are missing because the database was busy. To get them, call neurostrata_search_memory with the same query and mode \"lexical\".";
+
+/// What a file lookup says when a busy store refused its side-link reads.
+fn side_links_missing(paths: &[&str]) -> String {
+    format!(
+        "Side links are missing because the database was busy. To get them, call neurostrata_memories_for_file for {}.",
+        paths.join(", ")
+    )
+}
+
+/// [`side_links_missing`] for a file touch, naming the paths that fit in
+/// `max` characters. The line itself always goes out, as pointers do.
+fn touch_links_note(paths: &[&str], max: usize) -> String {
+    let note = |shown: &[&str]| {
+        let mut named = shown.to_vec();
+        if shown.len() < paths.len() {
+            named.push(if shown.is_empty() {
+                "each file touched"
+            } else {
+                "each other file touched"
+            });
+        }
+        format!("[NeuroStrata] {}", side_links_missing(&named))
+    };
+    (1..=paths.len())
+        .rev()
+        .map(|n| note(&paths[..n]))
+        .find(|text| text.encode_utf16().count() <= max)
+        .unwrap_or_else(|| note(&[]))
+}
+
 /// The size bound of a file-touch reply when the call gives no `max_bytes`,
 /// in characters as `split_whole_within` counts them. Claude Code replaces a
 /// hook string over 10,000 characters with a 2,000-character preview.
@@ -21567,6 +21599,58 @@ mod tests {
         (store, id)
     }
 
+    fn refuse_reads_of(store: &Arc<dyn VectorStore>, part: &'static str) {
+        let ladybug = crate::traits::VectorStore::as_any(store.as_ref())
+            .downcast_ref::<crate::store::LadybugStore>()
+            .expect("ladybug store");
+        *ladybug.refused_part.lock().unwrap() = part;
+    }
+
+    /// A search whose keyword reads a busy store refuses says what is missing,
+    /// and the call it names never passes a refusal off as "nothing found".
+    #[tokio::test]
+    async fn a_search_without_its_keyword_matches_says_how_to_get_them() {
+        let (store, id) = store_with_one_rule("probe").await;
+        let search = |mode: &str, query: &str| {
+            handle_search_memory(
+                serde_json::json!({"query": query, "namespace": "probe", "mode": mode}),
+                Arc::new(StubEmbedder),
+                store.clone(),
+            )
+        };
+        for mode in ["hybrid", "vector"] {
+            let whole = search(mode, "podman").await;
+            assert!(whole.contains(&id), "{mode}: {whole}");
+            assert!(!whole.contains(KEYWORD_MATCHES_MISSING), "{mode}: {whole}");
+        }
+
+        refuse_reads_of(&store, "keyword matches");
+        for mode in ["hybrid", "vector"] {
+            let short = search(mode, "podman").await;
+            assert!(short.contains(&id), "the vector half still answers: {short}");
+            assert!(short.contains(KEYWORD_MATCHES_MISSING), "{mode}: {short}");
+        }
+        // A search that finds nothing by meaning either does not say "no
+        // relevant memories" without the line.
+        let nothing = search("hybrid", "zzzz-no-such-word").await;
+        if nothing.contains("No relevant memories") {
+            assert!(nothing.contains(KEYWORD_MATCHES_MISSING), "{nothing}");
+        }
+        let refused = search("lexical", "podman").await;
+        assert!(refused.contains("the database is busy"), "{refused}");
+        assert!(!refused.contains("No relevant memories"), "{refused}");
+
+        // The other index's matches will do.
+        refuse_reads_of(&store, "disk keyword index");
+        let other = search("hybrid", "podman").await;
+        assert!(other.contains(&id), "{other}");
+        assert!(!other.contains(KEYWORD_MATCHES_MISSING), "{other}");
+
+        refuse_reads_of(&store, "");
+        let fetched = search("lexical", "podman").await;
+        assert!(fetched.contains(&id), "the named call gets them: {fetched}");
+    }
+
     #[tokio::test]
     async fn site_refuses_illegal_namespace_guard() {
         let (store, _) = store_with_one_rule("probe").await;
@@ -38212,6 +38296,61 @@ mod context_plan_tests {
         }
         let reply = file_touch_plan(&args, store, ledger).await;
         serde_json::from_str(&reply).expect("file touch json")
+    }
+
+    /// A lookup or a touch whose side-link reads a busy store refuses names
+    /// the call that fetches them; a touch that sends nothing stays quiet.
+    #[tokio::test]
+    async fn a_lookup_without_its_side_links_says_how_to_get_them() {
+        let (_tmp, store, ledger) = touch_fixture().await;
+        let refuse = |part| {
+            let ladybug = crate::traits::VectorStore::as_any(store.as_ref())
+                .downcast_ref::<crate::store::LadybugStore>()
+                .expect("ladybug store");
+            *ladybug.refused_part.lock().unwrap() = part;
+        };
+        let lookup = || async {
+            let args = json!({"namespace": "ns", "path": "src/one.rs"});
+            let reply = handle_memories_for_file(args, store.clone()).await;
+            serde_json::from_str::<Value>(&reply).expect("lookup json")
+        };
+        let line = side_links_missing(&["src/one.rs"]);
+        assert!(lookup().await.get("side_links_missing").is_none());
+        let quiet = touch(&store, &ledger, &["src/one.rs"], json!({})).await;
+        assert!(quiet.get("overflow").is_none(), "{quiet}");
+
+        refuse("side links");
+        let short = lookup().await;
+        assert_eq!(short["side_links_missing"], json!(line), "{short}");
+        assert_eq!(short["memories"][0]["id"], "rule:a", "{short}");
+
+        let s1 = json!({"session_id": "s1"});
+        let files = ["src/one.rs", "2", "3", "4", "5", "6", "src/seventh.rs"];
+        let first = touch(&store, &ledger, &files, s1.clone()).await;
+        assert_ids(&first, "memories", &["rule:a"]);
+        let overflow = first["overflow"].as_str().unwrap_or_default();
+        assert!(overflow.contains(&line), "{first}");
+        assert!(overflow.contains("src/seventh.rs"), "{first}");
+        let again = touch(&store, &ledger, &["src/one.rs"], s1).await;
+        assert!(again.get("overflow").is_none(), "{again}");
+
+        // A pointer carries no side links, so nothing is missing from it.
+        let tiny = touch(&store, &ledger, &["src/one.rs"], json!({"max_bytes": 1})).await;
+        assert_ids(&tiny, "not_shown", &["rule:a"]);
+        assert!(tiny.get("overflow").is_none(), "{tiny}");
+    }
+
+    #[test]
+    fn the_missing_links_line_names_the_files_that_fit() {
+        let long = "d/".repeat(120);
+        let paths = ["a.rs", long.as_str(), "c.rs"];
+        let whole = touch_links_note(&paths, 1000);
+        assert!(whole.ends_with(&format!("for a.rs, {long}, c.rs.")), "{whole}");
+        let some = touch_links_note(&paths, 300);
+        assert!(some.ends_with("for a.rs, each other file touched."), "{some}");
+        assert!(some.len() <= 300, "{some}");
+        let none = touch_links_note(&paths, 0);
+        assert!(none.ends_with("for each file touched."), "{none}");
     }
 
     /// Asserts that file 0 of `reply` holds exactly `ids` under `key`.

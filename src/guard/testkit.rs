@@ -458,6 +458,7 @@ impl VectorStore for MockStore {
             results: chosen_primaries,
             mode,
             incomplete: false,
+            keyword_busy: false,
         })
     }
 

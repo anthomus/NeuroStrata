@@ -246,6 +246,9 @@ pub struct LadybugStore {
     /// Test-only: every bounded read that asked for the store turn.
     #[cfg(test)]
     read_attempts: Arc<std::sync::atomic::AtomicUsize>,
+    /// Test-only: the part of a reply whose reads the store refuses as busy.
+    #[cfg(test)]
+    pub(crate) refused_part: Arc<std::sync::Mutex<&'static str>>,
     #[cfg(test)]
     test_cleanup_dir: Option<TestCleanupDir>,
 }
