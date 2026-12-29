@@ -2253,6 +2253,9 @@ async fn file_touch_plan(
                     text_arg("session_id"),
                 )
                 .await;
+                if retrieval.bridges_busy {
+                    entry["side_links_missing"] = serde_json::json!(true);
+                }
                 for hit in &retrieval.hits {
                     // Keyed on the text the agent reads, so a banner added
                     // later (deprecated) sends the memory again.
@@ -2381,6 +2384,20 @@ fn file_touch_render(
             "[NeuroStrata Governing Memories for ]\n".len() + units(label)
         })
         .sum();
+    // Room for the missing-links line, for every file that may need naming.
+    let links_cap = FILE_TOUCH_OVERFLOW_CHARS.min(max_chars.saturating_sub(headings));
+    let may_lack_links: Vec<&str> = files
+        .iter()
+        .zip(&rows_per_file)
+        .filter(|(entry, rows)| entry["side_links_missing"] == true && !rows.is_empty())
+        .filter_map(|(entry, _)| entry["path"].as_str())
+        .collect();
+    let links_chars = if may_lack_links.is_empty() {
+        0
+    } else {
+        units(&touch_links_note(&may_lack_links, links_cap)) + 1
+    };
+    let max_chars = max_chars.saturating_sub(links_chars);
     // The overflow line gets what is left of the budget, up to its cap.
     let overflow_chars = if !not_looked_up.is_empty() {
         FILE_TOUCH_OVERFLOW_CHARS.min(max_chars.saturating_sub(headings))
@@ -2428,6 +2445,16 @@ fn file_touch_render(
             not_shown.push(pointer);
         }
     }
+    // Only a memory sent whole carries side links, so only its file lacks them.
+    let lack_links: Vec<&str> = files
+        .iter()
+        .filter(|entry| {
+            entry["side_links_missing"] == true
+                && entry["memories"].as_array().is_some_and(|m| !m.is_empty())
+        })
+        .filter_map(|entry| entry["path"].as_str())
+        .collect();
+    let links_note = (!lack_links.is_empty()).then(|| touch_links_note(&lack_links, links_cap));
     let mut reply = serde_json::json!({"files": files});
     if !not_looked_up.is_empty() {
         let note = format!(
@@ -2445,6 +2472,13 @@ fn file_touch_render(
         if !cut.is_empty() {
             reply["overflow"] = serde_json::json!(cut);
         }
+    }
+    // The plugins show `overflow` as it is, so the line goes there.
+    if let Some(note) = links_note {
+        reply["overflow"] = serde_json::json!(match reply["overflow"].as_str() {
+            Some(left_out) => format!("{note}\n{left_out}"),
+            None => note,
+        });
     }
     (reply, sent)
 }
@@ -5385,6 +5419,10 @@ async fn handle_memories_for_file(arguments: Value, store: Arc<dyn VectorStore>)
             }
             if retrieval.candidate_truncated {
                 response["candidate_truncated"] = serde_json::json!(true);
+            }
+            if retrieval.bridges_busy {
+                response["side_links_missing"] =
+                    serde_json::json!(side_links_missing(&[original_path]));
             }
             // An absolute path says what it was looked up as, so a miss on a
             // file outside every known root is visible rather than silent.
@@ -15433,6 +15471,7 @@ async fn handle_search_memory(
     };
     if let Ok(outcome) = outcome_res {
         let mode = outcome.mode;
+        let mut keyword_busy = outcome.keyword_busy;
         let mut results = outcome.results;
         if !domain_expansion && !slugs.is_empty() && mode == crate::traits::DomainMatchMode::Domain
         {
@@ -15517,6 +15556,7 @@ async fn handle_search_memory(
                 .await;
             if let Err(e) = &lexical_outcome {
                 tracing::warn!("search_lexical blend failed for '{namespace}': {e}");
+                keyword_busy |= crate::store::ladybug::is_store_busy(e);
             }
             if let Ok(lexical_outcome) = lexical_outcome {
                 let lexical_by_id: std::collections::HashMap<String, f32> = lexical_outcome
@@ -15626,11 +15666,11 @@ async fn handle_search_memory(
             );
         }
         if results.is_empty() {
-            finalize_search_report(
-                "No relevant memories found.".to_string(),
-                &arguments,
-                &results,
-            )
+            let mut report = "No relevant memories found.".to_string();
+            if keyword_busy {
+                report.push_str(&format!("\n\n{KEYWORD_MATCHES_MISSING}"));
+            }
+            finalize_search_report(report, &arguments, &results)
         } else {
             // Increment access_count ONLY for direct hits (EvidenceKind::DirectMatch)
             for res in &results {
@@ -15682,6 +15722,9 @@ async fn handle_search_memory(
                     "\n\nconflict_candidates: {}",
                     serde_json::to_string(&arr).unwrap_or_default()
                 ));
+            }
+            if keyword_busy {
+                report.push_str(&format!("\n\n{KEYWORD_MATCHES_MISSING}"));
             }
             if !domain_requested {
                 finalize_search_report(report, &arguments, &results)
@@ -21627,7 +21670,10 @@ mod tests {
         refuse_reads_of(&store, "keyword matches");
         for mode in ["hybrid", "vector"] {
             let short = search(mode, "podman").await;
-            assert!(short.contains(&id), "the vector half still answers: {short}");
+            assert!(
+                short.contains(&id),
+                "the vector half still answers: {short}"
+            );
             assert!(short.contains(KEYWORD_MATCHES_MISSING), "{mode}: {short}");
         }
         // A search that finds nothing by meaning either does not say "no
@@ -38345,9 +38391,15 @@ mod context_plan_tests {
         let long = "d/".repeat(120);
         let paths = ["a.rs", long.as_str(), "c.rs"];
         let whole = touch_links_note(&paths, 1000);
-        assert!(whole.ends_with(&format!("for a.rs, {long}, c.rs.")), "{whole}");
+        assert!(
+            whole.ends_with(&format!("for a.rs, {long}, c.rs.")),
+            "{whole}"
+        );
         let some = touch_links_note(&paths, 300);
-        assert!(some.ends_with("for a.rs, each other file touched."), "{some}");
+        assert!(
+            some.ends_with("for a.rs, each other file touched."),
+            "{some}"
+        );
         assert!(some.len() <= 300, "{some}");
         let none = touch_links_note(&paths, 0);
         assert!(none.ends_with("for each file touched."), "{none}");
