@@ -2444,13 +2444,28 @@ fn file_touch_render(
     let mut links_chars = 0;
     let first = lacking_links(&whole);
     if !first.is_empty() {
-        links_chars = units(&touch_links_note(&first, links_cap))
-            .max(units(&touch_links_note(&first, 0)))
-            + 1;
-        (whole, pointers) = split_whole_within(
-            dealt.clone(),
-            budget_for(max_chars.saturating_sub(links_chars)),
-        );
+        // Room for the line the first deal needs. The deal made beside it can
+        // send another set of files, whose line may be longer: then the room
+        // grows to that line and the deal is made again. A line cut to its
+        // room is never longer than the generic one, so this ends by the
+        // second pass.
+        links_chars = units(&touch_links_note(&first, links_cap)) + 1;
+        loop {
+            (whole, pointers) = split_whole_within(
+                dealt.clone(),
+                budget_for(max_chars.saturating_sub(links_chars)),
+            );
+            let lack = lacking_links(&whole);
+            let need = if lack.is_empty() {
+                0
+            } else {
+                units(&touch_links_note(&lack, links_chars - 1)) + 1
+            };
+            if need <= links_chars {
+                break;
+            }
+            links_chars = need;
+        }
         // The smaller deal sent no file that needs the line: give its room
         // back and deal once more in the whole budget, the files that need
         // the line keeping their memories as pointers.
@@ -38585,6 +38600,19 @@ mod context_plan_tests {
         assert_eq!(touched_ids(&reply, 0, "not_shown"), ["a"], "{reply}");
         assert_eq!(touched_ids(&reply, 1, "memories"), ["b"], "{reply}");
         assert!(reply.get("overflow").is_none(), "{reply}");
+        assert!(shown(&reply) <= max, "{reply}");
+
+        // One short busy path whose memory and named line fit exactly: the
+        // room taken is the named line's, not the longer generic one's.
+        let files = [entry("a.rs", true)];
+        let per_file = [vec![row("a", 100)]];
+        let line = touch_links_note(&["a.rs"], FILE_TOUCH_OVERFLOW_CHARS);
+        assert!(line.ends_with("for a.rs."), "{line}");
+        let max =
+            heading("a.rs") + recall_line_chars("rule", "a", &"x".repeat(100)) + units(&line) + 1;
+        let (reply, _) = file_touch_render(&files, &per_file, &[], &none, max, false);
+        assert_eq!(touched_ids(&reply, 0, "memories"), ["a"], "{reply}");
+        assert_eq!(reply["overflow"], serde_json::json!(line), "{reply}");
         assert!(shown(&reply) <= max, "{reply}");
     }
 

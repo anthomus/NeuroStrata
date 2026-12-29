@@ -6668,7 +6668,13 @@ function wsRecallStub(
       ...state.evicted_stubs.filter((entry) => entry.id !== stub.id),
       stub
     ]
-  return { text: [...pointers, ''].join('\n'), changed: true }
+  // The reply's own lines (side links missing, files left out) are not
+  // memory text: they stay, after the pointers.
+  const replyLines =
+    ids.length > 0
+      ? block.split('\n').filter((line) => line.startsWith('[NeuroStrata] '))
+      : []
+  return { text: [...pointers, ...replyLines, ''].join('\n'), changed: true }
 }
 
 function wsHeaderValue(value: unknown, maxBytes: number): string {
@@ -9789,10 +9795,7 @@ export async function prefetchMemoriesForFile(
     opts.resolved.path = recall.label
   // The reply's own line (side links missing, files left out) follows the
   // file's snippets, so a single-file hook shows it too.
-  return [
-    ...(recall?.snippets ?? []),
-    ...replyLines.flatMap((r) => r.snippets)
-  ]
+  return [...(recall?.snippets ?? []), ...replyLines.flatMap((r) => r.snippets)]
 }
 
 /** The recall block of a file touch: one section per file with snippets. */
