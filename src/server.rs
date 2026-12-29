@@ -1945,8 +1945,13 @@ async fn handle_context_plan(
     }
 }
 
-/// What a search reply says when a busy store refused its keyword reads.
-const KEYWORD_MATCHES_MISSING: &str = "Keyword matches are missing because the database was busy. To get them, call neurostrata_search_memory with the same query and mode \"lexical\".";
+/// What a search reply says when a busy store refused its keyword reads;
+/// `mode` is the search mode that reads the refused index.
+fn keyword_matches_missing(mode: &str) -> String {
+    format!(
+        "Keyword matches are missing because the database was busy. To get them, call neurostrata_search_memory with the same query and mode \"{mode}\"."
+    )
+}
 
 /// What a file lookup says when a busy store refused its side-link reads.
 fn side_links_missing(paths: &[&str]) -> String {
@@ -2384,29 +2389,20 @@ fn file_touch_render(
             "[NeuroStrata Governing Memories for ]\n".len() + units(label)
         })
         .sum();
-    // Room for the missing-links line, for every file that may need naming.
     let links_cap = FILE_TOUCH_OVERFLOW_CHARS.min(max_chars.saturating_sub(headings));
-    let may_lack_links: Vec<&str> = files
-        .iter()
-        .zip(&rows_per_file)
-        .filter(|(entry, rows)| entry["side_links_missing"] == true && !rows.is_empty())
-        .filter_map(|(entry, _)| entry["path"].as_str())
-        .collect();
-    let links_chars = if may_lack_links.is_empty() {
-        0
-    } else {
-        units(&touch_links_note(&may_lack_links, links_cap)) + 1
-    };
-    let max_chars = max_chars.saturating_sub(links_chars);
     // The overflow line gets what is left of the budget, up to its cap.
-    let overflow_chars = if !not_looked_up.is_empty() {
-        FILE_TOUCH_OVERFLOW_CHARS.min(max_chars.saturating_sub(headings))
-    } else {
-        0
+    let overflow_for = |max_chars: usize| {
+        if !not_looked_up.is_empty() {
+            FILE_TOUCH_OVERFLOW_CHARS.min(max_chars.saturating_sub(headings))
+        } else {
+            0
+        }
     };
-    let budget = max_chars
-        .saturating_sub(headings)
-        .saturating_sub(overflow_chars);
+    let budget_for = |max_chars: usize| {
+        max_chars
+            .saturating_sub(headings)
+            .saturating_sub(overflow_for(max_chars))
+    };
     // Every file's first memory, then every file's second; a memory that
     // governs two touched files is dealt once, for the first.
     let mut owner: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
@@ -2423,12 +2419,39 @@ fn file_touch_render(
             }
         }
     }
+    let file_of = |row: &Value| owner[row["id"].as_str().unwrap_or_default()];
+    // Only a memory sent whole carries side links, so only its file lacks
+    // them: the files that need the missing-links line, in touch order.
+    let lacking_links = |whole: &[Value]| -> Vec<&str> {
+        let sent_whole: std::collections::HashSet<usize> = whole.iter().map(file_of).collect();
+        files
+            .iter()
+            .enumerate()
+            .filter(|(n, entry)| entry["side_links_missing"] == true && sent_whole.contains(n))
+            .filter_map(|(_, entry)| entry["path"].as_str())
+            .collect()
+    };
     // A memory goes whole only with room left for the pointer of every
     // memory after it, so the lines stay within the budget; every memory
     // left out keeps its pointer, past the budget only when the pointers
     // alone exceed it: a rule the agent cannot see must still be named.
-    let (whole, pointers) = split_whole_within(dealt, budget);
-    let file_of = |row: &Value| owner[row["id"].as_str().unwrap_or_default()];
+    // The missing-links line takes room only when a deal without it sends a
+    // file that needs it; the deal is then made again in what is left, and
+    // the line is cut to the room it was given.
+    let (mut whole, mut pointers) = split_whole_within(dealt.clone(), budget_for(max_chars));
+    let mut links_chars = 0;
+    let first = lacking_links(&whole);
+    if !first.is_empty() {
+        links_chars = units(&touch_links_note(&first, links_cap))
+            .max(units(&touch_links_note(&first, 0)))
+            + 1;
+        (whole, pointers) =
+            split_whole_within(dealt, budget_for(max_chars.saturating_sub(links_chars)));
+    }
+    let lack_links = lacking_links(&whole);
+    let links_note = (!lack_links.is_empty())
+        .then(|| touch_links_note(&lack_links, links_chars.saturating_sub(1)));
+    let overflow_chars = overflow_for(max_chars.saturating_sub(links_chars));
     let mut sent: Vec<String> = Vec::new();
     let mut files = files.to_vec();
     for row in whole {
@@ -2445,16 +2468,6 @@ fn file_touch_render(
             not_shown.push(pointer);
         }
     }
-    // Only a memory sent whole carries side links, so only its file lacks them.
-    let lack_links: Vec<&str> = files
-        .iter()
-        .filter(|entry| {
-            entry["side_links_missing"] == true
-                && entry["memories"].as_array().is_some_and(|m| !m.is_empty())
-        })
-        .filter_map(|entry| entry["path"].as_str())
-        .collect();
-    let links_note = (!lack_links.is_empty()).then(|| touch_links_note(&lack_links, links_cap));
     let mut reply = serde_json::json!({"files": files});
     if !not_looked_up.is_empty() {
         let note = format!(
@@ -15556,9 +15569,15 @@ async fn handle_search_memory(
                 .await;
             if let Err(e) = &lexical_outcome {
                 tracing::warn!("search_lexical blend failed for '{namespace}': {e}");
-                keyword_busy |= crate::store::ladybug::is_store_busy(e);
+                if crate::store::ladybug::is_store_busy(e) {
+                    keyword_busy = keyword_busy.or(Some("lexical-inhouse"));
+                }
             }
             if let Ok(lexical_outcome) = lexical_outcome {
+                // The blend's matches are the keyword matches.
+                if !lexical_outcome.results.is_empty() {
+                    keyword_busy = None;
+                }
                 let lexical_by_id: std::collections::HashMap<String, f32> = lexical_outcome
                     .results
                     .iter()
@@ -15667,8 +15686,8 @@ async fn handle_search_memory(
         }
         if results.is_empty() {
             let mut report = "No relevant memories found.".to_string();
-            if keyword_busy {
-                report.push_str(&format!("\n\n{KEYWORD_MATCHES_MISSING}"));
+            if let Some(mode) = keyword_busy {
+                report.push_str(&format!("\n\n{}", keyword_matches_missing(mode)));
             }
             finalize_search_report(report, &arguments, &results)
         } else {
@@ -15723,8 +15742,8 @@ async fn handle_search_memory(
                     serde_json::to_string(&arr).unwrap_or_default()
                 ));
             }
-            if keyword_busy {
-                report.push_str(&format!("\n\n{KEYWORD_MATCHES_MISSING}"));
+            if let Some(mode) = keyword_busy {
+                report.push_str(&format!("\n\n{}", keyword_matches_missing(mode)));
             }
             if !domain_requested {
                 finalize_search_report(report, &arguments, &results)
@@ -21661,40 +21680,64 @@ mod tests {
                 store.clone(),
             )
         };
+        let missing = |mode: &str| keyword_matches_missing(mode);
+        let says_missing = |reply: &str| reply.contains("Keyword matches are missing");
         for mode in ["hybrid", "vector"] {
             let whole = search(mode, "podman").await;
             assert!(whole.contains(&id), "{mode}: {whole}");
-            assert!(!whole.contains(KEYWORD_MATCHES_MISSING), "{mode}: {whole}");
+            assert!(!says_missing(&whole), "{mode}: {whole}");
         }
 
+        // Hybrid reads both indexes and names the first refused; vector
+        // mode's blend reads the in-house index.
         refuse_reads_of(&store, "keyword matches");
-        for mode in ["hybrid", "vector"] {
+        for (mode, ask) in [("hybrid", "lexical"), ("vector", "lexical-inhouse")] {
             let short = search(mode, "podman").await;
             assert!(
                 short.contains(&id),
                 "the vector half still answers: {short}"
             );
-            assert!(short.contains(KEYWORD_MATCHES_MISSING), "{mode}: {short}");
+            assert!(short.contains(&missing(ask)), "{mode}: {short}");
         }
-        // A search that finds nothing by meaning either does not say "no
-        // relevant memories" without the line.
-        let nothing = search("hybrid", "zzzz-no-such-word").await;
-        if nothing.contains("No relevant memories") {
-            assert!(nothing.contains(KEYWORD_MATCHES_MISSING), "{nothing}");
-        }
+        // A search that finds nothing at all says the keyword matches are
+        // missing, not only "no relevant memories".
+        store
+            .init("empty")
+            .await
+            .expect("create the empty namespace");
+        let nothing = handle_search_memory(
+            serde_json::json!({"query": "podman", "namespace": "empty", "mode": "hybrid"}),
+            Arc::new(StubEmbedder),
+            store.clone(),
+        )
+        .await;
+        assert!(nothing.contains("No relevant memories found."), "{nothing}");
+        assert!(nothing.contains(&missing("lexical")), "{nothing}");
         let refused = search("lexical", "podman").await;
         assert!(refused.contains("the database is busy"), "{refused}");
+        assert!(!refused.contains("No relevant memories"), "{refused}");
+
+        // Only the in-house index refused, after the disk index found
+        // nothing: the line names the in-house mode, the one that can still
+        // find them.
+        refuse_reads_of(&store, "in-house keyword index");
+        let inhouse = search("hybrid", "zzzz-no-such-word").await;
+        assert!(inhouse.contains(&missing("lexical-inhouse")), "{inhouse}");
+        let refused = search("lexical-inhouse", "podman").await;
+        assert!(refused.contains("busy"), "{refused}");
         assert!(!refused.contains("No relevant memories"), "{refused}");
 
         // The other index's matches will do.
         refuse_reads_of(&store, "disk keyword index");
         let other = search("hybrid", "podman").await;
         assert!(other.contains(&id), "{other}");
-        assert!(!other.contains(KEYWORD_MATCHES_MISSING), "{other}");
+        assert!(!says_missing(&other), "{other}");
 
         refuse_reads_of(&store, "");
-        let fetched = search("lexical", "podman").await;
-        assert!(fetched.contains(&id), "the named call gets them: {fetched}");
+        for mode in ["lexical", "lexical-inhouse"] {
+            let fetched = search(mode, "podman").await;
+            assert!(fetched.contains(&id), "the named call gets them: {fetched}");
+        }
     }
 
     #[tokio::test]
@@ -38403,6 +38446,81 @@ mod context_plan_tests {
         assert!(some.len() <= 300, "{some}");
         let none = touch_links_note(&paths, 0);
         assert!(none.ends_with("for each file touched."), "{none}");
+    }
+
+    /// The missing-links line keeps a file-touch reply within its budget
+    /// however the deal turns out, and takes no room from a memory when no
+    /// file that needs the line sends one whole.
+    #[test]
+    fn the_missing_links_line_keeps_the_reply_within_its_budget() {
+        use crate::graph_read::memories_for_file::{recall_line_chars, NOT_SHOWN_NOTE};
+        let units = |s: &str| s.encode_utf16().count();
+        let entry = |path: &str, busy: bool| serde_json::json!({"path": path, "memories": [], "not_shown": [], "side_links_missing": busy});
+        let row = |id: &str, size: usize| serde_json::json!({"id": id, "memory_type": "rule", "content": "x".repeat(size), "delivery_key": format!("{id}#k")});
+        let heading = |path: &str| "[NeuroStrata Governing Memories for ]\n".len() + units(path);
+        // What the plugin shows: headings, whole lines, pointer lines and the
+        // overflow line with its line break.
+        let shown = |reply: &Value| -> usize {
+            let mut total = 0;
+            for file in reply["files"].as_array().unwrap() {
+                let (memories, pointers) = (
+                    file["memories"].as_array().unwrap(),
+                    file["not_shown"].as_array().unwrap(),
+                );
+                if memories.is_empty() && pointers.is_empty() {
+                    continue;
+                }
+                total += heading(file["path"].as_str().unwrap());
+                for m in memories {
+                    total += recall_line_chars(
+                        "rule",
+                        m["id"].as_str().unwrap(),
+                        m["content"].as_str().unwrap(),
+                    );
+                }
+                for m in pointers {
+                    total += recall_line_chars("rule", m["id"].as_str().unwrap(), NOT_SHOWN_NOTE);
+                }
+            }
+            total + reply["overflow"].as_str().map_or(0, |o| units(o) + 1)
+        };
+        let none = std::collections::HashSet::new();
+
+        // Both files lack side links. The line first names a short path; the
+        // deal made in what is left sends only the long path's memory whole,
+        // and the line is cut to the room it was given.
+        let (short, long) = ("s".repeat(50), "l".repeat(250));
+        let files = [entry(&short, true), entry(&long, true)];
+        let per_file = [vec![row("a", 6000)], vec![row("b", 50)]];
+        let (reply, _) =
+            file_touch_render(&files, &per_file, &[], &none, FILE_TOUCH_MAX_CHARS, false);
+        assert_eq!(touched_ids(&reply, 0, "not_shown"), ["a"], "{reply}");
+        assert_eq!(touched_ids(&reply, 1, "memories"), ["b"], "{reply}");
+        assert!(
+            reply["overflow"]
+                .as_str()
+                .unwrap()
+                .starts_with("[NeuroStrata] Side links are missing"),
+            "{reply}"
+        );
+        assert!(
+            shown(&reply) <= FILE_TOUCH_MAX_CHARS,
+            "{} > {FILE_TOUCH_MAX_CHARS}: {reply}",
+            shown(&reply)
+        );
+
+        // The busy file's only memory is a pointer, so no line goes out and
+        // the other file's memory keeps its room, to the character.
+        let files = [entry("a.rs", true), entry("b.rs", false)];
+        let per_file = [vec![row("a", 7000)], vec![row("b", 150)]];
+        let max = heading("a.rs")
+            + heading("b.rs")
+            + recall_line_chars("rule", "a", NOT_SHOWN_NOTE)
+            + recall_line_chars("rule", "b", &"x".repeat(150));
+        let (reply, _) = file_touch_render(&files, &per_file, &[], &none, max, false);
+        assert_eq!(touched_ids(&reply, 1, "memories"), ["b"], "{reply}");
+        assert!(reply.get("overflow").is_none(), "{reply}");
+        assert!(shown(&reply) <= max, "{reply}");
     }
 
     /// Asserts that file 0 of `reply` holds exactly `ids` under `key`.

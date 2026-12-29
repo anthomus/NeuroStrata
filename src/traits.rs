@@ -364,8 +364,9 @@ pub struct DomainSearchOutcome {
     /// candidates remain — callers must paginate to avoid losing matches.
     pub incomplete: bool,
     /// The store was too busy for the keyword reads, so `results` lack their
-    /// matches.
-    pub keyword_busy: bool,
+    /// matches: the `neurostrata_search_memory` mode that reads the refused
+    /// index (`lexical` or `lexical-inhouse`). `None` when nothing was lost.
+    pub keyword_busy: Option<&'static str>,
 }
 
 /// The request one domain-filtered search carries. Borrowed so a caller keeps
@@ -1331,7 +1332,7 @@ pub trait VectorStore: Send + Sync + AsAny {
             results,
             mode: DomainMatchMode::Vector,
             incomplete: false,
-            keyword_busy: false,
+            keyword_busy: None,
         })
     }
 

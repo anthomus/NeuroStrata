@@ -348,7 +348,7 @@ pub(super) async fn search_inner_with_prefilter(
             results: Vec::new(),
             mode: crate::traits::DomainMatchMode::Vector,
             incomplete: false,
-            keyword_busy: false,
+            keyword_busy: None,
         });
     }
     // Every vector search funnels through
@@ -454,7 +454,7 @@ pub(super) async fn search_inner_with_prefilter(
     }
 
     let mut hybrid_lexical_primaries: Vec<SearchResult> = Vec::new();
-    let mut keyword_busy = false;
+    let mut keyword_busy: Option<&'static str> = None;
     if search_mode == crate::traits::SearchMode::Hybrid {
         if let Some(ref q) = query_text {
             if !q.trim().is_empty() {
@@ -476,7 +476,9 @@ pub(super) async fn search_inner_with_prefilter(
                     Ok(tantivy_out) => hybrid_lexical_primaries = tantivy_out.results,
                     Err(error) => {
                         tracing::warn!("hybrid search: keyword read failed: {error:#}");
-                        keyword_busy |= crate::store::ladybug::is_store_busy(&error);
+                        if crate::store::ladybug::is_store_busy(&error) {
+                            keyword_busy = keyword_busy.or(Some("lexical"));
+                        }
                     }
                 }
                 if hybrid_lexical_primaries.is_empty() {
@@ -508,12 +510,16 @@ pub(super) async fn search_inner_with_prefilter(
                             tracing::warn!(
                                 "hybrid search: in-house keyword read failed: {error:#}"
                             );
-                            keyword_busy |= crate::store::ladybug::is_store_busy(&error);
+                            if crate::store::ladybug::is_store_busy(&error) {
+                                keyword_busy = keyword_busy.or(Some("lexical-inhouse"));
+                            }
                         }
                     }
                 }
                 // Either index's matches will do.
-                keyword_busy &= hybrid_lexical_primaries.is_empty();
+                if !hybrid_lexical_primaries.is_empty() {
+                    keyword_busy = None;
+                }
             }
         }
     }

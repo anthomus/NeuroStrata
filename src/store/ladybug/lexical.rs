@@ -334,6 +334,8 @@ pub(crate) async fn search_lexical_paged(
     let ns_owned = namespace.to_string();
     #[cfg(test)]
     store.refuse_part_for_tests("keyword matches")?;
+    #[cfg(test)]
+    store.refuse_part_for_tests("in-house keyword index")?;
     let mut active = store
         .with_conn(move |conn| ActiveGenerations::read_checked(conn, &ns_owned))
         .await?;
