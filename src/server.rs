@@ -2445,10 +2445,10 @@ fn file_touch_render(
     let first = lacking_links(&whole);
     if !first.is_empty() {
         // Room for the line the first deal needs. The deal made beside it can
-        // send another set of files, whose line may be longer: then the room
-        // grows to that line and the deal is made again. A line cut to its
-        // room is never longer than the generic one, so this ends by the
-        // second pass.
+        // send another set of files whose named line does not fit that room:
+        // the line then falls back to "each file touched", the room grows to
+        // that and the deal is made again. A line cut to a room that holds
+        // the generic one always fits, so this ends by the second pass.
         links_chars = units(&touch_links_note(&first, links_cap)) + 1;
         loop {
             (whole, pointers) = split_whole_within(
@@ -38614,6 +38614,26 @@ mod context_plan_tests {
         assert_eq!(touched_ids(&reply, 0, "memories"), ["a"], "{reply}");
         assert_eq!(reply["overflow"], serde_json::json!(line), "{reply}");
         assert!(shown(&reply) <= max, "{reply}");
+
+        // The deal beside the room sends another file, whose named line does
+        // not fit it: the room grows, and the reply still fits its budget.
+        let files = [entry("a.rs", true), entry("bbbb.rs", true)];
+        let per_file = [vec![row("a", 2000)], vec![row("b", 100)]];
+        let max = heading("a.rs")
+            + heading("bbbb.rs")
+            + recall_line_chars("rule", "a", &"x".repeat(2000))
+            + recall_line_chars("rule", "b", NOT_SHOWN_NOTE);
+        let (reply, _) = file_touch_render(&files, &per_file, &[], &none, max, false);
+        assert_eq!(touched_ids(&reply, 0, "not_shown"), ["a"], "{reply}");
+        assert_eq!(touched_ids(&reply, 1, "memories"), ["b"], "{reply}");
+        assert!(
+            reply["overflow"]
+                .as_str()
+                .unwrap()
+                .ends_with("for bbbb.rs."),
+            "{reply}"
+        );
+        assert!(shown(&reply) <= max, "{} > {max}: {reply}", shown(&reply));
     }
 
     /// Asserts that file 0 of `reply` holds exactly `ids` under `key`.
