@@ -1111,7 +1111,17 @@ impl LadybugStore {
                     }
                     if !payloads.contains_key(target_id) {
                         // A failed read is retried by the next hit, as before.
-                        let row = match self.get(namespace, target_id).await {
+                        #[cfg(test)]
+                        let refused = self
+                            .refuse_part_for_tests(&format!("side link target {target_id}"))
+                            .err();
+                        #[cfg(not(test))]
+                        let refused: Option<anyhow::Error> = None;
+                        let read = match refused {
+                            Some(error) => Err(error),
+                            None => self.get(namespace, target_id).await,
+                        };
+                        let row = match read {
                             Ok(row) => row,
                             Err(error) => {
                                 busy |= failed(error);

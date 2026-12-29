@@ -251,6 +251,16 @@ async fn cached_bridge_enrichment_matches_per_hit_reads() {
 /// two-bridge quota: the bridges sent may not be the ones a free store sends.
 #[tokio::test]
 async fn a_refused_via_read_flags_side_links_even_with_a_full_quota() {
+    full_quota_with_refused("side links of via-a").await;
+}
+
+/// A refused target row read counts the same way.
+#[tokio::test]
+async fn a_refused_target_read_flags_side_links_even_with_a_full_quota() {
+    full_quota_with_refused("side link target target-a").await;
+}
+
+async fn full_quota_with_refused(part: &'static str) {
     let store = retired_test_store().await;
     store
         .with_conn(|conn| {
@@ -279,7 +289,7 @@ async fn a_refused_via_read_flags_side_links_even_with_a_full_quota() {
         })
         .await
         .unwrap();
-    *store.refused_part.lock().unwrap() = "side links of via-a";
+    *store.refused_part.lock().unwrap() = part;
     let types = ["rule".to_string()];
     let out = store
         .memories_for_file_forms(
@@ -305,5 +315,5 @@ async fn a_refused_via_read_flags_side_links_even_with_a_full_quota() {
         "via-b and via-c fill the quota: {:?}",
         hit.conceptual_bridges
     );
-    assert!(out.bridges_busy, "the refused via-a read is reported");
+    assert!(out.bridges_busy, "the refused read is reported: {part}");
 }
