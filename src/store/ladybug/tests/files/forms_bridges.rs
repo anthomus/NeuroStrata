@@ -246,3 +246,64 @@ async fn cached_bridge_enrichment_matches_per_hit_reads() {
     );
     assert_eq!(bridges(&cached), bridges(&reference));
 }
+
+/// A refused side-link read counts even when later reads still fill the
+/// two-bridge quota: the bridges sent may not be the ones a free store sends.
+#[tokio::test]
+async fn a_refused_via_read_flags_side_links_even_with_a_full_quota() {
+    let store = retired_test_store().await;
+    store
+        .with_conn(|conn| {
+            let file = "probe::src/quota.rs";
+            create_form_scan_row(conn, file, "file", "src/quota.rs", json!({}))?;
+            create_form_scan_row(
+                conn,
+                "hit-rule",
+                "rule",
+                "",
+                json!({"domain": ["store"], "governs": ["src/quota.rs"]}),
+            )?;
+            create_form_scan_edge(conn, "hit-rule", file, "GOVERNS")?;
+            // Neighbours are read in id order, so via-a is read first.
+            for (via, target, domain) in [
+                ("via-a", "target-a", "ui"),
+                ("via-b", "target-b", "deploy"),
+                ("via-c", "target-c", "runtime"),
+            ] {
+                create_form_scan_row(conn, via, "context", "", json!({"domain": ["docs"]}))?;
+                create_form_scan_row(conn, target, "rule", "", json!({"domain": [domain]}))?;
+                create_form_scan_edge(conn, "hit-rule", via, "RELATES_TO")?;
+                create_form_scan_edge(conn, via, target, "RELATES_TO")?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+    *store.refused_part.lock().unwrap() = "side links of via-a";
+    let types = ["rule".to_string()];
+    let out = store
+        .memories_for_file_forms(
+            "probe",
+            None,
+            &["src/quota.rs".to_string()],
+            None,
+            true,
+            &types,
+            &[],
+            20,
+        )
+        .await
+        .unwrap();
+    let hit = out
+        .hits
+        .iter()
+        .find(|hit| hit.id == "hit-rule")
+        .expect("the rule governs the file");
+    assert_eq!(
+        hit.conceptual_bridges.len(),
+        2,
+        "via-b and via-c fill the quota: {:?}",
+        hit.conceptual_bridges
+    );
+    assert!(out.bridges_busy, "the refused via-a read is reported");
+}

@@ -1184,6 +1184,8 @@ impl LadybugStore {
         }
         #[cfg(test)]
         self.refuse_part_for_tests("side links")?;
+        #[cfg(test)]
+        self.refuse_part_for_tests(&format!("side links of {id}"))?;
         let nodes = self
             .related(crate::traits::RelatedRequest {
                 namespace,
