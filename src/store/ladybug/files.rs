@@ -1019,7 +1019,7 @@ impl LadybugStore {
     ///
     /// Kept separate from candidate collection so a multi-form query enriches
     /// the merged, per-logical-file result exactly once rather than once per
-    /// spelling. Returns whether a busy store left some hit short of bridges.
+    /// spelling. Returns whether a busy store refused any of its reads.
     pub(super) async fn enrich_conceptual_bridges(
         &self,
         namespace: &str,
@@ -1161,7 +1161,9 @@ impl LadybugStore {
                     });
                 }
             }
-            any_busy |= busy && bridges.len() < 2;
+            // Any refused read counts, even when later reads still filled the
+            // quota: the bridges sent may not be the ones a free store sends.
+            any_busy |= busy;
             hit.conceptual_bridges = bridges;
         }
         any_busy

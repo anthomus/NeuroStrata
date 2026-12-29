@@ -2446,9 +2446,10 @@ fn file_touch_render(
     if !first.is_empty() {
         // Room for the line the first deal needs. The deal made beside it can
         // send another set of files whose named line does not fit that room:
-        // the line then falls back to "each file touched", the room grows to
-        // that and the deal is made again. A line cut to a room that holds
-        // the generic one always fits, so this ends by the second pass.
+        // the room then grows to the size of the "each file touched" line and
+        // the deal is made again; the line sent still names the files that
+        // fit in it. A line cut to a room that holds the generic one always
+        // fits, so this ends by the second pass.
         links_chars = units(&touch_links_note(&first, links_cap)) + 1;
         loop {
             (whole, pointers) = split_whole_within(
@@ -38618,7 +38619,12 @@ mod context_plan_tests {
         // The deal beside the room sends another file, whose named line does
         // not fit it: the room grows, and the reply still fits its budget.
         let files = [entry("a.rs", true), entry("bbbb.rs", true)];
-        let per_file = [vec![row("a", 2000)], vec![row("b", 100)]];
+        let per_file = [vec![row("a", 2000)], vec![row("b", 101)]];
+        // b costs more whole than as a pointer, so the first deal sends a.rs alone.
+        assert!(
+            recall_line_chars("rule", "b", &"x".repeat(101))
+                > recall_line_chars("rule", "b", NOT_SHOWN_NOTE)
+        );
         let max = heading("a.rs")
             + heading("bbbb.rs")
             + recall_line_chars("rule", "a", &"x".repeat(2000))
