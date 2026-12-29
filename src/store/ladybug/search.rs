@@ -5,6 +5,7 @@ use super::escape_ladybug_string;
 use super::exact_prefixed_bare_row;
 use super::generation_is_closed;
 use super::is_retired_at;
+use super::is_store_busy;
 use super::legacy_alias_exists;
 use super::logical_path_in_namespace;
 use super::norm_path;
@@ -476,7 +477,7 @@ pub(super) async fn search_inner_with_prefilter(
                     Ok(tantivy_out) => hybrid_lexical_primaries = tantivy_out.results,
                     Err(error) => {
                         tracing::warn!("hybrid search: keyword read failed: {error:#}");
-                        if crate::store::ladybug::is_store_busy(&error) {
+                        if is_store_busy(&error) {
                             keyword_busy = keyword_busy.or(Some("lexical"));
                         }
                     }
@@ -510,7 +511,7 @@ pub(super) async fn search_inner_with_prefilter(
                             tracing::warn!(
                                 "hybrid search: in-house keyword read failed: {error:#}"
                             );
-                            if crate::store::ladybug::is_store_busy(&error) {
+                            if is_store_busy(&error) {
                                 keyword_busy = keyword_busy.or(Some("lexical-inhouse"));
                             }
                         }

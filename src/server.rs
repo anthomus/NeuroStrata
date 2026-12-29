@@ -34,7 +34,9 @@ use tokio::io::{self, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use uuid::Uuid;
 
 use crate::events::{RecursionToken, ThalamicBus, ThalamicPulse};
-use crate::graph_read::memories_for_file::{not_shown_entry, split_whole_within};
+use crate::graph_read::memories_for_file::{
+    not_shown_entry, split_whole_within, split_whole_within_except,
+};
 use crate::guard::{BehavioralRule, GuardValidator, ValidateResponse};
 use crate::store::ladybug::{CallerScope, SearchPage, SearchVisibility};
 use crate::task::intake::{
@@ -2445,8 +2447,25 @@ fn file_touch_render(
         links_chars = units(&touch_links_note(&first, links_cap))
             .max(units(&touch_links_note(&first, 0)))
             + 1;
-        (whole, pointers) =
-            split_whole_within(dealt, budget_for(max_chars.saturating_sub(links_chars)));
+        (whole, pointers) = split_whole_within(
+            dealt.clone(),
+            budget_for(max_chars.saturating_sub(links_chars)),
+        );
+        // The smaller deal sent no file that needs the line: give its room
+        // back and deal once more in the whole budget, the files that need
+        // the line keeping their memories as pointers.
+        if lacking_links(&whole).is_empty() {
+            links_chars = 0;
+            let lacks: std::collections::HashSet<usize> = files
+                .iter()
+                .enumerate()
+                .filter(|(_, entry)| entry["side_links_missing"] == true)
+                .map(|(n, _)| n)
+                .collect();
+            (whole, pointers) = split_whole_within_except(dealt, budget_for(max_chars), |row| {
+                lacks.contains(&file_of(row))
+            });
+        }
     }
     let lack_links = lacking_links(&whole);
     let links_note = (!lack_links.is_empty())
@@ -21740,6 +21759,38 @@ mod tests {
         }
     }
 
+    /// On a store whose own search reports the keyword reads refused, a
+    /// lexical blend that finds matches clears the line: the reply never
+    /// says the matches it shows are missing.
+    #[tokio::test]
+    async fn a_blend_with_keyword_matches_clears_the_busy_line() {
+        let mock = Arc::new(crate::guard::testkit::MockStore::new());
+        let vector = StubEmbedder.embed("always use podman").await.unwrap();
+        mock.upsert("probe", "r1", vector, payload("always use podman"))
+            .await
+            .expect("seed the rule");
+        mock.set_keyword_busy(Some("lexical"));
+        let search = || {
+            handle_search_memory(
+                serde_json::json!({"query": "podman", "namespace": "probe", "mode": "hybrid"}),
+                Arc::new(StubEmbedder),
+                mock.clone(),
+            )
+        };
+        let flagged = search().await;
+        assert!(
+            flagged.contains(&keyword_matches_missing("lexical")),
+            "a blend that fails leaves the line: {flagged}"
+        );
+        mock.serve_lexical(true);
+        let blended = search().await;
+        assert!(blended.contains("r1"), "{blended}");
+        assert!(
+            !blended.contains("Keyword matches are missing"),
+            "{blended}"
+        );
+    }
+
     #[tokio::test]
     async fn site_refuses_illegal_namespace_guard() {
         let (store, _) = store_with_one_rule("probe").await;
@@ -38518,6 +38569,20 @@ mod context_plan_tests {
             + recall_line_chars("rule", "a", NOT_SHOWN_NOTE)
             + recall_line_chars("rule", "b", &"x".repeat(150));
         let (reply, _) = file_touch_render(&files, &per_file, &[], &none, max, false);
+        assert_eq!(touched_ids(&reply, 1, "memories"), ["b"], "{reply}");
+        assert!(reply.get("overflow").is_none(), "{reply}");
+        assert!(shown(&reply) <= max, "{reply}");
+
+        // Both memories fit whole without the line, but not beside its room:
+        // the busy file's memory goes as a pointer, the room comes back, and
+        // the other file's memory still goes whole.
+        let per_file = [vec![row("a", 150)], vec![row("b", 150)]];
+        let max = heading("a.rs")
+            + heading("b.rs")
+            + recall_line_chars("rule", "a", &"x".repeat(150))
+            + recall_line_chars("rule", "b", &"x".repeat(150));
+        let (reply, _) = file_touch_render(&files, &per_file, &[], &none, max, false);
+        assert_eq!(touched_ids(&reply, 0, "not_shown"), ["a"], "{reply}");
         assert_eq!(touched_ids(&reply, 1, "memories"), ["b"], "{reply}");
         assert!(reply.get("overflow").is_none(), "{reply}");
         assert!(shown(&reply) <= max, "{reply}");

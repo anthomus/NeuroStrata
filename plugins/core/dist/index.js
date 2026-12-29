@@ -7928,12 +7928,17 @@ export async function prefetchMemoriesForFiles(namespace, filePaths, opts) {
  * `opts.resolved.path` receives the daemon's `resolved_path`, the recall label.
  */
 export async function prefetchMemoriesForFile(namespace, filePath, opts) {
-    const [recall] = await prefetchMemoriesForFiles(namespace, [filePath], opts);
+    const [recall, ...replyLines] = await prefetchMemoriesForFiles(namespace, [filePath], opts);
     if (recall)
         await confirmPrefetchDelivery(namespace, [recall]);
     if (recall && opts?.resolved && recall.label !== recall.path)
         opts.resolved.path = recall.label;
-    return recall?.snippets ?? [];
+    // The reply's own line (side links missing, files left out) follows the
+    // file's snippets, so a single-file hook shows it too.
+    return [
+        ...(recall?.snippets ?? []),
+        ...replyLines.flatMap((r) => r.snippets)
+    ];
 }
 /** The recall block of a file touch: one section per file with snippets. */
 export function formatFileTouchRecallBlocks(recalls) {

@@ -4894,6 +4894,27 @@ describe('prefetchMemoriesForFile whole-or-pointer recall', () => {
     }
   })
 
+  it('keeps the reply line, such as missing side links, after the snippets', async () => {
+    const line =
+      '[NeuroStrata] Side links are missing because the database was busy. To get them, call neurostrata_memories_for_file for src/a.ts.'
+    const { server } = await fileRecallDaemon({
+      'src/a.ts': {
+        memories: [
+          { id: 'mem-short', memory_type: 'rule', content: 'Short rule.' }
+        ],
+        side_links_missing: true,
+        overflow: line
+      }
+    })
+    try {
+      const out = await prefetchMemoriesForFile('whole-ns', 'src/a.ts')
+      assert.deepEqual(out, ['[NeuroStrata rule mem-short] Short rule.', line])
+    } finally {
+      server.close()
+      resetModuleState()
+    }
+  })
+
   it('pointer-only execute.before pairs with execute.after without a second lookup', async () => {
     const handlers = {}
     const tmpDir = mkdtempSync(join(tmpdir(), 'ns-core-pointer-pair-'))

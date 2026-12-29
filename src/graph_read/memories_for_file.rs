@@ -281,6 +281,16 @@ fn row_str<'a>(row: &'a Value, key: &str) -> &'a str {
 /// within `max_chars` whenever the pointers alone fit. Both lists keep the
 /// rank order.
 pub fn split_whole_within(rows: Vec<Value>, max_chars: usize) -> (Vec<Value>, Vec<Value>) {
+    split_whole_within_except(rows, max_chars, |_| false)
+}
+
+/// [`split_whole_within`] with the rows `pointer_only` names sent as
+/// pointers whatever room is left.
+pub fn split_whole_within_except(
+    rows: Vec<Value>,
+    max_chars: usize,
+    pointer_only: impl Fn(&Value) -> bool,
+) -> (Vec<Value>, Vec<Value>) {
     let pointer_cost = |row: &Value| {
         recall_line_chars(
             row_str(row, "memory_type"),
@@ -297,7 +307,7 @@ pub fn split_whole_within(rows: Vec<Value>, max_chars: usize) -> (Vec<Value>, Ve
         reserved_after -= as_pointer;
         let (memory_type, id) = (row_str(&row, "memory_type"), row_str(&row, "id"));
         let cost = recall_line_chars(memory_type, id, row_str(&row, "content"));
-        if used + cost + reserved_after <= max_chars {
+        if !pointer_only(&row) && used + cost + reserved_after <= max_chars {
             used += cost;
             whole.push(row);
         } else {

@@ -1058,7 +1058,7 @@ impl LadybugStore {
         let mut any_busy = false;
         let failed = |error: anyhow::Error| {
             tracing::warn!("a side-link read failed: {error:#}");
-            crate::store::ladybug::is_store_busy(&error)
+            is_store_busy(&error)
         };
         for hit in hits.iter_mut() {
             let mut busy = false;

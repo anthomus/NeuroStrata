@@ -100,6 +100,11 @@ pub struct MockStore {
     /// without consulting rows; `None` computes from rows (the default). Used
     /// to model a stale or unanswerable existence probe deterministically.
     any_metadata_contains_result: Mutex<Option<Option<bool>>>,
+    /// What `search_with_domain` reports as `keyword_busy`.
+    keyword_busy: Mutex<Option<&'static str>>,
+    /// Whether `search_lexical` answers (rows whose content holds the query)
+    /// instead of refusing as unsupported.
+    lexical_matches: Mutex<bool>,
 }
 
 impl MockStore {
@@ -125,7 +130,20 @@ impl MockStore {
             snapshot_fails: Mutex::new(false),
             snapshot_failures_remaining: AtomicUsize::new(0),
             any_metadata_contains_result: Mutex::new(None),
+            keyword_busy: Mutex::new(None),
+            lexical_matches: Mutex::new(false),
         }
+    }
+
+    /// Make `search_with_domain` report keyword reads refused as busy.
+    pub fn set_keyword_busy(&self, mode: Option<&'static str>) {
+        *self.keyword_busy.lock().expect("mock store lock") = mode;
+    }
+
+    /// Make `search_lexical` answer with the rows whose content holds the
+    /// query, case ignored.
+    pub fn serve_lexical(&self, on: bool) {
+        *self.lexical_matches.lock().expect("mock store lock") = on;
     }
 
     /// Pin the generation set `active_generations` reports. This models a
@@ -458,8 +476,33 @@ impl VectorStore for MockStore {
             results: chosen_primaries,
             mode,
             incomplete: false,
-            keyword_busy: None,
+            keyword_busy: *self.keyword_busy.lock().expect("mock store lock"),
         })
+    }
+
+    async fn search_lexical(
+        &self,
+        request: crate::traits::LexicalSearchRequest<'_>,
+    ) -> Result<crate::traits::LexicalSearchOutcome> {
+        if !*self.lexical_matches.lock().expect("mock store lock") {
+            anyhow::bail!("lexical-inhouse search is not supported by this store");
+        }
+        let query = request.query.to_lowercase();
+        let rows = self.rows.lock().expect("mock store lock");
+        let results = rows
+            .iter()
+            .filter(|r| {
+                r.namespace == request.namespace
+                    && r.payload.content.to_lowercase().contains(&query)
+            })
+            .map(|r| SearchResult {
+                id: r.id.clone(),
+                score: 1.0,
+                payload: r.payload.clone(),
+                evidence: None,
+            })
+            .collect();
+        Ok(crate::traits::LexicalSearchOutcome::new(results, false))
     }
 
     async fn list_marked_registry_rows(

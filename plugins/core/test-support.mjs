@@ -254,9 +254,11 @@ function createMockDaemonServer({
 /** The daemon's file_touch reply: one entry per file, holding the body
  *  `bodyFor(path)` neurostrata_memories_for_file would answer it. */
 function fileTouchReply(args, bodyFor) {
-  return {
-    files: (args.files ?? []).map((path) => ({ path, ...bodyFor(path) }))
-  }
+  const files = (args.files ?? []).map((path) => ({ path, ...bodyFor(path) }))
+  // A body's `overflow` is the reply's one line, as the daemon sends it.
+  const overflow = files.map((f) => f.overflow).find(Boolean)
+  for (const f of files) delete f.overflow
+  return overflow ? { files, overflow } : { files }
 }
 
 /** A file_touch reply as DeliveredLedger shapes it, in `ledger` (a Map by
