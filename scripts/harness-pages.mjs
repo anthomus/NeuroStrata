@@ -808,11 +808,32 @@ export function render(run) {
 // with 20 or more characters between slashes. So a long relative path of
 // short parts counts as a key, and a folder name of 20 or more letters and
 // digits inside such a run cannot be told from one.
-const KEY_PARTS =
-  '(?<![A-Za-z0-9])(?:sk-[A-Za-z0-9_-]{6,}|gh[pousr]_[A-Za-z0-9]{6,}|github_pat_\\w{6,}|(?:AKIA[0-9A-Z]{16}|[0-9a-fA-F]{32,})(?![A-Za-z0-9]))|(?<![A-Za-z0-9+/]|\\/\\/\\S{0,400})[A-Za-z0-9+][A-Za-z0-9+/]{39,}={0,2}|(?<![A-Za-z0-9+/])(?=[A-Za-z0-9+/]{40})[A-Za-z0-9+/]*[A-Za-z0-9+]{20}[A-Za-z0-9+/]*={0,2}'
-const KEY_SHAPE = new RegExp(KEY_PARTS)
-// The same shapes, cut short wherever they show in a diagnostic.
-const KEY_IN_TEXT = new RegExp(KEY_PARTS, 'g')
+const KEY_ALTERNATIVES = [
+  '(?<![A-Za-z0-9])(?:sk-[A-Za-z0-9_-]{6,}|gh[pousr]_[A-Za-z0-9]{6,}|github_pat_\\w{6,}|(?:AKIA[0-9A-Z]{16}|[0-9a-fA-F]{32,})(?![A-Za-z0-9]))',
+  '(?<![A-Za-z0-9+/]|\\/\\/\\S{0,400})[A-Za-z0-9+][A-Za-z0-9+/]{39,}={0,2}',
+  '(?<![A-Za-z0-9+/])(?=[A-Za-z0-9+/]{40})[A-Za-z0-9+/]*[A-Za-z0-9+]{20}[A-Za-z0-9+/]*={0,2}'
+]
+const KEY_SHAPE = new RegExp(KEY_ALTERNATIVES.join('|'))
+// Each shape on its own, so a base64 run that ends inside a prefixed token
+// cannot keep the token's own shape from being found.
+const KEY_EACH = KEY_ALTERNATIVES.map((a) => new RegExp(a, 'g'))
+/** Positions of key characters past each key's first six, in UTF-16 units. */
+function keyPositions(text) {
+  const hidden = new Set()
+  for (const re of KEY_EACH)
+    for (const k of text.matchAll(re))
+      for (let c = k.index + 6; c < k.index + k[0].length; c++) hidden.add(c)
+  return hidden
+}
+/** The text with every key cut short to its first six characters. */
+function maskKeys(text) {
+  const hidden = keyPositions(text)
+  return text
+    .split('')
+    .map((ch, c) => (hidden.has(c) ? '…' : ch))
+    .join('')
+    .replace(/…+/g, '…')
+}
 
 export function privacyProblems(text, run) {
   const problems = []
@@ -828,7 +849,7 @@ export function privacyProblems(text, run) {
       // or hex), after any user name. A `]` that closes a bracketed URL host,
       // with or without a user name, is no path prefix. Folder names may be
       // in any script.
-      /(?:^|[\s()`'"=:|,[{}<>;]|(?<!\/\/(?:[^\s/@?#]*@)?\[[^\]\s]*)\])~?\/[\p{L}\p{N}\p{M}_.@~%+-]+(?:\/[\p{L}\p{N}\p{M}_.@~%+-]+)+|\/\/(?:[^\s/@?#]*@)?(?:[Ll][Oo][Cc][Aa][Ll][Hh][Oo][Ss][Tt]\.?|127(?:\.\d+){1,3}\.?|\[(?:[0:]*:0*1|[0:]*:[Ff]{4}:(?:127(?:\.\d+){3}|7[Ff][0-9A-Fa-f]{2}:[0-9A-Fa-f]{1,4}))\])?(?::\d+)?\/[^\s/"`<>]+\/[^\s/"`<>]+|\/\/[^\s/]+\/(?:Users|home|root)\/[\p{L}\p{N}\p{M}_.@~%+-]+|(["'`])~?\/[^"'`\n/]+\/[^"'`\n]+\1/u,
+      /(?:^|[\s()`'"=:|,[{}<>;]|(?<!\/\/(?:[^\s/@?#]*@)?\[[^\]\s]*)\])~?\/[\p{L}\p{N}\p{M}_.@~%+-]+(?:\/[\p{L}\p{N}\p{M}_.@~%+-]+)+|\/\/(?:[^\s/@?#]*@)?(?:[Ll][Oo][Cc][Aa][Ll][Hh][Oo][Ss][Tt]\.?|127(?:\.\d+){1,3}\.?|\[(?:[0:]*:0*1|[0:]*:[Ff]{4}:(?:127(?:\.\d+){3}|7[Ff][0-9A-Fa-f]{2}:[0-9A-Fa-f]{1,4}))\])?(?::\d+)?\/[^\s/"`<>]+\/[^\s/"`<>]+|\/\/[^\s/]+\/(?:Users|home|root)\/[\p{L}\p{N}\p{M}_.@~%+-]+|(["'`])(?:~|file:\/\/|https?:\/\/(?:[Ll][Oo][Cc][Aa][Ll][Hh][Oo][Ss][Tt]\.?|127(?:\.\d+){1,3}\.?)(?::\d+)?)?\/(?:(?!\1)[^\n/])+\/(?:(?!\1)[^\n])+\1/u,
       'an absolute Unix path'
     ],
     [/\b[A-Za-z]:\\|\\\\[\w.-]+/, 'a Windows path'],
@@ -847,15 +868,11 @@ export function privacyProblems(text, run) {
     const line = raw.replace(/\\([\\`*_{}[\]()#+.!|<>-])/g, '$1')
     section = /^## (.+)$/.exec(line)?.[1] ?? section
     // A heading is shown with any key or URL user name in it cut short.
-    const label = section
-      .replace(KEY_IN_TEXT, (k) => `${k.slice(0, 6)}…`)
-      .replace(/\/\/[^\s/@]*@/g, '//…@')
+    const label = maskKeys(section).replace(/\/\/[^\s/@]*@/g, '//…@')
     const at = `line ${i + 1}, section "${label}"`
     // Where the keys in the line are, found in the whole line, so a match
     // that holds only part of a key still hides it.
-    const hidden = new Set()
-    for (const k of line.matchAll(KEY_IN_TEXT))
-      for (let c = k.index + 6; c < k.index + k[0].length; c++) hidden.add(c)
+    const hidden = keyPositions(line)
     for (const [pattern, what] of checks) {
       const m = pattern.exec(line)
       if (!m) continue

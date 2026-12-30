@@ -801,6 +801,18 @@ test('a public URL of short hyphenated parts is no key', () => {
     )
 })
 
+test('a token after a long path part is cut short in the diagnostic', () => {
+  const t = 'Zq8Lm3Np7Rt2Vx6Bc9Dk4Fh1Gj5Hw0Ys8Ua3Ei7'.slice(0, 36)
+  for (const token of [`ghp_${t}`, `sk-${t}`]) {
+    const found = privacyProblems(
+      `see /home/runner/projects/neurostrataharnesspages/${token}`,
+      fakeRun({ scenarios: [] })
+    )
+    assert.ok(found.length > 0)
+    assert.ok(!found.some((p) => p.includes(t.slice(4))), found.join('\n'))
+  }
+})
+
 test('a public repository URL is no key', () => {
   assert.deepEqual(
     privacyProblems(
@@ -1877,11 +1889,11 @@ test('requests refused at the capture limit make the run partial', async () => {
       }
     ]
   })
-  await refuses(dir, 'refused at the capture limit')
+  await refuses(dir, '1 request was refused at the capture limit')
   const run = await loadRun(dir, { partial: true })
   assert.match(
     render(run).get('claude-code.md'),
-    /Partial run[\s\S]*refused at the capture limit/
+    /Partial run[\s\S]*1 request was refused at the capture limit/
   )
 })
 
@@ -2207,6 +2219,9 @@ test('loopback aliases, more prefix characters and a token before @ are caught',
     // A quoted path may hold spaces.
     'see "/My Projects/repo"',
     'see "~/My Projects/repo"',
+    `see "/O'Connor/repo"`,
+    'see "file:///My Projects/app"',
+    'see "http://localhost/My Projects/repo"',
     // A local URL's folder may hold any punctuation.
     'see file:///src(backup)/app',
     'see http://localhost/a&b/app',
