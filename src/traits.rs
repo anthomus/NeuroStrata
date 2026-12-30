@@ -365,7 +365,9 @@ pub struct DomainSearchOutcome {
     pub incomplete: bool,
     /// The store was too busy for the keyword reads, so `results` lack their
     /// matches: the `neurostrata_search_memory` mode that reads the refused
-    /// index (`lexical` or `lexical-inhouse`). `None` when nothing was lost.
+    /// index (`lexical` or `lexical-inhouse`). `None` when no keyword read was
+    /// refused as busy or another keyword read still returned matches; other
+    /// read errors are only logged.
     pub keyword_busy: Option<&'static str>,
 }
 

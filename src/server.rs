@@ -2467,6 +2467,16 @@ fn file_touch_render(
             }
             links_chars = need;
         }
+        // A named line longer than the generic one can push out the memory
+        // that needed it while the generic line leaves room for both.
+        let generic = units(&touch_links_note(&first, 0)) + 1;
+        if lacking_links(&whole).is_empty() && generic < links_chars {
+            let (w, p) =
+                split_whole_within(dealt.clone(), budget_for(max_chars.saturating_sub(generic)));
+            if !lacking_links(&w).is_empty() {
+                (whole, pointers, links_chars) = (w, p, generic);
+            }
+        }
         // The smaller deal sent no file that needs the line: give its room
         // back and deal once more in the whole budget, the files that need
         // the line keeping their memories as pointers.
@@ -5600,8 +5610,16 @@ async fn handle_memories_for_file(arguments: Value, store: Arc<dyn VectorStore>)
             if let Some(actions) = escalation.get("next_actions") {
                 response["next_actions"] = actions.clone();
             }
-            if let Some(reason) = escalation.get("suppressed_reason") {
-                response["suppressed_reason"] = reason.clone();
+            if let Some(reason) = escalation.get("suppressed_reason").and_then(Value::as_str) {
+                // A refused side-link read found no bridge; it did not show
+                // that none exists.
+                response["suppressed_reason"] = if response.get("side_links_missing").is_some() {
+                    Value::String(format!(
+                        "{reason} The conceptual-bridge trigger could not be checked: the side links were not read."
+                    ))
+                } else {
+                    Value::String(reason.to_string())
+                };
             }
             response.to_string()
         }
@@ -38489,6 +38507,12 @@ mod context_plan_tests {
         let short = lookup().await;
         assert_eq!(short["side_links_missing"], json!(line), "{short}");
         assert_eq!(short["memories"][0]["id"], "rule:a", "{short}");
+        assert!(
+            short["suppressed_reason"]
+                .as_str()
+                .is_some_and(|r| r.contains("could not be checked")),
+            "{short}"
+        );
 
         let s1 = json!({"session_id": "s1"});
         let files = ["src/one.rs", "2", "3", "4", "5", "6", "src/seventh.rs"];
@@ -38523,6 +38547,23 @@ mod context_plan_tests {
         assert!(some.len() <= 300, "{some}");
         let none = touch_links_note(&paths, 0);
         assert!(none.ends_with("for each file touched."), "{none}");
+    }
+
+    /// A long path's named line can take the room its file's memory needs;
+    /// the shorter generic line then goes instead, and the memory stays whole.
+    #[test]
+    fn a_long_path_falls_back_to_the_generic_links_line() {
+        let entry = serde_json::json!({"path": "p".repeat(200), "memories": [], "not_shown": [], "side_links_missing": true});
+        let row = serde_json::json!({"id": "a", "memory_type": "rule", "content": "x".repeat(150), "delivery_key": "a#k"});
+        let none = std::collections::HashSet::new();
+        let (reply, _) = file_touch_render(&[entry], &[vec![row]], &[], &none, 600, false);
+        assert_eq!(touched_ids(&reply, 0, "memories"), ["a"], "{reply}");
+        assert!(
+            reply["overflow"]
+                .as_str()
+                .is_some_and(|o| o.contains("each file touched")),
+            "{reply}"
+        );
     }
 
     /// The missing-links line keeps a file-touch reply within its budget
@@ -38563,9 +38604,9 @@ mod context_plan_tests {
         };
         let none = std::collections::HashSet::new();
 
-        // Both files lack side links. The line first names a short path; the
-        // deal made in what is left sends only the long path's memory whole,
-        // and the line is cut to the room it was given.
+        // Both files lack side links. a and b's pointer do not fit together,
+        // so the deal sends only the long path's memory whole; the line names
+        // the long path and is cut to the room it was given.
         let (short, long) = ("s".repeat(50), "l".repeat(250));
         let files = [entry(&short, true), entry(&long, true)];
         let per_file = [vec![row("a", 6000)], vec![row("b", 50)]];
