@@ -2439,12 +2439,18 @@ fn file_touch_render(
         })
         .sum();
     let links_cap = FILE_TOUCH_OVERFLOW_CHARS.min(max_chars.saturating_sub(headings));
+    let left_out_named: Vec<String> = not_looked_up
+        .iter()
+        .map(|path| touch_line_path(path))
+        .collect();
+    let left_out_head = format!(
+        "[NeuroStrata] {} more files not looked up (at most {FILE_TOUCH_MAX_FILES} per call)",
+        not_looked_up.len()
+    );
     let left_out_note = (!not_looked_up.is_empty()).then(|| {
-        let named: Vec<String> = not_looked_up.iter().map(|path| touch_line_path(path)).collect();
         format!(
-            "[NeuroStrata] {} more files not looked up (at most {FILE_TOUCH_MAX_FILES} per call): {}. Call neurostrata_memories_for_file for each file.",
-            not_looked_up.len(),
-            named.join(", ")
+            "{left_out_head}: {}. Call neurostrata_memories_for_file for each file.",
+            left_out_named.join(", ")
         )
     });
     // The overflow line gets the room it takes (with its line break), up to
@@ -2602,17 +2608,35 @@ fn file_touch_render(
     }
     let mut reply = serde_json::json!({"files": files});
     if let Some(note) = &left_out_note {
-        let mut cut = String::new();
-        for c in note.chars() {
-            if units(&cut) + c.len_utf16() + 1 > overflow_chars {
-                break;
-            }
-            cut.push(c);
-        }
+        // Whole paths only, so a quoted path is never cut open: the full
+        // line, else the first paths that fit and how many more, else the
+        // count alone, cut short if it must be.
+        let fits = |line: &str| units(line) + 1 <= overflow_chars;
+        let shorter = (1..left_out_named.len()).rev().map(|shown| {
+            format!(
+                "{left_out_head}: {}, and {} more.",
+                left_out_named[..shown].join(", "),
+                left_out_named.len() - shown
+            )
+        });
+        let line = std::iter::once(note.clone())
+            .chain(shorter)
+            .chain(std::iter::once(format!("{left_out_head}.")))
+            .find(|line| fits(line))
+            .unwrap_or_else(|| {
+                let mut cut = String::new();
+                for c in left_out_head.chars() {
+                    if units(&cut) + c.len_utf16() + 1 > overflow_chars {
+                        break;
+                    }
+                    cut.push(c);
+                }
+                cut
+            });
         // A cut that loses the count says nothing an agent can use, and the
         // plugin could not tell it from memory text.
-        if cut.starts_with(&format!("[NeuroStrata] {}", not_looked_up.len())) {
-            reply["overflow"] = serde_json::json!(cut);
+        if line.starts_with(&format!("[NeuroStrata] {}", not_looked_up.len())) {
+            reply["overflow"] = serde_json::json!(line);
         }
     }
     // The plugins show `overflow` as it is, so the line goes there.
@@ -38840,14 +38864,19 @@ mod context_plan_tests {
         );
         let none = std::collections::HashSet::new();
         let mut sent_some = false;
-        for max in 1..200 {
-            let (reply, _) = file_touch_render(&[], &[], &["x.rs"], &none, max, false, "");
+        let mut shortened = false;
+        for max in 1..260 {
+            let (reply, _) =
+                file_touch_render(&[], &[], &["x.rs", "g, h.rs"], &none, max, false, "");
             if let Some(line) = reply["overflow"].as_str() {
-                assert!(line.starts_with("[NeuroStrata] 1"), "{max}: {line}");
+                assert!(line.starts_with("[NeuroStrata] 2"), "{max}: {line}");
+                // A quoted path is never cut open.
+                assert_eq!(line.matches('"').count() % 2, 0, "{max}: {line}");
+                shortened |= line.ends_with(": x.rs, and 1 more.");
                 sent_some = true;
             }
         }
-        assert!(sent_some);
+        assert!(sent_some && shortened);
     }
 
     /// The missing-links line keeps a file-touch reply within its budget
