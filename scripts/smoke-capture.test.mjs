@@ -5,7 +5,12 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { CaptureLog, routeLabel, redactForDisk } from './smoke-capture.mjs'
-import { Model, MAX_REQUEST_BYTES, REFUSED_KIND } from './smoke-model.mjs'
+import {
+  Model,
+  MAX_REQUEST_BYTES,
+  MAX_REQUESTS,
+  REFUSED_KIND
+} from './smoke-model.mjs'
 
 const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'smoke-capture-'))
 const lines = (dir) =>
@@ -149,6 +154,40 @@ test('a refused request is written without its body', () => {
     assert.equal(req.body, undefined)
     assert.ok(req.bytes > 0)
   } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('a request past the request count limit leaves no trace of its body on disk', async () => {
+  const dir = tmp()
+  const capture = new CaptureLog(dir)
+  const model = await Model.start(
+    'count',
+    Array.from({ length: MAX_REQUESTS }, () => ({ say: 'hi' })),
+    { logDir: dir, capture }
+  )
+  try {
+    for (let i = 0; i < MAX_REQUESTS; i++)
+      await post(model.url, '/v1/messages', {
+        model: 'm',
+        messages: [{ role: 'user', content: `turn ${i}` }]
+      })
+    const reply = await post(model.url, '/v1/messages', {
+      model: 'm',
+      messages: [{ role: 'user', content: 'SENTINEL-COUNT-LIMIT' }]
+    })
+    assert.equal(reply.error.message, 'capture limit reached')
+    const disk = fs
+      .readdirSync(dir)
+      .map((f) => fs.readFileSync(path.join(dir, f), 'utf8'))
+      .join('\n')
+    assert.ok(!disk.includes('SENTINEL-COUNT-LIMIT'))
+    const refused = lines(dir).filter(
+      (l) => l.t === 'request' && l.kind === REFUSED_KIND
+    )
+    assert.equal(refused.length, 1)
+  } finally {
+    model.stop()
     fs.rmSync(dir, { recursive: true, force: true })
   }
 })
