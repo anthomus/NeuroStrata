@@ -248,9 +248,13 @@ async fn put_row(store: &Arc<dyn VectorStore>, id: &str, memory_type: &str, stat
 /// `id` resolves a qualified id exactly as task_get does: the canonical
 /// spelling first, then the raw one; a canonical row that is not a task means
 /// no task, and a canonical task the other filters drop is not replaced by
-/// the raw spelling.
+/// the raw spelling. The rows live in a mock store because the real one
+/// writes every qualified id in its canonical spelling, so it cannot hold the
+/// raw spelling an older release stored.
 #[tokio::test]
 async fn task_list_id_resolves_like_task_get() {
+    let raw_store =
+        || -> Arc<dyn VectorStore> { Arc::new(crate::guard::testkit::MockStore::new()) };
     const CANONICAL: &str = "MyProj::t1";
     const RAW: &str = "myproj::t1";
     type Rows = &'static [(&'static str, &'static str, &'static str)];
@@ -292,7 +296,7 @@ async fn task_list_id_resolves_like_task_get() {
         ),
     ];
     for (name, rows, filters, get_reads, list_shows) in cases {
-        let store = store_with_namespace("MyProj").await;
+        let store = raw_store();
         for (id, memory_type, status) in rows {
             put_row(&store, id, memory_type, status).await;
         }
@@ -318,7 +322,7 @@ async fn task_list_id_resolves_like_task_get() {
 
     // The dropped canonical task comes back once the filter admits it; the
     // raw row is never listed for that id.
-    let store = store_with_namespace("MyProj").await;
+    let store = raw_store();
     put_row(&store, CANONICAL, "task", "done").await;
     put_row(&store, RAW, "task", "open").await;
     for extra in [json!({ "include_done": true }), json!({ "status": "done" })] {
