@@ -512,7 +512,12 @@ pub(super) async fn search_inner_with_prefilter(
                                 "hybrid search: in-house keyword read failed: {error:#}"
                             );
                             if is_store_busy(&error) {
-                                keyword_busy = keyword_busy.or(Some("lexical-inhouse"));
+                                // Both indexes refused: each holds matches the
+                                // other may lack, so the reply names both.
+                                keyword_busy = Some(match keyword_busy {
+                                    Some("lexical") => "lexical+lexical-inhouse",
+                                    _ => "lexical-inhouse",
+                                });
                             }
                         }
                     }

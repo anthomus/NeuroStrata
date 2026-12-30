@@ -1949,10 +1949,27 @@ async fn handle_context_plan(
 
 /// What a search reply says when a busy store refused its keyword reads;
 /// `mode` is the search mode that reads the refused index.
+/// `mode` is `lexical+lexical-inhouse` when both indexes refused.
 fn keyword_matches_missing(mode: &str) -> String {
+    let modes: Vec<String> = mode
+        .split('+')
+        .map(|mode| format!("mode \"{mode}\""))
+        .collect();
     format!(
-        "Keyword matches are missing because the database was busy. To get them, call neurostrata_search_memory with the same query and mode \"{mode}\"."
+        "Keyword matches are missing because the database was busy. To get them, call neurostrata_search_memory with the same query and {}.",
+        modes.join(", then again with ")
     )
+}
+
+#[cfg(test)]
+#[test]
+fn both_refused_indexes_are_named() {
+    assert_eq!(
+        keyword_matches_missing("lexical+lexical-inhouse"),
+        "Keyword matches are missing because the database was busy. To get them, call \
+         neurostrata_search_memory with the same query and mode \"lexical\", then again with \
+         mode \"lexical-inhouse\"."
+    );
 }
 
 /// What a file lookup says when a busy store refused its side-link reads.
@@ -21885,10 +21902,13 @@ mod tests {
             assert!(!says_missing(&whole), "{mode}: {whole}");
         }
 
-        // Hybrid reads both indexes and names the first refused; vector
+        // Hybrid reads both indexes and, both refused, names both; vector
         // mode's blend reads the in-house index.
         refuse_reads_of(&store, "keyword matches");
-        for (mode, ask) in [("hybrid", "lexical"), ("vector", "lexical-inhouse")] {
+        for (mode, ask) in [
+            ("hybrid", "lexical+lexical-inhouse"),
+            ("vector", "lexical-inhouse"),
+        ] {
             let short = search(mode, "podman").await;
             assert!(
                 short.contains(&id),
@@ -21909,7 +21929,10 @@ mod tests {
         )
         .await;
         assert!(nothing.contains("No relevant memories found."), "{nothing}");
-        assert!(nothing.contains(&missing("lexical")), "{nothing}");
+        assert!(
+            nothing.contains(&missing("lexical+lexical-inhouse")),
+            "{nothing}"
+        );
         let refused = search("lexical", "podman").await;
         assert!(refused.contains("the database is busy"), "{refused}");
         assert!(!refused.contains("No relevant memories"), "{refused}");
@@ -39366,8 +39389,6 @@ mod context_plan_tests {
         assert_eq!(touched_ids(reply, 0, key), ids, "{reply}");
     }
 
-    /// The ids of what `reply` holds for its file `n`, under `key`
-    /// (`memories` or `not_shown`).
     /// `file_touch_render` as the touch calls it, each memory of a busy file
     /// marked as one whose own side links were refused.
     fn render_busy(files: &[Value], per_file: &[Vec<Value>], max: usize, tail: &str) -> Value {
@@ -39390,6 +39411,8 @@ mod context_plan_tests {
         file_touch_render(files, &marked, &[], &none, max, false, tail).0
     }
 
+    /// The ids of what `reply` holds for its file `n`, under `key`
+    /// (`memories` or `not_shown`).
     fn touched_ids(reply: &Value, n: usize, key: &str) -> Vec<String> {
         reply["files"][n][key]
             .as_array()
