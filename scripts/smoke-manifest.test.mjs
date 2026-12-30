@@ -185,6 +185,20 @@ test('a later finish keeps the failed checks of the interruption', () => {
   fs.rmSync(dir, { recursive: true, force: true })
 })
 
+test('finishing an interruption again updates the capture count, not the failed checks', () => {
+  const dir = tmp()
+  const results = new Map([['claude rules', 'FAIL']])
+  const capture = { incomplete: false, lines: 4 }
+  const finish = finisher(started(dir), capture, results)
+  finish('interrupted')
+  results.set('codex rules', 'FAIL')
+  capture.lines = 5
+  finish('interrupted')
+  assert.deepEqual(read(dir).failed_checks, ['claude rules'])
+  assert.equal(read(dir).capture_lines, 5)
+  fs.rmSync(dir, { recursive: true, force: true })
+})
+
 test('end records the failed checks', () => {
   const dir = tmp()
   started(dir).end('complete', { failedChecks: ['claude rules'] })

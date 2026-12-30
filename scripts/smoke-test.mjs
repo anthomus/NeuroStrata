@@ -2608,9 +2608,11 @@ process.on('uncaughtException', async (e) => {
   try {
     console.log(`the script failed: ${e.stack}`)
     // Recorded before the harnesses stop, so a check the stop cuts off
-    // does not count as failed.
+    // does not count as failed; recorded again after, which keeps those
+    // failed checks and brings the capture count up to date.
     finish('interrupted')
     await stopAll().catch(() => {})
+    finish('interrupted')
     console.log(`logs are in ${saveLogs()}`)
   } finally {
     process.exit(1)
@@ -2623,9 +2625,11 @@ for (const signal of ['SIGINT', 'SIGTERM'])
     if (stopping) return
     stopping = true
     // Recorded before the harnesses stop, so a check the stop cuts off
-    // does not count as failed.
+    // does not count as failed; recorded again after, which keeps those
+    // failed checks and brings the capture count up to date.
     finish('interrupted')
     await stopAll()
+    finish('interrupted')
     console.log(`stopped by ${signal}; logs are in ${saveLogs()}`)
     process.exit(1)
   })
@@ -2894,8 +2898,9 @@ await check(
 
 await Promise.race([installing, sleep(1000)])
 await stopAll()
-// A stop signal owns the rest of the shutdown: it saves the logs and exits.
-if (stopping) await new Promise(() => {})
+// A stop signal or a script failure owns the rest of the shutdown: it saves
+// the logs and exits.
+if (stopping || failing) await new Promise(() => {})
 // A planned session that never started (a check it needs failed) is skipped.
 for (const { key } of planned)
   if (!manifest.data.outcomes[key]) manifest.ran(key, 'skipped')

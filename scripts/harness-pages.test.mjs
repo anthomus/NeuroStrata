@@ -2173,7 +2173,8 @@ test('loopback aliases, more prefix characters and a token before @ are caught',
     'see http://localhost/C++/repo',
     'see file:///C++/repo',
     // A quoted path may hold spaces.
-    'see "/My Projects/repo"'
+    'see "/My Projects/repo"',
+    'see "~/My Projects/repo"'
   ])
     assert.ok(privacyProblems(text, run).length > 0, text)
   for (const text of [
