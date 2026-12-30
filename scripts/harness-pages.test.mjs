@@ -822,6 +822,15 @@ test('a token after a long path part is cut short in the diagnostic', () => {
   }
 })
 
+test('a base64 key after a URL in unspaced text is still a key', () => {
+  assert.ok(
+    privacyProblems(
+      '{"url":"https://a.b/c","secret":"wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"}',
+      fakeRun({ scenarios: [] })
+    ).length > 0
+  )
+})
+
 test('a public repository URL is no key', () => {
   assert.deepEqual(
     privacyProblems(
@@ -1439,6 +1448,19 @@ test('a session that ran in part is not called not run', async () => {
   )
   assert.match(page, /Ran in part: first/)
   assert.ok(!/Not run: first/.test(page))
+})
+
+test('a session cut off before its outcome, with requests, ran in part', async () => {
+  const dir = writeRun(tmp(), {
+    manifest: { outcomes: {}, state: 'interrupted' }
+  })
+  const page = render(await loadRun(dir, { partial: true })).get(
+    'claude-code.md'
+  )
+  assert.match(page, /Ran in part: first/)
+  assert.ok(!/no outcome/.test(page), page)
+  assert.match(page, /> The run was interrupted\./)
+  assert.ok(!/The the/.test(page), page)
 })
 
 test('a lock left by a dead process stops publish and names the file', async () => {
@@ -2182,6 +2204,7 @@ test('a refused credential is shown only by its first characters', () => {
   for (const [text, secret] of [
     ['see redis://:examplepassword@localhost:6379/0/1', 'examplepassword'],
     ['see https://bob:hunter2@example.com/home/bob', 'hunter2'],
+    ['see https://bob:p@ssword@example.com/home/bob', 'ssword'],
     // A key inside a refused path is cut short there too.
     [
       'see http://localhost/tmp/ghp_123456789012345678901234567890123456',
@@ -2234,6 +2257,8 @@ test('loopback aliases, more prefix characters and a token before @ are caught',
     'see "http://[::1]/My Projects/repo"',
     'see "http://git@localhost/My Projects/repo"',
     'see "file://localhost/My Projects/app"',
+    'see "ssh://git@localhost/My Projects/repo"',
+    'see "HTTP://localhost/My Projects/repo"',
     // A local URL's folder may hold any punctuation.
     'see file:///src(backup)/app',
     'see http://localhost/a&b/app',

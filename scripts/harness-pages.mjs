@@ -605,18 +605,23 @@ export function render(run) {
         ''
       )
     }
+    // A session the run cut off before it recorded an outcome, but that
+    // sent requests, ran in part.
+    const outcomeOf = (key) =>
+      m.outcomes?.[key] ??
+      (run.scenarios.get(key)?.requests.length ? 'ran with trouble' : undefined)
     const reasons = run.problems ?? []
     if (reasons.length || run.missing.length || run.skipped.length) {
       out.push('> **Partial run.**')
       for (const r of reasons)
         if (!/ did not run whole$| failed to run$|--skip /.test(r))
-          out.push(`> The ${esc(r.replace(/^its /, ''))}.`)
+          out.push(`> The ${esc(r.replace(/^(?:its|the) /, ''))}.`)
       if (run.skipped.length)
         out.push(`> Started with --skip ${esc(run.skipped.join(','))}.`)
       const mine = run.missing.filter((k) =>
         k.startsWith(`${h.name}/${h.mode}/`)
       )
-      const inPart = mine.filter((k) => m.outcomes?.[k] === 'ran with trouble')
+      const inPart = mine.filter((k) => outcomeOf(k) === 'ran with trouble')
       const notRun = mine.filter((k) => !inPart.includes(k))
       const names = (list) => list.map((k) => esc(k.split('/')[2])).join(', ')
       if (inPart.length) out.push(`> Ran in part: ${names(inPart)}.`)
@@ -635,12 +640,12 @@ export function render(run) {
         events: []
       }
       out.push(`## ${esc(p.scenario)}`, '')
-      if (m.outcomes?.[p.key] === 'ran with trouble')
+      if (outcomeOf(p.key) === 'ran with trouble')
         out.push(
           'Ran in part: its driver stopped early, so later requests are missing.',
           ''
         )
-      else if (m.outcomes?.[p.key] !== 'ran') {
+      else if (outcomeOf(p.key) !== 'ran') {
         out.push(
           `Not run in this smoke run (${esc(m.outcomes?.[p.key] ?? 'no outcome')}).`,
           ''
@@ -810,7 +815,7 @@ export function render(run) {
 // digits inside such a run cannot be told from one.
 const KEY_ALTERNATIVES = [
   '(?<![A-Za-z0-9])(?:sk-[A-Za-z0-9_-]{6,}|gh[pousr]_[A-Za-z0-9]{6,}|github_pat_\\w{6,}|(?:AKIA[0-9A-Z]{16}|[0-9a-fA-F]{32,})(?![A-Za-z0-9]))',
-  '(?<![A-Za-z0-9+/]|\\/\\/\\S{0,400})[A-Za-z0-9+][A-Za-z0-9+/]{39,}={0,2}',
+  '(?<![A-Za-z0-9+/]|\\/\\/[^\\s"\\x27`<>()|,]{0,400})[A-Za-z0-9+][A-Za-z0-9+/]{39,}={0,2}',
   '(?<![A-Za-z0-9+/])(?=[A-Za-z0-9+/]{40})[A-Za-z0-9+/]*[A-Za-z0-9+]{20}[A-Za-z0-9+/]*={0,2}'
 ]
 const KEY_SHAPE = new RegExp(KEY_ALTERNATIVES.join('|'))
@@ -855,7 +860,7 @@ export function privacyProblems(text, run) {
       // with or without a user name, is no path prefix. Folder names may be
       // in any script.
       new RegExp(
-        String.raw`(?:^|[\s()${'`'}'"=:|,[{}<>;]|(?<!\/\/(?:[^\s/@?#]*@)?\[[^\]\s]*)\])~?\/[\p{L}\p{N}\p{M}_.@~%+-]+(?:\/[\p{L}\p{N}\p{M}_.@~%+-]+)+|\/\/${LOCAL_HOST}\/[^\s/"${'`'}<>]+\/[^\s/"${'`'}<>]+|\/\/[^\s/]+\/(?:Users|home|root)\/[\p{L}\p{N}\p{M}_.@~%+-]+|(["'${'`'}])(?:~|(?:file|https?):\/\/${LOCAL_HOST})?\/(?:(?!\1)[^\n/])+\/(?:(?!\1)[^\n])+\1`,
+        String.raw`(?:^|[\s()${'`'}'"=:|,[{}<>;]|(?<!\/\/(?:[^\s/@?#]*@)?\[[^\]\s]*)\])~?\/[\p{L}\p{N}\p{M}_.@~%+-]+(?:\/[\p{L}\p{N}\p{M}_.@~%+-]+)+|\/\/${LOCAL_HOST}\/[^\s/"${'`'}<>]+\/[^\s/"${'`'}<>]+|\/\/[^\s/]+\/(?:Users|home|root)\/[\p{L}\p{N}\p{M}_.@~%+-]+|(["'${'`'}])(?:~|[A-Za-z][A-Za-z0-9+.-]*:\/\/${LOCAL_HOST})?\/(?:(?!\1)[^\n/])+\/(?:(?!\1)[^\n])+\1`,
         'u'
       ),
       'an absolute Unix path'
@@ -876,7 +881,7 @@ export function privacyProblems(text, run) {
     const line = raw.replace(/\\([\\`*_{}[\]()#+.!|<>-])/g, '$1')
     section = /^## (.+)$/.exec(line)?.[1] ?? section
     // A heading is shown with any key or URL user name in it cut short.
-    const label = maskKeys(section).replace(/\/\/[^\s/@]*@/g, '//…@')
+    const label = maskKeys(section).replace(/\/\/[^\s/?#]*@/g, '//…@')
     const at = `line ${i + 1}, section "${label}"`
     // Where the keys in the line are, found in the whole line, so a match
     // that holds only part of a key still hides it.
@@ -896,7 +901,7 @@ export function privacyProblems(text, run) {
             .join('')
             .replace(/…+/g, '…')
             .trim()
-            .replace(/\/\/[^\s/@]*@/g, '//…@')
+            .replace(/\/\/[^\s/?#]*@/g, '//…@')
       problems.push(`${at}: ${what}: ${shown}`)
     }
     // Each token, and every run of its pieces between dots, dashes and
