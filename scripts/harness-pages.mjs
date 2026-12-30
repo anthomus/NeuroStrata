@@ -871,7 +871,7 @@ export function privacyProblems(text, run) {
       // with or without a user name, is no path prefix. Folder names may be
       // in any script.
       new RegExp(
-        String.raw`(?:^|[\s()${'`'}'"=:|,[{}<>;]|(?<!\/\/(?:[^\s/@?#]*@)?\[[^\]\s]*)\])~?\/[\p{L}\p{N}\p{M}_.@~%+-]+(?:\/[\p{L}\p{N}\p{M}_.@~%+-]+)+|\/\/${LOCAL_HOST}\/[^\s/"${'`'}<>]+\/[^\s/"${'`'}<>]+|\/\/[^\s/]+\/(?:Users|home|root)\/[\p{L}\p{N}\p{M}_.@~%+-]+|(["'${'`'}])(?:~|[A-Za-z][A-Za-z0-9+.-]*:\/\/${LOCAL_HOST})?\/(?:(?!\1)[^\n/])+\/(?:(?!\1)[^\n])+\1`,
+        String.raw`(?:^|[\s()${'`'}'"=:|,[{}<>;]|(?<!\/\/(?:[^\s/@?#]*@)?\[[^\]\s]*)\])~?\/[\p{L}\p{N}\p{M}_.@~%+-]+(?:\/[\p{L}\p{N}\p{M}_.@~%+-]+)+|\/\/${LOCAL_HOST}\/[^\s/"${'`'}<>?#]+\/[^\s/"${'`'}<>?#]+|\/\/[^\s/]+\/(?:Users|home|root)\/[\p{L}\p{N}\p{M}_.@~%+-]+|(["'${'`'}])(?:~|[A-Za-z][A-Za-z0-9+.-]*:\/\/${LOCAL_HOST})?\/(?:(?!\1)[^\n/])+\/(?:(?!\1)[^\n])+\1`,
         'u'
       ),
       'an absolute Unix path'
@@ -881,7 +881,7 @@ export function privacyProblems(text, run) {
       // user:password@ or :password@, or a lone token of 20 or more
       // characters before @ (a plain user name such as git@ stays allowed),
       // all before any ? or #, so an @ in a query string is no user name.
-      /\b[a-z][a-z0-9+.-]*:\/\/(?:[^\s/:@?#]*:[^\s/@?#]+|[^\s/:@?#]{20,}:?)@/i,
+      /(?:\b[a-z][a-z0-9+.-]*:|(?<![\w:/]))\/\/(?:[^\s/:@?#]*:[^\s/@?#]+|[^\s/:@?#]{20,}:?)@/i,
       'a URL with credentials'
     ],
     [KEY_SHAPE, 'something shaped like a key']

@@ -866,6 +866,28 @@ test('a partial-run note that starts with a file name keeps its case', () => {
   assert.match(page, /^> run\.json has no capture line count\.$/m)
 })
 
+test('a URL without a scheme still has its credentials refused', () => {
+  const run = fakeRun({ scenarios: [] })
+  for (const text of [
+    'see //user:password@registry.example.com/org/repo',
+    `see //${'t0k'.repeat(8)}@registry.example.com/org/repo`
+  ])
+    assert.ok(privacyProblems(text, run).length > 0, text)
+})
+
+test('a query or fragment after a one-part local URL path is no second part', () => {
+  const run = fakeRun({ scenarios: [] })
+  for (const text of [
+    'see https://localhost/v1/?page=1',
+    'see https://localhost/v1/#top'
+  ])
+    assert.deepEqual(privacyProblems(text, run), [], text)
+  // A path inside the query is still a path.
+  assert.ok(
+    privacyProblems('see https://localhost/v1?next=/home/x', run).length > 0
+  )
+})
+
 test('a public repository URL is no key', () => {
   assert.deepEqual(
     privacyProblems(
