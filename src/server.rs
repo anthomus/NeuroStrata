@@ -2450,7 +2450,11 @@ fn file_touch_render(
         // the deal is made again; the line sent still names the files that
         // fit in it. A line cut to a room that holds the generic one always
         // fits, so this ends by the second pass.
-        links_chars = units(&touch_links_note(&first, links_cap)) + 1;
+        // Never more room than the generic line: a long path's named line
+        // would push out whole memories the generic one leaves room for.
+        links_chars = units(&touch_links_note(&first, links_cap))
+            .min(units(&touch_links_note(&first, 0)))
+            + 1;
         loop {
             (whole, pointers) = split_whole_within(
                 dealt.clone(),
@@ -2466,16 +2470,6 @@ fn file_touch_render(
                 break;
             }
             links_chars = need;
-        }
-        // A named line longer than the generic one can push out the memory
-        // that needed it while the generic line leaves room for both.
-        let generic = units(&touch_links_note(&first, 0)) + 1;
-        if lacking_links(&whole).is_empty() && generic < links_chars {
-            let (w, p) =
-                split_whole_within(dealt.clone(), budget_for(max_chars.saturating_sub(generic)));
-            if !lacking_links(&w).is_empty() {
-                (whole, pointers, links_chars) = (w, p, generic);
-            }
         }
         // The smaller deal sent no file that needs the line: give its room
         // back and deal once more in the whole budget, the files that need
@@ -5614,8 +5608,9 @@ async fn handle_memories_for_file(arguments: Value, store: Arc<dyn VectorStore>)
                 // A refused side-link read found no bridge; it did not show
                 // that none exists.
                 response["suppressed_reason"] = if response.get("side_links_missing").is_some() {
-                    Value::String(format!(
-                        "{reason} The conceptual-bridge trigger could not be checked: the side links were not read."
+                    Value::String(reason.replace(
+                        "no conceptual bridge",
+                        "conceptual bridge not checked: the side links were not read",
                     ))
                 } else {
                     Value::String(reason.to_string())
@@ -38510,7 +38505,7 @@ mod context_plan_tests {
         assert!(
             short["suppressed_reason"]
                 .as_str()
-                .is_some_and(|r| r.contains("could not be checked")),
+                .is_some_and(|r| r.contains("not checked") && !r.contains("no conceptual bridge")),
             "{short}"
         );
 
@@ -38558,6 +38553,23 @@ mod context_plan_tests {
         let none = std::collections::HashSet::new();
         let (reply, _) = file_touch_render(&[entry], &[vec![row]], &[], &none, 600, false);
         assert_eq!(touched_ids(&reply, 0, "memories"), ["a"], "{reply}");
+        // Two busy files, one with a long path: both memories fit beside the
+        // generic line, not beside the named one.
+        let files = [
+            serde_json::json!({"path": "a", "memories": [], "not_shown": [], "side_links_missing": true}),
+            serde_json::json!({"path": "p".repeat(200), "memories": [], "not_shown": [], "side_links_missing": true}),
+        ];
+        let rule = |id: &str| serde_json::json!({"id": id, "memory_type": "rule", "content": "x".repeat(150), "delivery_key": format!("{id}#k")});
+        let (two, _) = file_touch_render(
+            &files,
+            &[vec![rule("a")], vec![rule("b")]],
+            &[],
+            &none,
+            920,
+            false,
+        );
+        assert_eq!(touched_ids(&two, 0, "memories"), ["a"], "{two}");
+        assert_eq!(touched_ids(&two, 1, "memories"), ["b"], "{two}");
         assert!(
             reply["overflow"]
                 .as_str()
