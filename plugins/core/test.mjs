@@ -2208,8 +2208,12 @@ describe('resolveActiveTaskFromDaemon', () => {
         cachedTaskInjection.get('task-d1'),
         '### Injected daemon context'
       )
-      // Second call re-queries (function always queries) but cache holds the injection.
-      assert.equal(counters.taskList, 1)
+      // A lean listing picks the task; a listing narrowed to its id carries
+      // the block.
+      assert.equal(counters.taskList, 2)
+      assert.equal(counters.taskListArgs[0].include_prompt_injection, false)
+      assert.equal(counters.taskListArgs[1].query, 'task-d1')
+      assert.equal(counters.taskListArgs[1].include_prompt_injection, true)
     } finally {
       server.close()
       resetModuleState()
@@ -2247,8 +2251,9 @@ describe('resolveActiveTaskFromDaemon', () => {
         tool_name: 'Task',
         tool_input: { prompt: 'do the work' }
       })
-      assert.equal(counters.taskList, 2)
-      assert.equal(counters.taskListArgs[1].include_prompt_injection, true)
+      assert.equal(counters.taskList, 3)
+      assert.equal(counters.taskListArgs[1].include_prompt_injection, false)
+      assert.equal(counters.taskListArgs[2].include_prompt_injection, true)
       assert.ok(
         out.hookSpecificOutput.updatedInput.prompt.includes(
           '### Injected daemon context'
@@ -2400,8 +2405,9 @@ describe('resolveActiveTaskFromDaemon', () => {
 
       const subagentInput = { prompt: 'do the work' }
       await beforeExecFn({ tool: 'task', input: subagentInput })
-      assert.equal(counters.taskList, 2)
-      assert.equal(counters.taskListArgs[1].include_prompt_injection, true)
+      assert.equal(counters.taskList, 3)
+      assert.equal(counters.taskListArgs[1].include_prompt_injection, false)
+      assert.equal(counters.taskListArgs[2].include_prompt_injection, true)
       assert.ok(
         subagentInput.prompt.includes('### Injected daemon context'),
         `subagent prompt must carry the block, got ${subagentInput.prompt}`
@@ -2430,7 +2436,7 @@ describe('resolveActiveTaskFromDaemon', () => {
       // runtime even though TypeScript refuses it. That keeps the old default
       // (block required), so it can never degrade into the lean listing.
       const res = await resolveActiveTaskFromDaemon('ns', null, undefined)
-      assert.equal(counters.taskListArgs[0].include_prompt_injection, true)
+      assert.equal(counters.taskListArgs.at(-1).include_prompt_injection, true)
       assert.equal(res.promptInjectionState, 'available')
       assert.equal(res.promptInjection, '### Injected daemon context')
     } finally {
@@ -2456,7 +2462,7 @@ describe('resolveActiveTaskFromDaemon', () => {
         hooks: {}
       })
       const res = await resolveActiveTaskFromDaemon('ns', null, undefined)
-      assert.equal(counters.taskListArgs[0].include_prompt_injection, true)
+      assert.equal(counters.taskListArgs.at(-1).include_prompt_injection, true)
       assert.equal(res.promptInjectionState, 'missing')
       assert.notEqual(
         res.promptInjectionState,
@@ -2568,8 +2574,25 @@ describe('resolveActiveTaskFromDaemon', () => {
         await call(before)
         assert.ok(counters.taskListArgs.length > 0, `${label}: no listing sent`)
         for (const args of counters.taskListArgs) {
-          assert.strictEqual(args.include_prompt_injection, expected, label)
+          assert.strictEqual(
+            typeof args.include_prompt_injection,
+            'boolean',
+            label
+          )
+          // A block is never requested for an unnarrowed listing: the daemon
+          // would build one for every in-progress task.
+          if (args.include_prompt_injection) {
+            assert.ok(
+              typeof args.query === 'string' && args.query.length > 0,
+              `${label}: block requested without a query`
+            )
+          }
         }
+        assert.strictEqual(
+          counters.taskListArgs.some((a) => a.include_prompt_injection),
+          expected,
+          label
+        )
       } finally {
         server.close()
         resetModuleState()
@@ -2679,7 +2702,7 @@ describe('subagent launch fails closed without the Golden Rules', () => {
       })
       assert.equal(out.hookSpecificOutput.permissionDecision, 'allow')
       assert.ok(target.prompt.includes('### Injected daemon context'))
-      assert.equal(counters.taskListArgs[0].include_prompt_injection, true)
+      assert.equal(counters.taskListArgs.at(-1).include_prompt_injection, true)
     } finally {
       server.close()
       resetModuleState()
@@ -2731,7 +2754,7 @@ describe('subagent launch fails closed without the Golden Rules', () => {
         tool_input: target
       })
       assert.equal(out.hookSpecificOutput.permissionDecision, 'allow')
-      assert.equal(counters.taskListArgs[0].include_prompt_injection, true)
+      assert.equal(counters.taskListArgs.at(-1).include_prompt_injection, true)
       assert.equal(
         target.prompt.split('### NeuroStrata Task & Graph Context').length - 1,
         1,
@@ -2765,7 +2788,7 @@ describe('subagent launch fails closed without the Golden Rules', () => {
         out.hookSpecificOutput.permissionDecisionReason,
         /marker but not the current Golden Rules/
       )
-      assert.equal(counters.taskListArgs[0].include_prompt_injection, true)
+      assert.equal(counters.taskListArgs.at(-1).include_prompt_injection, true)
       assert.equal(
         target.prompt,
         markedPrompt(),
@@ -3085,7 +3108,7 @@ describe('enrichAndInjectSubagentPrompt', () => {
       }
       await initialize(ctx)
       // Prime the cache via resolveActiveTaskFromDaemon.
-      await resolveActiveTaskFromDaemon('ns', null, true)
+      await resolveActiveTaskFromDaemon('ns', null, true, 'sess-c')
       const callsBefore = counters.taskList
       const target = { prompt: 'hello' }
       const changed = await enrichAndInjectSubagentPrompt(
@@ -8557,7 +8580,7 @@ describe('round-6: task_update title invalidation, AST summary formatting, dev s
       await initialize(ctx)
 
       // Prime the cache via resolveActiveTaskFromDaemon
-      await resolveActiveTaskFromDaemon('r6-ns', null, true)
+      await resolveActiveTaskFromDaemon('r6-ns', null, true, 'sess-1')
       assert.equal(
         cachedTaskInjection.get('task-update-title'),
         '### Original daemon injection'
@@ -10868,12 +10891,10 @@ describe('resolveActiveTaskFromDaemon session/worktree scoping', () => {
       assert.equal(res.taskId, 'exact', 'session+worktree exact match wins')
       assert.equal(res.promptInjection, 'EXACT')
       assert.equal(getTrackingState().activeSessionId, 'ses-mine')
-      for (const t of tasks) {
-        assert.ok(
-          cachedTaskInjection.has(t.id),
-          `injection cached for every task: ${t.id}`
-        )
-      }
+      // Only the picked task's block is fetched and kept; another session's
+      // block never enters the cache.
+      assert.equal(cachedTaskInjection.get('exact'), 'EXACT')
+      assert.equal(cachedTaskInjection.has('foreign-same-worktree'), false)
     })
   })
 
@@ -21815,4 +21836,337 @@ describe('issue #672 PR #655: bounds and canonical project id', () => {
       )
     }
   })
+})
+
+// The subagent lookup lists in-progress tasks without blocks, then asks for
+// the picked task's block alone. Building every in-progress task's block
+// outlasted the hook's 5 s limit on large stores.
+describe('resolveActiveTaskFromDaemon two-step block lookup', () => {
+  const GOLDEN =
+    '### Golden Rules (Global & Pinned — ALWAYS ENFORCED):\n  - rule'
+  const mine = {
+    id: 'task-mine',
+    session_id: 'ses-mine',
+    status: 'in_progress'
+  }
+  async function withReplies(taskListReply, fn, timeoutMs = 2000) {
+    const { server, url, counters } = await createMockDaemonServer({
+      taskListReply
+    })
+    try {
+      resetClientForTesting()
+      await initialize({
+        config: {
+          namespace: 'two-ns',
+          endpoint: url,
+          bearerToken: 'tok',
+          strictMode: false,
+          requestTimeoutMs: timeoutMs
+        },
+        tool: { hook: async () => {} },
+        hooks: {}
+      })
+      return await fn(counters)
+    } finally {
+      server.close()
+      resetModuleState()
+    }
+  }
+  const lean = (tasks) => ({ count: tasks.length, tasks })
+  const withBlock = (tasks) => ({
+    count: tasks.length,
+    tasks,
+    golden_rules_prompt: GOLDEN
+  })
+
+  it('fetches only the picked task block, narrowed by its id', async () => {
+    await withReplies(
+      (args) =>
+        args.include_prompt_injection
+          ? withBlock([{ ...mine, subagent_prompt_injection: 'MINE' }])
+          : lean([
+              mine,
+              { id: 'other', session_id: 'ses-x', status: 'in_progress' }
+            ]),
+      async (counters) => {
+        const res = await resolveActiveTaskFromDaemon(
+          'two-ns',
+          null,
+          true,
+          'ses-mine'
+        )
+        assert.equal(res.taskId, 'task-mine')
+        assert.equal(res.promptInjection, 'MINE')
+        assert.equal(res.promptInjectionState, 'available')
+        assert.equal(counters.taskList, 2)
+        assert.equal(counters.taskListArgs[0].include_prompt_injection, false)
+        assert.equal(counters.taskListArgs[0].query, undefined)
+        assert.equal(counters.taskListArgs[1].query, 'task-mine')
+        assert.equal(counters.taskListArgs[1].status, 'in_progress')
+      }
+    )
+  })
+
+  it('the pre-edit lookup stays one lean call', async () => {
+    await withReplies(
+      () => lean([mine]),
+      async (counters) => {
+        const res = await resolveActiveTaskFromDaemon(
+          'two-ns',
+          null,
+          false,
+          'ses-mine'
+        )
+        assert.equal(res.taskId, 'task-mine')
+        assert.equal(res.promptInjectionState, 'not_requested')
+        assert.equal(counters.taskList, 1)
+      }
+    )
+  })
+
+  it('with no task for the session, returns the Golden Rules and builds no task block', async () => {
+    await withReplies(
+      (args) =>
+        args.include_prompt_injection
+          ? withBlock([])
+          : lean([{ id: 'other', session_id: 'ses-x', status: 'in_progress' }]),
+      async (counters) => {
+        const res = await resolveActiveTaskFromDaemon(
+          'two-ns',
+          null,
+          true,
+          'ses-mine'
+        )
+        assert.equal(res.taskId, null)
+        assert.equal(res.promptInjection, GOLDEN)
+        assert.equal(res.promptInjectionState, 'available')
+        assert.equal(counters.taskList, 2)
+        // The rules-only ask names no task, so the daemon builds no block.
+        const q = counters.taskListArgs[1].query
+        assert.match(q, /^neurostrata:golden-rules-only:/)
+        assert.notEqual(q, 'other')
+      }
+    )
+  })
+
+  it('never returns a block for a task that changed hands between the calls', async () => {
+    await withReplies(
+      (args) =>
+        args.include_prompt_injection
+          ? withBlock([
+              {
+                ...mine,
+                session_id: 'ses-thief',
+                subagent_prompt_injection: 'THIEF'
+              }
+            ])
+          : lean([mine]),
+      async () => {
+        const res = await resolveActiveTaskFromDaemon(
+          'two-ns',
+          null,
+          true,
+          'ses-mine'
+        )
+        assert.equal(res.promptInjection, null)
+        assert.equal(res.promptInjectionState, 'missing')
+        assert.equal(res.taskId, null)
+        assert.equal(cachedTaskInjection.has('task-mine'), false)
+      }
+    )
+  })
+
+  it('a task released between the calls is not handed out', async () => {
+    await withReplies(
+      (args) =>
+        args.include_prompt_injection
+          ? withBlock([
+              {
+                id: 'task-mine',
+                status: 'in_progress',
+                claim: { session_token: 'sid:0000000000000000' },
+                subagent_prompt_injection: 'OTHER'
+              }
+            ])
+          : lean([mine]),
+      async () => {
+        const res = await resolveActiveTaskFromDaemon(
+          'two-ns',
+          null,
+          true,
+          'ses-mine'
+        )
+        assert.equal(res.promptInjectionState, 'missing')
+        assert.equal(res.promptInjection, null)
+      }
+    )
+  })
+
+  it('matches the exact id in the narrowed reply, never the first row', async () => {
+    await withReplies(
+      (args) =>
+        args.include_prompt_injection
+          ? withBlock([
+              {
+                id: 'task-mine-2',
+                session_id: 'ses-mine',
+                status: 'in_progress',
+                subagent_prompt_injection: 'WRONG'
+              },
+              {
+                id: 'note-on-task-mine',
+                session_id: 'ses-other',
+                status: 'in_progress',
+                subagent_prompt_injection: 'FOREIGN'
+              },
+              { ...mine, subagent_prompt_injection: 'MINE' }
+            ])
+          : lean([mine]),
+      async () => {
+        const res = await resolveActiveTaskFromDaemon(
+          'two-ns',
+          null,
+          true,
+          'ses-mine'
+        )
+        assert.equal(res.taskId, 'task-mine')
+        assert.equal(res.promptInjection, 'MINE')
+      }
+    )
+  })
+
+  it('fails closed when the narrowed reply lacks the picked id', async () => {
+    await withReplies(
+      (args) =>
+        args.include_prompt_injection
+          ? withBlock([
+              {
+                id: 'task-mine-2',
+                session_id: 'ses-mine',
+                status: 'in_progress',
+                subagent_prompt_injection: 'WRONG'
+              }
+            ])
+          : lean([mine]),
+      async () => {
+        const res = await resolveActiveTaskFromDaemon(
+          'two-ns',
+          null,
+          true,
+          'ses-mine'
+        )
+        assert.equal(res.promptInjectionState, 'missing')
+        assert.equal(res.promptInjection, null)
+      }
+    )
+  })
+
+  it('never picks a row whose claim was downgraded as corrupt', async () => {
+    const corrupt = {
+      ...mine,
+      claim: { session_id: 'ses-mine', corrupt_downgraded: true }
+    }
+    await withReplies(
+      (args) =>
+        args.include_prompt_injection
+          ? withBlock([{ ...corrupt, subagent_prompt_injection: 'CORRUPT' }])
+          : lean([corrupt]),
+      async () => {
+        const res = await resolveActiveTaskFromDaemon(
+          'two-ns',
+          null,
+          true,
+          'ses-mine'
+        )
+        assert.notEqual(res.promptInjection, 'CORRUPT')
+        assert.equal(res.taskId, null)
+        // The session has no usable task: the Golden Rules alone.
+        assert.equal(res.promptInjection, GOLDEN)
+      }
+    )
+    // A claim that turns corrupt between the calls is refused too.
+    await withReplies(
+      (args) =>
+        args.include_prompt_injection
+          ? withBlock([{ ...corrupt, subagent_prompt_injection: 'CORRUPT' }])
+          : lean([mine]),
+      async () => {
+        const res = await resolveActiveTaskFromDaemon(
+          'two-ns',
+          null,
+          true,
+          'ses-mine'
+        )
+        assert.equal(res.promptInjectionState, 'missing')
+        assert.equal(res.promptInjection, null)
+      }
+    )
+  })
+
+  for (const [label, failOn] of [
+    ['the lean listing', 1],
+    ['the block listing', 2]
+  ]) {
+    it(`an RPC error on ${label} fails closed as unavailable`, async () => {
+      await withReplies(
+        (args, n) =>
+          n === failOn
+            ? { rpcError: true }
+            : args.include_prompt_injection
+              ? withBlock([{ ...mine, subagent_prompt_injection: 'MINE' }])
+              : lean([mine]),
+        async () => {
+          const res = await resolveActiveTaskFromDaemon(
+            'two-ns',
+            null,
+            true,
+            'ses-mine'
+          )
+          assert.equal(res.promptInjectionState, 'unavailable')
+          assert.equal(res.promptInjection, null)
+        }
+      )
+    })
+    it(`a timeout on ${label} fails closed as unavailable`, async () => {
+      await withReplies(
+        (args, n) => {
+          const reply = args.include_prompt_injection
+            ? withBlock([{ ...mine, subagent_prompt_injection: 'MINE' }])
+            : lean([mine])
+          return n === failOn ? { delayMs: 1500, reply } : reply
+        },
+        async () => {
+          const res = await resolveActiveTaskFromDaemon(
+            'two-ns',
+            null,
+            true,
+            'ses-mine'
+          )
+          assert.equal(res.promptInjectionState, 'unavailable')
+          assert.equal(res.promptInjection, null)
+        },
+        300
+      )
+    })
+    it(`a malformed reply on ${label} fails closed as malformed`, async () => {
+      await withReplies(
+        (args, n) =>
+          n === failOn
+            ? 'not-json'
+            : args.include_prompt_injection
+              ? withBlock([{ ...mine, subagent_prompt_injection: 'MINE' }])
+              : lean([mine]),
+        async () => {
+          const res = await resolveActiveTaskFromDaemon(
+            'two-ns',
+            null,
+            true,
+            'ses-mine'
+          )
+          assert.equal(res.promptInjectionState, 'malformed')
+          assert.equal(res.promptInjection, null)
+        }
+      )
+    })
+  }
 })

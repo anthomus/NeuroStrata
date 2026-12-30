@@ -8614,46 +8614,51 @@ fallbackToActiveTask = true) {
             promptInjectionState: requiresBlock ? 'unavailable' : 'not_requested'
         };
     }
+    const client = mcpClient;
     const cacheInjection = (id, block) => {
         if (requiresBlock)
             cachedTaskInjection.set(id, block);
     };
-    try {
-        const text = await mcpClient.callTool('neurostrata_task_list', {
+    const malformed = {
+        taskId: fallbackTaskId,
+        sessionId: session,
+        promptInjection: null,
+        promptInjectionState: (requiresBlock
+            ? 'malformed'
+            : 'not_requested')
+    };
+    // One in_progress listing. The daemon builds a prompt block for every row
+    // the listing returns when asked, with a search per row, so a block is only
+    // ever requested together with a query that narrows the listing.
+    const listInProgress = async (extra) => {
+        const text = await client.callTool('neurostrata_task_list', {
             namespace,
             status: 'in_progress',
-            // The daemon builds the block only when asked.
-            include_prompt_injection: requiresBlock
+            ...extra
         });
         let body;
         try {
             body = asRecord(JSON.parse(text));
         }
         catch {
-            return {
-                taskId: fallbackTaskId,
-                sessionId: session,
-                promptInjection: null,
-                promptInjectionState: requiresBlock ? 'malformed' : 'not_requested'
-            };
+            return null;
         }
         const tasks = Array.isArray(body.tasks)
             ? body.tasks
             : Array.isArray(body.items)
                 ? body.items
                 : null;
-        if (tasks === null) {
-            return {
-                taskId: fallbackTaskId,
-                sessionId: session,
-                promptInjection: null,
-                promptInjectionState: requiresBlock ? 'malformed' : 'not_requested'
-            };
-        }
-        // The caller-visible Golden Rules, whole and without a task id or goal.
-        // The daemon returns them beside the task rows so a session with no task
-        // of its own still starts its subagent with the rules.
-        const goldenRules = asString(body.golden_rules_prompt) ?? null;
+        return tasks === null ? null : { tasks, body };
+    };
+    const isCorrupt = (rec) => rec.corrupt_downgraded === true ||
+        asRecord(rec.claim).corrupt_downgraded === true;
+    try {
+        // Pick the task from the lean listing: building every in-progress task's
+        // block took 51-105 s on a large store, far past the hook's time limit.
+        const listing = await listInProgress({ include_prompt_injection: false });
+        if (listing === null)
+            return malformed;
+        const tasks = listing.tasks;
         const projectRoot = worktree
             ? mutationWorktreeRoot(worktree)
             : effectiveProjectRoot(config);
@@ -8666,9 +8671,9 @@ fallbackToActiveTask = true) {
                 continue;
             const rec = item;
             const recId = asString(rec.id);
-            if (recId) {
-                cacheInjection(recId, asString(rec.subagent_prompt_injection) ?? null);
-            }
+            // A claim the daemon could not read is never picked for a launch.
+            if (requiresBlock && isCorrupt(rec))
+                continue;
             const claim = asRecord(rec.claim);
             const recSession = asString(rec.session_id) ?? asString(claim.session_id) ?? null;
             const recSessionToken = asString(rec.session_token) ?? asString(claim.session_token) ?? null;
@@ -8722,11 +8727,70 @@ fallbackToActiveTask = true) {
             target = firstInProgress;
         if (!target && !session)
             target = firstTask;
+        if (target && requiresBlock) {
+            // Ask for the chosen task's block alone. The query is a text search,
+            // so take only the row with this exact id, and only while it still
+            // belongs to this caller by the rules that picked it: it may have
+            // changed hands between the two calls.
+            const pickedId = asString(target.id);
+            const pickedClaim = asRecord(target.claim);
+            const pickedSameSession = sessionMatches(asString(target.session_id) ?? asString(pickedClaim.session_id) ?? null, asString(target.session_token) ??
+                asString(pickedClaim.session_token) ??
+                null, session);
+            if (!pickedId) {
+                return {
+                    taskId: null,
+                    sessionId: session,
+                    promptInjection: null,
+                    promptInjectionState: 'missing'
+                };
+            }
+            const brief = await listInProgress({
+                query: pickedId,
+                include_prompt_injection: true
+            });
+            if (brief === null)
+                return malformed;
+            let fresh = null;
+            for (const item of brief.tasks) {
+                if (typeof item !== 'object' || item === null)
+                    continue;
+                const rec = item;
+                if (asString(rec.id) !== pickedId)
+                    continue;
+                if (isCorrupt(rec))
+                    break;
+                const claim = asRecord(rec.claim);
+                const recSession = asString(rec.session_id) ?? asString(claim.session_id) ?? null;
+                const recSessionToken = asString(rec.session_token) ?? asString(claim.session_token) ?? null;
+                const sameSession = sessionMatches(recSession, recSessionToken, session);
+                const hasSessionOwner = recSession !== null || recSessionToken !== null;
+                if (hasSessionOwner &&
+                    !sameSession &&
+                    (session !== null || pickedId !== preferredTaskId))
+                    break;
+                if (pickedSameSession && !sameSession)
+                    break;
+                fresh = rec;
+                break;
+            }
+            if (!fresh) {
+                return {
+                    taskId: null,
+                    sessionId: session,
+                    promptInjection: null,
+                    promptInjectionState: 'missing'
+                };
+            }
+            target = fresh;
+        }
         if (target) {
             const taskId = asString(target.id);
             const claim = asRecord(target.claim);
             const targetSession = asString(target.session_id) ?? asString(claim.session_id) ?? null;
-            const promptInjection = asString(target.subagent_prompt_injection) ?? null;
+            const promptInjection = requiresBlock
+                ? (asString(target.subagent_prompt_injection) ?? null)
+                : null;
             if (taskId) {
                 activeTaskId = taskId;
                 // Never store an opaque token as the active session id; keep the real
@@ -8758,6 +8822,18 @@ fallbackToActiveTask = true) {
         }
         // No task belongs to this session. The daemon's Golden Rules are still
         // mandatory context: return them with no task id so the launch is allowed.
+        // The daemon sends them only beside a block request, so ask with a query
+        // that matches no task: no row's block is built.
+        let goldenRules = null;
+        if (requiresBlock) {
+            const rulesOnly = await listInProgress({
+                query: `neurostrata:golden-rules-only:${randomUUID()}`,
+                include_prompt_injection: true
+            });
+            if (rulesOnly === null)
+                return malformed;
+            goldenRules = asString(rulesOnly.body.golden_rules_prompt) ?? null;
+        }
         if (requiresBlock && goldenRules && goldenRules.trim()) {
             activeTaskId = null;
             return {
