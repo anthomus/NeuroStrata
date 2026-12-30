@@ -2450,16 +2450,19 @@ fn file_touch_render(
         // the deal is made again; the line sent still names the files that
         // fit in it. A line cut to a room that holds the generic one always
         // fits, so this ends by the second pass.
-        // The named line, unless a long path's name would send fewer memories
-        // whole than the generic line leaves room for.
+        // The named line only when it costs no memory: a long path's name
+        // must not send other memories whole, or fewer, than the generic
+        // line leaves room for.
         let named = units(&touch_links_note(&first, links_cap)) + 1;
         let generic = units(&touch_links_note(&first, 0)) + 1;
-        let whole_beside = |room: usize| {
+        let whole_beside = |room: usize| -> Vec<String> {
             split_whole_within(dealt.clone(), budget_for(max_chars.saturating_sub(room)))
                 .0
-                .len()
+                .iter()
+                .filter_map(|row| row["id"].as_str().map(String::from))
+                .collect()
         };
-        links_chars = if named > generic && whole_beside(named) < whole_beside(generic) {
+        links_chars = if named > generic && whole_beside(named) != whole_beside(generic) {
             generic
         } else {
             named
@@ -38594,6 +38597,31 @@ mod context_plan_tests {
         );
         assert_eq!(touched_ids(&two, 0, "memories"), ["a"], "{two}");
         assert_eq!(touched_ids(&two, 1, "memories"), ["b"], "{two}");
+        assert!(
+            two["overflow"]
+                .as_str()
+                .is_some_and(|o| o.contains("each file touched")),
+            "{two}"
+        );
+        // Same count either way, but the named line would send another
+        // file's memory instead of the busy file's own.
+        let sized = |id: &str, n: usize| serde_json::json!({"id": id, "memory_type": "rule", "content": "x".repeat(n), "delivery_key": format!("{id}#k")});
+        let files = [
+            serde_json::json!({"path": "p".repeat(200), "memories": [], "not_shown": [], "side_links_missing": true}),
+            serde_json::json!({"path": "b", "memories": [], "not_shown": [], "side_links_missing": false}),
+        ];
+        let (swap, _) = file_touch_render(
+            &files,
+            &[
+                vec![sized("l", 380)],
+                vec![sized("s1", 150), sized("s2", 150)],
+            ],
+            &[],
+            &none,
+            1077,
+            false,
+        );
+        assert_eq!(touched_ids(&swap, 0, "memories"), ["l"], "{swap}");
         assert!(
             reply["overflow"]
                 .as_str()
