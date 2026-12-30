@@ -730,6 +730,35 @@ test('a key used as a path part is cut short in the path diagnostic', () => {
   assert.ok(!found.some((p) => p.includes(key)), found.join('\n'))
 })
 
+test('a private name with an apostrophe is refused', () => {
+  const run = fakeRun({ scenarios: [], names: ["O'Connor"] })
+  assert.ok(
+    privacyProblems("written by O'Connor today", run).some((p) =>
+      /private name/.test(p)
+    )
+  )
+})
+
+test('a base64 key with a slash is cut short in the path diagnostic', () => {
+  const key = 'AbCdEfGhIjKlMnOpQrSt/UvWxYz0123456789abcdeA='
+  const found = privacyProblems(`see /tmp/${key}`, fakeRun({ scenarios: [] }))
+  assert.ok(found.length > 0)
+  assert.ok(
+    !found.some((p) => p.includes('UvWxYz0123456789')),
+    found.join('\n')
+  )
+})
+
+test('a public repository URL is no key', () => {
+  assert.deepEqual(
+    privacyProblems(
+      'see https://github.com/Cognilogical/NeuroStrata/issues/1059',
+      fakeRun({ scenarios: [] })
+    ),
+    []
+  )
+})
+
 test('a refused long path is shown in full', () => {
   const p = '/Users/someone/projects/neurostrata/srcx/a'
   const found = privacyProblems(`see (${p}`, fakeRun({ scenarios: [] }))

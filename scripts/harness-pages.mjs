@@ -802,14 +802,14 @@ export function render(run) {
 
 // ------------------------------------------------------------ privacy, publish
 
-/** What would make a page or fixture unsafe to commit. */
-// A common key shape: sk-, GitHub tokens, AWS key ids, long hex or base64.
-const KEY_SHAPE =
-  /(?<![A-Za-z0-9])(?:sk-[A-Za-z0-9_-]{6,}|gh[pousr]_[A-Za-z0-9]{6,}|github_pat_\w{6,}|(?:AKIA[0-9A-Z]{16}|[0-9a-fA-F]{32,})(?![A-Za-z0-9]))|[A-Za-z0-9+/]{40,}={0,2}/
-// The key shapes a refused path can hold, cut short in its diagnostic: a
-// base64 run counts only within one path part, so the path stays readable.
-const KEY_IN_TEXT =
-  /(?<![A-Za-z0-9])(?:sk-[A-Za-z0-9_-]{6,}|gh[pousr]_[A-Za-z0-9]{6,}|github_pat_\w{6,}|AKIA[0-9A-Z]{16}|[0-9a-fA-F]{32,})|(?<![A-Za-z0-9+])[A-Za-z0-9+]{40,}={0,2}/g
+// A common key shape: sk-, GitHub tokens, AWS key ids, long hex, or a run
+// of 40 or more base64 characters with 20 or more of them between slashes,
+// so a path or URL of short parts is no key.
+const KEY_PARTS =
+  '(?<![A-Za-z0-9])(?:sk-[A-Za-z0-9_-]{6,}|gh[pousr]_[A-Za-z0-9]{6,}|github_pat_\\w{6,}|(?:AKIA[0-9A-Z]{16}|[0-9a-fA-F]{32,})(?![A-Za-z0-9]))|(?<![A-Za-z0-9+/])(?=[A-Za-z0-9+/]{40})[A-Za-z0-9+/]*[A-Za-z0-9+]{20}[A-Za-z0-9+/]*={0,2}'
+const KEY_SHAPE = new RegExp(KEY_PARTS)
+// The same shapes, cut short wherever they show in a diagnostic.
+const KEY_IN_TEXT = new RegExp(KEY_PARTS, 'g')
 
 export function privacyProblems(text, run) {
   const problems = []
@@ -867,8 +867,8 @@ export function privacyProblems(text, run) {
         problems.push(`${at}: a private name from the run's machine`)
         break
       }
-    // A name with a space in it: every span of a recorded length that starts
-    // and ends at a word edge.
+    // A name with a space or punctuation in it: every span of a recorded
+    // length that starts and ends at a word edge.
     if (!problems.at(-1)?.startsWith(`${at}: a private name`))
       for (const n of lengths)
         if (
@@ -887,14 +887,15 @@ export function privacyProblems(text, run) {
  *  name. Each separator splits, so a name that starts or ends with one is
  *  found; only spans of a name's length are hashed, which keeps long
  *  tokens cheap. */
-/** Spans of n characters holding a space, starting and ending at a word edge. */
+/** Spans of n characters with punctuation or a space inside, starting and ending at a word edge. */
 function spaced(line, n) {
   const word = (c) => c !== undefined && /[\p{L}\p{N}\p{M}]/u.test(c)
   const out = []
   for (let s = 0; s + n <= line.length; s++) {
     if (word(line[s - 1]) || !word(line[s])) continue
     const w = line.slice(s, s + n)
-    if (w.includes(' ') && word(w.at(-1)) && !word(line[s + n])) out.push(w)
+    if (/[^\p{L}\p{N}\p{M}]/u.test(w) && word(w.at(-1)) && !word(line[s + n]))
+      out.push(w)
   }
   return out
 }

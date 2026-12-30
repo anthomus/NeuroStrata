@@ -189,8 +189,8 @@ failed for its harness in that run (for a run that stopped early, only
 those that had failed by then), so two runs give the same pages only
 when the same checks fail for each harness; a check that belongs to no
 harness, such as `stop`, shows on no page. That holds for runs whose
-`run.json` records `failed_checks`; a run made before the smoke test wrote
-it gives pages with no check list. It writes all pages in one step
+`run.json` records `failed_checks`; one made before the smoke test wrote
+it, or one killed before it could finish, gives pages with no check list. It writes all pages in one step
 and refuses any page holding a path of two or more parts, in any script
 (after a public
 URL host, only one under `/Users`, `/home` or `/root`, or one right after
@@ -201,8 +201,8 @@ written in full or IPv4-mapped, even after a user name, any), a URL with a
 password (with or without a user name) or a token of 20 or more characters
 before `@` (an `@` after `?` or `#` is not one), shown only by its first
 characters, a common key shape (`sk-`, GitHub's `ghp_`,
-`gho_`, `ghu_`, `ghs_`, `ghr_` and `github_pat_`, `AKIA`, long hex or
-base64) or a user or folder name from the machine the run used.
+`gho_`, `ghu_`, `ghs_`, `ghr_` and `github_pat_`, `AKIA`, long hex, or
+long base64 with a part of 20 or more characters between slashes) or a user or folder name from the machine the run used.
 
 ## What a run costs
 
