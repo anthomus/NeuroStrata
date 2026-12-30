@@ -34,9 +34,6 @@ impl Holder {
     }
 }
 
-// HandedOver and SessionEnded are written once hand over and session end
-// record their reason; until then only tests and older rows carry them.
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EndReason {
@@ -1029,8 +1026,6 @@ fn archive(claim: &mut Claim, ended: Ended) {
 }
 
 /// Moves the claim to `to`, recording the previous holder as handed over.
-// Called once the hand-over tool lands; tested here so its record is fixed.
-#[allow(dead_code)]
 pub fn hand_over(claim: &mut Claim, to: Holder, at: &str, note: String) {
     let ended = Ended {
         reason: EndReason::HandedOver,
@@ -1252,7 +1247,7 @@ fn redacted_history_view(history: &[PastClaim]) -> Vec<Value> {
 }
 
 /// `{holder, live, claimed_at, seen_at, ended, history, corrupt_downgraded}`
-/// for `task_get`.
+/// for `task_get`; [`leave_out_history`] trims it for the default replies.
 pub fn claim_view(c: &Claim, state: KernelClaimState) -> Value {
     json!({
         "holder": redacted_holder_view(&c.holder),
@@ -1265,6 +1260,24 @@ pub fn claim_view(c: &Claim, state: KernelClaimState) -> Value {
         // old fields' downgrade: the caller can tell it lost the history.
         "corrupt_downgraded": c.corrupt_downgraded,
     })
+}
+
+/// Replaces a claim view's `history` (past holders) with `history_count`.
+/// task_claim and task_get send the view this way by default: agents did not
+/// use the past holders, which cost every reply (owner, 29 Dec 2026;
+/// task neurostrata-bmdc). task_get with `include_history: true` returns them.
+/// The count is `null`, not 0, when the history is unknown: the stored claim
+/// was unreadable (`corrupt_downgraded`, whose fallback views carry an empty
+/// list), or the view has no `history` array.
+pub fn leave_out_history(view: &mut Value) {
+    if let Some(obj) = view.as_object_mut() {
+        let corrupt = obj.get("corrupt_downgraded") == Some(&Value::Bool(true));
+        let count = obj
+            .remove("history")
+            .and_then(|h| h.as_array().map(Vec::len))
+            .filter(|_| !corrupt);
+        obj.insert("history_count".to_string(), json!(count));
+    }
 }
 
 #[cfg(test)]
@@ -3285,6 +3298,33 @@ mod tests {
             json!("released"),
             "the ended state must survive the done remap: {v}"
         );
+    }
+
+    #[test]
+    fn leave_out_history_counts_only_an_array() {
+        let mut v = json!({ "history": [{}, {}] });
+        leave_out_history(&mut v);
+        assert_eq!(v, json!({ "history_count": 2 }));
+        let mut v = json!({ "history": [] });
+        leave_out_history(&mut v);
+        assert_eq!(v, json!({ "history_count": 0 }));
+        // An unreadable stored claim: its fallback view has an empty list.
+        let row = json!({"claim": {"holder": 7}, "assignee": "me",
+                         "session_id": "S1", "updated_at": ts(5)});
+        let mut v = view_of(Some(&row), NOW);
+        assert_eq!(v["corrupt_downgraded"], true, "{v}");
+        leave_out_history(&mut v);
+        assert_eq!(v.get("history_count"), Some(&Value::Null), "{v}");
+        assert!(v.get("history").is_none(), "{v}");
+        for odd in [
+            json!({}),
+            json!({ "history": "x" }),
+            json!({ "history": null }),
+        ] {
+            let mut v = odd.clone();
+            leave_out_history(&mut v);
+            assert_eq!(v, json!({ "history_count": null }), "from {odd}");
+        }
     }
 
     #[test]
