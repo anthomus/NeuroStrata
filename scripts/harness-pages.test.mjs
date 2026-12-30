@@ -1463,6 +1463,23 @@ test('a session cut off before its outcome, with requests, ran in part', async (
   assert.ok(!/The the/.test(page), page)
 })
 
+test('a cut-off session whose requests were all refused is not run', () => {
+  const run = fakeRun({
+    scenarios: [
+      {
+        key: 'claude/plain/first',
+        requests: [{ kind: REFUSED_KIND, body: {} }]
+      }
+    ]
+  })
+  run.manifest.outcomes = {}
+  run.manifest.state = 'interrupted'
+  run.missing = ['claude/plain/first']
+  const page = render(run).get('claude-code.md')
+  assert.ok(!/Ran in part/.test(page), page)
+  assert.match(page, /Not run/)
+})
+
 test('a lock left by a dead process stops publish and names the file', async () => {
   const out = path.join(tmp(), 'pages')
   fs.writeFileSync(out + '.lock', '999999')

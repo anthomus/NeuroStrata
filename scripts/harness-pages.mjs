@@ -605,11 +605,13 @@ export function render(run) {
         ''
       )
     }
-    // A session the run cut off before it recorded an outcome, but that
-    // sent requests, ran in part.
+    // A session the run cut off before it recorded an outcome, but whose
+    // requests the model served, ran in part.
     const outcomeOf = (key) =>
       m.outcomes?.[key] ??
-      (run.scenarios.get(key)?.requests.length ? 'ran with trouble' : undefined)
+      (run.scenarios.get(key)?.requests.some(isServed)
+        ? 'ran with trouble'
+        : undefined)
     const reasons = run.problems ?? []
     if (reasons.length || run.missing.length || run.skipped.length) {
       out.push('> **Partial run.**')

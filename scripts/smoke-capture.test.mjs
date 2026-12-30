@@ -130,6 +130,29 @@ test('model counts every route', async () => {
   }
 })
 
+test('a refused request is written without its body', () => {
+  const dir = tmp()
+  try {
+    const capture = new CaptureLog(dir)
+    capture.request({
+      model: 'limit',
+      route: '/v1/messages',
+      kind: REFUSED_KIND,
+      body: { messages: [{ role: 'user', content: 'SENTINEL-REFUSED' }] }
+    })
+    const disk = fs
+      .readdirSync(dir)
+      .map((f) => fs.readFileSync(path.join(dir, f), 'utf8'))
+      .join('\n')
+    assert.ok(!disk.includes('SENTINEL-REFUSED'))
+    const [req] = lines(dir).filter((l) => l.t === 'request')
+    assert.equal(req.body, undefined)
+    assert.ok(req.bytes > 0)
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
 test('a request past the capture limit is logged refused, without a line', async () => {
   const dir = tmp()
   const capture = new CaptureLog(dir)
