@@ -835,6 +835,11 @@ function maskKeys(text) {
     .replace(/…+/g, '…')
 }
 
+// A local host after //: localhost (with or without a trailing dot), 127.x
+// in its short forms, or the IPv6 loopback, plain or IPv4-mapped, after any
+// user name, with any port; empty for file:///.
+const LOCAL_HOST = String.raw`(?:[^\s/@?#]*@)?(?:[Ll][Oo][Cc][Aa][Ll][Hh][Oo][Ss][Tt]\.?|127(?:\.\d+){1,3}\.?|\[(?:[0:]*:0*1|[0:]*:[Ff]{4}:(?:127(?:\.\d+){3}|7[Ff][0-9A-Fa-f]{2}:[0-9A-Fa-f]{1,4}))\])?(?::\d+)?`
+
 export function privacyProblems(text, run) {
   const problems = []
   const lines = String(text).split('\n')
@@ -849,7 +854,10 @@ export function privacyProblems(text, run) {
       // or hex), after any user name. A `]` that closes a bracketed URL host,
       // with or without a user name, is no path prefix. Folder names may be
       // in any script.
-      /(?:^|[\s()`'"=:|,[{}<>;]|(?<!\/\/(?:[^\s/@?#]*@)?\[[^\]\s]*)\])~?\/[\p{L}\p{N}\p{M}_.@~%+-]+(?:\/[\p{L}\p{N}\p{M}_.@~%+-]+)+|\/\/(?:[^\s/@?#]*@)?(?:[Ll][Oo][Cc][Aa][Ll][Hh][Oo][Ss][Tt]\.?|127(?:\.\d+){1,3}\.?|\[(?:[0:]*:0*1|[0:]*:[Ff]{4}:(?:127(?:\.\d+){3}|7[Ff][0-9A-Fa-f]{2}:[0-9A-Fa-f]{1,4}))\])?(?::\d+)?\/[^\s/"`<>]+\/[^\s/"`<>]+|\/\/[^\s/]+\/(?:Users|home|root)\/[\p{L}\p{N}\p{M}_.@~%+-]+|(["'`])(?:~|file:\/\/|https?:\/\/(?:[Ll][Oo][Cc][Aa][Ll][Hh][Oo][Ss][Tt]\.?|127(?:\.\d+){1,3}\.?)(?::\d+)?)?\/(?:(?!\1)[^\n/])+\/(?:(?!\1)[^\n])+\1/u,
+      new RegExp(
+        String.raw`(?:^|[\s()${'`'}'"=:|,[{}<>;]|(?<!\/\/(?:[^\s/@?#]*@)?\[[^\]\s]*)\])~?\/[\p{L}\p{N}\p{M}_.@~%+-]+(?:\/[\p{L}\p{N}\p{M}_.@~%+-]+)+|\/\/${LOCAL_HOST}\/[^\s/"${'`'}<>]+\/[^\s/"${'`'}<>]+|\/\/[^\s/]+\/(?:Users|home|root)\/[\p{L}\p{N}\p{M}_.@~%+-]+|(["'${'`'}])(?:~|(?:file|https?):\/\/${LOCAL_HOST})?\/(?:(?!\1)[^\n/])+\/(?:(?!\1)[^\n])+\1`,
+        'u'
+      ),
       'an absolute Unix path'
     ],
     [/\b[A-Za-z]:\\|\\\\[\w.-]+/, 'a Windows path'],
@@ -916,14 +924,18 @@ export function privacyProblems(text, run) {
   return problems
 }
 
-/** Spans of n characters with punctuation or a space inside, starting and ending at a word edge. */
+/** Spans of n characters holding punctuation or a space, with no letter or digit just outside them and no space at either end. */
 function spaced(line, n) {
   const word = (c) => c !== undefined && /[\p{L}\p{N}\p{M}]/u.test(c)
   const out = []
   for (let s = 0; s + n <= line.length; s++) {
-    if (word(line[s - 1]) || !word(line[s])) continue
+    if (word(line[s - 1]) || /\s/.test(line[s])) continue
     const w = line.slice(s, s + n)
-    if (/[^\p{L}\p{N}\p{M}]/u.test(w) && word(w.at(-1)) && !word(line[s + n]))
+    if (
+      /[^\p{L}\p{N}\p{M}]/u.test(w) &&
+      !/\s/.test(w.at(-1)) &&
+      !word(line[s + n])
+    )
       out.push(w)
   }
   return out

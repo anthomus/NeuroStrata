@@ -730,6 +730,15 @@ test('a key used as a path part is cut short in the path diagnostic', () => {
   assert.ok(!found.some((p) => p.includes(key)), found.join('\n'))
 })
 
+test('a private name ending in punctuation is refused', () => {
+  const run = fakeRun({ scenarios: [], names: ['Alex (Work)'] })
+  assert.ok(
+    privacyProblems('written by Alex (Work) today', run).some((p) =>
+      /private name/.test(p)
+    )
+  )
+})
+
 test('a private name with an apostrophe is refused', () => {
   const run = fakeRun({ scenarios: [], names: ["O'Connor"] })
   assert.ok(
@@ -2222,6 +2231,9 @@ test('loopback aliases, more prefix characters and a token before @ are caught',
     `see "/O'Connor/repo"`,
     'see "file:///My Projects/app"',
     'see "http://localhost/My Projects/repo"',
+    'see "http://[::1]/My Projects/repo"',
+    'see "http://git@localhost/My Projects/repo"',
+    'see "file://localhost/My Projects/app"',
     // A local URL's folder may hold any punctuation.
     'see file:///src(backup)/app',
     'see http://localhost/a&b/app',
@@ -2235,6 +2247,8 @@ test('loopback aliases, more prefix characters and a token before @ are caught',
     'clone ssh://git@[2001:db8::1]/repo/x',
     // An @ in a query string is no user name.
     'see https://example.com?email=alice@example.org',
+    // A quoted public URL with a space stays allowed.
+    'see "https://example.com/My Projects/repo"',
     // Text after ? or # is no user name before a local host.
     'see https://example.com#user@localhost/api/v1',
     'see https://example.com?u=user@localhost/api/v1'
