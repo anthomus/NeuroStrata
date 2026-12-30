@@ -9993,7 +9993,7 @@ pub(crate) async fn claim_into(
                     takeover.and_then(|t| t.claimed_at),
                 ) {
                     return Ok(ClaimOutcome::Refused(format!(
-                        "ERROR: task {} has a live holder and the takeover is not confirmed: pass holder_claimed_at from the claim task_get shows (the owner confirms the claim's own time, not only the session name). {}{}",
+                        "ERROR: task {} has a live holder and the takeover is not confirmed: pass holder_claimed_at, the claim's claimed_at as task_get shows it (for a claim made before claims were recorded, the task's updated_at) (the owner confirms the claim's own time, not only the session name). {}{}",
                         task.id,
                         claim::TAKEOVER_NEEDS_AUTHORITY,
                         claim::RefusalCode::TakeoverUnconfirmed.tag()
@@ -28775,6 +28775,15 @@ mod tests {
         }
         assert!(claim::TAKEOVER_NEEDS_AUTHORITY.contains("authenticated admin or owner"));
         assert!(claim::TAKEOVER_NEEDS_AUTHORITY.contains("goes stale"));
+        // Explicit takeover applies only to an in-progress task (a blocked
+        // one goes to the task machine), and a legacy claim is confirmed by
+        // the task's updated_at.
+        assert!(claim::TAKEOVER_NEEDS_AUTHORITY.contains("on an in-progress task"));
+        let unconfirmed = replies.last().expect("the unconfirmed reply");
+        assert!(
+            unconfirmed.contains("the task's updated_at"),
+            "{unconfirmed}"
+        );
     }
 
     /// F0126 (#746): every production place an optional caller session enters

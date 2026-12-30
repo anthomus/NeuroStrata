@@ -922,7 +922,7 @@ pub fn refuse_non_holder(task: &Value, caller_session: Option<&str>, now: i64) -
 /// What the daemon accepts for a live-claim takeover (#672 P1-B: an
 /// authenticated admin or owner principal), shared by every refusal that
 /// points at takeover so none of them promises more than that.
-pub(crate) const TAKEOVER_NEEDS_AUTHORITY: &str = "Only an authenticated admin or owner principal may take a live claim at once: takeover: true, a reason, and the holder_session_id and holder_claimed_at supplied by the owner (not disclosed here). Without that authority, wait until the claim goes stale and claim it, or ask the owner.";
+pub(crate) const TAKEOVER_NEEDS_AUTHORITY: &str = "Only an authenticated admin or owner principal may take a live claim on an in-progress task at once: takeover: true, a reason, and the holder_session_id and holder_claimed_at supplied by the owner (not disclosed here). Without that authority, wait until the claim goes stale and claim it, or ask the owner.";
 
 fn parse_rfc3339_instant(s: &str) -> Option<chrono::DateTime<chrono::FixedOffset>> {
     chrono::DateTime::parse_from_rfc3339(s).ok()
