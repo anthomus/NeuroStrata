@@ -8,6 +8,7 @@ import {
   RunManifest,
   failedChecks,
   finisher,
+  stopRun,
   harnessRecord,
   markerKind,
   scenarioKey
@@ -194,6 +195,22 @@ test('finishing an interruption again updates the capture count, not the failed 
   results.set('codex rules', 'FAIL')
   capture.lines = 5
   finish('interrupted')
+  assert.deepEqual(read(dir).failed_checks, ['claude rules'])
+  assert.equal(read(dir).capture_lines, 5)
+  fs.rmSync(dir, { recursive: true, force: true })
+})
+
+test('stopping a run records it before and after the harnesses stop', async () => {
+  const dir = tmp()
+  const results = new Map([['claude rules', 'FAIL']])
+  const capture = { incomplete: false, lines: 4 }
+  const finish = finisher(started(dir), capture, results)
+  await stopRun(finish, async () => {
+    // What the stop does: cuts off a check and lets one more line land.
+    results.set('codex rules', 'FAIL')
+    capture.lines = 5
+  })
+  assert.equal(read(dir).state, 'interrupted')
   assert.deepEqual(read(dir).failed_checks, ['claude rules'])
   assert.equal(read(dir).capture_lines, 5)
   fs.rmSync(dir, { recursive: true, force: true })

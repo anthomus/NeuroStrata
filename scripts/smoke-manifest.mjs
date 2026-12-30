@@ -66,6 +66,20 @@ export function finisher(manifest, capture, results) {
     })
 }
 
+/**
+ * Ends an interrupted run around stopping its harnesses: recorded before,
+ * so a check the stop cuts off does not count as failed, and again after,
+ * which keeps those failed checks and brings the capture count up to date.
+ */
+export async function stopRun(finish, stop) {
+  finish('interrupted')
+  try {
+    await stop()
+  } finally {
+    finish('interrupted')
+  }
+}
+
 export class RunManifest {
   constructor(dir) {
     this.file = path.join(dir, 'run.json')

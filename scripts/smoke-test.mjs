@@ -17,6 +17,7 @@ import { CaptureLog } from './smoke-capture.mjs'
 import {
   RunManifest,
   finisher,
+  stopRun,
   harnessRecord,
   markerKind,
   scenarioKey
@@ -2607,12 +2608,7 @@ process.on('uncaughtException', async (e) => {
   failing = true
   try {
     console.log(`the script failed: ${e.stack}`)
-    // Recorded before the harnesses stop, so a check the stop cuts off
-    // does not count as failed; recorded again after, which keeps those
-    // failed checks and brings the capture count up to date.
-    finish('interrupted')
-    await stopAll().catch(() => {})
-    finish('interrupted')
+    await stopRun(finish, () => stopAll().catch(() => {}))
     console.log(`logs are in ${saveLogs()}`)
   } finally {
     process.exit(1)
@@ -2624,12 +2620,7 @@ for (const signal of ['SIGINT', 'SIGTERM'])
   process.on(signal, async () => {
     if (stopping) return
     stopping = true
-    // Recorded before the harnesses stop, so a check the stop cuts off
-    // does not count as failed; recorded again after, which keeps those
-    // failed checks and brings the capture count up to date.
-    finish('interrupted')
-    await stopAll()
-    finish('interrupted')
+    await stopRun(finish, stopAll)
     console.log(`stopped by ${signal}; logs are in ${saveLogs()}`)
     process.exit(1)
   })

@@ -192,7 +192,8 @@ harness, such as `stop`, shows on no page. That holds for runs whose
 `run.json` records `failed_checks`; one made before the smoke test wrote
 it, or one killed before it could finish, gives pages with no check list. It writes all pages in one step
 and refuses any page holding a path of two or more parts, in any script
-(a part with a space in it only when the path is quoted)
+(a part with a space in it only in a quoted path that starts with `/` or
+`~/`)
 (after a public
 URL host, only one under `/Users`, `/home` or `/root`, or one right after
 `=`, `:`, `,` or another separator, as in a query string's `?next=/api/v1`; after `file://`,
