@@ -858,6 +858,15 @@ function maskKeys(text) {
 // user name, with any port; empty for file:///.
 const LOCAL_HOST = String.raw`(?:[^\s/@?#]*@)?(?:[Ll][Oo][Cc][Aa][Ll][Hh][Oo][Ss][Tt]\.?|127(?:\.\d+){1,3}\.?|\[(?:[0:]*:0*1|[0:]*:[Ff]{4}:(?:127(?:\.\d+){3}|7[Ff][0-9A-Fa-f]{2}:[0-9A-Fa-f]{1,4}))\])?(?::\d+)?`
 
+/** A heading as a refusal shows it: markdown escapes removed, keys cut
+ *  short and URL user info left out. */
+function headingLabel(heading) {
+  return maskKeys(heading.replace(/\\([\\`*_{}[\]()#+.!|<>-])/g, '$1')).replace(
+    /\/\/[^\s/?#]*@/g,
+    '//…@'
+  )
+}
+
 export function privacyProblems(text, run) {
   const problems = []
   const lines = String(text).split('\n')
@@ -873,7 +882,7 @@ export function privacyProblems(text, run) {
       // with or without a user name, is no path prefix. Folder names may be
       // in any script.
       new RegExp(
-        String.raw`(?:^|[\s()${'`'}'"=:|,[{}<>;]|(?<!\/\/(?:[^\s/@?#]*@)?\[[^\]\s]*)\])~?\/[\p{L}\p{N}\p{M}_.@~%+-]+(?:\/[\p{L}\p{N}\p{M}_.@~%+-]+)+|\/\/${LOCAL_HOST}\/[^\s/"${'`'}<>?#]+\/(?![)\].,;:!]+(?![^\s/"${'`'}<>?#]))[^\s/"${'`'}<>?#]+|\/\/[^\s/]+\/(?:Users|home|root)\/[\p{L}\p{N}\p{M}_.@~%+-]+|(["'${'`'}])~?\/(?:(?!\1)[^\n/])+\/(?:(?!\1)[^\n])+\1|(["'${'`'}])(?:[A-Za-z][A-Za-z0-9+.-]*:)?\/\/${LOCAL_HOST}\/(?:(?!\2)[^\n/?#])+\/(?:(?!\2)[^\n?#])+(?:[?#](?:(?!\2)[^\n])*)?\2`,
+        String.raw`(?:^|[\s()${'`'}'"=:|,[{}<>;]|(?<!\/\/(?:[^\s/@?#]*@)?\[[^\]\s]*)\])~?\/[\p{L}\p{N}\p{M}_.@~%+-]+(?:\/[\p{L}\p{N}\p{M}_.@~%+-]+)+|\/\/${LOCAL_HOST}\/[^\s/"${'`'}<>?#]+\/(?![)\].,;:!']+(?![^\s/"${'`'}<>?#]))[^\s/"${'`'}<>?#]+|\/\/[^\s/]+\/(?:Users|home|root)\/[\p{L}\p{N}\p{M}_.@~%+-]+|(["'${'`'}])~?\/(?:(?!\1)[^\n/])+\/(?:(?!\1)[^\n])+\1|(["'${'`'}])(?:[A-Za-z][A-Za-z0-9+.-]*:)?\/\/${LOCAL_HOST}\/(?:(?!\2)[^\n/?#])+\/(?:(?!\2)[^\n?#])+(?:[?#](?:(?!\2)[^\n])*)?\2`,
         'u'
       ),
       'an absolute Unix path'
@@ -894,7 +903,7 @@ export function privacyProblems(text, run) {
     const line = raw.replace(/\\([\\`*_{}[\]()#+.!|<>-])/g, '$1')
     section = /^## (.+)$/.exec(line)?.[1] ?? section
     // A heading is shown with any key or URL user name in it cut short.
-    const label = maskKeys(section).replace(/\/\/[^\s/?#]*@/g, '//…@')
+    const label = headingLabel(section)
     const at = `line ${i + 1}, section "${label}"`
     // Where the keys in the line are, found in the whole line, so a match
     // that holds only part of a key still hides it.
@@ -1074,7 +1083,7 @@ export async function publish(
     for (const [name, text] of pages) {
       if (bytes(text) > MAX_PAGE)
         problems.push(
-          `${name} is over 200 KB, in section "${maskKeys(sectionAt(text, MAX_PAGE))}"`
+          `${name} is over 200 KB, in section "${headingLabel(sectionAt(text, MAX_PAGE))}"`
         )
       for (const p of privacyProblems(text, run)) problems.push(`${name} ${p}`)
     }

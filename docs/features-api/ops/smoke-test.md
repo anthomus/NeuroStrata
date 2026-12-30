@@ -184,7 +184,8 @@ npx prettier --write docs/features-api/harness-specs
 The page script needs no container, network or program. It refuses a run
 that was interrupted, used `--skip`, had a session fail to run, or lost
 capture lines, or had requests refused at the capture limit; `--partial`
-makes pages anyway, marked "Partial run". Each page names the checks that
+makes pages anyway, marked "Partial run", as long as the run planned at
+least one session (a run that skipped every harness gives no pages). Each page names the checks that
 failed for its harness in that run (for a run that stopped early, only
 those that had failed by then), so two runs give the same pages only
 when the same checks fail for each harness; a check that belongs to no

@@ -882,7 +882,8 @@ test('a query or fragment after a one-part local URL path is no second part', ()
     'see https://localhost/v1/#top',
     'see "https://localhost/v1/?page=1"',
     'see `http://localhost/v1/#top`',
-    '(see http://localhost/v1/)'
+    '(see http://localhost/v1/)',
+    "see 'http://localhost/v1/'"
   ])
     assert.deepEqual(privacyProblems(text, run), [], text)
   // A path inside the query is still a path.
@@ -992,6 +993,17 @@ test('over 200 KB names the section where the byte limit falls', async () => {
   await assert.rejects(
     publish(new Map([['claude.md', big]]), out),
     /claude\.md is over 200 KB, in section "first"/
+  )
+})
+
+test('the size refusal cuts a key in its heading short', async () => {
+  const out = path.join(tmp(), 'pages')
+  const big =
+    '## ghp\\_123456789012345678901234567890123456\n' + 'x '.repeat(110_000)
+  await assert.rejects(
+    publish(new Map([['claude.md', big]]), out),
+    (e) =>
+      /over 200 KB/.test(e.message) && !e.message.includes('1234567890123456')
   )
 })
 
