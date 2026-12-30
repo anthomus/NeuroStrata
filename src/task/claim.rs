@@ -137,6 +137,13 @@ pub fn corrupt_claim_object(task: &Value) -> bool {
     }
 }
 
+/// The `corrupt_downgraded` flag a reply shows for a task object: task_get's
+/// claim view and task_list's rows. It equals [`read_claim`]'s own flag
+/// whenever that returns a claim.
+pub fn corrupt_downgraded_of(task: Option<&Value>) -> bool {
+    task.is_some_and(corrupt_claim_object)
+}
+
 pub fn read_claim(task: &Value) -> Option<Claim> {
     let view = legacy_view(task);
     let field = view.session_id.filter(|s| !s.is_empty());
@@ -1145,7 +1152,7 @@ fn without_live(st: KernelClaimState) -> KernelClaimState {
 /// its `assignee`; a held one adds the holder's lease.
 pub fn view_of(task: Option<&Value>, now: i64) -> Value {
     let assignee = legacy_view_of(task).assignee.map(str::to_string);
-    let corrupt = task.map(corrupt_claim_object).unwrap_or(false);
+    let corrupt = corrupt_downgraded_of(task);
     let Some(c) = task.and_then(read_claim) else {
         return json!({
             "holder": null,

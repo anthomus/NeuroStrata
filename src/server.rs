@@ -3196,7 +3196,7 @@ pub fn mcp_tools_list_result() -> Value {
             },
             {
                 "name": "neurostrata_task_list",
-                "description": "List tasks in a namespace. ready: true is the actionable backlog (open and every blocker done); done tasks are hidden unless include_done; retired rows (superseded or expired) are history and hidden unless include_retired. Each row gives the number of notes in its history as history_count; include_history: true returns the notes themselves. Rows leave out the description; include_description: true returns it, or neurostrata_task_get for one task.",
+                "description": "List tasks in a namespace. ready: true is the actionable backlog (open and every blocker done); done tasks are hidden unless include_done; retired rows (superseded or expired) are history and hidden unless include_retired. Each row gives the number of notes in its history as history_count; include_history: true returns the notes themselves. Rows leave out the description; include_description: true returns it, or neurostrata_task_get for one task. A row whose stored claim record cannot be read says corrupt_downgraded: true, as task_get does.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -3204,12 +3204,13 @@ pub fn mcp_tools_list_result() -> Value {
                         "status": { "type": "string", "enum": ["open", "in_progress", "blocked", "done"], "description": "Only tasks in this state." },
                         "assignee": { "type": "string", "description": "Only tasks claimed by this assignee." },
                         "ready": { "type": "boolean", "description": "Only actionable work: open (not retired), with every blocker done. A retired blocker counts as done -- it is history, unless the row at the end of its supersession chain still carries the work." },
-                        "query": { "type": "string", "description": "Only tasks whose id, title or description contains this text: a case-insensitive phrase match, not a search. It combines with the other filters and matches descriptions the rows leave out. Blank means no filter." },
+                        "id": { "type": "string", "description": "Only the task with exactly this id; no text match, so an id that is part of another task's id or text lists that one task. It combines with the other filters; an unknown id lists none." },
+                        "query": { "type": "string", "description": "Only tasks whose id, title or description contains this text: a case-insensitive phrase match, not a search. It combines with the other filters and matches descriptions the rows leave out. Blank means no filter. For one task, use id." },
                         "include_description": { "type": "boolean", "description": "Return each task's description. Defaults to false." },
                         "include_done": { "type": "boolean", "description": "Include finished tasks in the unfiltered listing." },
                         "include_retired": { "type": "boolean", "description": "Include retired rows (superseded or expired) in the listing. They come back labelled retired: true -- history, not work." },
                         "include_history": { "type": "boolean", "description": "Return each task's full note history instead of history_count. Defaults to false." },
-                        "include_prompt_injection": { "type": "boolean", "description": "Defaults to false: the rows only, with no search. Only an omitted flag on a status: in_progress listing counts as true, because that is the call an older plugin sends for a subagent's Golden Rules. An explicit null is not that call: like false, it keeps the listing short. Pass true to have each in_progress row carry subagent_prompt_injection, rebuilt from current memories with one search per task: the way to get a claimed task's brief again (a new subagent, or after a compaction), since a repeat claim and task_get do not return it. Add query with the task id, or every active task's brief comes back." }
+                        "include_prompt_injection": { "type": "boolean", "description": "Defaults to false: the rows only, with no search. Only an omitted flag on a status: in_progress listing counts as true, because that is the call an older plugin sends for a subagent's Golden Rules. An explicit null is not that call: like false, it keeps the listing short. Pass true to have each in_progress row carry subagent_prompt_injection, rebuilt from current memories with one search per task: the way to get a claimed task's brief again (a new subagent, or after a compaction), since a repeat claim and task_get do not return it. Add id with the task id, or every active task's brief comes back." }
                     },
                     "required": ["namespace"]
                 }
@@ -15723,17 +15724,26 @@ pub(crate) async fn lookup_effective_row(
     namespace: &str,
     id: &str,
 ) -> anyhow::Result<Option<(String, Vec<f32>, crate::traits::MemoryPayload)>> {
-    let canonical = crate::domain::canonicalize_id_for_namespace(id, namespace)
-        .unwrap_or_else(|_| id.to_string());
+    let (canonical, raw) = effective_id_spellings(id, namespace);
     if let Some((vector, payload)) = store.get(namespace, &canonical).await? {
         return Ok(Some((canonical, vector, payload)));
     }
-    if canonical != id {
-        if let Some((vector, payload)) = store.get(namespace, id).await? {
-            return Ok(Some((id.to_string(), vector, payload)));
+    if let Some(raw) = raw {
+        if let Some((vector, payload)) = store.get(namespace, &raw).await? {
+            return Ok(Some((raw, vector, payload)));
         }
     }
     Ok(None)
+}
+
+/// The spellings a caller's id addresses, in lookup order: the canonical id
+/// this namespace writes, then the raw id an older release stored when it
+/// differs. Both [`lookup_effective_row`] and task_list's `id` filter use it.
+pub(crate) fn effective_id_spellings(id: &str, namespace: &str) -> (String, Option<String>) {
+    let canonical = crate::domain::canonicalize_id_for_namespace(id, namespace)
+        .unwrap_or_else(|_| id.to_string());
+    let raw = (canonical != id).then(|| id.to_string());
+    (canonical, raw)
 }
 
 pub(crate) async fn resolve_namespace(store: &Arc<dyn VectorStore>, requested: &str) -> String {
@@ -30592,6 +30602,7 @@ mod tests {
         }
         let properties = &tool["inputSchema"]["properties"];
         assert_eq!(properties["query"]["type"], "string", "{tool}");
+        assert_eq!(properties["id"]["type"], "string", "{tool}");
         for flag in ["include_description", "include_prompt_injection"] {
             assert_eq!(properties[flag]["type"], "boolean", "{flag}: {tool}");
             let text = properties[flag]["description"].as_str().unwrap_or("");

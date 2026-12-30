@@ -12589,6 +12589,23 @@ async fn task_list_with_warnings(
         .filter(|q| !q.is_empty()),
         Some(_) => return "ERROR: 'query' must be a string.".to_string(),
     };
+    // `id` names one task exactly, spelled as task_get finds it. `query` is a
+    // text match, so a task id also finds every task whose id or text
+    // contains it, and with the prompt block each of those costs a search.
+    // A blank or malformed id is refused, not read as "no filter": that
+    // would build every in-progress task's block.
+    let id_filter = match args.get("id") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(id)) => {
+            if let Err(e) = crate::domain::validate_id(id)
+                .and_then(|()| crate::domain::validate_id_for_namespace(id, &namespace))
+            {
+                return e.to_string();
+            }
+            Some(crate::server::effective_id_spellings(id, &namespace))
+        }
+        Some(_) => return "ERROR: 'id' must be a string.".to_string(),
+    };
     let include_description = match optional_bool(&args, "include_description") {
         Ok(v) => v.unwrap_or(false),
         Err(e) => return e,
@@ -12669,6 +12686,15 @@ async fn task_list_with_warnings(
     let now = chrono::Utc::now().timestamp();
 
     let mut tasks: Vec<&SearchResult> = memories.iter().filter(|m| gate::is_task(m)).collect();
+    // First, so the other filters see at most one row. The canonical spelling
+    // wins when both are stored, as in task_get's lookup.
+    if let Some((canonical, raw)) = &id_filter {
+        let wanted = match raw {
+            Some(raw) if !tasks.iter().any(|m| &m.id == canonical) => raw,
+            _ => canonical,
+        };
+        tasks.retain(|m| &m.id == wanted);
+    }
     // Done is hidden by default: finished work is history, not the backlog.
     // An explicit status filter is the caller asking for it directly.
     if let Some(filter) = status_filter {
@@ -12752,6 +12778,13 @@ async fn task_list_with_warnings(
             let mut summary = task_summary(&m.id, &m.payload, include_history);
             if let Some(obj) = summary.as_object_mut() {
                 obj.insert("ready".to_string(), json!(ready));
+                // The flag task_get's claim view carries, so a caller choosing
+                // a task from the listing can skip one whose holder record is
+                // unreadable.
+                obj.insert(
+                    "corrupt_downgraded".to_string(),
+                    json!(claim::corrupt_downgraded_of(m.payload.metadata.get("task"))),
+                );
                 if !include_description {
                     obj.remove("description");
                 }
@@ -19693,6 +19726,8 @@ mod tests {
     mod pre_push_hook_pushed;
     /// The Golden Rule re-read before the session file is saved.
     mod rule_reread_tests;
+    /// task_list's exact `id` filter and its rows' `corrupt_downgraded`.
+    mod task_list_id_tests;
 
     /// A store whose `namespace` already holds one rule, so the namespace
     /// exists for task_create's existence check.
