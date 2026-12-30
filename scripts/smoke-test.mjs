@@ -16,7 +16,7 @@ import { Model } from './smoke-model.mjs'
 import { CaptureLog } from './smoke-capture.mjs'
 import {
   RunManifest,
-  failedChecks,
+  finisher,
   harnessRecord,
   markerKind,
   scenarioKey
@@ -205,12 +205,7 @@ const manifest = new RunManifest(logs)
 // Every check's result so far, so a run that ends early still records the
 // checks that had already failed.
 const results = new Map()
-const finish = (state) =>
-  manifest.end(state, {
-    captureIncomplete: capture.incomplete,
-    captureLines: capture.lines,
-    failedChecks: failedChecks(results)
-  })
+const finish = finisher(manifest, capture, results)
 const models = options.cache ?? dir('models')
 
 function program(name, { source }) {

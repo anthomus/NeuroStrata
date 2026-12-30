@@ -53,6 +53,19 @@ export function failedChecks(results) {
   return [...results].filter(([, r]) => r === 'FAIL').map(([name]) => name)
 }
 
+/**
+ * Ends the run with its state, the capture line count and the checks that
+ * have failed by then, read when the run ends, however it ends.
+ */
+export function finisher(manifest, capture, results) {
+  return (state) =>
+    manifest.end(state, {
+      captureIncomplete: capture.incomplete,
+      captureLines: capture.lines,
+      failedChecks: failedChecks(results)
+    })
+}
+
 export class RunManifest {
   constructor(dir) {
     this.file = path.join(dir, 'run.json')

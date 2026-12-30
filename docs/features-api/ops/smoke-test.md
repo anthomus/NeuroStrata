@@ -187,9 +187,12 @@ capture lines, or had requests refused at the capture limit; `--partial`
 makes pages anyway, marked "Partial run". Each page names the checks that
 failed for its harness in that run, so two runs give the same pages only
 when the same checks fail for each harness; a check that belongs to no
-harness, such as `stop`, shows on no page. It writes all pages in one step
+harness, such as `stop`, shows on no page. That holds for runs whose
+`run.json` records `failed_checks`; a run made before the smoke test wrote
+it gives pages with no check list. It writes all pages in one step
 and refuses any page holding a path of two or more parts (after a public
-URL host, only one under `/Users`, `/home` or `/root`; after `file://`,
+URL host, only one under `/Users`, `/home` or `/root`, or one right after
+`=`, `:`, `,` or another separator, as in a query string's `?next=/api/v1`; after `file://`,
 `localhost` or `localhost.`, `127.x` written as two to four numbers such as
 `127.1`, with or without a trailing dot, or the IPv6 loopback `[::1]`, also
 written in full or IPv4-mapped, even after a user name, any), a URL with a

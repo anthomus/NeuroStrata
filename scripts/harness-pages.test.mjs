@@ -2075,7 +2075,9 @@ test('loopback aliases, more prefix characters and a token before @ are caught',
     'x;/Users/secret/path',
     `see https://${'t0k'.repeat(8)}@example.com/x`,
     // A local path in a query string is still a local path.
-    'see https://example.com/?path=/Users/foo/bar'
+    'see https://example.com/?path=/Users/foo/bar',
+    // As the doc says: any two-part path right after `=` is refused.
+    'see https://example.com/login?next=/api/v1'
   ])
     assert.ok(privacyProblems(text, run).length > 0, text)
   for (const text of [

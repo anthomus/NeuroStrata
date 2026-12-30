@@ -7,6 +7,7 @@ import path from 'node:path'
 import {
   RunManifest,
   failedChecks,
+  finisher,
   harnessRecord,
   markerKind,
   scenarioKey
@@ -153,6 +154,22 @@ test('a run that stops early records the checks failed so far', () => {
   started(dir).end('interrupted', { failedChecks: failedChecks(results) })
   assert.equal(read(dir).state, 'interrupted')
   assert.deepEqual(read(dir).failed_checks, ['claude rules'])
+  fs.rmSync(dir, { recursive: true, force: true })
+})
+
+test('the run finisher records the checks failed by the time the run stops', () => {
+  const dir = tmp()
+  const results = new Map()
+  const capture = { incomplete: false, lines: 3 }
+  const finish = finisher(started(dir), capture, results)
+  // Results arrive after the finisher is made, as they do during a run.
+  results.set('claude rules', 'FAIL')
+  results.set('claude start', 'PASS')
+  capture.lines = 9
+  finish('interrupted')
+  assert.equal(read(dir).state, 'interrupted')
+  assert.deepEqual(read(dir).failed_checks, ['claude rules'])
+  assert.equal(read(dir).capture_lines, 9)
   fs.rmSync(dir, { recursive: true, force: true })
 })
 
