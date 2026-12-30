@@ -2450,11 +2450,20 @@ fn file_touch_render(
         // the deal is made again; the line sent still names the files that
         // fit in it. A line cut to a room that holds the generic one always
         // fits, so this ends by the second pass.
-        // Never more room than the generic line: a long path's named line
-        // would push out whole memories the generic one leaves room for.
-        links_chars = units(&touch_links_note(&first, links_cap))
-            .min(units(&touch_links_note(&first, 0)))
-            + 1;
+        // The named line, unless a long path's name would send fewer memories
+        // whole than the generic line leaves room for.
+        let named = units(&touch_links_note(&first, links_cap)) + 1;
+        let generic = units(&touch_links_note(&first, 0)) + 1;
+        let whole_beside = |room: usize| {
+            split_whole_within(dealt.clone(), budget_for(max_chars.saturating_sub(room)))
+                .0
+                .len()
+        };
+        links_chars = if named > generic && whole_beside(named) < whole_beside(generic) {
+            generic
+        } else {
+            named
+        };
         loop {
             (whole, pointers) = split_whole_within(
                 dealt.clone(),
@@ -38551,8 +38560,23 @@ mod context_plan_tests {
         let entry = serde_json::json!({"path": "p".repeat(200), "memories": [], "not_shown": [], "side_links_missing": true});
         let row = serde_json::json!({"id": "a", "memory_type": "rule", "content": "x".repeat(150), "delivery_key": "a#k"});
         let none = std::collections::HashSet::new();
-        let (reply, _) = file_touch_render(&[entry], &[vec![row]], &[], &none, 600, false);
+        let (reply, _) = file_touch_render(
+            std::slice::from_ref(&entry),
+            std::slice::from_ref(&vec![row.clone()]),
+            &[],
+            &none,
+            600,
+            false,
+        );
         assert_eq!(touched_ids(&reply, 0, "memories"), ["a"], "{reply}");
+        // With room to spare the line names the path.
+        let (roomy, _) = file_touch_render(&[entry], &[vec![row]], &[], &none, 6500, false);
+        assert!(
+            roomy["overflow"]
+                .as_str()
+                .is_some_and(|o| o.contains(&"p".repeat(200))),
+            "{roomy}"
+        );
         // Two busy files, one with a long path: both memories fit beside the
         // generic line, not beside the named one.
         let files = [
@@ -38617,8 +38641,8 @@ mod context_plan_tests {
         let none = std::collections::HashSet::new();
 
         // Both files lack side links. a and b's pointer do not fit together,
-        // so the deal sends only the long path's memory whole; the line names
-        // the long path and is cut to the room it was given.
+        // so the deal sends only the long path's memory whole; the line is cut
+        // to the room it was given.
         let (short, long) = ("s".repeat(50), "l".repeat(250));
         let files = [entry(&short, true), entry(&long, true)];
         let per_file = [vec![row("a", 6000)], vec![row("b", 50)]];
