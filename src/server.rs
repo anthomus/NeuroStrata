@@ -1990,6 +1990,19 @@ fn touch_links_tail(namespace: &str, project_root: Option<&str>) -> String {
 /// `max` characters, ended by `tail` ([`touch_links_tail`]). The line itself
 /// always goes out, as pointers do.
 fn touch_links_note(paths: &[&str], max: usize, tail: &str) -> String {
+    // A path with a line break, or with ", " that would read as two paths,
+    // is written as a JSON string, so the line stays one line and one list.
+    let written: Vec<String> = paths
+        .iter()
+        .map(|path| {
+            if path.contains(", ") || path.chars().any(char::is_control) {
+                serde_json::to_string(path).unwrap_or_default()
+            } else {
+                (*path).to_string()
+            }
+        })
+        .collect();
+    let paths: Vec<&str> = written.iter().map(String::as_str).collect();
     let note = |shown: &[&str]| {
         let mut named = shown.to_vec();
         if shown.len() < paths.len() {
@@ -2591,7 +2604,9 @@ fn file_touch_render(
             }
             cut.push(c);
         }
-        if !cut.is_empty() {
+        // A cut that loses the count says nothing an agent can use, and the
+        // plugin could not tell it from memory text.
+        if cut.starts_with(&format!("[NeuroStrata] {}", not_looked_up.len())) {
             reply["overflow"] = serde_json::json!(cut);
         }
     }
@@ -38761,6 +38776,10 @@ mod context_plan_tests {
     /// checkout, so the lookup it asks for selects the same generations.
     #[test]
     fn the_missing_links_line_names_the_touched_worktree() {
+        // A path that would split the line or the list is a JSON string.
+        let odd = touch_links_note(&["a\nb.rs", "c, d.rs", "e.rs"], 1000, "");
+        assert!(!odd.contains('\n'), "{odd}");
+        assert!(odd.ends_with(r#"for "a\nb.rs", "c, d.rs", e.rs."#), "{odd}");
         assert_eq!(touch_links_tail("ns", None), ", with namespace \"ns\"");
         // A quote or line break in the root stays inside its JSON string.
         let tail = touch_links_tail("ns", Some("/w/a\"b\nc"));
@@ -38784,6 +38803,22 @@ mod context_plan_tests {
                 .is_some_and(|o| o.contains("for a.rs, with namespace")),
             "{reply}"
         );
+    }
+
+    /// The files-left-out line is never cut before its count: a shorter cut
+    /// is left out, so the plugin can tell the line from memory text.
+    #[test]
+    fn the_files_left_out_line_keeps_its_count_or_goes() {
+        let none = std::collections::HashSet::new();
+        let mut sent_some = false;
+        for max in 1..200 {
+            let (reply, _) = file_touch_render(&[], &[], &["x.rs"], &none, max, false, "");
+            if let Some(line) = reply["overflow"].as_str() {
+                assert!(line.starts_with("[NeuroStrata] 1"), "{max}: {line}");
+                sent_some = true;
+            }
+        }
+        assert!(sent_some);
     }
 
     /// The missing-links line keeps a file-touch reply within its budget

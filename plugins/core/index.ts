@@ -6612,10 +6612,16 @@ export async function recordReadOutput(
  * may cut short after its count. A memory line that starts the same way is
  * taken for one.
  */
-const WS_REPLY_LINE =
-  /^\[NeuroStrata\] (Side links are missing because the database was busy\. |\d)/
+const WS_LINKS_LINE =
+  '[NeuroStrata] Side links are missing because the database was busy. '
+const WS_LEFT_OUT_COUNT = /^\[NeuroStrata\] \d+/
+const WS_LEFT_OUT_REST = ' more files not looked up '
 function wsIsReplyLine(line: string): boolean {
-  return WS_REPLY_LINE.test(line)
+  if (line.startsWith(WS_LINKS_LINE)) return true
+  const count = WS_LEFT_OUT_COUNT.exec(line)
+  if (count === null) return false
+  const rest = line.slice(count[0].length)
+  return rest.startsWith(WS_LEFT_OUT_REST) || WS_LEFT_OUT_REST.startsWith(rest)
 }
 
 function wsRecallStub(

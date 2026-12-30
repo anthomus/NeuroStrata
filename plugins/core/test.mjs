@@ -16392,7 +16392,8 @@ describe('working-set GC hook, recall, and fail-soft integration', () => {
         '[NeuroStrata] Side links are missing because the database was busy. To get them, call neurostrata_memories_for_file for src/c.ts.'
       const own = '[NeuroStrata] a line of the memory itself'
       const cut = '[NeuroStrata] 1 more fil'
-      const withLine = `[NeuroStrata Governing Memories for src/c.ts]\n[NeuroStrata rule mem-rule-1 (valid_from 2026-01-01T00:00:00Z)] short restricted body\n${own}\n${line}\n${cut}`
+      const year = '[NeuroStrata] 2026 migration notes'
+      const withLine = `[NeuroStrata Governing Memories for src/c.ts]\n[NeuroStrata rule mem-rule-1 (valid_from 2026-01-01T00:00:00Z)] short restricted body\n${own}\n${year}\n${line}\n${cut}`
       pendingRecallBlocks.push(withLine)
       pendingRecallByCall.set('call:call-line-recall', withLine)
       const lineEvent = {
@@ -16408,6 +16409,7 @@ describe('working-set GC hook, recall, and fail-soft integration', () => {
       assert.ok(!lineEvent.result.content.includes('short restricted body'))
       assert.ok(!lineEvent.result.content.includes(own))
       assert.ok(lineEvent.result.content.includes(cut))
+      assert.ok(!lineEvent.result.content.includes(year))
     } finally {
       pendingRecallBlocks.length = 0
       pendingRecallByCall.clear()
