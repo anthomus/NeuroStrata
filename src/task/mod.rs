@@ -3480,22 +3480,31 @@ fn session_claim_task<'a>(claims: &'a Map<String, Value>, session: &str) -> Opti
 }
 
 /// The task ids a session entry names: its `task_ids` array when present, or
-/// its single legacy `task_id` when only that field is written.
+/// its single legacy `task_id` when only that field is written. The
+/// `task_id` is read first: it is the entry's primary, and an older daemon
+/// could leave it further down the list, or out of it past the 16-task cap.
 fn session_entry_task_ids(entry: &Value) -> Vec<String> {
+    // An empty id names no task, as the scan reads it.
+    let primary = entry
+        .get("task_id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty());
     if let Some(ids) = entry.get("task_ids").and_then(Value::as_array) {
-        let ids: Vec<String> = ids
+        let mut ids: Vec<String> = ids
             .iter()
-            .filter_map(|v| v.as_str().map(str::to_string))
+            .filter_map(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .map(str::to_string)
             .collect();
         if !ids.is_empty() {
+            if let Some(primary) = primary {
+                ids.retain(|id| id != primary);
+                ids.insert(0, primary.to_string());
+            }
             return ids;
         }
     }
-    entry
-        .get("task_id")
-        .and_then(Value::as_str)
-        .map(|s| vec![s.to_string()])
-        .unwrap_or_default()
+    primary.map(|s| vec![s.to_string()]).unwrap_or_default()
 }
 
 /// Domain separation for the session-attestation subkey (#766): a bearer
@@ -3901,6 +3910,22 @@ fn persist_session_file_classified(
     }
     let mut active: Map<String, Value> = existing.unwrap_or_default();
 
+    // A refresh's verdict holds only while the file still holds the top level
+    // it judged; another writer's top level since then was judged by nobody.
+    let judged = scan.top.as_ref();
+    let still_seen = judged.map(|j| j.seen == TopSeen::of(&active));
+    // A task a refresh picked from a file that has changed since is not
+    // written: the change (a completion clearing it, another claim) is newer
+    // than the pick. A claim's own task is always written.
+    let active_task = active_task
+        .filter(|_| !(judged.is_some_and(|j| j.refresh_pick) && still_seen == Some(false)));
+    // The top level's rank as the file holds it, read before the session map
+    // below changes the entry it may fall back to.
+    let mut top_rank = top_level_rank(&active);
+    // The holder of the task this write keeps is live, for every step below.
+    let written_holder =
+        active_task.and_then(|(_, payload)| claim::holder_of(payload.metadata.get("task")));
+
     active.insert("namespace".to_string(), json!(namespace));
     let mut claims = take_session_claims(&mut active);
     // Sessions the timestamp guard shelters from the drop: their entry is kept
@@ -3953,21 +3978,7 @@ fn persist_session_file_classified(
             }
         }
         // Only the stale task goes: a sibling claim of the same session stays.
-        let mut task_ids: Vec<String> = entry
-            .get("task_ids")
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|v| v.as_str().map(str::to_string))
-                    .collect()
-            })
-            .unwrap_or_else(|| {
-                entry
-                    .get("task_id")
-                    .and_then(Value::as_str)
-                    .map(|s| vec![s.to_string()])
-                    .unwrap_or_default()
-            });
+        let mut task_ids = session_entry_task_ids(&entry);
         task_ids.retain(|id| id != stale_task.as_str());
         // A proof signed into the entry since the scan is kept as it stands:
         // its attestation too, like a sheltered entry's.
@@ -3983,7 +3994,11 @@ fn persist_session_file_classified(
         if became {
             sheltered.insert(session.clone());
         }
-        if task_ids.is_empty() && (became || scan.verified_live.contains(session.as_str())) {
+        if task_ids.is_empty()
+            && (became
+                || scan.verified_live.contains(session.as_str())
+                || written_holder == Some(session.as_str()))
+        {
             // A signed entry of a session that still holds a claim in
             // another worktree: its task goes, the proof stays.
             let mut next = entry.as_object().cloned().unwrap_or_default();
@@ -3998,8 +4013,7 @@ fn persist_session_file_classified(
             continue;
         }
         let mut next = entry.as_object().cloned().unwrap_or_default();
-        next.insert("task_id".to_string(), json!(task_ids[0].clone()));
-        next.insert("task_ids".to_string(), json!(task_ids));
+        set_entry_tasks(&mut next, task_ids, None);
         next.entry("status").or_insert_with(|| json!("in_progress"));
         claims.insert(session.clone(), Value::Object(next));
     }
@@ -4017,9 +4031,7 @@ fn persist_session_file_classified(
             // inside the same second must still read as newer (#517). The
             // task row's stamp is kept separately for claim ordering.
             let updated_at = chrono::Utc::now().timestamp_millis();
-            let task_updated_at = task_obj
-                .and_then(|t| t.get("updated_at"))
-                .and_then(|v| session_updated_at(Some(v)));
+            let task_updated_at = task_row_stamp(payload);
             // One task has one holder: a session that held it before must stop
             // naming it, but only the transferred task is removed. Its other
             // in-progress claims survive a takeover (#517).
@@ -4040,21 +4052,7 @@ fn persist_session_file_classified(
                 true
             });
             for (session, entry) in displaced {
-                let mut task_ids: Vec<String> = entry
-                    .get("task_ids")
-                    .and_then(Value::as_array)
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(|v| v.as_str().map(str::to_string))
-                            .collect()
-                    })
-                    .unwrap_or_else(|| {
-                        entry
-                            .get("task_id")
-                            .and_then(Value::as_str)
-                            .map(|s| vec![s.to_string()])
-                            .unwrap_or_default()
-                    });
+                let mut task_ids = session_entry_task_ids(&entry);
                 task_ids.retain(|id| id != tid);
                 if task_ids.is_empty() {
                     // A proof the daemon wrote stays without the task: whether
@@ -4071,52 +4069,61 @@ fn persist_session_file_classified(
                     continue;
                 }
                 let mut next = entry.as_object().cloned().unwrap_or_default();
-                next.insert("task_id".to_string(), json!(task_ids[0].clone()));
-                next.insert("task_ids".to_string(), json!(task_ids));
+                set_entry_tasks(&mut next, task_ids, None);
                 next.entry("status").or_insert_with(|| json!("in_progress"));
                 claims.insert(session, Value::Object(next));
             }
-            let mut task_ids: Vec<String> = claims
+            let mut task_ids = claims
                 .get(holder)
-                .and_then(|e| e.get("task_ids"))
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|v| v.as_str().map(str::to_string))
-                        .collect()
-                })
-                .unwrap_or_else(|| {
-                    claims
-                        .get(holder)
-                        .and_then(|e| e.get("task_id"))
-                        .and_then(Value::as_str)
-                        .map(|s| vec![s.to_string()])
-                        .unwrap_or_default()
-                });
+                .map(session_entry_task_ids)
+                .unwrap_or_default();
             task_ids.retain(|id| id != tid);
             // Promotion is ordered by the task row's own stamp: an earlier
             // claim that arrives after a newer one is recorded, not made the
             // session's primary (#517).
             let existing = claims.get(holder);
+            // A claim of the entry's own primary keeps it first.
+            let is_primary = existing
+                .and_then(|e| e.get("task_id"))
+                .and_then(Value::as_str)
+                == Some(tid);
+            // A stamp ranks only beside the task it was written for.
             let existing_ts = existing
+                .filter(|e| {
+                    e.get("task_id")
+                        .and_then(Value::as_str)
+                        .is_some_and(|id| !id.is_empty())
+                })
                 .and_then(|e| e.get("task_updated_at"))
                 .and_then(|v| v.as_i64());
-            let promote = match (task_updated_at, existing_ts) {
-                (Some(incoming), Some(existing)) => incoming >= existing,
-                // A legacy entry carries no stamp: it must not outrank a
-                // newer stamped claim as the session's primary.
-                (None, Some(_)) => false,
-                // No comparable stamps (legacy entries): today's behavior
-                // stands and the claim takes the primary slot.
-                _ => true,
-            };
+            let promote = is_primary
+                || match (task_updated_at, existing_ts) {
+                    (Some(incoming), Some(existing)) => incoming >= existing,
+                    // A legacy entry carries no stamp: it must not outrank a
+                    // newer stamped claim as the session's primary.
+                    (None, Some(_)) => false,
+                    // No comparable stamps (legacy entries): today's behavior
+                    // stands and the claim takes the primary slot.
+                    _ => true,
+                };
             let mut next = existing
                 .and_then(|e| e.as_object().cloned())
                 .unwrap_or_default();
             if promote {
                 task_ids.insert(0, tid.to_string());
-                if let Some(ts) = task_updated_at {
-                    next.insert("task_updated_at".to_string(), json!(ts));
+                // A delayed, older observation of the primary never lowers
+                // its stamp (#517); a claim with no stamp leaves none.
+                let stamp = match (task_updated_at, existing_ts) {
+                    (Some(incoming), Some(existing)) if is_primary => Some(incoming.max(existing)),
+                    (incoming, _) => incoming,
+                };
+                match stamp {
+                    Some(ts) => {
+                        next.insert("task_updated_at".to_string(), json!(ts));
+                    }
+                    None => {
+                        next.remove("task_updated_at");
+                    }
                 }
                 next.insert("task_id".to_string(), json!(tid));
             } else {
@@ -4169,34 +4176,53 @@ fn persist_session_file_classified(
     }
     put_session_claims(&mut active, claims);
 
+    if judged.is_some_and(|j| j.rejected) && still_seen == Some(true) {
+        // A rejected top level goes whole before anything ranks against it:
+        // its stamp, its note and its attestation (a failed mint below must
+        // not leave it beside another session).
+        for key in TOP_LEVEL_TASK_KEYS {
+            active.remove(key);
+        }
+        active.remove("handoff_note");
+        active.remove("session_attestation");
+        top_rank = None;
+    }
+    // A top level this write cannot vouch for: written after the verdict,
+    // or one whose row could not be read.
+    let unjudged_top =
+        still_seen == Some(false) || (still_seen == Some(true) && judged.is_some_and(|j| j.unread));
+    // A write with no task keeps a top level it did not judge, as one it
+    // could not check.
+    // (Only one that names a task: a top level another writer cleared meanwhile
+    // leaves no task to keep, and its leftover note goes as at any clear.)
+    let keep_top_level = (scan.keep_top_level && still_seen != Some(false))
+        || (active_task.is_none()
+            && still_seen == Some(false)
+            && active
+                .get("task_id")
+                .and_then(Value::as_str)
+                .is_some_and(|id| !id.is_empty()));
+    // Whether an older claim left the top level in place.
+    let mut top_kept = false;
+
     let mut handoff = None;
     // A kept top level keeps its handoff note byte for byte.
     let mut kept_handoff = None;
     if let Some((tid, payload)) = active_task {
         let task_obj = payload.metadata.get("task");
-        let incoming_ts = task_obj
-            .and_then(|t| t.get("updated_at"))
-            .and_then(|v| session_updated_at(Some(v)));
+        let incoming_ts = task_row_stamp(payload);
         // An earlier claim arriving late must not demote the folder's newer
         // top-level claim (#517): compare the row's stamp against the one the
-        // file carries -- the top-level's own, or its session entry's. A file
-        // with neither stamp predates the hardening and keeps today's
-        // behavior: the claim writes the top level.
-        let existing_ts = active
-            .get("task_updated_at")
-            .and_then(|v| v.as_i64())
-            .or_else(|| {
-                let sid = active.get("session_id")?.as_str()?;
-                active
-                    .get("sessions")?
-                    .get(sid)?
-                    .get("task_updated_at")?
-                    .as_i64()
-            });
+        // file carries -- the top level's own, or its session entry's while
+        // that entry's primary is the same task. A stamp with no task beside
+        // it ranks nothing. A file with neither stamp predates the hardening
+        // and keeps today's behavior: the claim writes the top level.
+        let existing_ts = top_rank;
         let demotes_newer = matches!(
             (incoming_ts, existing_ts),
             (Some(incoming), Some(existing)) if incoming < existing
         );
+        top_kept = demotes_newer;
         // The handoff belongs to the task the top level names: a top level
         // that stays keeps its note byte for byte.
         if demotes_newer {
@@ -4215,7 +4241,13 @@ fn persist_session_file_classified(
             // legacy key goes, and the session fields are overwritten or removed
             // when this task payload does not carry them.
             active.remove("active_task_id");
-            match claim::legacy_view_of(task_obj).session_id {
+            let incoming_session = claim::legacy_view_of(task_obj).session_id;
+            // Another session's attestation never stays beside this one,
+            // even when no new one can be minted below.
+            if active.get("session_id").and_then(Value::as_str) != incoming_session {
+                active.remove("session_attestation");
+            }
+            match incoming_session {
                 Some(sid) => {
                     active.insert("session_id".to_string(), json!(sid));
                 }
@@ -4234,12 +4266,18 @@ fn persist_session_file_classified(
                     active.remove("subagent_prompt_injection");
                 }
             }
-            if let Some(ts) = incoming_ts {
-                active.insert("task_updated_at".to_string(), json!(ts));
+            match incoming_ts {
+                Some(ts) => {
+                    active.insert("task_updated_at".to_string(), json!(ts));
+                }
+                // No stamp of its own: none of the task it replaced either.
+                None => {
+                    active.remove("task_updated_at");
+                }
             }
             active.insert("updated_at".to_string(), json!(machine::timestamp_millis()));
         }
-    } else if scan.keep_top_level {
+    } else if keep_top_level {
         // The top level names a held task whose attestation cannot be checked
         // now: no evidence either way, so its task fields and handoff stay.
         kept_handoff = active.get("handoff_note").cloned();
@@ -4367,12 +4405,10 @@ fn persist_session_file_classified(
     // live per-session entries keep theirs; every other attestation drops.
     // (#746 A-N2/A-N3/A-N4/A-N5/C-1)
     let canonical_root = session_attestation_canonical_root(project_root);
-    let active_holder: Option<String> = active_task.and_then(|(_, payload)| {
-        let task_obj = payload.metadata.get("task");
-        claim::holder_of(task_obj).map(str::to_owned)
-    });
-    if scan.keep_top_level && active_task.is_none() {
-        // Kept as it is, with the task fields above.
+    let active_holder: Option<String> = written_holder.map(str::to_owned);
+    if (keep_top_level && active_task.is_none()) || (unjudged_top && top_kept) {
+        // Kept as it is, with the task fields above: a top level nobody
+        // judged in this write is neither signed nor stripped.
     } else if let Some(sid) = active
         .get("session_id")
         .and_then(Value::as_str)
@@ -6410,6 +6446,17 @@ async fn refresh_session_file_with_proof(
             return;
         }
     };
+    // The top-level fields this read found, judged below (a missing or
+    // unparsable file reads as none of them).
+    let top_view: Map<String, Value> = under_lock
+        .as_ref()
+        .map(|file| {
+            TopSeen::KEYS
+                .iter()
+                .filter_map(|key| Some((key.to_string(), file.get(*key)?.clone())))
+                .collect()
+        })
+        .unwrap_or_default();
     if let Some(mut file) = under_lock {
         let canonical_root = session_attestation_canonical_root(project_root);
         for (session, entry) in take_session_claims(&mut file) {
@@ -6424,6 +6471,88 @@ async fn refresh_session_file_with_proof(
                 scan.unverified.insert(session);
             }
         }
+    }
+    enum SnapshotOwnership {
+        /// The task the file already names, with the session id it names and
+        /// whether the file's top-level attestation is the daemon's for that
+        /// session here ([`entry_attested`]).
+        File(Option<String>, Option<bool>),
+        /// The snapshot's candidate, owned by this worktree.
+        Worktree,
+    }
+    // The task the file names counts only while the session that wrote it
+    // still holds the claim, and only when the daemon wrote it there (its
+    // attestation) or the claim is recorded for this folder: a folder writer
+    // cannot plant a held task here and have its holder signed. The
+    // snapshot's candidate counts only while its claim is still in this
+    // worktree: another worktree may have taken it over between the
+    // snapshot's listing and this lock.
+    let still_owned = |ownership: &SnapshotOwnership, task: &Task| match ownership {
+        SnapshotOwnership::File(session, attested) => {
+            file_names_current_claim(session.as_deref(), task)
+                && (*attested == Some(true) || claim_in_folder(task, project_root))
+        }
+        SnapshotOwnership::Worktree => claim_in_folder(task, project_root),
+    };
+    // The top level is judged once, for a claim and a refresh alike, from the
+    // file as read above. Only a proven rejection changes what a claim does:
+    // its stamp then ranks nothing. A top level that cannot be checked, or
+    // whose row cannot be read, gives a claim no new evidence, so the claim
+    // ranks it by its stamp as before and is still written.
+    let canonical_root = session_attestation_canonical_root(project_root);
+    let mut top_owned: Option<(Task, SnapshotOwnership)> = None;
+    // A missing or unparsable file is judged as an empty one, so a top level
+    // another writer creates before the persist is not cleared either.
+    {
+        let value = top_view;
+        let file = &value;
+        let mut judged = JudgedTop {
+            seen: TopSeen::of(file),
+            rejected: false,
+            unread: false,
+            refresh_pick: false,
+        };
+        if let Some(id) = file
+            .get("task_id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+        {
+            let session = value
+                .get("session_id")
+                .and_then(Value::as_str)
+                .map(String::from);
+            let attested = session.as_deref().map_or(Some(false), |s| {
+                entry_attested(
+                    namespace,
+                    s,
+                    &canonical_root,
+                    &Value::Object(file.clone()),
+                    "session_attestation",
+                )
+            });
+            let ownership = SnapshotOwnership::File(session.clone(), attested);
+            #[cfg(test)]
+            run_stale_read_hook("top-level");
+            match in_progress_task(store, namespace, id).await {
+                // A held task whose attestation cannot be checked now, outside
+                // its claim's folder: no evidence either way, so a refresh
+                // keeps the top level as it is while the rest of the file is
+                // refreshed.
+                Ok(Some(task))
+                    if attested.is_none()
+                        && file_names_current_claim(session.as_deref(), &task)
+                        && !claim_in_folder(&task, project_root) =>
+                {
+                    scan.keep_top_level = claimed.is_none();
+                }
+                Ok(Some(task)) if still_owned(&ownership, &task) => {
+                    top_owned = Some((task, ownership));
+                }
+                Ok(_) => judged.rejected = true,
+                Err(()) => judged.unread = true,
+            }
+        }
+        scan.top = Some(judged);
     }
     if let Some((claimed_id, claimed_payload)) = claimed {
         // A completion may land between the claim's save and this lock. Re-read
@@ -6472,76 +6601,24 @@ async fn refresh_session_file_with_proof(
             _ => return,
         }
     }
-    enum SnapshotOwnership {
-        /// The task the file already names, with the session id it names and
-        /// whether the file's top-level attestation is the daemon's for that
-        /// session here ([`entry_attested`]).
-        File(Option<String>, Option<bool>),
-        /// The snapshot's candidate, owned by this worktree.
-        Worktree,
+    // A top level whose row could not be read is left as it is.
+    if scan.top.as_ref().is_some_and(|top| top.unread) {
+        return;
     }
-    let mut active: Option<(Task, SnapshotOwnership)> = None;
-    // The task the file names counts only while the session that wrote it
-    // still holds the claim, and only when the daemon wrote it there (its
-    // attestation) or the claim is recorded for this folder: a folder writer
-    // cannot plant a held task here and have its holder signed. The
-    // snapshot's candidate counts only while its claim is still in this
-    // worktree: another worktree may have taken it over between the
-    // snapshot's listing and this lock.
-    let still_owned = |ownership: &SnapshotOwnership, task: &Task| match ownership {
-        SnapshotOwnership::File(session, attested) => {
-            file_names_current_claim(session.as_deref(), task)
-                && (*attested == Some(true) || claim_in_folder(task, project_root))
-        }
-        SnapshotOwnership::Worktree => claim_in_folder(task, project_root),
-    };
-    // A file that cannot be read now is not taken as one that names no task:
-    // that would clear a live claim from it.
-    let named = match session_file_task_id(project_root) {
-        Ok(named) => named,
-        Err(err) => {
-            tracing::warn!(
-                operation = "refresh_active_session",
-                path = %project_root.display(),
-                error = %err,
-                "could not read the session file; leaving it as it is"
-            );
-            return;
-        }
-    };
-    let canonical_root = session_attestation_canonical_root(project_root);
     // The file's own task comes first: a claim in this worktree that landed
     // after the snapshot listed the tasks is newer than the snapshot's pick.
-    let candidates = named
-        .map(|(id, session, file)| {
-            let attested = session.as_deref().map_or(Some(false), |s| {
-                entry_attested(namespace, s, &canonical_root, &file, "session_attestation")
-            });
-            (id, SnapshotOwnership::File(session, attested))
-        })
-        .into_iter()
-        .chain(candidate.map(|id| (id.to_string(), SnapshotOwnership::Worktree)));
-    for (id, ownership) in candidates {
-        #[cfg(test)]
-        run_stale_read_hook("candidates");
-        match in_progress_task(store, namespace, &id).await {
-            // A held task whose attestation cannot be checked now, outside
-            // its claim's folder: no evidence either way, so the top level is
-            // kept as it is while the rest of the file is refreshed.
-            Ok(Some(task))
-                if matches!(ownership, SnapshotOwnership::File(ref s, None)
-                    if file_names_current_claim(s.as_deref(), &task)
-                        && !claim_in_folder(&task, project_root)) =>
-            {
-                scan.keep_top_level = true;
-                break;
+    let mut active = top_owned;
+    if active.is_none() && !scan.keep_top_level {
+        if let Some(id) = candidate {
+            #[cfg(test)]
+            run_stale_read_hook("candidates");
+            match in_progress_task(store, namespace, id).await {
+                Ok(Some(task)) if still_owned(&SnapshotOwnership::Worktree, &task) => {
+                    active = Some((task, SnapshotOwnership::Worktree));
+                }
+                Ok(_) => {}
+                Err(()) => return,
             }
-            Ok(Some(task)) if still_owned(&ownership, &task) => {
-                active = Some((task, ownership));
-                break;
-            }
-            Ok(_) => {}
-            Err(()) => return,
         }
     }
     // Re-read after filtering: a completion that landed in between must clear
@@ -6569,13 +6646,11 @@ async fn refresh_session_file_with_proof(
         (RefreshWrite::Clear, _) => None,
         (RefreshWrite::Leave, _) => return,
     };
-    // The task selected as the file's active top-level is live by construction
-    // (revalidated above). Its holder must be attestable even if the pre-lock
-    // scan missed it.
-    if let Some((_, ref payload)) = fresh {
-        if let Some(holder) = claim::holder_of(payload.metadata.get("task")) {
-            scan.verified_live.insert(holder.to_string());
-        }
+    // The persist attests the picked task's holder as the active holder, and
+    // only while it still writes that task: a pick it drops (the file changed
+    // since) leaves its holder no authority from the pick.
+    if let Some(top) = scan.top.as_mut() {
+        top.refresh_pick = fresh.is_some();
     }
     persist_active_session_file_async(
         project_root,
@@ -6793,6 +6868,103 @@ struct SessionClaimScan {
     /// the daemon did not write here: a planted entry, never sheltered by the
     /// timestamp guard once its attestation is judged absent under the lock.
     held_planted: std::collections::HashSet<(String, String)>,
+    /// The top level a refresh judged, as it read it; `None` when no
+    /// judgment was made (a direct persist).
+    top: Option<JudgedTop>,
+}
+
+/// A refresh's verdict on the file's top level, for the persist to apply
+/// only while the file under its lock still holds that top level.
+#[derive(Clone, Debug)]
+struct JudgedTop {
+    seen: TopSeen,
+    /// Not a held claim the daemon would keep: its stamp ranks nothing.
+    rejected: bool,
+    /// Its row could not be read: no evidence, so a write that leaves it in
+    /// place neither signs nor strips it.
+    unread: bool,
+    /// The task to write was picked by a refresh from this file (not a
+    /// claim's own task): it is dropped if the file has changed since.
+    refresh_pick: bool,
+}
+
+/// The top-level fields a verdict depends on, as raw values.
+#[derive(Clone, Debug, PartialEq)]
+struct TopSeen([Option<Value>; 4]);
+
+impl TopSeen {
+    const KEYS: [&'static str; 4] = [
+        "task_id",
+        "session_id",
+        "task_updated_at",
+        "session_attestation",
+    ];
+
+    fn of(file: &Map<String, Value>) -> Self {
+        Self(Self::KEYS.map(|key| file.get(key).cloned()))
+    }
+}
+
+/// The rank of the file's top level: its own `task_updated_at`, or its
+/// session entry's while that entry's primary is the same task. A stamp
+/// with no task beside it ranks nothing.
+fn top_level_rank(active: &Map<String, Value>) -> Option<i64> {
+    let top_task = active
+        .get("task_id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())?;
+    active
+        .get("task_updated_at")
+        .and_then(Value::as_i64)
+        .or_else(|| {
+            let sid = active.get("session_id")?.as_str()?;
+            let entry = active.get("sessions")?.get(sid)?;
+            (entry.get("task_id")?.as_str()? == top_task)
+                .then(|| entry.get("task_updated_at")?.as_i64())
+                .flatten()
+        })
+}
+
+/// The task row's own stamp, in epoch milliseconds.
+fn task_row_stamp(payload: &MemoryPayload) -> Option<i64> {
+    session_updated_at(
+        payload
+            .metadata
+            .get("task")
+            .and_then(|t| t.get("updated_at")),
+    )
+}
+
+/// Make `task_ids[0]` the entry's primary. A new primary takes
+/// `primary_stamp` (its row's stamp, when the caller read it), or no stamp:
+/// a stamp ranks only beside the task it was written for.
+fn set_entry_tasks(
+    entry: &mut Map<String, Value>,
+    mut task_ids: Vec<String>,
+    primary_stamp: Option<i64>,
+) {
+    // The cap a claim keeps: a legacy entry read with its missing primary
+    // put back can be one longer. A drop is logged, never silent.
+    if task_ids.len() > 16 {
+        tracing::warn!(
+            "a session entry names {} in-progress tasks; keeping the first 16 and dropping the rest from the session file",
+            task_ids.len()
+        );
+        task_ids.truncate(16);
+    }
+    let primary = task_ids[0].clone();
+    if entry.get("task_id").and_then(Value::as_str) != Some(primary.as_str()) {
+        match primary_stamp {
+            Some(ts) => {
+                entry.insert("task_updated_at".to_string(), json!(ts));
+            }
+            None => {
+                entry.remove("task_updated_at");
+            }
+        }
+    }
+    entry.insert("task_id".to_string(), json!(primary));
+    entry.insert("task_ids".to_string(), json!(task_ids));
 }
 
 /// The top-level fields of one task in the session file. Every route that
@@ -6835,6 +7007,7 @@ async fn scan_session_claims(
             proof_at_scan: std::collections::HashMap::new(),
             keep_top_level: false,
             held_planted: Default::default(),
+            top: None,
         });
     };
     let claims = take_session_claims(&mut active);
@@ -7038,6 +7211,7 @@ async fn classify_session_claims(
         proof_at_scan: std::collections::HashMap::new(),
         keep_top_level: false,
         held_planted,
+        top: None,
     }
 }
 
@@ -7113,7 +7287,7 @@ fn session_updated_at(value: Option<&Value>) -> Option<i64> {
         return Some(if ts > 1_000_000_000_000 {
             ts
         } else {
-            ts * 1_000
+            ts.saturating_mul(1_000)
         });
     }
     let s = value.as_str()?;
@@ -7191,11 +7365,15 @@ pub(crate) async fn clear_finished_task_from_session_file(
         session_path: std::path::PathBuf,
         ns_dir: std::path::PathBuf,
         clear_top: Option<Option<String>>,
-        drop_plans: Vec<(String, Vec<String>, bool, Option<String>)>,
+        drop_plans: Vec<DropPlan>,
         observed_at: i64,
         attest_root: String,
     }
     let mut plans: Vec<CleanupPlan> = Vec::new();
+    /// One session entry's plan: its session, the siblings it keeps with
+    /// each one's row stamp, whether it stays as a proof, and its proof
+    /// state as read.
+    type DropPlan = (String, Vec<(String, Option<i64>)>, bool, Option<String>);
 
     for root in roots {
         let ns_dir = root.join(".NeuroStrata");
@@ -7304,7 +7482,7 @@ pub(crate) async fn clear_finished_task_from_session_file(
         // resurrected as the session's active claim (#517).
         // The flag keeps an entry left with no task as the session's proof in
         // this folder while it still holds a claim in another worktree.
-        let mut drop_plans: Vec<(String, Vec<String>, bool, Option<String>)> = Vec::new();
+        let mut drop_plans: Vec<DropPlan> = Vec::new();
         for (session, held_ids, signed, at_read) in named_sessions {
             if still_held(Some(session.as_str())) {
                 continue;
@@ -7315,11 +7493,16 @@ pub(crate) async fn clear_finished_task_from_session_file(
                 #[cfg(test)]
                 run_stale_read_hook("siblings");
                 match in_progress_task(store, namespace, &sibling).await {
-                    // Confirmed in progress: promotable.
-                    Ok(Some(_)) => kept.push(sibling),
+                    // Still this session's claim: promotable, with its own
+                    // stamp. One another session took over goes, as a
+                    // finished one does.
+                    Ok(Some(task)) if file_names_current_claim(Some(session.as_str()), &task) => {
+                        kept.push((sibling, task_row_stamp(&task.payload)))
+                    }
+                    Ok(Some(_)) => {}
                     // Store read failed: keep the claim rather than lose a
-                    // sibling to a transient error.
-                    Err(()) => kept.push(sibling),
+                    // sibling to a transient error; its stamp is unknown.
+                    Err(()) => kept.push((sibling, None)),
                     // Finished or gone: drop it.
                     Ok(None) => {}
                 }
@@ -7458,8 +7641,9 @@ pub(crate) async fn clear_finished_task_from_session_file(
                     claims.remove(session.as_str());
                 } else {
                     let mut next = entry.as_object().cloned().unwrap_or_default();
-                    next.insert("task_id".to_string(), json!(kept[0].clone()));
-                    next.insert("task_ids".to_string(), json!(kept));
+                    let primary_stamp = kept[0].1;
+                    let ids = kept.into_iter().map(|(id, _)| id).collect();
+                    set_entry_tasks(&mut next, ids, primary_stamp);
                     next.insert("status".to_string(), json!("in_progress"));
                     claims.insert(session, Value::Object(next));
                 }
@@ -33151,7 +33335,9 @@ mod tests {
         assert!(
             reads
                 .iter()
-                .filter(|(site, _)| site != &"candidates" && site != &"revalidated")
+                .filter(|(site, _)| {
+                    site != &"candidates" && site != &"revalidated" && site != &"top-level"
+                })
                 .all(|&(_, free)| free),
             "every stale-claim read runs lock-free: {reads:?}"
         );
@@ -36295,6 +36481,7 @@ mod tests {
                 proof_at_scan: std::collections::HashMap::new(),
                 keep_top_level: false,
                 held_planted: Default::default(),
+                top: None,
             },
             None,
             &session_home_dirs(),
@@ -36333,6 +36520,7 @@ mod tests {
                 proof_at_scan: std::collections::HashMap::new(),
                 keep_top_level: false,
                 held_planted: Default::default(),
+                top: None,
             },
             None,
             &session_home_dirs(),
@@ -36392,6 +36580,7 @@ mod tests {
                 proof_at_scan: std::collections::HashMap::new(),
                 keep_top_level: false,
                 held_planted: Default::default(),
+                top: None,
             },
             None,
             &session_home_dirs(),
@@ -36450,6 +36639,7 @@ mod tests {
                 proof_at_scan: std::collections::HashMap::new(),
                 keep_top_level: false,
                 held_planted: Default::default(),
+                top: None,
             },
             Some(observed_at),
             // not verified live (scan said stale)
@@ -36509,6 +36699,7 @@ mod tests {
                 ns_dir.join("active_session.json"),
                 serde_json::to_string_pretty(&json!({
                     "namespace": "NeuroStrata",
+                    "task_id": "neurostrata-b",
                     "session_id": "ses-b",
                     "task_updated_at": 200000,
                     "session_attestation": att_b,
@@ -36533,6 +36724,7 @@ mod tests {
                     proof_at_scan: std::collections::HashMap::new(),
                     keep_top_level: false,
                     held_planted: Default::default(),
+                    top: None,
                 },
                 Some(observed_at),
                 &session_home_dirs(),
@@ -36614,6 +36806,7 @@ mod tests {
                 proof_at_scan: std::collections::HashMap::new(),
                 keep_top_level: false,
                 held_planted: Default::default(),
+                top: None,
             },
             None,
             &session_home_dirs(),
@@ -36814,6 +37007,7 @@ mod tests {
                 proof_at_scan: std::collections::HashMap::new(),
                 keep_top_level: false,
                 held_planted: Default::default(),
+                top: None,
             },
             None,
             &session_home_dirs(),
@@ -36861,6 +37055,7 @@ mod tests {
                 proof_at_scan: std::collections::HashMap::new(),
                 keep_top_level: false,
                 held_planted: Default::default(),
+                top: None,
             },
             None,
             &session_home_dirs(),
@@ -36924,6 +37119,7 @@ mod tests {
                 proof_at_scan: std::collections::HashMap::new(),
                 keep_top_level: false,
                 held_planted: Default::default(),
+                top: None,
             },
             Some(2_000),
             &session_home_dirs(),
@@ -37007,6 +37203,7 @@ mod tests {
                 proof_at_scan: std::collections::HashMap::new(),
                 keep_top_level: false,
                 held_planted: Default::default(),
+                top: None,
             },
             Some(2_000),
             &session_home_dirs(),
@@ -37042,6 +37239,7 @@ mod tests {
                 proof_at_scan: std::collections::HashMap::new(),
                 keep_top_level: false,
                 held_planted: Default::default(),
+                top: None,
             },
             Some(2_000),
             &session_home_dirs(),
@@ -37164,6 +37362,7 @@ mod tests {
                     proof_at_scan: std::collections::HashMap::new(),
                     keep_top_level: false,
                     held_planted: Default::default(),
+                    top: None,
                 },
                 None,
                 &session_home_dirs(),
@@ -37239,6 +37438,7 @@ mod tests {
                 proof_at_scan: std::collections::HashMap::new(),
                 keep_top_level: false,
                 held_planted: Default::default(),
+                top: None,
             },
             None,
             &session_home_dirs(),
@@ -37271,6 +37471,611 @@ mod tests {
             super::verify_session_attestation("NeuroStrata", "ses-old", &canonical, old_att),
             "verified live holder attestation must verify: {old_entry}"
         );
+    }
+
+    /// A task payload for the persist tests: in progress, held by `session`,
+    /// with the row stamp `updated_at` when given.
+    fn held_payload(session: &str, updated_at: Option<i64>) -> MemoryPayload {
+        let mut task = json!({ "status": "in_progress", "session_id": session });
+        if let Some(ts) = updated_at {
+            task["updated_at"] = json!(ts);
+        }
+        MemoryPayload {
+            content: "work".into(),
+            user_id: "k".into(),
+            memory_type: "task".into(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({ "task": task }),
+        }
+    }
+
+    fn persist_claim(root: &std::path::Path, id: &str, payload: &MemoryPayload) {
+        super::persist_session_file_dropping_stale(
+            root,
+            "NeuroStrata",
+            Some((id, payload)),
+            &SessionClaimScan::default(),
+            None,
+            &session_home_dirs(),
+        );
+    }
+
+    /// A stamp belongs to the task beside it: a replacement with no usable
+    /// stamp leaves none on the top level, a stampless claim of a session's
+    /// own primary leaves none on its entry, and an entry's stamp counts for
+    /// the top level only when the entry's primary is the top level's task.
+    /// Each sequence ends with a claim older than the stamp a wrong rank
+    /// would keep, which must take the top level.
+    #[test]
+    fn a_stamp_ranks_only_beside_its_own_task() {
+        ensure_test_credential_tokens();
+        let (t200, t150, t300) = (2_000_000_000_000_i64, 1_500_000_000_000, 3_000_000_000_000);
+        // Three tasks: A stamped, B without a stamp, C older than A.
+        let root = git_checkout();
+        persist_claim(root.path(), "t-a", &held_payload("ses-a", Some(t200)));
+        persist_claim(root.path(), "t-b", &held_payload("ses-b", None));
+        let stored = stored_session(root.path());
+        assert_eq!(stored["task_id"], json!("t-b"), "{stored}");
+        assert!(stored.get("task_updated_at").is_none(), "{stored}");
+        persist_claim(root.path(), "t-c", &held_payload("ses-c", Some(t150)));
+        assert_eq!(stored_session(root.path())["task_id"], json!("t-c"));
+        // Same session: X stamped is its primary, then Y without a stamp
+        // takes the top level; the entry keeps X's stamp for X only.
+        let root = git_checkout();
+        persist_claim(root.path(), "t-x", &held_payload("ses-a", Some(t300)));
+        persist_claim(root.path(), "t-y", &held_payload("ses-a", None));
+        persist_claim(root.path(), "t-z", &held_payload("ses-c", Some(t150)));
+        let stored = stored_session(root.path());
+        assert_eq!(stored["task_id"], json!("t-z"), "{stored}");
+        // A stampless claim of the entry's own primary drops the entry stamp.
+        let root = git_checkout();
+        persist_claim(root.path(), "t-x", &held_payload("ses-a", Some(t300)));
+        persist_claim(root.path(), "t-x", &held_payload("ses-a", None));
+        let stored = stored_session(root.path());
+        assert!(
+            stored["sessions"]["ses-a"].get("task_updated_at").is_none(),
+            "{stored}"
+        );
+        persist_claim(root.path(), "t-z", &held_payload("ses-c", Some(t150)));
+        assert_eq!(stored_session(root.path())["task_id"], json!("t-z"));
+        // A stamp with no task id beside it ranks nothing.
+        for task_id in [None, Some(json!(null)), Some(json!(7)), Some(json!(""))] {
+            let root = git_checkout();
+            let ns_dir = root.path().join(".NeuroStrata");
+            std::fs::create_dir_all(&ns_dir).unwrap();
+            let mut file = json!({
+                "namespace": "NeuroStrata",
+                "task_updated_at": 9_000_000_000_000_000_i64,
+                "handoff_note": "orphan note",
+            });
+            if let Some(id) = task_id.clone() {
+                file["task_id"] = id;
+            }
+            std::fs::write(ns_dir.join("active_session.json"), file.to_string()).unwrap();
+            persist_claim(root.path(), "t-c", &held_payload("ses-c", Some(t150)));
+            let stored = stored_session(root.path());
+            assert_eq!(stored["task_id"], json!("t-c"), "{task_id:?}: {stored}");
+            assert_ne!(stored["handoff_note"], json!("orphan note"), "{stored}");
+        }
+    }
+
+    /// A stampless claim of a session's own primary keeps it first in
+    /// `task_ids`, so a later cleanup promotes from the right list.
+    #[test]
+    fn a_stampless_claim_of_the_primary_keeps_it_first() {
+        ensure_test_credential_tokens();
+        let root = git_checkout();
+        persist_claim(
+            root.path(),
+            "t-b",
+            &held_payload("ses-a", Some(2_000_000_000_000)),
+        );
+        persist_claim(
+            root.path(),
+            "t-a",
+            &held_payload("ses-a", Some(3_000_000_000_000)),
+        );
+        persist_claim(root.path(), "t-a", &held_payload("ses-a", None));
+        let entry = stored_session(root.path())["sessions"]["ses-a"].clone();
+        assert_eq!(entry["task_id"], json!("t-a"), "{entry}");
+        assert_eq!(entry["task_ids"], json!(["t-a", "t-b"]), "{entry}");
+        assert!(entry.get("task_updated_at").is_none(), "{entry}");
+        // A delayed, older observation of the primary keeps its newer stamp.
+        let root = git_checkout();
+        persist_claim(
+            root.path(),
+            "t-b",
+            &held_payload("ses-a", Some(2_000_000_000_000)),
+        );
+        persist_claim(
+            root.path(),
+            "t-a",
+            &held_payload("ses-a", Some(3_000_000_000_000)),
+        );
+        persist_claim(
+            root.path(),
+            "t-a",
+            &held_payload("ses-a", Some(2_500_000_000_000)),
+        );
+        let entry = stored_session(root.path())["sessions"]["ses-a"].clone();
+        assert_eq!(entry["task_ids"], json!(["t-a", "t-b"]), "{entry}");
+        assert_eq!(
+            entry["task_updated_at"],
+            json!(3_000_000_000_000_i64),
+            "{entry}"
+        );
+    }
+
+    /// A top level replaced by another session while no attestation can be
+    /// minted keeps no attestation of the session it replaced.
+    #[test]
+    fn a_replaced_top_level_leaves_no_attestation_of_the_old_session() {
+        ensure_test_credential_tokens();
+        let root = git_checkout();
+        let ns_dir = root.path().join(".NeuroStrata");
+        std::fs::create_dir_all(&ns_dir).unwrap();
+        let canonical = super::session_attestation_canonical_root(root.path());
+        let att = {
+            let _g = crate::daemon::credential_file_test_lock();
+            super::session_attestation("NeuroStrata", "ses-old", &canonical).unwrap()
+        };
+        std::fs::write(
+            ns_dir.join("active_session.json"),
+            json!({
+                "namespace": "NeuroStrata",
+                "task_id": "t-old",
+                "session_id": "ses-old",
+                "status": "in_progress",
+                "session_attestation": att,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut live = std::collections::HashSet::new();
+        live.insert("ses-new".to_string());
+        crate::daemon::with_isolated_token_dir(|dir| {
+            std::fs::create_dir(dir.join("operator.token")).unwrap();
+            super::persist_session_file_dropping_stale(
+                root.path(),
+                "NeuroStrata",
+                Some(("t-new", &held_payload("ses-new", Some(4_000_000_000_000)))),
+                &SessionClaimScan {
+                    verified_live: live.clone(),
+                    ..SessionClaimScan::default()
+                },
+                None,
+                &session_home_dirs(),
+            );
+        });
+        let stored = stored_session(root.path());
+        assert_eq!(stored["session_id"], json!("ses-new"), "{stored}");
+        assert!(stored.get("session_attestation").is_none(), "{stored}");
+    }
+
+    /// An entry an older daemon left with its primary further down the list
+    /// keeps that primary, and its stamp, when a sibling is dropped.
+    #[test]
+    fn a_legacy_entry_keeps_its_primary_when_a_sibling_goes() {
+        ensure_test_credential_tokens();
+        let root = git_checkout();
+        let ns_dir = root.path().join(".NeuroStrata");
+        std::fs::create_dir_all(&ns_dir).unwrap();
+        std::fs::write(
+            ns_dir.join("active_session.json"),
+            json!({
+                "namespace": "NeuroStrata",
+                "sessions": { "ses-a": {
+                    "task_id": "t-a", "task_ids": ["t-b", "t-c", "t-a"],
+                    "status": "in_progress", "updated_at": 1, "task_updated_at": 3_000_000_000_000_i64,
+                }},
+            })
+            .to_string(),
+        )
+        .unwrap();
+        super::persist_session_file_dropping_stale(
+            root.path(),
+            "NeuroStrata",
+            None,
+            &SessionClaimScan {
+                stale: vec![("ses-a".to_string(), "t-c".to_string())],
+                ..SessionClaimScan::default()
+            },
+            None,
+            &session_home_dirs(),
+        );
+        let entry = stored_session(root.path())["sessions"]["ses-a"].clone();
+        assert_eq!(entry["task_id"], json!("t-a"), "{entry}");
+        assert_eq!(entry["task_ids"], json!(["t-a", "t-b"]), "{entry}");
+        assert_eq!(
+            entry["task_updated_at"],
+            json!(3_000_000_000_000_i64),
+            "{entry}"
+        );
+        // A primary the list no longer names (cut at the old 16-task cap)
+        // stays the primary too.
+        std::fs::write(
+            ns_dir.join("active_session.json"),
+            json!({
+                "namespace": "NeuroStrata",
+                "sessions": { "ses-a": {
+                    "task_id": "t-a", "task_ids": ["t-b", "t-c"],
+                    "status": "in_progress", "updated_at": 1,
+                }},
+            })
+            .to_string(),
+        )
+        .unwrap();
+        super::persist_session_file_dropping_stale(
+            root.path(),
+            "NeuroStrata",
+            None,
+            &SessionClaimScan {
+                stale: vec![("ses-a".to_string(), "t-b".to_string())],
+                ..SessionClaimScan::default()
+            },
+            None,
+            &session_home_dirs(),
+        );
+        let entry = stored_session(root.path())["sessions"]["ses-a"].clone();
+        assert_eq!(entry["task_id"], json!("t-a"), "{entry}");
+        assert_eq!(entry["task_ids"], json!(["t-a", "t-c"]), "{entry}");
+    }
+
+    /// An empty task id names no task in an entry: it is never read as a
+    /// task or promoted.
+    #[test]
+    fn an_empty_task_id_is_never_an_entrys_task() {
+        let ids = |entry: Value| super::session_entry_task_ids(&entry);
+        assert_eq!(
+            ids(json!({ "task_id": "t-a", "task_ids": ["t-a", "", "t-b"] })),
+            vec!["t-a", "t-b"]
+        );
+        assert_eq!(
+            ids(json!({ "task_id": "", "task_ids": ["", "t-b"] })),
+            vec!["t-b"]
+        );
+        assert!(ids(json!({ "task_id": "", "task_ids": [""] })).is_empty());
+        assert!(ids(json!({ "task_id": "" })).is_empty());
+    }
+
+    /// A session file whose `ses-a` entry names B as its primary (stamped
+    /// 300) beside A.
+    fn write_two_task_entry(root: &std::path::Path, b: &str, a: &str) {
+        let ns_dir = root.join(".NeuroStrata");
+        std::fs::create_dir_all(&ns_dir).unwrap();
+        let path = ns_dir.join("active_session.json");
+        let mut file = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+            .unwrap_or_else(|| json!({ "namespace": "NeuroStrata" }));
+        file["sessions"]["ses-a"] = json!({
+            "task_id": b, "task_ids": [b, a], "status": "in_progress",
+            "updated_at": 1, "task_updated_at": 3_000_000_000_000_i64,
+        });
+        std::fs::write(&path, file.to_string()).unwrap();
+    }
+
+    /// A sibling promoted by a persist (a stale drop or a takeover of the
+    /// primary) does not keep the removed primary's stamp: the persist has no
+    /// row for it, so the entry carries none.
+    #[test]
+    fn a_sibling_promoted_by_a_persist_keeps_no_stale_stamp() {
+        ensure_test_credential_tokens();
+        let root = git_checkout();
+        write_two_task_entry(root.path(), "t-b", "t-a");
+        super::persist_session_file_dropping_stale(
+            root.path(),
+            "NeuroStrata",
+            None,
+            &SessionClaimScan {
+                stale: vec![("ses-a".to_string(), "t-b".to_string())],
+                ..SessionClaimScan::default()
+            },
+            None,
+            &session_home_dirs(),
+        );
+        let entry = stored_session(root.path())["sessions"]["ses-a"].clone();
+        assert_eq!(entry["task_id"], json!("t-a"), "stale drop: {entry}");
+        assert!(
+            entry.get("task_updated_at").is_none(),
+            "stale drop: {entry}"
+        );
+
+        let root = git_checkout();
+        write_two_task_entry(root.path(), "t-b", "t-a");
+        persist_claim(
+            root.path(),
+            "t-b",
+            &held_payload("ses-c", Some(4_000_000_000_000)),
+        );
+        let entry = stored_session(root.path())["sessions"]["ses-a"].clone();
+        assert_eq!(entry["task_id"], json!("t-a"), "takeover: {entry}");
+        assert!(entry.get("task_updated_at").is_none(), "takeover: {entry}");
+    }
+
+    /// Clearing a finished primary promotes its sibling with the sibling's
+    /// own row stamp, not the finished task's.
+    #[tokio::test]
+    // The process-global test lock must stay held across the whole async test;
+    // dropping it at an await would let parallel tests race the environment.
+    #[allow(clippy::await_holding_lock)]
+    async fn clearing_a_finished_primary_gives_the_sibling_its_own_stamp() {
+        let _env_guard = crate::daemon::project_root_env_test_lock();
+        let store = store_with_namespace("MyProj").await;
+        let root = git_checkout();
+        let a = create_task(&store, "MyProj", "older held work", 2).await;
+        let b = create_task(&store, "MyProj", "finished work", 2).await;
+        claim_from(&store, &a, "ses-a", root.path()).await;
+        write_two_task_entry(root.path(), &b, &a);
+        clear_finished_task_from_session_file(&store, "MyProj", &b, &[root.path().to_path_buf()])
+            .await;
+        let (_, payload) = store.get("MyProj", &a).await.unwrap().unwrap();
+        let own = super::session_updated_at(payload.metadata["task"].get("updated_at"))
+            .expect("row stamp");
+        let entry = stored_session(root.path())["sessions"]["ses-a"].clone();
+        assert_eq!(entry["task_id"], json!(a), "{entry}");
+        assert_eq!(entry["task_updated_at"], json!(own), "{entry}");
+        // A sibling whose row cannot be read is kept, with no stamp.
+        write_two_task_entry(root.path(), &b, &a);
+        let mut faulty = FaultStore::new(store.clone());
+        faulty.fail_get_id = Some(a.clone());
+        let faulty: Arc<dyn VectorStore> = Arc::new(faulty);
+        clear_finished_task_from_session_file(&faulty, "MyProj", &b, &[root.path().to_path_buf()])
+            .await;
+        let entry = stored_session(root.path())["sessions"]["ses-a"].clone();
+        assert_eq!(entry["task_id"], json!(a), "{entry}");
+        assert!(entry.get("task_updated_at").is_none(), "{entry}"); // A sibling another session has taken over is not promoted.
+        let c = create_task(&store, "MyProj", "taken over work", 2).await;
+        claim_from(&store, &c, "ses-other", root.path()).await;
+        write_two_task_entry(root.path(), &b, &c);
+        clear_finished_task_from_session_file(&store, "MyProj", &b, &[root.path().to_path_buf()])
+            .await;
+        let file = stored_session(root.path());
+        assert!(
+            file["sessions"].get("ses-a").is_none(),
+            "the taken-over sibling is not promoted: {file}"
+        );
+    }
+
+    /// A claim is still written when the store cannot read the task the
+    /// top level names: the failed read counts as no evidence, so the stamp
+    /// rule decides as before. The hook proves the failing read ran.
+    #[tokio::test]
+    // The process-global test lock must stay held across the whole async test;
+    // dropping it at an await would let parallel tests race the environment.
+    #[allow(clippy::await_holding_lock)]
+    async fn a_claim_is_written_when_the_top_levels_task_cannot_be_read() {
+        let _hook_tests = STALE_READ_HOOK_TESTS.lock().await;
+        let _env_guard = crate::daemon::project_root_env_test_lock();
+        let base = store_with_namespace("MyProj").await;
+        let root = git_checkout();
+        let x = create_task(&base, "MyProj", "named work", 2).await;
+        let b = create_task(&base, "MyProj", "new work", 2).await;
+        claim_from(&base, &x, "s1", root.path()).await;
+        // Only the top level names X, so no scan read meets the failure.
+        edit_session(root.path(), |file| {
+            file["task_updated_at"] = json!(1);
+            file.as_object_mut().unwrap().remove("sessions");
+        });
+        let file = stored_session(root.path());
+        assert!(
+            file["task_id"] == json!(x) && file.get("sessions").is_none(),
+            "{file}"
+        );
+        let mut faulty = FaultStore::new(base.clone());
+        faulty.fail_get_id = Some(x.clone());
+        let faulty: Arc<dyn VectorStore> = Arc::new(faulty);
+        struct ClearHook;
+        impl Drop for ClearHook {
+            fn drop(&mut self) {
+                *STALE_READ_HOOK.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            }
+        }
+        let verdicts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = verdicts.clone();
+        let this_test = std::thread::current().id();
+        let _clear = ClearHook;
+        *STALE_READ_HOOK.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(Box::new(move |site: &'static str| {
+                if site == "top-level" && std::thread::current().id() == this_test {
+                    seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+            }));
+        claim_from(&faulty, &b, "s2", root.path()).await;
+        drop(_clear);
+        assert!(
+            verdicts.load(std::sync::atomic::Ordering::SeqCst) > 0,
+            "the claim judged the top level"
+        );
+        let file = stored_session(root.path());
+        assert_eq!(file["task_id"], json!(b), "{file}");
+        assert_eq!(file["sessions"]["s2"]["task_id"], json!(b), "{file}");
+    }
+
+    /// A refresh with no task to write clears only the top level it judged:
+    /// one written after its verdict stays.
+    #[tokio::test]
+    // The process-global test lock must stay held across the whole async test;
+    // dropping it at an await would let parallel tests race the environment.
+    #[allow(clippy::await_holding_lock)]
+    async fn a_refresh_keeps_a_top_level_written_after_its_verdict() {
+        let _hook_tests = STALE_READ_HOOK_TESTS.lock().await;
+        let _env_guard = crate::daemon::project_root_env_test_lock();
+        ensure_test_credential_tokens();
+        // What the file's top level was, and what another writer does to it
+        // after the verdict read it.
+        for (top, change) in [
+            ("rejected", "replace"),
+            ("owned", "replace"),
+            ("rejected", "clear"),
+            ("owned", "clear"),
+            ("uncheckable", "clear"),
+        ] {
+            let case = format!("{top}/{change}");
+            let store = store_with_namespace("MyProj").await;
+            let root = git_checkout();
+            let elsewhere = git_checkout();
+            let named = create_task(&store, "MyProj", "named work", 2).await;
+            match top {
+                "owned" => {
+                    claim_from(&store, &named, "s1", root.path()).await;
+                }
+                "uncheckable" => {
+                    claim_from(&store, &named, "s1", elsewhere.path()).await;
+                }
+                _ => {}
+            }
+            let canonical = super::session_attestation_canonical_root(root.path());
+            let ahead = super::session_attestation_at(
+                "MyProj",
+                "s1",
+                &canonical,
+                chrono::Utc::now().timestamp() + 600,
+            )
+            .unwrap();
+            edit_session(root.path(), |file| {
+                file["task_id"] = json!(named);
+                file["session_id"] = json!("s1");
+                file["handoff_note"] = json!("x".repeat(20_000));
+                if top == "uncheckable" {
+                    file["session_attestation"] = json!(ahead);
+                }
+            });
+            struct ClearHook;
+            impl Drop for ClearHook {
+                fn drop(&mut self) {
+                    *STALE_READ_HOOK.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                }
+            }
+            let path = test_session_path(root.path());
+            let this_test = std::thread::current().id();
+            let _clear = ClearHook;
+            let replace = change == "replace";
+            *STALE_READ_HOOK.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some(Box::new(move |site: &'static str| {
+                    if site == "top-level" && std::thread::current().id() == this_test {
+                        let mut file: Value =
+                            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+                        let top = file.as_object_mut().unwrap();
+                        if replace {
+                            top.insert("task_id".into(), json!("MyProj-later"));
+                            top.insert("session_id".into(), json!("s9"));
+                        } else {
+                            // Another writer cleared the task fields only.
+                            for key in super::TOP_LEVEL_TASK_KEYS {
+                                top.remove(key);
+                            }
+                        }
+                        std::fs::write(&path, file.to_string()).unwrap();
+                    }
+                }));
+            refresh_active_session_file(&store, root.path(), "MyProj", &[], None, None).await;
+            drop(_clear);
+            let file = stored_session(root.path());
+            if replace {
+                assert_eq!(file["task_id"], json!("MyProj-later"), "{case}: {file}");
+            } else {
+                assert!(
+                    file.get("task_id").is_none() && file.get("handoff_note").is_none(),
+                    "{case}: a cleared top level stays cleared, with no note: {file}"
+                );
+            }
+        }
+    }
+
+    /// A top level this write has no evidence about -- its row cannot be
+    /// read, or another writer put it there after the verdict -- that an
+    /// older claim leaves in place keeps its attestation as it is, even when
+    /// its session is live through a proof in this folder.
+    #[tokio::test]
+    // The process-global test lock must stay held across the whole async test;
+    // dropping it at an await would let parallel tests race the environment.
+    #[allow(clippy::await_holding_lock)]
+    async fn a_kept_top_level_without_evidence_keeps_its_attestation() {
+        let _hook_tests = STALE_READ_HOOK_TESTS.lock().await;
+        let _env_guard = crate::daemon::project_root_env_test_lock();
+        ensure_test_credential_tokens();
+        for written_after_verdict in [false, true] {
+            let base = store_with_namespace("MyProj").await;
+            let root = git_checkout();
+            let elsewhere = git_checkout();
+            let held = create_task(&base, "MyProj", "work elsewhere", 2).await;
+            let b = create_task(&base, "MyProj", "new work", 2).await;
+            claim_from(&base, &held, "s1", elsewhere.path()).await;
+            let canonical = super::session_attestation_canonical_root(root.path());
+            let proof = super::session_attestation("MyProj", "s1", &canonical).unwrap();
+            let unread = "MyProj-unreadable".to_string();
+            let planted = json!({
+                "task_id": unread, "session_id": "s1",
+                "task_updated_at": 9_000_000_000_000_000_i64,
+                "session_attestation": "keep-me",
+            });
+            edit_session(root.path(), |file| {
+                file["sessions"]["s1"] = json!({ "proof": true, "attestation": proof });
+                if written_after_verdict {
+                    file["task_id"] = json!("MyProj-finished");
+                    file["session_id"] = json!("s9");
+                } else {
+                    for (k, v) in planted.as_object().unwrap() {
+                        file[k] = v.clone();
+                    }
+                }
+            });
+            let mut faulty = FaultStore::new(base.clone());
+            faulty.fail_get_id = Some(unread.clone());
+            let store: Arc<dyn VectorStore> = Arc::new(faulty);
+            struct ClearHook;
+            impl Drop for ClearHook {
+                fn drop(&mut self) {
+                    *STALE_READ_HOOK.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                }
+            }
+            let path = test_session_path(root.path());
+            let this_test = std::thread::current().id();
+            let _clear = ClearHook;
+            if written_after_verdict {
+                let planted = planted.clone();
+                *STALE_READ_HOOK.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some(Box::new(move |site: &'static str| {
+                        if site == "top-level" && std::thread::current().id() == this_test {
+                            let mut file: Value =
+                                serde_json::from_str(&std::fs::read_to_string(&path).unwrap())
+                                    .unwrap();
+                            for (k, v) in planted.as_object().unwrap() {
+                                file[k] = v.clone();
+                            }
+                            std::fs::write(&path, file.to_string()).unwrap();
+                        }
+                    }));
+            }
+            claim_from(&store, &b, "s2", root.path()).await;
+            drop(_clear);
+            let file = stored_session(root.path());
+            assert_eq!(
+                file["task_id"],
+                json!(unread),
+                "{written_after_verdict}: {file}"
+            );
+            assert_eq!(
+                file["session_attestation"],
+                json!("keep-me"),
+                "{written_after_verdict}: {file}"
+            );
+        }
+    }
+
+    /// Rewrites `root`'s session file through `edit`.
+    fn edit_session(root: &std::path::Path, edit: impl FnOnce(&mut Value)) {
+        let path = test_session_path(root);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut file = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+            .unwrap_or_else(|| json!({ "namespace": "MyProj" }));
+        edit(&mut file);
+        std::fs::write(&path, file.to_string()).unwrap();
     }
 
     #[test]
