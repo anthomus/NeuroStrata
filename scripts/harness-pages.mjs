@@ -806,6 +806,10 @@ export function render(run) {
 // A common key shape: sk-, GitHub tokens, AWS key ids, long hex or base64.
 const KEY_SHAPE =
   /(?<![A-Za-z0-9])(?:sk-[A-Za-z0-9_-]{6,}|gh[pousr]_[A-Za-z0-9]{6,}|github_pat_\w{6,}|(?:AKIA[0-9A-Z]{16}|[0-9a-fA-F]{32,})(?![A-Za-z0-9]))|[A-Za-z0-9+/]{40,}={0,2}/
+// The key shapes a refused path can hold, cut short in its diagnostic; a
+// long run of base64 letters and slashes is left whole, since a path is one.
+const KEY_IN_TEXT =
+  /(?<![A-Za-z0-9])(?:sk-[A-Za-z0-9_-]{6,}|gh[pousr]_[A-Za-z0-9]{6,}|github_pat_\w{6,}|AKIA[0-9A-Z]{16}|[0-9a-fA-F]{32,})/g
 
 export function privacyProblems(text, run) {
   const problems = []
@@ -821,7 +825,7 @@ export function privacyProblems(text, run) {
       // or hex), after any user name. A `]` that closes a bracketed URL host,
       // with or without a user name, is no path prefix. Folder names may be
       // in any script.
-      /(?:^|[\s()`'"=:|,[{}<>;]|(?<!\/\/(?:[^\s/@]*@)?\[[^\]\s]*)\])~?\/[\p{L}\p{N}\p{M}_.@~%+-]+(?:\/[\p{L}\p{N}\p{M}_.@~%+-]+)+|\/\/(?:[^\s/@]*@)?(?:[Ll][Oo][Cc][Aa][Ll][Hh][Oo][Ss][Tt]\.?|127(?:\.\d+){1,3}\.?|\[(?:[0:]*:0*1|[0:]*:[Ff]{4}:(?:127(?:\.\d+){3}|7[Ff][0-9A-Fa-f]{2}:[0-9A-Fa-f]{1,4}))\])?(?::\d+)?\/[\p{L}\p{N}\p{M}_.@~%+-]+\/[\p{L}\p{N}\p{M}_.@~%+-]+|\/\/[^\s/]+\/(?:Users|home|root)\/[\p{L}\p{N}\p{M}_.@~%+-]+/u,
+      /(?:^|[\s()`'"=:|,[{}<>;]|(?<!\/\/(?:[^\s/@?#]*@)?\[[^\]\s]*)\])~?\/[\p{L}\p{N}\p{M}_.@~%+-]+(?:\/[\p{L}\p{N}\p{M}_.@~%+-]+)+|\/\/(?:[^\s/@?#]*@)?(?:[Ll][Oo][Cc][Aa][Ll][Hh][Oo][Ss][Tt]\.?|127(?:\.\d+){1,3}\.?|\[(?:[0:]*:0*1|[0:]*:[Ff]{4}:(?:127(?:\.\d+){3}|7[Ff][0-9A-Fa-f]{2}:[0-9A-Fa-f]{1,4}))\])?(?::\d+)?\/[\p{L}\p{N}\p{M}_.@~%+-]+\/[\p{L}\p{N}\p{M}_.@~%+-]+|\/\/[^\s/]+\/(?:Users|home|root)\/[\p{L}\p{N}\p{M}_.@~%+-]+|(["'`])\/[^"'`\n/]+\/[^"'`\n]+\1/u,
       'an absolute Unix path'
     ],
     [/\b[A-Za-z]:\\|\\\\[\w.-]+/, 'a Windows path'],
@@ -851,16 +855,13 @@ export function privacyProblems(text, run) {
         ? `${found.slice(0, 6)}…`
         : found
             .replace(/\/\/[^\s/@]*@/g, '//…@')
-            .replace(
-              new RegExp(KEY_SHAPE.source, 'g'),
-              (k) => `${k.slice(0, 6)}…`
-            )
+            .replace(KEY_IN_TEXT, (k) => `${k.slice(0, 6)}…`)
       problems.push(`${at}: ${what}: ${shown}`)
     }
     // Each token, and every run of its pieces between dots, dashes and
     // underscores, so a name joined to other words is still found.
-    for (const word of (line.match(/[A-Za-z0-9._-]+/g) ?? []).flatMap((t) =>
-      spans(t, lengths)
+    for (const word of (line.match(/[\p{L}\p{N}\p{M}._-]+/gu) ?? []).flatMap(
+      (t) => spans(t, lengths)
     ))
       if (hashes.has(createHash('sha256').update(word).digest('hex'))) {
         problems.push(`${at}: a private name from the run's machine`)

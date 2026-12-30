@@ -705,6 +705,24 @@ test('codex wait is left out and noted', () => {
   assert.match(a, /the driver waited for the child/)
 })
 
+test('a private name in any script is refused', () => {
+  const run = fakeRun({ scenarios: [], names: ['José'] })
+  assert.ok(
+    privacyProblems('written by José today', run).some((p) =>
+      /private name/.test(p)
+    )
+  )
+})
+
+test('a refused long path is shown in full', () => {
+  const p = '/Users/someone/projects/neurostrata/srcx/a'
+  const found = privacyProblems(`see (${p}`, fakeRun({ scenarios: [] }))
+  assert.ok(
+    found.some((x) => x.includes(p)),
+    found.join('\n')
+  )
+})
+
 test('route labels are not paths', () => {
   assert.deepEqual(
     privacyProblems(
@@ -2087,7 +2105,9 @@ test('loopback aliases, more prefix characters and a token before @ are caught',
     'see http://localhost/项目/repo',
     'see /home/项目/work',
     'see http://localhost/C++/repo',
-    'see file:///C++/repo'
+    'see file:///C++/repo',
+    // A quoted path may hold spaces.
+    'see "/My Projects/repo"'
   ])
     assert.ok(privacyProblems(text, run).length > 0, text)
   for (const text of [
@@ -2096,7 +2116,10 @@ test('loopback aliases, more prefix characters and a token before @ are caught',
     'see https://example.com/a?b=c',
     'clone ssh://git@[2001:db8::1]/repo/x',
     // An @ in a query string is no user name.
-    'see https://example.com?email=alice@example.org'
+    'see https://example.com?email=alice@example.org',
+    // Text after ? or # is no user name before a local host.
+    'see https://example.com#user@localhost/api/v1',
+    'see https://example.com?u=user@localhost/api/v1'
   ])
     assert.deepEqual(privacyProblems(text, run), [], text)
 })
