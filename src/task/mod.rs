@@ -48429,6 +48429,7 @@ mod tests {
                 results,
                 mode: crate::traits::DomainMatchMode::Vector,
                 incomplete: self.report_incomplete_search,
+                keyword_busy: None,
             })
         }
         async fn delete(&self, namespace: &str, id: &str) -> anyhow::Result<()> {
