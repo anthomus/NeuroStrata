@@ -1447,7 +1447,16 @@ fn codex_registration(path: &Path) -> CodexRegistration {
             return CodexRegistration::Broken(format!("{} is not valid TOML: {e}", path.display()))
         }
     };
-    let Some(entry) = doc.get("mcp_servers").and_then(|t| t.get("neurostrata")) else {
+    let Some(servers) = doc.get("mcp_servers") else {
+        return CodexRegistration::Missing;
+    };
+    let Some(servers) = servers.as_table() else {
+        return CodexRegistration::Broken(format!(
+            "{}: mcp_servers is not a table",
+            path.display()
+        ));
+    };
+    let Some(entry) = servers.get("neurostrata") else {
         return CodexRegistration::Missing;
     };
     if entry.get("enabled").and_then(toml::Value::as_bool) == Some(false) {
@@ -1499,11 +1508,11 @@ fn codex_user_config_in(
         .map(|dir| dir.join("config.toml"))
 }
 
-/// A registered absolute `command` whose program is not there.
+/// A registered absolute `command` that is not a file.
 fn missing_program(command: &Option<String>) -> Option<&str> {
     command
         .as_deref()
-        .filter(|c| Path::new(c).is_absolute() && !Path::new(c).exists())
+        .filter(|c| Path::new(c).is_absolute() && !Path::new(c).is_file())
 }
 
 /// Whether a config's entry works: `Some(true)` when it does, `Some(false)`
@@ -1523,7 +1532,7 @@ fn codex_entry_works(
                 push_codex_warning(
                     warnings,
                     format!(
-                        "{} runs {c}, which does not exist; set its command to {exe_text}",
+                        "{} runs {c}, which does not exist or is not a file; set its command to {exe_text}",
                         path.display()
                     ),
                 );
@@ -1577,14 +1586,16 @@ fn wire_codex_mcp_server(
         .unwrap_or(false);
 
     if let Err(e) = refuse_symlink_components(project_root, &cfg_path) {
-        if user_registered {
-            return true;
-        }
+        let fix = if user_registered {
+            "it could override your own config's entry".to_string()
+        } else {
+            by_hand.clone()
+        };
         push_codex_warning(
             warnings,
-            format!("{} refused: {e}; {by_hand}", cfg_path.display()),
+            format!("{} refused: {e}; {fix}", cfg_path.display()),
         );
-        return false;
+        return user_registered;
     }
     let project = codex_registration(&cfg_path);
     let is_new = matches!(project, CodexRegistration::NoFile);
@@ -1648,23 +1659,39 @@ fn wire_codex_mcp_server(
                 ));
                 return false;
             }
+            if git_lists_path(project_root, ".codex/config.toml") {
+                push_codex_warning(
+                    warnings,
+                    format!(
+                        "{} was not written: a .gitignore rule keeps it listed, so git would still list it; {by_hand}",
+                        cfg_path.display()
+                    ),
+                );
+                return false;
+            }
             let command = toml::Value::String(exe_str.to_string());
             let contents = format!(
                 "# Written by neurostrata-mcp: the NeuroStrata MCP server for Codex.\n\
                  [mcp_servers.neurostrata]\ncommand = {command}\n"
             );
-            // Create only: a config saved in the meantime is never replaced.
-            let written = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&cfg_path)
-                .and_then(|mut f| std::io::Write::write_all(&mut f, contents.as_bytes()));
-            let exclude_note = "/.codex/config.toml is now in git's local exclude list, so take it out there if a config there should be committed";
+            // A whole temp file, then a hard link, which never replaces a
+            // config saved in the meantime and never leaves a part-written
+            // one at the real path.
+            let staged =
+                cfg_path.with_file_name(format!(".config.toml.neurostrata-{}", std::process::id()));
+            let written = std::fs::write(&staged, contents.as_bytes())
+                .and_then(|()| std::fs::hard_link(&staged, &cfg_path));
+            let _ = std::fs::remove_file(&staged);
+            let exclude_note = if project_root.join(".git").exists() {
+                "; /.codex/config.toml is now in git's local exclude list, so take it out there if a config there should be committed"
+            } else {
+                ""
+            };
             match written {
                 Ok(()) => true,
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                     push_codex_warning(warnings, format!(
-                        "{} appeared during the install and is left as it is; {exclude_note}; {by_hand}",
+                        "{} appeared during the install and is left as it is{exclude_note}; {by_hand}",
                         cfg_path.display()
                     ));
                     false
@@ -1672,7 +1699,7 @@ fn wire_codex_mcp_server(
                 Err(e) => {
                     push_codex_warning(
                         warnings,
-                        format!("{}: {e}; {exclude_note}; {by_hand}", cfg_path.display()),
+                        format!("{}: {e}{exclude_note}; {by_hand}", cfg_path.display()),
                     );
                     false
                 }
@@ -1703,6 +1730,21 @@ fn warn_unwritten_config(written: Option<String>, cfg_path: &Path, warnings: &mu
             cfg_path.display()
         ));
     }
+}
+
+/// Whether git would still list `rel` (relative to the checkout) as an
+/// untracked file: a `.gitignore` rule such as `!/.codex/config.toml`
+/// outranks the local exclude list. False when git cannot answer (no git,
+/// or not a checkout), where the exclude line is all there is to go on.
+fn git_lists_path(project_root: &Path, rel: &str) -> bool {
+    std::process::Command::new("git")
+        .args(["check-ignore", "-q", "--no-index", "--", rel])
+        .current_dir(project_root)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.code() == Some(1))
 }
 
 /// Add `/<rel>` to this checkout's `.git/info/exclude` once (`rel` is a path
@@ -6816,6 +6858,7 @@ export async function lifecycleHookStep(name, event) {
                 "not valid TOML",
             ),
             ("[mcp_servers]\nneurostrata = false\n", "no command or url"),
+            ("mcp_servers = \"x\"\n", "not a table"),
             (
                 "[mcp_servers.neurostrata]\ncommand = \"  \"\n",
                 "no command or url",
@@ -6875,6 +6918,9 @@ export async function lifecycleHookStep(name, event) {
     #[test]
     fn codex_install_registers_the_mcp_server() {
         let tmp = tempfile::tempdir().expect("tempdir");
+        // A checkout top, so a temp folder inside another checkout still
+        // gets the file.
+        std::fs::create_dir_all(tmp.path().join(".git")).expect("create .git");
         std::fs::create_dir_all(tmp.path().join(".codex")).expect("create .codex");
         let report = auto_install_detected_plugins(
             tmp.path(),
@@ -7030,6 +7076,85 @@ export async function lifecycleHookStep(name, event) {
         assert!(!tmp.path().join(".codex/config.toml").exists());
         assert!(
             warnings.iter().any(|w| w.contains("local exclude list")),
+            "{warnings:?}"
+        );
+    }
+
+    /// A directory named as the program does not count as working.
+    #[test]
+    fn codex_mcp_server_names_a_directory_command() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let cfg = tmp.path().join(".codex/config.toml");
+        std::fs::create_dir_all(cfg.parent().unwrap()).unwrap();
+        std::fs::write(&cfg, codex_entry(tmp.path())).unwrap();
+        let mut warnings = Vec::new();
+        assert!(!wire_codex_mcp_server(
+            tmp.path(),
+            Path::new("/x/neurostrata-mcp"),
+            None,
+            &mut warnings
+        ));
+        assert!(
+            warnings.iter().any(|w| w.contains("is not a file")),
+            "{warnings:?}"
+        );
+    }
+
+    /// A refused project config is reported even when the user config
+    /// registers the server: the project file could still override it.
+    #[cfg(unix)]
+    #[test]
+    fn codex_mcp_server_reports_a_refused_project_config_despite_the_user_config() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let outside = tempfile::tempdir().expect("tempdir");
+        std::os::unix::fs::symlink(outside.path(), tmp.path().join(".codex")).unwrap();
+        let exe = tmp.path().join("neurostrata-mcp");
+        std::fs::write(&exe, b"").unwrap();
+        let user = tmp.path().join("codex-home/config.toml");
+        std::fs::create_dir_all(user.parent().unwrap()).unwrap();
+        std::fs::write(&user, codex_entry(&exe)).unwrap();
+        let mut warnings = Vec::new();
+        assert!(wire_codex_mcp_server(
+            tmp.path(),
+            &exe,
+            Some(&user),
+            &mut warnings
+        ));
+        assert!(
+            warnings.iter().any(|w| w.contains("refused")),
+            "{warnings:?}"
+        );
+    }
+
+    /// A `.gitignore` rule that keeps the file listed outranks the local
+    /// exclude list, so the config is not written.
+    #[test]
+    fn codex_mcp_server_is_not_written_when_git_would_still_list_it() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let init = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(tmp.path())
+            .status();
+        if !init.is_ok_and(|s| s.success()) {
+            eprintln!("git is not available; skipped");
+            return;
+        }
+        std::fs::write(tmp.path().join(".gitignore"), "!/.codex/config.toml\n").unwrap();
+        std::fs::create_dir_all(tmp.path().join(".codex")).unwrap();
+        let exe = tmp.path().join("neurostrata-mcp");
+        std::fs::write(&exe, b"").unwrap();
+        let mut warnings = Vec::new();
+        assert!(!wire_codex_mcp_server(
+            tmp.path(),
+            &exe,
+            None,
+            &mut warnings
+        ));
+        assert!(!tmp.path().join(".codex/config.toml").exists());
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("git would still list it")),
             "{warnings:?}"
         );
     }
