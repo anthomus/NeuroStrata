@@ -831,6 +831,30 @@ test('a base64 key after a URL in unspaced text is still a key', () => {
   )
 })
 
+test('a network share path in inline code is refused', () => {
+  assert.ok(
+    privacyProblems('see `\\\\fileserver\\share`', fakeRun({ scenarios: [] }))
+      .length > 0
+  )
+})
+
+test('a long token before an empty password is refused', () => {
+  assert.ok(
+    privacyProblems(
+      'see https://abcdefghijklmnopqrstuvwx:@github.com/org/repo.git',
+      fakeRun({ scenarios: [] })
+    ).length > 0
+  )
+})
+
+test('a killed run says so on its pages', () => {
+  const run = fakeRun({ scenarios: [] })
+  run.problems = ['the run was killed before it finished']
+  run.missing = []
+  const page = render(run).get('claude-code.md')
+  assert.match(page, /^> The run was killed before it finished\.$/m)
+})
+
 test('a public repository URL is no key', () => {
   assert.deepEqual(
     privacyProblems(
@@ -1949,7 +1973,7 @@ test('requests refused at the capture limit make the run partial', async () => {
   const run = await loadRun(dir, { partial: true })
   assert.match(
     render(run).get('claude-code.md'),
-    /Partial run[\s\S]*1 request was refused at the capture limit/
+    /^> 1 request was refused at the capture limit\.$/m
   )
 })
 

@@ -117,7 +117,11 @@ export async function loadRun(dir, { partial = false } = {}) {
   const missing = planned.map((p) => p.key).filter((k) => outcomes[k] !== 'ran')
   const problems = []
   if (manifest.state !== 'complete')
-    problems.push(`the run was ${manifest.state}`)
+    problems.push(
+      manifest.state === 'running'
+        ? 'the run was killed before it finished'
+        : `the run was ${manifest.state}`
+    )
   const failed = planned.filter((p) => outcomes[p.key] === 'failed to run')
   if (failed.length)
     problems.push(`${failed.map((p) => p.key).join(', ')} failed to run`)
@@ -617,7 +621,7 @@ export function render(run) {
       out.push('> **Partial run.**')
       for (const r of reasons)
         if (!/ did not run whole$| failed to run$|--skip /.test(r))
-          out.push(`> The ${esc(r.replace(/^(?:its|the) /, ''))}.`)
+          out.push(`> ${esc(r[0].toUpperCase() + r.slice(1))}.`)
       if (run.skipped.length)
         out.push(`> Started with --skip ${esc(run.skipped.join(','))}.`)
       const mine = run.missing.filter((k) =>
@@ -874,7 +878,7 @@ export function privacyProblems(text, run) {
       // user:password@ or :password@, or a lone token of 20 or more
       // characters before @ (a plain user name such as git@ stays allowed),
       // all before any ? or #, so an @ in a query string is no user name.
-      /\b[a-z][a-z0-9+.-]*:\/\/(?:[^\s/:@?#]*:[^\s/@?#]+|[^\s/:@?#]{20,})@/i,
+      /\b[a-z][a-z0-9+.-]*:\/\/(?:[^\s/:@?#]*:[^\s/@?#]+|[^\s/:@?#]{20,}:?)@/i,
       'a URL with credentials'
     ],
     [KEY_SHAPE, 'something shaped like a key']
@@ -891,7 +895,11 @@ export function privacyProblems(text, run) {
     // that holds only part of a key still hides it.
     const hidden = keyPositions(line)
     for (const [pattern, what] of checks) {
-      const m = pattern.exec(line)
+      // A network share path loses a backslash to markdown unescaping, so
+      // the Windows check also reads the line as written.
+      const m =
+        pattern.exec(line) ??
+        (what === 'a Windows path' ? pattern.exec(raw) : null)
       if (!m) continue
       // A key or a credential is shown only by its first characters; in
       // other matches any user name or password in a URL is left out and
