@@ -1956,12 +1956,17 @@ fn keyword_matches_missing(mode: &str) -> String {
 }
 
 /// What a file lookup says when a busy store refused its side-link reads.
-fn side_links_missing(paths: &[&str]) -> String {
+/// `tail` ends the sentence: the lookup's own reply asks for its arguments
+/// again; a file touch never called the lookup, so it has none to repeat.
+fn side_links_missing(paths: &[&str], tail: &str) -> String {
     format!(
-        "Side links are missing because the database was busy. To get them, call neurostrata_memories_for_file for {}.",
+        "Side links are missing because the database was busy. To get them, call neurostrata_memories_for_file for {}{tail}.",
         paths.join(", ")
     )
 }
+
+/// The end of [`side_links_missing`] in a file lookup's own reply.
+const SAME_LOOKUP_ARGS: &str = ", with the same arguments as before";
 
 /// [`side_links_missing`] for a file touch, naming the paths that fit in
 /// `max` characters. The line itself always goes out, as pointers do.
@@ -1975,7 +1980,7 @@ fn touch_links_note(paths: &[&str], max: usize) -> String {
                 "each other file touched"
             });
         }
-        format!("[NeuroStrata] {}", side_links_missing(&named))
+        format!("[NeuroStrata] {}", side_links_missing(&named, ""))
     };
     (1..=paths.len())
         .rev()
@@ -5486,7 +5491,7 @@ async fn handle_memories_for_file(arguments: Value, store: Arc<dyn VectorStore>)
             }
             if retrieval.bridges_busy {
                 response["side_links_missing"] =
-                    serde_json::json!(side_links_missing(&[original_path]));
+                    serde_json::json!(side_links_missing(&[original_path], SAME_LOOKUP_ARGS));
             }
             // An absolute path says what it was looked up as, so a miss on a
             // file outside every known root is visible rather than silent.
@@ -38505,14 +38510,20 @@ mod context_plan_tests {
             let reply = handle_memories_for_file(args, store.clone()).await;
             serde_json::from_str::<Value>(&reply).expect("lookup json")
         };
-        let line = side_links_missing(&["src/one.rs"]);
+        let line = side_links_missing(&["src/one.rs"], "");
+        let asked = side_links_missing(&["src/one.rs"], SAME_LOOKUP_ARGS);
+        assert_eq!(
+            asked,
+            "Side links are missing because the database was busy. To get them, call \
+             neurostrata_memories_for_file for src/one.rs, with the same arguments as before."
+        );
         assert!(lookup().await.get("side_links_missing").is_none());
         let quiet = touch(&store, &ledger, &["src/one.rs"], json!({})).await;
         assert!(quiet.get("overflow").is_none(), "{quiet}");
 
         refuse("side links");
         let short = lookup().await;
-        assert_eq!(short["side_links_missing"], json!(line), "{short}");
+        assert_eq!(short["side_links_missing"], json!(asked), "{short}");
         assert_eq!(short["memories"][0]["id"], "rule:a", "{short}");
         assert!(
             short["suppressed_reason"]
@@ -38527,6 +38538,7 @@ mod context_plan_tests {
         assert_ids(&first, "memories", &["rule:a"]);
         let overflow = first["overflow"].as_str().unwrap_or_default();
         assert!(overflow.contains(&line), "{first}");
+        assert!(!overflow.contains("same arguments"), "{first}");
         assert!(overflow.contains("src/seventh.rs"), "{first}");
         let again = touch(&store, &ledger, &["src/one.rs"], s1).await;
         assert!(again.get("overflow").is_none(), "{again}");
