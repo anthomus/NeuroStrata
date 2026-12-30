@@ -37,7 +37,10 @@ function createMockDaemonServer({
   oldPlanner = false,
   taskListMode = 'ok',
   conceptualBridges = null,
-  goldenRulesPrompt = null
+  goldenRulesPrompt = null,
+  // (args, callNumber) => reply object, or { rpcError: true }, or
+  // { delayMs, reply }: answers each task_list call on its own.
+  taskListReply = null
 } = {}) {
   const counters = {
     memoriesForFile: 0,
@@ -145,6 +148,26 @@ function createMockDaemonServer({
           if (name === 'neurostrata_task_list') {
             counters.taskList++
             counters.taskListArgs.push(params.arguments ?? {})
+            if (taskListReply) {
+              const r = taskListReply(params.arguments ?? {}, counters.taskList)
+              if (r?.rpcError) {
+                respond(null, { code: -32000, message: 'task_list exploded' })
+                return
+              }
+              const send = (body) =>
+                respond({
+                  content: [
+                    {
+                      type: 'text',
+                      text:
+                        typeof body === 'string' ? body : JSON.stringify(body)
+                    }
+                  ]
+                })
+              if (r?.delayMs) setTimeout(() => send(r.reply), r.delayMs)
+              else send(r)
+              return
+            }
             if (taskListMode === 'rpc-error') {
               respond(null, { code: -32000, message: 'task_list exploded' })
               return

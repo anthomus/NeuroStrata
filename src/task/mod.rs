@@ -12762,7 +12762,8 @@ async fn task_list_with_warnings(
         .collect();
 
     // Enhancement 1: stateless plugins (cli-hook.mjs, resumed sessions) resolve
-    // the active task's id + subagent_prompt_injection in one task_list call.
+    // the active task's id from a lean task_list call, then ask for that one
+    // task's subagent_prompt_injection with a second call narrowed to its id.
     // For InProgress tasks: if cached subagent_prompt_injection starts with the
     // standard header "### NeuroStrata Task & Graph Context", ALWAYS recompute
     // via build_task_graph_context (so archived rules / new rules are reflected).
@@ -15218,7 +15219,7 @@ used only when anchoring to specific files or code symbols; correct outdated
 records via `neurostrata_supersede_memory`; never bulk-delete).
 - **Graph-First Lookup:** Before blind `grep`/`glob` or editing files, query `neurostrata_memories_for_file`, `neurostrata_related`, `neurostrata_trace_call_chain`, `neurostrata_impact_analysis`, `neurostrata_search_memory` (`mode`: `"hybrid"` (default), `include_references`: true), or `neurostrata_sparql_query` for `GOVERNS`, `DEPENDS_ON`, and AST `calls`/`imports` edges.
 - **Subagent Prompt Propagation:** Subagents start with a blank context window. Write the Graph-First rule into your session plan on init, and paste the `subagent_prompt_injection` block returned by `neurostrata_task_claim` into EVERY subagent prompt you spawn.
-- **Task Brief Again:** Need a claimed task's brief again (a new subagent, or after a compaction)? Call `neurostrata_task_list` with `status: "in_progress"`, `query: "<task id>"` and `include_prompt_injection: true`; without `query` you get every active task's brief.
+- **Task Brief Again:** Need a claimed task's brief again (a new subagent, or after a compaction)? Call `neurostrata_task_list` with `status: "in_progress"`, `id: "<task id>"`, `query: "<task id>"` and `include_prompt_injection: true`, and use the row whose `id` is exactly that task id. `id` lists that one task; `query` narrows the listing on a daemon too old to know `id`, where tasks that mention the id come back too. Without either you get every active task's brief.
 - **Zero-Touch Harness Plugin Auto-Install & Hooks:** On init (`neurostrata_bootstrap`, `neurostrata_task_setup`, and `neurostrata_get_snapshot`), NeuroStrata automatically detects the active CLI/terminal agent harness (`opencode`, `openclaw`, `claude`, `hermes`, `codex`, `github-cli`), installs/wires the zero-dependency plugin under `.NeuroStrata/plugins/<harness>/`, and self-heals both `.git/hooks/pre-push` and `.git/hooks/pre-commit`.
 
 ## 5. Task vs procedure (do not confuse)
