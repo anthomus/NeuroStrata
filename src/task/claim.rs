@@ -1266,13 +1266,16 @@ pub fn claim_view(c: &Claim, state: KernelClaimState) -> Value {
 /// task_claim and task_get send the view this way by default: agents did not
 /// use the past holders, which cost every reply (owner, 29 Dec 2026;
 /// task neurostrata-bmdc). task_get with `include_history: true` returns them.
-/// A missing or non-array `history` is counted as `null`, not 0: a view that
-/// lost its history must not read as one with no past holders.
+/// The count is `null`, not 0, when the history is unknown: the stored claim
+/// was unreadable (`corrupt_downgraded`, whose fallback views carry an empty
+/// list), or the view has no `history` array.
 pub fn leave_out_history(view: &mut Value) {
     if let Some(obj) = view.as_object_mut() {
+        let corrupt = obj.get("corrupt_downgraded") == Some(&Value::Bool(true));
         let count = obj
             .remove("history")
-            .and_then(|h| h.as_array().map(Vec::len));
+            .and_then(|h| h.as_array().map(Vec::len))
+            .filter(|_| !corrupt);
         obj.insert("history_count".to_string(), json!(count));
     }
 }
@@ -3305,6 +3308,13 @@ mod tests {
         let mut v = json!({ "history": [] });
         leave_out_history(&mut v);
         assert_eq!(v, json!({ "history_count": 0 }));
+        // An unreadable stored claim: its fallback view has an empty list.
+        let row = json!({"claim": {"holder": 7}, "assignee": "me",
+                         "session_id": "S1", "updated_at": ts(5)});
+        let mut v = view_of(Some(&row), NOW);
+        assert_eq!(v["corrupt_downgraded"], true, "{v}");
+        leave_out_history(&mut v);
+        assert_eq!(v["history_count"], Value::Null, "{v}");
         for odd in [
             json!({}),
             json!({ "history": "x" }),
