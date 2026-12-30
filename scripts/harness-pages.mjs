@@ -858,7 +858,9 @@ export function privacyProblems(text, run) {
       // any key is cut short the same way.
       const shown = /key|credentials/.test(what)
         ? `${m[0].trim().slice(0, 6)}…`
-        : [...m[0]]
+        : // By UTF-16 index, as matchAll counts.
+          m[0]
+            .split('')
             .map((ch, c) => (hidden.has(m.index + c) ? '…' : ch))
             .join('')
             .replace(/…+/g, '…')

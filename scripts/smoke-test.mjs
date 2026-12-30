@@ -2894,6 +2894,8 @@ await check(
 
 await Promise.race([installing, sleep(1000)])
 await stopAll()
+// A stop signal owns the rest of the shutdown: it saves the logs and exits.
+if (stopping) await new Promise(() => {})
 // A planned session that never started (a check it needs failed) is skipped.
 for (const { key } of planned)
   if (!manifest.data.outcomes[key]) manifest.ran(key, 'skipped')

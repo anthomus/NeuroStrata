@@ -758,6 +758,17 @@ test('a key a local URL path holds only in part is still hidden', () => {
   assert.ok(!found.some((p) => p.includes('GhIjKlMnOpQrSt')), found.join('\n'))
 })
 
+test('a character outside the BMP before a key does not shift its masking', () => {
+  const key = 'AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcd'
+  const found = privacyProblems(
+    `see /tmp/𠀀𠀀/${key}`,
+    fakeRun({ scenarios: [] })
+  )
+  assert.ok(found.length > 0)
+  // The match starts at the slash, so five key characters show, never six.
+  assert.ok(!found.some((p) => p.includes(key.slice(0, 6))), found.join('\n'))
+})
+
 test('a public repository URL is no key', () => {
   assert.deepEqual(
     privacyProblems(
