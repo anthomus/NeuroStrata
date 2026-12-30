@@ -1989,19 +1989,20 @@ fn touch_links_tail(namespace: &str, project_root: Option<&str>) -> String {
 /// [`side_links_missing`] for a file touch, naming the paths that fit in
 /// `max` characters, ended by `tail` ([`touch_links_tail`]). The line itself
 /// always goes out, as pointers do.
+/// A path as a file-touch line names it: a path with a line break, with
+/// ", " that would read as two paths, or starting with a quote is written
+/// as a JSON string, so the line stays one line and one list and a quoted
+/// path cannot be mistaken for another.
+fn touch_line_path(path: &str) -> String {
+    if path.contains(", ") || path.starts_with('"') || path.chars().any(char::is_control) {
+        serde_json::to_string(path).unwrap_or_default()
+    } else {
+        path.to_string()
+    }
+}
+
 fn touch_links_note(paths: &[&str], max: usize, tail: &str) -> String {
-    // A path with a line break, or with ", " that would read as two paths,
-    // is written as a JSON string, so the line stays one line and one list.
-    let written: Vec<String> = paths
-        .iter()
-        .map(|path| {
-            if path.contains(", ") || path.chars().any(char::is_control) {
-                serde_json::to_string(path).unwrap_or_default()
-            } else {
-                (*path).to_string()
-            }
-        })
-        .collect();
+    let written: Vec<String> = paths.iter().map(|path| touch_line_path(path)).collect();
     let paths: Vec<&str> = written.iter().map(String::as_str).collect();
     let note = |shown: &[&str]| {
         let mut named = shown.to_vec();
@@ -2438,13 +2439,22 @@ fn file_touch_render(
         })
         .sum();
     let links_cap = FILE_TOUCH_OVERFLOW_CHARS.min(max_chars.saturating_sub(headings));
-    // The overflow line gets what is left of the budget, up to its cap.
+    let left_out_note = (!not_looked_up.is_empty()).then(|| {
+        let named: Vec<String> = not_looked_up.iter().map(|path| touch_line_path(path)).collect();
+        format!(
+            "[NeuroStrata] {} more files not looked up (at most {FILE_TOUCH_MAX_FILES} per call): {}. Call neurostrata_memories_for_file for each file.",
+            not_looked_up.len(),
+            named.join(", ")
+        )
+    });
+    // The overflow line gets the room it takes (with its line break), up to
+    // its cap and to what is left of the budget.
     let overflow_for = |max_chars: usize| {
-        if !not_looked_up.is_empty() {
-            FILE_TOUCH_OVERFLOW_CHARS.min(max_chars.saturating_sub(headings))
-        } else {
-            0
-        }
+        left_out_note.as_ref().map_or(0, |note| {
+            (units(note) + 1)
+                .min(FILE_TOUCH_OVERFLOW_CHARS)
+                .min(max_chars.saturating_sub(headings))
+        })
     };
     let budget_for = |max_chars: usize| {
         max_chars
@@ -2591,12 +2601,7 @@ fn file_touch_render(
         }
     }
     let mut reply = serde_json::json!({"files": files});
-    if !not_looked_up.is_empty() {
-        let note = format!(
-            "[NeuroStrata] {} more files not looked up (at most {FILE_TOUCH_MAX_FILES} per call): {}. Call neurostrata_memories_for_file for each file.",
-            not_looked_up.len(),
-            not_looked_up.join(", ")
-        );
+    if let Some(note) = &left_out_note {
         let mut cut = String::new();
         for c in note.chars() {
             if units(&cut) + c.len_utf16() + 1 > overflow_chars {
@@ -38780,6 +38785,10 @@ mod context_plan_tests {
         let odd = touch_links_note(&["a\nb.rs", "c, d.rs", "e.rs"], 1000, "");
         assert!(!odd.contains('\n'), "{odd}");
         assert!(odd.ends_with(r#"for "a\nb.rs", "c, d.rs", e.rs."#), "{odd}");
+        // A path that starts with a quote is quoted too, so it never reads
+        // as another path's JSON form.
+        assert_ne!(touch_line_path("a\nb.rs"), touch_line_path(r#""a\nb.rs""#));
+        assert_eq!(touch_line_path(r#""a""#), r#""\"a\"""#);
         assert_eq!(touch_links_tail("ns", None), ", with namespace \"ns\"");
         // A quote or line break in the root stays inside its JSON string.
         let tail = touch_links_tail("ns", Some("/w/a\"b\nc"));
@@ -38809,6 +38818,26 @@ mod context_plan_tests {
     /// is left out, so the plugin can tell the line from memory text.
     #[test]
     fn the_files_left_out_line_keeps_its_count_or_goes() {
+        // The line takes the room it needs, not its whole cap: a busy rule
+        // that fits beside both lines goes whole.
+        let entry = serde_json::json!({"path": "a", "memories": [], "not_shown": [], "side_links_missing": true});
+        let row = serde_json::json!({"id": "r", "memory_type": "rule", "content": "x".repeat(430), "delivery_key": "r#k", "side_links_missing": true});
+        let (reply, _) = file_touch_render(
+            &[entry],
+            &[vec![row]],
+            &["g, h.rs"],
+            &std::collections::HashSet::new(),
+            1000,
+            false,
+            "",
+        );
+        assert_eq!(touched_ids(&reply, 0, "memories"), ["r"], "{reply}");
+        let overflow = reply["overflow"].as_str().unwrap_or_default();
+        assert!(overflow.starts_with("[NeuroStrata] Side links"), "{reply}");
+        assert!(
+            overflow.contains(r#"1 more files not looked up (at most 6 per call): "g, h.rs"."#),
+            "{reply}"
+        );
         let none = std::collections::HashSet::new();
         let mut sent_some = false;
         for max in 1..200 {
