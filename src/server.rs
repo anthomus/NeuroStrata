@@ -2453,61 +2453,32 @@ fn file_touch_render(
             left_out_named.join(", ")
         )
     });
-    // The files-left-out line that fits in `room` characters (its line
-    // break included), whole paths only, so a quoted path is never cut
-    // open: the full line, else the first paths that fit and how many more,
-    // else the count alone, cut short only then. One pass over the paths.
-    let left_out_line = |room: usize| -> Option<String> {
-        let note = left_out_note.as_ref()?;
-        let fits = |len: usize| len < room;
-        if fits(units(note)) {
-            return Some(note.clone());
-        }
-        let call = " Call neurostrata_memories_for_file for each.";
-        let total = left_out_named.len();
-        let mut listed = 0;
-        let mut shown = 0;
-        for (n, path) in left_out_named.iter().enumerate().take(total - 1) {
-            listed += units(path) + if n > 0 { 2 } else { 0 };
-            let more = format!(", and {} more.", total - n - 1);
-            if !fits(units(&left_out_head) + 2 + listed + units(&more) + units(call)) {
-                break;
-            }
-            shown = n + 1;
-        }
-        if shown > 0 {
-            return Some(format!(
-                "{left_out_head}: {}, and {} more.{call}",
-                left_out_named[..shown].join(", "),
-                total - shown
-            ));
-        }
-        let alone = format!("{left_out_head}.{call}");
-        if fits(units(&alone)) {
-            return Some(alone);
-        }
+    let left_out_alone = format!("{left_out_head}. Call neurostrata_memories_for_file for each.");
+    // The count alone, cut to `room` characters (its line break included);
+    // a cut that loses the count says nothing an agent can use, and the
+    // plugin could not tell it from memory text.
+    let left_out_cut = |room: usize| -> Option<String> {
         let mut cut = String::new();
         for c in left_out_head.chars() {
-            if !fits(units(&cut) + c.len_utf16()) {
+            if units(&cut) + c.len_utf16() >= room {
                 break;
             }
             cut.push(c);
         }
-        // A cut that loses the count says nothing an agent can use, and the
-        // plugin could not tell it from memory text.
-        cut.starts_with(&format!("[NeuroStrata] {total}"))
+        cut.starts_with(&format!("[NeuroStrata] {}", not_looked_up.len()))
             .then_some(cut)
     };
-    // The overflow line gets the room the line it sends takes, within its
-    // cap and what is left of the budget.
-    let overflow_for = |max_chars: usize| {
-        left_out_line(FILE_TOUCH_OVERFLOW_CHARS.min(max_chars.saturating_sub(headings)))
-            .map_or(0, |line| units(&line) + 1)
-    };
-    let budget_for = |max_chars: usize| {
-        max_chars
-            .saturating_sub(headings)
-            .saturating_sub(overflow_for(max_chars))
+    // The files-left-out line that fits in `room`: whole paths only, so a
+    // quoted path is never cut open.
+    let left_out_within = |room: usize, named: bool| -> Option<String> {
+        let note = left_out_note.as_ref()?;
+        if named && units(note) < room {
+            Some(note.clone())
+        } else if units(&left_out_alone) < room {
+            Some(left_out_alone.clone())
+        } else {
+            left_out_cut(room)
+        }
     };
     // Every file's first memory, then every file's second; a memory that
     // governs two touched files is dealt once, for the first.
@@ -2541,6 +2512,42 @@ fn file_touch_render(
             .filter(|(n, entry)| entry["side_links_missing"] == true && sent_whole.contains(n))
             .filter_map(|(_, entry)| entry["path"].as_str())
             .collect()
+    };
+    // The files-left-out line names the paths only when that costs no memory
+    // sent whole; else it gives the count and the call. Its room is set once,
+    // so a shorter missing-links line always leaves more for the memories.
+    let left_out_room = FILE_TOUCH_OVERFLOW_CHARS.min(max_chars.saturating_sub(headings));
+    let reserve_of = |line: &Option<String>| line.as_ref().map_or(0, |line| units(line) + 1);
+    // What goes whole beside a left-out line of `reserve` characters,
+    // counting the missing-links line the deal then needs.
+    let whole_beside_left_out = |reserve: usize| -> Vec<String> {
+        let room = max_chars.saturating_sub(headings).saturating_sub(reserve);
+        let (mut whole, _) = split_whole_within(dealt.clone(), room);
+        let lack = lacking_links(&whole);
+        if !lack.is_empty() {
+            let links = units(&touch_links_note(&lack, 0, links_tail)) + 1;
+            whole = split_whole_within(dealt.clone(), room.saturating_sub(links)).0;
+        }
+        whole
+            .iter()
+            .filter_map(|row| row["id"].as_str().map(String::from))
+            .collect()
+    };
+    let named_line = left_out_within(left_out_room, true);
+    let count_line = left_out_within(left_out_room, false);
+    let left_out_line = if named_line != count_line
+        && whole_beside_left_out(reserve_of(&named_line))
+            != whole_beside_left_out(reserve_of(&count_line))
+    {
+        count_line
+    } else {
+        named_line
+    };
+    let overflow_reserve = reserve_of(&left_out_line);
+    let budget_for = |max_chars: usize| {
+        max_chars
+            .saturating_sub(headings)
+            .saturating_sub(overflow_reserve)
     };
     // A memory goes whole only with room left for the pointer of every
     // memory after it, so the lines stay within the budget; every memory
@@ -2631,7 +2638,6 @@ fn file_touch_render(
     let lack_links = lacking_links(&whole);
     let links_note = (!lack_links.is_empty())
         .then(|| touch_links_note(&lack_links, links_chars.saturating_sub(1), links_tail));
-    let overflow_chars = overflow_for(max_chars.saturating_sub(links_chars));
     let mut sent: Vec<String> = Vec::new();
     let mut files = files.to_vec();
     for row in whole {
@@ -2649,7 +2655,14 @@ fn file_touch_render(
         }
     }
     let mut reply = serde_json::json!({"files": files});
-    if let Some(line) = left_out_line(overflow_chars) {
+    // In a budget too small for both lines, the left-out line takes what the
+    // missing-links line leaves.
+    let room_left = left_out_room.min(max_chars.saturating_sub(headings + links_chars));
+    let left_out_line = match left_out_line {
+        Some(line) if units(&line) >= room_left => left_out_within(room_left, false),
+        line => line,
+    };
+    if let Some(line) = left_out_line {
         reply["overflow"] = serde_json::json!(line);
     }
     // The plugins show `overflow` as it is, so the line goes there.
@@ -38886,7 +38899,7 @@ mod context_plan_tests {
                 // A quoted path is never cut open.
                 assert_eq!(line.matches('"').count() % 2, 0, "{max}: {line}");
                 shortened |=
-                    line.contains(": x.rs, and 1 more. Call neurostrata_memories_for_file");
+                    line.ends_with("per call). Call neurostrata_memories_for_file for each.");
                 sent_some = true;
             }
         }
@@ -38912,7 +38925,7 @@ mod context_plan_tests {
             ),
             "{reply}"
         );
-        // Many left-out paths: one pass, and the line stays within its cap.
+        // Many left-out paths: the line stays within its cap and names the call.
         let many: Vec<String> = (0..10_000).map(|n| format!("{n:0>100}")).collect();
         let many: Vec<&str> = many.iter().map(String::as_str).collect();
         let (reply, _) = file_touch_render(&[], &[], &many, &none, 6500, false, "");
@@ -38922,9 +38935,57 @@ mod context_plan_tests {
             "{line}"
         );
         assert!(
-            line.contains("more. Call neurostrata_memories_for_file"),
+            line.contains("per call). Call neurostrata_memories_for_file"),
             "{line}"
         );
+        // The paths are named only when that costs no memory sent whole.
+        let entry = |path: &str, busy: bool| serde_json::json!({"path": path, "memories": [], "not_shown": [], "side_links_missing": busy});
+        let rule = |n: usize, busy: bool| serde_json::json!({"id": "r", "memory_type": "rule", "content": "x".repeat(n), "delivery_key": "r#k", "side_links_missing": busy});
+        let long = "q".repeat(200);
+        let (tight, _) = file_touch_render(
+            &[entry("a", false)],
+            &[vec![rule(100, false)]],
+            &[long.as_str()],
+            &none,
+            354,
+            false,
+            "",
+        );
+        assert_eq!(touched_ids(&tight, 0, "memories"), ["r"], "{tight}");
+        assert!(
+            tight["overflow"]
+                .as_str()
+                .is_some_and(|o| !o.contains(&long)),
+            "{tight}"
+        );
+        let (roomy, _) = file_touch_render(
+            &[entry("a", false)],
+            &[vec![rule(100, false)]],
+            &[long.as_str()],
+            &none,
+            6500,
+            false,
+            "",
+        );
+        assert!(
+            roomy["overflow"]
+                .as_str()
+                .is_some_and(|o| o.contains(&long)),
+            "{roomy}"
+        );
+        // A shorter missing-links line never leaves less for the memories.
+        let path = "p".repeat(60);
+        let omitted = "o".repeat(235);
+        let (both, _) = file_touch_render(
+            &[entry(&path, true)],
+            &[vec![rule(128, true)]],
+            &[omitted.as_str()],
+            &none,
+            617,
+            false,
+            r#", with namespace "n""#,
+        );
+        assert_eq!(touched_ids(&both, 0, "memories"), ["r"], "{both}");
     }
 
     /// The missing-links line keeps a file-touch reply within its budget
