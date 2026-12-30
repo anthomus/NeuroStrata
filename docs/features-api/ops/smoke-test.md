@@ -203,10 +203,11 @@ It writes all pages in one step, and refuses every page if any page holds:
   and `>`, and no space.
   After a public URL host, only a path under `/Users`, `/home` or `/root`
   counts, or one right after `=`, `:`, `,` or another separator, as in
-  `?next=/api/v1`. After a local host, any path counts: `file://`,
+  `?next=/api/v1`. After a local host in a URL (after `//`), any path counts: `file://`,
   `localhost` or `localhost.`, `127.x` written as two to four numbers such
   as `127.1` (with or without a trailing dot), or the IPv6 loopback `[::1]`,
   also written in full or IPv4-mapped, even after a user name.
+- A Windows path: a drive letter with `:\`, or `\\` and a server name.
 - A URL with a password (with or without a user name), or a token of 20 or
   more characters before `@`. An `@` after `?` or `#` is not one.
 - A common key shape: `sk-`, GitHub's `ghp_`, `gho_`, `ghu_`, `ghs_`,

@@ -216,6 +216,23 @@ test('stopping a run records it before and after the harnesses stop', async () =
   fs.rmSync(dir, { recursive: true, force: true })
 })
 
+test('stopping a run records it again even when the stop fails', async () => {
+  const dir = tmp()
+  const results = new Map([['claude rules', 'FAIL']])
+  const capture = { incomplete: false, lines: 4 }
+  const finish = finisher(started(dir), capture, results)
+  await assert.rejects(
+    stopRun(finish, async () => {
+      capture.lines = 6
+      throw new Error('stop failed')
+    }),
+    /stop failed/
+  )
+  assert.equal(read(dir).capture_lines, 6)
+  assert.deepEqual(read(dir).failed_checks, ['claude rules'])
+  fs.rmSync(dir, { recursive: true, force: true })
+})
+
 test('end records the failed checks', () => {
   const dir = tmp()
   started(dir).end('complete', { failedChecks: ['claude rules'] })

@@ -1448,6 +1448,10 @@ test('a session that ran in part is not called not run', async () => {
   )
   assert.match(page, /Ran in part: first/)
   assert.ok(!/Not run: first/.test(page))
+  assert.match(
+    page,
+    /its driver reported trouble, so later requests may be missing/
+  )
 })
 
 test('a session cut off before its outcome, with requests, ran in part', async () => {
