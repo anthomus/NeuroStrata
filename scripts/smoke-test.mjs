@@ -2609,6 +2609,8 @@ process.on('uncaughtException', async (e) => {
     console.log(`the script failed: ${e.stack}`)
     finish('interrupted')
     await stopAll().catch(() => {})
+    // Checks that failed while the run stopped.
+    finish('interrupted')
     console.log(`logs are in ${saveLogs()}`)
   } finally {
     process.exit(1)
@@ -2622,6 +2624,8 @@ for (const signal of ['SIGINT', 'SIGTERM'])
     stopping = true
     finish('interrupted')
     await stopAll()
+    // Checks that failed while the run stopped.
+    finish('interrupted')
     console.log(`stopped by ${signal}; logs are in ${saveLogs()}`)
     process.exit(1)
   })

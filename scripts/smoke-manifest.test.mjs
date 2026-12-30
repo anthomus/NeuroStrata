@@ -173,6 +173,22 @@ test('the run finisher records the checks failed by the time the run stops', () 
   fs.rmSync(dir, { recursive: true, force: true })
 })
 
+test('finishing a stopped run again records checks that failed while it stopped', () => {
+  const dir = tmp()
+  const results = new Map([['claude rules', 'FAIL']])
+  const finish = finisher(
+    started(dir),
+    { incomplete: false, lines: 1 },
+    results
+  )
+  finish('interrupted')
+  results.set('codex rules', 'FAIL')
+  finish('interrupted')
+  assert.equal(read(dir).state, 'interrupted')
+  assert.deepEqual(read(dir).failed_checks, ['claude rules', 'codex rules'])
+  fs.rmSync(dir, { recursive: true, force: true })
+})
+
 test('end records the failed checks', () => {
   const dir = tmp()
   started(dir).end('complete', { failedChecks: ['claude rules'] })

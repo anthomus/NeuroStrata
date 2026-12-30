@@ -2044,7 +2044,12 @@ test('a refused credential is shown only by its first characters', () => {
   assert.ok(!problems.some((p) => p.includes(token)), problems.join('\n'))
   for (const [text, secret] of [
     ['see redis://:examplepassword@localhost:6379/0/1', 'examplepassword'],
-    ['see https://bob:hunter2@example.com/home/bob', 'hunter2']
+    ['see https://bob:hunter2@example.com/home/bob', 'hunter2'],
+    // A key inside a refused path is cut short there too.
+    [
+      'see http://localhost/tmp/ghp_123456789012345678901234567890123456',
+      '123456789012345678901234567890123456'
+    ]
   ]) {
     const found = privacyProblems(text, fakeRun({ scenarios: [] }))
     assert.ok(found.length > 0, text)
@@ -2080,7 +2085,9 @@ test('loopback aliases, more prefix characters and a token before @ are caught',
     'see https://example.com/login?next=/api/v1',
     // Folder names need not be ASCII.
     'see http://localhost/项目/repo',
-    'see /home/项目/work'
+    'see /home/项目/work',
+    'see http://localhost/C++/repo',
+    'see file:///C++/repo'
   ])
     assert.ok(privacyProblems(text, run).length > 0, text)
   for (const text of [

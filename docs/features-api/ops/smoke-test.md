@@ -185,7 +185,8 @@ The page script needs no container, network or program. It refuses a run
 that was interrupted, used `--skip`, had a session fail to run, or lost
 capture lines, or had requests refused at the capture limit; `--partial`
 makes pages anyway, marked "Partial run". Each page names the checks that
-failed for its harness in that run, so two runs give the same pages only
+failed for its harness in that run (for a run that stopped early, only
+those that had failed by then), so two runs give the same pages only
 when the same checks fail for each harness; a check that belongs to no
 harness, such as `stop`, shows on no page. That holds for runs whose
 `run.json` records `failed_checks`; a run made before the smoke test wrote
