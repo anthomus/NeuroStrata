@@ -21,15 +21,29 @@ yarn add @neurostrata/codex-plugin
 
 Then configure your Codex CLI to load this plugin.
 
+## MCP server
+
+Codex finds the NeuroStrata tools through an `[mcp_servers.neurostrata]` entry. When a project has no `.codex/config.toml`, `neurostrata-mcp hooks install` (and the automatic install on `neurostrata_bootstrap`, `neurostrata_task_setup` or `neurostrata_get_snapshot`) creates one with that entry and keeps it out of git:
+
+```toml
+[mcp_servers.neurostrata]
+command = "/absolute/path/to/neurostrata-mcp"
+```
+
+An existing `.codex/config.toml` is never edited. If it has no such entry, the installer prints the command that registers the server instead:
+
+```bash
+codex mcp add neurostrata -- /absolute/path/to/neurostrata-mcp
+```
+
+Codex reads a project's `.codex/config.toml` only when the project is trusted.
+
 ## Configuration
 
 The plugin reads from `~/.codex/config.toml` or accepts inline config:
 
 ```toml
 # ~/.codex/config.toml
-[mcp.neurostrata]
-endpoint = "http://127.0.0.1:34343/mcp"
-
 [plugins.neurostrata-codex]
 namespace = "NeuroStrata"
 endpoint = "http://127.0.0.1:34343/mcp"

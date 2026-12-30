@@ -1407,6 +1407,72 @@ fn wire_codex_hooks(
     Some(hooks_path.to_string_lossy().to_string())
 }
 
+/// Register the NeuroStrata MCP server with Codex (gq37): Codex reads
+/// `[mcp_servers.<name>]` from `.codex/config.toml`, and without it a Codex
+/// agent has the hooks but no NeuroStrata tools. A project with no config
+/// gets one holding only that entry, kept out of git like hooks.json, since
+/// it carries this machine's program path. An existing config may be a
+/// tracked team file, so it is never edited: when it lacks the entry, a
+/// warning gives the `codex mcp add` command instead. Returns whether the
+/// server is registered in the project config afterwards.
+fn wire_codex_mcp_server(project_root: &Path, exe: &Path, warnings: &mut Vec<String>) -> bool {
+    let cfg_path = project_root.join(".codex/config.toml");
+    let add_by_hand = || {
+        format!(
+            "register the NeuroStrata MCP server with Codex: codex mcp add neurostrata -- {}",
+            exe.display()
+        )
+    };
+    if let Err(e) = refuse_symlink_components(project_root, &cfg_path) {
+        warnings.push(format!(
+            "{} refused: {e}; {}",
+            cfg_path.display(),
+            add_by_hand()
+        ));
+        return false;
+    }
+    match std::fs::read_to_string(&cfg_path) {
+        Ok(existing) => {
+            let registered = existing
+                .parse::<toml::Table>()
+                .ok()
+                .and_then(|doc| doc.get("mcp_servers")?.get("neurostrata").cloned())
+                .is_some();
+            if !registered {
+                warnings.push(format!(
+                    "{} has no [mcp_servers.neurostrata] entry and is left as it is; {}",
+                    cfg_path.display(),
+                    add_by_hand()
+                ));
+            }
+            registered
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let command = toml::Value::String(exe.to_string_lossy().into_owned());
+            let contents = format!(
+                "# Written by neurostrata-mcp: the NeuroStrata MCP server for Codex.\n\
+                 [mcp_servers.neurostrata]\ncommand = {command}\n"
+            );
+            if let Some(parent) = cfg_path.parent() {
+                if let Err(e) = std::fs::create_dir_all(parent) {
+                    warnings.push(format!("{}: {e}; {}", parent.display(), add_by_hand()));
+                    return false;
+                }
+            }
+            if let Err(e) = write_atomically(&cfg_path, &contents) {
+                warnings.push(format!("{}: {e}; {}", cfg_path.display(), add_by_hand()));
+                return false;
+            }
+            exclude_local_file(project_root, ".codex/config.toml");
+            true
+        }
+        Err(e) => {
+            warnings.push(format!("{}: {e}; {}", cfg_path.display(), add_by_hand()));
+            false
+        }
+    }
+}
+
 /// The first event in a hooks object whose list is not an array. Codex and
 /// Copilot CLI each parse the hooks file as a whole, so one such list
 /// disables every hook in the file (Copilot's hooks reference: "a non-array
@@ -3577,6 +3643,14 @@ fn wire_harness_config(
                 // only a hook that was actually wired, never the metadata as
                 // a fallback; say so loudly when wiring failed (#368 F6).
                 let hooks_wired = wire_codex_hooks(project_root, abs_runner, warnings);
+                match std::env::current_exe() {
+                    Ok(exe) => {
+                        wire_codex_mcp_server(project_root, &exe, warnings);
+                    }
+                    Err(e) => warnings.push(format!(
+                        "the NeuroStrata MCP server was not registered with Codex: {e}"
+                    )),
+                }
                 if hooks_wired.is_none() {
                     warnings.push(
                         "no Codex hook was wired; check .codex/hooks.json and .codex/config.toml"
@@ -6419,6 +6493,93 @@ export async function lifecycleHookStep(name, event) {
     /// Ownership is this project's runner only: a foreign `cli-hook.mjs`
     /// (even at the installer layout under another folder) is kept as-is and
     /// our hook is added beside it, not repointed (#368 F9).
+    /// gq37: a Codex project with no config gets the NeuroStrata MCP server
+    /// entry, pointing at the program's absolute path, kept out of git.
+    #[test]
+    fn codex_mcp_server_is_registered_in_a_new_project_config() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(tmp.path().join(".git/info")).unwrap();
+        let exe = tmp.path().join("bin dir").join("neurostrata-mcp");
+        let mut warnings = Vec::new();
+        let wrote = wire_codex_mcp_server(tmp.path(), &exe, &mut warnings);
+        assert!(wrote, "the entry is written: {warnings:?}");
+        assert!(warnings.is_empty(), "no warning: {warnings:?}");
+        let text = std::fs::read_to_string(tmp.path().join(".codex/config.toml")).unwrap();
+        let doc: toml::Table = text.parse().expect("valid TOML");
+        let command = doc["mcp_servers"]["neurostrata"]["command"].as_str();
+        assert_eq!(command, Some(exe.to_string_lossy().as_ref()));
+        let exclude = std::fs::read_to_string(tmp.path().join(".git/info/exclude")).unwrap();
+        assert!(
+            exclude.lines().any(|l| l.trim() == "/.codex/config.toml"),
+            "{exclude}"
+        );
+    }
+
+    /// An existing config may be a tracked team file: it is never edited.
+    /// Without our entry the installer says how to register the server.
+    #[test]
+    fn codex_mcp_server_leaves_an_existing_config_alone_and_says_how() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let cfg = tmp.path().join(".codex/config.toml");
+        std::fs::create_dir_all(cfg.parent().unwrap()).unwrap();
+        let user = "# team settings\nmodel = \"gpt-5.5\"\n";
+        std::fs::write(&cfg, user).unwrap();
+        let exe = tmp.path().join("neurostrata-mcp");
+        let mut warnings = Vec::new();
+        assert!(!wire_codex_mcp_server(tmp.path(), &exe, &mut warnings));
+        assert_eq!(
+            std::fs::read_to_string(&cfg).unwrap(),
+            user,
+            "file unchanged"
+        );
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("codex mcp add neurostrata -- ")
+                    && w.contains(exe.to_string_lossy().as_ref())),
+            "{warnings:?}"
+        );
+    }
+
+    /// A config that already registers the server needs nothing.
+    #[test]
+    fn codex_mcp_server_already_registered_needs_nothing() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let cfg = tmp.path().join(".codex/config.toml");
+        std::fs::create_dir_all(cfg.parent().unwrap()).unwrap();
+        let user = "[mcp_servers.neurostrata]\ncommand = \"/opt/ns/neurostrata-mcp\"\n";
+        std::fs::write(&cfg, user).unwrap();
+        let mut warnings = Vec::new();
+        assert!(wire_codex_mcp_server(
+            tmp.path(),
+            Path::new("/x/neurostrata-mcp"),
+            &mut warnings
+        ));
+        assert_eq!(
+            std::fs::read_to_string(&cfg).unwrap(),
+            user,
+            "file unchanged"
+        );
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    /// A symlinked `.codex` would send the write out of the checkout.
+    #[cfg(unix)]
+    #[test]
+    fn codex_mcp_server_refuses_a_symlinked_codex_folder() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let outside = tempfile::tempdir().expect("tempdir");
+        std::os::unix::fs::symlink(outside.path(), tmp.path().join(".codex")).unwrap();
+        let mut warnings = Vec::new();
+        assert!(!wire_codex_mcp_server(
+            tmp.path(),
+            Path::new("/x/neurostrata-mcp"),
+            &mut warnings
+        ));
+        assert!(!outside.path().join("config.toml").exists());
+        assert!(!warnings.is_empty());
+    }
+
     #[test]
     fn codex_hooks_json_keeps_a_foreign_runner_and_adds_ours() {
         let tmp = tempfile::tempdir().expect("tempdir");
