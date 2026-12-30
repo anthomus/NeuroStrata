@@ -805,12 +805,19 @@ export function privacyProblems(text, run) {
   const checks = [
     [
       // Only the local host name matches in any case: public URL paths such
-      // as /users/<name> on an API host stay allowed.
-      /(?:^|[\s()`'"=:|,[>])~?\/[\w.@~-]+(?:\/[\w.@~-]+)+|\/\/(?:[Ll][Oo][Cc][Aa][Ll][Hh][Oo][Ss][Tt]|127(?:\.\d+){3}|\[::1\])?(?::\d+)?\/[\w.@~-]+\/[\w.@~-]+|\/\/[^\s/]+\/(?:Users|home|root)\/[\w.@~-]+/,
+      // as /users/<name> on an API host stay allowed. Local hosts: localhost
+      // (with or without a trailing dot), 127.x in its short forms, and any
+      // bracketed IPv6 literal.
+      /(?:^|[\s()`'"=:|,[\]{}<>;])~?\/[\w.@~-]+(?:\/[\w.@~-]+)+|\/\/(?:[Ll][Oo][Cc][Aa][Ll][Hh][Oo][Ss][Tt]\.?|127(?:\.\d+){1,3}|\[[0-9A-Fa-f:.]+\])?(?::\d+)?\/[\w.@~-]+\/[\w.@~-]+|\/\/[^\s/]+\/(?:Users|home|root)\/[\w.@~-]+/,
       'an absolute Unix path'
     ],
     [/\b[A-Za-z]:\\|\\\\[\w.-]+/, 'a Windows path'],
-    [/\b[a-z][a-z0-9+.-]*:\/\/[^\s/:@]+:[^\s/@]+@/i, 'a URL with credentials'],
+    [
+      // user:password@, or a lone token of 20 or more characters before @
+      // (a plain user name such as git@ stays allowed).
+      /\b[a-z][a-z0-9+.-]*:\/\/(?:[^\s/:@]+:[^\s/@]+|[^\s/:@]{20,})@/i,
+      'a URL with credentials'
+    ],
     [
       /(?<![A-Za-z0-9])(?:sk-[A-Za-z0-9_-]{6,}|gh[pousr]_[A-Za-z0-9]{6,}|github_pat_\w{6,}|(?:AKIA[0-9A-Z]{16}|[0-9a-fA-F]{32,})(?![A-Za-z0-9]))|[A-Za-z0-9+/]{40,}={0,2}/,
       'something shaped like a key'

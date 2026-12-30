@@ -190,9 +190,11 @@ when the same checks fail for each harness; a check that belongs to no
 harness, such as `stop`, shows on no page. It writes all pages in one step
 and refuses any page holding a path of two or more parts (after a public
 URL host, only one under `/Users`, `/home` or `/root`; after `file://`,
-`localhost`, `127.x` or `[::1]`, any), a common key shape (`sk-`,
-GitHub's `ghp_`, `gho_`, `ghu_`, `ghs_`, `ghr_` and `github_pat_`, `AKIA`,
-long hex or base64) or a user or folder name from the machine the run used.
+`localhost` or `localhost.`, `127.x` in any form such as `127.1`, or a
+bracketed IPv6 address, any), a URL with a password or a token of 20 or
+more characters before `@`, a common key shape (`sk-`, GitHub's `ghp_`,
+`gho_`, `ghu_`, `ghs_`, `ghr_` and `github_pat_`, `AKIA`, long hex or
+base64) or a user or folder name from the machine the run used.
 
 ## What a run costs
 

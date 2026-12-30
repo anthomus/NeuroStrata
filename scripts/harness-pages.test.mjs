@@ -2021,6 +2021,31 @@ test('a public URL is not a path; a home folder after a URL host is', () => {
     assert.ok(privacyProblems(text, run).length > 0, text)
 })
 
+// ------------------------------------------------------------ review of e3d57399
+
+test('loopback aliases, more prefix characters and a token before @ are caught', () => {
+  const run = fakeRun({ scenarios: [] })
+  for (const text of [
+    'see http://[0:0:0:0:0:0:0:1]/tmp/work',
+    'see http://[::ffff:127.0.0.1]/tmp/work',
+    'see http://127.1/var/log/app',
+    'see http://localhost./tmp/work',
+    'x]/Users/secret/path',
+    'x}/Users/secret/path',
+    'x</Users/secret/path',
+    'x;/Users/secret/path',
+    `see https://${'t0k'.repeat(8)}@example.com/x`,
+    // A local path in a query string is still a local path.
+    'see https://example.com/?path=/Users/foo/bar'
+  ])
+    assert.ok(privacyProblems(text, run).length > 0, text)
+  for (const text of [
+    'clone ssh://git@github.com/Cognilogical/NeuroStrata',
+    'see https://example.com/a?b=c'
+  ])
+    assert.deepEqual(privacyProblems(text, run), [], text)
+})
+
 test('a page reads failed checks by the check prefix run.json records', () => {
   const run = fakeRun({
     harness: 'opencode',
