@@ -163,8 +163,7 @@ async fn task_list_rows_carry_corrupt_downgraded() {
         "MyProj",
         "MyProj-bad",
         "unreadable claim",
-        json!({ "status": "in_progress", "priority": 1, "claim": { "holder": 7 },
-            "assignee": "agent-a", "session_id": "ses_bad" }),
+        json!({ "status": "in_progress", "priority": 1, "claim": { "holder": 7 } }),
         json!({}),
     )
     .await;
