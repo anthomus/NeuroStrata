@@ -4852,6 +4852,7 @@ mod tests {
                 text.contains("only from an authenticated admin or owner principal"),
                 "{name}"
             );
+            assert!(text.contains("on an in-progress task"), "{name}");
             assert!(
                 text.contains("wait until") && text.contains("ask the owner"),
                 "{name}"

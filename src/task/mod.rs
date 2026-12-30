@@ -28779,6 +28779,8 @@ mod tests {
         // one goes to the task machine), and a legacy claim is confirmed by
         // the task's updated_at.
         assert!(claim::TAKEOVER_NEEDS_AUTHORITY.contains("on an in-progress task"));
+        assert!(claim::TAKEOVER_NEEDS_AUTHORITY
+            .contains("a blocked task: move it with neurostrata_task_update and a note"));
         let unconfirmed = replies.last().expect("the unconfirmed reply");
         assert!(
             unconfirmed.contains("the task's updated_at"),
