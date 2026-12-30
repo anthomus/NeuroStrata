@@ -89,6 +89,19 @@ pub trait TaskStore: Send + Sync {
     /// Load one task row's payload by id, or `None` when it does not exist.
     async fn load_task_row(&self, namespace: &str, task_id: &str) -> Result<Option<MemoryPayload>>;
 
+    /// [`Self::load_task_row`] with the id the row is stored under, which a
+    /// store that follows legacy aliases may report as other than `task_id`.
+    async fn load_task_row_with_id(
+        &self,
+        namespace: &str,
+        task_id: &str,
+    ) -> Result<Option<(String, MemoryPayload)>> {
+        Ok(self
+            .load_task_row(namespace, task_id)
+            .await?
+            .map(|payload| (task_id.to_string(), payload)))
+    }
+
     /// List every task row in the namespace.
     async fn list_task_rows(&self, namespace: &str) -> Result<Vec<TaskSummaryRow>>;
 

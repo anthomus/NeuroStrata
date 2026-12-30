@@ -42,6 +42,17 @@ impl TaskStore for LadybugStore {
             .map(|opt| opt.map(|(_, payload)| payload))
     }
 
+    async fn load_task_row_with_id(
+        &self,
+        namespace: &str,
+        task_id: &str,
+    ) -> Result<Option<(String, MemoryPayload)>> {
+        Ok(self
+            .get_row_with_id(namespace, task_id, false)
+            .await?
+            .map(|(id, _, payload)| (id, payload)))
+    }
+
     async fn list_task_rows(&self, namespace: &str) -> Result<Vec<TaskSummaryRow>> {
         let rows = self.list(namespace, None, Some("task")).await?;
         Ok(rows

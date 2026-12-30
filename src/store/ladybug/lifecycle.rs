@@ -423,6 +423,31 @@ impl LadybugStore {
             .await
     }
 
+    /// Records a legacy alias as the migration would: `canonical_id` reads the
+    /// row stored as `stored_id`. For tests outside the store module that need
+    /// a migrated row.
+    #[cfg(test)]
+    pub(crate) async fn record_legacy_alias_for_tests(
+        &self,
+        namespace: &str,
+        canonical_id: &str,
+        stored_id: &str,
+    ) -> Result<()> {
+        let statement = format!(
+            "CREATE (:LegacyIdAlias {{canonical_id: '{}', id: '{}', namespace: '{}'}})",
+            escape_ladybug_string(canonical_id),
+            escape_ladybug_string(stored_id),
+            escape_ladybug_string(namespace)
+        );
+        self.write_with_deadline("seeding a legacy alias", move |conn| {
+            conn.query(&statement)?;
+            Ok(())
+        })
+        .await?;
+        self.invalidate_legacy_aliases();
+        Ok(())
+    }
+
     /// Forget the cached alias map after a generation publication rewrote it.
     /// The next lookup re-derives the map from the store — the cache is a
     /// denormalization, never the source of truth.

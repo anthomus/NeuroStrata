@@ -1445,52 +1445,55 @@ async fn load_task(
     }
 }
 
-/// The row a caller's task id addresses, of any memory type, read without its
-/// vector: the first spelling in [`crate::server::effective_id_spellings`]'s
-/// order that holds a row (the canonical id this namespace writes, then the
-/// raw id an older release stored). A canonical row that is not a task still
-/// wins over a raw task row, so the caller refuses it rather than reading a
-/// different row. task_get and task_list's `id` filter both resolve through
-/// it. The task-ledger port answers when the store exposes one; a store
-/// without a ledger keeps the ordinary row read.
+/// The row a caller's task id addresses, of any memory type: the first
+/// spelling in [`crate::server::effective_id_spellings`]'s order that holds a
+/// row (the canonical id this namespace writes, then the raw id an older
+/// release stored). A canonical row that is not a task still wins over a raw
+/// task row, so the caller refuses it rather than reading a different row.
+/// task_get and task_list's `id` filter both resolve through it. Returns the
+/// spelling that matched, the id the row is stored under (a legacy alias can
+/// point a qualified spelling at a bare row), and the payload. The
+/// task-ledger port answers when the store exposes one; a store without a
+/// ledger keeps the ordinary row read.
 async fn resolve_task_row(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
     id: &str,
-) -> Result<Option<(String, MemoryPayload)>, String> {
+) -> Result<Option<(String, String, MemoryPayload)>, String> {
     let (canonical, raw) = crate::server::effective_id_spellings(id, namespace);
     for spelling in std::iter::once(canonical).chain(raw) {
         let found = match store.task_store() {
-            Some(tasks) => tasks.load_task_row(namespace, &spelling).await,
+            Some(tasks) => tasks.load_task_row_with_id(namespace, &spelling).await,
             None => store
                 .get(namespace, &spelling)
                 .await
-                .map(|opt| opt.map(|(_, payload)| payload)),
+                .map(|opt| opt.map(|(_, payload)| (spelling.clone(), payload))),
         }
         .map_err(|e| format!("Failed to read task '{}': {}", id, e))?;
-        if let Some(payload) = found {
-            return Ok(Some((spelling, payload)));
+        if let Some((stored, payload)) = found {
+            return Ok(Some((spelling, stored, payload)));
         }
     }
     Ok(None)
 }
 
-/// The task row a caller's id addresses, read without its vector.
+/// The task row a caller's id addresses, as its payload.
 ///
-/// Read-only handlers (`task_get`) never write the row back, so the vector
-/// [`load_task`] carries for save paths is dead weight for them. The row is
-/// the one [`resolve_task_row`] finds; one that is not a task is refused.
+/// Read-only handlers (`task_get`) never write the row back, so they take the
+/// payload only, not the vector [`load_task`] returns for save paths. The
+/// row is the one [`resolve_task_row`] finds, under the spelling that matched;
+/// one that is not a task is refused.
 async fn load_task_for_read(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
     id: &str,
 ) -> Result<(String, MemoryPayload), String> {
     match resolve_task_row(store, namespace, id).await? {
-        Some((spelling, payload)) if payload.memory_type != "task" => Err(format!(
+        Some((spelling, _, payload)) if payload.memory_type != "task" => Err(format!(
             "ERROR: '{}' is a {} memory, not a task. Task tools only act on memory_type 'task' rows.",
             spelling, payload.memory_type
         )),
-        Some(found) => Ok(found),
+        Some((spelling, _, payload)) => Ok((spelling, payload)),
         None => Err(format!(
             "ERROR: no task with id '{}' in namespace '{}'. List the work with neurostrata_task_list; ids look like '{}-xxxx'.",
             id,
@@ -12713,7 +12716,8 @@ async fn task_list_with_warnings(
     // other filters then drop is not replaced by another spelling.
     if let Some(id) = &id_filter {
         let wanted = match resolve_task_row(&store, &namespace, id).await {
-            Ok(Some((spelling, payload))) if payload.memory_type == "task" => Some(spelling),
+            // Listed rows carry the id they are stored under.
+            Ok(Some((_, stored, payload))) if payload.memory_type == "task" => Some(stored),
             Ok(_) => None,
             Err(e) => return format!("ERROR: {e}"),
         };

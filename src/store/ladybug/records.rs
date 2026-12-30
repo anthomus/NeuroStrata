@@ -509,6 +509,20 @@ impl LadybugStore {
         id: &str,
         include_quarantine: bool,
     ) -> Result<Option<(Vec<f32>, MemoryPayload)>> {
+        Ok(self
+            .get_row_with_id(namespace, id, include_quarantine)
+            .await?
+            .map(|(_, vector, payload)| (vector, payload)))
+    }
+
+    /// [`Self::get_row`] with the id the row is stored under: `id` itself, or
+    /// the bare id a legacy alias points a qualified spelling at.
+    pub(super) async fn get_row_with_id(
+        &self,
+        namespace: &str,
+        id: &str,
+        include_quarantine: bool,
+    ) -> Result<Option<(String, Vec<f32>, MemoryPayload)>> {
         if namespace == QUARANTINE_NAMESPACE && !include_quarantine {
             return Ok(None);
         }
@@ -558,6 +572,7 @@ impl LadybugStore {
                 let metadata_str: String = format!("{}", row[7]);
                 let metadata_val: Value = parse_metadata_or_warn(&metadata_str, "metadata");
                 return Ok(Some((
+                    candidate,
                     vec,
                     MemoryPayload {
                         content,

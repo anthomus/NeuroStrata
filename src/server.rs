@@ -3204,13 +3204,13 @@ pub fn mcp_tools_list_result() -> Value {
                         "status": { "type": "string", "enum": ["open", "in_progress", "blocked", "done"], "description": "Only tasks in this state." },
                         "assignee": { "type": "string", "description": "Only tasks claimed by this assignee." },
                         "ready": { "type": "boolean", "description": "Only actionable work: open (not retired), with every blocker done. A retired blocker counts as done -- it is history, unless the row at the end of its supersession chain still carries the work." },
-                        "id": { "type": "string", "description": "Only the task with exactly this id, spelled the way neurostrata_task_get finds it; no text match, so an id that is part of another task's id or text lists that one task. It combines with the other filters: a done task still needs include_done or status: done, and a retired one include_retired. An unknown id lists none." },
+                        "id": { "type": ["string", "null"], "description": "Only the task with exactly this id, spelled the way neurostrata_task_get finds it; no text match, so an id that is part of another task's id or text lists that one task. It combines with the other filters: a done task still needs include_done or status: done, and a retired one include_retired. An unknown id lists none. Null means not set; a blank id is refused." },
                         "query": { "type": "string", "description": "Only tasks whose id, title or description contains this text: a case-insensitive phrase match, not a search. It combines with the other filters and matches descriptions the rows leave out. Blank means no filter. For one task, use id." },
                         "include_description": { "type": "boolean", "description": "Return each task's description. Defaults to false." },
                         "include_done": { "type": "boolean", "description": "Include finished tasks in the unfiltered listing." },
                         "include_retired": { "type": "boolean", "description": "Include retired rows (superseded or expired) in the listing. They come back labelled retired: true -- history, not work." },
                         "include_history": { "type": "boolean", "description": "Defaults to false: each row gives history_count. When true, each row carries its full note history in place of history_count." },
-                        "include_prompt_injection": { "type": "boolean", "description": "Defaults to false: the rows only, with no search. Only an omitted flag on a status: in_progress listing counts as true, because that is the call an older plugin sends for a subagent's Golden Rules. An explicit null is not that call: like false, it keeps the listing short. Pass true to have each in_progress row carry subagent_prompt_injection, rebuilt from current memories with one search per task (a stored block without the standard header is returned as it is, with no search): the way to get a claimed task's brief again (a new subagent, or after a compaction), since a repeat claim and task_get do not return it. Add id with the task id: without it, every in_progress row the other filters keep gets a brief." }
+                        "include_prompt_injection": { "type": "boolean", "description": "Defaults to false: the rows only, with no search. Only an omitted flag on a status: in_progress listing counts as true, because that is the call an older plugin sends for a subagent's Golden Rules. An explicit null is not that call: like false, it keeps the listing short. Pass true to have each in_progress row carry subagent_prompt_injection, rebuilt from current memories: one build per matching task, each a search of up to four widening rounds (a stored block without the standard header is reused as it is, with no search, when it is non-blank and still names the task's current Goal): the way to get a claimed task's brief again (a new subagent, or after a compaction), since a repeat claim and task_get do not return it. Add id with the task id: without it, every in_progress row the other filters keep gets a brief." }
                     },
                     "required": ["namespace"]
                 }
@@ -30603,7 +30603,37 @@ mod tests {
         }
         let properties = &tool["inputSchema"]["properties"];
         assert_eq!(properties["query"]["type"], "string", "{tool}");
-        assert_eq!(properties["id"]["type"], "string", "{tool}");
+        // `id: null` is documented as "not set", so the advertised type admits
+        // it; every other non-string is outside the type and refused. The
+        // project carries no JSON Schema validator, so the type list is
+        // checked here the way a validator reads it.
+        assert_eq!(
+            properties["id"]["type"],
+            serde_json::json!(["string", "null"]),
+            "{tool}"
+        );
+        let admits = |value: &serde_json::Value| {
+            properties["id"]["type"]
+                .as_array()
+                .expect("a type list")
+                .iter()
+                .any(|t| match t.as_str() {
+                    Some("string") => value.is_string(),
+                    Some("null") => value.is_null(),
+                    _ => false,
+                })
+        };
+        for ok in [serde_json::json!("MyProj-ab"), serde_json::Value::Null] {
+            assert!(admits(&ok), "{ok}");
+        }
+        for bad in [
+            serde_json::json!(7),
+            serde_json::json!(true),
+            serde_json::json!(["MyProj-ab"]),
+            serde_json::json!({ "id": "MyProj-ab" }),
+        ] {
+            assert!(!admits(&bad), "{bad}");
+        }
         for flag in ["include_description", "include_prompt_injection"] {
             assert_eq!(properties[flag]["type"], "boolean", "{flag}: {tool}");
             let text = properties[flag]["description"].as_str().unwrap_or("");

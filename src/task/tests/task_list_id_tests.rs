@@ -397,3 +397,44 @@ async fn task_list_id_still_needs_the_done_and_retired_opt_ins() {
         assert_eq!(listed_ids(&list), expected, "{id} {extra}: {list}");
     }
 }
+
+/// A task an older release stored bare and the migration aliased to its
+/// qualified spelling: task_get reads it through the alias, and task_list's
+/// `id` filter lists that same row under the id it is stored as, on the real
+/// store that follows the alias.
+#[tokio::test]
+async fn task_list_id_finds_a_task_through_a_legacy_alias() {
+    let dir = std::env::temp_dir().join(format!("ns-task-{}", uuid::Uuid::new_v4()));
+    let ladybug = Arc::new(
+        crate::store::ladybug::LadybugStore::for_testing(&dir, 4).expect("open temp database"),
+    );
+    let store: Arc<dyn VectorStore> = ladybug.clone();
+    store.init("global").await.expect("create the schema");
+    upsert_task_row(
+        &store,
+        "MyProj",
+        "t1",
+        "migrated work",
+        json!({ "status": "open", "priority": 1 }),
+        json!({}),
+    )
+    .await;
+    ladybug
+        .record_legacy_alias_for_tests("MyProj", "MyProj::t1", "t1")
+        .await
+        .expect("record the alias");
+
+    for (addressed, get_reads) in [("MyProj::t1", "MyProj::t1"), ("t1", "t1")] {
+        let got = task_get_resolves(&store, addressed).await;
+        assert_eq!(got.as_deref(), Ok(get_reads), "task_get {addressed}");
+        let list = listed(&store, json!({ "namespace": "MyProj", "id": addressed })).await;
+        assert_eq!(
+            listed_ids(&list),
+            vec!["t1"],
+            "task_list {addressed}: {list}"
+        );
+        assert_eq!(list["tasks"][0]["title"], json!("migrated work"), "{list}");
+    }
+    let none = listed(&store, json!({ "namespace": "MyProj", "id": "MyProj::t2" })).await;
+    assert_eq!(none["count"], json!(0), "{none}");
+}
