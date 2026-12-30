@@ -215,7 +215,9 @@ It writes all pages in one step, and refuses every page if any page holds:
   slash or in a URL, base64 counts only with a part of 20 or more
   characters between slashes, so a long relative path of short parts can
   be refused as a key.
-- A user or folder name from the machine the run used.
+- A private name from the machine the run used: the user name, the name of
+  the home folder, or the name of the run's own folder. Other folder names,
+  such as a project's, are not recorded and not checked.
 
 A refusal names the line and section. Keys and credentials in it are shown
 only by their first characters.

@@ -119,7 +119,7 @@ export async function loadRun(dir, { partial = false } = {}) {
   if (manifest.state !== 'complete')
     problems.push(
       manifest.state === 'running'
-        ? 'the run was killed before it finished'
+        ? 'the run has no recorded finish: it may still be running, or it was killed'
         : `the run was ${manifest.state}`
     )
   const failed = planned.filter((p) => outcomes[p.key] === 'failed to run')
@@ -621,7 +621,10 @@ export function render(run) {
       out.push('> **Partial run.**')
       for (const r of reasons)
         if (!/ did not run whole$| failed to run$|--skip /.test(r))
-          out.push(`> ${esc(r[0].toUpperCase() + r.slice(1))}.`)
+          // Capitalized unless it starts with a file name or session key.
+          out.push(
+            `> ${esc(/^[a-z]+(?![\w./])/.test(r) ? r[0].toUpperCase() + r.slice(1) : r)}.`
+          )
       if (run.skipped.length)
         out.push(`> Started with --skip ${esc(run.skipped.join(','))}.`)
       const mine = run.missing.filter((k) =>

@@ -847,12 +847,23 @@ test('a long token before an empty password is refused', () => {
   )
 })
 
-test('a killed run says so on its pages', () => {
+test('a run with no recorded finish says so on its pages', async () => {
+  const dir = writeRun(tmp(), { manifest: { state: 'running' } })
+  await refuses(dir, 'the run has no recorded finish')
+  const page = render(await loadRun(dir, { partial: true })).get(
+    'claude-code.md'
+  )
+  assert.match(
+    page,
+    /^> The run has no recorded finish: it may still be running, or it was killed\.$/m
+  )
+})
+
+test('a partial-run note that starts with a file name keeps its case', () => {
   const run = fakeRun({ scenarios: [] })
-  run.problems = ['the run was killed before it finished']
-  run.missing = []
+  run.problems = ['run.json has no capture line count']
   const page = render(run).get('claude-code.md')
-  assert.match(page, /^> The run was killed before it finished\.$/m)
+  assert.match(page, /^> run\.json has no capture line count\.$/m)
 })
 
 test('a public repository URL is no key', () => {
