@@ -806,10 +806,10 @@ export function render(run) {
 // A common key shape: sk-, GitHub tokens, AWS key ids, long hex or base64.
 const KEY_SHAPE =
   /(?<![A-Za-z0-9])(?:sk-[A-Za-z0-9_-]{6,}|gh[pousr]_[A-Za-z0-9]{6,}|github_pat_\w{6,}|(?:AKIA[0-9A-Z]{16}|[0-9a-fA-F]{32,})(?![A-Za-z0-9]))|[A-Za-z0-9+/]{40,}={0,2}/
-// The key shapes a refused path can hold, cut short in its diagnostic; a
-// long run of base64 letters and slashes is left whole, since a path is one.
+// The key shapes a refused path can hold, cut short in its diagnostic: a
+// base64 run counts only within one path part, so the path stays readable.
 const KEY_IN_TEXT =
-  /(?<![A-Za-z0-9])(?:sk-[A-Za-z0-9_-]{6,}|gh[pousr]_[A-Za-z0-9]{6,}|github_pat_\w{6,}|AKIA[0-9A-Z]{16}|[0-9a-fA-F]{32,})/g
+  /(?<![A-Za-z0-9])(?:sk-[A-Za-z0-9_-]{6,}|gh[pousr]_[A-Za-z0-9]{6,}|github_pat_\w{6,}|AKIA[0-9A-Z]{16}|[0-9a-fA-F]{32,})|(?<![A-Za-z0-9+])[A-Za-z0-9+]{40,}={0,2}/g
 
 export function privacyProblems(text, run) {
   const problems = []
@@ -867,6 +867,18 @@ export function privacyProblems(text, run) {
         problems.push(`${at}: a private name from the run's machine`)
         break
       }
+    // A name with a space in it: every span of a recorded length that starts
+    // and ends at a word edge.
+    if (!problems.at(-1)?.startsWith(`${at}: a private name`))
+      for (const n of lengths)
+        if (
+          spaced(line, n).some((w) =>
+            hashes.has(createHash('sha256').update(w).digest('hex'))
+          )
+        ) {
+          problems.push(`${at}: a private name from the run's machine`)
+          break
+        }
   })
   return problems
 }
@@ -875,6 +887,18 @@ export function privacyProblems(text, run) {
  *  name. Each separator splits, so a name that starts or ends with one is
  *  found; only spans of a name's length are hashed, which keeps long
  *  tokens cheap. */
+/** Spans of n characters holding a space, starting and ending at a word edge. */
+function spaced(line, n) {
+  const word = (c) => c !== undefined && /[\p{L}\p{N}\p{M}]/u.test(c)
+  const out = []
+  for (let s = 0; s + n <= line.length; s++) {
+    if (word(line[s - 1]) || !word(line[s])) continue
+    const w = line.slice(s, s + n)
+    if (w.includes(' ') && word(w.at(-1)) && !word(line[s + n])) out.push(w)
+  }
+  return out
+}
+
 function spans(token, lengths) {
   const sep = (i) => '._-'.includes(token[i])
   const out = [token]

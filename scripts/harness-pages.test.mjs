@@ -714,6 +714,22 @@ test('a private name in any script is refused', () => {
   )
 })
 
+test('a private name with a space is refused', () => {
+  const run = fakeRun({ scenarios: [], names: ['Alex Smith'] })
+  assert.ok(
+    privacyProblems('written by Alex Smith today', run).some((p) =>
+      /private name/.test(p)
+    )
+  )
+})
+
+test('a key used as a path part is cut short in the path diagnostic', () => {
+  const key = 'AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcd'
+  const found = privacyProblems(`see /tmp/${key}`, fakeRun({ scenarios: [] }))
+  assert.ok(found.length > 0)
+  assert.ok(!found.some((p) => p.includes(key)), found.join('\n'))
+})
+
 test('a refused long path is shown in full', () => {
   const p = '/Users/someone/projects/neurostrata/srcx/a'
   const found = privacyProblems(`see (${p}`, fakeRun({ scenarios: [] }))
@@ -1717,7 +1733,8 @@ test('paths after a URL host, a > or a ~ and common key shapes are refused', () 
     'out >/Users/shared/x',
     'at ~/secrets/key',
     `token github_pat_${'A1'.repeat(10)}`,
-    'id AKIAABCDEFGHIJKLMNOP'
+    // Built in two parts so a secret scanner does not take it for a key.
+    `id ${'AKIA'}ABCDEFGHIJKLMNOP`
   ])
     assert.ok(privacyProblems(text, run).length > 0, text)
 })
@@ -2016,7 +2033,7 @@ test('a key shape right after an underscore is refused', () => {
     `mcp__ghp_${'A1'.repeat(10)}__read`,
     `x_sk-${'a1'.repeat(6)}`,
     `x_github_pat_${'A1'.repeat(10)}`,
-    'x_AKIAABCDEFGHIJKLMNOP_y',
+    `x_${'AKIA'}ABCDEFGHIJKLMNOP_y`,
     `mcp__${'ab'.repeat(16)}__read`
   ])
     assert.ok(privacyProblems(text, run).length > 0, text)
