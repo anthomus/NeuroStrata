@@ -2518,123 +2518,125 @@ fn file_touch_render(
     // so a shorter missing-links line always leaves more for the memories.
     let left_out_room = FILE_TOUCH_OVERFLOW_CHARS.min(max_chars.saturating_sub(headings));
     let reserve_of = |line: &Option<String>| line.as_ref().map_or(0, |line| units(line) + 1);
-    // What goes whole beside a left-out line of `reserve` characters,
-    // counting the missing-links line the deal then needs.
-    let whole_beside_left_out = |reserve: usize| -> Vec<String> {
-        let room = max_chars.saturating_sub(headings).saturating_sub(reserve);
-        let (mut whole, _) = split_whole_within(dealt.clone(), room);
-        let lack = lacking_links(&whole);
-        if !lack.is_empty() {
-            let links = units(&touch_links_note(&lack, 0, links_tail)) + 1;
-            whole = split_whole_within(dealt.clone(), room.saturating_sub(links)).0;
+    // The whole deal beside a files-left-out line of `overflow_reserve`
+    // characters: what goes whole, what goes as a pointer, and the room the
+    // missing-links line takes.
+    let deal = |overflow_reserve: usize| -> (Vec<Value>, Vec<Value>, usize) {
+        let budget_for = |max_chars: usize| {
+            max_chars
+                .saturating_sub(headings)
+                .saturating_sub(overflow_reserve)
+        };
+        // A memory goes whole only with room left for the pointer of every
+        // memory after it, so the lines stay within the budget; every memory
+        // left out keeps its pointer, past the budget only when the pointers
+        // alone exceed it: a rule the agent cannot see must still be named.
+        // The missing-links line takes room only when a deal without it sends a
+        // file that needs it; the deal is then made again in what is left, and
+        // the line is cut to the room it was given.
+        let (mut whole, mut pointers) = split_whole_within(dealt.clone(), budget_for(max_chars));
+        let mut links_chars = 0;
+        let first = lacking_links(&whole);
+        if !first.is_empty() {
+            // Room for the line the first deal needs. The deal made beside it can
+            // send another set of files whose named line does not fit that room:
+            // the room then grows to the size of the "each file touched" line and
+            // the deal is made again; the line sent still names the files that
+            // fit in it. A line cut to a room that holds the generic one always
+            // fits, so this ends by the second pass.
+            // The named line only when it costs no memory: a long path's name
+            // must not send other memories whole, or fewer, than the generic
+            // line leaves room for.
+            // The cap is on the names: the tail is the same in every variant.
+            let named = units(&touch_links_note(
+                &first,
+                links_cap + units(links_tail),
+                links_tail,
+            )) + 1;
+            let generic = units(&touch_links_note(&first, 0, links_tail)) + 1;
+            let whole_beside = |room: usize| -> Vec<String> {
+                split_whole_within(dealt.clone(), budget_for(max_chars.saturating_sub(room)))
+                    .0
+                    .iter()
+                    .filter_map(|row| row["id"].as_str().map(String::from))
+                    .collect()
+            };
+            links_chars = if named > generic && whole_beside(named) != whole_beside(generic) {
+                generic
+            } else {
+                named
+            };
+            loop {
+                (whole, pointers) = split_whole_within(
+                    dealt.clone(),
+                    budget_for(max_chars.saturating_sub(links_chars)),
+                );
+                let lack = lacking_links(&whole);
+                let need = if lack.is_empty() {
+                    0
+                } else {
+                    units(&touch_links_note(&lack, links_chars - 1, links_tail)) + 1
+                };
+                if need <= links_chars {
+                    break;
+                }
+                links_chars = need;
+            }
+            // Give back room the line sent does not use: deal again beside the
+            // line's own size, and keep that deal when the line it needs still
+            // fits there. The room only shrinks, so this ends.
+            loop {
+                let lack = lacking_links(&whole);
+                if lack.is_empty() {
+                    break;
+                }
+                let used = units(&touch_links_note(&lack, links_chars - 1, links_tail)) + 1;
+                if used >= links_chars {
+                    break;
+                }
+                let (more_whole, fewer_pointers) =
+                    split_whole_within(dealt.clone(), budget_for(max_chars.saturating_sub(used)));
+                let still = lacking_links(&more_whole);
+                if still.is_empty()
+                    || units(&touch_links_note(&still, used - 1, links_tail)) + 1 > used
+                {
+                    break;
+                }
+                (whole, pointers, links_chars) = (more_whole, fewer_pointers, used);
+            }
+            // The smaller deal sent no memory that needs the line: give its room
+            // back and deal once more in the whole budget, the memories whose
+            // side links were refused keeping their pointers.
+            if lacking_links(&whole).is_empty() {
+                links_chars = 0;
+                (whole, pointers) =
+                    split_whole_within_except(dealt.clone(), budget_for(max_chars), |row| {
+                        row["side_links_missing"] == true
+                    });
+            }
         }
-        whole
-            .iter()
-            .filter_map(|row| row["id"].as_str().map(String::from))
-            .collect()
+        (whole, pointers, links_chars)
     };
+    // The files-left-out line names the paths only when the deal beside it
+    // sends the same memories whole as beside the count alone.
     let named_line = left_out_within(left_out_room, true);
     let count_line = left_out_within(left_out_room, false);
-    let left_out_line = if named_line != count_line
-        && whole_beside_left_out(reserve_of(&named_line))
-            != whole_beside_left_out(reserve_of(&count_line))
-    {
-        count_line
+    let named_deal = deal(reserve_of(&named_line));
+    let (left_out_line, (whole, pointers, links_chars)) = if named_line == count_line {
+        (named_line, named_deal)
     } else {
-        named_line
-    };
-    let overflow_reserve = reserve_of(&left_out_line);
-    let budget_for = |max_chars: usize| {
-        max_chars
-            .saturating_sub(headings)
-            .saturating_sub(overflow_reserve)
-    };
-    // A memory goes whole only with room left for the pointer of every
-    // memory after it, so the lines stay within the budget; every memory
-    // left out keeps its pointer, past the budget only when the pointers
-    // alone exceed it: a rule the agent cannot see must still be named.
-    // The missing-links line takes room only when a deal without it sends a
-    // file that needs it; the deal is then made again in what is left, and
-    // the line is cut to the room it was given.
-    let (mut whole, mut pointers) = split_whole_within(dealt.clone(), budget_for(max_chars));
-    let mut links_chars = 0;
-    let first = lacking_links(&whole);
-    if !first.is_empty() {
-        // Room for the line the first deal needs. The deal made beside it can
-        // send another set of files whose named line does not fit that room:
-        // the room then grows to the size of the "each file touched" line and
-        // the deal is made again; the line sent still names the files that
-        // fit in it. A line cut to a room that holds the generic one always
-        // fits, so this ends by the second pass.
-        // The named line only when it costs no memory: a long path's name
-        // must not send other memories whole, or fewer, than the generic
-        // line leaves room for.
-        // The cap is on the names: the tail is the same in every variant.
-        let named = units(&touch_links_note(
-            &first,
-            links_cap + units(links_tail),
-            links_tail,
-        )) + 1;
-        let generic = units(&touch_links_note(&first, 0, links_tail)) + 1;
-        let whole_beside = |room: usize| -> Vec<String> {
-            split_whole_within(dealt.clone(), budget_for(max_chars.saturating_sub(room)))
-                .0
-                .iter()
+        let count_deal = deal(reserve_of(&count_line));
+        let ids = |rows: &[Value]| -> Vec<String> {
+            rows.iter()
                 .filter_map(|row| row["id"].as_str().map(String::from))
                 .collect()
         };
-        links_chars = if named > generic && whole_beside(named) != whole_beside(generic) {
-            generic
+        if ids(&named_deal.0) == ids(&count_deal.0) {
+            (named_line, named_deal)
         } else {
-            named
-        };
-        loop {
-            (whole, pointers) = split_whole_within(
-                dealt.clone(),
-                budget_for(max_chars.saturating_sub(links_chars)),
-            );
-            let lack = lacking_links(&whole);
-            let need = if lack.is_empty() {
-                0
-            } else {
-                units(&touch_links_note(&lack, links_chars - 1, links_tail)) + 1
-            };
-            if need <= links_chars {
-                break;
-            }
-            links_chars = need;
+            (count_line, count_deal)
         }
-        // Give back room the line sent does not use: deal again beside the
-        // line's own size, and keep that deal when the line it needs still
-        // fits there. The room only shrinks, so this ends.
-        loop {
-            let lack = lacking_links(&whole);
-            if lack.is_empty() {
-                break;
-            }
-            let used = units(&touch_links_note(&lack, links_chars - 1, links_tail)) + 1;
-            if used >= links_chars {
-                break;
-            }
-            let (more_whole, fewer_pointers) =
-                split_whole_within(dealt.clone(), budget_for(max_chars.saturating_sub(used)));
-            let still = lacking_links(&more_whole);
-            if still.is_empty() || units(&touch_links_note(&still, used - 1, links_tail)) + 1 > used
-            {
-                break;
-            }
-            (whole, pointers, links_chars) = (more_whole, fewer_pointers, used);
-        }
-        // The smaller deal sent no memory that needs the line: give its room
-        // back and deal once more in the whole budget, the memories whose
-        // side links were refused keeping their pointers.
-        if lacking_links(&whole).is_empty() {
-            links_chars = 0;
-            (whole, pointers) = split_whole_within_except(dealt, budget_for(max_chars), |row| {
-                row["side_links_missing"] == true
-            });
-        }
-    }
+    };
     let lack_links = lacking_links(&whole);
     let links_note = (!lack_links.is_empty())
         .then(|| touch_links_note(&lack_links, links_chars.saturating_sub(1), links_tail));
@@ -2655,13 +2657,6 @@ fn file_touch_render(
         }
     }
     let mut reply = serde_json::json!({"files": files});
-    // In a budget too small for both lines, the left-out line takes what the
-    // missing-links line leaves.
-    let room_left = left_out_room.min(max_chars.saturating_sub(headings + links_chars));
-    let left_out_line = match left_out_line {
-        Some(line) if units(&line) >= room_left => left_out_within(room_left, false),
-        line => line,
-    };
     if let Some(line) = left_out_line {
         reply["overflow"] = serde_json::json!(line);
     }
@@ -38986,6 +38981,33 @@ mod context_plan_tests {
             r#", with namespace "n""#,
         );
         assert_eq!(touched_ids(&both, 0, "memories"), ["r"], "{both}");
+        // The choice runs the real deal: a busy rule beside another file's
+        // rule, and a short busy path, each keep what the count line sends.
+        let rule_id = |id: &str, n: usize, busy: bool| serde_json::json!({"id": id, "memory_type": "rule", "content": "x".repeat(n), "delivery_key": format!("{id}#k"), "side_links_missing": busy});
+        let hundred = "h".repeat(100);
+        let (give_back, _) = file_touch_render(
+            &[entry("a", true), entry("c", false)],
+            &[
+                vec![rule_id("r", 300, true)],
+                vec![rule_id("b", 400, false)],
+            ],
+            &[hundred.as_str()],
+            &none,
+            743,
+            false,
+            "",
+        );
+        assert_eq!(touched_ids(&give_back, 1, "memories"), ["b"], "{give_back}");
+        let (short, _) = file_touch_render(
+            &[entry("a", true)],
+            &[vec![rule_id("r", 300, true)]],
+            &["z"],
+            &none,
+            592,
+            false,
+            "",
+        );
+        assert_eq!(touched_ids(&short, 0, "memories"), ["r"], "{short}");
     }
 
     /// The missing-links line keeps a file-touch reply within its budget
