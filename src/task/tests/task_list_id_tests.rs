@@ -257,45 +257,53 @@ async fn task_list_id_resolves_like_task_get() {
         || -> Arc<dyn VectorStore> { Arc::new(crate::guard::testkit::MockStore::new()) };
     const CANONICAL: &str = "MyProj::t1";
     const RAW: &str = "myproj::t1";
-    type Rows = &'static [(&'static str, &'static str, &'static str)];
-    let cases: [(&str, Rows, Value, Option<&str>, Option<&str>); 5] = [
-        (
-            "canonical only",
-            &[(CANONICAL, "task", "open")],
-            json!({}),
-            Some(CANONICAL),
-            Some(CANONICAL),
-        ),
-        (
-            "raw only",
-            &[(RAW, "task", "open")],
-            json!({}),
-            Some(RAW),
-            Some(RAW),
-        ),
-        (
-            "both present",
-            &[(CANONICAL, "task", "open"), (RAW, "task", "open")],
-            json!({}),
-            Some(CANONICAL),
-            Some(CANONICAL),
-        ),
-        (
-            "canonical row is not a task",
-            &[(CANONICAL, "fact", "open"), (RAW, "task", "open")],
-            json!({}),
-            None,
-            None,
-        ),
-        (
-            "canonical task dropped by another filter",
-            &[(CANONICAL, "task", "done"), (RAW, "task", "open")],
-            json!({}),
-            Some(CANONICAL),
-            None,
-        ),
+    /// One stored layout: its rows (id, memory type, task status), the id
+    /// task_get reads (None: it refuses), and the id task_list shows.
+    struct Case {
+        name: &'static str,
+        rows: &'static [(&'static str, &'static str, &'static str)],
+        get_reads: Option<&'static str>,
+        list_shows: Option<&'static str>,
+    }
+    let cases = [
+        Case {
+            name: "canonical only",
+            rows: &[(CANONICAL, "task", "open")],
+            get_reads: Some(CANONICAL),
+            list_shows: Some(CANONICAL),
+        },
+        Case {
+            name: "raw only",
+            rows: &[(RAW, "task", "open")],
+            get_reads: Some(RAW),
+            list_shows: Some(RAW),
+        },
+        Case {
+            name: "both present",
+            rows: &[(CANONICAL, "task", "open"), (RAW, "task", "open")],
+            get_reads: Some(CANONICAL),
+            list_shows: Some(CANONICAL),
+        },
+        Case {
+            name: "canonical row is not a task",
+            rows: &[(CANONICAL, "fact", "open"), (RAW, "task", "open")],
+            get_reads: None,
+            list_shows: None,
+        },
+        Case {
+            name: "canonical task dropped by another filter",
+            rows: &[(CANONICAL, "task", "done"), (RAW, "task", "open")],
+            get_reads: Some(CANONICAL),
+            list_shows: None,
+        },
     ];
-    for (name, rows, filters, get_reads, list_shows) in cases {
+    for Case {
+        name,
+        rows,
+        get_reads,
+        list_shows,
+    } in cases
+    {
         let store = raw_store();
         for (id, memory_type, status) in rows {
             put_row(&store, id, memory_type, status).await;
@@ -314,11 +322,7 @@ async fn task_list_id_resolves_like_task_get() {
                 Some(want) => assert_eq!(got.as_deref(), Ok(want), "{name}: task_get {addressed}"),
                 None => assert!(got.is_err(), "{name}: task_get {addressed}: {got:?}"),
             }
-            let mut args = json!({ "namespace": "MyProj", "id": addressed });
-            for (k, v) in filters.as_object().unwrap() {
-                args[k.as_str()] = v.clone();
-            }
-            let list = listed(&store, args).await;
+            let list = listed(&store, json!({ "namespace": "MyProj", "id": addressed })).await;
             let want: Vec<&str> = list_shows.into_iter().collect();
             assert_eq!(
                 listed_ids(&list),
