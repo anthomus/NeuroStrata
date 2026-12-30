@@ -2453,14 +2453,56 @@ fn file_touch_render(
             left_out_named.join(", ")
         )
     });
-    // The overflow line gets the room it takes (with its line break), up to
-    // its cap and to what is left of the budget.
+    // The files-left-out line that fits in `room` characters (its line
+    // break included), whole paths only, so a quoted path is never cut
+    // open: the full line, else the first paths that fit and how many more,
+    // else the count alone, cut short only then. One pass over the paths.
+    let left_out_line = |room: usize| -> Option<String> {
+        let note = left_out_note.as_ref()?;
+        let fits = |len: usize| len < room;
+        if fits(units(note)) {
+            return Some(note.clone());
+        }
+        let call = " Call neurostrata_memories_for_file for each.";
+        let total = left_out_named.len();
+        let mut listed = 0;
+        let mut shown = 0;
+        for (n, path) in left_out_named.iter().enumerate().take(total - 1) {
+            listed += units(path) + if n > 0 { 2 } else { 0 };
+            let more = format!(", and {} more.", total - n - 1);
+            if !fits(units(&left_out_head) + 2 + listed + units(&more) + units(call)) {
+                break;
+            }
+            shown = n + 1;
+        }
+        if shown > 0 {
+            return Some(format!(
+                "{left_out_head}: {}, and {} more.{call}",
+                left_out_named[..shown].join(", "),
+                total - shown
+            ));
+        }
+        let alone = format!("{left_out_head}.{call}");
+        if fits(units(&alone)) {
+            return Some(alone);
+        }
+        let mut cut = String::new();
+        for c in left_out_head.chars() {
+            if !fits(units(&cut) + c.len_utf16()) {
+                break;
+            }
+            cut.push(c);
+        }
+        // A cut that loses the count says nothing an agent can use, and the
+        // plugin could not tell it from memory text.
+        cut.starts_with(&format!("[NeuroStrata] {total}"))
+            .then_some(cut)
+    };
+    // The overflow line gets the room the line it sends takes, within its
+    // cap and what is left of the budget.
     let overflow_for = |max_chars: usize| {
-        left_out_note.as_ref().map_or(0, |note| {
-            (units(note) + 1)
-                .min(FILE_TOUCH_OVERFLOW_CHARS)
-                .min(max_chars.saturating_sub(headings))
-        })
+        left_out_line(FILE_TOUCH_OVERFLOW_CHARS.min(max_chars.saturating_sub(headings)))
+            .map_or(0, |line| units(&line) + 1)
     };
     let budget_for = |max_chars: usize| {
         max_chars
@@ -2607,37 +2649,8 @@ fn file_touch_render(
         }
     }
     let mut reply = serde_json::json!({"files": files});
-    if let Some(note) = &left_out_note {
-        // Whole paths only, so a quoted path is never cut open: the full
-        // line, else the first paths that fit and how many more, else the
-        // count alone, cut short if it must be.
-        let fits = |line: &str| units(line) + 1 <= overflow_chars;
-        let shorter = (1..left_out_named.len()).rev().map(|shown| {
-            format!(
-                "{left_out_head}: {}, and {} more.",
-                left_out_named[..shown].join(", "),
-                left_out_named.len() - shown
-            )
-        });
-        let line = std::iter::once(note.clone())
-            .chain(shorter)
-            .chain(std::iter::once(format!("{left_out_head}.")))
-            .find(|line| fits(line))
-            .unwrap_or_else(|| {
-                let mut cut = String::new();
-                for c in left_out_head.chars() {
-                    if units(&cut) + c.len_utf16() + 1 > overflow_chars {
-                        break;
-                    }
-                    cut.push(c);
-                }
-                cut
-            });
-        // A cut that loses the count says nothing an agent can use, and the
-        // plugin could not tell it from memory text.
-        if line.starts_with(&format!("[NeuroStrata] {}", not_looked_up.len())) {
-            reply["overflow"] = serde_json::json!(line);
-        }
+    if let Some(line) = left_out_line(overflow_chars) {
+        reply["overflow"] = serde_json::json!(line);
     }
     // The plugins show `overflow` as it is, so the line goes there.
     if let Some(note) = links_note {
@@ -38872,11 +38885,46 @@ mod context_plan_tests {
                 assert!(line.starts_with("[NeuroStrata] 2"), "{max}: {line}");
                 // A quoted path is never cut open.
                 assert_eq!(line.matches('"').count() % 2, 0, "{max}: {line}");
-                shortened |= line.ends_with(": x.rs, and 1 more.");
+                shortened |=
+                    line.contains(": x.rs, and 1 more. Call neurostrata_memories_for_file");
                 sent_some = true;
             }
         }
         assert!(sent_some && shortened);
+        // A line shortened to the count takes only its own room: a rule that
+        // fits beside it goes whole.
+        let entry = serde_json::json!({"path": "a", "memories": [], "not_shown": [], "side_links_missing": false});
+        let row = serde_json::json!({"id": "r", "memory_type": "rule", "content": "x".repeat(300), "delivery_key": "r#k"});
+        let long = "p".repeat(500);
+        let (reply, _) = file_touch_render(
+            &[entry],
+            &[vec![row]],
+            &[long.as_str()],
+            &none,
+            600,
+            false,
+            "",
+        );
+        assert_eq!(touched_ids(&reply, 0, "memories"), ["r"], "{reply}");
+        assert!(
+            reply["overflow"].as_str().is_some_and(
+                |o| o.ends_with("per call). Call neurostrata_memories_for_file for each.")
+            ),
+            "{reply}"
+        );
+        // Many left-out paths: one pass, and the line stays within its cap.
+        let many: Vec<String> = (0..10_000).map(|n| format!("{n:0>100}")).collect();
+        let many: Vec<&str> = many.iter().map(String::as_str).collect();
+        let (reply, _) = file_touch_render(&[], &[], &many, &none, 6500, false, "");
+        let line = reply["overflow"].as_str().unwrap_or_default();
+        assert!(
+            line.encode_utf16().count() < FILE_TOUCH_OVERFLOW_CHARS,
+            "{line}"
+        );
+        assert!(
+            line.contains("more. Call neurostrata_memories_for_file"),
+            "{line}"
+        );
     }
 
     /// The missing-links line keeps a file-touch reply within its budget
