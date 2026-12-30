@@ -10351,8 +10351,9 @@ pub(crate) async fn claim_into(
                 )
             } else {
                 format!(
-                    "ERROR: task {} is now held by a different session than the one this takeover names: the claim changed hands since. That session is live; ask the owner before taking it over.{}",
+                    "ERROR: task {} is now held by a different session than the one this takeover names: the claim changed hands since. That session is live. {}{}",
                     task.id,
+                    claim::TAKEOVER_NEEDS_AUTHORITY,
                     claim::RefusalCode::TakeoverHolderChanged.tag()
                 )
             }));
@@ -10366,8 +10367,9 @@ pub(crate) async fn claim_into(
                 let p = p.trim();
                 if !is_admin_or_owner(p) {
                     return Ok(ClaimOutcome::Refused(format!(
-                        "ERROR: task {} has a live holder and takeover requires authenticated admin/owner authority (caller-supplied takeover args are not sufficient).{}",
+                        "ERROR: task {} has a live holder and takeover requires authenticated admin/owner authority (caller-supplied takeover args are not sufficient). {}{}",
                         task.id,
+                        claim::TAKEOVER_NEEDS_AUTHORITY,
                         claim::RefusalCode::TakeoverAuthorityRequired.tag()
                     )));
                 }
@@ -29113,6 +29115,23 @@ mod tests {
             )
             .await,
             update_with(&store, &id, json!({ "session_id": "ses_b", "priority": 0 })).await,
+            claim_with(
+                &store,
+                &id,
+                "ses_b",
+                json!({ "takeover": true, "reason": "owner says so", "holder_session_id": "ses_x" }),
+            )
+            .await,
+            crate::server::with_authenticated_principal_for_test(
+                "anonymous",
+                claim_with(
+                    &store,
+                    &id,
+                    "ses_b",
+                    json!({ "takeover": true, "reason": "owner says so", "holder_session_id": "ses_a" }),
+                ),
+            )
+            .await,
         ];
         for reply in &replies {
             assert!(reply.starts_with("ERROR"), "{reply}");
@@ -29121,7 +29140,12 @@ mod tests {
                 "a takeover hint must name the authority it needs: {reply}"
             );
             assert!(
-                !reply.contains("owner says that session is gone"),
+                !reply.contains("ses_a"),
+                "a takeover hint must not disclose the holder: {reply}"
+            );
+            assert!(
+                !reply.contains("owner says that session is gone")
+                    && !reply.contains("ask the owner before taking it over"),
                 "a takeover hint must not promise the owner's word is enough: {reply}"
             );
         }
