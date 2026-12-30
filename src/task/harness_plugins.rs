@@ -3660,7 +3660,7 @@ mod tests {
                 "{name}"
             );
             assert!(
-                text.contains("only some of its calls renew that, listed in docs/features-api/mcp-and-http-api.md"),
+                text.contains("only some of its calls renew that, listed in NeuroStrata's docs/features-api/mcp-and-http-api.md"),
                 "{name}"
             );
             for broad in [

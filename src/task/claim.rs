@@ -893,10 +893,13 @@ pub fn refuse_non_holder(task: &Value, caller_session: Option<&str>, now: i64) -
         return None;
     }
     let c = read?;
+    // An agent id equal to the holder's session id would disclose the
+    // session, which no refusal names.
     let agent = c
         .holder
         .agent_id
         .as_deref()
+        .filter(|a| *a != c.holder.session_id)
         .map(|a| format!(", agent '{a}'"))
         .unwrap_or_default();
     // Only a claim object is checked, and [`state`] calls one live only by a
@@ -910,7 +913,7 @@ pub fn refuse_non_holder(task: &Value, caller_session: Option<&str>, now: i64) -
         .unwrap_or(0)
         .max(0);
     Some(format!(
-        "is held by the current holder{} (last seen {}s ago): only the holder's session may change its status or complete it. A note without a status is open to every session. To go on, wait until the claim goes stale (over {} minutes since its holder was last seen; only some of its calls renew that, listed in docs/features-api/mcp-and-http-api.md) and claim it. {}{}",
+        "is held by the current holder{} (last seen {}s ago): only the holder's session may change its status or complete it. A note without a status is open to every session. The claim goes stale over {} minutes after its holder was last seen (only some of its calls renew that, listed in NeuroStrata's docs/features-api/mcp-and-http-api.md). {}{}",
         agent,
         seen,
         STALE_AFTER_SECS / 60,
@@ -922,7 +925,7 @@ pub fn refuse_non_holder(task: &Value, caller_session: Option<&str>, now: i64) -
 /// What the daemon accepts for a live-claim takeover (#672 P1-B: an
 /// authenticated admin or owner principal), shared by every refusal that
 /// points at takeover so none of them promises more than that.
-pub(crate) const TAKEOVER_NEEDS_AUTHORITY: &str = "Only an authenticated admin or owner principal may take a live claim at once: takeover: true, a reason, and the holder_session_id and holder_claimed_at supplied by the owner (not disclosed here). Without that authority, wait until the claim goes stale or ask the owner.";
+pub(crate) const TAKEOVER_NEEDS_AUTHORITY: &str = "Only an authenticated admin or owner principal may take a live claim at once: takeover: true, a reason, and the holder_session_id and holder_claimed_at supplied by the owner (not disclosed here). Without that authority, wait until the claim goes stale and claim it, or ask the owner.";
 
 fn parse_rfc3339_instant(s: &str) -> Option<chrono::DateTime<chrono::FixedOffset>> {
     chrono::DateTime::parse_from_rfc3339(s).ok()
@@ -1332,9 +1335,15 @@ mod tests {
         write_claim(row.as_object_mut().unwrap(), &claim(10), None);
         let refused = refuse_non_holder(&row, Some("B"), NOW).expect("held by A");
         assert!(
-            refused.contains("over 60 minutes since its holder was last seen")
+            refused.contains("goes stale over 60 minutes after its holder was last seen")
                 && refused.contains("only some of its calls renew that")
-                && refused.contains("docs/features-api/mcp-and-http-api.md"),
+                && refused.contains("NeuroStrata's docs/features-api/mcp-and-http-api.md"),
+            "{refused}"
+        );
+        // The stale advice comes once, from the shared sentence.
+        assert_eq!(
+            refused.matches("wait until the claim goes stale").count(),
+            1,
             "{refused}"
         );
         for broad in [
@@ -1345,6 +1354,23 @@ mod tests {
         ] {
             assert!(!refused.contains(broad), "{broad}: {refused}");
         }
+    }
+
+    /// A holder whose agent id equals its session id must not have the
+    /// session disclosed as an agent; a distinct agent id is still named.
+    #[test]
+    fn the_holder_only_refusal_never_prints_the_session_as_an_agent() {
+        let refusal = |agent: &str| {
+            let mut c = claim(10);
+            c.holder.agent_id = Some(agent.into());
+            let mut row = json!({ "id": "t", "status": "in_progress" });
+            write_claim(row.as_object_mut().unwrap(), &c, None);
+            refuse_non_holder(&row, Some("B"), NOW).expect("held by A")
+        };
+        let same = refusal("A");
+        assert!(!same.contains("agent '"), "{same}");
+        let other = refusal("sub-1");
+        assert!(other.contains("agent 'sub-1'"), "{other}");
     }
 
     #[test]
