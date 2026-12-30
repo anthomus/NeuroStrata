@@ -151,6 +151,17 @@ async fn task_list_id_builds_the_block_for_that_task_only() {
     .await;
     assert_eq!(none["count"], json!(0), "{none}");
     assert_eq!(ran, 0, "an unknown id builds no block");
+    // The Golden Rules still come back with no row: a caller whose session
+    // holds no task asks for them this way, by id or by a query that matches
+    // nothing, and starts its subagent with them.
+    assert!(none["golden_rules_prompt"].is_string(), "{none}");
+
+    let (no_match, ran) = run(json!({ "namespace": "MyProj", "status": "in_progress",
+        "query": "neurostrata:golden-rules-only:no-such-text", "include_prompt_injection": true }))
+    .await;
+    assert_eq!(no_match["count"], json!(0), "{no_match}");
+    assert_eq!(ran, 0, "a query that matches nothing builds no block");
+    assert!(no_match["golden_rules_prompt"].is_string(), "{no_match}");
 }
 
 /// Rows carry `corrupt_downgraded`, the flag task_get's claim view shows:
