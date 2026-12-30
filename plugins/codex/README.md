@@ -23,20 +23,20 @@ Then configure your Codex CLI to load this plugin.
 
 ## MCP server
 
-Codex finds the NeuroStrata tools through an `[mcp_servers.neurostrata]` entry, in your own Codex config or, for a trusted project, in `.codex/config.toml`. If your own config has no such entry and the project has no `.codex/config.toml`, the installer creates one with that entry and adds it to git's local exclude list; if a `.gitignore` rule would keep it listed, the file is not created. The installer runs on `neurostrata-mcp hooks install` and whenever NeuroStrata refreshes its harness plugins (`neurostrata_bootstrap`, `neurostrata_task_setup`, `neurostrata_get_snapshot`, daemon start):
+Codex finds the NeuroStrata tools through an `[mcp_servers.neurostrata]` entry, in your own Codex config or, for a trusted project, in `.codex/config.toml`. Register it once with:
+
+```bash
+codex mcp add neurostrata -- /absolute/path/to/neurostrata-mcp
+```
+
+That writes this entry to your own Codex config:
 
 ```toml
 [mcp_servers.neurostrata]
 command = "/absolute/path/to/neurostrata-mcp"
 ```
 
-The file is not created in a folder below the top of a git checkout. An existing `.codex/config.toml` is never edited. If it has no such entry and your own config has none, or the file was not created, `hooks install` prints the command that registers the server in your own config instead:
-
-```bash
-codex mcp add neurostrata -- /absolute/path/to/neurostrata-mcp
-```
-
-If either config has a broken or disabled entry, or one whose absolute `command` is not a file, `hooks install` names that file for you to fix; `codex mcp add` would not help, since a trusted project's `.codex/config.toml` overrides your own config.
+NeuroStrata does not write the entry. When it refreshes its harness plugins (`neurostrata-mcp hooks install`, `neurostrata_bootstrap`, `neurostrata_task_setup`, `neurostrata_get_snapshot`, daemon start), it checks both files. With no entry, `hooks install` and the snapshot print the command above with this program's path. If either file has a broken entry, or one whose absolute `command` is not a file, they name that file for you to fix; `codex mcp add` would not help there, since a trusted project's `.codex/config.toml` overrides your own config.
 
 Codex reads a project's `.codex/config.toml` only when the project is trusted.
 

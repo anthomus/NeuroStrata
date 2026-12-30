@@ -1431,20 +1431,50 @@ enum CodexRegistration {
     Missing,
     /// The entry, and its `command` when it has one.
     Registered(Option<String>),
-    /// Unreadable, not TOML, or an entry that is not a server table.
+    /// `enabled = false`: turned off on purpose.
+    Disabled,
+    /// A server table with no `command` or `url`, which in a project config
+    /// may add settings to the user's entry.
+    Partial,
+    /// Unreadable, not TOML, or not a table where one belongs.
     Broken(String),
 }
 
 fn codex_registration(path: &Path) -> CodexRegistration {
+    match std::fs::metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return CodexRegistration::NoFile,
+        Err(e) => return CodexRegistration::Broken(format!("{}: {e}", path.display())),
+        // A pipe or a device would block the read.
+        Ok(meta) if !meta.is_file() => {
+            return CodexRegistration::Broken(format!("{} is not a file", path.display()))
+        }
+        Ok(_) => {}
+    }
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return CodexRegistration::NoFile,
         Err(e) => return CodexRegistration::Broken(format!("{}: {e}", path.display())),
     };
     let doc = match text.parse::<toml::Table>() {
         Ok(doc) => doc,
+        // The parser's own text quotes the offending line, which may hold a
+        // token: name the line number only.
         Err(e) => {
-            return CodexRegistration::Broken(format!("{} is not valid TOML: {e}", path.display()))
+            let line = e
+                .span()
+                .map(|span| {
+                    let end = span.start.min(text.len());
+                    text.as_bytes()[..end]
+                        .iter()
+                        .filter(|b| **b == b'\n')
+                        .count()
+                        + 1
+                })
+                .map(|n| format!(" (line {n})"))
+                .unwrap_or_default();
+            return CodexRegistration::Broken(format!(
+                "{} is not valid TOML{line}",
+                path.display()
+            ));
         }
     };
     let Some(servers) = doc.get("mcp_servers") else {
@@ -1459,31 +1489,26 @@ fn codex_registration(path: &Path) -> CodexRegistration {
     let Some(entry) = servers.get("neurostrata") else {
         return CodexRegistration::Missing;
     };
-    if entry.get("enabled").and_then(toml::Value::as_bool) == Some(false) {
+    let Some(entry) = entry.as_table() else {
         return CodexRegistration::Broken(format!(
-            "{}: the [mcp_servers.neurostrata] entry is disabled (enabled = false)",
+            "{}: mcp_servers.neurostrata is not a table",
             path.display()
         ));
+    };
+    if entry.get("enabled").and_then(toml::Value::as_bool) == Some(false) {
+        return CodexRegistration::Disabled;
     }
-    match entry.as_table() {
-        Some(t)
-            if ["command", "url"].iter().any(|key| {
-                t.get(*key)
-                    .and_then(toml::Value::as_str)
-                    .is_some_and(|v| !v.trim().is_empty())
-            }) =>
-        {
-            CodexRegistration::Registered(
-                t.get("command")
-                    .and_then(toml::Value::as_str)
-                    .map(str::to_string),
-            )
-        }
-        _ => CodexRegistration::Broken(format!(
-            "{} has an [mcp_servers.neurostrata] entry with no command or url",
-            path.display()
-        )),
+    let set = |key: &str| {
+        entry
+            .get(key)
+            .and_then(toml::Value::as_str)
+            .filter(|v| !v.trim().is_empty())
+            .map(str::to_string)
+    };
+    if set("command").is_none() && set("url").is_none() {
+        return CodexRegistration::Partial;
     }
+    CodexRegistration::Registered(set("command"))
 }
 
 /// The user's own Codex config: `$CODEX_HOME/config.toml`, else
@@ -1508,203 +1533,75 @@ fn codex_user_config_in(
         .map(|dir| dir.join("config.toml"))
 }
 
-/// A registered absolute `command` that is not a file.
-fn missing_program(command: &Option<String>) -> Option<&str> {
-    command
-        .as_deref()
-        .filter(|c| Path::new(c).is_absolute() && !Path::new(c).is_file())
-}
-
-/// Whether a config's entry works: `Some(true)` when it does, `Some(false)`
-/// (with a warning) when it is broken or names a missing program, `None`
-/// when the file or the entry is not there. `codex mcp add` writes the user
-/// config, which a broken entry in the named file would still override or
-/// spoil, so the warning sends the user to that file.
-fn codex_entry_works(
-    path: &Path,
-    registration: CodexRegistration,
-    exe_text: &str,
-    warnings: &mut Vec<String>,
-) -> Option<bool> {
-    match registration {
-        CodexRegistration::Registered(command) => match missing_program(&command) {
-            Some(c) => {
-                push_codex_warning(
-                    warnings,
-                    format!(
-                        "{} runs {c}, which does not exist or is not a file; set its command to {exe_text}",
-                        path.display()
-                    ),
-                );
-                Some(false)
-            }
-            None => Some(true),
-        },
-        CodexRegistration::Broken(why) => {
-            push_codex_warning(
-                warnings,
-                format!("{why}; it is left as it is for you to fix"),
-            );
-            Some(false)
-        }
-        CodexRegistration::NoFile | CodexRegistration::Missing => None,
-    }
-}
-
 fn push_codex_warning(warnings: &mut Vec<String>, what: String) {
     warnings.push(format!("{CODEX_MCP_WARNING} {what}"));
 }
 
-/// Register the NeuroStrata MCP server with Codex (gq37). Codex reads
-/// `[mcp_servers.<name>]` from the user's config and, in a trusted project,
-/// from `.codex/config.toml`, which it lays over the user's; the installer
-/// wired the hooks but registered the server nowhere. A broken entry in
-/// either file, or one whose program is gone, is named and left for the
-/// user to fix. A working entry in the user's config needs nothing more.
-/// Otherwise a project with no config gets one holding only that entry,
-/// created only if no file is there by then, never in a folder below its
-/// checkout's top, and only once it is in the checkout's local exclude
-/// list, since it carries this machine's program path. An existing project
-/// config may be a tracked team file, so it is never edited: a warning
-/// gives the `codex mcp add` command instead. Every warning starts with
-/// [`CODEX_MCP_WARNING`]. Returns whether a working entry is registered
-/// afterwards.
-fn wire_codex_mcp_server(
+/// Check that Codex can start the NeuroStrata MCP server (gq37). Codex
+/// reads `[mcp_servers.<name>]` from the user's config and, in a trusted
+/// project, from `.codex/config.toml`, which it lays over the user's. Like
+/// the MCP setup for the other harnesses, registering the server is left to
+/// the user: nothing is written. A broken entry in either file, or one whose
+/// absolute `command` is not a file, is named for the user to fix. With no
+/// entry in either file, a warning gives the `codex mcp add` command, which
+/// writes the user's config. Every warning starts with
+/// [`CODEX_MCP_WARNING`].
+fn check_codex_mcp_server(
     project_root: &Path,
     exe: &Path,
     user_config: Option<&Path>,
     warnings: &mut Vec<String>,
-) -> bool {
-    let cfg_path = project_root.join(".codex/config.toml");
+) {
     let exe_text = exe.to_string_lossy();
-    let by_hand = format!(
-        "register it with: codex mcp add neurostrata -- {}",
-        shell_literal(&exe_text)
-    );
-    let user_registered = user_config
-        .and_then(|user| codex_entry_works(user, codex_registration(user), &exe_text, warnings))
-        .unwrap_or(false);
-
-    if let Err(e) = refuse_symlink_components(project_root, &cfg_path) {
-        let fix = if user_registered {
-            "it could override your own config's entry".to_string()
-        } else {
-            by_hand.clone()
-        };
-        push_codex_warning(
-            warnings,
-            format!("{} refused: {e}; {fix}", cfg_path.display()),
-        );
-        return user_registered;
-    }
-    let project = codex_registration(&cfg_path);
-    let is_new = matches!(project, CodexRegistration::NoFile);
-    if let Some(working) = codex_entry_works(&cfg_path, project, &exe_text, warnings) {
-        return working;
-    }
-    if user_registered {
-        return true;
-    }
-    match is_new {
-        false => {
-            push_codex_warning(
+    let before = warnings.len();
+    let mut registered = false;
+    let project = project_root.join(".codex/config.toml");
+    let files = user_config
+        .map(|user| (user.to_path_buf(), false))
+        .into_iter()
+        .chain(std::iter::once((project, true)));
+    for (path, is_project) in files {
+        match codex_registration(&path) {
+            CodexRegistration::Registered(command) => {
+                match command
+                    .as_deref()
+                    .filter(|c| Path::new(c).is_absolute() && !Path::new(c).is_file())
+                {
+                    Some(c) => push_codex_warning(
+                        warnings,
+                        format!(
+                            "{} runs {c}, which does not exist or is not a file; set its command to {exe_text}",
+                            path.display()
+                        ),
+                    ),
+                    None => registered = true,
+                }
+            }
+            CodexRegistration::Disabled => registered = true,
+            // A project entry may only add settings to the user's.
+            CodexRegistration::Partial if is_project && registered => {}
+            CodexRegistration::Partial => push_codex_warning(
                 warnings,
                 format!(
-                    "{} has no [mcp_servers.neurostrata] entry and is left as it is; {by_hand}",
-                    cfg_path.display()
+                    "{} has an [mcp_servers.neurostrata] entry with no command or url; fix that file",
+                    path.display()
                 ),
-            );
-            false
+            ),
+            CodexRegistration::Broken(why) => {
+                push_codex_warning(warnings, format!("{why}; fix that file"))
+            }
+            CodexRegistration::NoFile | CodexRegistration::Missing => {}
         }
-        true => {
-            let Some(exe_str) = exe.to_str() else {
-                push_codex_warning(
-                    warnings,
-                    format!("the program path {} is not UTF-8; {by_hand}", exe.display()),
-                );
-                return false;
-            };
-            // A replaced binary still running reads back as `... (deleted)`.
-            if !exe.is_file() {
-                push_codex_warning(
-                    warnings,
-                    format!("the program path {exe_str} is not a file; {by_hand}"),
-                );
-                return false;
-            }
-            // A project folder below its checkout's top has no `.git` and
-            // no exclude file of its own; git would list the file there.
-            if !project_root.join(".git").exists()
-                && project_root
-                    .ancestors()
-                    .skip(1)
-                    .any(|a| a.join(".git").exists())
-            {
-                push_codex_warning(warnings, format!(
-                    "{} was not written: the project is below its git checkout's top, where git would list it; {by_hand}",
-                    cfg_path.display()
-                ));
-                return false;
-            }
-            if let Some(parent) = cfg_path.parent() {
-                if let Err(e) = std::fs::create_dir_all(parent) {
-                    push_codex_warning(warnings, format!("{}: {e}; {by_hand}", parent.display()));
-                    return false;
-                }
-            }
-            if !exclude_local_file(project_root, ".codex/config.toml") {
-                push_codex_warning(warnings, format!(
-                    "{} was not written: it could not be added to git's local exclude list; {by_hand}",
-                    cfg_path.display()
-                ));
-                return false;
-            }
-            if git_lists_path(project_root, ".codex/config.toml") {
-                push_codex_warning(
-                    warnings,
-                    format!(
-                        "{} was not written: a .gitignore rule keeps it listed, so git would still list it; {by_hand}",
-                        cfg_path.display()
-                    ),
-                );
-                return false;
-            }
-            let command = toml::Value::String(exe_str.to_string());
-            let contents = format!(
-                "# Written by neurostrata-mcp: the NeuroStrata MCP server for Codex.\n\
-                 [mcp_servers.neurostrata]\ncommand = {command}\n"
-            );
-            // A whole temp file, then a hard link, which never replaces a
-            // config saved in the meantime and never leaves a part-written
-            // one at the real path.
-            let staged =
-                cfg_path.with_file_name(format!(".config.toml.neurostrata-{}", std::process::id()));
-            let written = std::fs::write(&staged, contents.as_bytes())
-                .and_then(|()| std::fs::hard_link(&staged, &cfg_path));
-            let _ = std::fs::remove_file(&staged);
-            let exclude_note = if project_root.join(".git").exists() {
-                "; /.codex/config.toml is now in git's local exclude list, so take it out there if a config there should be committed"
-            } else {
-                ""
-            };
-            match written {
-                Ok(()) => true,
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    push_codex_warning(warnings, format!(
-                        "{} appeared during the install and is left as it is{exclude_note}; {by_hand}",
-                        cfg_path.display()
-                    ));
-                    false
-                }
-                Err(e) => {
-                    push_codex_warning(
-                        warnings,
-                        format!("{}: {e}{exclude_note}; {by_hand}", cfg_path.display()),
-                    );
-                    false
-                }
-            }
-        }
+    }
+    // A broken file would still spoil an entry `codex mcp add` writes.
+    if !registered && warnings.len() == before {
+        push_codex_warning(
+            warnings,
+            format!(
+                "not registered; register it with: codex mcp add neurostrata -- {}",
+                shell_literal(&exe_text)
+            ),
+        );
     }
 }
 
@@ -1732,34 +1629,17 @@ fn warn_unwritten_config(written: Option<String>, cfg_path: &Path, warnings: &mu
     }
 }
 
-/// Whether git would still list `rel` (relative to the checkout) as an
-/// untracked file: a `.gitignore` rule such as `!/.codex/config.toml`
-/// outranks the local exclude list. False when git cannot answer (no git,
-/// or not a checkout), where the exclude line is all there is to go on.
-fn git_lists_path(project_root: &Path, rel: &str) -> bool {
-    std::process::Command::new("git")
-        .args(["check-ignore", "-q", "--no-index", "--", rel])
-        .current_dir(project_root)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|status| status.code() == Some(1))
-}
-
 /// Add `/<rel>` to this checkout's `.git/info/exclude` once (`rel` is a path
 /// relative to the checkout, with `/` separators). A linked worktree's
 /// `.git` is a file; git reads `info/exclude` from the common git directory
 /// every worktree shares ([`crate::paths::common_git_dir`]), so the entry
 /// goes there and covers each worktree's own copy of the file. A folder
 /// that is not a git checkout gets no exclude file.
-/// Returns whether the path is excluded afterwards (true outside a git
-/// checkout, where there is nothing to commit it to).
-fn exclude_local_file(project_root: &Path, rel: &str) -> bool {
+fn exclude_local_file(project_root: &Path, rel: &str) {
     let dot_git = project_root.join(".git");
     let (exclude, symlink_root) = if dot_git.is_file() {
         let Some(common) = crate::paths::common_git_dir(&project_root.to_string_lossy()) else {
-            return false;
+            return;
         };
         let common = PathBuf::from(common);
         (common.join("info").join("exclude"), common)
@@ -1771,14 +1651,14 @@ fn exclude_local_file(project_root: &Path, rel: &str) -> bool {
     } else {
         // Not a git checkout: creating `.git/info` here would make the folder
         // look like a repository root to every `.git` probe.
-        return true;
+        return;
     };
     if refuse_symlink_components(&symlink_root, &exclude).is_err() {
-        return false;
+        return;
     }
     if let Some(parent) = exclude.parent() {
         if std::fs::create_dir_all(parent).is_err() {
-            return false;
+            return;
         }
     }
     let anchored = format!("/{rel}");
@@ -1787,13 +1667,13 @@ fn exclude_local_file(project_root: &Path, rel: &str) -> bool {
     let existing = match std::fs::read_to_string(&exclude) {
         Ok(existing) => existing,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(_) => return false,
+        Err(_) => return,
     };
     if existing
         .lines()
         .any(|line| line.trim() == anchored || line.trim() == rel)
     {
-        return true;
+        return;
     }
     let mut updated = existing;
     if !updated.is_empty() && !updated.ends_with('\n') {
@@ -1801,7 +1681,7 @@ fn exclude_local_file(project_root: &Path, rel: &str) -> bool {
     }
     updated.push_str(&anchored);
     updated.push('\n');
-    write_atomically(&exclude, &updated).is_ok()
+    let _ = write_atomically(&exclude, &updated);
 }
 
 /// The Copilot CLI hooks file the installer owns. Copilot CLI loads every
@@ -3898,10 +3778,10 @@ fn wire_harness_config(
                 match std::env::current_exe() {
                     Ok(exe) => {
                         let user = codex_user_config();
-                        wire_codex_mcp_server(project_root, &exe, user.as_deref(), warnings);
+                        check_codex_mcp_server(project_root, &exe, user.as_deref(), warnings);
                     }
                     Err(e) => warnings.push(format!(
-                        "{CODEX_MCP_WARNING} not registered: the program path is unknown: {e}"
+                        "{CODEX_MCP_WARNING} not checked: the program path is unknown: {e}"
                     )),
                 }
                 if hooks_wired.is_none() {
@@ -5613,11 +5493,7 @@ mod tests {
             before,
             "old command must stay"
         );
-        assert_eq!(
-            report["warnings"].as_array().map(Vec::len),
-            Some(1),
-            "{report}"
-        );
+        assert_eq!(non_codex_mcp_warnings(&report).len(), 1, "{report}");
 
         // A fresh install still installs the hooks (fail-soft) and warns.
         std::fs::remove_file(&cfg).unwrap();
@@ -5674,9 +5550,9 @@ mod tests {
             "{commands:?}"
         );
         // The collapse is said, naming every namespace the hooks carried.
-        let warnings = report["warnings"].as_array().expect("warnings");
+        let warnings = non_codex_mcp_warnings(&report);
         assert_eq!(warnings.len(), 1, "{warnings:?}");
-        let warning = warnings[0].as_str().unwrap();
+        let warning = warnings[0];
         for ns in ["example-first", "example-second", "example-third"] {
             assert!(warning.contains(ns), "{warning}");
         }
@@ -6743,122 +6619,114 @@ export async function lifecycleHookStep(name, event) {
         assert_eq!(read_codex_hooks(tmp.path()), doc);
     }
 
-    /// gq37: a Codex project with no config gets the NeuroStrata MCP server
-    /// entry, pointing at the program's absolute path, kept out of git.
-    #[test]
-    fn codex_mcp_server_is_registered_in_a_new_project_config() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        std::fs::create_dir_all(tmp.path().join(".git/info")).unwrap();
-        let exe = tmp.path().join("bin dir").join("neurostrata-mcp");
-        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
-        std::fs::write(&exe, b"").unwrap();
+    /// The report's warnings other than the Codex MCP server check, which
+    /// fires wherever Codex is detected (a `~/.codex` folder is enough).
+    fn non_codex_mcp_warnings(report: &Value) -> Vec<&str> {
+        report["warnings"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .filter(|w| !w.starts_with(CODEX_MCP_WARNING))
+            .collect()
+    }
+
+    fn codex_entry(command: &Path) -> String {
+        format!(
+            "[mcp_servers.neurostrata]\ncommand = {}\n",
+            toml::Value::String(command.to_string_lossy().into_owned())
+        )
+    }
+
+    fn codex_check(root: &Path, exe: &Path, user: Option<&Path>) -> Vec<String> {
         let mut warnings = Vec::new();
-        let wrote = wire_codex_mcp_server(tmp.path(), &exe, None, &mut warnings);
-        assert!(wrote, "the entry is written: {warnings:?}");
-        assert!(warnings.is_empty(), "no warning: {warnings:?}");
-        let text = std::fs::read_to_string(tmp.path().join(".codex/config.toml")).unwrap();
-        let doc: toml::Table = text.parse().expect("valid TOML");
-        let command = doc["mcp_servers"]["neurostrata"]["command"].as_str();
-        assert_eq!(command, Some(exe.to_string_lossy().as_ref()));
-        let exclude = std::fs::read_to_string(tmp.path().join(".git/info/exclude")).unwrap();
+        check_codex_mcp_server(root, exe, user, &mut warnings);
+        warnings
+    }
+
+    /// gq37: with no entry anywhere, nothing is written and the warning
+    /// gives the command that registers the server.
+    #[test]
+    fn codex_mcp_server_unregistered_prints_the_add_command_and_writes_nothing() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let exe = tmp.path().join("bin dir").join("neurostrata-mcp");
+        let warnings = codex_check(tmp.path(), &exe, None);
+        assert!(!tmp.path().join(".codex").exists(), "nothing written");
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert!(
-            exclude.lines().any(|l| l.trim() == "/.codex/config.toml"),
-            "{exclude}"
+            warnings[0].starts_with(CODEX_MCP_WARNING)
+                && warnings[0].contains(&format!(
+                    "codex mcp add neurostrata -- {}",
+                    shell_literal(&exe.to_string_lossy())
+                )),
+            "{warnings:?}"
         );
     }
 
-    /// An existing config may be a tracked team file: it is never edited.
-    /// Without our entry the installer says how to register the server.
+    /// An existing project config without the entry is left unchanged and
+    /// gets the same command.
     #[test]
     fn codex_mcp_server_leaves_an_existing_config_alone_and_says_how() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let cfg = tmp.path().join(".codex/config.toml");
         std::fs::create_dir_all(cfg.parent().unwrap()).unwrap();
-        let user = "# team settings\nmodel = \"gpt-5.5\"\n";
-        std::fs::write(&cfg, user).unwrap();
-        let exe = tmp.path().join("bin dir").join("neurostrata-mcp");
-        let mut warnings = Vec::new();
-        assert!(!wire_codex_mcp_server(
-            tmp.path(),
-            &exe,
-            None,
-            &mut warnings
-        ));
-        assert_eq!(
-            std::fs::read_to_string(&cfg).unwrap(),
-            user,
-            "file unchanged"
-        );
+        let text = "# team settings\nmodel = \"gpt-5.5\"\n";
+        std::fs::write(&cfg, text).unwrap();
+        let warnings = codex_check(tmp.path(), Path::new("/x/neurostrata-mcp"), None);
+        assert_eq!(std::fs::read_to_string(&cfg).unwrap(), text);
         assert!(
-            warnings.iter().any(|w| w.starts_with(CODEX_MCP_WARNING)
-                && w.contains("codex mcp add neurostrata -- ")
-                && w.contains(&shell_literal(&exe.to_string_lossy()))),
+            warnings
+                .iter()
+                .any(|w| w.contains("codex mcp add neurostrata -- ")),
             "{warnings:?}"
         );
     }
 
-    /// A config that already registers the server needs nothing.
+    /// A working entry in either file needs nothing; a disabled one was
+    /// turned off on purpose and is not reported.
     #[test]
-    fn codex_mcp_server_already_registered_needs_nothing() {
+    fn codex_mcp_server_registered_or_disabled_needs_nothing() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let cfg = tmp.path().join(".codex/config.toml");
-        std::fs::create_dir_all(cfg.parent().unwrap()).unwrap();
         let exe = tmp.path().join("neurostrata-mcp");
         std::fs::write(&exe, b"").unwrap();
-        let user = format!(
-            "[mcp_servers.neurostrata]\ncommand = {}\n",
-            toml::Value::String(exe.to_string_lossy().into_owned())
-        );
-        std::fs::write(&cfg, &user).unwrap();
-        let mut warnings = Vec::new();
-        assert!(wire_codex_mcp_server(
-            tmp.path(),
-            Path::new("/x/neurostrata-mcp"),
-            None,
-            &mut warnings
-        ));
-        assert_eq!(
-            std::fs::read_to_string(&cfg).unwrap(),
-            user,
-            "file unchanged"
-        );
-        assert!(warnings.is_empty(), "{warnings:?}");
+        for (in_user, text) in [
+            (false, codex_entry(&exe)),
+            (
+                true,
+                "[mcp_servers.neurostrata]\nurl = \"http://127.0.0.1:34343/mcp\"\n".to_string(),
+            ),
+            (
+                false,
+                "[mcp_servers.neurostrata]\ncommand = \"/no/such\"\nenabled = false\n".to_string(),
+            ),
+        ] {
+            let root = tempfile::tempdir().expect("tempdir");
+            let path = if in_user {
+                root.path().join("codex-home/config.toml")
+            } else {
+                root.path().join(".codex/config.toml")
+            };
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, &text).unwrap();
+            let user = root.path().join("codex-home/config.toml");
+            let warnings = codex_check(root.path(), &exe, Some(&user));
+            assert!(warnings.is_empty(), "{text}: {warnings:?}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        }
     }
 
-    /// A server in the user's own Codex config (what `codex mcp add`
-    /// writes) counts: no project file, no warning.
-    #[test]
-    fn codex_mcp_server_in_the_user_config_needs_nothing() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let user = tmp.path().join("codex-home").join("config.toml");
-        std::fs::create_dir_all(user.parent().unwrap()).unwrap();
-        std::fs::write(
-            &user,
-            "[mcp_servers.neurostrata]\nurl = \"http://127.0.0.1:34343/mcp\"\n",
-        )
-        .unwrap();
-        let mut warnings = Vec::new();
-        assert!(wire_codex_mcp_server(
-            tmp.path(),
-            Path::new("/x/neurostrata-mcp"),
-            Some(&user),
-            &mut warnings
-        ));
-        assert!(!tmp.path().join(".codex/config.toml").exists());
-        assert!(warnings.is_empty(), "{warnings:?}");
-    }
-
-    /// Invalid TOML, an entry that is no server table, and an entry whose
-    /// program is gone are each named, and the file is never changed.
+    /// Invalid TOML, a non-table, an entry with no command or url, and an
+    /// entry whose program is gone are each named; the warning sends the
+    /// user to the file, not to `codex mcp add`, and the file is unchanged.
     #[test]
     fn codex_mcp_server_names_a_broken_config_and_leaves_it() {
         for (text, says) in [
             (
                 "[mcp_servers.neurostrata]\ncommand = \"/x\"\nbad = \n",
-                "not valid TOML",
+                "not valid TOML (line 3)",
             ),
-            ("[mcp_servers]\nneurostrata = false\n", "no command or url"),
-            ("mcp_servers = \"x\"\n", "not a table"),
+            ("[mcp_servers]\nneurostrata = false\n", "is not a table"),
+            ("mcp_servers = \"x\"\n", "is not a table"),
             (
                 "[mcp_servers.neurostrata]\ncommand = \"  \"\n",
                 "no command or url",
@@ -6872,20 +6740,12 @@ export async function lifecycleHookStep(name, event) {
             let cfg = tmp.path().join(".codex/config.toml");
             std::fs::create_dir_all(cfg.parent().unwrap()).unwrap();
             std::fs::write(&cfg, text).unwrap();
-            let mut warnings = Vec::new();
-            assert!(!wire_codex_mcp_server(
-                tmp.path(),
-                Path::new("/x/neurostrata-mcp"),
-                None,
-                &mut warnings
-            ));
+            let warnings = codex_check(tmp.path(), Path::new("/x/neurostrata-mcp"), None);
             assert_eq!(std::fs::read_to_string(&cfg).unwrap(), text);
             assert!(
                 warnings.iter().any(|w| w.contains(says)),
                 "{says}: {warnings:?}"
             );
-            // `codex mcp add` writes the user config; the broken project
-            // file would still win, so the warning says to fix that file.
             assert!(
                 !warnings.iter().any(|w| w.contains("codex mcp add")),
                 "{says}: {warnings:?}"
@@ -6893,85 +6753,32 @@ export async function lifecycleHookStep(name, event) {
         }
     }
 
-    /// A program path that is not a file (a replaced binary reads back as
-    /// `... (deleted)`) is never written into a config.
+    /// The TOML parser's message quotes the bad line, which may hold a
+    /// token; the warning names the line number only.
     #[test]
-    fn codex_mcp_server_skips_a_program_path_that_is_not_a_file() {
+    fn codex_mcp_server_toml_error_does_not_echo_the_file() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let mut warnings = Vec::new();
-        let exe = tmp.path().join("neurostrata-mcp (deleted)");
-        assert!(!wire_codex_mcp_server(
-            tmp.path(),
-            &exe,
-            None,
-            &mut warnings
-        ));
-        assert!(!tmp.path().join(".codex/config.toml").exists());
+        let cfg = tmp.path().join(".codex/config.toml");
+        std::fs::create_dir_all(cfg.parent().unwrap()).unwrap();
+        std::fs::write(&cfg, "model = \"x\"\napi_key = sk-secret-value-123\n").unwrap();
+        let warnings = codex_check(tmp.path(), Path::new("/x/neurostrata-mcp"), None);
         assert!(
-            warnings.iter().any(|w| w.contains("not a file")),
+            warnings
+                .iter()
+                .any(|w| w.contains("not valid TOML (line 2)")),
+            "{warnings:?}"
+        );
+        assert!(
+            !warnings.iter().any(|w| w.contains("secret")),
             "{warnings:?}"
         );
     }
 
-    /// The installer itself registers the server on a Codex project, and the
-    /// report carries no Codex MCP warning.
+    /// Codex lays a trusted project's config over the user's: a broken
+    /// project entry is named even when the user config works, and a
+    /// project entry with only extra settings is fine.
     #[test]
-    fn codex_install_registers_the_mcp_server() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        // A checkout top, so a temp folder inside another checkout still
-        // gets the file.
-        std::fs::create_dir_all(tmp.path().join(".git")).expect("create .git");
-        std::fs::create_dir_all(tmp.path().join(".codex")).expect("create .codex");
-        let report = auto_install_detected_plugins(
-            tmp.path(),
-            ConfigNamespace::Set("TestProj"),
-            Some("codex"),
-        );
-        let text = std::fs::read_to_string(tmp.path().join(".codex/config.toml")).expect("config");
-        let doc: toml::Table = text.parse().expect("valid TOML");
-        let exe = std::env::current_exe().unwrap();
-        assert_eq!(
-            doc["mcp_servers"]["neurostrata"]["command"].as_str(),
-            exe.to_str()
-        );
-        assert!(codex_mcp_warnings(&report).is_empty(), "{report}");
-    }
-
-    /// A symlinked `.codex` would send the write out of the checkout.
-    #[cfg(unix)]
-    #[test]
-    fn codex_mcp_server_refuses_a_symlinked_codex_folder() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let outside = tempfile::tempdir().expect("tempdir");
-        std::os::unix::fs::symlink(outside.path(), tmp.path().join(".codex")).unwrap();
-        let exe = tmp.path().join("neurostrata-mcp");
-        std::fs::write(&exe, b"").unwrap();
-        let mut warnings = Vec::new();
-        assert!(!wire_codex_mcp_server(
-            tmp.path(),
-            &exe,
-            None,
-            &mut warnings
-        ));
-        assert!(!outside.path().join("config.toml").exists());
-        assert!(
-            warnings.iter().any(|w| w.contains("refused")),
-            "{warnings:?}"
-        );
-    }
-
-    fn codex_entry(command: &Path) -> String {
-        format!(
-            "[mcp_servers.neurostrata]\ncommand = {}\n",
-            toml::Value::String(command.to_string_lossy().into_owned())
-        )
-    }
-
-    /// Codex lays a trusted project's config over the user's, so a broken
-    /// project entry is named even when the user config registers the
-    /// server.
-    #[test]
-    fn codex_mcp_server_names_a_broken_project_entry_despite_the_user_config() {
+    fn codex_mcp_server_reads_the_project_config_over_the_user_config() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let exe = tmp.path().join("neurostrata-mcp");
         std::fs::write(&exe, b"").unwrap();
@@ -6980,22 +6787,25 @@ export async function lifecycleHookStep(name, event) {
         std::fs::write(&user, codex_entry(&exe)).unwrap();
         let cfg = tmp.path().join(".codex/config.toml");
         std::fs::create_dir_all(cfg.parent().unwrap()).unwrap();
+
         std::fs::write(&cfg, codex_entry(Path::new("/no/such/neurostrata-mcp"))).unwrap();
-        let mut warnings = Vec::new();
-        assert!(!wire_codex_mcp_server(
-            tmp.path(),
-            &exe,
-            Some(&user),
-            &mut warnings
-        ));
+        let warnings = codex_check(tmp.path(), &exe, Some(&user));
         assert!(
             warnings.iter().any(|w| w.contains("does not exist")),
             "{warnings:?}"
         );
+
+        std::fs::write(
+            &cfg,
+            "[mcp_servers.neurostrata]\nstartup_timeout_sec = 20\n",
+        )
+        .unwrap();
+        let warnings = codex_check(tmp.path(), &exe, Some(&user));
+        assert!(warnings.is_empty(), "{warnings:?}");
     }
 
-    /// A user entry whose program is gone, or a user config that cannot be
-    /// read as TOML, is named; neither counts as registered.
+    /// A broken user config is named with its path; it does not count as
+    /// registered.
     #[test]
     fn codex_mcp_server_names_a_broken_user_config() {
         for (text, says) in [
@@ -7004,26 +6814,12 @@ export async function lifecycleHookStep(name, event) {
                 "does not exist",
             ),
             ("model =\n".to_string(), "not valid TOML"),
-            (
-                "[mcp_servers.neurostrata]\nurl = \"http://127.0.0.1:34343/mcp\"\nenabled = false\n"
-                    .to_string(),
-                "is disabled",
-            ),
         ] {
             let tmp = tempfile::tempdir().expect("tempdir");
             let user = tmp.path().join("codex-home/config.toml");
             std::fs::create_dir_all(user.parent().unwrap()).unwrap();
             std::fs::write(&user, &text).unwrap();
-            let cfg = tmp.path().join(".codex/config.toml");
-            std::fs::create_dir_all(cfg.parent().unwrap()).unwrap();
-            std::fs::write(&cfg, "model = \"x\"\n").unwrap();
-            let mut warnings = Vec::new();
-            assert!(!wire_codex_mcp_server(
-                tmp.path(),
-                Path::new("/x/neurostrata-mcp"),
-                Some(&user),
-                &mut warnings
-            ));
+            let warnings = codex_check(tmp.path(), Path::new("/x/neurostrata-mcp"), Some(&user));
             assert!(
                 warnings
                     .iter()
@@ -7034,128 +6830,24 @@ export async function lifecycleHookStep(name, event) {
         }
     }
 
-    /// A project folder below a checkout's top has no `.git` of its own;
-    /// the machine-local config is not written there, since git would
-    /// list it.
+    /// The installer runs the check on a Codex project: the report carries
+    /// the command, and no config is written.
     #[test]
-    fn codex_mcp_server_is_not_written_in_a_subfolder_of_a_checkout() {
+    fn codex_install_reports_how_to_register_the_mcp_server() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        std::fs::create_dir_all(tmp.path().join(".git")).unwrap();
-        let project = tmp.path().join("packages/api");
-        std::fs::create_dir_all(project.join(".codex")).unwrap();
-        let exe = tmp.path().join("neurostrata-mcp");
-        std::fs::write(&exe, b"").unwrap();
-        let mut warnings = Vec::new();
-        assert!(!wire_codex_mcp_server(&project, &exe, None, &mut warnings));
-        assert!(!project.join(".codex/config.toml").exists());
-        assert!(
-            warnings
-                .iter()
-                .any(|w| w.contains("codex mcp add neurostrata")),
-            "{warnings:?}"
-        );
-    }
-
-    /// The config carries this machine's program path, so it is not
-    /// written when git's local exclude list cannot take it.
-    #[test]
-    fn codex_mcp_server_is_not_written_when_the_exclude_step_fails() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        std::fs::create_dir_all(tmp.path().join(".git")).unwrap();
-        // `.git/info` as a file: the exclude file cannot be created.
-        std::fs::write(tmp.path().join(".git/info"), b"").unwrap();
-        let exe = tmp.path().join("neurostrata-mcp");
-        std::fs::write(&exe, b"").unwrap();
-        let mut warnings = Vec::new();
-        assert!(!wire_codex_mcp_server(
+        std::fs::create_dir_all(tmp.path().join(".codex")).expect("create .codex");
+        let report = auto_install_detected_plugins(
             tmp.path(),
-            &exe,
-            None,
-            &mut warnings
-        ));
+            ConfigNamespace::Set("TestProj"),
+            Some("codex"),
+        );
         assert!(!tmp.path().join(".codex/config.toml").exists());
+        let codex = codex_mcp_warnings(&report);
         assert!(
-            warnings.iter().any(|w| w.contains("local exclude list")),
-            "{warnings:?}"
-        );
-    }
-
-    /// A directory named as the program does not count as working.
-    #[test]
-    fn codex_mcp_server_names_a_directory_command() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let cfg = tmp.path().join(".codex/config.toml");
-        std::fs::create_dir_all(cfg.parent().unwrap()).unwrap();
-        std::fs::write(&cfg, codex_entry(tmp.path())).unwrap();
-        let mut warnings = Vec::new();
-        assert!(!wire_codex_mcp_server(
-            tmp.path(),
-            Path::new("/x/neurostrata-mcp"),
-            None,
-            &mut warnings
-        ));
-        assert!(
-            warnings.iter().any(|w| w.contains("is not a file")),
-            "{warnings:?}"
-        );
-    }
-
-    /// A refused project config is reported even when the user config
-    /// registers the server: the project file could still override it.
-    #[cfg(unix)]
-    #[test]
-    fn codex_mcp_server_reports_a_refused_project_config_despite_the_user_config() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let outside = tempfile::tempdir().expect("tempdir");
-        std::os::unix::fs::symlink(outside.path(), tmp.path().join(".codex")).unwrap();
-        let exe = tmp.path().join("neurostrata-mcp");
-        std::fs::write(&exe, b"").unwrap();
-        let user = tmp.path().join("codex-home/config.toml");
-        std::fs::create_dir_all(user.parent().unwrap()).unwrap();
-        std::fs::write(&user, codex_entry(&exe)).unwrap();
-        let mut warnings = Vec::new();
-        assert!(wire_codex_mcp_server(
-            tmp.path(),
-            &exe,
-            Some(&user),
-            &mut warnings
-        ));
-        assert!(
-            warnings.iter().any(|w| w.contains("refused")),
-            "{warnings:?}"
-        );
-    }
-
-    /// A `.gitignore` rule that keeps the file listed outranks the local
-    /// exclude list, so the config is not written.
-    #[test]
-    fn codex_mcp_server_is_not_written_when_git_would_still_list_it() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let init = std::process::Command::new("git")
-            .args(["init", "-q"])
-            .current_dir(tmp.path())
-            .status();
-        if !init.is_ok_and(|s| s.success()) {
-            eprintln!("git is not available; skipped");
-            return;
-        }
-        std::fs::write(tmp.path().join(".gitignore"), "!/.codex/config.toml\n").unwrap();
-        std::fs::create_dir_all(tmp.path().join(".codex")).unwrap();
-        let exe = tmp.path().join("neurostrata-mcp");
-        std::fs::write(&exe, b"").unwrap();
-        let mut warnings = Vec::new();
-        assert!(!wire_codex_mcp_server(
-            tmp.path(),
-            &exe,
-            None,
-            &mut warnings
-        ));
-        assert!(!tmp.path().join(".codex/config.toml").exists());
-        assert!(
-            warnings
+            codex
                 .iter()
-                .any(|w| w.contains("git would still list it")),
-            "{warnings:?}"
+                .any(|w| w.contains("codex mcp add neurostrata -- ")),
+            "{report}"
         );
     }
 

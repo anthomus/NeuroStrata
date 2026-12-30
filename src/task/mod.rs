@@ -18477,7 +18477,15 @@ mod tests {
         std::fs::write(harness_dist.join("index.js"), "stale harness bundle").unwrap();
         std::fs::write(core_dist.join("index.js"), "stale core bundle").unwrap();
 
-        assert_eq!(hook_hygiene(root), "", "a non-git root reports no hooks");
+        // The Codex MCP server check fires wherever Codex is detected (a
+        // `~/.codex` folder is enough); it is no hook.
+        let hygiene = hook_hygiene(root);
+        assert!(
+            hygiene
+                .lines()
+                .all(|l| l.starts_with("HOOKS: warning: Codex MCP server:")),
+            "a non-git root reports no hooks: {hygiene}"
+        );
 
         let harness = std::fs::read_to_string(harness_dist.join("index.js")).unwrap();
         assert_ne!(
