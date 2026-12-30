@@ -899,7 +899,7 @@ pub fn refuse_non_holder(task: &Value, caller_session: Option<&str>, now: i64) -
         .holder
         .agent_id
         .as_deref()
-        .filter(|a| *a != c.holder.session_id)
+        .filter(|a| a.trim() != c.holder.session_id.trim())
         .map(|a| format!(", agent '{a}'"))
         .unwrap_or_default();
     // Only a claim object is checked, and [`state`] calls one live only by a
@@ -1315,7 +1315,8 @@ mod tests {
 
     /// The texts say a claim goes stale "over 60 minutes since its holder was
     /// last seen": over STALE_AFTER_SECS since `seen_at`. Only some holder
-    /// calls renew `seen_at`, and only once it is SEEN_AT_REFRESH_SECS old,
+    /// calls renew `seen_at`, and an ordinary refresh of a valid stamp only
+    /// once it is SEEN_AT_REFRESH_SECS old (a future stamp is repaired at once),
     /// so the texts name no calls and point to the documented list.
     #[test]
     fn a_claim_goes_stale_over_60_minutes_after_its_holder_was_last_seen() {
@@ -1367,8 +1368,10 @@ mod tests {
             write_claim(row.as_object_mut().unwrap(), &c, None);
             refuse_non_holder(&row, Some("B"), NOW).expect("held by A")
         };
-        let same = refusal("A");
-        assert!(!same.contains("agent '"), "{same}");
+        for same in ["A", " A ", "A\t"] {
+            let refused = refusal(same);
+            assert!(!refused.contains("agent '"), "{same:?}: {refused}");
+        }
         let other = refusal("sub-1");
         assert!(other.contains("agent 'sub-1'"), "{other}");
     }

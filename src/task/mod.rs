@@ -10386,8 +10386,9 @@ pub(crate) async fn claim_into(
                     takeover.and_then(|t| t.claimed_at),
                 ) {
                     return Ok(ClaimOutcome::Refused(format!(
-                        "ERROR: task {} has a live holder and the takeover is not confirmed: pass holder_claimed_at from the claim task_get shows (the owner confirms the claim's own time, not only the session name).{}",
+                        "ERROR: task {} has a live holder and the takeover is not confirmed: pass holder_claimed_at from the claim task_get shows (the owner confirms the claim's own time, not only the session name). {}{}",
                         task.id,
+                        claim::TAKEOVER_NEEDS_AUTHORITY,
                         claim::RefusalCode::TakeoverUnconfirmed.tag()
                     )));
                 }
@@ -29132,6 +29133,17 @@ mod tests {
                 ),
             )
             .await,
+            crate::server::with_authenticated_principal_for_test(
+                "admin",
+                claim_with(
+                    &store,
+                    &id,
+                    "ses_b",
+                    json!({ "takeover": true, "reason": "owner says so", "holder_session_id": "ses_a",
+                            "holder_claimed_at": "2020-01-01T00:00:00Z" }),
+                ),
+            )
+            .await,
         ];
         let codes = [
             claim::RefusalCode::HolderLive,
@@ -29140,6 +29152,7 @@ mod tests {
             claim::RefusalCode::StatusHolderOnly,
             claim::RefusalCode::TakeoverHolderChanged,
             claim::RefusalCode::TakeoverAuthorityRequired,
+            claim::RefusalCode::TakeoverUnconfirmed,
         ];
         assert!(
             replies[0].contains("is over 60 minutes old"),

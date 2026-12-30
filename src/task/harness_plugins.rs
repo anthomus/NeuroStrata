@@ -3673,6 +3673,29 @@ mod tests {
                 assert!(!text.contains(broad), "{name}: {broad}");
             }
         }
+        // Every embedded copy says what the daemon accepts for a takeover and
+        // what a session without that authority does instead.
+        for (name, text) in [
+            ("SKILL.md", EMBEDDED_NEUROSTRATA_SKILL_MD),
+            ("NeuroStrata-Task.md", EMBEDDED_NEUROSTRATA_TASK_AGENT_MD),
+            ("AGENTS.md", agents),
+        ] {
+            assert!(
+                text.contains("only from an authenticated admin or owner principal"),
+                "{name}"
+            );
+            assert!(
+                text.contains("wait until") && text.contains("ask the owner"),
+                "{name}"
+            );
+            for promise in [
+                "owner says the holding session is gone",
+                "unless the owner said so",
+                "owner's word",
+            ] {
+                assert!(!text.contains(promise), "{name}: {promise}");
+            }
+        }
     }
 
     use super::*;
