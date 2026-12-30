@@ -190,14 +190,16 @@ when the same checks fail for each harness; a check that belongs to no
 harness, such as `stop`, shows on no page. That holds for runs whose
 `run.json` records `failed_checks`; a run made before the smoke test wrote
 it gives pages with no check list. It writes all pages in one step
-and refuses any page holding a path of two or more parts (after a public
+and refuses any page holding a path of two or more parts, in any script
+(after a public
 URL host, only one under `/Users`, `/home` or `/root`, or one right after
 `=`, `:`, `,` or another separator, as in a query string's `?next=/api/v1`; after `file://`,
 `localhost` or `localhost.`, `127.x` written as two to four numbers such as
 `127.1`, with or without a trailing dot, or the IPv6 loopback `[::1]`, also
 written in full or IPv4-mapped, even after a user name, any), a URL with a
 password (with or without a user name) or a token of 20 or more characters
-before `@`, shown only by its first characters, a common key shape (`sk-`, GitHub's `ghp_`,
+before `@` (an `@` after `?` or `#` is not one), shown only by its first
+characters, a common key shape (`sk-`, GitHub's `ghp_`,
 `gho_`, `ghu_`, `ghs_`, `ghr_` and `github_pat_`, `AKIA`, long hex or
 base64) or a user or folder name from the machine the run used.
 

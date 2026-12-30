@@ -814,16 +814,18 @@ export function privacyProblems(text, run) {
       // as /users/<name> on an API host stay allowed. Local hosts: localhost
       // (with or without a trailing dot), 127.x in its short forms (also with
       // a trailing dot), and the IPv6 loopback, plain or IPv4-mapped (dotted
-      // or hex), after any user name. A `]` that closes a bracketed URL host
-      // is no path prefix.
-      /(?:^|[\s()`'"=:|,[{}<>;]|(?<!\/\/\[[^\]\s]*)\])~?\/[\w.@~%-]+(?:\/[\w.@~%-]+)+|\/\/(?:[^\s/@]*@)?(?:[Ll][Oo][Cc][Aa][Ll][Hh][Oo][Ss][Tt]\.?|127(?:\.\d+){1,3}\.?|\[(?:[0:]*:0*1|[0:]*:[Ff]{4}:(?:127(?:\.\d+){3}|7[Ff][0-9A-Fa-f]{2}:[0-9A-Fa-f]{1,4}))\])?(?::\d+)?\/[\w.@~%-]+\/[\w.@~%-]+|\/\/[^\s/]+\/(?:Users|home|root)\/[\w.@~%-]+/,
+      // or hex), after any user name. A `]` that closes a bracketed URL host,
+      // with or without a user name, is no path prefix. Folder names may be
+      // in any script.
+      /(?:^|[\s()`'"=:|,[{}<>;]|(?<!\/\/(?:[^\s/@]*@)?\[[^\]\s]*)\])~?\/[\p{L}\p{N}\p{M}_.@~%-]+(?:\/[\p{L}\p{N}\p{M}_.@~%-]+)+|\/\/(?:[^\s/@]*@)?(?:[Ll][Oo][Cc][Aa][Ll][Hh][Oo][Ss][Tt]\.?|127(?:\.\d+){1,3}\.?|\[(?:[0:]*:0*1|[0:]*:[Ff]{4}:(?:127(?:\.\d+){3}|7[Ff][0-9A-Fa-f]{2}:[0-9A-Fa-f]{1,4}))\])?(?::\d+)?\/[\p{L}\p{N}\p{M}_.@~%-]+\/[\p{L}\p{N}\p{M}_.@~%-]+|\/\/[^\s/]+\/(?:Users|home|root)\/[\p{L}\p{N}\p{M}_.@~%-]+/u,
       'an absolute Unix path'
     ],
     [/\b[A-Za-z]:\\|\\\\[\w.-]+/, 'a Windows path'],
     [
       // user:password@ or :password@, or a lone token of 20 or more
-      // characters before @ (a plain user name such as git@ stays allowed).
-      /\b[a-z][a-z0-9+.-]*:\/\/(?:[^\s/:@]*:[^\s/@]+|[^\s/:@]{20,})@/i,
+      // characters before @ (a plain user name such as git@ stays allowed),
+      // all before any ? or #, so an @ in a query string is no user name.
+      /\b[a-z][a-z0-9+.-]*:\/\/(?:[^\s/:@?#]*:[^\s/@?#]+|[^\s/:@?#]{20,})@/i,
       'a URL with credentials'
     ],
     [

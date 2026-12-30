@@ -2077,13 +2077,19 @@ test('loopback aliases, more prefix characters and a token before @ are caught',
     // A local path in a query string is still a local path.
     'see https://example.com/?path=/Users/foo/bar',
     // As the doc says: any two-part path right after `=` is refused.
-    'see https://example.com/login?next=/api/v1'
+    'see https://example.com/login?next=/api/v1',
+    // Folder names need not be ASCII.
+    'see http://localhost/项目/repo',
+    'see /home/项目/work'
   ])
     assert.ok(privacyProblems(text, run).length > 0, text)
   for (const text of [
     'clone ssh://git@github.com/Cognilogical/NeuroStrata',
     'see https://[2606:4700:4700::1111]/api/v1',
-    'see https://example.com/a?b=c'
+    'see https://example.com/a?b=c',
+    'clone ssh://git@[2001:db8::1]/repo/x',
+    // An @ in a query string is no user name.
+    'see https://example.com?email=alice@example.org'
   ])
     assert.deepEqual(privacyProblems(text, run), [], text)
 })
