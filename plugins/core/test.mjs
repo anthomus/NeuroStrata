@@ -157,6 +157,7 @@ import {
   getTrackingState,
   resetClientForTesting,
   handleHookEvent,
+  guardSubagentPromptInjection,
   hookReplyWritten,
   deferHookReplyConfirmation,
   handleClaudeHookEvent,
@@ -21863,6 +21864,7 @@ describe('resolveActiveTaskFromDaemon two-step block lookup', () => {
           strictMode: false,
           requestTimeoutMs: timeoutMs
         },
+        projectDir: canonicalTempDir('ns-two-step-'),
         tool: { hook: async () => {} },
         hooks: {}
       })
@@ -21873,6 +21875,37 @@ describe('resolveActiveTaskFromDaemon two-step block lookup', () => {
     }
   }
   const lean = (tasks) => ({ count: tasks.length, tasks })
+  // The holder as a real listing shows it: session_id redacted to null and
+  // the session's opaque token beside it.
+  const tokenOf = (sessionId) =>
+    `sid:${createHash('sha256').update(`neurostrata:session:v1:${sessionId}`).digest('hex').slice(0, 16)}`
+  const heldBy = (id, sessionId, extra = {}) => ({
+    id,
+    status: 'in_progress',
+    session_id: null,
+    session_token: sessionId ? tokenOf(sessionId) : null,
+    ...extra
+  })
+  // A daemon that knows `id`: the exact filter, with the query on top.
+  const newDaemon = (rows) => (args) => {
+    if (!args.include_prompt_injection)
+      return lean(rows.map(({ subagent_prompt_injection, ...rest }) => rest))
+    let hits = rows
+    if (typeof args.id === 'string') hits = hits.filter((r) => r.id === args.id)
+    if (typeof args.query === 'string')
+      hits = hits.filter((r) =>
+        JSON.stringify([r.id, r.title ?? '']).includes(args.query)
+      )
+    return withBlock(hits)
+  }
+  // A daemon from before `id`: it ignores the argument, narrows by text only
+  // and sends no corrupt_downgraded.
+  const oldDaemon = (rows) =>
+    newDaemon(rows.map(({ corrupt_downgraded, ...rest }) => rest))
+  const withoutId =
+    (inner) =>
+    ({ id, ...args }, n) =>
+      inner(args, n)
   const withBlock = (tasks) => ({
     count: tasks.length,
     tasks,
@@ -21902,9 +21935,171 @@ describe('resolveActiveTaskFromDaemon two-step block lookup', () => {
         assert.equal(counters.taskListArgs[0].include_prompt_injection, false)
         assert.equal(counters.taskListArgs[0].query, undefined)
         assert.equal(counters.taskListArgs[1].query, 'task-mine')
+        assert.equal(counters.taskListArgs[1].id, 'task-mine')
         assert.equal(counters.taskListArgs[1].status, 'in_progress')
       }
     )
+  })
+
+  // Rows a text search for task-mine also finds, both held by other
+  // sessions: a longer id that contains it, and a task whose title cites it.
+  const lookalikes = [
+    heldBy('task-mine-2', 'ses-sibling', {
+      corrupt_downgraded: false,
+      subagent_prompt_injection: 'LOOKALIKE'
+    }),
+    heldBy('epic', 'ses-other', {
+      title: 'epic over task-mine',
+      corrupt_downgraded: false,
+      subagent_prompt_injection: 'EPIC'
+    }),
+    heldBy('task-mine', 'ses-mine', {
+      corrupt_downgraded: false,
+      subagent_prompt_injection: 'MINE'
+    })
+  ]
+
+  it('sends id and query with the task id; a daemon that knows id returns one row', async () => {
+    let briefRows = null
+    await withReplies(
+      (args, n) => {
+        const reply = newDaemon(lookalikes)(args, n)
+        if (args.include_prompt_injection) briefRows = reply.tasks
+        return reply
+      },
+      async (counters) => {
+        const res = await resolveActiveTaskFromDaemon(
+          'two-ns',
+          null,
+          true,
+          'ses-mine'
+        )
+        assert.equal(res.taskId, 'task-mine')
+        assert.equal(res.promptInjection, 'MINE')
+        assert.equal(counters.taskList, 2)
+        const brief = counters.taskListArgs[1]
+        assert.equal(brief.id, 'task-mine')
+        assert.equal(brief.query, 'task-mine')
+        assert.equal(brief.include_prompt_injection, true)
+        assert.deepEqual(
+          briefRows.map((r) => r.id),
+          ['task-mine']
+        )
+      }
+    )
+  })
+
+  it('with a daemon that ignores id, takes the exact-id row among the text matches', async () => {
+    let briefRows = null
+    await withReplies(
+      withoutId((args, n) => {
+        const reply = oldDaemon(lookalikes)(args, n)
+        if (args.include_prompt_injection) briefRows = reply.tasks
+        return reply
+      }),
+      async (counters) => {
+        const res = await resolveActiveTaskFromDaemon(
+          'two-ns',
+          null,
+          true,
+          'ses-mine'
+        )
+        assert.equal(res.taskId, 'task-mine')
+        assert.equal(res.promptInjection, 'MINE')
+        assert.equal(res.promptInjectionState, 'available')
+        assert.equal(counters.taskListArgs[1].id, 'task-mine')
+        // The old daemon answered with every text match, first rows first.
+        assert.deepEqual(
+          briefRows.map((r) => r.id),
+          ['task-mine-2', 'epic', 'task-mine']
+        )
+        assert.ok(briefRows.every((r) => !('corrupt_downgraded' in r)))
+      }
+    )
+  })
+
+  it('the SubagentStart hook sends id and query and delivers the exact task brief', async () => {
+    await withReplies(withoutId(oldDaemon(lookalikes)), async (counters) => {
+      const out = await handleHookEvent({
+        hook_event_name: 'SubagentStart',
+        session_id: 'ses-mine',
+        agent_id: 'agent-1'
+      })
+      const context = out.hookSpecificOutput.additionalContext
+      assert.match(context, /MINE/)
+      assert.doesNotMatch(context, /LOOKALIKE|EPIC/)
+      assert.doesNotMatch(context, /task context unavailable/)
+      const brief = counters.taskListArgs.find(
+        (a) => a.include_prompt_injection === true
+      )
+      assert.equal(brief.id, 'task-mine')
+      assert.equal(brief.query, 'task-mine')
+      // No listing asked for every task's block.
+      for (const a of counters.taskListArgs) {
+        if (a.include_prompt_injection !== false)
+          assert.ok(typeof a.query === 'string' && a.query, JSON.stringify(a))
+      }
+    })
+  })
+
+  it('the launch guard (Hermes, OpenClaw, OpenCode) sends id and query and injects the exact task brief', async () => {
+    await withReplies(withoutId(oldDaemon(lookalikes)), async (counters) => {
+      const target = { prompt: 'Do the thing.' }
+      const res = await guardSubagentPromptInjection(
+        [target],
+        'two-ns',
+        null,
+        'ses-mine'
+      )
+      assert.equal(res.ok, true, res.reason)
+      assert.match(target.prompt, /MINE/)
+      assert.doesNotMatch(target.prompt, /LOOKALIKE|EPIC/)
+      const brief = counters.taskListArgs.find(
+        (a) => a.include_prompt_injection === true
+      )
+      assert.equal(brief.id, 'task-mine')
+      assert.equal(brief.query, 'task-mine')
+    })
+  })
+
+  describe('a caller with no session id', () => {
+    // The task comes in only as a preference (an older active_session.json
+    // with no sessions map names it). The holder must still be the same one
+    // on both calls.
+    for (const [label, briefHolder, expected] of [
+      ['refuses the brief when another session took the task', 'ses-b', null],
+      ['refuses the brief when the task was released', null, null],
+      ['keeps the brief when the same holder still has it', 'ses-a', 'PREF']
+    ]) {
+      it(label, async () => {
+        await withReplies(
+          (args) =>
+            args.include_prompt_injection
+              ? withBlock([
+                  heldBy('task-pref', briefHolder, {
+                    subagent_prompt_injection: 'PREF'
+                  })
+                ])
+              : lean([heldBy('task-pref', 'ses-a')]),
+          async (counters) => {
+            const res = await resolveActiveTaskFromDaemon(
+              'two-ns',
+              'task-pref',
+              true,
+              null
+            )
+            assert.equal(res.promptInjection, expected)
+            assert.equal(
+              res.promptInjectionState,
+              expected ? 'available' : 'missing'
+            )
+            if (!expected)
+              assert.equal(cachedTaskInjection.has('task-pref'), false)
+            assert.equal(counters.taskListArgs[1].id, 'task-pref')
+          }
+        )
+      })
+    }
   })
 
   it('the pre-edit lookup stays one lean call', async () => {
@@ -21945,6 +22140,102 @@ describe('resolveActiveTaskFromDaemon two-step block lookup', () => {
         const q = counters.taskListArgs[1].query
         assert.match(q, /^neurostrata:golden-rules-only:/)
         assert.notEqual(q, 'other')
+        // No id: a daemon that knows id refuses one that is no task id.
+        assert.equal('id' in counters.taskListArgs[1], false)
+      }
+    )
+  })
+
+  for (const [label, daemon] of [
+    ['a daemon that knows id', (rows) => newDaemon(rows)],
+    ['a daemon from before id', (rows) => withoutId(oldDaemon(rows))]
+  ]) {
+    it(`with no task for the session, ${label} builds no brief and returns the rules`, async () => {
+      let briefRows = null
+      await withReplies(
+        (args, n) => {
+          const reply = daemon([heldBy('other', 'ses-x')])(args, n)
+          if (args.include_prompt_injection) briefRows = reply.tasks
+          return reply
+        },
+        async () => {
+          const res = await resolveActiveTaskFromDaemon(
+            'two-ns',
+            null,
+            true,
+            'ses-mine'
+          )
+          assert.equal(res.promptInjection, GOLDEN)
+          assert.equal(res.promptInjectionState, 'available')
+          assert.deepEqual(briefRows, [])
+        }
+      )
+    })
+  }
+
+  it('a row that is not an object makes either listing malformed', async () => {
+    await withReplies(
+      (args) => (args.include_prompt_injection ? withBlock([]) : lean([null])),
+      async (counters) => {
+        const res = await resolveActiveTaskFromDaemon(
+          'two-ns',
+          null,
+          true,
+          'ses-mine'
+        )
+        assert.equal(res.promptInjectionState, 'malformed')
+        assert.equal(res.promptInjection, null)
+        assert.equal(counters.taskList, 1)
+      }
+    )
+    await withReplies(
+      (args) =>
+        args.include_prompt_injection
+          ? withBlock([null, { ...mine, subagent_prompt_injection: 'MINE' }])
+          : lean([mine]),
+      async () => {
+        const res = await resolveActiveTaskFromDaemon(
+          'two-ns',
+          null,
+          true,
+          'ses-mine'
+        )
+        assert.equal(res.promptInjectionState, 'malformed')
+        assert.equal(res.promptInjection, null)
+      }
+    )
+    // The pre-edit lookup keeps skipping such a row, as before.
+    await withReplies(
+      () => lean([null, mine]),
+      async () => {
+        const res = await resolveActiveTaskFromDaemon(
+          'two-ns',
+          null,
+          false,
+          'ses-mine'
+        )
+        assert.equal(res.taskId, 'task-mine')
+      }
+    )
+  })
+
+  it('refuses the brief of a row that is no longer in progress', async () => {
+    await withReplies(
+      (args) =>
+        args.include_prompt_injection
+          ? withBlock([
+              { ...mine, status: 'done', subagent_prompt_injection: 'DONE' }
+            ])
+          : lean([mine]),
+      async () => {
+        const res = await resolveActiveTaskFromDaemon(
+          'two-ns',
+          null,
+          true,
+          'ses-mine'
+        )
+        assert.equal(res.promptInjectionState, 'missing')
+        assert.equal(res.promptInjection, null)
       }
     )
   })
@@ -21981,14 +22272,12 @@ describe('resolveActiveTaskFromDaemon two-step block lookup', () => {
       (args) =>
         args.include_prompt_injection
           ? withBlock([
-              {
-                id: 'task-mine',
-                status: 'in_progress',
-                claim: { session_token: 'sid:0000000000000000' },
+              // The claim ended: the row names no holder at all.
+              heldBy('task-mine', null, {
                 subagent_prompt_injection: 'OTHER'
-              }
+              })
             ])
-          : lean([mine]),
+          : lean([heldBy('task-mine', 'ses-mine')]),
       async () => {
         const res = await resolveActiveTaskFromDaemon(
           'two-ns',
@@ -21998,6 +22287,7 @@ describe('resolveActiveTaskFromDaemon two-step block lookup', () => {
         )
         assert.equal(res.promptInjectionState, 'missing')
         assert.equal(res.promptInjection, null)
+        assert.equal(cachedTaskInjection.has('task-mine'), false)
       }
     )
   })

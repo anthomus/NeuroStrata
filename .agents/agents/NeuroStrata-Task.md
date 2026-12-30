@@ -24,7 +24,7 @@ You are an autonomous task-completion subagent governed by the **NeuroStrata 3-T
 
 - When spawned by a parent orchestrator, your prompt includes a `### NeuroStrata Task & Graph Context` block containing the active Task ID, Goal, and auto-retrieved governing rules (`GOVERNS`) and AST neighbors (`DEPENDS_ON`, `calls`, `imports`).
 - Treat every `[rule]` in that block as a binding architectural constraint.
-- Need a claimed task's brief again (a new subagent, or after a compaction)? Call `neurostrata_task_list` with `status: "in_progress"`, `query: "<task id>"` and `include_prompt_injection: true`; without `query` you get every active task's brief.
+- Need a claimed task's brief again (a new subagent, or after a compaction)? Call `neurostrata_task_list` with `status: "in_progress"`, `id: "<task id>"`, `query: "<task id>"` and `include_prompt_injection: true`, and use the row whose `id` is exactly that task id. `id` lists that one task; `query` narrows the listing on a daemon too old to know `id`, where tasks that mention the id come back too. Without either you get every active task's brief.
 
 ## 2. Graph-First Lookup Reflex (Before Blind `grep`/`glob` or Edits)
 
