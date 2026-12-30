@@ -1986,9 +1986,6 @@ fn touch_links_tail(namespace: &str, project_root: Option<&str>) -> String {
     }
 }
 
-/// [`side_links_missing`] for a file touch, naming the paths that fit in
-/// `max` characters, ended by `tail` ([`touch_links_tail`]). The line itself
-/// always goes out, as pointers do.
 /// A path as a file-touch line names it: a path with a line break, with
 /// ", " that would read as two paths, or starting with a quote is written
 /// as a JSON string, so the line stays one line and one list and a quoted
@@ -2001,6 +1998,9 @@ fn touch_line_path(path: &str) -> String {
     }
 }
 
+/// [`side_links_missing`] for a file touch, naming the paths that fit in
+/// `max` characters, ended by `tail` ([`touch_links_tail`]). The line itself
+/// always goes out, as pointers do.
 fn touch_links_note(paths: &[&str], max: usize, tail: &str) -> String {
     let written: Vec<String> = paths.iter().map(|path| touch_line_path(path)).collect();
     let paths: Vec<&str> = written.iter().map(String::as_str).collect();
@@ -2520,9 +2520,12 @@ fn file_touch_render(
     // Beside the memories go two lines: the files-left-out line (the paths,
     // or only their count and the call) and the missing-links line, which
     // only a memory sent whole whose own side links were refused needs.
-    // Every layout is tried and the one that sends the most memories whole
-    // wins, then the one that sends the higher-ranked ones; on a tie the
-    // lines that name more win. At most six files are looked up, so there
+    // One rank-order deal is tried for each size the missing-links line can
+    // take, plus one with every refused memory as a pointer, beside each
+    // form of the files-left-out line; of those, the one that sends the most
+    // memories whole wins, then the higher-ranked ones, then the lines that
+    // name more. Each deal is greedy, so this is not the best packing of
+    // every possible layout. At most six files are looked up, so there
     // are at most 64 sets of busy files to size a missing-links line for.
     let left_out_room = FILE_TOUCH_OVERFLOW_CHARS.min(max_chars.saturating_sub(headings));
     let reserve_of = |line: &Option<String>| line.as_ref().map_or(0, |line| units(line) + 1);
