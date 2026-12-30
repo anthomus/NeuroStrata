@@ -806,9 +806,10 @@ export function privacyProblems(text, run) {
     [
       // Only the local host name matches in any case: public URL paths such
       // as /users/<name> on an API host stay allowed. Local hosts: localhost
-      // (with or without a trailing dot), 127.x in its short forms, and any
-      // bracketed IPv6 literal.
-      /(?:^|[\s()`'"=:|,[\]{}<>;])~?\/[\w.@~-]+(?:\/[\w.@~-]+)+|\/\/(?:[Ll][Oo][Cc][Aa][Ll][Hh][Oo][Ss][Tt]\.?|127(?:\.\d+){1,3}|\[[0-9A-Fa-f:.]+\])?(?::\d+)?\/[\w.@~-]+\/[\w.@~-]+|\/\/[^\s/]+\/(?:Users|home|root)\/[\w.@~-]+/,
+      // (with or without a trailing dot), 127.x in its short forms (also with
+      // a trailing dot), and the IPv6 loopback, plain or IPv4-mapped. A `]`
+      // that closes a bracketed URL host is no path prefix.
+      /(?:^|[\s()`'"=:|,[{}<>;]|(?<!\/\/\[[^\]\s]*)\])~?\/[\w.@~-]+(?:\/[\w.@~-]+)+|\/\/(?:[Ll][Oo][Cc][Aa][Ll][Hh][Oo][Ss][Tt]\.?|127(?:\.\d+){1,3}\.?|\[(?:[0:]*:0*1|[0:]*:[Ff]{4}:127(?:\.\d+){3})\])?(?::\d+)?\/[\w.@~-]+\/[\w.@~-]+|\/\/[^\s/]+\/(?:Users|home|root)\/[\w.@~-]+/,
       'an absolute Unix path'
     ],
     [/\b[A-Za-z]:\\|\\\\[\w.-]+/, 'a Windows path'],

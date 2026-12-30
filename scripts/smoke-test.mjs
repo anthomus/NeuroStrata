@@ -201,11 +201,16 @@ const logs = dir('logs')
 // For scripts/harness-pages.mjs: what ran, and every request, call and event.
 const capture = new CaptureLog(logs)
 const manifest = new RunManifest(logs)
-const finish = (state, failedChecks) =>
+// Every check's result so far, so a run that ends early still records the
+// checks that had already failed.
+const results = new Map()
+const finish = (state) =>
   manifest.end(state, {
     captureIncomplete: capture.incomplete,
     captureLines: capture.lines,
-    failedChecks
+    failedChecks: [...results]
+      .filter(([, r]) => r === 'FAIL')
+      .map(([name]) => name)
   })
 const models = options.cache ?? dir('models')
 
@@ -319,7 +324,6 @@ async function stopAll(under = root) {
   if (under === root) for (const p of children) killGroup(p, 'SIGKILL')
 }
 
-const results = new Map()
 const began = Date.now()
 const mainDeadline = began + 30 * MINUTE
 
@@ -2895,10 +2899,7 @@ await stopAll()
 // A planned session that never started (a check it needs failed) is skipped.
 for (const { key } of planned)
   if (!manifest.data.outcomes[key]) manifest.ran(key, 'skipped')
-finish(
-  'complete',
-  [...results].filter(([, r]) => r === 'FAIL').map(([name]) => name)
-)
+finish('complete')
 const count = (r) => [...results.values()].filter((x) => x === r).length
 console.log(
   `${count('PASS')} passed, ${count('FAIL')} failed, ${count('SKIP')} skipped in ${Math.round((Date.now() - began) / 1000)}s`

@@ -2030,6 +2030,7 @@ test('loopback aliases, more prefix characters and a token before @ are caught',
     'see http://[::ffff:127.0.0.1]/tmp/work',
     'see http://127.1/var/log/app',
     'see http://localhost./tmp/work',
+    'see http://127.0.0.1./tmp/work',
     'x]/Users/secret/path',
     'x}/Users/secret/path',
     'x</Users/secret/path',
@@ -2041,6 +2042,7 @@ test('loopback aliases, more prefix characters and a token before @ are caught',
     assert.ok(privacyProblems(text, run).length > 0, text)
   for (const text of [
     'clone ssh://git@github.com/Cognilogical/NeuroStrata',
+    'see https://[2606:4700:4700::1111]/api/v1',
     'see https://example.com/a?b=c'
   ])
     assert.deepEqual(privacyProblems(text, run), [], text)
