@@ -769,6 +769,27 @@ test('a character outside the BMP before a key does not shift its masking', () =
   assert.ok(!found.some((p) => p.includes(key.slice(0, 6))), found.join('\n'))
 })
 
+test('a base64 key whose slashes leave only short parts is still a key', () => {
+  const run = fakeRun({ scenarios: [] })
+  // AWS's documented example secret: parts of 13, 7 and 18 characters.
+  assert.ok(
+    privacyProblems('secret wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY', run)
+      .length > 0
+  )
+})
+
+test('a key in a section heading is cut short in the diagnostic', () => {
+  const found = privacyProblems(
+    '## sk-abcdefghijklmnop',
+    fakeRun({ scenarios: [] })
+  )
+  assert.ok(found.length > 0)
+  assert.ok(
+    !found.some((p) => p.includes('sk-abcdefghijklmnop')),
+    found.join('\n')
+  )
+})
+
 test('a public repository URL is no key', () => {
   assert.deepEqual(
     privacyProblems(
@@ -2174,7 +2195,10 @@ test('loopback aliases, more prefix characters and a token before @ are caught',
     'see file:///C++/repo',
     // A quoted path may hold spaces.
     'see "/My Projects/repo"',
-    'see "~/My Projects/repo"'
+    'see "~/My Projects/repo"',
+    // A local URL's folder may hold any punctuation.
+    'see file:///src(backup)/app',
+    'see http://localhost/a&b/app'
   ])
     assert.ok(privacyProblems(text, run).length > 0, text)
   for (const text of [

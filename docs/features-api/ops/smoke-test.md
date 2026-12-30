@@ -204,7 +204,8 @@ password (with or without a user name) or a token of 20 or more characters
 before `@` (an `@` after `?` or `#` is not one), shown only by its first
 characters, a common key shape (`sk-`, GitHub's `ghp_`,
 `gho_`, `ghu_`, `ghs_`, `ghr_` and `github_pat_`, `AKIA`, long hex, or
-long base64 with a part of 20 or more characters between slashes) or a user or folder name from the machine the run used.
+long base64; in a path or a URL, base64 counts only with a part of 20 or
+more characters between slashes) or a user or folder name from the machine the run used.
 
 ## What a run costs
 
