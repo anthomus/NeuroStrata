@@ -29909,9 +29909,9 @@ mod tests {
     }
 
     /// A refusal measures the claim by the clock that keeps it live: the
-    /// holder's last call, not the task's last update.
+    /// holder's last-seen time, not the task's last update.
     #[tokio::test]
-    async fn a_refusal_names_the_holders_last_call() {
+    async fn a_refusal_names_the_holders_last_seen_time() {
         let store = store_with_namespace("MyProj").await;
         let id = create_task(&store, "MyProj", "the work", 2).await;
         claim_as(&store, &id, "ses_a").await;
@@ -29924,11 +29924,11 @@ mod tests {
         // A second can pass between the stamp and the refusal on a busy
         // machine, so allow a few seconds over the stamped age.
         let secs: u64 = refused
-            .split("the holder's last call was ")
+            .split("the holder's last-seen time was ")
             .nth(1)
             .and_then(|rest| rest.split("s ago").next())
             .and_then(|n| n.parse().ok())
-            .unwrap_or_else(|| panic!("no holder's last call in: {refused}"));
+            .unwrap_or_else(|| panic!("no holder's last-seen time in: {refused}"));
         assert!((1200..=1210).contains(&secs), "{refused}");
         assert!(!refused.contains("without an update"), "{refused}");
     }

@@ -695,7 +695,7 @@ pub fn liveness(claim: Option<&Claim>, task_updated_at: Option<i64>, now: i64) -
 /// update" would send a caller waiting on the wrong one.
 pub fn clock_name(claim: Option<&Claim>) -> &'static str {
     match claim {
-        Some(c) if !c.legacy => "the holder's last call",
+        Some(c) if !c.legacy => "the holder's last-seen time",
         _ => "the task's last update",
     }
 }
@@ -910,10 +910,11 @@ pub fn refuse_non_holder(task: &Value, caller_session: Option<&str>, now: i64) -
         .unwrap_or(0)
         .max(0);
     Some(format!(
-        "is held by the current holder{} (last seen {}s ago): only the holder's session may change its status or complete it. A note without a status is open to every session. To go on, wait until the claim goes stale ({} minutes without a call from its holder) and claim it. {}{}",
+        "is held by the current holder{} (last seen {}s ago): only the holder's session may change its status or complete it. A note without a status is open to every session. To go on, wait until the claim goes stale (over {} minutes since its holder was last seen; its calls refresh that at most every {} minutes) and claim it. {}{}",
         agent,
         seen,
         STALE_AFTER_SECS / 60,
+        SEEN_AT_REFRESH_SECS / 60,
         TAKEOVER_NEEDS_AUTHORITY,
         RefusalCode::StatusHolderOnly.tag()
     ))
@@ -1308,6 +1309,35 @@ mod tests {
             legacy: false,
             corrupt_downgraded: false,
         }
+    }
+
+    /// The texts say a claim goes stale "about an hour without a call": over
+    /// STALE_AFTER_SECS since `seen_at`, which a holder's calls refresh only
+    /// once it is SEEN_AT_REFRESH_SECS old. So the last call can be up to
+    /// SEEN_AT_REFRESH_SECS newer than the stamp, and the claim goes stale
+    /// between 55 and 60 minutes after it.
+    #[test]
+    fn a_claim_goes_stale_about_an_hour_after_its_holders_last_call() {
+        assert_eq!(
+            state(&claim(STALE_AFTER_SECS), None, NOW),
+            KernelClaimState::Live
+        );
+        assert_eq!(
+            state(&claim(STALE_AFTER_SECS + 1), None, NOW),
+            KernelClaimState::Stale
+        );
+        assert!(!seen_at_due(&claim(SEEN_AT_REFRESH_SECS - 1), NOW));
+        assert!(seen_at_due(&claim(SEEN_AT_REFRESH_SECS), NOW));
+        assert_eq!((STALE_AFTER_SECS / 60, SEEN_AT_REFRESH_SECS / 60), (60, 5));
+        let held = json!({ "id": "t", "status": "in_progress" });
+        let mut row = held.clone();
+        write_claim(row.as_object_mut().unwrap(), &claim(10), None);
+        let refused = refuse_non_holder(&row, Some("B"), NOW).expect("held by A");
+        assert!(
+            refused.contains("over 60 minutes since its holder was last seen")
+                && refused.contains("at most every 5 minutes"),
+            "{refused}"
+        );
     }
 
     #[test]

@@ -2210,7 +2210,7 @@ mod tests {
         assert_eq!(stale, ["ns-dead"], "{:?}", report.stale);
     }
 
-    /// The advisory names the clock it judged: the holder's last call for a
+    /// The advisory names the clock it judged: the holder's last-seen time for a
     /// claim object, the task's last update for a row without one.
     #[test]
     fn the_stale_advisory_names_its_clock() {
@@ -2228,7 +2228,7 @@ mod tests {
                 .unwrap_or_default()
         };
         assert!(
-            detail("ns-lease").contains("the holder's last call"),
+            detail("ns-lease").contains("the holder's last-seen time"),
             "{:?}",
             report.stale
         );

@@ -3643,6 +3643,26 @@ fn wire_harness_config(
 
 #[cfg(test)]
 mod tests {
+    /// Agent-facing copies say what the holder check covers: a claim made
+    /// before claims were recorded (no claim object) is not holder-checked
+    /// (`a_legacy_claim_is_not_holder_checked`), and staleness is about an
+    /// hour, not exactly 60 minutes after the last call.
+    #[test]
+    fn agent_texts_name_legacy_claims_and_the_stale_window() {
+        let agents = include_str!("../../AGENTS.md");
+        for (name, text) in [
+            ("SKILL.md", EMBEDDED_NEUROSTRATA_SKILL_MD),
+            ("AGENTS.md", agents),
+        ] {
+            assert!(
+                text.contains("(no claim object) is not holder-checked"),
+                "{name}"
+            );
+            assert!(text.contains("about an hour"), "{name}");
+            assert!(!text.contains("made no call for 60 minutes"), "{name}");
+        }
+    }
+
     use super::*;
 
     /// The namespace the harness installer recorded for the checkout at
