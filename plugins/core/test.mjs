@@ -11098,9 +11098,19 @@ describe('resolveActiveTaskFromDaemon session/worktree scoping', () => {
       { id: 'unowned-open', status: 'open' }
     ]
     await withDaemon(tasks, async () => {
-      const res = await resolveActiveTaskFromDaemon('scope-ns', null, true)
+      const res = await resolveActiveTaskFromDaemon('scope-ns', null, false)
       assert.equal(res.taskId, 'unowned-open')
     })
+    // A brief is only ever handed out for a task in progress: the subagent
+    // lookup takes none of these rows and gets the Golden Rules alone.
+    await withDaemon(
+      tasks.map((t) => ({ ...t, subagent_prompt_injection: 'OPEN' })),
+      async () => {
+        const res = await resolveActiveTaskFromDaemon('scope-ns', null, true)
+        assert.equal(res.taskId, null)
+        assert.notEqual(res.promptInjection, 'OPEN')
+      }
+    )
   })
 
   it('a known session gets the Golden Rules when no task row carries its session', async () => {
@@ -22091,7 +22101,7 @@ describe('resolveActiveTaskFromDaemon two-step block lookup', () => {
             assert.equal(res.promptInjection, expected)
             assert.equal(
               res.promptInjectionState,
-              expected ? 'available' : 'missing'
+              expected ? 'available' : 'changed'
             )
             if (!expected)
               assert.equal(cachedTaskInjection.has('task-pref'), false)
@@ -22234,7 +22244,7 @@ describe('resolveActiveTaskFromDaemon two-step block lookup', () => {
           true,
           'ses-mine'
         )
-        assert.equal(res.promptInjectionState, 'missing')
+        assert.equal(res.promptInjectionState, 'changed')
         assert.equal(res.promptInjection, null)
       }
     )
@@ -22260,7 +22270,7 @@ describe('resolveActiveTaskFromDaemon two-step block lookup', () => {
           'ses-mine'
         )
         assert.equal(res.promptInjection, null)
-        assert.equal(res.promptInjectionState, 'missing')
+        assert.equal(res.promptInjectionState, 'changed')
         assert.equal(res.taskId, null)
         assert.equal(cachedTaskInjection.has('task-mine'), false)
       }
@@ -22285,7 +22295,7 @@ describe('resolveActiveTaskFromDaemon two-step block lookup', () => {
           true,
           'ses-mine'
         )
-        assert.equal(res.promptInjectionState, 'missing')
+        assert.equal(res.promptInjectionState, 'changed')
         assert.equal(res.promptInjection, null)
         assert.equal(cachedTaskInjection.has('task-mine'), false)
       }
@@ -22345,7 +22355,7 @@ describe('resolveActiveTaskFromDaemon two-step block lookup', () => {
           true,
           'ses-mine'
         )
-        assert.equal(res.promptInjectionState, 'missing')
+        assert.equal(res.promptInjectionState, 'changed')
         assert.equal(res.promptInjection, null)
       }
     )
@@ -22387,10 +22397,200 @@ describe('resolveActiveTaskFromDaemon two-step block lookup', () => {
           true,
           'ses-mine'
         )
-        assert.equal(res.promptInjectionState, 'missing')
+        assert.equal(res.promptInjectionState, 'changed')
         assert.equal(res.promptInjection, null)
       }
     )
+  })
+
+  it('SubagentStart names a task that changed hands between the calls', async () => {
+    for (const briefRow of [
+      heldBy('task-mine', 'ses-thief', { subagent_prompt_injection: 'THIEF' }),
+      heldBy('task-mine', null, { subagent_prompt_injection: 'RELEASED' })
+    ]) {
+      await withReplies(
+        (args) =>
+          args.include_prompt_injection
+            ? withBlock([briefRow])
+            : lean([heldBy('task-mine', 'ses-mine')]),
+        async () => {
+          const out = await handleHookEvent({
+            hook_event_name: 'SubagentStart',
+            session_id: 'ses-mine',
+            agent_id: 'agent-1'
+          })
+          const context = out.hookSpecificOutput.additionalContext
+          assert.match(
+            context,
+            /task `task-mine` finished, changed hands or was released while its brief was being fetched/
+          )
+          assert.doesNotMatch(context, /no subagent prompt injection/)
+          assert.doesNotMatch(context, /THIEF|RELEASED/)
+        }
+      )
+    }
+  })
+
+  it('enrichAndInjectSubagentPrompt never puts another task block under the named task', async () => {
+    await withReplies(
+      newDaemon([
+        heldBy('task-a', 'ses-2', { subagent_prompt_injection: 'BLOCK-A' }),
+        heldBy('task-b', 'ses-1', { subagent_prompt_injection: 'BLOCK-B' })
+      ]),
+      async () => {
+        // ses-1 holds task-b; nothing is cached for task-a.
+        await resolveActiveTaskFromDaemon('two-ns', null, false, 'ses-1')
+        cachedTaskInjection.clear()
+        const target = { prompt: 'Work on task-a.' }
+        await enrichAndInjectSubagentPrompt(target, 'two-ns', 'task-a')
+        assert.doesNotMatch(target.prompt, /BLOCK-B/)
+        assert.match(target.prompt, /`task-a`/)
+      }
+    )
+  })
+
+  it('an array row makes either listing malformed', async () => {
+    await withReplies(
+      (args) => (args.include_prompt_injection ? withBlock([]) : lean([[]])),
+      async (counters) => {
+        const res = await resolveActiveTaskFromDaemon(
+          'two-ns',
+          null,
+          true,
+          'ses-mine'
+        )
+        assert.equal(res.promptInjectionState, 'malformed')
+        assert.equal(counters.taskList, 1)
+      }
+    )
+    await withReplies(
+      (args) =>
+        args.include_prompt_injection
+          ? withBlock([[], { ...mine, subagent_prompt_injection: 'MINE' }])
+          : lean([mine]),
+      async () => {
+        const res = await resolveActiveTaskFromDaemon(
+          'two-ns',
+          null,
+          true,
+          'ses-mine'
+        )
+        assert.equal(res.promptInjectionState, 'malformed')
+        assert.equal(res.promptInjection, null)
+      }
+    )
+  })
+
+  it('without a session, a task that is not in progress never gives a brief', async () => {
+    const done = { id: 't', status: 'done' }
+    await withReplies(
+      (args) =>
+        args.include_prompt_injection
+          ? withBlock(
+              args.id === 't'
+                ? [{ ...done, subagent_prompt_injection: 'DONE' }]
+                : []
+            )
+          : lean([done, { ...done, id: 't2' }]),
+      async (counters) => {
+        const res = await resolveActiveTaskFromDaemon('two-ns', null, true)
+        assert.equal(res.taskId, null)
+        assert.equal(res.promptInjection, GOLDEN)
+        // Only the rules-only ask: no brief was requested for a done task.
+        assert.equal(
+          counters.taskListArgs.some((a) => a.id === 't'),
+          false
+        )
+      }
+    )
+  })
+
+  for (const spelled of [' task-mine', 'task-mine ', ' task-mine ']) {
+    it(`the exact-id match does not trim: ${JSON.stringify(spelled)} is another id`, async () => {
+      await withReplies(
+        (args) =>
+          args.include_prompt_injection
+            ? withBlock([
+                heldBy(spelled, 'ses-mine', {
+                  subagent_prompt_injection: 'SPACED'
+                })
+              ])
+            : lean([heldBy('task-mine', 'ses-mine')]),
+        async () => {
+          const res = await resolveActiveTaskFromDaemon(
+            'two-ns',
+            null,
+            true,
+            'ses-mine'
+          )
+          assert.equal(res.promptInjection, null)
+          assert.equal(res.promptInjectionState, 'changed')
+          assert.equal(cachedTaskInjection.has('task-mine'), false)
+        }
+      )
+    })
+  }
+
+  describe('concurrent lookups for two sessions', () => {
+    const rows = [
+      heldBy('task-a', 'ses-a', { subagent_prompt_injection: 'BLOCK-A' }),
+      heldBy('task-b', 'ses-b', { subagent_prompt_injection: 'BLOCK-B' })
+    ]
+    const slowFor = (slowId) => (args, n) => {
+      const reply = newDaemon(rows)(args, n)
+      const slow =
+        args.include_prompt_injection &&
+        (args.id === slowId ||
+          (slowId === 'rules' && String(args.query).includes('golden')))
+      return slow ? { delayMs: 400, reply } : reply
+    }
+
+    it('an older lookup that answers last does not overwrite the newer one', async () => {
+      await withReplies(slowFor('task-a'), async () => {
+        const a = resolveActiveTaskFromDaemon('two-ns', null, true, 'ses-a')
+        const b = resolveActiveTaskFromDaemon('two-ns', null, true, 'ses-b')
+        const resB = await b
+        assert.equal(resB.taskId, 'task-b')
+        const resA = await a
+        // A's caller still gets its own task and brief.
+        assert.equal(resA.taskId, 'task-a')
+        assert.equal(resA.promptInjection, 'BLOCK-A')
+        const state = getTrackingState()
+        assert.equal(state.activeTaskId, 'task-b')
+        assert.equal(state.activeSessionId, 'ses-b')
+      })
+    })
+
+    it('an older lookup that answers first does not publish over the newer one', async () => {
+      await withReplies(slowFor('task-b'), async () => {
+        const a = resolveActiveTaskFromDaemon('two-ns', null, true, 'ses-a')
+        const b = resolveActiveTaskFromDaemon('two-ns', null, true, 'ses-b')
+        const resA = await a
+        assert.equal(resA.taskId, 'task-a')
+        // B is still waiting: its session must not be paired with A's task.
+        assert.notEqual(getTrackingState().activeTaskId, 'task-a')
+        await b
+        const state = getTrackingState()
+        assert.equal(state.activeTaskId, 'task-b')
+        assert.equal(state.activeSessionId, 'ses-b')
+      })
+    })
+
+    it('an older rules-only answer does not clear the newer task', async () => {
+      await withReplies(slowFor('rules'), async () => {
+        const none = resolveActiveTaskFromDaemon(
+          'two-ns',
+          null,
+          true,
+          'ses-none'
+        )
+        const b = resolveActiveTaskFromDaemon('two-ns', null, true, 'ses-b')
+        await b
+        const resNone = await none
+        assert.equal(resNone.promptInjection, GOLDEN)
+        assert.equal(getTrackingState().activeTaskId, 'task-b')
+      })
+    })
   })
 
   for (const [label, failOn] of [

@@ -1525,7 +1525,7 @@ export declare const cachedSubagentPromptByTask: Map<string, string | null>;
  * asked for the block. Subagent launch treats anything but `available` as a
  * denial: the Golden Rules are not optional context.
  */
-export type PromptInjectionState = 'not_requested' | 'available' | 'missing' | 'malformed' | 'unavailable';
+export type PromptInjectionState = 'not_requested' | 'available' | 'missing' | 'malformed' | 'unavailable' | 'changed';
 /**
  * Resolve the active task from the daemon (fail-soft for task identity).
  * Caches activeTaskId, activeSessionId and cachedTaskInjection. The
@@ -1537,6 +1537,7 @@ export declare function resolveActiveTaskFromDaemon(namespace: string, preferred
     sessionId: string | null;
     promptInjection: string | null;
     promptInjectionState: PromptInjectionState;
+    changedTaskId?: string;
 }>;
 /**
  * Prefetch governing memories for repo file paths mentioned in a subagent prompt and

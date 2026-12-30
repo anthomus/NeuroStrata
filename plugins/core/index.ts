@@ -10180,6 +10180,16 @@ export type PromptInjectionState =
   | 'missing'
   | 'malformed'
   | 'unavailable'
+  // The task picked from the lean listing was no longer the same between the
+  // two calls: it left in_progress, changed hands, was released, or its claim
+  // turned unreadable. changedTaskId names it.
+  | 'changed'
+
+// Each lookup takes the next number. Only the newest lookup publishes its
+// result to activeTaskId/activeSessionId: a lookup still waiting on the daemon
+// when a newer one starts (another session's, in a long-lived host) would
+// otherwise overwrite the newer one's task with its own.
+let taskLookupGeneration = 0
 
 /**
  * Resolve the active task from the daemon (fail-soft for task identity).
@@ -10212,7 +10222,10 @@ export async function resolveActiveTaskFromDaemon(
   sessionId: string | null
   promptInjection: string | null
   promptInjectionState: PromptInjectionState
+  changedTaskId?: string
 }> {
+  const generation = ++taskLookupGeneration
+  const newest = () => generation === taskLookupGeneration
   // Only an explicit false is the lean listing. A caller that omits the flag
   // at runtime (a dynamic or un-upgraded call site TypeScript cannot see)
   // keeps the old default: the block is required, so a daemon that cannot
@@ -10246,9 +10259,10 @@ export async function resolveActiveTaskFromDaemon(
   // One in_progress listing. Asked for the prompt block, the daemon builds one
   // for every row the listing returns, each of which may cost a search, so a
   // block is only ever requested together with a filter that narrows the
-  // listing. For a caller that wants the block, a row that is not an object
-  // makes the reply malformed rather than skipped: a launch is never decided
-  // on a reply the plugin could not fully read.
+  // listing. For a caller that wants the block, a row that is not a plain
+  // object (null, a string, an array) makes the reply malformed rather than
+  // skipped: a launch is never decided on a reply the plugin could not fully
+  // read.
   const listInProgress = async (
     extra: Record<string, unknown>
   ): Promise<{ tasks: unknown[]; body: Record<string, unknown> } | null> => {
@@ -10271,7 +10285,10 @@ export async function resolveActiveTaskFromDaemon(
     if (tasks === null) return null
     if (
       requiresBlock &&
-      tasks.some((item) => typeof item !== 'object' || item === null)
+      tasks.some(
+        (item) =>
+          typeof item !== 'object' || item === null || Array.isArray(item)
+      )
     )
       return null
     return { tasks, body }
@@ -10286,6 +10303,13 @@ export async function resolveActiveTaskFromDaemon(
         asString(rec.session_token) ?? asString(claim.session_token) ?? null
     }
   }
+  // A task id as the daemon sent it: any non-blank string, untrimmed, so the
+  // exact-id match compares the wire strings themselves.
+  const wireId = (value: unknown): string | null =>
+    typeof value === 'string' && value.trim() !== '' ? value : null
+  // Only rows a daemon flags are known to be corrupt. A daemon without the
+  // exact id filter does not send the flag, so there a row whose claim could
+  // not be read looks like any other.
   const isCorrupt = (rec: Record<string, unknown>) =>
     rec.corrupt_downgraded === true ||
     asRecord(rec.claim).corrupt_downgraded === true
@@ -10306,7 +10330,7 @@ export async function resolveActiveTaskFromDaemon(
       if (typeof item !== 'object' || item === null) continue
       const rec = item as Record<string, unknown>
       const recId = asString(rec.id)
-      // A claim the daemon could not read is never picked for a launch.
+      // A row the daemon flags as corrupt is never picked for a launch.
       if (requiresBlock && isCorrupt(rec)) continue
       const claim = asRecord(rec.claim)
       const recSession =
@@ -10361,19 +10385,20 @@ export async function resolveActiveTaskFromDaemon(
     // belongs to that session: injecting it would hand this agent the wrong
     // task.
     if (!target && !session) target = firstInProgress
-    if (!target && !session) target = firstTask
+    // A brief is only ever handed out for a task in progress.
+    if (!target && !session && !requiresBlock) target = firstTask
     if (target && requiresBlock) {
-      // Ask for the chosen task's block alone. `id` is the daemon's exact
-      // filter, so only this task's block is built. `query` carries the same
-      // id for a daemon that predates `id` and ignores it: there the listing
-      // is narrowed by text instead, and other tasks that mention the id come
-      // back too. Either way, take only the row with this exact id, and only
-      // while it is in the same state and the same holder has it as when it
-      // was picked: it may have finished, changed hands or been released
+      // Ask for the chosen task's block alone, by `id` and `query` with its
+      // id. A daemon with the exact id filter lists that one task and builds
+      // one block. An older daemon ignores `id` and narrows by `query`, a
+      // text match, so other tasks that mention the id come back too, each
+      // with its block. Either way, take only the row with this exact id, and
+      // only while it is still in progress and the same holder has it as when
+      // it was picked: it may have finished, changed hands or been released
       // between the two calls. Comparing the holder itself, not this
       // caller's session, keeps the check when the caller has no session id
       // and the task came in as a preference.
-      const pickedId = asString(target.id)
+      const pickedId = wireId(target.id)
       const pickedOwner = ownerOf(target)
       if (!pickedId) {
         return {
@@ -10392,9 +10417,9 @@ export async function resolveActiveTaskFromDaemon(
       let fresh: Record<string, unknown> | null = null
       for (const item of brief.tasks) {
         const rec = item as Record<string, unknown>
-        if (asString(rec.id) !== pickedId) continue
+        if (wireId(rec.id) !== pickedId) continue
         if (isCorrupt(rec)) break
-        if (asString(rec.status) !== asString(target.status)) break
+        if (rec.status !== 'in_progress') break
         const owner = ownerOf(rec)
         if (
           owner.session !== pickedOwner.session ||
@@ -10405,11 +10430,13 @@ export async function resolveActiveTaskFromDaemon(
         break
       }
       if (!fresh) {
+        // Not in the reply (it left in_progress) or no longer the same.
         return {
           taskId: null,
           sessionId: session,
           promptInjection: null,
-          promptInjectionState: 'missing'
+          promptInjectionState: 'changed',
+          changedTaskId: pickedId
         }
       }
       target = fresh
@@ -10422,7 +10449,7 @@ export async function resolveActiveTaskFromDaemon(
       const promptInjection = requiresBlock
         ? (asString(target.subagent_prompt_injection) ?? null)
         : null
-      if (taskId) {
+      if (taskId && newest()) {
         activeTaskId = taskId
         // Never store an opaque token as the active session id; keep the real
         // session id for MCP calls. Adopt a raw id only when present
@@ -10435,8 +10462,8 @@ export async function resolveActiveTaskFromDaemon(
         }
         // When server redacts session_id (null) but provides a matching
         // session_token, keep existing activeSessionId unchanged.
-        cacheInjection(taskId, promptInjection)
       }
+      if (taskId) cacheInjection(taskId, promptInjection)
       return {
         taskId: taskId ?? null,
         sessionId: targetSession ?? activeSessionId,
@@ -10469,7 +10496,7 @@ export async function resolveActiveTaskFromDaemon(
       goldenRules = asString(rulesOnly.body.golden_rules_prompt) ?? null
     }
     if (requiresBlock && goldenRules && goldenRules.trim()) {
-      activeTaskId = null
+      if (newest()) activeTaskId = null
       return {
         taskId: null,
         sessionId: session,
@@ -10551,9 +10578,12 @@ export async function enrichAndInjectSubagentPrompt(
       effectiveTaskId,
       true
     )
+    // The resolved block is used only when it is this task's: the lookup
+    // may pick another task, and its block must not go under this task's
+    // header.
     injection =
       cachedTaskInjection.get(effectiveTaskId) ??
-      resolved.promptInjection ??
+      (resolved.taskId === effectiveTaskId ? resolved.promptInjection : null) ??
       null
   } else {
     injection = cachedTaskInjection.get(effectiveTaskId) ?? null
@@ -10609,6 +10639,15 @@ export async function resolveSubagentPromptInjection(
     return {
       ok: false,
       reason: `neurostrata_task_list was unavailable${task}; refusing to launch a subagent without the Golden Rules`
+    }
+  }
+  if (resolved.promptInjectionState === 'changed') {
+    const changed = resolved.changedTaskId
+      ? ` \`${resolved.changedTaskId}\``
+      : ''
+    return {
+      ok: false,
+      reason: `task${changed} finished, changed hands or was released while its brief was being fetched; refresh the task context before launching a subagent`
     }
   }
   return {
