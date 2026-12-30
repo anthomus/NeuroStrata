@@ -592,10 +592,16 @@ export function render(run) {
       const mine = m.failed_checks
         .filter((c) => c.startsWith(`${label} `))
         .map((c) => esc(c.slice(label.length + 1).split(':')[0]))
+      // A run that stopped early names only what had failed by then.
+      const whole = m.state === 'complete'
       out.push(
         mine.length
-          ? `Checks that failed for this harness in this run: ${mine.join(', ')}.`
-          : 'No check for this harness failed in this run.',
+          ? whole
+            ? `Checks that failed for this harness in this run: ${mine.join(', ')}.`
+            : `Checks that had failed for this harness when the run stopped: ${mine.join(', ')}.`
+          : whole
+            ? 'No check for this harness failed in this run.'
+            : 'No check for this harness had failed when the run stopped.',
         ''
       )
     }
@@ -807,16 +813,17 @@ export function privacyProblems(text, run) {
       // Only the local host name matches in any case: public URL paths such
       // as /users/<name> on an API host stay allowed. Local hosts: localhost
       // (with or without a trailing dot), 127.x in its short forms (also with
-      // a trailing dot), and the IPv6 loopback, plain or IPv4-mapped. A `]`
-      // that closes a bracketed URL host is no path prefix.
-      /(?:^|[\s()`'"=:|,[{}<>;]|(?<!\/\/\[[^\]\s]*)\])~?\/[\w.@~-]+(?:\/[\w.@~-]+)+|\/\/(?:[Ll][Oo][Cc][Aa][Ll][Hh][Oo][Ss][Tt]\.?|127(?:\.\d+){1,3}\.?|\[(?:[0:]*:0*1|[0:]*:[Ff]{4}:127(?:\.\d+){3})\])?(?::\d+)?\/[\w.@~-]+\/[\w.@~-]+|\/\/[^\s/]+\/(?:Users|home|root)\/[\w.@~-]+/,
+      // a trailing dot), and the IPv6 loopback, plain or IPv4-mapped (dotted
+      // or hex), after any user name. A `]` that closes a bracketed URL host
+      // is no path prefix.
+      /(?:^|[\s()`'"=:|,[{}<>;]|(?<!\/\/\[[^\]\s]*)\])~?\/[\w.@~-]+(?:\/[\w.@~-]+)+|\/\/(?:[^\s/@]*@)?(?:[Ll][Oo][Cc][Aa][Ll][Hh][Oo][Ss][Tt]\.?|127(?:\.\d+){1,3}\.?|\[(?:[0:]*:0*1|[0:]*:[Ff]{4}:(?:127(?:\.\d+){3}|7[Ff][0-9A-Fa-f]{2}:[0-9A-Fa-f]{1,4}))\])?(?::\d+)?\/[\w.@~-]+\/[\w.@~-]+|\/\/[^\s/]+\/(?:Users|home|root)\/[\w.@~-]+/,
       'an absolute Unix path'
     ],
     [/\b[A-Za-z]:\\|\\\\[\w.-]+/, 'a Windows path'],
     [
-      // user:password@, or a lone token of 20 or more characters before @
-      // (a plain user name such as git@ stays allowed).
-      /\b[a-z][a-z0-9+.-]*:\/\/(?:[^\s/:@]+:[^\s/@]+|[^\s/:@]{20,})@/i,
+      // user:password@ or :password@, or a lone token of 20 or more
+      // characters before @ (a plain user name such as git@ stays allowed).
+      /\b[a-z][a-z0-9+.-]*:\/\/(?:[^\s/:@]*:[^\s/@]+|[^\s/:@]{20,})@/i,
       'a URL with credentials'
     ],
     [
@@ -834,8 +841,10 @@ export function privacyProblems(text, run) {
       const m = pattern.exec(line)
       if (!m) continue
       const found = m[0].trim()
-      // A key is shown only by its first characters.
-      const shown = what.includes('key') ? `${found.slice(0, 6)}…` : found
+      // A key or a credential is shown only by its first characters.
+      const shown = /key|credentials/.test(what)
+        ? `${found.slice(0, 6)}…`
+        : found
       problems.push(`${at}: ${what}: ${shown}`)
     }
     // Each token, and every run of its pieces between dots, dashes and

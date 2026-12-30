@@ -16,6 +16,7 @@ import { Model } from './smoke-model.mjs'
 import { CaptureLog } from './smoke-capture.mjs'
 import {
   RunManifest,
+  failedChecks,
   harnessRecord,
   markerKind,
   scenarioKey
@@ -208,9 +209,7 @@ const finish = (state) =>
   manifest.end(state, {
     captureIncomplete: capture.incomplete,
     captureLines: capture.lines,
-    failedChecks: [...results]
-      .filter(([, r]) => r === 'FAIL')
-      .map(([name]) => name)
+    failedChecks: failedChecks(results)
   })
 const models = options.cache ?? dir('models')
 

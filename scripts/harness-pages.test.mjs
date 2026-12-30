@@ -1787,6 +1787,17 @@ test('a page names the checks that failed for its harness', () => {
     render(run).get('claude-code.md'),
     /No check for this harness failed in this run\./
   )
+  run.manifest.state = 'interrupted'
+  assert.match(
+    render(run).get('claude-code.md'),
+    /No check for this harness had failed when the run stopped\./
+  )
+  run.manifest.failed_checks = ['claude rules']
+  assert.match(
+    render(run).get('claude-code.md'),
+    /Checks that had failed for this harness when the run stopped: rules\./
+  )
+  run.manifest.state = 'complete'
   delete run.manifest.failed_checks
   assert.doesNotMatch(
     render(run).get('claude-code.md'),
@@ -2023,6 +2034,16 @@ test('a public URL is not a path; a home folder after a URL host is', () => {
 
 // ------------------------------------------------------------ review of e3d57399
 
+test('a refused credential is shown only by its first characters', () => {
+  const token = 'abcdefghijklmnopqrstuvwx'
+  const problems = privacyProblems(
+    `see https://${token}@example.com/x`,
+    fakeRun({ scenarios: [] })
+  )
+  assert.ok(problems.length > 0)
+  assert.ok(!problems.some((p) => p.includes(token)), problems.join('\n'))
+})
+
 test('loopback aliases, more prefix characters and a token before @ are caught', () => {
   const run = fakeRun({ scenarios: [] })
   for (const text of [
@@ -2031,6 +2052,9 @@ test('loopback aliases, more prefix characters and a token before @ are caught',
     'see http://127.1/var/log/app',
     'see http://localhost./tmp/work',
     'see http://127.0.0.1./tmp/work',
+    'see http://[::ffff:7f00:1]/tmp/work',
+    'clone ssh://git@localhost/tmp/work',
+    'redis://:examplepassword@localhost:6379',
     'x]/Users/secret/path',
     'x}/Users/secret/path',
     'x</Users/secret/path',

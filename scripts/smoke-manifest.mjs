@@ -48,6 +48,11 @@ const versionOf = (v) =>
     : 'unavailable'
 const sha = (s) => createHash('sha256').update(String(s)).digest('hex')
 
+/** The names of the checks marked FAIL so far, from a name -> result map. */
+export function failedChecks(results) {
+  return [...results].filter(([, r]) => r === 'FAIL').map(([name]) => name)
+}
+
 export class RunManifest {
   constructor(dir) {
     this.file = path.join(dir, 'run.json')

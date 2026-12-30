@@ -6,6 +6,7 @@ import os from 'node:os'
 import path from 'node:path'
 import {
   RunManifest,
+  failedChecks,
   harnessRecord,
   markerKind,
   scenarioKey
@@ -139,6 +140,19 @@ test('end records the capture line count', () => {
   const dir = tmp()
   started(dir).end('complete', { captureLines: 7 })
   assert.equal(read(dir).capture_lines, 7)
+  fs.rmSync(dir, { recursive: true, force: true })
+})
+
+test('a run that stops early records the checks failed so far', () => {
+  const dir = tmp()
+  const results = new Map([
+    ['claude rules', 'FAIL'],
+    ['claude start', 'PASS'],
+    ['codex rules', 'SKIP']
+  ])
+  started(dir).end('interrupted', { failedChecks: failedChecks(results) })
+  assert.equal(read(dir).state, 'interrupted')
+  assert.deepEqual(read(dir).failed_checks, ['claude rules'])
   fs.rmSync(dir, { recursive: true, force: true })
 })
 
