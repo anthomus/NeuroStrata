@@ -956,9 +956,9 @@ fn dedup_hits(hits: &mut Vec<MemoryHit>) {
 pub struct MultiFormMemoryRetrieval {
     pub hits: Vec<crate::graph_read::memories_for_file::MemoryHit>,
     pub candidate_truncated: bool,
-    /// The store was too busy for some of the side-link reads, so a hit may
+    /// The hits whose side-link reads a busy store refused, by id: each may
     /// lack conceptual bridges.
-    pub bridges_busy: bool,
+    pub bridges_busy: std::collections::HashSet<String>,
 }
 
 #[cfg(test)]
@@ -1019,12 +1019,12 @@ impl LadybugStore {
     ///
     /// Kept separate from candidate collection so a multi-form query enriches
     /// the merged, per-logical-file result exactly once rather than once per
-    /// spelling. Returns whether a busy store refused any of its reads.
+    /// spelling. Returns the ids of the hits whose reads a busy store refused.
     pub(super) async fn enrich_conceptual_bridges(
         &self,
         namespace: &str,
         hits: &mut [crate::graph_read::memories_for_file::MemoryHit],
-    ) -> bool {
+    ) -> std::collections::HashSet<String> {
         #[cfg(test)]
         if !hits.is_empty() {
             if BRIDGE_ENRICHMENT_TEST_ACTIVE.with(|flag| flag.get()) {
@@ -1055,7 +1055,7 @@ impl LadybugStore {
             |memory_type: &str| matches!(memory_type, "rule" | "fact" | "decision" | "procedure");
         let mut neighbors: BridgeNeighborCache = HashMap::new();
         let mut payloads: HashMap<String, Option<MemoryPayload>> = HashMap::new();
-        let mut any_busy = false;
+        let mut busy_hits = std::collections::HashSet::new();
         let failed = |error: anyhow::Error| {
             tracing::warn!("a side-link read failed: {error:#}");
             is_store_busy(&error)
@@ -1072,7 +1072,9 @@ impl LadybugStore {
             {
                 Ok(nodes) => nodes,
                 Err(error) => {
-                    any_busy |= failed(error);
+                    if failed(error) {
+                        busy_hits.insert(hit.id.clone());
+                    }
                     hit.conceptual_bridges = bridges;
                     continue;
                 }
@@ -1173,10 +1175,12 @@ impl LadybugStore {
             }
             // Any refused read counts, even when later reads still filled the
             // quota: the bridges sent may not be the ones a free store sends.
-            any_busy |= busy;
+            if busy {
+                busy_hits.insert(hit.id.clone());
+            }
             hit.conceptual_bridges = bridges;
         }
-        any_busy
+        busy_hits
     }
 
     /// The 1-hop neighbors (id, memory_type) of `id` that bridge enrichment
@@ -1586,7 +1590,7 @@ impl LadybugStore {
         Ok(MultiFormMemoryRetrieval {
             hits,
             candidate_truncated,
-            bridges_busy: false,
+            bridges_busy: std::collections::HashSet::new(),
         })
     }
 }

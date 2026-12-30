@@ -315,5 +315,8 @@ async fn full_quota_with_refused(part: &'static str) {
         "via-b and via-c fill the quota: {:?}",
         hit.conceptual_bridges
     );
-    assert!(out.bridges_busy, "the refused read is reported: {part}");
+    assert!(
+        out.bridges_busy.contains("hit-rule"),
+        "the refused read is reported for its hit: {part}"
+    );
 }

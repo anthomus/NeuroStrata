@@ -1957,8 +1957,8 @@ fn keyword_matches_missing(mode: &str) -> String {
 
 /// What a file lookup says when a busy store refused its side-link reads.
 /// `tail` ends the sentence: the lookup's own reply asks for its arguments
-/// again; a file touch's caller never made a lookup call, so it has no call
-/// of its own to repeat and names only the paths.
+/// again; a file touch's caller never made a lookup call, so its line names
+/// the paths and the worktree the touch read ([`touch_links_tail`]).
 fn side_links_missing(paths: &[&str], tail: &str) -> String {
     format!(
         "Side links are missing because the database was busy. To get them, call neurostrata_memories_for_file for {}{tail}.",
@@ -1969,9 +1969,19 @@ fn side_links_missing(paths: &[&str], tail: &str) -> String {
 /// The end of [`side_links_missing`] in a file lookup's own reply.
 const SAME_LOOKUP_ARGS: &str = ", with the same arguments as before";
 
+/// The end of a file touch's missing-links line: the touch's `project_root`,
+/// which pins the generation it read. Without one the touch read the latest
+/// generation, as a lookup without one does, so there is nothing to add.
+fn touch_links_tail(project_root: Option<&str>) -> String {
+    project_root.map_or_else(String::new, |root| {
+        format!(", with project_root \"{root}\"")
+    })
+}
+
 /// [`side_links_missing`] for a file touch, naming the paths that fit in
-/// `max` characters. The line itself always goes out, as pointers do.
-fn touch_links_note(paths: &[&str], max: usize) -> String {
+/// `max` characters, ended by `tail` ([`touch_links_tail`]). The line itself
+/// always goes out, as pointers do.
+fn touch_links_note(paths: &[&str], max: usize, tail: &str) -> String {
     let note = |shown: &[&str]| {
         let mut named = shown.to_vec();
         if shown.len() < paths.len() {
@@ -1981,7 +1991,7 @@ fn touch_links_note(paths: &[&str], max: usize) -> String {
                 "each other file touched"
             });
         }
-        format!("[NeuroStrata] {}", side_links_missing(&named, ""))
+        format!("[NeuroStrata] {}", side_links_missing(&named, tail))
     };
     (1..=paths.len())
         .rev()
@@ -2266,13 +2276,18 @@ async fn file_touch_plan(
                     text_arg("session_id"),
                 )
                 .await;
-                if retrieval.bridges_busy {
+                if !retrieval.bridges_busy.is_empty() {
                     entry["side_links_missing"] = serde_json::json!(true);
                 }
                 for hit in &retrieval.hits {
                     // Keyed on the text the agent reads, so a banner added
                     // later (deprecated) sends the memory again.
                     let mut row = presented_memory_value(hit);
+                    // This memory's own side links were refused: sent whole,
+                    // it is what the missing-links line is about.
+                    if retrieval.bridges_busy.contains(&hit.id) {
+                        row["side_links_missing"] = serde_json::json!(true);
+                    }
                     let key =
                         delivery_key(&hit.id, row["content"].as_str().unwrap_or(&hit.content));
                     if epoch_matches
@@ -2301,6 +2316,7 @@ async fn file_touch_plan(
         .map_or(FILE_TOUCH_MAX_CHARS, |n| {
             (n as usize).min(FILE_TOUCH_MAX_CHARS)
         });
+    let links_tail = touch_links_tail(project_root);
     let (mut reply, sent) = file_touch_render(
         &files,
         &per_file,
@@ -2308,6 +2324,7 @@ async fn file_touch_plan(
         &suppressed_keys,
         max_chars,
         true,
+        &links_tail,
     );
     if let (Some(scope), Some(epoch)) = (&scope, epoch) {
         // A caller that gives up waiting names this request in
@@ -2343,6 +2360,7 @@ async fn file_touch_plan(
                 &suppressed_keys,
                 max_chars,
                 false,
+                &links_tail,
             )
             .0;
         }
@@ -2366,6 +2384,7 @@ fn file_touch_render(
     suppressed_keys: &std::collections::HashSet<String>,
     max_chars: usize,
     suppress: bool,
+    links_tail: &str,
 ) -> (Value, Vec<String>) {
     let rows_per_file: Vec<Vec<Value>> = per_file
         .iter()
@@ -2428,10 +2447,15 @@ fn file_touch_render(
         }
     }
     let file_of = |row: &Value| owner[row["id"].as_str().unwrap_or_default()];
-    // Only a memory sent whole carries side links, so only its file lacks
-    // them: the files that need the missing-links line, in touch order.
+    // Only a memory sent whole carries side links, so only a file that sends
+    // one whose own side links were refused lacks them: the files that need
+    // the missing-links line, in touch order.
     let lacking_links = |whole: &[Value]| -> Vec<&str> {
-        let sent_whole: std::collections::HashSet<usize> = whole.iter().map(file_of).collect();
+        let sent_whole: std::collections::HashSet<usize> = whole
+            .iter()
+            .filter(|row| row["side_links_missing"] == true)
+            .map(file_of)
+            .collect();
         files
             .iter()
             .enumerate()
@@ -2459,8 +2483,8 @@ fn file_touch_render(
         // The named line only when it costs no memory: a long path's name
         // must not send other memories whole, or fewer, than the generic
         // line leaves room for.
-        let named = units(&touch_links_note(&first, links_cap)) + 1;
-        let generic = units(&touch_links_note(&first, 0)) + 1;
+        let named = units(&touch_links_note(&first, links_cap, links_tail)) + 1;
+        let generic = units(&touch_links_note(&first, 0, links_tail)) + 1;
         let whole_beside = |room: usize| -> Vec<String> {
             split_whole_within(dealt.clone(), budget_for(max_chars.saturating_sub(room)))
                 .0
@@ -2482,32 +2506,47 @@ fn file_touch_render(
             let need = if lack.is_empty() {
                 0
             } else {
-                units(&touch_links_note(&lack, links_chars - 1)) + 1
+                units(&touch_links_note(&lack, links_chars - 1, links_tail)) + 1
             };
             if need <= links_chars {
                 break;
             }
             links_chars = need;
         }
-        // The smaller deal sent no file that needs the line: give its room
-        // back and deal once more in the whole budget, the files that need
-        // the line keeping their memories as pointers.
+        // Give back room the line sent does not use: deal again beside the
+        // line's own size, and keep that deal when the line it needs still
+        // fits there. The room only shrinks, so this ends.
+        loop {
+            let lack = lacking_links(&whole);
+            if lack.is_empty() {
+                break;
+            }
+            let used = units(&touch_links_note(&lack, links_chars - 1, links_tail)) + 1;
+            if used >= links_chars {
+                break;
+            }
+            let (more_whole, fewer_pointers) =
+                split_whole_within(dealt.clone(), budget_for(max_chars.saturating_sub(used)));
+            let still = lacking_links(&more_whole);
+            if still.is_empty() || units(&touch_links_note(&still, used - 1, links_tail)) + 1 > used
+            {
+                break;
+            }
+            (whole, pointers, links_chars) = (more_whole, fewer_pointers, used);
+        }
+        // The smaller deal sent no memory that needs the line: give its room
+        // back and deal once more in the whole budget, the memories whose
+        // side links were refused keeping their pointers.
         if lacking_links(&whole).is_empty() {
             links_chars = 0;
-            let lacks: std::collections::HashSet<usize> = files
-                .iter()
-                .enumerate()
-                .filter(|(_, entry)| entry["side_links_missing"] == true)
-                .map(|(n, _)| n)
-                .collect();
             (whole, pointers) = split_whole_within_except(dealt, budget_for(max_chars), |row| {
-                lacks.contains(&file_of(row))
+                row["side_links_missing"] == true
             });
         }
     }
     let lack_links = lacking_links(&whole);
     let links_note = (!lack_links.is_empty())
-        .then(|| touch_links_note(&lack_links, links_chars.saturating_sub(1)));
+        .then(|| touch_links_note(&lack_links, links_chars.saturating_sub(1), links_tail));
     let overflow_chars = overflow_for(max_chars.saturating_sub(links_chars));
     let mut sent: Vec<String> = Vec::new();
     let mut files = files.to_vec();
@@ -5490,7 +5529,7 @@ async fn handle_memories_for_file(arguments: Value, store: Arc<dyn VectorStore>)
             if retrieval.candidate_truncated {
                 response["candidate_truncated"] = serde_json::json!(true);
             }
-            if retrieval.bridges_busy {
+            if !retrieval.bridges_busy.is_empty() {
                 response["side_links_missing"] =
                     serde_json::json!(side_links_missing(&[original_path], SAME_LOOKUP_ARGS));
             }
@@ -38554,18 +38593,18 @@ mod context_plan_tests {
     fn the_missing_links_line_names_the_files_that_fit() {
         let long = "d/".repeat(120);
         let paths = ["a.rs", long.as_str(), "c.rs"];
-        let whole = touch_links_note(&paths, 1000);
+        let whole = touch_links_note(&paths, 1000, "");
         assert!(
             whole.ends_with(&format!("for a.rs, {long}, c.rs.")),
             "{whole}"
         );
-        let some = touch_links_note(&paths, 300);
+        let some = touch_links_note(&paths, 300, "");
         assert!(
             some.ends_with("for a.rs, each other file touched."),
             "{some}"
         );
         assert!(some.len() <= 300, "{some}");
-        let none = touch_links_note(&paths, 0);
+        let none = touch_links_note(&paths, 0, "");
         assert!(none.ends_with("for each file touched."), "{none}");
     }
 
@@ -38575,18 +38614,15 @@ mod context_plan_tests {
     fn a_long_path_falls_back_to_the_generic_links_line() {
         let entry = serde_json::json!({"path": "p".repeat(200), "memories": [], "not_shown": [], "side_links_missing": true});
         let row = serde_json::json!({"id": "a", "memory_type": "rule", "content": "x".repeat(150), "delivery_key": "a#k"});
-        let none = std::collections::HashSet::new();
-        let (reply, _) = file_touch_render(
+        let reply = render_busy(
             std::slice::from_ref(&entry),
             std::slice::from_ref(&vec![row.clone()]),
-            &[],
-            &none,
             600,
-            false,
+            "",
         );
         assert_eq!(touched_ids(&reply, 0, "memories"), ["a"], "{reply}");
         // With room to spare the line names the path.
-        let (roomy, _) = file_touch_render(&[entry], &[vec![row]], &[], &none, 6500, false);
+        let roomy = render_busy(&[entry], &[vec![row]], 6500, "");
         assert!(
             roomy["overflow"]
                 .as_str()
@@ -38600,14 +38636,7 @@ mod context_plan_tests {
             serde_json::json!({"path": "p".repeat(200), "memories": [], "not_shown": [], "side_links_missing": true}),
         ];
         let rule = |id: &str| serde_json::json!({"id": id, "memory_type": "rule", "content": "x".repeat(150), "delivery_key": format!("{id}#k")});
-        let (two, _) = file_touch_render(
-            &files,
-            &[vec![rule("a")], vec![rule("b")]],
-            &[],
-            &none,
-            920,
-            false,
-        );
+        let two = render_busy(&files, &[vec![rule("a")], vec![rule("b")]], 920, "");
         assert_eq!(touched_ids(&two, 0, "memories"), ["a"], "{two}");
         assert_eq!(touched_ids(&two, 1, "memories"), ["b"], "{two}");
         assert!(
@@ -38616,31 +38645,121 @@ mod context_plan_tests {
                 .is_some_and(|o| o.contains("each file touched")),
             "{two}"
         );
-        // Same count either way, but the named line would send another
-        // file's memory instead of the busy file's own.
+        // The named line would send another file's memory whole instead of
+        // the busy file's own.
         let sized = |id: &str, n: usize| serde_json::json!({"id": id, "memory_type": "rule", "content": "x".repeat(n), "delivery_key": format!("{id}#k")});
         let files = [
             serde_json::json!({"path": "p".repeat(200), "memories": [], "not_shown": [], "side_links_missing": true}),
             serde_json::json!({"path": "b", "memories": [], "not_shown": [], "side_links_missing": false}),
         ];
-        let (swap, _) = file_touch_render(
+        let swap = render_busy(
             &files,
             &[
                 vec![sized("l", 380)],
                 vec![sized("s1", 150), sized("s2", 150)],
             ],
-            &[],
-            &none,
             1077,
-            false,
+            "",
         );
         assert_eq!(touched_ids(&swap, 0, "memories"), ["l"], "{swap}");
         assert!(
-            reply["overflow"]
+            swap["overflow"]
                 .as_str()
                 .is_some_and(|o| o.contains("each file touched")),
+            "{swap}"
+        );
+    }
+
+    /// The line is about memories whose own side links were refused: a busy
+    /// file whose memory sent whole kept its links gets no line, and its
+    /// refused memory alone stays a pointer when the room is given back.
+    #[test]
+    fn the_missing_links_line_follows_the_memory_not_the_file() {
+        let entry = serde_json::json!({"path": "a.rs", "memories": [], "not_shown": [], "side_links_missing": true});
+        let row = |id: &str, n: usize, busy: bool| serde_json::json!({"id": id, "memory_type": "rule", "content": "x".repeat(n), "delivery_key": format!("{id}#k"), "side_links_missing": busy});
+        let none = std::collections::HashSet::new();
+        // The first memory kept its links; the second, refused, does not fit.
+        let per_file = [vec![row("kept", 150, false), row("refused", 7000, true)]];
+        let (reply, _) = file_touch_render(
+            std::slice::from_ref(&entry),
+            &per_file,
+            &[],
+            &none,
+            FILE_TOUCH_MAX_CHARS,
+            false,
+            "",
+        );
+        assert_eq!(touched_ids(&reply, 0, "memories"), ["kept"], "{reply}");
+        assert_eq!(touched_ids(&reply, 0, "not_shown"), ["refused"], "{reply}");
+        assert!(reply.get("overflow").is_none(), "{reply}");
+        // The refused memory sent whole brings the line.
+        let per_file = [vec![row("kept", 150, false), row("refused", 150, true)]];
+        let (reply, _) = file_touch_render(
+            std::slice::from_ref(&entry),
+            &per_file,
+            &[],
+            &none,
+            FILE_TOUCH_MAX_CHARS,
+            false,
+            "",
+        );
+        assert_eq!(
+            touched_ids(&reply, 0, "memories"),
+            ["kept", "refused"],
             "{reply}"
         );
+        assert!(
+            reply["overflow"]
+                .as_str()
+                .is_some_and(|o| o.starts_with("[NeuroStrata] Side links are missing")),
+            "{reply}"
+        );
+    }
+
+    /// Room the sent line does not use goes back to the memories: the line
+    /// named fewer files than the room was grown for, and another file's
+    /// memory now goes whole in what is left.
+    #[test]
+    fn the_missing_links_line_gives_back_room_it_does_not_use() {
+        let sized = |id: &str, n: usize| serde_json::json!({"id": id, "memory_type": "rule", "content": "x".repeat(n), "delivery_key": format!("{id}#k")});
+        let entry = |p: String, busy: bool| serde_json::json!({"path": p, "memories": [], "not_shown": [], "side_links_missing": busy});
+        let files = [
+            entry("a".into(), true),
+            entry("q".repeat(90), true),
+            entry("c".into(), false),
+        ];
+        let per_file = [
+            vec![sized("a1", 120), sized("a2", 300)],
+            vec![sized("q1", 200)],
+            vec![sized("c1", 90), sized("c2", 160)],
+        ];
+        let reply = render_busy(&files, &per_file, 1020, "");
+        assert_eq!(touched_ids(&reply, 0, "memories"), ["a1"], "{reply}");
+        assert_eq!(touched_ids(&reply, 2, "memories"), ["c1", "c2"], "{reply}");
+        assert!(
+            reply["overflow"]
+                .as_str()
+                .is_some_and(|o| o.starts_with("[NeuroStrata] Side links are missing")),
+            "{reply}"
+        );
+    }
+
+    /// A file touch that read a worktree names it, so the lookup the line
+    /// asks for reads the same generation; without one there is nothing to add.
+    #[test]
+    fn the_missing_links_line_names_the_touched_worktree() {
+        assert_eq!(touch_links_tail(None), "");
+        let tail = touch_links_tail(Some("/w/feature"));
+        assert_eq!(tail, ", with project_root \"/w/feature\"");
+        let line = touch_links_note(&["a.rs"], 1000, &tail);
+        assert!(
+            line.ends_with("for a.rs, with project_root \"/w/feature\"."),
+            "{line}"
+        );
+        let entry = serde_json::json!({"path": "a.rs", "memories": [], "not_shown": [], "side_links_missing": true});
+        let row = serde_json::json!({"id": "a", "memory_type": "rule", "content": "x".repeat(150), "delivery_key": "a#k"});
+        let reply = render_busy(&[entry], &[vec![row]], 6500, &tail);
+        assert_eq!(reply["overflow"], serde_json::json!(line), "{reply}");
     }
 
     /// The missing-links line keeps a file-touch reply within its budget
@@ -38679,7 +38798,6 @@ mod context_plan_tests {
             }
             total + reply["overflow"].as_str().map_or(0, |o| units(o) + 1)
         };
-        let none = std::collections::HashSet::new();
 
         // Both files lack side links. a and b's pointer do not fit together,
         // so the deal sends only the long path's memory whole; the line is cut
@@ -38687,8 +38805,7 @@ mod context_plan_tests {
         let (short, long) = ("s".repeat(50), "l".repeat(250));
         let files = [entry(&short, true), entry(&long, true)];
         let per_file = [vec![row("a", 6000)], vec![row("b", 50)]];
-        let (reply, _) =
-            file_touch_render(&files, &per_file, &[], &none, FILE_TOUCH_MAX_CHARS, false);
+        let reply = render_busy(&files, &per_file, FILE_TOUCH_MAX_CHARS, "");
         assert_eq!(touched_ids(&reply, 0, "not_shown"), ["a"], "{reply}");
         assert_eq!(touched_ids(&reply, 1, "memories"), ["b"], "{reply}");
         assert!(
@@ -38712,7 +38829,7 @@ mod context_plan_tests {
             + heading("b.rs")
             + recall_line_chars("rule", "a", NOT_SHOWN_NOTE)
             + recall_line_chars("rule", "b", &"x".repeat(150));
-        let (reply, _) = file_touch_render(&files, &per_file, &[], &none, max, false);
+        let reply = render_busy(&files, &per_file, max, "");
         assert_eq!(touched_ids(&reply, 1, "memories"), ["b"], "{reply}");
         assert!(reply.get("overflow").is_none(), "{reply}");
         assert!(shown(&reply) <= max, "{reply}");
@@ -38725,7 +38842,7 @@ mod context_plan_tests {
             + heading("b.rs")
             + recall_line_chars("rule", "a", &"x".repeat(150))
             + recall_line_chars("rule", "b", &"x".repeat(150));
-        let (reply, _) = file_touch_render(&files, &per_file, &[], &none, max, false);
+        let reply = render_busy(&files, &per_file, max, "");
         assert_eq!(touched_ids(&reply, 0, "not_shown"), ["a"], "{reply}");
         assert_eq!(touched_ids(&reply, 1, "memories"), ["b"], "{reply}");
         assert!(reply.get("overflow").is_none(), "{reply}");
@@ -38735,11 +38852,11 @@ mod context_plan_tests {
         // room taken is the named line's, not the longer generic one's.
         let files = [entry("a.rs", true)];
         let per_file = [vec![row("a", 100)]];
-        let line = touch_links_note(&["a.rs"], FILE_TOUCH_OVERFLOW_CHARS);
+        let line = touch_links_note(&["a.rs"], FILE_TOUCH_OVERFLOW_CHARS, "");
         assert!(line.ends_with("for a.rs."), "{line}");
         let max =
             heading("a.rs") + recall_line_chars("rule", "a", &"x".repeat(100)) + units(&line) + 1;
-        let (reply, _) = file_touch_render(&files, &per_file, &[], &none, max, false);
+        let reply = render_busy(&files, &per_file, max, "");
         assert_eq!(touched_ids(&reply, 0, "memories"), ["a"], "{reply}");
         assert_eq!(reply["overflow"], serde_json::json!(line), "{reply}");
         assert!(shown(&reply) <= max, "{reply}");
@@ -38757,7 +38874,7 @@ mod context_plan_tests {
             + heading("bbbb.rs")
             + recall_line_chars("rule", "a", &"x".repeat(2000))
             + recall_line_chars("rule", "b", NOT_SHOWN_NOTE);
-        let (reply, _) = file_touch_render(&files, &per_file, &[], &none, max, false);
+        let reply = render_busy(&files, &per_file, max, "");
         assert_eq!(touched_ids(&reply, 0, "not_shown"), ["a"], "{reply}");
         assert_eq!(touched_ids(&reply, 1, "memories"), ["b"], "{reply}");
         assert!(
@@ -38777,6 +38894,28 @@ mod context_plan_tests {
 
     /// The ids of what `reply` holds for its file `n`, under `key`
     /// (`memories` or `not_shown`).
+    /// `file_touch_render` as the touch calls it, each memory of a busy file
+    /// marked as one whose own side links were refused.
+    fn render_busy(files: &[Value], per_file: &[Vec<Value>], max: usize, tail: &str) -> Value {
+        let marked: Vec<Vec<Value>> = files
+            .iter()
+            .zip(per_file)
+            .map(|(entry, rows)| {
+                rows.iter()
+                    .cloned()
+                    .map(|mut row| {
+                        if entry["side_links_missing"] == true {
+                            row["side_links_missing"] = serde_json::json!(true);
+                        }
+                        row
+                    })
+                    .collect()
+            })
+            .collect();
+        let none = std::collections::HashSet::new();
+        file_touch_render(files, &marked, &[], &none, max, false, tail).0
+    }
+
     fn touched_ids(reply: &Value, n: usize, key: &str) -> Vec<String> {
         reply["files"][n][key]
             .as_array()
