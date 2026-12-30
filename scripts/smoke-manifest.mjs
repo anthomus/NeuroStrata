@@ -1,5 +1,5 @@
 // The smoke run's manifest, run.json: which scenarios were planned and which
-// ran, for scripts/harness-pages.mjs. It holds no check verdicts.
+// ran, for scripts/harness-pages.mjs, and the names of the checks that failed.
 import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
@@ -23,6 +23,19 @@ export function markerKind(value) {
   return found ? found[1] : null
 }
 
+/** One harness in run.json. `checks` is the prefix of its check lines
+ *  (`opencode-code rules`), which the page script reads to name failures. */
+export function harnessRecord(agent) {
+  const at = agent.pkg.lastIndexOf('@')
+  return {
+    name: (agent.sameInstallAs ?? agent).name,
+    package: agent.pkg.slice(0, at),
+    version: agent.pkg.slice(at + 1),
+    mode: agent.sameInstallAs ? 'code' : 'plain',
+    checks: agent.name
+  }
+}
+
 /** `${harness}/${mode}/${scenario}`: the scenario is a session label without
  *  its leading dash, or `first` when the label is empty. */
 export function scenarioKey(harness, code, label) {
@@ -34,6 +47,38 @@ const versionOf = (v) =>
     ? /^neurostrata-mcp (\d+\.\d+\.\d+\S*)\s*$/m.exec(v.text)[1]
     : 'unavailable'
 const sha = (s) => createHash('sha256').update(String(s)).digest('hex')
+
+/** The names of the checks marked FAIL so far, from a name -> result map. */
+export function failedChecks(results) {
+  return [...results].filter(([, r]) => r === 'FAIL').map(([name]) => name)
+}
+
+/**
+ * Ends the run with its state, the capture line count and the checks that
+ * have failed by then, read when the run ends, however it ends.
+ */
+export function finisher(manifest, capture, results) {
+  return (state) =>
+    manifest.end(state, {
+      captureIncomplete: capture.incomplete,
+      captureLines: capture.lines,
+      failedChecks: failedChecks(results)
+    })
+}
+
+/**
+ * Ends an interrupted run around stopping its harnesses: recorded before,
+ * so a check the stop cuts off does not count as failed, and again after,
+ * which keeps those failed checks and brings the capture count up to date.
+ */
+export async function stopRun(finish, stop) {
+  finish('interrupted')
+  try {
+    await stop()
+  } finally {
+    finish('interrupted')
+  }
+}
 
 export class RunManifest {
   constructor(dir) {
@@ -71,12 +116,15 @@ export class RunManifest {
     this.data.markers.push({ kind, value })
     this.save()
   }
-  end(state, { captureIncomplete = false, captureLines } = {}) {
+  end(state, { captureIncomplete = false, captureLines, failedChecks } = {}) {
     if (!this.data) return
-    // An interruption stands even if the normal finish runs after it.
-    if (this.data.state !== 'interrupted') this.data.state = state
+    // An interruption stands even if the normal finish runs after it, and
+    // so do the checks that had failed by then.
+    const interrupted = this.data.state === 'interrupted'
+    if (!interrupted) this.data.state = state
     this.data.capture_incomplete ||= captureIncomplete
     if (captureLines !== undefined) this.data.capture_lines = captureLines
+    if (failedChecks && !interrupted) this.data.failed_checks = failedChecks
     this.save()
   }
   /** Through a temporary file and a rename, so a reader never sees half. */

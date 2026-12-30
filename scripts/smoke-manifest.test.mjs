@@ -4,7 +4,15 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { RunManifest, markerKind, scenarioKey } from './smoke-manifest.mjs'
+import {
+  RunManifest,
+  failedChecks,
+  finisher,
+  stopRun,
+  harnessRecord,
+  markerKind,
+  scenarioKey
+} from './smoke-manifest.mjs'
 
 const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'smoke-manifest-'))
 const read = (dir) =>
@@ -135,4 +143,116 @@ test('end records the capture line count', () => {
   started(dir).end('complete', { captureLines: 7 })
   assert.equal(read(dir).capture_lines, 7)
   fs.rmSync(dir, { recursive: true, force: true })
+})
+
+test('a run that stops early records the checks failed so far', () => {
+  const dir = tmp()
+  const results = new Map([
+    ['claude rules', 'FAIL'],
+    ['claude start', 'PASS'],
+    ['codex rules', 'SKIP']
+  ])
+  started(dir).end('interrupted', { failedChecks: failedChecks(results) })
+  assert.equal(read(dir).state, 'interrupted')
+  assert.deepEqual(read(dir).failed_checks, ['claude rules'])
+  fs.rmSync(dir, { recursive: true, force: true })
+})
+
+test('the run finisher records the checks failed by the time the run stops', () => {
+  const dir = tmp()
+  const results = new Map()
+  const capture = { incomplete: false, lines: 3 }
+  const finish = finisher(started(dir), capture, results)
+  // Results arrive after the finisher is made, as they do during a run.
+  results.set('claude rules', 'FAIL')
+  results.set('claude start', 'PASS')
+  capture.lines = 9
+  finish('interrupted')
+  assert.equal(read(dir).state, 'interrupted')
+  assert.deepEqual(read(dir).failed_checks, ['claude rules'])
+  assert.equal(read(dir).capture_lines, 9)
+  fs.rmSync(dir, { recursive: true, force: true })
+})
+
+test('a later finish keeps the failed checks of the interruption', () => {
+  const dir = tmp()
+  const m = started(dir)
+  m.end('interrupted', { failedChecks: ['claude rules'] })
+  m.end('complete', {
+    failedChecks: ['claude rules', 'claude upgraded-session']
+  })
+  assert.equal(read(dir).state, 'interrupted')
+  assert.deepEqual(read(dir).failed_checks, ['claude rules'])
+  fs.rmSync(dir, { recursive: true, force: true })
+})
+
+test('finishing an interruption again updates the capture count, not the failed checks', () => {
+  const dir = tmp()
+  const results = new Map([['claude rules', 'FAIL']])
+  const capture = { incomplete: false, lines: 4 }
+  const finish = finisher(started(dir), capture, results)
+  finish('interrupted')
+  results.set('codex rules', 'FAIL')
+  capture.lines = 5
+  finish('interrupted')
+  assert.deepEqual(read(dir).failed_checks, ['claude rules'])
+  assert.equal(read(dir).capture_lines, 5)
+  fs.rmSync(dir, { recursive: true, force: true })
+})
+
+test('stopping a run records it before and after the harnesses stop', async () => {
+  const dir = tmp()
+  const results = new Map([['claude rules', 'FAIL']])
+  const capture = { incomplete: false, lines: 4 }
+  const finish = finisher(started(dir), capture, results)
+  await stopRun(finish, async () => {
+    // What the stop does: cuts off a check and lets one more line land.
+    results.set('codex rules', 'FAIL')
+    capture.lines = 5
+  })
+  assert.equal(read(dir).state, 'interrupted')
+  assert.deepEqual(read(dir).failed_checks, ['claude rules'])
+  assert.equal(read(dir).capture_lines, 5)
+  fs.rmSync(dir, { recursive: true, force: true })
+})
+
+test('stopping a run records it again even when the stop fails', async () => {
+  const dir = tmp()
+  const results = new Map([['claude rules', 'FAIL']])
+  const capture = { incomplete: false, lines: 4 }
+  const finish = finisher(started(dir), capture, results)
+  await assert.rejects(
+    stopRun(finish, async () => {
+      capture.lines = 6
+      throw new Error('stop failed')
+    }),
+    /stop failed/
+  )
+  assert.equal(read(dir).capture_lines, 6)
+  assert.deepEqual(read(dir).failed_checks, ['claude rules'])
+  fs.rmSync(dir, { recursive: true, force: true })
+})
+
+test('end records the failed checks', () => {
+  const dir = tmp()
+  started(dir).end('complete', { failedChecks: ['claude rules'] })
+  assert.deepEqual(read(dir).failed_checks, ['claude rules'])
+  fs.rmSync(dir, { recursive: true, force: true })
+})
+
+test('a harness record names the prefix its check lines use', () => {
+  const opencode = { name: 'opencode', pkg: 'opencode-ai@1.2.3' }
+  const code = {
+    name: 'opencode-code',
+    pkg: 'opencode-ai@1.2.3',
+    sameInstallAs: opencode
+  }
+  assert.deepEqual(harnessRecord(code), {
+    name: 'opencode',
+    package: 'opencode-ai',
+    version: '1.2.3',
+    mode: 'code',
+    checks: 'opencode-code'
+  })
+  assert.equal(harnessRecord(opencode).checks, 'opencode')
 })

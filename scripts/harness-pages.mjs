@@ -9,6 +9,7 @@ import { createHash } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
 import { markerKind } from './smoke-manifest.mjs'
+import { REFUSED_KIND } from './smoke-model.mjs'
 
 const MAX_LINE = 5 * 1024 * 1024
 const MAX_FILE = 250 * 1024 * 1024
@@ -50,7 +51,7 @@ const KINDS = [
   'other',
   'count_tokens',
   'unserved',
-  'refused'
+  REFUSED_KIND
 ]
 
 /** Loads the run in `dir` (the folder holding run.json, or one whose logs/
@@ -116,7 +117,11 @@ export async function loadRun(dir, { partial = false } = {}) {
   const missing = planned.map((p) => p.key).filter((k) => outcomes[k] !== 'ran')
   const problems = []
   if (manifest.state !== 'complete')
-    problems.push(`the run was ${manifest.state}`)
+    problems.push(
+      manifest.state === 'running'
+        ? 'the run has no recorded finish: it may still be running, or it was killed'
+        : `the run was ${manifest.state}`
+    )
   const failed = planned.filter((p) => outcomes[p.key] === 'failed to run')
   if (failed.length)
     problems.push(`${failed.map((p) => p.key).join(', ')} failed to run`)
@@ -228,6 +233,16 @@ export async function loadRun(dir, { partial = false } = {}) {
       bucket(scenarioOf.get(line.model), line).results.push(line)
     }
   }
+  // The model refuses requests past its capture limit, so later ones are
+  // missing from the page.
+  const refused = planned.flatMap((p) =>
+    scenarios.get(p.key).requests.filter((r) => r.kind === REFUSED_KIND)
+  ).length
+  if (refused) {
+    const lost = `${refused} request${refused === 1 ? ' was' : 's were'} refused at the capture limit`
+    if (!partial) throw new Refused(`${dir}: ${lost}`)
+    problems.push(lost)
+  }
   // Every session that ran must show at least one request with a body.
   for (const p of planned)
     if (
@@ -245,7 +260,7 @@ export async function loadRun(dir, { partial = false } = {}) {
 
 /** A request the model answered, with its body: what a page shows. */
 const isServed = (r) =>
-  !!r.body && !['count_tokens', 'unserved', 'refused'].includes(r.kind)
+  !!r.body && !['count_tokens', 'unserved', REFUSED_KIND].includes(r.kind)
 
 const API = { messages: 'anthropic', responses: 'responses', chat: 'chat' }
 const TITLES = {
@@ -361,18 +376,12 @@ export function firstDifference(prev, cur, placeholders, api = 'anthropic') {
   }
 }
 
-/** Whose request this is: `own` (the session's), `seen` (a child whose id
- *  the run recorded), `inferred` (a Codex request without the parent's
- *  prompt, the rule the existing check uses) or `unknown`. */
+/** Whose request this is: `own` (the session's), `inferred` (a Codex
+ *  request without the parent's prompt, the rule the existing check uses)
+ *  or `unknown`. */
 export function attribution(request, run) {
   if (!request.body || request.session === 'unknown') return 'unknown'
   const scenario = run.scenarios.get(request.scenario)
-  const childIds = (scenario?.events ?? [])
-    .filter((e) => e.name === 'subagent-spawn' && e.data?.childId)
-    .map((e) => e.data.childId)
-  const text =
-    JSON.stringify(request.body) + JSON.stringify(request.headers ?? {})
-  if (childIds.some((id) => text.includes(id))) return 'seen'
   // Only a session that spawns a subagent has requests that are not its
   // own; elsewhere (a compaction drops the first prompt) all are.
   const spawns =
@@ -422,11 +431,12 @@ export function pieces(request, run, prev) {
     const m = markers.find((v) => text.includes(v))
     return (m && markerKind(m)) ?? 'result'
   }
-  const scan = (text, where, part) => {
+  const scan = (text, where, part, framesOnly = false) => {
     let rest = text
     const frames = [
       /\[NeuroStrata Active Context\][\s\S]*?\[NeuroStrata End Active Context\]/g,
-      /\[NeuroStrata Handoffs?\][\s\S]*?(?:\n\n|$)/g
+      // A handoff ends at a blank line, the end, or a harness's closing tag.
+      /\[NeuroStrata Handoffs?\][\s\S]*?(?=\n\n|\n?<\/system-reminder>|$)/g
     ]
     for (const [i, pattern] of frames.entries())
       for (const m of rest.matchAll(pattern)) {
@@ -440,6 +450,8 @@ export function pieces(request, run, prev) {
         })
         rest = rest.replace(m[0], '')
       }
+    // A loose marker would take the size of the whole text around it.
+    if (framesOnly) return
     const looseSig = (kind) =>
       markers
         .filter((v) => rest.includes(v) && (markerKind(v) ?? 'task') === kind)
@@ -466,7 +478,26 @@ export function pieces(request, run, prev) {
     if (isOwnCall(v)) return
     const id = callIdOf(v)
     if (id && !v.name && ours.has(id)) {
-      const text = JSON.stringify(v.content ?? v.output ?? '')
+      // Claude Code appends its own <system-reminder> to a tool result, with
+      // content that changes from run to run. It is left out of the result's
+      // size, but a NeuroStrata hook's text inside it is still scanned.
+      const content = v.content ?? v.output ?? ''
+      const isReminder = (c) =>
+        c?.type === 'text' && /^\s*<system-reminder>/.test(c.text)
+      const own = Array.isArray(content)
+        ? content.filter((c) => !isReminder(c))
+        : content
+      if (Array.isArray(content))
+        for (const c of content.filter(isReminder))
+          scan(
+            c.text
+              .replace(/^\s*<system-reminder>\s*/, '')
+              .replace(/\s*<\/system-reminder>\s*$/, ''),
+            `result:${id}`,
+            part,
+            true
+          )
+      const text = JSON.stringify(own)
       found.push({
         kind: kindIn(text),
         where: `result:${id}`,
@@ -557,18 +588,49 @@ export function render(run) {
       'Generated by `scripts/harness-pages.mjs` from one smoke run against a scripted model. Sizes are in bytes after run-specific values (markers, ids, paths, times) are replaced by placeholders such as `rule#1`. No request text is copied here.',
       ''
     ]
+    // A failed check does not drop requests, so it does not make the run
+    // partial; the page says which checks failed for this harness.
+    if (Array.isArray(m.failed_checks)) {
+      // Older runs did not record the prefix; theirs followed this form.
+      const label = h.checks ?? (h.mode === 'code' ? `${h.name}-code` : h.name)
+      const mine = m.failed_checks
+        .filter((c) => c.startsWith(`${label} `))
+        .map((c) => esc(c.slice(label.length + 1).split(':')[0]))
+      // A run that stopped early names only what had failed by then.
+      const whole = m.state === 'complete'
+      out.push(
+        mine.length
+          ? whole
+            ? `Checks that failed for this harness in this run: ${mine.join(', ')}.`
+            : `Checks that had failed for this harness when the run stopped: ${mine.join(', ')}.`
+          : whole
+            ? 'No check for this harness failed in this run.'
+            : 'No check for this harness had failed when the run stopped.',
+        ''
+      )
+    }
+    // A session the run cut off before it recorded an outcome, but whose
+    // requests the model served, ran in part.
+    const outcomeOf = (key) =>
+      m.outcomes?.[key] ??
+      (run.scenarios.get(key)?.requests.some(isServed)
+        ? 'ran with trouble'
+        : undefined)
     const reasons = run.problems ?? []
     if (reasons.length || run.missing.length || run.skipped.length) {
       out.push('> **Partial run.**')
       for (const r of reasons)
         if (!/ did not run whole$| failed to run$|--skip /.test(r))
-          out.push(`> The ${esc(r.replace(/^its /, ''))}.`)
+          // Capitalized unless it starts with a file name or session key.
+          out.push(
+            `> ${esc(/^[a-z]+(?![\w./])/.test(r) ? r[0].toUpperCase() + r.slice(1) : r)}.`
+          )
       if (run.skipped.length)
         out.push(`> Started with --skip ${esc(run.skipped.join(','))}.`)
       const mine = run.missing.filter((k) =>
         k.startsWith(`${h.name}/${h.mode}/`)
       )
-      const inPart = mine.filter((k) => m.outcomes?.[k] === 'ran with trouble')
+      const inPart = mine.filter((k) => outcomeOf(k) === 'ran with trouble')
       const notRun = mine.filter((k) => !inPart.includes(k))
       const names = (list) => list.map((k) => esc(k.split('/')[2])).join(', ')
       if (inPart.length) out.push(`> Ran in part: ${names(inPart)}.`)
@@ -587,12 +649,16 @@ export function render(run) {
         events: []
       }
       out.push(`## ${esc(p.scenario)}`, '')
-      if (m.outcomes?.[p.key] === 'ran with trouble')
+      if (outcomeOf(p.key) === 'ran with trouble')
         out.push(
-          'Ran in part: its driver stopped early, so later requests are missing.',
+          m.outcomes?.[p.key] === undefined
+            ? m.state === 'running'
+              ? 'Ran in part so far: no outcome is recorded for it yet, so later requests may be missing.'
+              : 'Ran in part: the run stopped before it recorded an outcome, so later requests may be missing.'
+            : 'Ran in part: its driver reported trouble, so later requests may be missing.',
           ''
         )
-      else if (m.outcomes?.[p.key] !== 'ran') {
+      else if (outcomeOf(p.key) !== 'ran') {
         out.push(
           `Not run in this smoke run (${esc(m.outcomes?.[p.key] ?? 'no outcome')}).`,
           ''
@@ -627,7 +693,7 @@ export function render(run) {
       out.push('|---|---|---|---|---|---|---|---|')
       rows.forEach(({ r, who }, i) => {
         const api = API[r.route] ?? 'anthropic'
-        const compared = who === 'own' || who === 'seen'
+        const compared = who === 'own'
         const sessionKey = `${r.session}`
         const prev = compared ? last.get(sessionKey) : undefined
         const found = pieces(r, run, prev)
@@ -715,7 +781,10 @@ export function render(run) {
       out.push('#### Other requests', '')
       const other = {}
       for (const r of s.requests)
-        if (['count_tokens', 'unserved', 'refused'].includes(r.kind) || !r.body)
+        if (
+          ['count_tokens', 'unserved', REFUSED_KIND].includes(r.kind) ||
+          !r.body
+        )
           other[r.kind === 'unserved' ? 'other' : r.kind] =
             (other[r.kind === 'unserved' ? 'other' : r.kind] ?? 0) + 1
       const list = Object.entries(other).map(([k, n]) => `- ${k}: ${n}`)
@@ -751,46 +820,160 @@ export function render(run) {
 
 // ------------------------------------------------------------ privacy, publish
 
-/** What would make a page or fixture unsafe to commit. */
+// A common key shape: sk-, GitHub tokens, AWS key ids, long hex, or a run
+// of 40 or more base64 characters, unless it starts right after a slash or
+// sits in a URL (up to 400 characters after its //); there it counts only
+// with 20 or more characters between slashes. So a long relative path of
+// short parts counts as a key, and a folder name of 20 or more letters and
+// digits inside such a run cannot be told from one.
+const KEY_ALTERNATIVES = [
+  '(?<![A-Za-z0-9])(?:sk-[A-Za-z0-9_-]{6,}|gh[pousr]_[A-Za-z0-9]{6,}|github_pat_\\w{6,}|(?:AKIA[0-9A-Z]{16}|[0-9a-fA-F]{32,})(?![A-Za-z0-9]))',
+  '(?<![A-Za-z0-9+/]|\\/\\/[^\\s"\\x27`<>()|,]{0,400})[A-Za-z0-9+][A-Za-z0-9+/]{39,}={0,2}',
+  '(?<![A-Za-z0-9+/])(?=[A-Za-z0-9+/]{40})[A-Za-z0-9+/]*[A-Za-z0-9+]{20}[A-Za-z0-9+/]*={0,2}'
+]
+const KEY_SHAPE = new RegExp(KEY_ALTERNATIVES.join('|'))
+// Each shape on its own, so a base64 run that ends inside a prefixed token
+// cannot keep the token's own shape from being found.
+const KEY_EACH = KEY_ALTERNATIVES.map((a) => new RegExp(a, 'g'))
+/** Positions of key characters past each key's first six, in UTF-16 units. */
+function keyPositions(text) {
+  const hidden = new Set()
+  for (const re of KEY_EACH)
+    for (const k of text.matchAll(re))
+      for (let c = k.index + 6; c < k.index + k[0].length; c++) hidden.add(c)
+  return hidden
+}
+/** The text with every key cut short to its first six characters. */
+function maskKeys(text) {
+  const hidden = keyPositions(text)
+  return text
+    .split('')
+    .map((ch, c) => (hidden.has(c) ? '…' : ch))
+    .join('')
+    .replace(/…+/g, '…')
+}
+
+// A local host after //: localhost (with or without a trailing dot), 127.x
+// in its short forms, or the IPv6 loopback, plain or IPv4-mapped, after any
+// user name, with any port; empty for file:///.
+const LOCAL_HOST = String.raw`(?:[^\s/@?#]*@)?(?:[Ll][Oo][Cc][Aa][Ll][Hh][Oo][Ss][Tt]\.?|127(?:\.\d+){1,3}\.?|\[(?:[0:]*:0*1|[0:]*:[Ff]{4}:(?:127(?:\.\d+){3}|7[Ff][0-9A-Fa-f]{2}:[0-9A-Fa-f]{1,4}))\])?(?::\d+)?`
+
+/** A heading as a refusal shows it: markdown escapes removed, keys cut
+ *  short and URL user info left out. */
+function headingLabel(heading) {
+  return maskKeys(heading.replace(/\\([\\`*_{}[\]()#+.!|<>-])/g, '$1')).replace(
+    /\/\/[^\s/?#]*@/g,
+    '//…@'
+  )
+}
+
 export function privacyProblems(text, run) {
   const problems = []
   const lines = String(text).split('\n')
   const hashes = new Set(run?.manifest?.private_names_sha256 ?? [])
   const lengths = run?.manifest?.private_name_lengths ?? []
   const checks = [
-    [/(?:^|[\s(`'"=:|,[])\/[\w.@~-]+(?:\/[\w.@~-]+)+/, 'an absolute Unix path'],
-    [/\b[A-Za-z]:\\|\\\\[\w.-]+/, 'a Windows path'],
-    [/\b[a-z][a-z0-9+.-]*:\/\/[^\s/:@]+:[^\s/@]+@/i, 'a URL with credentials'],
     [
-      /\bsk-[A-Za-z0-9_-]{6,}|\bghp_[A-Za-z0-9]{6,}|\b[0-9a-fA-F]{32,}\b|[A-Za-z0-9+/]{40,}={0,2}/,
-      'something shaped like a key'
-    ]
+      // Only the local host name matches in any case: public URL paths such
+      // as /users/<name> on an API host stay allowed. Local hosts: localhost
+      // (with or without a trailing dot), 127.x in its short forms (also with
+      // a trailing dot), and the IPv6 loopback, plain or IPv4-mapped (dotted
+      // or hex), after any user name. A `]` that closes a bracketed URL host,
+      // with or without a user name, is no path prefix. Folder names may be
+      // in any script.
+      new RegExp(
+        String.raw`(?:^|[\s()${'`'}'"=:|,[{}<>;]|(?<!\/\/(?:[^\s/@?#]*@)?\[[^\]\s]*)\])~?\/[\p{L}\p{N}\p{M}_.@~%+-]+(?:\/[\p{L}\p{N}\p{M}_.@~%+-]+)+|\/\/${LOCAL_HOST}\/[^\s/"${'`'}<>?#]+\/(?![)\].,;:!']+(?![^\s/"${'`'}<>?#]))[^\s/"${'`'}<>?#]+|\/\/[^\s/]+\/(?:Users|home|root)\/[\p{L}\p{N}\p{M}_.@~%+-]+|(["'${'`'}])~?\/(?:(?!\1)[^\n/])+\/(?:(?!\1)[^\n])+\1|(["'${'`'}])(?:[A-Za-z][A-Za-z0-9+.-]*:)?\/\/${LOCAL_HOST}\/(?:(?!\2)[^\n/?#])+\/(?:(?!\2)[^\n?#])+(?:[?#](?:(?!\2)[^\n])*)?\2`,
+        'u'
+      ),
+      'an absolute Unix path'
+    ],
+    [/\b[A-Za-z]:\\|\\\\[\w.-]+/, 'a Windows path'],
+    [
+      // user:password@ or :password@, or a lone token of 20 or more
+      // characters before @ (a plain user name such as git@ stays allowed),
+      // all before any ? or #, so an @ in a query string is no user name.
+      /(?:\b[a-z][a-z0-9+.-]*:|(?<![\w:/]))\/\/(?:[^\s/:@?#]*:[^\s/@?#]+|[^\s/:@?#]{20,}:?)@/i,
+      'a URL with credentials'
+    ],
+    [KEY_SHAPE, 'something shaped like a key']
   ]
   let section = 'the header'
   lines.forEach((raw, i) => {
     // Checked as a reader sees it, with markdown escapes removed.
     const line = raw.replace(/\\([\\`*_{}[\]()#+.!|<>-])/g, '$1')
     section = /^## (.+)$/.exec(line)?.[1] ?? section
-    const at = `line ${i + 1}, section "${section}"`
+    // A heading is shown with any key or URL user name in it cut short.
+    const label = headingLabel(section)
+    const at = `line ${i + 1}, section "${label}"`
+    // Where the keys in the line are, found in the whole line, so a match
+    // that holds only part of a key still hides it.
+    const hidden = keyPositions(line)
     for (const [pattern, what] of checks) {
-      const m = pattern.exec(line)
+      // A network share path loses a backslash to markdown unescaping, so
+      // the Windows check also reads the line as written.
+      let m = pattern.exec(line)
+      let from = line
+      if (!m && what === 'a Windows path') {
+        m = pattern.exec(raw)
+        from = raw
+      }
       if (!m) continue
-      const found = m[0].trim()
-      // A key is shown only by its first characters.
-      const shown = what.includes('key') ? `${found.slice(0, 6)}…` : found
+      const keysIn = from === line ? hidden : keyPositions(raw)
+      // A key or a credential is shown only by its first characters; in
+      // other matches any user name or password in a URL is left out and
+      // any key is cut short the same way.
+      const shown = /key|credentials/.test(what)
+        ? `${m[0].trim().slice(0, 6)}…`
+        : // By UTF-16 index, as matchAll counts.
+          m[0]
+            .split('')
+            .map((ch, c) => (keysIn.has(m.index + c) ? '…' : ch))
+            .join('')
+            .replace(/…+/g, '…')
+            .trim()
+            .replace(/\/\/[^\s/?#]*@/g, '//…@')
       problems.push(`${at}: ${what}: ${shown}`)
     }
     // Each token, and every run of its pieces between dots, dashes and
     // underscores, so a name joined to other words is still found.
-    for (const word of (line.match(/[A-Za-z0-9._-]+/g) ?? []).flatMap((t) =>
-      spans(t, lengths)
+    for (const word of (line.match(/[\p{L}\p{N}\p{M}._-]+/gu) ?? []).flatMap(
+      (t) => spans(t, lengths)
     ))
       if (hashes.has(createHash('sha256').update(word).digest('hex'))) {
         problems.push(`${at}: a private name from the run's machine`)
         break
       }
+    // A name with a space or punctuation in it: every span of a recorded
+    // length that starts and ends at a word edge.
+    if (!problems.at(-1)?.startsWith(`${at}: a private name`))
+      for (const n of lengths)
+        if (
+          spaced(line, n).some((w) =>
+            hashes.has(createHash('sha256').update(w).digest('hex'))
+          )
+        ) {
+          problems.push(`${at}: a private name from the run's machine`)
+          break
+        }
   })
   return problems
+}
+
+/** Spans of n characters holding punctuation or a space, with no letter or digit just outside them and no space at either end. */
+function spaced(line, n) {
+  const word = (c) => c !== undefined && /[\p{L}\p{N}\p{M}]/u.test(c)
+  const out = []
+  for (let s = 0; s + n <= line.length; s++) {
+    if (word(line[s - 1]) || /\s/.test(line[s])) continue
+    const w = line.slice(s, s + n)
+    if (
+      /[^\p{L}\p{N}\p{M}]/u.test(w) &&
+      !/\s/.test(w.at(-1)) &&
+      !word(line[s + n])
+    )
+      out.push(w)
+  }
+  return out
 }
 
 /** A token and each run of its neighboring pieces as long as a private
@@ -821,8 +1004,14 @@ const alive = (pid) => {
     return e.code === 'EPERM'
   }
 }
+/** The section where byte `offset` of the page's UTF-8 text falls. */
 const sectionAt = (text, offset) =>
-  [...text.slice(0, offset).matchAll(/^## (.+)$/gm)].at(-1)?.[1] ?? 'the header'
+  [
+    ...Buffer.from(text, 'utf8')
+      .subarray(0, offset)
+      .toString('utf8')
+      .matchAll(/^## (.+)$/gm)
+  ].at(-1)?.[1] ?? 'the header'
 
 /** Writes all pages as one step: a lock, a temporary folder, checks, then a
  *  swap. On any failure the old pages stay. */
@@ -894,7 +1083,7 @@ export async function publish(
     for (const [name, text] of pages) {
       if (bytes(text) > MAX_PAGE)
         problems.push(
-          `${name} is over 200 KB, in section "${sectionAt(text, MAX_PAGE)}"`
+          `${name} is over 200 KB, in section "${headingLabel(sectionAt(text, MAX_PAGE))}"`
         )
       for (const p of privacyProblems(text, run)) problems.push(`${name} ${p}`)
     }

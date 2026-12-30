@@ -6,6 +6,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { loadRun } from './harness-pages.mjs'
+import { REFUSED_KIND } from './smoke-model.mjs'
 
 const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'harness-pages-'))
 
@@ -704,6 +705,233 @@ test('codex wait is left out and noted', () => {
   assert.match(a, /the driver waited for the child/)
 })
 
+test('a private name in any script is refused', () => {
+  const run = fakeRun({ scenarios: [], names: ['José'] })
+  assert.ok(
+    privacyProblems('written by José today', run).some((p) =>
+      /private name/.test(p)
+    )
+  )
+})
+
+test('a private name with a space is refused', () => {
+  const run = fakeRun({ scenarios: [], names: ['Alex Smith'] })
+  assert.ok(
+    privacyProblems('written by Alex Smith today', run).some((p) =>
+      /private name/.test(p)
+    )
+  )
+})
+
+test('a key used as a path part is cut short in the path diagnostic', () => {
+  const key = 'AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcd'
+  const found = privacyProblems(`see /tmp/${key}`, fakeRun({ scenarios: [] }))
+  assert.ok(found.length > 0)
+  assert.ok(!found.some((p) => p.includes(key)), found.join('\n'))
+})
+
+test('a private name ending in punctuation is refused', () => {
+  const run = fakeRun({ scenarios: [], names: ['Alex (Work)'] })
+  assert.ok(
+    privacyProblems('written by Alex (Work) today', run).some((p) =>
+      /private name/.test(p)
+    )
+  )
+})
+
+test('a private name with an apostrophe is refused', () => {
+  const run = fakeRun({ scenarios: [], names: ["O'Connor"] })
+  assert.ok(
+    privacyProblems("written by O'Connor today", run).some((p) =>
+      /private name/.test(p)
+    )
+  )
+})
+
+test('a base64 key with a slash is cut short in the path diagnostic', () => {
+  const key = 'AbCdEfGhIjKlMnOpQrSt/UvWxYz0123456789abcdeA='
+  const found = privacyProblems(`see /tmp/${key}`, fakeRun({ scenarios: [] }))
+  assert.ok(found.length > 0)
+  assert.ok(
+    !found.some((p) => p.includes('UvWxYz0123456789')),
+    found.join('\n')
+  )
+})
+
+test('a key a local URL path holds only in part is still hidden', () => {
+  const found = privacyProblems(
+    'see http://localhost/tmp/AbCdEfGhIjKlMnOpQrSt/UvWxYz0123456789abcdeA=',
+    fakeRun({ scenarios: [] })
+  )
+  assert.ok(found.length > 0)
+  assert.ok(!found.some((p) => p.includes('GhIjKlMnOpQrSt')), found.join('\n'))
+})
+
+test('a character outside the BMP before a key does not shift its masking', () => {
+  const key = 'AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcd'
+  const found = privacyProblems(
+    `see /tmp/𠀀𠀀/${key}`,
+    fakeRun({ scenarios: [] })
+  )
+  assert.ok(found.length > 0)
+  // The match starts at the slash, so five key characters show, never six.
+  assert.ok(!found.some((p) => p.includes(key.slice(0, 6))), found.join('\n'))
+})
+
+test('a base64 key whose slashes leave only short parts is still a key', () => {
+  const run = fakeRun({ scenarios: [] })
+  // AWS's documented example secret: parts of 13, 7 and 18 characters.
+  assert.ok(
+    privacyProblems('secret wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY', run)
+      .length > 0
+  )
+})
+
+test('a key in a section heading is cut short in the diagnostic', () => {
+  const found = privacyProblems(
+    '## sk-abcdefghijklmnop',
+    fakeRun({ scenarios: [] })
+  )
+  assert.ok(found.length > 0)
+  assert.ok(
+    !found.some((p) => p.includes('sk-abcdefghijklmnop')),
+    found.join('\n')
+  )
+})
+
+test('a public URL of short hyphenated parts is no key', () => {
+  for (const url of [
+    'https://example.com/docs/getting-started/installation/configuration/examples',
+    'https://docs.example.com/my-projects/neurostrata/harness/specs/pages'
+  ])
+    assert.deepEqual(
+      privacyProblems(`see ${url}`, fakeRun({ scenarios: [] })),
+      []
+    )
+})
+
+test('a token after a long path part is cut short in the diagnostic', () => {
+  const t = 'Zq8Lm3Np7Rt2Vx6Bc9Dk4Fh1Gj5Hw0Ys8Ua3Ei7'.slice(0, 36)
+  for (const token of [`ghp_${t}`, `sk-${t}`]) {
+    const found = privacyProblems(
+      `see /home/runner/projects/neurostrataharnesspages/${token}`,
+      fakeRun({ scenarios: [] })
+    )
+    assert.ok(found.length > 0)
+    assert.ok(!found.some((p) => p.includes(t.slice(4))), found.join('\n'))
+  }
+})
+
+test('a base64 key after a URL in unspaced text is still a key', () => {
+  assert.ok(
+    privacyProblems(
+      '{"url":"https://a.b/c","secret":"wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"}',
+      fakeRun({ scenarios: [] })
+    ).length > 0
+  )
+})
+
+test('a network share path in inline code is refused', () => {
+  assert.ok(
+    privacyProblems('see `\\\\fileserver\\share`', fakeRun({ scenarios: [] }))
+      .length > 0
+  )
+})
+
+test('a long token before an empty password is refused', () => {
+  assert.ok(
+    privacyProblems(
+      'see https://abcdefghijklmnopqrstuvwx:@github.com/org/repo.git',
+      fakeRun({ scenarios: [] })
+    ).length > 0
+  )
+})
+
+test('a run with no recorded finish says so on its pages', async () => {
+  const dir = writeRun(tmp(), { manifest: { state: 'running' } })
+  await refuses(dir, 'the run has no recorded finish')
+  const page = render(await loadRun(dir, { partial: true })).get(
+    'claude-code.md'
+  )
+  assert.match(
+    page,
+    /^> The run has no recorded finish: it may still be running, or it was killed\.$/m
+  )
+})
+
+test('a partial-run note that starts with a file name keeps its case', () => {
+  const run = fakeRun({ scenarios: [] })
+  run.problems = ['run.json has no capture line count']
+  const page = render(run).get('claude-code.md')
+  assert.match(page, /^> run\.json has no capture line count\.$/m)
+})
+
+test('a URL without a scheme still has its credentials refused', () => {
+  const run = fakeRun({ scenarios: [] })
+  for (const text of [
+    'see //user:password@registry.example.com/org/repo',
+    `see //${'t0k'.repeat(8)}@registry.example.com/org/repo`
+  ])
+    assert.ok(privacyProblems(text, run).length > 0, text)
+})
+
+test('a query or fragment after a one-part local URL path is no second part', () => {
+  const run = fakeRun({ scenarios: [] })
+  for (const text of [
+    'see https://localhost/v1/?page=1',
+    'see https://localhost/v1/#top',
+    'see "https://localhost/v1/?page=1"',
+    'see `http://localhost/v1/#top`',
+    '(see http://localhost/v1/)',
+    "see 'http://localhost/v1/'"
+  ])
+    assert.deepEqual(privacyProblems(text, run), [], text)
+  // A path inside the query is still a path.
+  assert.ok(
+    privacyProblems('see https://localhost/v1?next=/home/x', run).length > 0
+  )
+})
+
+test('a key in a share path read before unescaping is cut short', () => {
+  const t = 'Zq8Lm3Np7Rt2Vx6Bc9Dk4Fh1Gj5Hw0Ys8Ua3Ei7'.slice(0, 36)
+  const found = privacyProblems(
+    `a\\_b\\_c \`\\\\ghp_${t}\\share\``,
+    fakeRun({ scenarios: [] })
+  )
+  assert.ok(found.length > 0)
+  assert.ok(!found.some((p) => p.includes(t.slice(-6))), found.join('\n'))
+})
+
+test('a session of a run still in progress has no outcome yet', async () => {
+  const dir = writeRun(tmp(), {
+    manifest: { outcomes: {}, state: 'running' }
+  })
+  const page = render(await loadRun(dir, { partial: true })).get(
+    'claude-code.md'
+  )
+  assert.match(page, /no outcome is recorded for it yet/)
+  assert.ok(!/the run stopped before/.test(page), page)
+})
+
+test('a public repository URL is no key', () => {
+  assert.deepEqual(
+    privacyProblems(
+      'see https://github.com/Cognilogical/NeuroStrata/issues/1059',
+      fakeRun({ scenarios: [] })
+    ),
+    []
+  )
+})
+
+test('a refused long path is shown in full', () => {
+  const p = '/Users/someone/projects/neurostrata/srcx/a'
+  const found = privacyProblems(`see (${p}`, fakeRun({ scenarios: [] }))
+  assert.ok(
+    found.some((x) => x.includes(p)),
+    found.join('\n')
+  )
+})
+
 test('route labels are not paths', () => {
   assert.deepEqual(
     privacyProblems(
@@ -756,6 +984,27 @@ test('publish is all or nothing', async () => {
   for (const n of names)
     assert.equal(fs.readFileSync(path.join(out, n), 'utf8'), 'new')
   assert.deepEqual(fs.readdirSync(path.dirname(out)).sort(), ['pages'])
+})
+
+test('over 200 KB names the section where the byte limit falls', async () => {
+  const out = path.join(tmp(), 'pages')
+  const big =
+    '## first\n' + 'x'.repeat(204_600) + '—'.repeat(100) + '\n## Caching\n'
+  await assert.rejects(
+    publish(new Map([['claude.md', big]]), out),
+    /claude\.md is over 200 KB, in section "first"/
+  )
+})
+
+test('the size refusal cuts a key in its heading short', async () => {
+  const out = path.join(tmp(), 'pages')
+  const big =
+    '## ghp\\_123456789012345678901234567890123456\n' + 'x '.repeat(110_000)
+  await assert.rejects(
+    publish(new Map([['claude.md', big]]), out),
+    (e) =>
+      /over 200 KB/.test(e.message) && !e.message.includes('1234567890123456')
+  )
 })
 
 test('over 200 KB', async () => {
@@ -911,7 +1160,10 @@ test('real request shapes', () => {
       ),
       `${file}: ${JSON.stringify(found)}`
     )
-    const page = render(run).get(`${harness}.md`)
+    const page = render(run).get(
+      harness === 'claude' ? 'claude-code.md' : `${harness}.md`
+    )
+    assert.ok(page, `${file}: no page rendered`)
     assert.deepEqual(privacyProblems(page, run), [])
   }
 })
@@ -1216,35 +1468,6 @@ test('publish recovers an interrupted swap and keeps unrelated folders', async (
   assert.deepEqual(fs.readdirSync(parent).sort(), ['pages', 'pages.old-backup'])
 })
 
-test('a child whose id a spawn event recorded is seen', () => {
-  const run = fakeRun({
-    scenarios: [
-      {
-        key: 'claude/plain/child',
-        requests: [
-          { body: anthropic('s', [user('Please start.')]) },
-          {
-            body: {
-              ...anthropic('s', [user('Look.')]),
-              metadata: { user_id: 'child-77' }
-            }
-          }
-        ],
-        events: [
-          {
-            name: 'subagent-spawn',
-            how: 'observed',
-            session: 'main',
-            data: { childId: 'child-77' }
-          }
-        ]
-      }
-    ]
-  })
-  const reqs = run.scenarios.get('claude/plain/child').requests
-  assert.equal(attribution(reqs[1], run), 'seen')
-})
-
 // ------------------------------------------------------------ panel round 2 fixes
 
 test('no page is named like an agent instruction file', () => {
@@ -1328,6 +1551,44 @@ test('a session that ran in part is not called not run', async () => {
   )
   assert.match(page, /Ran in part: first/)
   assert.ok(!/Not run: first/.test(page))
+  assert.match(
+    page,
+    /its driver reported trouble, so later requests may be missing/
+  )
+})
+
+test('a session cut off before its outcome, with requests, ran in part', async () => {
+  const dir = writeRun(tmp(), {
+    manifest: { outcomes: {}, state: 'interrupted' }
+  })
+  const page = render(await loadRun(dir, { partial: true })).get(
+    'claude-code.md'
+  )
+  assert.match(page, /Ran in part: first/)
+  assert.ok(!/no outcome/.test(page), page)
+  assert.match(
+    page,
+    /before it recorded an outcome, so later requests may be missing/
+  )
+  assert.match(page, /> The run was interrupted\./)
+  assert.ok(!/The the/.test(page), page)
+})
+
+test('a cut-off session whose requests were all refused is not run', () => {
+  const run = fakeRun({
+    scenarios: [
+      {
+        key: 'claude/plain/first',
+        requests: [{ kind: REFUSED_KIND, body: {} }]
+      }
+    ]
+  })
+  run.manifest.outcomes = {}
+  run.manifest.state = 'interrupted'
+  run.missing = ['claude/plain/first']
+  const page = render(run).get('claude-code.md')
+  assert.ok(!/Ran in part/.test(page), page)
+  assert.match(page, /Not run/)
 })
 
 test('a lock left by a dead process stops publish and names the file', async () => {
@@ -1713,4 +1974,467 @@ test('a long token of many different pieces is checked quickly', () => {
   const started = Date.now()
   assert.deepEqual(privacyProblems(token, run), [])
   assert.ok(Date.now() - started < 2000)
+})
+
+// ------------------------------------------------------------ review of b57e318c
+
+test('paths after a URL host, a > or a ~ and common key shapes are refused', () => {
+  const run = fakeRun({ scenarios: [] })
+  for (const text of [
+    'see https://h/Users/shared/x',
+    'out >/Users/shared/x',
+    'at ~/secrets/key',
+    `token github_pat_${'A1'.repeat(10)}`,
+    // Built in two parts so a secret scanner does not take it for a key.
+    `id ${'AKIA'}ABCDEFGHIJKLMNOP`
+  ])
+    assert.ok(privacyProblems(text, run).length > 0, text)
+})
+
+test('a spawn event with a child id does not change attribution', () => {
+  const run = fakeRun({
+    scenarios: [
+      {
+        key: 'claude/plain/child',
+        requests: [
+          { body: anthropic('s', [user('Please start.')]) },
+          {
+            body: {
+              ...anthropic('s', [user('Look.')]),
+              metadata: { user_id: 'child-77' }
+            }
+          }
+        ],
+        events: [
+          {
+            name: 'subagent-spawn',
+            how: 'observed',
+            session: 'main',
+            data: { childId: 'child-77' }
+          }
+        ]
+      }
+    ]
+  })
+  const reqs = run.scenarios.get('claude/plain/child').requests
+  assert.equal(attribution(reqs[1], run), 'unknown')
+})
+
+test('requests refused at the capture limit make the run partial', async () => {
+  const dir = writeRun(tmp(), {
+    capture: [
+      {
+        t: 'request',
+        id: 0,
+        model: 'claude',
+        scenario: 'claude/plain/first',
+        session: 'main',
+        route: 'messages',
+        kind: 'work',
+        headers: {},
+        bytes: 10,
+        line: 0
+      },
+      {
+        t: 'request',
+        id: 1,
+        model: 'claude',
+        scenario: 'claude/plain/first',
+        session: 'main',
+        route: 'messages',
+        kind: REFUSED_KIND,
+        headers: {},
+        bytes: 10
+      }
+    ]
+  })
+  await refuses(dir, '1 request was refused at the capture limit')
+  const run = await loadRun(dir, { partial: true })
+  assert.match(
+    render(run).get('claude-code.md'),
+    /^> 1 request was refused at the capture limit\.$/m
+  )
+})
+
+test('a page names the checks that failed for its harness', () => {
+  const run = fakeRun({
+    scenarios: [
+      {
+        key: 'claude/plain/first',
+        requests: [{ body: anthropic('s', [user('Please start.')]) }]
+      }
+    ]
+  })
+  run.manifest.failed_checks = ['claude rules', 'codex mid-rule']
+  const page = render(run).get('claude-code.md')
+  assert.match(page, /Checks that failed for this harness in this run: rules\./)
+  assert.doesNotMatch(page, /mid-rule/)
+  run.manifest.failed_checks = []
+  assert.match(
+    render(run).get('claude-code.md'),
+    /No check for this harness failed in this run\./
+  )
+  run.manifest.state = 'interrupted'
+  assert.match(
+    render(run).get('claude-code.md'),
+    /No check for this harness had failed when the run stopped\./
+  )
+  run.manifest.failed_checks = ['claude rules']
+  assert.match(
+    render(run).get('claude-code.md'),
+    /Checks that had failed for this harness when the run stopped: rules\./
+  )
+  run.manifest.state = 'complete'
+  delete run.manifest.failed_checks
+  assert.doesNotMatch(
+    render(run).get('claude-code.md'),
+    /Checks that failed|No check for/
+  )
+})
+
+test("a harness's own reminder in a call result is not counted", () => {
+  const result = (extra) => ({
+    role: 'user',
+    content: [
+      {
+        type: 'tool_result',
+        tool_use_id: 'c1',
+        content: [{ type: 'text', text: '{"count":2}' }, ...extra]
+      }
+    ]
+  })
+  const reminder = (text) => ({
+    type: 'text',
+    text: `<system-reminder>\n${text}\n</system-reminder>`
+  })
+  const sizeWith = (extra) => {
+    const run = fakeRun({
+      scenarios: [
+        {
+          key: 'claude/plain/live',
+          requests: [{ body: anthropic('s', [result(extra)]) }],
+          calls: [{ callId: 'c1', neurostrata: true }]
+        }
+      ]
+    })
+    const r = run.scenarios.get('claude/plain/live').requests[0]
+    return pieces(r, run).find(
+      (p) => p.where === 'result:c1' && p.delivery === 'call result'
+    ).bytes
+  }
+  assert.equal(sizeWith([reminder('a long list of tools')]), sizeWith([]))
+  assert.equal(sizeWith([reminder('1 token left')]), sizeWith([]))
+})
+
+test('a NeuroStrata frame inside a harness reminder is still a piece', () => {
+  const run = fakeRun({
+    scenarios: [
+      {
+        key: 'claude/plain/live',
+        requests: [
+          {
+            body: anthropic('s', [
+              {
+                role: 'user',
+                content: [
+                  {
+                    type: 'tool_result',
+                    tool_use_id: 'c1',
+                    content: [
+                      { type: 'text', text: '{"count":2}' },
+                      {
+                        type: 'text',
+                        text: `<system-reminder>\n${FRAME('keep it')}\n</system-reminder>`
+                      }
+                    ]
+                  }
+                ]
+              }
+            ])
+          }
+        ],
+        calls: [{ callId: 'c1', neurostrata: true }]
+      }
+    ]
+  })
+  const r = run.scenarios.get('claude/plain/live').requests[0]
+  assert.ok(
+    pieces(r, run).some((p) => p.kind === 'frame' && p.where === 'result:c1')
+  )
+})
+
+const reminderRun = (reminder, markers = []) => {
+  const run = fakeRun({
+    markers,
+    scenarios: [
+      {
+        key: 'claude/plain/live',
+        requests: [
+          {
+            body: anthropic('s', [
+              {
+                role: 'user',
+                content: [
+                  {
+                    type: 'tool_result',
+                    tool_use_id: 'c1',
+                    content: [
+                      { type: 'text', text: '{"count":2}' },
+                      { type: 'text', text: reminder }
+                    ]
+                  }
+                ]
+              }
+            ])
+          }
+        ],
+        calls: [{ callId: 'c1', neurostrata: true }]
+      }
+    ]
+  })
+  return pieces(run.scenarios.get('claude/plain/live').requests[0], run)
+}
+
+test('a handoff inside a harness reminder is measured without its tags', () => {
+  const handoff = '[NeuroStrata Handoffs] t-1: note'
+  const [inReminder] = reminderRun(
+    `<system-reminder>\n${handoff}\n</system-reminder>`
+  ).filter((p) => p.kind === 'handoff')
+  const plain = fakeRun({
+    scenarios: [
+      {
+        key: 'claude/plain/x',
+        requests: [{ body: anthropic('s', [user(handoff)]) }]
+      }
+    ]
+  })
+  const [bare] = pieces(
+    plain.scenarios.get('claude/plain/x').requests[0],
+    plain
+  ).filter((p) => p.kind === 'handoff')
+  assert.equal(inReminder.bytes, bare.bytes)
+})
+
+test('a loose marker inside a harness reminder is not a piece', () => {
+  const found = reminderRun(
+    '<system-reminder>\nrule0123456789ab and 1 token left\n</system-reminder>',
+    [{ kind: 'rule', value: 'rule0123456789ab' }]
+  )
+  assert.deepEqual(
+    found.filter((p) => p.delivery !== 'call result').map((p) => p.kind),
+    []
+  )
+})
+
+test('a handoff ends at a closing reminder tag', () => {
+  const handoff = '[NeuroStrata Handoffs] t-1: note'
+  const sizeOf = (text) => {
+    const run = fakeRun({
+      scenarios: [
+        {
+          key: 'claude/plain/x',
+          requests: [{ body: anthropic('s', [user(text)]) }]
+        }
+      ]
+    })
+    return pieces(run.scenarios.get('claude/plain/x').requests[0], run)
+      .filter((p) => p.kind === 'handoff')
+      .map((p) => p.bytes)
+  }
+  const bare = sizeOf(handoff)
+  assert.deepEqual(
+    sizeOf(`<system-reminder>\n${handoff}\n</system-reminder>`),
+    bare
+  )
+  assert.deepEqual(
+    sizeOf(
+      `<system-reminder>\n${handoff}\n</system-reminder>\n<system-reminder>\n1 token left\n</system-reminder>`
+    ),
+    bare
+  )
+})
+
+// ------------------------------------------------------------ full review of e6d97dfd7
+
+test('a handoff has one size whether a blank line, a closing tag or the end follows it', () => {
+  const handoff = '[NeuroStrata Handoffs] t-1: note'
+  const sizeOf = (text) => {
+    const run = fakeRun({
+      scenarios: [
+        {
+          key: 'claude/plain/x',
+          requests: [{ body: anthropic('s', [user(text)]) }]
+        }
+      ]
+    })
+    return pieces(run.scenarios.get('claude/plain/x').requests[0], run)
+      .filter((p) => p.kind === 'handoff')
+      .map((p) => p.bytes)
+  }
+  const bare = sizeOf(handoff)
+  assert.deepEqual(sizeOf(`${handoff}\n\nNext part.`), bare)
+  assert.deepEqual(
+    sizeOf(`<system-reminder>\n${handoff}\n</system-reminder>`),
+    bare
+  )
+})
+
+test('a key shape right after an underscore is refused', () => {
+  const run = fakeRun({ scenarios: [] })
+  for (const text of [
+    `mcp__ghp_${'A1'.repeat(10)}__read`,
+    `x_sk-${'a1'.repeat(6)}`,
+    `x_github_pat_${'A1'.repeat(10)}`,
+    `x_${'AKIA'}ABCDEFGHIJKLMNOP_y`,
+    `mcp__${'ab'.repeat(16)}__read`
+  ])
+    assert.ok(privacyProblems(text, run).length > 0, text)
+})
+
+// ------------------------------------------------------------ review of a160c120
+
+test('a public URL is not a path; a home folder after a URL host is', () => {
+  const run = fakeRun({ scenarios: [] })
+  for (const text of [
+    'See https://github.com/Cognilogical/NeuroStrata for it',
+    'see https://api.github.com/users/octocat'
+  ])
+    assert.deepEqual(privacyProblems(text, run), [], text)
+  for (const text of [
+    'see https://h/Users/shared/x',
+    'see https://h/home/someone/x',
+    'see file:///Users/shared/x',
+    'see file:///home/someone/x',
+    'see file:///tmp/work/x',
+    'see https://localhost:8080/tmp/work',
+    'see http://127.0.0.1/var/log/app',
+    'see http://[::1]:8080/tmp/work',
+    'see http://LocalHost:3000/var/log/app',
+    'foo)/Users/secret/path',
+    `token gho_${'Zz'.repeat(18)}`,
+    `token ghu_${'Zz'.repeat(18)}`,
+    `token ghs_${'Zz'.repeat(18)}`,
+    `token ghr_${'Zz'.repeat(18)}`
+  ])
+    assert.ok(privacyProblems(text, run).length > 0, text)
+})
+
+// ------------------------------------------------------------ review of e3d57399
+
+test('a refused credential is shown only by its first characters', () => {
+  const token = 'abcdefghijklmnopqrstuvwx'
+  const problems = privacyProblems(
+    `see https://${token}@example.com/x`,
+    fakeRun({ scenarios: [] })
+  )
+  assert.ok(problems.length > 0)
+  assert.ok(!problems.some((p) => p.includes(token)), problems.join('\n'))
+  for (const [text, secret] of [
+    ['see redis://:examplepassword@localhost:6379/0/1', 'examplepassword'],
+    ['see https://bob:hunter2@example.com/home/bob', 'hunter2'],
+    ['see https://bob:p@ssword@example.com/home/bob', 'ssword'],
+    // A key inside a refused path is cut short there too.
+    [
+      'see http://localhost/tmp/ghp_123456789012345678901234567890123456',
+      '123456789012345678901234567890123456'
+    ]
+  ]) {
+    const found = privacyProblems(text, fakeRun({ scenarios: [] }))
+    assert.ok(found.length > 0, text)
+    assert.ok(!found.some((p) => p.includes(secret)), found.join('\n'))
+  }
+  assert.ok(
+    privacyProblems(
+      'see file:///Program%20Files/App',
+      fakeRun({ scenarios: [] })
+    ).length > 0
+  )
+})
+
+test('loopback aliases, more prefix characters and a token before @ are caught', () => {
+  const run = fakeRun({ scenarios: [] })
+  for (const text of [
+    'see http://[0:0:0:0:0:0:0:1]/tmp/work',
+    'see http://[::ffff:127.0.0.1]/tmp/work',
+    'see http://127.1/var/log/app',
+    'see http://localhost./tmp/work',
+    'see http://127.0.0.1./tmp/work',
+    'see http://[::ffff:7f00:1]/tmp/work',
+    'clone ssh://git@localhost/tmp/work',
+    'redis://:examplepassword@localhost:6379',
+    'x]/Users/secret/path',
+    'x}/Users/secret/path',
+    'x</Users/secret/path',
+    'x;/Users/secret/path',
+    `see https://${'t0k'.repeat(8)}@example.com/x`,
+    // A local path in a query string is still a local path.
+    'see https://example.com/?path=/Users/foo/bar',
+    // As the doc says: any two-part path right after `=` is refused.
+    'see https://example.com/login?next=/api/v1',
+    // Folder names need not be ASCII.
+    'see http://localhost/项目/repo',
+    'see /home/项目/work',
+    'see http://localhost/C++/repo',
+    'see file:///C++/repo',
+    // A quoted path may hold spaces.
+    'see "/My Projects/repo"',
+    'see "~/My Projects/repo"',
+    `see "/O'Connor/repo"`,
+    'see "file:///My Projects/app"',
+    'see "http://localhost/My Projects/repo"',
+    'see "http://[::1]/My Projects/repo"',
+    'see "http://git@localhost/My Projects/repo"',
+    'see "file://localhost/My Projects/app"',
+    'see "//localhost/My Projects/repo"',
+    'see "//127.0.0.1/My Projects/repo"',
+    'see "/My Projects/C#/repo"',
+    'see "~/My Projects/C#/repo"',
+    'see "http://localhost/My Projects/repo?view=1"',
+    'see https://localhost/a/-/b',
+    'see "ssh://git@localhost/My Projects/repo"',
+    'see "HTTP://localhost/My Projects/repo"',
+    // A local URL's folder may hold any punctuation.
+    'see file:///src(backup)/app',
+    'see http://localhost/a&b/app',
+    "see http://localhost/O'Connor/repo"
+  ])
+    assert.ok(privacyProblems(text, run).length > 0, text)
+  for (const text of [
+    'clone ssh://git@github.com/Cognilogical/NeuroStrata',
+    'see https://[2606:4700:4700::1111]/api/v1',
+    'see https://example.com/a?b=c',
+    'clone ssh://git@[2001:db8::1]/repo/x',
+    // An @ in a query string is no user name.
+    'see https://example.com?email=alice@example.org',
+    // A quoted public URL with a space stays allowed.
+    'see "https://example.com/My Projects/repo"',
+    // Text after ? or # is no user name before a local host.
+    'see https://example.com#user@localhost/api/v1',
+    'see https://example.com?u=user@localhost/api/v1'
+  ])
+    assert.deepEqual(privacyProblems(text, run), [], text)
+})
+
+test('a page reads failed checks by the check prefix run.json records', () => {
+  const run = fakeRun({
+    harness: 'opencode',
+    scenarios: [
+      {
+        key: 'opencode/code/first',
+        requests: [
+          {
+            route: 'chat',
+            body: { messages: [{ role: 'user', content: 'Please start.' }] }
+          }
+        ]
+      }
+    ]
+  })
+  const h = run.manifest.harnesses.find((x) => x.name === 'opencode')
+  h.mode = 'code'
+  h.checks = 'oc-code'
+  run.manifest.failed_checks = ['oc-code rules', 'opencode-code mid-rule']
+  const page = [...render(run).values()].join('\n')
+  assert.match(page, /Checks that failed for this harness in this run: rules\./)
+  assert.doesNotMatch(page, /mid-rule/)
 })

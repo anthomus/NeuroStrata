@@ -5,7 +5,13 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { CaptureLog, routeLabel, redactForDisk } from './smoke-capture.mjs'
-import { Model } from './smoke-model.mjs'
+import {
+  Model,
+  MAX_CAPTURE_BYTES,
+  MAX_REQUEST_BYTES,
+  MAX_REQUESTS,
+  REFUSED_KIND
+} from './smoke-model.mjs'
 
 const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'smoke-capture-'))
 const lines = (dir) =>
@@ -124,6 +130,117 @@ test('model counts every route', async () => {
     )
     assert.ok(!disk.includes('SENTINEL'))
     assert.equal(model.requests[0].body.prompt_cache_key, 'SENTINEL-KEY-4')
+  } finally {
+    model.stop()
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('a refused request is written without its body', () => {
+  const dir = tmp()
+  try {
+    const capture = new CaptureLog(dir)
+    capture.request({
+      model: 'limit',
+      route: '/v1/messages',
+      kind: REFUSED_KIND,
+      body: { messages: [{ role: 'user', content: 'SENTINEL-REFUSED' }] }
+    })
+    const disk = fs
+      .readdirSync(dir)
+      .map((f) => fs.readFileSync(path.join(dir, f), 'utf8'))
+      .join('\n')
+    assert.ok(!disk.includes('SENTINEL-REFUSED'))
+    const [req] = lines(dir).filter((l) => l.t === 'request')
+    assert.equal(req.body, undefined)
+    assert.ok(req.bytes > 0)
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('a request past the request count limit leaves no trace of its body on disk', async () => {
+  const dir = tmp()
+  const capture = new CaptureLog(dir)
+  const model = await Model.start(
+    'count',
+    Array.from({ length: MAX_REQUESTS }, () => ({ say: 'hi' })),
+    { logDir: dir, capture }
+  )
+  try {
+    for (let i = 0; i < MAX_REQUESTS; i++)
+      await post(model.url, '/v1/messages', {
+        model: 'm',
+        messages: [{ role: 'user', content: `turn ${i}` }]
+      })
+    const reply = await post(model.url, '/v1/messages', {
+      model: 'm',
+      messages: [{ role: 'user', content: 'SENTINEL-COUNT-LIMIT' }]
+    })
+    assert.equal(reply.error.message, 'capture limit reached')
+    const disk = fs
+      .readdirSync(dir)
+      .map((f) => fs.readFileSync(path.join(dir, f), 'utf8'))
+      .join('\n')
+    assert.ok(!disk.includes('SENTINEL-COUNT-LIMIT'))
+    const refused = lines(dir).filter(
+      (l) => l.t === 'request' && l.kind === REFUSED_KIND
+    )
+    assert.equal(refused.length, 1)
+  } finally {
+    model.stop()
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('a request past the total capture size is refused and leaves no trace of its body', async () => {
+  const dir = tmp()
+  const capture = new CaptureLog(dir)
+  const model = await Model.start('total', [{ say: 'hi' }], {
+    logDir: dir,
+    capture
+  })
+  try {
+    model.bytes = MAX_CAPTURE_BYTES
+    const reply = await post(model.url, '/v1/messages', {
+      model: 'm',
+      messages: [{ role: 'user', content: 'SENTINEL-TOTAL-LIMIT' }]
+    })
+    assert.equal(reply.error.message, 'capture limit reached')
+    assert.equal(model.requests.length, 0)
+    const [req] = lines(dir).filter((l) => l.t === 'request')
+    assert.equal(req.kind, REFUSED_KIND)
+    assert.equal(req.line, undefined)
+    const disk = fs
+      .readdirSync(dir)
+      .map((f) => fs.readFileSync(path.join(dir, f), 'utf8'))
+      .join('\n')
+    assert.ok(!disk.includes('SENTINEL-TOTAL-LIMIT'))
+  } finally {
+    model.stop()
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('a request past the capture limit is logged refused, without a line', async () => {
+  const dir = tmp()
+  const capture = new CaptureLog(dir)
+  const model = await Model.start('limit', [{ say: 'hi' }], {
+    logDir: dir,
+    capture
+  })
+  try {
+    const reply = await post(model.url, '/v1/messages', {
+      model: 'm',
+      messages: [{ role: 'user', content: 'x'.repeat(MAX_REQUEST_BYTES) }]
+    })
+    assert.equal(reply.error.message, 'capture limit reached')
+    assert.ok(model.overLimit)
+    const [req] = lines(dir).filter((l) => l.t === 'request')
+    // The page reader looks for exactly this: the refused kind, no body line.
+    assert.equal(req.kind, REFUSED_KIND)
+    assert.equal(req.line, undefined)
+    assert.equal(model.requests.length, 0)
   } finally {
     model.stop()
     fs.rmSync(dir, { recursive: true, force: true })

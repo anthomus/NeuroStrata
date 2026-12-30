@@ -14,7 +14,14 @@ import { createInterface } from 'node:readline'
 import { parseArgs, isDeepStrictEqual } from 'node:util'
 import { Model } from './smoke-model.mjs'
 import { CaptureLog } from './smoke-capture.mjs'
-import { RunManifest, markerKind, scenarioKey } from './smoke-manifest.mjs'
+import {
+  RunManifest,
+  finisher,
+  stopRun,
+  harnessRecord,
+  markerKind,
+  scenarioKey
+} from './smoke-manifest.mjs'
 
 const USAGE = `usage: node scripts/smoke-test.mjs --binary PATH --old-binary PATH
            [--model-cache DIR] [--skip NAME[,NAME]] [--keep] [--logs DIR]
@@ -196,11 +203,10 @@ const logs = dir('logs')
 // For scripts/harness-pages.mjs: what ran, and every request, call and event.
 const capture = new CaptureLog(logs)
 const manifest = new RunManifest(logs)
-const finish = (state) =>
-  manifest.end(state, {
-    captureIncomplete: capture.incomplete,
-    captureLines: capture.lines
-  })
+// Every check's result so far, so a run that ends early still records the
+// checks that had already failed.
+const results = new Map()
+const finish = finisher(manifest, capture, results)
 const models = options.cache ?? dir('models')
 
 function program(name, { source }) {
@@ -313,7 +319,6 @@ async function stopAll(under = root) {
   if (under === root) for (const p of children) killGroup(p, 'SIGKILL')
 }
 
-const results = new Map()
 const began = Date.now()
 const mainDeadline = began + 30 * MINUTE
 
@@ -2603,8 +2608,7 @@ process.on('uncaughtException', async (e) => {
   failing = true
   try {
     console.log(`the script failed: ${e.stack}`)
-    finish('interrupted')
-    await stopAll().catch(() => {})
+    await stopRun(finish, () => stopAll().catch(() => {}))
     console.log(`logs are in ${saveLogs()}`)
   } finally {
     process.exit(1)
@@ -2616,8 +2620,7 @@ for (const signal of ['SIGINT', 'SIGTERM'])
   process.on(signal, async () => {
     if (stopping) return
     stopping = true
-    finish('interrupted')
-    await stopAll()
+    await stopRun(finish, stopAll)
     console.log(`stopped by ${signal}; logs are in ${saveLogs()}`)
     process.exit(1)
   })
@@ -2734,12 +2737,7 @@ const userName = () => {
 manifest.start({
   newVersion,
   oldVersion,
-  harnesses: agents.map((a) => ({
-    name: (a.sameInstallAs ?? a).name,
-    package: a.pkg.slice(0, a.pkg.lastIndexOf('@')),
-    version: a.pkg.slice(a.pkg.lastIndexOf('@') + 1),
-    mode: a.sameInstallAs ? 'code' : 'plain'
-  })),
+  harnesses: agents.map(harnessRecord),
   planned,
   privateNames: [userName(), path.basename(os.homedir()), path.basename(root)],
   options: { skip: [...options.skip].sort() }
@@ -2891,6 +2889,9 @@ await check(
 
 await Promise.race([installing, sleep(1000)])
 await stopAll()
+// A stop signal or a script failure owns the rest of the shutdown: it saves
+// the logs and exits.
+if (stopping || failing) await new Promise(() => {})
 // A planned session that never started (a check it needs failed) is skipped.
 for (const { key } of planned)
   if (!manifest.data.outcomes[key]) manifest.ran(key, 'skipped')

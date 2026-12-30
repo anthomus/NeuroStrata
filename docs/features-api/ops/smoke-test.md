@@ -139,16 +139,17 @@ which `--logs /logs` keeps in `smoke/logs` after the container is gone:
 each program's output (up to 20 MB each), the daemon's status, and every
 model request the scripted model answered, except token counts and routes it
 does not serve. Each agent session's model takes at most 200 requests of up to
-4 MB each, 200 MB in all; past that a request is refused, not logged, and
-the session's checks fail with "capture limit reached".
+4 MB each, 200 MB in all; past that a request is refused and logged without
+its body. A check that reads that session fails with "capture limit
+reached", and the checks that need it are not run.
 
 The logs folder also holds two files for the harness pages (below):
 
 - `run.json`: the versions, each harness's package and mode, the planned
   sessions and whether each ran, the markers the run used, and whether the
   run ended or was interrupted, plus hashes and lengths of the machine's
-  user and folder names for the pages' privacy check. It holds no check
-  verdicts.
+  user and folder names for the pages' privacy check, and the names of the
+  checks that failed.
 - `capture.jsonl`: one line per model request on every route (token counts
   and unserved routes too), per call the model made, per call result, and
   per driver event (a prompt, `/clear`, a compaction, a subagent spawn, an
@@ -176,13 +177,52 @@ podman run ... node /scripts/smoke-test.mjs ... --logs /logs --keep
 # 2. The pages, from that folder as the host sees it (under smoke/logs).
 node scripts/harness-pages.mjs --run smoke/logs/neurostrata-smoke-XXXXXX \
   --out docs/features-api/harness-specs
+# 3. Format them as the rest of the docs are.
+npx prettier --write docs/features-api/harness-specs
 ```
 
 The page script needs no container, network or program. It refuses a run
 that was interrupted, used `--skip`, had a session fail to run, or lost
-capture lines; `--partial` makes pages anyway, marked "Partial run". It
-writes all pages in one step and refuses any page holding a path, a key or
-a name from the machine the run used.
+capture lines, or had requests refused at the capture limit; `--partial`
+makes pages anyway, marked "Partial run", as long as the run planned at
+least one session (a run that skipped every harness gives no pages). Each page names the checks that
+failed for its harness in that run (for a run that stopped early, only
+those that had failed by then), so two runs give the same pages only
+when the same checks fail for each harness; a check that belongs to no
+harness, such as `stop`, shows on no page. That holds for runs whose
+`run.json` records `failed_checks`; one made before the smoke test wrote
+it, or one killed before it could finish, gives pages with no check list.
+
+It writes all pages in one step, and refuses every page if any page holds:
+
+- A path of two or more parts. An unquoted path is found at the start of a
+  line or after a space, a quote, a bracket, `=`, `:`, `|`, `,`, `;`, `<` or
+  `>`. An unquoted part may hold letters and digits
+  in any script and `_.@~%+-`. A part with a space or other punctuation is
+  caught in a quoted path that starts with `/`, `~/` or a local URL; an
+  unquoted local URL's part may hold any punctuation but `"`, `` ` ``, `<`
+  and `>`, and no space; a local URL's path ends at `?` or `#`.
+  After a public URL host, only a path under `/Users`, `/home` or `/root`
+  counts, or one right after `=`, `:`, `,` or another separator, as in
+  `?next=/api/v1`. After a local host in a URL (after `//`), any path counts: `file://`,
+  `localhost` or `localhost.`, `127.x` written as two to four numbers such
+  as `127.1` (with or without a trailing dot), or the IPv6 loopback `[::1]`,
+  also written in full or IPv4-mapped, even after a user name.
+- A Windows path: a drive letter with `:\`, or `\\` and a server name.
+- A URL with a password (with or without a user name), or a token of 20 or
+  more characters before `@`. An `@` after `?` or `#` is not one.
+- A common key shape: `sk-`, GitHub's `ghp_`, `gho_`, `ghu_`, `ghs_`,
+  `ghr_` and `github_pat_`, `AKIA`, long hex, or long base64. Right after a
+  slash or in a URL, base64 counts only with a part of 20 or more
+  characters between slashes, so a long relative path of short parts can
+  be refused as a key.
+- A private name from the machine the run used: the user name, the name of
+  the home folder, or the name of the run's own folder. Other folder names,
+  such as a project's, are not recorded and not checked.
+
+It also refuses every page if any page is over 200 KB, naming the section
+where the limit falls. A privacy refusal names the line and section. Keys
+and credentials in any refusal are shown only by their first characters.
 
 ## What a run costs
 
