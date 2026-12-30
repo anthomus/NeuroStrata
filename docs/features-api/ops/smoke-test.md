@@ -194,7 +194,9 @@ it, or one killed before it could finish, gives pages with no check list.
 
 It writes all pages in one step, and refuses every page if any page holds:
 
-- A path of two or more parts. An unquoted part may hold letters and digits
+- A path of two or more parts. An unquoted path is found at the start of a
+  line or after a space, a quote, a bracket, `=`, `:`, `|`, `,`, `;`, `<` or
+  `>`. An unquoted part may hold letters and digits
   in any script and `_.@~%+-`. A part with a space or other punctuation is
   caught in a quoted path that starts with `/`, `~/` or a local URL; an
   unquoted local URL's part may hold any punctuation but `"`, `` ` ``, `<`

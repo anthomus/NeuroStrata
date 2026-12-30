@@ -644,7 +644,9 @@ export function render(run) {
       out.push(`## ${esc(p.scenario)}`, '')
       if (outcomeOf(p.key) === 'ran with trouble')
         out.push(
-          'Ran in part: its driver stopped early, so later requests are missing.',
+          m.outcomes?.[p.key] === undefined
+            ? 'Ran in part: the run stopped before it recorded an outcome, so later requests may be missing.'
+            : 'Ran in part: its driver stopped early, so later requests are missing.',
           ''
         )
       else if (outcomeOf(p.key) !== 'ran') {

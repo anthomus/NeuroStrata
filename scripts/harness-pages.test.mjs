@@ -1459,6 +1459,10 @@ test('a session cut off before its outcome, with requests, ran in part', async (
   )
   assert.match(page, /Ran in part: first/)
   assert.ok(!/no outcome/.test(page), page)
+  assert.match(
+    page,
+    /before it recorded an outcome, so later requests may be missing/
+  )
   assert.match(page, /> The run was interrupted\./)
   assert.ok(!/The the/.test(page), page)
 })

@@ -7,6 +7,7 @@ import path from 'node:path'
 import { CaptureLog, routeLabel, redactForDisk } from './smoke-capture.mjs'
 import {
   Model,
+  MAX_CAPTURE_BYTES,
   MAX_REQUEST_BYTES,
   MAX_REQUESTS,
   REFUSED_KIND
@@ -186,6 +187,35 @@ test('a request past the request count limit leaves no trace of its body on disk
       (l) => l.t === 'request' && l.kind === REFUSED_KIND
     )
     assert.equal(refused.length, 1)
+  } finally {
+    model.stop()
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('a request past the total capture size is refused and leaves no trace of its body', async () => {
+  const dir = tmp()
+  const capture = new CaptureLog(dir)
+  const model = await Model.start('total', [{ say: 'hi' }], {
+    logDir: dir,
+    capture
+  })
+  try {
+    model.bytes = MAX_CAPTURE_BYTES
+    const reply = await post(model.url, '/v1/messages', {
+      model: 'm',
+      messages: [{ role: 'user', content: 'SENTINEL-TOTAL-LIMIT' }]
+    })
+    assert.equal(reply.error.message, 'capture limit reached')
+    assert.equal(model.requests.length, 0)
+    const [req] = lines(dir).filter((l) => l.t === 'request')
+    assert.equal(req.kind, REFUSED_KIND)
+    assert.equal(req.line, undefined)
+    const disk = fs
+      .readdirSync(dir)
+      .map((f) => fs.readFileSync(path.join(dir, f), 'utf8'))
+      .join('\n')
+    assert.ok(!disk.includes('SENTINEL-TOTAL-LIMIT'))
   } finally {
     model.stop()
     fs.rmSync(dir, { recursive: true, force: true })
