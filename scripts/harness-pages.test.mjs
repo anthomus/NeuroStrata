@@ -985,6 +985,16 @@ test('publish is all or nothing', async () => {
   assert.deepEqual(fs.readdirSync(path.dirname(out)).sort(), ['pages'])
 })
 
+test('over 200 KB names the section where the byte limit falls', async () => {
+  const out = path.join(tmp(), 'pages')
+  const big =
+    '## first\n' + 'x'.repeat(204_600) + '—'.repeat(100) + '\n## Caching\n'
+  await assert.rejects(
+    publish(new Map([['claude.md', big]]), out),
+    /claude\.md is over 200 KB, in section "first"/
+  )
+})
+
 test('over 200 KB', async () => {
   const out = path.join(tmp(), 'pages')
   const big =
@@ -2365,6 +2375,10 @@ test('loopback aliases, more prefix characters and a token before @ are caught',
     'see "file://localhost/My Projects/app"',
     'see "//localhost/My Projects/repo"',
     'see "//127.0.0.1/My Projects/repo"',
+    'see "/My Projects/C#/repo"',
+    'see "~/My Projects/C#/repo"',
+    'see "http://localhost/My Projects/repo?view=1"',
+    'see https://localhost/a/-/b',
     'see "ssh://git@localhost/My Projects/repo"',
     'see "HTTP://localhost/My Projects/repo"',
     // A local URL's folder may hold any punctuation.

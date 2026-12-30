@@ -873,7 +873,7 @@ export function privacyProblems(text, run) {
       // with or without a user name, is no path prefix. Folder names may be
       // in any script.
       new RegExp(
-        String.raw`(?:^|[\s()${'`'}'"=:|,[{}<>;]|(?<!\/\/(?:[^\s/@?#]*@)?\[[^\]\s]*)\])~?\/[\p{L}\p{N}\p{M}_.@~%+-]+(?:\/[\p{L}\p{N}\p{M}_.@~%+-]+)+|\/\/${LOCAL_HOST}\/[^\s/"${'`'}<>?#]+\/[^\s/"${'`'}<>?#]*[\p{L}\p{N}][^\s/"${'`'}<>?#]*|\/\/[^\s/]+\/(?:Users|home|root)\/[\p{L}\p{N}\p{M}_.@~%+-]+|(["'${'`'}])(?:~|(?:[A-Za-z][A-Za-z0-9+.-]*:)?\/\/${LOCAL_HOST})?\/(?:(?!\1)[^\n/?#])+\/(?:(?!\1)[^\n?#])+\1`,
+        String.raw`(?:^|[\s()${'`'}'"=:|,[{}<>;]|(?<!\/\/(?:[^\s/@?#]*@)?\[[^\]\s]*)\])~?\/[\p{L}\p{N}\p{M}_.@~%+-]+(?:\/[\p{L}\p{N}\p{M}_.@~%+-]+)+|\/\/${LOCAL_HOST}\/[^\s/"${'`'}<>?#]+\/(?![)\].,;:!]+(?![^\s/"${'`'}<>?#]))[^\s/"${'`'}<>?#]+|\/\/[^\s/]+\/(?:Users|home|root)\/[\p{L}\p{N}\p{M}_.@~%+-]+|(["'${'`'}])~?\/(?:(?!\1)[^\n/])+\/(?:(?!\1)[^\n])+\1|(["'${'`'}])(?:[A-Za-z][A-Za-z0-9+.-]*:)?\/\/${LOCAL_HOST}\/(?:(?!\2)[^\n/?#])+\/(?:(?!\2)[^\n?#])+(?:[?#](?:(?!\2)[^\n])*)?\2`,
         'u'
       ),
       'an absolute Unix path'
@@ -995,8 +995,14 @@ const alive = (pid) => {
     return e.code === 'EPERM'
   }
 }
+/** The section where byte `offset` of the page's UTF-8 text falls. */
 const sectionAt = (text, offset) =>
-  [...text.slice(0, offset).matchAll(/^## (.+)$/gm)].at(-1)?.[1] ?? 'the header'
+  [
+    ...Buffer.from(text, 'utf8')
+      .subarray(0, offset)
+      .toString('utf8')
+      .matchAll(/^## (.+)$/gm)
+  ].at(-1)?.[1] ?? 'the header'
 
 /** Writes all pages as one step: a lock, a temporary folder, checks, then a
  *  swap. On any failure the old pages stay. */

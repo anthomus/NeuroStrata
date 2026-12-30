@@ -200,7 +200,7 @@ It writes all pages in one step, and refuses every page if any page holds:
   in any script and `_.@~%+-`. A part with a space or other punctuation is
   caught in a quoted path that starts with `/`, `~/` or a local URL; an
   unquoted local URL's part may hold any punctuation but `"`, `` ` ``, `<`
-  and `>`, and no space.
+  and `>`, and no space; a local URL's path ends at `?` or `#`.
   After a public URL host, only a path under `/Users`, `/home` or `/root`
   counts, or one right after `=`, `:`, `,` or another separator, as in
   `?next=/api/v1`. After a local host in a URL (after `//`), any path counts: `file://`,
