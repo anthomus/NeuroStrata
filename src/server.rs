@@ -2598,14 +2598,18 @@ fn file_touch_render(
         ranks.sort_unstable();
         ranks
     };
-    let mut best: Option<(
+    // A layout: its files-left-out line, what goes whole and as pointers,
+    // the missing-links room, the ranks sent whole, and whether it names
+    // the left-out paths.
+    type Layout = (
         Option<String>,
         Vec<Value>,
         Vec<Value>,
         usize,
         Vec<usize>,
         bool,
-    )> = None;
+    );
+    let mut best: Option<Layout> = None;
     let named_left_out = left_out_within(left_out_room, true);
     let count_left_out = left_out_within(left_out_room, false);
     let mut left_out_choices = vec![(named_left_out.clone(), true)];
