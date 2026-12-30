@@ -790,6 +790,17 @@ test('a key in a section heading is cut short in the diagnostic', () => {
   )
 })
 
+test('a public URL of short hyphenated parts is no key', () => {
+  for (const url of [
+    'https://example.com/docs/getting-started/installation/configuration/examples',
+    'https://docs.example.com/my-projects/neurostrata/harness/specs/pages'
+  ])
+    assert.deepEqual(
+      privacyProblems(`see ${url}`, fakeRun({ scenarios: [] })),
+      []
+    )
+})
+
 test('a public repository URL is no key', () => {
   assert.deepEqual(
     privacyProblems(
@@ -2198,7 +2209,8 @@ test('loopback aliases, more prefix characters and a token before @ are caught',
     'see "~/My Projects/repo"',
     // A local URL's folder may hold any punctuation.
     'see file:///src(backup)/app',
-    'see http://localhost/a&b/app'
+    'see http://localhost/a&b/app',
+    "see http://localhost/O'Connor/repo"
   ])
     assert.ok(privacyProblems(text, run).length > 0, text)
   for (const text of [

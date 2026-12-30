@@ -190,22 +190,30 @@ those that had failed by then), so two runs give the same pages only
 when the same checks fail for each harness; a check that belongs to no
 harness, such as `stop`, shows on no page. That holds for runs whose
 `run.json` records `failed_checks`; one made before the smoke test wrote
-it, or one killed before it could finish, gives pages with no check list. It writes all pages in one step
-and refuses any page holding a path of two or more parts, in any script
-(a part with a space in it only in a quoted path that starts with `/` or
-`~/`)
-(after a public
-URL host, only one under `/Users`, `/home` or `/root`, or one right after
-`=`, `:`, `,` or another separator, as in a query string's `?next=/api/v1`; after `file://`,
-`localhost` or `localhost.`, `127.x` written as two to four numbers such as
-`127.1`, with or without a trailing dot, or the IPv6 loopback `[::1]`, also
-written in full or IPv4-mapped, even after a user name, any), a URL with a
-password (with or without a user name) or a token of 20 or more characters
-before `@` (an `@` after `?` or `#` is not one), shown only by its first
-characters, a common key shape (`sk-`, GitHub's `ghp_`,
-`gho_`, `ghu_`, `ghs_`, `ghr_` and `github_pat_`, `AKIA`, long hex, or
-long base64; in a path or a URL, base64 counts only with a part of 20 or
-more characters between slashes) or a user or folder name from the machine the run used.
+it, or one killed before it could finish, gives pages with no check list.
+
+It writes all pages in one step, and refuses every page if any page holds:
+
+- A path of two or more parts. An unquoted part may hold letters and digits
+  in any script and `_.@~%+-`; a part with a space or other punctuation is
+  caught in a quoted path that starts with `/` or `~/`, or in a local URL.
+  After a public URL host, only a path under `/Users`, `/home` or `/root`
+  counts, or one right after `=`, `:`, `,` or another separator, as in
+  `?next=/api/v1`. After a local host, any path counts: `file://`,
+  `localhost` or `localhost.`, `127.x` written as two to four numbers such
+  as `127.1` (with or without a trailing dot), or the IPv6 loopback `[::1]`,
+  also written in full or IPv4-mapped, even after a user name.
+- A URL with a password (with or without a user name), or a token of 20 or
+  more characters before `@`. An `@` after `?` or `#` is not one.
+- A common key shape: `sk-`, GitHub's `ghp_`, `gho_`, `ghu_`, `ghs_`,
+  `ghr_` and `github_pat_`, `AKIA`, long hex, or long base64. Right after a
+  slash or in a URL, base64 counts only with a part of 20 or more
+  characters between slashes, so a long relative path of short parts can
+  be refused as a key.
+- A user or folder name from the machine the run used.
+
+A refusal names the line and section. Keys and credentials in it are shown
+only by their first characters.
 
 ## What a run costs
 
