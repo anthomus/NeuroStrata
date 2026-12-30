@@ -910,11 +910,10 @@ pub fn refuse_non_holder(task: &Value, caller_session: Option<&str>, now: i64) -
         .unwrap_or(0)
         .max(0);
     Some(format!(
-        "is held by the current holder{} (last seen {}s ago): only the holder's session may change its status or complete it. A note without a status is open to every session. To go on, wait until the claim goes stale (over {} minutes since its holder was last seen; its task, guard and graph-lookup calls keep that within {} minutes of the last such call) and claim it. {}{}",
+        "is held by the current holder{} (last seen {}s ago): only the holder's session may change its status or complete it. A note without a status is open to every session. To go on, wait until the claim goes stale (over {} minutes since its holder was last seen; only some of its calls renew that, listed in docs/features-api/mcp-and-http-api.md) and claim it. {}{}",
         agent,
         seen,
         STALE_AFTER_SECS / 60,
-        SEEN_AT_REFRESH_SECS / 60,
         TAKEOVER_NEEDS_AUTHORITY,
         RefusalCode::StatusHolderOnly.tag()
     ))
@@ -1311,13 +1310,12 @@ mod tests {
         }
     }
 
-    /// The texts say a claim goes stale "about an hour without a call": over
-    /// STALE_AFTER_SECS since `seen_at`, which a holder's task, guard and graph-lookup calls refresh only
-    /// once it is SEEN_AT_REFRESH_SECS old. So the last call can be up to
-    /// SEEN_AT_REFRESH_SECS newer than the stamp, and the claim goes stale
-    /// between 55 and 60 minutes after it.
+    /// The texts say a claim goes stale "over 60 minutes since its holder was
+    /// last seen": over STALE_AFTER_SECS since `seen_at`. Only some holder
+    /// calls renew `seen_at`, and only once it is SEEN_AT_REFRESH_SECS old,
+    /// so the texts name no calls and point to the documented list.
     #[test]
-    fn a_claim_goes_stale_about_an_hour_after_its_holders_last_call() {
+    fn a_claim_goes_stale_over_60_minutes_after_its_holder_was_last_seen() {
         assert_eq!(
             state(&claim(STALE_AFTER_SECS), None, NOW),
             KernelClaimState::Live
@@ -1335,9 +1333,18 @@ mod tests {
         let refused = refuse_non_holder(&row, Some("B"), NOW).expect("held by A");
         assert!(
             refused.contains("over 60 minutes since its holder was last seen")
-                && refused.contains("within 5 minutes of the last such call"),
+                && refused.contains("only some of its calls renew that")
+                && refused.contains("docs/features-api/mcp-and-http-api.md"),
             "{refused}"
         );
+        for broad in [
+            "without a call",
+            "about an hour",
+            "within 5 minutes",
+            "calls keep",
+        ] {
+            assert!(!refused.contains(broad), "{broad}: {refused}");
+        }
     }
 
     #[test]

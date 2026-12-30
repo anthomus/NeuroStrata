@@ -3645,8 +3645,9 @@ fn wire_harness_config(
 mod tests {
     /// Agent-facing copies say what the holder check covers: a claim made
     /// before claims were recorded (no claim object) is not holder-checked
-    /// (`a_legacy_claim_is_not_holder_checked`), and staleness is about an
-    /// hour, not exactly 60 minutes after the last call.
+    /// (`a_legacy_claim_is_not_holder_checked`), and staleness is over 60
+    /// minutes since the holder was last seen, with no claim that any call
+    /// renews it (only some do; the API doc lists them).
     #[test]
     fn agent_texts_name_legacy_claims_and_the_stale_window() {
         let agents = include_str!("../../AGENTS.md");
@@ -3658,8 +3659,19 @@ mod tests {
                 text.contains("(no claim object) is not holder-checked"),
                 "{name}"
             );
-            assert!(text.contains("about an hour"), "{name}");
-            assert!(!text.contains("made no call for 60 minutes"), "{name}");
+            assert!(
+                text.contains("only some of its calls renew that, listed in docs/features-api/mcp-and-http-api.md"),
+                "{name}"
+            );
+            for broad in [
+                "made no call for 60 minutes",
+                "without a call",
+                "about an hour",
+                "within 5 minutes",
+                "calls keep",
+            ] {
+                assert!(!text.contains(broad), "{name}: {broad}");
+            }
         }
     }
 
