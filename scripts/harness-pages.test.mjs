@@ -2042,6 +2042,20 @@ test('a refused credential is shown only by its first characters', () => {
   )
   assert.ok(problems.length > 0)
   assert.ok(!problems.some((p) => p.includes(token)), problems.join('\n'))
+  for (const [text, secret] of [
+    ['see redis://:examplepassword@localhost:6379/0/1', 'examplepassword'],
+    ['see https://bob:hunter2@example.com/home/bob', 'hunter2']
+  ]) {
+    const found = privacyProblems(text, fakeRun({ scenarios: [] }))
+    assert.ok(found.length > 0, text)
+    assert.ok(!found.some((p) => p.includes(secret)), found.join('\n'))
+  }
+  assert.ok(
+    privacyProblems(
+      'see file:///Program%20Files/App',
+      fakeRun({ scenarios: [] })
+    ).length > 0
+  )
 })
 
 test('loopback aliases, more prefix characters and a token before @ are caught', () => {

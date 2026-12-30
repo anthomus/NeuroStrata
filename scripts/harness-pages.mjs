@@ -816,7 +816,7 @@ export function privacyProblems(text, run) {
       // a trailing dot), and the IPv6 loopback, plain or IPv4-mapped (dotted
       // or hex), after any user name. A `]` that closes a bracketed URL host
       // is no path prefix.
-      /(?:^|[\s()`'"=:|,[{}<>;]|(?<!\/\/\[[^\]\s]*)\])~?\/[\w.@~-]+(?:\/[\w.@~-]+)+|\/\/(?:[^\s/@]*@)?(?:[Ll][Oo][Cc][Aa][Ll][Hh][Oo][Ss][Tt]\.?|127(?:\.\d+){1,3}\.?|\[(?:[0:]*:0*1|[0:]*:[Ff]{4}:(?:127(?:\.\d+){3}|7[Ff][0-9A-Fa-f]{2}:[0-9A-Fa-f]{1,4}))\])?(?::\d+)?\/[\w.@~-]+\/[\w.@~-]+|\/\/[^\s/]+\/(?:Users|home|root)\/[\w.@~-]+/,
+      /(?:^|[\s()`'"=:|,[{}<>;]|(?<!\/\/\[[^\]\s]*)\])~?\/[\w.@~%-]+(?:\/[\w.@~%-]+)+|\/\/(?:[^\s/@]*@)?(?:[Ll][Oo][Cc][Aa][Ll][Hh][Oo][Ss][Tt]\.?|127(?:\.\d+){1,3}\.?|\[(?:[0:]*:0*1|[0:]*:[Ff]{4}:(?:127(?:\.\d+){3}|7[Ff][0-9A-Fa-f]{2}:[0-9A-Fa-f]{1,4}))\])?(?::\d+)?\/[\w.@~%-]+\/[\w.@~%-]+|\/\/[^\s/]+\/(?:Users|home|root)\/[\w.@~%-]+/,
       'an absolute Unix path'
     ],
     [/\b[A-Za-z]:\\|\\\\[\w.-]+/, 'a Windows path'],
@@ -841,10 +841,11 @@ export function privacyProblems(text, run) {
       const m = pattern.exec(line)
       if (!m) continue
       const found = m[0].trim()
-      // A key or a credential is shown only by its first characters.
+      // A key or a credential is shown only by its first characters, and
+      // any user name or password in a URL is left out of other matches.
       const shown = /key|credentials/.test(what)
         ? `${found.slice(0, 6)}…`
-        : found
+        : found.replace(/\/\/[^\s/@]*@/g, '//…@')
       problems.push(`${at}: ${what}: ${shown}`)
     }
     // Each token, and every run of its pieces between dots, dashes and
