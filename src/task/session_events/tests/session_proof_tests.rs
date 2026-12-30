@@ -2081,3 +2081,115 @@ async fn an_older_claim_leaves_the_top_levels_handoff_byte_for_byte() {
     assert_eq!(file["task_id"], json!(top), "the top level stays: {file}");
     assert_eq!(file["handoff_note"], json!(handoff), "byte for byte");
 }
+
+/// A claim onto a planted top level with a newer stamp takes the top level:
+/// the claim judges the top level as a refresh does, so the planted one has
+/// no rank, and its session, which holds a proof in this folder, is not
+/// signed at the top level.
+#[cfg(test)]
+#[tokio::test]
+async fn a_claim_onto_a_planted_stamped_top_level_takes_it() {
+    let f = fixture().await;
+    let wt = side_worktree(&f);
+    let held = crate::server::with_authenticated_principal(
+        "alice",
+        claim_from(&f, "ses-a", &wt, &f.root()),
+    )
+    .await;
+    assert!(evidenced(f.repo.path(), "ses-a"), "ses-a has a proof here");
+    plant_stamped_top_level(f.repo.path(), &held);
+    let own = claim_from(&f, "ses-b", &f.root(), &f.root()).await;
+    let file = session_file(f.repo.path());
+    assert!(
+        file["task_id"] == json!(own) && file["session_id"] == json!("ses-b"),
+        "the claim takes the top level: {file}"
+    );
+    assert_ne!(
+        file["task_updated_at"],
+        json!(9_000_000_000_000_000_i64),
+        "{file}"
+    );
+    let canonical = super::super::super::session_attestation_canonical_root(f.repo.path());
+    assert!(
+        file["session_attestation"].as_str().is_some_and(|att| {
+            super::super::super::verify_session_attestation(NS, "ses-b", &canonical, att)
+        }),
+        "the top level is signed for the claim's session only: {file}"
+    );
+}
+
+/// A snapshot that rejects a planted top level with a newer stamp and a
+/// long note makes the folder's own claim the top level: the rejected stamp
+/// ranks nothing, the planted note goes, and the Golden Rules keep their room.
+#[cfg(test)]
+#[tokio::test]
+async fn a_snapshot_replaces_a_rejected_stamped_top_level_with_the_folders_claim() {
+    let f = fixture().await;
+    seed_golden_rules(&f, 3).await;
+    let wt = side_worktree(&f);
+    let held = alice_claims_in(&f, "ses-a", &wt).await;
+    let own = claim_from(&f, "ses-b", &f.root(), &f.root()).await;
+    let planted_note = "x".repeat(20_000);
+    plant_stamped_top_level(f.repo.path(), &held);
+    edit_session_file(f.repo.path(), |file| {
+        file["handoff_note"] = json!(planted_note);
+    });
+    snapshot_in(&f, f.repo.path()).await;
+    let file = session_file(f.repo.path());
+    assert!(
+        file["task_id"] == json!(own) && file["session_id"] == json!("ses-b"),
+        "the folder's claim takes the top level: {file}"
+    );
+    assert_ne!(file["handoff_note"], json!(planted_note), "{file}");
+    assert!(
+        file["golden_rules"].as_array().is_some_and(|lines| lines
+            .iter()
+            .any(|l| l.as_str().is_some_and(|l| l.starts_with("[rule]")))),
+        "the Golden Rules keep their room: {file}"
+    );
+}
+
+/// A top level whose attestation cannot be checked now is ranked by its
+/// stamp on a claim, as any top level is: an older claim leaves its task
+/// fields and note byte for byte, a newer one replaces it. The claim never
+/// treats it as kept regardless of stamps.
+#[cfg(test)]
+#[tokio::test]
+async fn a_claim_ranks_an_uncheckable_top_level_by_its_stamp() {
+    for newer_claim in [false, true] {
+        let f = fixture().await;
+        let wt = side_worktree(&f);
+        let held = alice_claims_in(&f, "ses-a", &wt).await;
+        let here = super::super::super::session_attestation_canonical_root(f.repo.path());
+        let now = chrono::Utc::now().timestamp();
+        let ahead =
+            super::super::super::session_attestation_at(NS, "ses-a", &here, now + 600).unwrap();
+        let handoff = format!("first line\r\n\n  second line\n{}", "x".repeat(3_000));
+        let stamp = if newer_claim {
+            1_000_000_000_000_i64
+        } else {
+            9_000_000_000_000_000_i64
+        };
+        edit_session_file(f.repo.path(), |file| {
+            file["task_id"] = json!(held);
+            file["session_id"] = json!("ses-a");
+            file["session_attestation"] = json!(ahead);
+            file["task_updated_at"] = json!(stamp);
+            file["handoff_note"] = json!(handoff);
+        });
+        let own = claim_from(&f, "ses-b", &f.root(), &f.root()).await;
+        let file = session_file(f.repo.path());
+        if newer_claim {
+            assert!(
+                file["task_id"] == json!(own) && file["session_id"] == json!("ses-b"),
+                "a newer claim replaces it: {file}"
+            );
+        } else {
+            assert!(
+                file["task_id"] == json!(held) && file["session_id"] == json!("ses-a"),
+                "an older claim leaves it in place: {file}"
+            );
+            assert_eq!(file["handoff_note"], json!(handoff), "byte for byte");
+        }
+    }
+}
