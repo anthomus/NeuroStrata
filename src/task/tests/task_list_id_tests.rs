@@ -301,6 +301,14 @@ async fn task_list_id_resolves_like_task_get() {
             put_row(&store, id, memory_type, status).await;
         }
         for addressed in [RAW, CANONICAL] {
+            // The canonical spelling has no raw fallback: addressed that way,
+            // a raw-only row is not found by either tool.
+            let unreachable = addressed == CANONICAL && !rows.iter().any(|r| r.0 == CANONICAL);
+            let (get_reads, list_shows) = if unreachable {
+                (None, None)
+            } else {
+                (get_reads, list_shows)
+            };
             let got = task_get_resolves(&store, addressed).await;
             match get_reads {
                 Some(want) => assert_eq!(got.as_deref(), Ok(want), "{name}: task_get {addressed}"),
