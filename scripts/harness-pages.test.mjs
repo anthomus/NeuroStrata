@@ -879,13 +879,37 @@ test('a query or fragment after a one-part local URL path is no second part', ()
   const run = fakeRun({ scenarios: [] })
   for (const text of [
     'see https://localhost/v1/?page=1',
-    'see https://localhost/v1/#top'
+    'see https://localhost/v1/#top',
+    'see "https://localhost/v1/?page=1"',
+    'see `http://localhost/v1/#top`',
+    '(see http://localhost/v1/)'
   ])
     assert.deepEqual(privacyProblems(text, run), [], text)
   // A path inside the query is still a path.
   assert.ok(
     privacyProblems('see https://localhost/v1?next=/home/x', run).length > 0
   )
+})
+
+test('a key in a share path read before unescaping is cut short', () => {
+  const t = 'Zq8Lm3Np7Rt2Vx6Bc9Dk4Fh1Gj5Hw0Ys8Ua3Ei7'.slice(0, 36)
+  const found = privacyProblems(
+    `a\\_b\\_c \`\\\\ghp_${t}\\share\``,
+    fakeRun({ scenarios: [] })
+  )
+  assert.ok(found.length > 0)
+  assert.ok(!found.some((p) => p.includes(t.slice(-6))), found.join('\n'))
+})
+
+test('a session of a run still in progress has no outcome yet', async () => {
+  const dir = writeRun(tmp(), {
+    manifest: { outcomes: {}, state: 'running' }
+  })
+  const page = render(await loadRun(dir, { partial: true })).get(
+    'claude-code.md'
+  )
+  assert.match(page, /no outcome is recorded for it yet/)
+  assert.ok(!/the run stopped before/.test(page), page)
 })
 
 test('a public repository URL is no key', () => {
@@ -2339,6 +2363,8 @@ test('loopback aliases, more prefix characters and a token before @ are caught',
     'see "http://[::1]/My Projects/repo"',
     'see "http://git@localhost/My Projects/repo"',
     'see "file://localhost/My Projects/app"',
+    'see "//localhost/My Projects/repo"',
+    'see "//127.0.0.1/My Projects/repo"',
     'see "ssh://git@localhost/My Projects/repo"',
     'see "HTTP://localhost/My Projects/repo"',
     // A local URL's folder may hold any punctuation.

@@ -219,8 +219,9 @@ It writes all pages in one step, and refuses every page if any page holds:
   the home folder, or the name of the run's own folder. Other folder names,
   such as a project's, are not recorded and not checked.
 
-A refusal names the line and section. Keys and credentials in it are shown
-only by their first characters.
+It also refuses every page if any page is over 200 KB, naming the section
+where the limit falls. A privacy refusal names the line and section. Keys
+and credentials in any refusal are shown only by their first characters.
 
 ## What a run costs
 

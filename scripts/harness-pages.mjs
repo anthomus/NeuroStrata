@@ -652,7 +652,9 @@ export function render(run) {
       if (outcomeOf(p.key) === 'ran with trouble')
         out.push(
           m.outcomes?.[p.key] === undefined
-            ? 'Ran in part: the run stopped before it recorded an outcome, so later requests may be missing.'
+            ? m.state === 'running'
+              ? 'Ran in part so far: no outcome is recorded for it yet, so later requests may be missing.'
+              : 'Ran in part: the run stopped before it recorded an outcome, so later requests may be missing.'
             : 'Ran in part: its driver reported trouble, so later requests may be missing.',
           ''
         )
@@ -871,7 +873,7 @@ export function privacyProblems(text, run) {
       // with or without a user name, is no path prefix. Folder names may be
       // in any script.
       new RegExp(
-        String.raw`(?:^|[\s()${'`'}'"=:|,[{}<>;]|(?<!\/\/(?:[^\s/@?#]*@)?\[[^\]\s]*)\])~?\/[\p{L}\p{N}\p{M}_.@~%+-]+(?:\/[\p{L}\p{N}\p{M}_.@~%+-]+)+|\/\/${LOCAL_HOST}\/[^\s/"${'`'}<>?#]+\/[^\s/"${'`'}<>?#]+|\/\/[^\s/]+\/(?:Users|home|root)\/[\p{L}\p{N}\p{M}_.@~%+-]+|(["'${'`'}])(?:~|[A-Za-z][A-Za-z0-9+.-]*:\/\/${LOCAL_HOST})?\/(?:(?!\1)[^\n/])+\/(?:(?!\1)[^\n])+\1`,
+        String.raw`(?:^|[\s()${'`'}'"=:|,[{}<>;]|(?<!\/\/(?:[^\s/@?#]*@)?\[[^\]\s]*)\])~?\/[\p{L}\p{N}\p{M}_.@~%+-]+(?:\/[\p{L}\p{N}\p{M}_.@~%+-]+)+|\/\/${LOCAL_HOST}\/[^\s/"${'`'}<>?#]+\/[^\s/"${'`'}<>?#]*[\p{L}\p{N}][^\s/"${'`'}<>?#]*|\/\/[^\s/]+\/(?:Users|home|root)\/[\p{L}\p{N}\p{M}_.@~%+-]+|(["'${'`'}])(?:~|(?:[A-Za-z][A-Za-z0-9+.-]*:)?\/\/${LOCAL_HOST})?\/(?:(?!\1)[^\n/?#])+\/(?:(?!\1)[^\n?#])+\1`,
         'u'
       ),
       'an absolute Unix path'
@@ -900,10 +902,14 @@ export function privacyProblems(text, run) {
     for (const [pattern, what] of checks) {
       // A network share path loses a backslash to markdown unescaping, so
       // the Windows check also reads the line as written.
-      const m =
-        pattern.exec(line) ??
-        (what === 'a Windows path' ? pattern.exec(raw) : null)
+      let m = pattern.exec(line)
+      let from = line
+      if (!m && what === 'a Windows path') {
+        m = pattern.exec(raw)
+        from = raw
+      }
       if (!m) continue
+      const keysIn = from === line ? hidden : keyPositions(raw)
       // A key or a credential is shown only by its first characters; in
       // other matches any user name or password in a URL is left out and
       // any key is cut short the same way.
@@ -912,7 +918,7 @@ export function privacyProblems(text, run) {
         : // By UTF-16 index, as matchAll counts.
           m[0]
             .split('')
-            .map((ch, c) => (hidden.has(m.index + c) ? '…' : ch))
+            .map((ch, c) => (keysIn.has(m.index + c) ? '…' : ch))
             .join('')
             .replace(/…+/g, '…')
             .trim()
@@ -1062,7 +1068,7 @@ export async function publish(
     for (const [name, text] of pages) {
       if (bytes(text) > MAX_PAGE)
         problems.push(
-          `${name} is over 200 KB, in section "${sectionAt(text, MAX_PAGE)}"`
+          `${name} is over 200 KB, in section "${maskKeys(sectionAt(text, MAX_PAGE))}"`
         )
       for (const p of privacyProblems(text, run)) problems.push(`${name} ${p}`)
     }
