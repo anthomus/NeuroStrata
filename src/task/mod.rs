@@ -10322,19 +10322,21 @@ pub(crate) async fn claim_into(
             };
             let clock = claim::clock_name(read.as_ref());
             return Ok(ClaimOutcome::Refused(format!(
-                "ERROR: task {} is claimed by the current holder and that claim is live ({} was {}s ago). Two live sessions on one task duplicate work: ask them to release it (neurostrata_task_update with status 'open'), or claim it yourself once {} is {} minutes old. Only if the owner says that session is gone, claim it with takeover: true, a reason, and the holder_session_id supplied by the owner (not disclosed here).{}",
+                "ERROR: task {} is claimed by the current holder and that claim is live ({} was {}s ago). Two live sessions on one task duplicate work: ask them to release it (neurostrata_task_update with status 'open'), or claim it yourself once {} is {} minutes old. {}{}",
                 task.id,
                 clock,
                 age.unwrap_or(0),
                 clock,
                 gate::STALE_AFTER_SECS / 60,
+                claim::TAKEOVER_NEEDS_AUTHORITY,
                 claim::RefusalCode::HolderLive.tag()
             )));
         }
         KernelClaimDecision::RefuseTakeoverWithoutReason => {
             return Ok(ClaimOutcome::Refused(format!(
-                "ERROR: task {} is claimed by the current holder and that claim is live. A takeover needs a reason, recorded in the claim's history: pass reason, for example what the owner said about that session, and the holder_session_id supplied by the owner (not disclosed here).{}",
+                "ERROR: task {} is claimed by the current holder and that claim is live. A takeover needs a reason, recorded in the claim's history: pass reason, for example what the owner said about that session. {}{}",
                 task.id,
+                claim::TAKEOVER_NEEDS_AUTHORITY,
                 claim::RefusalCode::TakeoverReasonRequired.tag()
             )));
         }
@@ -10342,8 +10344,9 @@ pub(crate) async fn claim_into(
             let named = takeover.and_then(|t| t.holder).unwrap_or("");
             return Ok(ClaimOutcome::Refused(if named.trim().is_empty() {
                 format!(
-                    "ERROR: task {} is claimed by the current holder and that claim is live. A takeover names the session it replaces: pass holder_session_id as supplied by the owner (not disclosed here) if that is the session the owner says is gone.{}",
+                    "ERROR: task {} is claimed by the current holder and that claim is live. A takeover names the session it replaces. {}{}",
                     task.id,
+                    claim::TAKEOVER_NEEDS_AUTHORITY,
                     claim::RefusalCode::TakeoverHolderMissing.tag()
                 )
             } else {
@@ -29088,6 +29091,42 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Every refusal that points at takeover says what the daemon accepts: a
+    /// live-claim takeover needs an authenticated admin or owner principal
+    /// (#672 P1-B), and a caller without it waits or asks the owner. None of
+    /// them may promise a takeover on the owner's word alone.
+    #[tokio::test]
+    async fn takeover_refusals_say_only_admin_or_owner_may_take_a_live_claim() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim_as(&store, &id, "ses_a").await;
+        let replies = [
+            claim_with(&store, &id, "ses_b", json!({})).await,
+            claim_with(&store, &id, "ses_b", json!({ "takeover": true })).await,
+            claim_with(
+                &store,
+                &id,
+                "ses_b",
+                json!({ "takeover": true, "reason": "owner says so" }),
+            )
+            .await,
+            update_with(&store, &id, json!({ "session_id": "ses_b", "priority": 0 })).await,
+        ];
+        for reply in &replies {
+            assert!(reply.starts_with("ERROR"), "{reply}");
+            assert!(
+                reply.contains(claim::TAKEOVER_NEEDS_AUTHORITY),
+                "a takeover hint must name the authority it needs: {reply}"
+            );
+            assert!(
+                !reply.contains("owner says that session is gone"),
+                "a takeover hint must not promise the owner's word is enough: {reply}"
+            );
+        }
+        assert!(claim::TAKEOVER_NEEDS_AUTHORITY.contains("authenticated admin or owner"));
+        assert!(claim::TAKEOVER_NEEDS_AUTHORITY.contains("goes stale"));
     }
 
     /// F0126 (#746): every production place an optional caller session enters

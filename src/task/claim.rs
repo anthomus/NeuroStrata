@@ -910,13 +910,19 @@ pub fn refuse_non_holder(task: &Value, caller_session: Option<&str>, now: i64) -
         .unwrap_or(0)
         .max(0);
     Some(format!(
-        "is held by the current holder{} (last seen {}s ago): only the holder's session may change its status or complete it. A note without a status is open to every session. To go on, wait until the claim goes stale ({} minutes without a call from its holder) and claim it, or, only if the owner says that session is gone, claim it with takeover: true, a reason, and the holder_session_id supplied by the owner (not disclosed here).{}",
+        "is held by the current holder{} (last seen {}s ago): only the holder's session may change its status or complete it. A note without a status is open to every session. To go on, wait until the claim goes stale ({} minutes without a call from its holder) and claim it. {}{}",
         agent,
         seen,
         STALE_AFTER_SECS / 60,
+        TAKEOVER_NEEDS_AUTHORITY,
         RefusalCode::StatusHolderOnly.tag()
     ))
 }
+
+/// What the daemon accepts for a live-claim takeover (#672 P1-B: an
+/// authenticated admin or owner principal), shared by every refusal that
+/// points at takeover so none of them promises more than that.
+pub(crate) const TAKEOVER_NEEDS_AUTHORITY: &str = "Only an authenticated admin or owner principal may take a live claim at once: takeover: true, a reason, and the holder_session_id and holder_claimed_at supplied by the owner (not disclosed here). Without that authority, wait until the claim goes stale or ask the owner.";
 
 fn parse_rfc3339_instant(s: &str) -> Option<chrono::DateTime<chrono::FixedOffset>> {
     chrono::DateTime::parse_from_rfc3339(s).ok()
