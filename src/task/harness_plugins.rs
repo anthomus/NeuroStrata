@@ -1450,6 +1450,12 @@ fn codex_registration(path: &Path) -> CodexRegistration {
     let Some(entry) = doc.get("mcp_servers").and_then(|t| t.get("neurostrata")) else {
         return CodexRegistration::Missing;
     };
+    if entry.get("enabled").and_then(toml::Value::as_bool) == Some(false) {
+        return CodexRegistration::Broken(format!(
+            "{}: the [mcp_servers.neurostrata] entry is disabled (enabled = false)",
+            path.display()
+        ));
+    }
     match entry.as_table() {
         Some(t)
             if ["command", "url"].iter().any(|key| {
@@ -1652,27 +1658,22 @@ fn wire_codex_mcp_server(
                 .write(true)
                 .create_new(true)
                 .open(&cfg_path)
-                .and_then(|mut f| {
-                    let result = std::io::Write::write_all(&mut f, contents.as_bytes());
-                    drop(f);
-                    if result.is_err() {
-                        // A part-written file would read as the user's own
-                        // from then on.
-                        let _ = std::fs::remove_file(&cfg_path);
-                    }
-                    result
-                });
+                .and_then(|mut f| std::io::Write::write_all(&mut f, contents.as_bytes()));
+            let exclude_note = "/.codex/config.toml is now in git's local exclude list, so take it out there if a config there should be committed";
             match written {
                 Ok(()) => true,
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                     push_codex_warning(warnings, format!(
-                        "{} appeared during the install and is left as it is; /.codex/config.toml is now in git's local exclude list, so take it out there if the file should be committed; {by_hand}",
+                        "{} appeared during the install and is left as it is; {exclude_note}; {by_hand}",
                         cfg_path.display()
                     ));
                     false
                 }
                 Err(e) => {
-                    push_codex_warning(warnings, format!("{}: {e}; {by_hand}", cfg_path.display()));
+                    push_codex_warning(
+                        warnings,
+                        format!("{}: {e}; {exclude_note}; {by_hand}", cfg_path.display()),
+                    );
                     false
                 }
             }
@@ -6957,6 +6958,11 @@ export async function lifecycleHookStep(name, event) {
                 "does not exist",
             ),
             ("model =\n".to_string(), "not valid TOML"),
+            (
+                "[mcp_servers.neurostrata]\nurl = \"http://127.0.0.1:34343/mcp\"\nenabled = false\n"
+                    .to_string(),
+                "is disabled",
+            ),
         ] {
             let tmp = tempfile::tempdir().expect("tempdir");
             let user = tmp.path().join("codex-home/config.toml");
@@ -7000,6 +7006,30 @@ export async function lifecycleHookStep(name, event) {
             warnings
                 .iter()
                 .any(|w| w.contains("codex mcp add neurostrata")),
+            "{warnings:?}"
+        );
+    }
+
+    /// The config carries this machine's program path, so it is not
+    /// written when git's local exclude list cannot take it.
+    #[test]
+    fn codex_mcp_server_is_not_written_when_the_exclude_step_fails() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(tmp.path().join(".git")).unwrap();
+        // `.git/info` as a file: the exclude file cannot be created.
+        std::fs::write(tmp.path().join(".git/info"), b"").unwrap();
+        let exe = tmp.path().join("neurostrata-mcp");
+        std::fs::write(&exe, b"").unwrap();
+        let mut warnings = Vec::new();
+        assert!(!wire_codex_mcp_server(
+            tmp.path(),
+            &exe,
+            None,
+            &mut warnings
+        ));
+        assert!(!tmp.path().join(".codex/config.toml").exists());
+        assert!(
+            warnings.iter().any(|w| w.contains("local exclude list")),
             "{warnings:?}"
         );
     }
