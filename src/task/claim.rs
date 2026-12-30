@@ -1266,12 +1266,13 @@ pub fn claim_view(c: &Claim, state: KernelClaimState) -> Value {
 /// task_claim and task_get send the view this way by default: agents did not
 /// use the past holders, which cost every reply (owner, 29 Dec 2026;
 /// task neurostrata-bmdc). task_get with `include_history: true` returns them.
+/// A missing or non-array `history` is counted as `null`, not 0: a view that
+/// lost its history must not read as one with no past holders.
 pub fn leave_out_history(view: &mut Value) {
     if let Some(obj) = view.as_object_mut() {
         let count = obj
             .remove("history")
-            .and_then(|h| h.as_array().map(Vec::len))
-            .unwrap_or(0);
+            .and_then(|h| h.as_array().map(Vec::len));
         obj.insert("history_count".to_string(), json!(count));
     }
 }
@@ -3294,6 +3295,25 @@ mod tests {
             json!("released"),
             "the ended state must survive the done remap: {v}"
         );
+    }
+
+    #[test]
+    fn leave_out_history_counts_only_an_array() {
+        let mut v = json!({ "history": [{}, {}] });
+        leave_out_history(&mut v);
+        assert_eq!(v, json!({ "history_count": 2 }));
+        let mut v = json!({ "history": [] });
+        leave_out_history(&mut v);
+        assert_eq!(v, json!({ "history_count": 0 }));
+        for odd in [
+            json!({}),
+            json!({ "history": "x" }),
+            json!({ "history": null }),
+        ] {
+            let mut v = odd.clone();
+            leave_out_history(&mut v);
+            assert_eq!(v, json!({ "history_count": null }), "from {odd}");
+        }
     }
 
     #[test]
