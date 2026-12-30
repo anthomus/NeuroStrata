@@ -16224,8 +16224,14 @@ pub(crate) fn hook_hygiene_with_namespace(
 
 /// [`hook_hygiene`] for a CLI run in the project, where
 /// `NEUROSTRATA_NAMESPACE` is the user's, as the git hooks see it.
+/// The Codex MCP server warnings go to stderr here: the CLI prints the
+/// returned line on stdout ahead of a JSON document.
 pub(crate) fn hook_hygiene_from_cli(root: &std::path::Path) -> String {
-    hook_hygiene_reading_env(root, true, None)
+    let (codex, status) = hook_hygiene_parts(root, true, None);
+    for w in codex {
+        eprintln!("HOOKS: {w}");
+    }
+    status
 }
 
 /// A folder that is not a git checkout still earns a plugin refresh when it
@@ -16253,9 +16259,26 @@ fn hook_hygiene_reading_env(
     read_env: bool,
     supplied_namespace: Option<&str>,
 ) -> String {
+    let (codex, status) = hook_hygiene_parts(root, read_env, supplied_namespace);
+    codex
+        .into_iter()
+        .map(|w| format!("HOOKS: {w}"))
+        .chain((!status.is_empty()).then_some(status))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The Codex MCP server warnings, which say what to run by hand, and the
+/// rest of the hygiene status; the other installer warnings stay out of
+/// both as before.
+fn hook_hygiene_parts(
+    root: &std::path::Path,
+    read_env: bool,
+    supplied_namespace: Option<&str>,
+) -> (Vec<String>, String) {
     let is_git = root.join(".git").exists();
     if !is_git && !has_local_harness_signal(root) {
-        return String::new();
+        return (Vec::new(), String::new());
     }
     // Harness configs get a namespace only from an explicit source (a harness
     // config, a caller that already resolved it, or the environment on the
@@ -16280,29 +16303,20 @@ fn hook_hygiene_reading_env(
         harness_plugins::ConfigNamespace::Keep(explicit.as_deref()),
         None,
     );
-    // The Codex MCP server warnings say what to run by hand; the other
-    // installer warnings stay out of the snapshot as before.
-    let warning = harness_plugins::codex_mcp_warnings(&plugins)
-        .into_iter()
-        .map(|w| format!("HOOKS: {w}"))
-        .fold(warning, |acc, w| {
-            Some(match acc {
-                Some(a) => format!("{a}\n{w}"),
-                None => w,
-            })
-        });
+    let codex = harness_plugins::codex_mcp_warnings(&plugins);
     // Hooks and their scripts belong to a git checkout: a non-git project gets
     // its plugin files refreshed and nothing else, never a `.git` or a
     // `scripts/` scaffold.
     if !is_git {
-        return warning.unwrap_or_default();
+        return (codex, warning.unwrap_or_default());
     }
     let status = hook_hygiene_files(root);
-    match warning {
+    let status = match warning {
         Some(w) if status.is_empty() => w,
         Some(w) => format!("{w}\n{status}"),
         None => status,
-    }
+    };
+    (codex, status)
 }
 
 /// Pick a backup path that never overwrites an earlier backup: `<hook>.bak`
@@ -18481,6 +18495,27 @@ mod tests {
             !root.join("scripts").exists(),
             "never scaffolds hook scripts"
         );
+    }
+
+    /// The snapshot's hook hygiene carries the Codex MCP server warning;
+    /// the CLI run, which prints a JSON document on stdout after it, does
+    /// not put it in the returned line.
+    #[test]
+    fn hook_hygiene_reports_the_codex_mcp_server_warning_to_the_snapshot_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join(".codex")).unwrap();
+        std::fs::write(root.join(".codex/config.toml"), "model = \"x\"\n").unwrap();
+
+        let snapshot = hook_hygiene_with_namespace(root, Some("from-caller"));
+        assert!(
+            snapshot
+                .lines()
+                .any(|l| l.starts_with("HOOKS: warning: Codex MCP server:")),
+            "{snapshot}"
+        );
+        let cli = hook_hygiene_from_cli(root);
+        assert!(!cli.contains("Codex MCP server:"), "{cli}");
     }
 
     /// Install-hook audit: hook_hygiene seeds every tracked artifact on a

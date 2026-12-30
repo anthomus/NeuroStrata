@@ -30,11 +30,13 @@ Codex finds the NeuroStrata tools through an `[mcp_servers.neurostrata]` entry, 
 command = "/absolute/path/to/neurostrata-mcp"
 ```
 
-An existing `.codex/config.toml` is never edited. If it has no such entry, `hooks install` prints the command that registers the server in your own config instead:
+The file is created only at the top of a git checkout, not in a folder below it. An existing `.codex/config.toml` is never edited. If it has no such entry, or the file was not created, `hooks install` prints the command that registers the server in your own config instead:
 
 ```bash
 codex mcp add neurostrata -- /absolute/path/to/neurostrata-mcp
 ```
+
+If either config has a broken entry, or one whose `command` names a program that is gone, `hooks install` names that file for you to fix; `codex mcp add` would not help, since a trusted project's `.codex/config.toml` overrides your own config.
 
 Codex reads a project's `.codex/config.toml` only when the project is trusted.
 
