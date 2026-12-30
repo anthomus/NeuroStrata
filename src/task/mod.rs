@@ -1445,26 +1445,21 @@ async fn load_task(
     }
 }
 
-/// The task row a caller's id addresses, read without its vector.
-///
-/// Read-only handlers (`task_get`) never write the row back, so the vector
-/// [`load_task`] carries for save paths is dead weight for them. The
-/// task-ledger port answers the payload directly when the store exposes one;
-/// a store without a ledger keeps the ordinary row read. Spellings are tried
-/// in [`crate::server::lookup_effective_row`]'s order: the canonical id this
-/// namespace writes first, then the raw id an older release stored.
-async fn load_task_for_read(
+/// The row a caller's task id addresses, of any memory type, read without its
+/// vector: the first spelling in [`crate::server::effective_id_spellings`]'s
+/// order that holds a row (the canonical id this namespace writes, then the
+/// raw id an older release stored). A canonical row that is not a task still
+/// wins over a raw task row, so the caller refuses it rather than reading a
+/// different row. task_get and task_list's `id` filter both resolve through
+/// it. The task-ledger port answers when the store exposes one; a store
+/// without a ledger keeps the ordinary row read.
+async fn resolve_task_row(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
     id: &str,
-) -> Result<(String, MemoryPayload), String> {
-    let canonical = crate::domain::canonicalize_id_for_namespace(id, namespace)
-        .unwrap_or_else(|_| id.to_string());
-    let mut spellings = vec![canonical.clone()];
-    if canonical != id {
-        spellings.push(id.to_string());
-    }
-    for spelling in spellings {
+) -> Result<Option<(String, MemoryPayload)>, String> {
+    let (canonical, raw) = crate::server::effective_id_spellings(id, namespace);
+    for spelling in std::iter::once(canonical).chain(raw) {
         let found = match store.task_store() {
             Some(tasks) => tasks.load_task_row(namespace, &spelling).await,
             None => store
@@ -1473,21 +1468,36 @@ async fn load_task_for_read(
                 .map(|opt| opt.map(|(_, payload)| payload)),
         }
         .map_err(|e| format!("Failed to read task '{}': {}", id, e))?;
-        let Some(payload) = found else { continue };
-        if payload.memory_type != "task" {
-            return Err(format!(
-                "ERROR: '{}' is a {} memory, not a task. Task tools only act on memory_type 'task' rows.",
-                spelling, payload.memory_type
-            ));
+        if let Some(payload) = found {
+            return Ok(Some((spelling, payload)));
         }
-        return Ok((spelling, payload));
     }
-    Err(format!(
-        "ERROR: no task with id '{}' in namespace '{}'. List the work with neurostrata_task_list; ids look like '{}-xxxx'.",
-        id,
-        namespace,
-        ns_key(namespace)
-    ))
+    Ok(None)
+}
+
+/// The task row a caller's id addresses, read without its vector.
+///
+/// Read-only handlers (`task_get`) never write the row back, so the vector
+/// [`load_task`] carries for save paths is dead weight for them. The row is
+/// the one [`resolve_task_row`] finds; one that is not a task is refused.
+async fn load_task_for_read(
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+    id: &str,
+) -> Result<(String, MemoryPayload), String> {
+    match resolve_task_row(store, namespace, id).await? {
+        Some((spelling, payload)) if payload.memory_type != "task" => Err(format!(
+            "ERROR: '{}' is a {} memory, not a task. Task tools only act on memory_type 'task' rows.",
+            spelling, payload.memory_type
+        )),
+        Some(found) => Ok(found),
+        None => Err(format!(
+            "ERROR: no task with id '{}' in namespace '{}'. List the work with neurostrata_task_list; ids look like '{}-xxxx'.",
+            id,
+            namespace,
+            ns_key(namespace)
+        )),
+    }
 }
 
 async fn save_task(
@@ -12614,7 +12624,7 @@ async fn task_list_with_warnings(
             {
                 return e.to_string();
             }
-            Some(crate::server::effective_id_spellings(id, &namespace))
+            Some(id.clone())
         }
         Some(_) => return "ERROR: 'id' must be a string.".to_string(),
     };
@@ -12698,14 +12708,16 @@ async fn task_list_with_warnings(
     let now = chrono::Utc::now().timestamp();
 
     let mut tasks: Vec<&SearchResult> = memories.iter().filter(|m| gate::is_task(m)).collect();
-    // First, so the other filters see at most one row. The canonical spelling
-    // wins when both are stored, as in task_get's lookup.
-    if let Some((canonical, raw)) = &id_filter {
-        let wanted = match raw {
-            Some(raw) if !tasks.iter().any(|m| &m.id == canonical) => raw,
-            _ => canonical,
+    // First, so the other filters see at most one row: the row task_get
+    // would read, or none when that row is missing or not a task. A row the
+    // other filters then drop is not replaced by another spelling.
+    if let Some(id) = &id_filter {
+        let wanted = match resolve_task_row(&store, &namespace, id).await {
+            Ok(Some((spelling, payload))) if payload.memory_type == "task" => Some(spelling),
+            Ok(_) => None,
+            Err(e) => return format!("ERROR: {e}"),
         };
-        tasks.retain(|m| &m.id == wanted);
+        tasks.retain(|m| wanted.as_deref() == Some(m.id.as_str()));
     }
     // Done is hidden by default: finished work is history, not the backlog.
     // An explicit status filter is the caller asking for it directly.

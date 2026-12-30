@@ -213,3 +213,171 @@ async fn task_list_rows_carry_corrupt_downgraded() {
         );
     }
 }
+
+/// The id task_get reads for `id`, or its error text.
+async fn task_get_resolves(store: &Arc<dyn VectorStore>, id: &str) -> Result<String, String> {
+    let reply = handle_task_get(json!({ "namespace": "MyProj", "id": id }), store.clone()).await;
+    match serde_json::from_str::<Value>(&reply) {
+        Ok(v) if v["task"]["id"].is_string() => Ok(v["task"]["id"].as_str().unwrap().to_string()),
+        _ => Err(reply),
+    }
+}
+
+/// A row stored under exactly `id`, of the given memory type and task status.
+async fn put_row(store: &Arc<dyn VectorStore>, id: &str, memory_type: &str, status: &str) {
+    let vector = emb().embed(id).await.unwrap();
+    store
+        .upsert(
+            "MyProj",
+            id,
+            vector,
+            MemoryPayload {
+                content: format!("row {id}"),
+                user_id: "kenton".to_string(),
+                memory_type: memory_type.to_string(),
+                agent_name: None,
+                location: String::new(),
+                location_lines: String::new(),
+                metadata: json!({ "task": { "status": status, "priority": 1 } }),
+            },
+        )
+        .await
+        .unwrap();
+}
+
+/// `id` resolves a qualified id exactly as task_get does: the canonical
+/// spelling first, then the raw one; a canonical row that is not a task means
+/// no task, and a canonical task the other filters drop is not replaced by
+/// the raw spelling.
+#[tokio::test]
+async fn task_list_id_resolves_like_task_get() {
+    const CANONICAL: &str = "MyProj::t1";
+    const RAW: &str = "myproj::t1";
+    type Rows = &'static [(&'static str, &'static str, &'static str)];
+    let cases: [(&str, Rows, Value, Option<&str>, Option<&str>); 5] = [
+        (
+            "canonical only",
+            &[(CANONICAL, "task", "open")],
+            json!({}),
+            Some(CANONICAL),
+            Some(CANONICAL),
+        ),
+        (
+            "raw only",
+            &[(RAW, "task", "open")],
+            json!({}),
+            Some(RAW),
+            Some(RAW),
+        ),
+        (
+            "both present",
+            &[(CANONICAL, "task", "open"), (RAW, "task", "open")],
+            json!({}),
+            Some(CANONICAL),
+            Some(CANONICAL),
+        ),
+        (
+            "canonical row is not a task",
+            &[(CANONICAL, "fact", "open"), (RAW, "task", "open")],
+            json!({}),
+            None,
+            None,
+        ),
+        (
+            "canonical task dropped by another filter",
+            &[(CANONICAL, "task", "done"), (RAW, "task", "open")],
+            json!({}),
+            Some(CANONICAL),
+            None,
+        ),
+    ];
+    for (name, rows, filters, get_reads, list_shows) in cases {
+        let store = store_with_namespace("MyProj").await;
+        for (id, memory_type, status) in rows {
+            put_row(&store, id, memory_type, status).await;
+        }
+        for addressed in [RAW, CANONICAL] {
+            let got = task_get_resolves(&store, addressed).await;
+            match get_reads {
+                Some(want) => assert_eq!(got.as_deref(), Ok(want), "{name}: task_get {addressed}"),
+                None => assert!(got.is_err(), "{name}: task_get {addressed}: {got:?}"),
+            }
+            let mut args = json!({ "namespace": "MyProj", "id": addressed });
+            for (k, v) in filters.as_object().unwrap() {
+                args[k.as_str()] = v.clone();
+            }
+            let list = listed(&store, args).await;
+            let want: Vec<&str> = list_shows.into_iter().collect();
+            assert_eq!(
+                listed_ids(&list),
+                want,
+                "{name}: task_list {addressed}: {list}"
+            );
+        }
+    }
+
+    // The dropped canonical task comes back once the filter admits it; the
+    // raw row is never listed for that id.
+    let store = store_with_namespace("MyProj").await;
+    put_row(&store, CANONICAL, "task", "done").await;
+    put_row(&store, RAW, "task", "open").await;
+    for extra in [json!({ "include_done": true }), json!({ "status": "done" })] {
+        let mut args = json!({ "namespace": "MyProj", "id": RAW });
+        for (k, v) in extra.as_object().unwrap() {
+            args[k.as_str()] = v.clone();
+        }
+        let list = listed(&store, args).await;
+        assert_eq!(listed_ids(&list), vec![CANONICAL], "{extra}: {list}");
+    }
+}
+
+/// `id` combines with the other filters: a done task needs include_done or
+/// status done, and a retired one include_retired.
+#[tokio::test]
+async fn task_list_id_still_needs_the_done_and_retired_opt_ins() {
+    let store = store_with_namespace("MyProj").await;
+    upsert_task_row(
+        &store,
+        "MyProj",
+        "MyProj-done",
+        "finished work",
+        json!({ "status": "done", "priority": 1 }),
+        json!({}),
+    )
+    .await;
+    upsert_task_row(
+        &store,
+        "MyProj",
+        "MyProj-old",
+        "replaced work",
+        json!({ "status": "open", "priority": 1 }),
+        json!({ "valid_to": chrono::Utc::now().timestamp() - 1 }),
+    )
+    .await;
+    for (id, extra, expected) in [
+        ("MyProj-done", json!({}), vec![]),
+        (
+            "MyProj-done",
+            json!({ "include_done": true }),
+            vec!["MyProj-done"],
+        ),
+        (
+            "MyProj-done",
+            json!({ "status": "done" }),
+            vec!["MyProj-done"],
+        ),
+        ("MyProj-old", json!({}), vec![]),
+        (
+            "MyProj-old",
+            json!({ "include_retired": true }),
+            vec!["MyProj-old"],
+        ),
+    ] {
+        let mut args = json!({ "namespace": "MyProj", "id": id });
+        for (k, v) in extra.as_object().unwrap() {
+            args[k.as_str()] = v.clone();
+        }
+        let list = listed(&store, args).await;
+        assert_eq!(listed_ids(&list), expected, "{id} {extra}: {list}");
+    }
+}
