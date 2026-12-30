@@ -10322,7 +10322,7 @@ pub(crate) async fn claim_into(
             };
             let clock = claim::clock_name(read.as_ref());
             return Ok(ClaimOutcome::Refused(format!(
-                "ERROR: task {} is claimed by the current holder and that claim is live ({} was {}s ago). Two live sessions on one task duplicate work: ask them to release it (neurostrata_task_update with status 'open'), or claim it yourself once {} is {} minutes old. {}{}",
+                "ERROR: task {} is claimed by the current holder and that claim is live ({} was {}s ago). Two live sessions on one task duplicate work: ask them to release it (neurostrata_task_update with status 'open'), or claim it yourself once {} is over {} minutes old. {}{}",
                 task.id,
                 clock,
                 age.unwrap_or(0),
@@ -29133,8 +29133,22 @@ mod tests {
             )
             .await,
         ];
-        for reply in &replies {
+        let codes = [
+            claim::RefusalCode::HolderLive,
+            claim::RefusalCode::TakeoverReasonRequired,
+            claim::RefusalCode::TakeoverHolderMissing,
+            claim::RefusalCode::StatusHolderOnly,
+            claim::RefusalCode::TakeoverHolderChanged,
+            claim::RefusalCode::TakeoverAuthorityRequired,
+        ];
+        assert!(
+            replies[0].contains("is over 60 minutes old"),
+            "a claim is stale only over 60 minutes: {}",
+            replies[0]
+        );
+        for (reply, code) in replies.iter().zip(codes) {
             assert!(reply.starts_with("ERROR"), "{reply}");
+            assert_eq!(claim::refusal_code(reply), Some(code), "{reply}");
             assert!(
                 reply.contains(claim::TAKEOVER_NEEDS_AUTHORITY),
                 "a takeover hint must name the authority it needs: {reply}"

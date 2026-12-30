@@ -910,7 +910,7 @@ pub fn refuse_non_holder(task: &Value, caller_session: Option<&str>, now: i64) -
         .unwrap_or(0)
         .max(0);
     Some(format!(
-        "is held by the current holder{} (last seen {}s ago): only the holder's session may change its status or complete it. A note without a status is open to every session. To go on, wait until the claim goes stale (over {} minutes since its holder was last seen; its calls refresh that at most every {} minutes) and claim it. {}{}",
+        "is held by the current holder{} (last seen {}s ago): only the holder's session may change its status or complete it. A note without a status is open to every session. To go on, wait until the claim goes stale (over {} minutes since its holder was last seen; its task, guard and graph-lookup calls keep that within {} minutes of the last such call) and claim it. {}{}",
         agent,
         seen,
         STALE_AFTER_SECS / 60,
@@ -1312,7 +1312,7 @@ mod tests {
     }
 
     /// The texts say a claim goes stale "about an hour without a call": over
-    /// STALE_AFTER_SECS since `seen_at`, which a holder's calls refresh only
+    /// STALE_AFTER_SECS since `seen_at`, which a holder's task, guard and graph-lookup calls refresh only
     /// once it is SEEN_AT_REFRESH_SECS old. So the last call can be up to
     /// SEEN_AT_REFRESH_SECS newer than the stamp, and the claim goes stale
     /// between 55 and 60 minutes after it.
@@ -1335,7 +1335,7 @@ mod tests {
         let refused = refuse_non_holder(&row, Some("B"), NOW).expect("held by A");
         assert!(
             refused.contains("over 60 minutes since its holder was last seen")
-                && refused.contains("at most every 5 minutes"),
+                && refused.contains("within 5 minutes of the last such call"),
             "{refused}"
         );
     }
