@@ -23,14 +23,14 @@ Then configure your Codex CLI to load this plugin.
 
 ## MCP server
 
-Codex finds the NeuroStrata tools through an `[mcp_servers.neurostrata]` entry. When a project has no `.codex/config.toml`, `neurostrata-mcp hooks install` (and the automatic install on `neurostrata_bootstrap`, `neurostrata_task_setup` or `neurostrata_get_snapshot`) creates one with that entry and keeps it out of git:
+Codex finds the NeuroStrata tools through an `[mcp_servers.neurostrata]` entry, in your own Codex config or, for a trusted project, in `.codex/config.toml`. If your own config has no such entry and the project has no `.codex/config.toml`, the installer creates one with that entry and keeps it out of git. The installer runs on `neurostrata-mcp hooks install` and whenever NeuroStrata refreshes its harness plugins (`neurostrata_bootstrap`, `neurostrata_task_setup`, `neurostrata_get_snapshot`, daemon start):
 
 ```toml
 [mcp_servers.neurostrata]
 command = "/absolute/path/to/neurostrata-mcp"
 ```
 
-An existing `.codex/config.toml` is never edited. If it has no such entry, the installer prints the command that registers the server instead:
+An existing `.codex/config.toml` is never edited. If it has no such entry, `hooks install` prints the command that registers the server in your own config instead:
 
 ```bash
 codex mcp add neurostrata -- /absolute/path/to/neurostrata-mcp
@@ -58,16 +58,16 @@ injectReminder = true
 
 ### Config fields
 
-| Field | Default | Description |
-|-------|---------|-------------|
-| `namespace` | `"NeuroStrata"` | Memory namespace |
-| `endpoint` | `"http://127.0.0.1:34343/mcp"` | MCP daemon endpoint |
-| `bearerToken` | `null` | Bearer token (or use `tokenFile`) |
-| `tokenFile` | `null` | Path to daemon token file |
-| `strictMode` | `true` | Enforce Zero-Action Start guard validation |
-| `requestTimeoutMs` | `5000` | MCP round-trip timeout |
-| `intentDetection.enabled` | `true` | Detect task intent markers |
-| `intentDetection.injectReminder` | `true` | Nudge to create tasks |
+| Field                            | Default                        | Description                                |
+| -------------------------------- | ------------------------------ | ------------------------------------------ |
+| `namespace`                      | `"NeuroStrata"`                | Memory namespace                           |
+| `endpoint`                       | `"http://127.0.0.1:34343/mcp"` | MCP daemon endpoint                        |
+| `bearerToken`                    | `null`                         | Bearer token (or use `tokenFile`)          |
+| `tokenFile`                      | `null`                         | Path to daemon token file                  |
+| `strictMode`                     | `true`                         | Enforce Zero-Action Start guard validation |
+| `requestTimeoutMs`               | `5000`                         | MCP round-trip timeout                     |
+| `intentDetection.enabled`        | `true`                         | Detect task intent markers                 |
+| `intentDetection.injectReminder` | `true`                         | Nudge to create tasks                      |
 
 ## Codex CLI `~/.codex/config.toml` MCP + Plugin Setup
 
@@ -110,11 +110,11 @@ When `subagent`/`Task`/`spawn_agent` operations are performed, the plugin auto-i
 
 ## CLI Commands
 
-| Command | Description |
-|---------|-------------|
-| `codex init` | Initialize plugin in current project |
-| `codex status` | Show plugin adapter status |
-| `codex reset` | Reset plugin state (test hook) |
+| Command        | Description                          |
+| -------------- | ------------------------------------ |
+| `codex init`   | Initialize plugin in current project |
+| `codex status` | Show plugin adapter status           |
+| `codex reset`  | Reset plugin state (test hook)       |
 
 ## Development
 

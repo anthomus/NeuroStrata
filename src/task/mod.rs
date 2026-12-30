@@ -16275,11 +16275,22 @@ fn hook_hygiene_reading_env(
             ),
         },
     };
-    let _ = harness_plugins::auto_install_detected_plugins(
+    let plugins = harness_plugins::auto_install_detected_plugins(
         root,
         harness_plugins::ConfigNamespace::Keep(explicit.as_deref()),
         None,
     );
+    // The Codex MCP server warnings say what to run by hand; the other
+    // installer warnings stay out of the snapshot as before.
+    let warning = harness_plugins::codex_mcp_warnings(&plugins)
+        .into_iter()
+        .map(|w| format!("HOOKS: {w}"))
+        .fold(warning, |acc, w| {
+            Some(match acc {
+                Some(a) => format!("{a}\n{w}"),
+                None => w,
+            })
+        });
     // Hooks and their scripts belong to a git checkout: a non-git project gets
     // its plugin files refreshed and nothing else, never a `.git` or a
     // `scripts/` scaffold.

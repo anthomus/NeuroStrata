@@ -3380,8 +3380,11 @@ where
             ConfigNamespace::Keep(refreshed.as_deref())
         }
     };
-    let _ =
+    let plugins =
         crate::task::harness_plugins::auto_install_detected_plugins(root, config_namespace, None);
+    report
+        .err
+        .extend(crate::task::harness_plugins::codex_mcp_warnings(&plugins));
     report.out.push(format!(
         "Installed the NeuroStrata task gate at {} (plus pre-commit ledger and detected harness plugins).",
         target.display()
@@ -10247,6 +10250,32 @@ mod tests {
             "{report:?}"
         );
         assert!(!marker_file(&root).exists(), "{report:?}");
+    }
+
+    /// gq37: an existing Codex config without the server is left alone, and
+    /// `hooks install` prints the command that registers it.
+    #[tokio::test]
+    async fn hooks_install_prints_how_to_register_the_codex_mcp_server() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = hooks_repo(&tmp, "example-project");
+        let cfg = root.join(".codex").join("config.toml");
+        std::fs::create_dir_all(cfg.parent().unwrap()).unwrap();
+        std::fs::write(&cfg, "model = \"gpt-5.5\"\n").unwrap();
+        let report = run_hooks_install(&root, &root, false, Some("example-project"), || async {
+            Ok(mock_registry())
+        })
+        .await;
+        assert!(
+            report
+                .err
+                .iter()
+                .any(|l| l.contains("codex mcp add neurostrata -- ")),
+            "{report:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&cfg).unwrap(),
+            "model = \"gpt-5.5\"\n"
+        );
     }
 
     #[tokio::test]
