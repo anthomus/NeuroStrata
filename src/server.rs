@@ -1957,7 +1957,8 @@ fn keyword_matches_missing(mode: &str) -> String {
 
 /// What a file lookup says when a busy store refused its side-link reads.
 /// `tail` ends the sentence: the lookup's own reply asks for its arguments
-/// again; a file touch never called the lookup, so it has none to repeat.
+/// again; a file touch's caller never made a lookup call, so it has no call
+/// of its own to repeat and names only the paths.
 fn side_links_missing(paths: &[&str], tail: &str) -> String {
     format!(
         "Side links are missing because the database was busy. To get them, call neurostrata_memories_for_file for {}{tail}.",
