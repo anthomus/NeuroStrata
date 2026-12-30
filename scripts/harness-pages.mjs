@@ -804,7 +804,8 @@ export function render(run) {
 
 // A common key shape: sk-, GitHub tokens, AWS key ids, long hex, or a run
 // of 40 or more base64 characters with 20 or more of them between slashes,
-// so a path or URL of short parts is no key.
+// so a path or URL of short parts is no key. A folder name of 20 or more
+// letters and digits cannot be told from a key, so it counts as one.
 const KEY_PARTS =
   '(?<![A-Za-z0-9])(?:sk-[A-Za-z0-9_-]{6,}|gh[pousr]_[A-Za-z0-9]{6,}|github_pat_\\w{6,}|(?:AKIA[0-9A-Z]{16}|[0-9a-fA-F]{32,})(?![A-Za-z0-9]))|(?<![A-Za-z0-9+/])(?=[A-Za-z0-9+/]{40})[A-Za-z0-9+/]*[A-Za-z0-9+]{20}[A-Za-z0-9+/]*={0,2}'
 const KEY_SHAPE = new RegExp(KEY_PARTS)
@@ -844,18 +845,25 @@ export function privacyProblems(text, run) {
     const line = raw.replace(/\\([\\`*_{}[\]()#+.!|<>-])/g, '$1')
     section = /^## (.+)$/.exec(line)?.[1] ?? section
     const at = `line ${i + 1}, section "${section}"`
+    // Where the keys in the line are, found in the whole line, so a match
+    // that holds only part of a key still hides it.
+    const hidden = new Set()
+    for (const k of line.matchAll(KEY_IN_TEXT))
+      for (let c = k.index + 6; c < k.index + k[0].length; c++) hidden.add(c)
     for (const [pattern, what] of checks) {
       const m = pattern.exec(line)
       if (!m) continue
-      const found = m[0].trim()
       // A key or a credential is shown only by its first characters; in
       // other matches any user name or password in a URL is left out and
       // any key is cut short the same way.
       const shown = /key|credentials/.test(what)
-        ? `${found.slice(0, 6)}…`
-        : found
+        ? `${m[0].trim().slice(0, 6)}…`
+        : [...m[0]]
+            .map((ch, c) => (hidden.has(m.index + c) ? '…' : ch))
+            .join('')
+            .replace(/…+/g, '…')
+            .trim()
             .replace(/\/\/[^\s/@]*@/g, '//…@')
-            .replace(KEY_IN_TEXT, (k) => `${k.slice(0, 6)}…`)
       problems.push(`${at}: ${what}: ${shown}`)
     }
     // Each token, and every run of its pieces between dots, dashes and
@@ -883,10 +891,6 @@ export function privacyProblems(text, run) {
   return problems
 }
 
-/** A token and each run of its neighboring pieces as long as a private
- *  name. Each separator splits, so a name that starts or ends with one is
- *  found; only spans of a name's length are hashed, which keeps long
- *  tokens cheap. */
 /** Spans of n characters with punctuation or a space inside, starting and ending at a word edge. */
 function spaced(line, n) {
   const word = (c) => c !== undefined && /[\p{L}\p{N}\p{M}]/u.test(c)
@@ -900,6 +904,10 @@ function spaced(line, n) {
   return out
 }
 
+/** A token and each run of its neighboring pieces as long as a private
+ *  name. Each separator splits, so a name that starts or ends with one is
+ *  found; only spans of a name's length are hashed, which keeps long
+ *  tokens cheap. */
 function spans(token, lengths) {
   const sep = (i) => '._-'.includes(token[i])
   const out = [token]

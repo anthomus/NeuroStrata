@@ -749,6 +749,15 @@ test('a base64 key with a slash is cut short in the path diagnostic', () => {
   )
 })
 
+test('a key a local URL path holds only in part is still hidden', () => {
+  const found = privacyProblems(
+    'see http://localhost/tmp/AbCdEfGhIjKlMnOpQrSt/UvWxYz0123456789abcdeA=',
+    fakeRun({ scenarios: [] })
+  )
+  assert.ok(found.length > 0)
+  assert.ok(!found.some((p) => p.includes('GhIjKlMnOpQrSt')), found.join('\n'))
+})
+
 test('a public repository URL is no key', () => {
   assert.deepEqual(
     privacyProblems(
