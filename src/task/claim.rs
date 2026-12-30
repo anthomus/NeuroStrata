@@ -3314,7 +3314,8 @@ mod tests {
         let mut v = view_of(Some(&row), NOW);
         assert_eq!(v["corrupt_downgraded"], true, "{v}");
         leave_out_history(&mut v);
-        assert_eq!(v["history_count"], Value::Null, "{v}");
+        assert_eq!(v.get("history_count"), Some(&Value::Null), "{v}");
+        assert!(v.get("history").is_none(), "{v}");
         for odd in [
             json!({}),
             json!({ "history": "x" }),
