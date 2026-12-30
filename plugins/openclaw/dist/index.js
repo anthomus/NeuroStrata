@@ -5630,8 +5630,13 @@ export async function recordReadOutput(scopeInput, rawText, toolName, filePath, 
         return parent;
     }, WORKING_SET_MAX_ACTIVE_SESSION_BYTES);
 }
-/** A line the file-touch reply adds itself, not a memory's text. */
-const WS_REPLY_LINE = /^\[NeuroStrata\] (Side links are missing because the database was busy\. |\d+ more files not looked up )/;
+/**
+ * A line the file-touch reply adds itself, not a memory's text, told by its
+ * start: the missing-links line, or the files-left-out line, which the daemon
+ * may cut short after its count. A memory line that starts the same way is
+ * taken for one.
+ */
+const WS_REPLY_LINE = /^\[NeuroStrata\] (Side links are missing because the database was busy\. |\d)/;
 function wsIsReplyLine(line) {
     return WS_REPLY_LINE.test(line);
 }
@@ -5693,8 +5698,8 @@ function wsRecallStub(state, block, memoryIds) {
             stub
         ];
     // The reply's own lines (side links missing, files left out) are not
-    // memory text: they stay, after the pointers. A memory's own line that
-    // starts the same way goes with its memory.
+    // memory text: they stay, after the pointers. Any other line goes with its
+    // memory, unless it starts like one of the reply's own lines.
     const replyLines = ids.length > 0 ? block.split('\n').filter(wsIsReplyLine) : [];
     return { text: [...pointers, ...replyLines, ''].join('\n'), changed: true };
 }

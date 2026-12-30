@@ -1969,13 +1969,21 @@ fn side_links_missing(paths: &[&str], tail: &str) -> String {
 /// The end of [`side_links_missing`] in a file lookup's own reply.
 const SAME_LOOKUP_ARGS: &str = ", with the same arguments as before";
 
-/// The end of a file touch's missing-links line: the touch's `project_root`,
-/// which pins the generation it read. Without one the touch read the latest
-/// generation, as a lookup without one does, so there is nothing to add.
-fn touch_links_tail(project_root: Option<&str>) -> String {
-    project_root.map_or_else(String::new, |root| {
-        format!(", with project_root \"{root}\"")
-    })
+/// The end of a file touch's missing-links line: the arguments the lookup
+/// needs to read what the touch read, the touch's namespace and, when it
+/// gave one, its `project_root` (which selects that checkout's active
+/// generation; without one both read every published generation). Each is
+/// written as a JSON string, so a quote or line break in it stays inside.
+fn touch_links_tail(namespace: &str, project_root: Option<&str>) -> String {
+    let quoted = |text: &str| serde_json::to_string(text).unwrap_or_default();
+    match project_root {
+        Some(root) => format!(
+            ", with namespace {} and project_root {}",
+            quoted(namespace),
+            quoted(root)
+        ),
+        None => format!(", with namespace {}", quoted(namespace)),
+    }
 }
 
 /// [`side_links_missing`] for a file touch, naming the paths that fit in
@@ -2316,7 +2324,7 @@ async fn file_touch_plan(
         .map_or(FILE_TOUCH_MAX_CHARS, |n| {
             (n as usize).min(FILE_TOUCH_MAX_CHARS)
         });
-    let links_tail = touch_links_tail(project_root);
+    let links_tail = touch_links_tail(&namespace, project_root);
     let (mut reply, sent) = file_touch_render(
         &files,
         &per_file,
@@ -2483,7 +2491,12 @@ fn file_touch_render(
         // The named line only when it costs no memory: a long path's name
         // must not send other memories whole, or fewer, than the generic
         // line leaves room for.
-        let named = units(&touch_links_note(&first, links_cap, links_tail)) + 1;
+        // The cap is on the names: the tail is the same in every variant.
+        let named = units(&touch_links_note(
+            &first,
+            links_cap + units(links_tail),
+            links_tail,
+        )) + 1;
         let generic = units(&touch_links_note(&first, 0, links_tail)) + 1;
         let whole_beside = |room: usize| -> Vec<String> {
             split_whole_within(dealt.clone(), budget_for(max_chars.saturating_sub(room)))
@@ -38550,7 +38563,7 @@ mod context_plan_tests {
             let reply = handle_memories_for_file(args, store.clone()).await;
             serde_json::from_str::<Value>(&reply).expect("lookup json")
         };
-        let line = side_links_missing(&["src/one.rs"], "");
+        let line = side_links_missing(&["src/one.rs"], &touch_links_tail("ns", None));
         let asked = side_links_missing(&["src/one.rs"], SAME_LOOKUP_ARGS);
         assert_eq!(
             asked,
@@ -38717,7 +38730,7 @@ mod context_plan_tests {
     }
 
     /// Room the sent line does not use goes back to the memories: the line
-    /// named fewer files than the room was grown for, and another file's
+    /// named fewer files than the room was sized for, and another file's
     /// memory now goes whole in what is left.
     #[test]
     fn the_missing_links_line_gives_back_room_it_does_not_use() {
@@ -38744,22 +38757,33 @@ mod context_plan_tests {
         );
     }
 
-    /// A file touch that read a worktree names it, so the lookup the line
-    /// asks for reads the same generation; without one there is nothing to add.
+    /// The line names the touch's namespace and, when it gave one, its
+    /// checkout, so the lookup it asks for selects the same generations.
     #[test]
     fn the_missing_links_line_names_the_touched_worktree() {
-        assert_eq!(touch_links_tail(None), "");
-        let tail = touch_links_tail(Some("/w/feature"));
-        assert_eq!(tail, ", with project_root \"/w/feature\"");
-        let line = touch_links_note(&["a.rs"], 1000, &tail);
-        assert!(
-            line.ends_with("for a.rs, with project_root \"/w/feature\"."),
-            "{line}"
+        assert_eq!(touch_links_tail("ns", None), ", with namespace \"ns\"");
+        // A quote or line break in the root stays inside its JSON string.
+        let tail = touch_links_tail("ns", Some("/w/a\"b\nc"));
+        assert_eq!(
+            tail,
+            r#", with namespace "ns" and project_root "/w/a\"b\nc""#
         );
+        assert!(!tail.contains('\n'), "{tail}");
+        let line = touch_links_note(&["a.rs"], 1000, &tail);
+        assert!(line.ends_with(&format!("for a.rs{tail}.")), "{line}");
         let entry = serde_json::json!({"path": "a.rs", "memories": [], "not_shown": [], "side_links_missing": true});
         let row = serde_json::json!({"id": "a", "memory_type": "rule", "content": "x".repeat(150), "delivery_key": "a#k"});
-        let reply = render_busy(&[entry], &[vec![row]], 6500, &tail);
+        let reply = render_busy(&[entry.clone()], &[vec![row.clone()]], 6500, &tail);
         assert_eq!(reply["overflow"], serde_json::json!(line), "{reply}");
+        // A long root does not crowd out the file's name: the cap is on names.
+        let long_root = touch_links_tail("ns", Some(&"r".repeat(300)));
+        let reply = render_busy(&[entry], &[vec![row]], 6500, &long_root);
+        assert!(
+            reply["overflow"]
+                .as_str()
+                .is_some_and(|o| o.contains("for a.rs, with namespace")),
+            "{reply}"
+        );
     }
 
     /// The missing-links line keeps a file-touch reply within its budget
