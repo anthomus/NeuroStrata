@@ -3213,7 +3213,7 @@ pub fn mcp_tools_list_result() -> Value {
                         "include_done": { "type": "boolean", "description": "Include finished tasks in the unfiltered listing." },
                         "include_retired": { "type": "boolean", "description": "Include retired rows (superseded or expired) in the listing. They come back labelled retired: true -- history, not work." },
                         "include_history": { "type": "boolean", "description": "Defaults to false: each row gives history_count. When true, each row carries its full note history in place of history_count." },
-                        "include_prompt_injection": { "type": "boolean", "description": "Defaults to false: the rows only, with no search. Only an omitted flag on a status: in_progress listing counts as true, because that is the call an older plugin sends for a subagent's Golden Rules. An explicit null is not that call: like false, it keeps the listing short. Pass true to have each in_progress row carry subagent_prompt_injection, rebuilt from current memories: one build per matching task, each a search of up to four widening rounds (a stored block without the standard header is reused as it is, with no search, when it is non-blank and still names the task's current Goal): the way to get a claimed task's brief again (a new subagent, or after a compaction), since a repeat claim and task_get do not return it. Add id with the task id: without it, every in_progress row the other filters keep gets a brief." }
+                        "include_prompt_injection": { "type": "boolean", "description": "Defaults to false: the rows only, with no search. Only an omitted flag on a status: in_progress listing counts as true, because that is the call an older plugin sends for a subagent's Golden Rules. An explicit null is not that call: like false, it keeps the listing short. Pass true to have each in_progress row carry subagent_prompt_injection, rebuilt from current memories: each matching task's block is rebuilt, and only a rebuilt block costs a search, of up to four widening rounds (a stored block without the standard header is reused as it is, with no search, when it is non-blank and still names the task's current Goal): the way to get a claimed task's brief again (a new subagent, or after a compaction), since a repeat claim and task_get do not return it. Add id with the task id: without it, every in_progress row the other filters keep gets a brief." }
                     },
                     "required": ["namespace"]
                 }
@@ -30896,6 +30896,48 @@ mod tests {
             ),
             "{description}"
         );
+    }
+
+    /// Task tools report a refused argument as `ERROR:` text in an ordinary
+    /// tool result (no `isError`), and task_list's `id` follows that: a
+    /// malformed or wrong-typed id comes back through dispatch as that text.
+    #[tokio::test]
+    async fn task_list_refuses_a_bad_id_through_dispatch() {
+        let (store, _) = store_with_one_rule("probe").await;
+        let ingests = Arc::new(crate::ingest_jobs::IngestJobs::new());
+        for (n, id) in [serde_json::json!("has space"), serde_json::json!(7)]
+            .into_iter()
+            .enumerate()
+        {
+            let request = JsonRpcRequest {
+                jsonrpc: "2.0".to_string(),
+                id: Some(serde_json::json!(n + 1)),
+                method: "tools/call".to_string(),
+                params: Some(serde_json::json!({
+                    "name": "neurostrata_task_list",
+                    "arguments": { "namespace": "probe", "id": id }
+                })),
+            };
+            let (bus, _seen) = recording_bus();
+            let response = process_mcp_request(
+                request,
+                Arc::new(StubEmbedder),
+                store.clone(),
+                ingests.clone(),
+                None,
+                bus,
+            )
+            .await;
+            let text = response["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap_or_else(|| panic!("text result for {id}: {response}"));
+            assert!(text.starts_with("ERROR"), "{id}: {text}");
+            assert!(!text.contains("\"tasks\""), "{id}: {text}");
+            assert!(
+                response["result"].get("isError").is_none(),
+                "{id}: {response}"
+            );
+        }
     }
 
     /// The list rows leave out the description and the prompt block, so the

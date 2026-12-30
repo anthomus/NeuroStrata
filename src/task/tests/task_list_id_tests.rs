@@ -404,9 +404,12 @@ async fn task_list_id_still_needs_the_done_and_retired_opt_ins() {
 /// store that follows the alias.
 #[tokio::test]
 async fn task_list_id_finds_a_task_through_a_legacy_alias() {
-    let dir = std::env::temp_dir().join(format!("ns-task-{}", uuid::Uuid::new_v4()));
+    // Owned for the whole test, so both store handles drop before the
+    // directory does and the database leaves nothing behind.
+    let dir = tempfile::tempdir().expect("temp dir");
     let ladybug = Arc::new(
-        crate::store::ladybug::LadybugStore::for_testing(&dir, 4).expect("open temp database"),
+        crate::store::ladybug::LadybugStore::for_testing(&dir.path().join("db"), 4)
+            .expect("open temp database"),
     );
     let store: Arc<dyn VectorStore> = ladybug.clone();
     store.init("global").await.expect("create the schema");
@@ -437,4 +440,65 @@ async fn task_list_id_finds_a_task_through_a_legacy_alias() {
     }
     let none = listed(&store, json!({ "namespace": "MyProj", "id": "MyProj::t2" })).await;
     assert_eq!(none["count"], json!(0), "{none}");
+    drop(store);
+    drop(ladybug);
+}
+
+/// Two generation-scoped spellings of one bare id, with no generation
+/// pointer: the bulk listing keeps only the higher generation, yet `id`
+/// lists the exact row task_get reads for either spelling.
+#[tokio::test]
+async fn task_list_id_lists_a_generation_scoped_task_the_bulk_listing_drops() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let ladybug = Arc::new(
+        crate::store::ladybug::LadybugStore::for_testing(&dir.path().join("db"), 4)
+            .expect("open temp database"),
+    );
+    let store: Arc<dyn VectorStore> = ladybug.clone();
+    store.init("global").await.expect("create the schema");
+    for (id, title) in [
+        ("MyProj::1::t1", "first generation"),
+        ("MyProj::2::t1", "second generation"),
+    ] {
+        upsert_task_row(
+            &store,
+            "MyProj",
+            id,
+            title,
+            json!({ "status": "open", "priority": 1 }),
+            json!({}),
+        )
+        .await;
+    }
+
+    for (addressed, title) in [
+        ("MyProj::1::t1", "first generation"),
+        ("MyProj::2::t1", "second generation"),
+    ] {
+        let got = task_get_resolves(&store, addressed).await;
+        assert_eq!(got.as_deref(), Ok(addressed), "task_get {addressed}");
+        let list = listed(&store, json!({ "namespace": "MyProj", "id": addressed })).await;
+        assert_eq!(
+            listed_ids(&list),
+            vec![addressed],
+            "task_list {addressed}: {list}"
+        );
+        assert_eq!(list["tasks"][0]["title"], json!(title), "{list}");
+    }
+    drop(store);
+    drop(ladybug);
+}
+
+/// A failed row read is an error, never an empty listing that reads like an
+/// unknown id.
+#[tokio::test]
+async fn task_list_id_reports_a_store_error() {
+    let inner = store_with_lookalike_ids().await;
+    let store: Arc<dyn VectorStore> = Arc::new(FaultStore {
+        fail_get_id: Some("MyProj-ab".to_string()),
+        ..FaultStore::new(inner)
+    });
+    let reply = handle_task_list(json!({ "namespace": "MyProj", "id": "MyProj-ab" }), store).await;
+    assert!(reply.starts_with("ERROR:"), "{reply}");
+    assert!(!reply.contains("\"count\":0"), "{reply}");
 }

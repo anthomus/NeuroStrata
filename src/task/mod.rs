@@ -12212,7 +12212,8 @@ async fn task_list_with_warnings(
     };
     // `id` names one task exactly, spelled as task_get finds it. `query` is a
     // text match, so a task id also finds every task whose id or text
-    // contains it, and with the prompt block each of those costs a search.
+    // contains it, and with the prompt block each of those whose block is rebuilt
+    // costs a search.
     // A blank or malformed id is refused, not read as "no filter": that
     // would build every in-progress task's block.
     let id_filter = match args.get("id") {
@@ -12306,19 +12307,28 @@ async fn task_list_with_warnings(
     let committed = committed_follow_ups(&memories);
     let now = chrono::Utc::now().timestamp();
 
-    let mut tasks: Vec<&SearchResult> = memories.iter().filter(|m| gate::is_task(m)).collect();
-    // First, so the other filters see at most one row: the row task_get
-    // would read, or none when that row is missing or not a task. A row the
-    // other filters then drop is not replaced by another spelling.
-    if let Some(id) = &id_filter {
-        let wanted = match resolve_task_row(&store, &namespace, id).await {
-            // Listed rows carry the id they are stored under.
-            Ok(Some((_, stored, payload))) if payload.memory_type == "task" => Some(stored),
+    // `id` lists the row task_get would read, built from that read, or none
+    // when the row is missing or not a task. The bulk listing can drop that
+    // row (it keeps one generation per bare id), so the candidate never comes
+    // from it; the bulk rows still feed the blocker statuses. A row the other
+    // filters then drop is not replaced by another spelling.
+    let exact_row: Option<SearchResult> = match &id_filter {
+        Some(id) => match resolve_task_row(&store, &namespace, id).await {
+            Ok(Some((_, stored, payload))) if payload.memory_type == "task" => Some(SearchResult {
+                id: stored,
+                score: 0.0,
+                payload,
+                evidence: None,
+            }),
             Ok(_) => None,
             Err(e) => return format!("ERROR: {e}"),
-        };
-        tasks.retain(|m| wanted.as_deref() == Some(m.id.as_str()));
-    }
+        },
+        None => None,
+    };
+    let mut tasks: Vec<&SearchResult> = match &id_filter {
+        Some(_) => exact_row.iter().filter(|m| gate::is_task(m)).collect(),
+        None => memories.iter().filter(|m| gate::is_task(m)).collect(),
+    };
     // Done is hidden by default: finished work is history, not the backlog.
     // An explicit status filter is the caller asking for it directly.
     if let Some(filter) = status_filter {
