@@ -12260,10 +12260,12 @@ pub async fn task_get_with_delivery(
     let reply_principal = crate::server::request_principal()
         .is_some()
         .then_some(principal.as_str());
-    let include_history = args
-        .get("include_history")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
+    // A non-boolean is refused, as task_list does: a string "true" must not
+    // read as false and hide the past holders.
+    let include_history = match optional_bool(&args, "include_history") {
+        Ok(v) => v.unwrap_or(false),
+        Err(e) => return e,
+    };
     let (id, payload) = match load_task_for_read(&store, &namespace, &id).await {
         Ok(row) => row,
         Err(e) => return e,
@@ -31811,6 +31813,15 @@ mod tests {
                 serde_json::from_str::<Value>(&reply).unwrap()
             }
         };
+        let refused = handle_task_get(
+            json!({ "id": id, "namespace": "MyProj", "include_history": "true" }),
+            store.clone(),
+        )
+        .await;
+        assert!(
+            refused.starts_with("ERROR"),
+            "a non-boolean is refused: {refused}"
+        );
         let default = get(false).await;
         assert!(default["claim"].get("history").is_none(), "{default}");
         assert_eq!(default["claim"]["history_count"], json!(1), "{default}");
