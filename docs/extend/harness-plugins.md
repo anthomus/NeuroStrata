@@ -32,7 +32,7 @@ The installer writes one config file per harness, each naming the namespace:
 | OpenCode                      | `.opencode/neurostrata-plugin.json` (`neurostrata.namespace`)                                                                         |
 | Codex                         | `.codex/plugins/neurostrata.json` (paths resolve from the repository root; hooks: `.codex/hooks.json`)                                |
 | Hermes (official Nous Hermes) | `.hermes/plugins/neurostrata/` (plugin.yaml + Python shim + Node bridge) + `.hermes/plugins/neurostrata/neurostrata.json` (namespace) |
-| OpenClaw                      | `.openclaw/plugins/neurostrata.json`                                                                                                  |
+| OpenClaw                      | `extensions/neurostrata/` in OpenClaw's state folder (`$OPENCLAW_STATE_DIR`, else `~/.openclaw`)                                     |
 | GitHub CLI                    | `.NeuroStrata/plugins/github-cli/copilot-extension.json` (hooks: `.github/hooks/neurostrata.json`)                                    |
 | Antigravity                   | `.NeuroStrata/plugins/antigravity/neurostrata.json` (hooks: `.agents/hooks.json`, under top-level `"neurostrata"` key)                |
 | Cursor / Grok Build           | `.NeuroStrata/plugins/cursor/neurostrata.json` (hooks: `.cursor/hooks.json`, `version: 1`)                                            |
