@@ -261,7 +261,7 @@ pub(crate) async fn renew_seen_at_signing(
         KernelClaimState::EndedByHolderSession => {
             tracing::debug!(
                 task_id = %task_id,
-                "ended claim not revived: past the revive window"
+                "ended claim not revived by this call (a read, or a revive the claim no longer allows)"
             );
             return false;
         }
