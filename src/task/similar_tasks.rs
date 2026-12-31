@@ -89,10 +89,10 @@ pub(crate) async fn find(
         scope: DedupCandidateScope::Task,
     };
     let rows = match store
-        .nearest_by_raw_distance(namespace, vector.to_vec(), query)
+        .nearest_page_by_raw_distance(namespace, vector.to_vec(), query)
         .await
     {
-        Ok(rows) => rows,
+        Ok(page) => page.rows,
         Err(error) => {
             if error.to_string() == crate::traits::TASK_LOOKUP_UNSUPPORTED {
                 return SimilarTasks::Failed(LOOKUP_UNSUPPORTED);
@@ -112,14 +112,18 @@ pub(crate) async fn find(
         picked
             .into_iter()
             .map(|(row, similarity)| {
-                let (title, _) =
+                let (title, cut) =
                     super::truncate_on_grapheme_boundary(&row.payload.content, SIMILAR_TITLE_BYTES);
-                json!({
+                let mut entry = json!({
                     "id": row.id,
                     "title": title,
                     "status": super::gate::task_status_of(&row.payload.metadata).as_str(),
                     "similarity": (similarity * 100.0).round() / 100.0,
-                })
+                });
+                if cut {
+                    entry["title_truncated"] = json!(true);
+                }
+                entry
             })
             .collect(),
     )

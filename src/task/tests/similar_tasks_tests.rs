@@ -98,6 +98,7 @@ async fn a_near_copy_is_created_and_the_reply_lists_the_first() {
         json!("alpha work"),
         "{reply}"
     );
+    assert!(reply["similar_tasks"][0].get("title_truncated").is_none());
     assert_eq!(
         reply["similar_tasks_note"],
         json!(similar_tasks::SIMILAR_TASKS_NOTE)
@@ -376,4 +377,30 @@ async fn the_listed_similarity_is_rounded_and_a_long_title_cut_on_a_grapheme() {
         json!(format!("a{}", cluster.repeat(29))),
         "{reply}"
     );
+    assert_eq!(reply["similar_tasks"][0]["title_truncated"], json!(true));
+}
+
+#[tokio::test]
+async fn a_task_in_another_namespace_is_not_listed() {
+    let store = store_with_namespace("MyProj").await;
+    store.init("Other").await.expect("create the other schema");
+    let payload = MemoryPayload {
+        content: "always use podman".to_string(),
+        user_id: "kenton".to_string(),
+        memory_type: "rule".to_string(),
+        agent_name: None,
+        location: String::new(),
+        location_lines: String::new(),
+        metadata: json!({}),
+    };
+    let id = uuid::Uuid::new_v4().to_string();
+    store
+        .upsert("Other", &id, unit([0.0, 0.0, 1.0, 0.0]), payload)
+        .await
+        .unwrap();
+    let elsewhere = create(&store, json!({"namespace": "Other", "title": "alpha work"})).await;
+    assert!(elsewhere["id"].is_string(), "{elsewhere}");
+    let (_, reply) = create_titled(&store, "alpha work again").await;
+    assert!(reply.get("similar_tasks").is_none(), "{reply}");
+    assert!(reply.get("similar_tasks_error").is_none(), "{reply}");
 }
