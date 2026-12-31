@@ -1689,13 +1689,16 @@ fn check_codex_mcp_server(
             }
             // A project entry may only add settings to the user's.
             CodexRegistration::Partial if is_project && user_entry => {}
-            CodexRegistration::Partial => push_codex_warning(
-                warnings,
-                format!(
-                    "{} has an [mcp_servers.neurostrata] entry with no command or url; fix that file",
-                    path.display()
-                ),
-            ),
+            CodexRegistration::Partial => {
+                user_entry |= !is_project;
+                push_codex_warning(
+                    warnings,
+                    format!(
+                        "{} has an [mcp_servers.neurostrata] entry with no command or url; fix that file",
+                        path.display()
+                    ),
+                );
+            }
             CodexRegistration::Broken(why) => {
                 user_entry |= !is_project;
                 push_codex_warning(warnings, format!("{why}; fix that file"))
@@ -8173,7 +8176,11 @@ export async function lifecycleHookStep(name, event) {
         let warnings = codex_check(tmp.path(), &exe, Some(&user));
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert!(warnings[0].contains("codex-home"), "{warnings:?}");
-        for text in ["[mcp_servers.neurostrata]\ncommand = \"\"\n", "not toml ["] {
+        for text in [
+            "[mcp_servers.neurostrata]\ncommand = \"\"\n",
+            "not toml [",
+            "[mcp_servers.neurostrata]\nenabled = false\n",
+        ] {
             std::fs::write(&user, text).unwrap();
             let warnings = codex_check(tmp.path(), &exe, Some(&user));
             assert_eq!(warnings.len(), 1, "{text}: {warnings:?}");
