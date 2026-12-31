@@ -10119,6 +10119,7 @@ export function resetClientForTesting() {
     clearAllCompactionReports();
     openCodeSessionsHere.clear();
     openCodeChildrenElsewhere.clear();
+    openCodeLastText.clear();
     pluginCtx = null;
     resetState();
 }
@@ -12346,6 +12347,36 @@ export async function reportSessionStart(event, env = process.env) {
 const openCodeSessionsHere = new Set();
 /** Subagent sessions starting in another folder: never reported here. */
 const openCodeChildrenElsewhere = new Set();
+/** The latest finished assistant text per OpenCode session, from
+ *  `session.text.ended`, kept in memory only: the compaction and deletion
+ *  reports carry it as their excerpt, as Claude's carry the transcript's last
+ *  message. Parts of one message are joined; a new message replaces them. */
+const openCodeLastText = new Map();
+const OPEN_CODE_LAST_TEXT_MAX = 200;
+function keepOpenCodeText(session, data) {
+    const text = asString(data.text)?.replace(/\s+/g, ' ').trim();
+    if (!text)
+        return;
+    const message = asString(data.assistantMessageID) ?? '';
+    const held = openCodeLastText.get(session);
+    const joined = held && held.message === message ? `${held.text} ${text}` : text;
+    openCodeLastText.delete(session);
+    openCodeLastText.set(session, {
+        message,
+        text: joined.slice(0, HANDOFF_EXCERPT_MAX)
+    });
+    if (openCodeLastText.size > OPEN_CODE_LAST_TEXT_MAX) {
+        const oldest = openCodeLastText.keys().next().value;
+        if (oldest !== undefined)
+            openCodeLastText.delete(oldest);
+    }
+}
+/** `report` with `text` as its excerpt, when there is one worth sending. */
+function withOpenCodeExcerpt(text, report) {
+    return text && !/^no response requested\.?$/i.test(text)
+        ? { ...report, excerpt: text }
+        : report;
+}
 export function openCodeSessionReport(event, folder, notOurs, sessionDir = folder) {
     const e = asRecord(event);
     const data = asRecord(e.data);
@@ -12360,6 +12391,9 @@ export function openCodeSessionReport(event, folder, notOurs, sessionDir = folde
     if (where && !elsewhere && !openCodeChildrenElsewhere.has(session))
         notOurs.delete(session);
     switch (asString(e.type)) {
+        case 'session.text.ended':
+            keepOpenCodeText(session, data);
+            return undefined;
         case 'session.created': {
             const parent = asString(data.parentID);
             // A created event speaks about the session again: its end no longer holds.
@@ -12398,7 +12432,7 @@ export function openCodeSessionReport(event, folder, notOurs, sessionDir = folde
                 return { ...report, recall_only: true };
             }
             openCodeSessionsHere.add(session);
-            return report;
+            return withOpenCodeExcerpt(openCodeLastText.get(session)?.text, report);
         }
         case 'session.deleted':
             openCodeChildrenElsewhere.delete(session);
@@ -12410,6 +12444,8 @@ export function openCodeSessionReport(event, folder, notOurs, sessionDir = folde
             if (!elsewhere && sessionParents.delete(session))
                 keepSessionParent(folder, session, null);
             startHandoffsToShow.delete(session);
+            const lastText = openCodeLastText.get(session)?.text;
+            openCodeLastText.delete(session);
             pendingStartReports.delete(session);
             startReportsStarted.delete(session);
             clearCompactionReports(session);
@@ -12423,7 +12459,11 @@ export function openCodeSessionReport(event, folder, notOurs, sessionDir = folde
                 return undefined;
             }
             openCodeSessionsHere.delete(session);
-            return { ...base, kind: 'end', reason: 'deleted' };
+            return withOpenCodeExcerpt(lastText, {
+                ...base,
+                kind: 'end',
+                reason: 'deleted'
+            });
         default:
             return undefined;
     }

@@ -1459,6 +1459,76 @@ test('opencode subscribes in initialize and maps end and compaction', async () =
   }
 })
 
+test('opencode compaction and deletion reports carry the last assistant message', async () => {
+  const daemon = await lifecycleDaemon()
+  const root = canonicalTempDir('ns-opencode-excerpt-')
+  mkdirSync(join(root, '.git'))
+  mkdirSync(join(root, '.NeuroStrata'))
+  try {
+    const here = { directory: root }
+    const said = (sessionID, assistantMessageID, ordinal, text) => ({
+      type: 'session.text.ended',
+      data: { sessionID, assistantMessageID, ordinal, text }
+    })
+    await plugin.setup({
+      directory: root,
+      config: {
+        endpoint: daemon.endpoint,
+        namespace: 'LifecycleNs',
+        bearerToken: 't'
+      },
+      event: {
+        subscribe: () =>
+          stream([
+            {
+              type: 'session.created',
+              location: here,
+              data: { sessionID: 'ses_a', location: here }
+            },
+            {
+              type: 'session.created',
+              location: here,
+              data: { sessionID: 'ses_b', location: here }
+            },
+            {
+              type: 'session.created',
+              data: { sessionID: 'ses_c', parentID: 'ses_a', location: here }
+            },
+            said('ses_a', 'msg_1', 0, 'An older answer.'),
+            // Two parts of one message are joined; whitespace is folded.
+            said('ses_a', 'msg_2', 0, 'Fixed the parser,'),
+            said('ses_a', 'msg_2', 1, ' tests\n pass.'),
+            // A subagent's text is its own session's, not its parent's.
+            said('ses_c', 'msg_9', 0, 'Child text.'),
+            {
+              type: 'session.compaction.ended',
+              data: { sessionID: 'ses_a', reason: 'auto', location: here }
+            },
+            said('ses_a', 'msg_3', 0, 'x'.repeat(700)),
+            said('ses_b', 'msg_4', 0, 'No response requested.'),
+            { type: 'session.deleted', data: { sessionID: 'ses_a' } },
+            { type: 'session.deleted', data: { sessionID: 'ses_b' } }
+          ])
+      }
+    })
+    await settle(daemon.reports, 5)
+    assert.deepEqual(
+      daemon.reports.map((r) => [r.kind, r.session_id, r.excerpt]),
+      [
+        ['start', 'ses_a', undefined],
+        ['start', 'ses_b', undefined],
+        ['compact', 'ses_a', 'Fixed the parser, tests pass.'],
+        ['end', 'ses_a', 'x'.repeat(600)],
+        ['end', 'ses_b', undefined]
+      ]
+    )
+  } finally {
+    daemon.close()
+    resetModuleState()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
 test('opencode compaction without an event stream sends the nested report', async () => {
   const daemon = await lifecycleDaemon()
   const root = canonicalTempDir('ns-opencode-nostream-')
