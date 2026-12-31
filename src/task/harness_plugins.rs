@@ -4811,63 +4811,59 @@ fn wire_harness_config(
 
 #[cfg(test)]
 mod tests {
-    /// Agent-facing copies say what the holder check covers: a claim made
-    /// before claims were recorded (no claim object) is not holder-checked
-    /// (`a_legacy_claim_is_not_holder_checked`), and staleness is over 60
-    /// minutes since the holder was last seen, with no claim that any call
-    /// renews it (only some do; the API doc lists them).
+    /// Rule 21abb9a1: the agent-facing copies keep the 60-minute limit main
+    /// stated and the authenticated admin/owner rule for a live takeover, and
+    /// point to NeuroStrata's API doc for everything else; only the API doc
+    /// holds the details (legacy clock, blocked-task route, live-only checks).
     #[test]
-    fn agent_texts_name_legacy_claims_and_the_stale_window() {
+    fn agent_texts_point_to_the_api_doc_for_takeover_details() {
         let agents = include_str!("../../AGENTS.md");
-        for (name, text) in [
-            ("SKILL.md", EMBEDDED_NEUROSTRATA_SKILL_MD),
-            ("AGENTS.md", agents),
-        ] {
-            assert!(
-                text.contains("(no claim object) is not holder-checked"),
-                "{name}"
-            );
-            assert!(
-                text.contains("only some of its calls renew that, listed in NeuroStrata's docs/features-api/mcp-and-http-api.md"),
-                "{name}"
-            );
-            for broad in [
-                "made no call for 60 minutes",
-                "without a call",
-                "about an hour",
-                "within 5 minutes",
-                "calls keep",
-            ] {
-                assert!(!text.contains(broad), "{name}: {broad}");
-            }
-        }
-        // Every embedded copy says what the daemon accepts for a takeover and
-        // what a session without that authority does instead.
+        let api = "NeuroStrata's docs/features-api/mcp-and-http-api.md";
         for (name, text) in [
             ("SKILL.md", EMBEDDED_NEUROSTRATA_SKILL_MD),
             ("NeuroStrata-Task.md", EMBEDDED_NEUROSTRATA_TASK_AGENT_MD),
             ("AGENTS.md", agents),
         ] {
+            assert!(text.contains(api), "{name}");
             assert!(
                 text.contains("only from an authenticated admin or owner principal"),
-                "{name}"
-            );
-            assert!(text.contains("on an in-progress task"), "{name}");
-            assert!(
-                text.contains("a blocked task: move it with `neurostrata_task_update` and a note"),
                 "{name}"
             );
             assert!(
                 text.contains("wait until") && text.contains("ask the owner"),
                 "{name}"
             );
-            for promise in [
+            for detail in [
+                "on an in-progress task",
+                "a blocked task",
+                "since the task's last update",
+                "calls renew",
+                "without a call",
                 "owner says the holding session is gone",
                 "unless the owner said so",
                 "owner's word",
             ] {
-                assert!(!text.contains(promise), "{name}: {promise}");
+                assert!(!text.contains(detail), "{name}: {detail}");
             }
+        }
+        for (name, text) in [
+            ("SKILL.md", EMBEDDED_NEUROSTRATA_SKILL_MD),
+            ("AGENTS.md", agents),
+        ] {
+            assert!(
+                text.contains("about 60 minutes without its holder"),
+                "{name}"
+            );
+        }
+        let doc = include_str!("../../docs/features-api/mcp-and-http-api.md");
+        for detail in [
+            "These checks apply only to a live claim",
+            "a blocked task cannot be claimed: move it with `neurostrata_task_update` and a note",
+            "over 60 minutes after the task's last update",
+            "compaction handoff notes keep that time unchanged",
+            "compared to the second",
+        ] {
+            assert!(doc.contains(detail), "API doc: {detail}");
         }
     }
 
