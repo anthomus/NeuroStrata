@@ -3279,7 +3279,7 @@ pub fn mcp_tools_list_result() -> Value {
                         "include_description": { "type": "boolean", "description": "Return each task's description. Defaults to false." },
                         "include_done": { "type": "boolean", "description": "Include finished tasks in the unfiltered listing." },
                         "include_retired": { "type": "boolean", "description": "Include retired rows (superseded or expired) in the listing. They come back labelled retired: true -- history, not work." },
-                        "include_history": { "type": "boolean", "description": "Return each task's full note history instead of history_count. Defaults to false." },
+                        "include_history": { "type": "boolean", "description": "Return each task's full note history instead of history_count, each note with its index, as in neurostrata_task_get. Defaults to false." },
                         "include_prompt_injection": { "type": "boolean", "description": "Defaults to false: the rows only, with no search. Only an omitted flag on a status: in_progress listing counts as true, because that is the call an older plugin sends for a subagent's Golden Rules. An explicit null is not that call: like false, it keeps the listing short. Pass true to have each in_progress row carry subagent_prompt_injection, rebuilt from current memories with one search per task, which may widen over several rounds: the way to get a claimed task's brief again (a new subagent, or after a compaction), since a repeat claim and task_get do not return it. Add query with the task id, or every in_progress task the other filters keep returns its brief." }
                     },
                     "required": ["namespace"]

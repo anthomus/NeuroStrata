@@ -50281,6 +50281,19 @@ mod tests {
         async fn init(&self, namespace: &str) -> anyhow::Result<()> {
             self.inner.init(namespace).await
         }
+        async fn nearest_by_raw_distance(
+            &self,
+            namespace: &str,
+            vector: Vec<f32>,
+            query: crate::traits::RawDistanceQuery,
+        ) -> anyhow::Result<Vec<crate::traits::RawDistanceCandidate>> {
+            if let Some(message) = &self.fail_raw_distance {
+                anyhow::bail!("{message}");
+            }
+            self.inner
+                .nearest_by_raw_distance(namespace, vector, query)
+                .await
+        }
         async fn nearest_page_by_raw_distance(
             &self,
             namespace: &str,
@@ -50684,7 +50697,14 @@ mod tests {
             let (_, before) = inner.get("MyProj", &id).await.unwrap().unwrap();
             let mut fault = FaultStore::new(inner.clone());
             fault.fail_registry_on_call = Some(2);
-            let store: Arc<dyn VectorStore> = Arc::new(fault);
+            // Count searches too: a refused new claim must not build the
+            // graph context, which searches.
+            let searches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let store: Arc<dyn VectorStore> = Arc::new(SearchCountingStore {
+                inner: Arc::new(fault),
+                searches: searches.clone(),
+                fail: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            });
 
             let reply = handle_task_claim(claim_args(&id), store).await;
             assert!(
@@ -50695,6 +50715,13 @@ mod tests {
                 reply.ends_with("The task was not changed."),
                 "repeat {repeat}: {reply}"
             );
+            if !repeat {
+                assert_eq!(
+                    searches.load(std::sync::atomic::Ordering::SeqCst),
+                    0,
+                    "a refused new claim builds no graph context: {reply}"
+                );
+            }
             let (_, after) = inner.get("MyProj", &id).await.unwrap().unwrap();
             assert_eq!(after.metadata, before.metadata, "repeat {repeat}: {reply}");
         }
