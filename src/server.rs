@@ -15858,7 +15858,13 @@ async fn handle_search_memory(
             if let Err(e) = &lexical_outcome {
                 tracing::warn!("search_lexical blend failed for '{namespace}': {e}");
                 if crate::store::ladybug::is_store_busy(e) {
-                    keyword_busy = keyword_busy.or(Some("lexical-inhouse"));
+                    // The store may already have reported the disk index.
+                    keyword_busy = Some(match keyword_busy {
+                        Some("lexical") | Some("lexical+lexical-inhouse") => {
+                            "lexical+lexical-inhouse"
+                        }
+                        _ => "lexical-inhouse",
+                    });
                 }
             }
             if let Ok(lexical_outcome) = lexical_outcome {
