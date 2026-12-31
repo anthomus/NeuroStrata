@@ -12303,7 +12303,7 @@ async fn task_list_with_warnings(
             );
         }
     };
-    let statuses = task_statuses(&memories);
+    let mut statuses = task_statuses(&memories);
     let committed = committed_follow_ups(&memories);
     let now = chrono::Utc::now().timestamp();
 
@@ -12325,6 +12325,34 @@ async fn task_list_with_warnings(
         },
         None => None,
     };
+    // The bulk listing keeps one generation per bare id, so a blocker of the
+    // listed row can be missing from it; such a blocker is read the way
+    // task_get reads it, so `ready` does not call a done blocker missing.
+    if let Some(row) = &exact_row {
+        for dep in blocked_by_of(&row.payload) {
+            if statuses.contains_key(&dep) {
+                continue;
+            }
+            match resolve_task_row(&store, &namespace, &dep).await {
+                Ok(Some((_, stored, payload))) if payload.memory_type == "task" => {
+                    let blocker = SearchResult {
+                        id: stored,
+                        score: 0.0,
+                        payload,
+                        evidence: None,
+                    };
+                    let status = if gate::is_retired(&blocker.payload.metadata, now) {
+                        Status::Done
+                    } else {
+                        gate::task_status(&blocker)
+                    };
+                    statuses.insert(dep, status);
+                }
+                Ok(_) => {}
+                Err(e) => return format!("ERROR: {e}"),
+            }
+        }
+    }
     let mut tasks: Vec<&SearchResult> = match &id_filter {
         Some(_) => exact_row.iter().filter(|m| gate::is_task(m)).collect(),
         None => memories.iter().filter(|m| gate::is_task(m)).collect(),
@@ -12466,10 +12494,19 @@ async fn task_list_with_warnings(
                     continue;
                 }
             }
-            let vector = load_task(&store, &namespace, &m.id)
-                .await
-                .map(|(_task, vec)| vec)
-                .unwrap_or_default();
+            // With `id`, the reply is that one task's brief, so a failed read
+            // of its vector is an error, not a brief built from no vector.
+            let vector = match load_task(&store, &namespace, &m.id).await {
+                Ok((_task, vec)) => vec,
+                Err(e) if id_filter.is_some() => {
+                    return if e.starts_with("ERROR") {
+                        e
+                    } else {
+                        format!("ERROR: {e}")
+                    };
+                }
+                Err(_) => Vec::new(),
+            };
             let (_hits, prompt) = build_task_graph_context_reusing_rules(
                 &store,
                 &namespace,
@@ -48154,6 +48191,10 @@ mod tests {
         /// Fail the next `reconcile_contains_parents` call once, then forward.
         fail_reconcile_contains_parents_once: std::sync::atomic::AtomicBool,
         fail_get_id: Option<String>,
+        /// Fail reads of this id from the Nth one on (1 = the first), so a
+        /// later read of a row fails after an earlier one worked.
+        fail_get_id_from_call: Option<(String, usize)>,
+        get_id_calls: std::sync::atomic::AtomicUsize,
         /// Fail every `get_many` that reads this namespace.
         fail_get_many_namespace: Option<String>,
         /// A `(namespace, id, payload)` row `get_many` returns for that
@@ -48198,6 +48239,8 @@ mod tests {
                 fail_task_rows: false,
                 fail_reconcile_contains_parents_once: std::sync::atomic::AtomicBool::new(false),
                 fail_get_id: None,
+                fail_get_id_from_call: None,
+                get_id_calls: std::sync::atomic::AtomicUsize::new(0),
                 fail_get_many_namespace: None,
                 get_many_twin: None,
                 fail_namespaces: false,
@@ -48391,6 +48434,17 @@ mod tests {
         ) -> anyhow::Result<Option<(Vec<f32>, MemoryPayload)>> {
             if self.fail_get_id.as_deref() == Some(id) {
                 anyhow::bail!("injected get failure");
+            }
+            if let Some((failing, from)) = &self.fail_get_id_from_call {
+                if failing == id {
+                    let call = self
+                        .get_id_calls
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                        + 1;
+                    if call >= *from {
+                        anyhow::bail!("injected get failure on read {call}");
+                    }
+                }
             }
             self.inner.get(namespace, id).await
         }

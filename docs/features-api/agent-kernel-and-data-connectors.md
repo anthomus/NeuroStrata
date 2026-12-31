@@ -11,7 +11,7 @@ Central Agentic Kernel (`AgentKernel`) unifies workflow lifecycle, cognitive rec
 
 ## Internal Storage Traits
 
-- `TaskStore` (`src/traits.rs`): `TaskSummaryRow { id, payload }`, `load_task_row`, `list_task_rows`, `count_extracted_memories_for_task`.
+- `TaskStore` (`src/traits.rs`): `TaskSummaryRow { id, payload }`, `load_task_row`, `load_task_row_with_id` (the row and the id it is stored under; the default reports the requested id, so a store that follows legacy aliases overrides it), `list_task_rows`, `count_extracted_memories_for_task`.
 - `OntologyStore` (`src/traits.rs`): `list_memories_by_types`, `get_memory_by_id`, `put_scoped_memory`.
 
 ## Principal-Scoped Kernel Ports

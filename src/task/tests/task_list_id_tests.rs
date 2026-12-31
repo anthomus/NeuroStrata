@@ -408,7 +408,7 @@ async fn task_list_id_finds_a_task_through_a_legacy_alias() {
     // directory does and the database leaves nothing behind.
     let dir = tempfile::tempdir().expect("temp dir");
     let ladybug = Arc::new(
-        crate::store::ladybug::LadybugStore::for_testing(&dir.path().join("db"), 4)
+        crate::store::ladybug::LadybugStore::for_testing(dir.path().join("db"), 4)
             .expect("open temp database"),
     );
     let store: Arc<dyn VectorStore> = ladybug.clone();
@@ -438,6 +438,16 @@ async fn task_list_id_finds_a_task_through_a_legacy_alias() {
         );
         assert_eq!(list["tasks"][0]["title"], json!("migrated work"), "{list}");
     }
+    // `query` matches the stored id and text, so with an aliased task it
+    // keeps the row for the stored spelling and drops it for the alias.
+    for (query, kept) in [("t1", vec!["t1"]), ("MyProj::t1", vec![])] {
+        let list = listed(
+            &store,
+            json!({ "namespace": "MyProj", "id": "MyProj::t1", "query": query }),
+        )
+        .await;
+        assert_eq!(listed_ids(&list), kept, "query {query}: {list}");
+    }
     let none = listed(&store, json!({ "namespace": "MyProj", "id": "MyProj::t2" })).await;
     assert_eq!(none["count"], json!(0), "{none}");
     drop(store);
@@ -451,7 +461,7 @@ async fn task_list_id_finds_a_task_through_a_legacy_alias() {
 async fn task_list_id_lists_a_generation_scoped_task_the_bulk_listing_drops() {
     let dir = tempfile::tempdir().expect("temp dir");
     let ladybug = Arc::new(
-        crate::store::ladybug::LadybugStore::for_testing(&dir.path().join("db"), 4)
+        crate::store::ladybug::LadybugStore::for_testing(dir.path().join("db"), 4)
             .expect("open temp database"),
     );
     let store: Arc<dyn VectorStore> = ladybug.clone();
@@ -470,6 +480,8 @@ async fn task_list_id_lists_a_generation_scoped_task_the_bulk_listing_drops() {
         )
         .await;
     }
+    let bulk = listed(&store, json!({ "namespace": "MyProj" })).await;
+    assert_eq!(listed_ids(&bulk), vec!["MyProj::2::t1"], "{bulk}");
 
     for (addressed, title) in [
         ("MyProj::1::t1", "first generation"),
@@ -501,4 +513,73 @@ async fn task_list_id_reports_a_store_error() {
     let reply = handle_task_list(json!({ "namespace": "MyProj", "id": "MyProj-ab" }), store).await;
     assert!(reply.starts_with("ERROR:"), "{reply}");
     assert!(!reply.contains("\"count\":0"), "{reply}");
+}
+
+/// A blocker the bulk listing drops (it keeps one generation per bare id) is
+/// read the way task_get reads it, so a task listed by `id` whose only
+/// blocker is a done older generation is ready.
+#[tokio::test]
+async fn task_list_id_reads_a_blocker_the_bulk_listing_drops() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let ladybug = Arc::new(
+        crate::store::ladybug::LadybugStore::for_testing(dir.path().join("db"), 4)
+            .expect("open temp database"),
+    );
+    let store: Arc<dyn VectorStore> = ladybug.clone();
+    store.init("global").await.expect("create the schema");
+    for (id, task) in [
+        ("MyProj::1::b", json!({ "status": "done", "priority": 1 })),
+        ("MyProj::2::b", json!({ "status": "open", "priority": 1 })),
+        (
+            "MyProj::1::a",
+            json!({ "status": "open", "priority": 1, "blocked_by": ["MyProj::1::b"] }),
+        ),
+    ] {
+        upsert_task_row(&store, "MyProj", id, id, task, json!({})).await;
+    }
+    let bulk = listed(
+        &store,
+        json!({ "namespace": "MyProj", "include_done": true }),
+    )
+    .await;
+    assert!(
+        !listed_ids(&bulk).contains(&"MyProj::1::b"),
+        "the bulk listing drops the done blocker: {bulk}"
+    );
+
+    let list = listed(
+        &store,
+        json!({ "namespace": "MyProj", "id": "MyProj::1::a" }),
+    )
+    .await;
+    assert_eq!(listed_ids(&list), vec!["MyProj::1::a"], "{list}");
+    assert_eq!(list["tasks"][0]["ready"], json!(true), "{list}");
+    let ready = listed(
+        &store,
+        json!({ "namespace": "MyProj", "id": "MyProj::1::a", "ready": true }),
+    )
+    .await;
+    assert_eq!(listed_ids(&ready), vec!["MyProj::1::a"], "{ready}");
+    drop(store);
+    drop(ladybug);
+}
+
+/// With `id`, the reply is that task's brief: when the row's second read
+/// (its vector, for the brief's search) fails after the first worked, the
+/// reply is an error, not a brief built from no vector.
+#[tokio::test]
+async fn task_list_id_reports_a_failed_brief_read() {
+    let inner = store_with_lookalike_ids().await;
+    let store: Arc<dyn VectorStore> = Arc::new(FaultStore {
+        fail_get_id_from_call: Some(("MyProj-ab".to_string(), 2)),
+        ..FaultStore::new(inner)
+    });
+    let reply = handle_task_list(
+        json!({ "namespace": "MyProj", "id": "MyProj-ab", "include_prompt_injection": true }),
+        store,
+    )
+    .await;
+    assert!(reply.starts_with("ERROR"), "{reply}");
+    assert!(reply.contains("injected get failure on read 2"), "{reply}");
+    assert!(!reply.contains("\"tasks\""), "{reply}");
 }

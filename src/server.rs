@@ -3207,7 +3207,7 @@ pub fn mcp_tools_list_result() -> Value {
                         "status": { "type": "string", "enum": ["open", "in_progress", "blocked", "done"], "description": "Only tasks in this state." },
                         "assignee": { "type": "string", "description": "Only tasks claimed by this assignee." },
                         "ready": { "type": "boolean", "description": "Only actionable work: open (not retired), with every blocker done. A retired blocker counts as done -- it is history, unless the row at the end of its supersession chain still carries the work." },
-                        "id": { "type": ["string", "null"], "description": "Only the task with exactly this id, spelled the way neurostrata_task_get finds it; no text match, so an id that is part of another task's id or text lists that one task. It combines with the other filters: a done task still needs include_done or status: done, and a retired one include_retired. An unknown id lists none. Null means not set; a blank id is refused." },
+                        "id": { "type": ["string", "null"], "description": "Only the task with exactly this id, spelled the way neurostrata_task_get finds it; no text match, so an id that is part of another task's id or text lists that one task. It combines with the other filters: a done task still needs include_done or status: done, and a retired one include_retired. An unknown id lists none. A task found through a legacy alias is listed under the id it is stored as, and query matches that stored id. Null means not set. A blank or malformed id is refused with 'ERROR [ID]: ...' text, and an id that is not a string with 'ERROR: ...' text." },
                         "query": { "type": "string", "description": "Only tasks whose id, title or description contains this text: a case-insensitive phrase match, not a search. It combines with the other filters and matches descriptions the rows leave out. Blank means no filter. For one task, use id." },
                         "include_description": { "type": "boolean", "description": "Return each task's description. Defaults to false." },
                         "include_done": { "type": "boolean", "description": "Include finished tasks in the unfiltered listing." },
@@ -30898,16 +30898,21 @@ mod tests {
         );
     }
 
-    /// Task tools report a refused argument as `ERROR:` text in an ordinary
-    /// tool result (no `isError`), and task_list's `id` follows that: a
-    /// malformed or wrong-typed id comes back through dispatch as that text.
+    /// Task tools report a refused argument as error text in an ordinary
+    /// tool result (no `isError`), and task_list's `id` follows that through
+    /// dispatch: a blank or malformed id starts `ERROR [ID]:`, the id
+    /// validator's prefix, and a wrong-typed id starts `ERROR:`.
     #[tokio::test]
     async fn task_list_refuses_a_bad_id_through_dispatch() {
         let (store, _) = store_with_one_rule("probe").await;
         let ingests = Arc::new(crate::ingest_jobs::IngestJobs::new());
-        for (n, id) in [serde_json::json!("has space"), serde_json::json!(7)]
-            .into_iter()
-            .enumerate()
+        for (n, (id, prefix)) in [
+            (serde_json::json!("has space"), "ERROR [ID]: "),
+            (serde_json::json!(""), "ERROR [ID]: "),
+            (serde_json::json!(7), "ERROR: "),
+        ]
+        .into_iter()
+        .enumerate()
         {
             let request = JsonRpcRequest {
                 jsonrpc: "2.0".to_string(),
@@ -30931,7 +30936,7 @@ mod tests {
             let text = response["result"]["content"][0]["text"]
                 .as_str()
                 .unwrap_or_else(|| panic!("text result for {id}: {response}"));
-            assert!(text.starts_with("ERROR"), "{id}: {text}");
+            assert!(text.starts_with(prefix), "{id}: {text}");
             assert!(!text.contains("\"tasks\""), "{id}: {text}");
             assert!(
                 response["result"].get("isError").is_none(),
