@@ -287,8 +287,12 @@ pub(crate) async fn renew_seen_at_signing(
 /// folder the claim is recorded for, and in the caller's folder when that is
 /// another one (where the session runs, or the folder the call named). A
 /// session id is no credential: only the principal the claim was taken under
-/// (or an admin/owner) has a folder signed. Runs under the claim's guard,
-/// before the file lock (the lock order of `SESSION_FILE_LOCK`). A failed or
+/// (or an admin/owner; on a claim that recorded no principal, the anonymous
+/// caller) has a folder signed. Runs under the claim's guard,
+/// before the file lock (the lock order of `SESSION_FILE_LOCK`), so the
+/// guard is held across up to two proof writes and the root refresh, each of
+/// which may wait for the session-file lock; this happens only on a revive,
+/// at most once per ended claim. A failed or
 /// refused write is logged and leaves the revived claim as it is.
 async fn sign_revived_session(
     store: &Arc<dyn VectorStore>,

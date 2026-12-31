@@ -9311,7 +9311,7 @@ async fn record_graph_query_inner(
         // NOTE (spec §6 R6.2): this is the PRE-dispatch legacy path. It writes
         // only the legacy `queries[]` row + the single task stamp above; it must
         // NOT write an `events[]` receipt, because no outcome exists yet. Receipts
-        // are written exclusively by `record_tool_receipt_renewing_in` after the handler returns.
+        // are written exclusively by `record_tool_receipt_renewing_from` after the handler returns.
         tool_receipts::mutate_session_ledger(&ledger_path, &ns, |doc| {
             if let Some(arr) = doc.get_mut("queries").and_then(|v| v.as_array_mut()) {
                 // Legacy rows stay for compatibility; every quality-metric

@@ -2677,6 +2677,9 @@ fn proxy_client() -> reqwest::Client {
 /// decides where the claim is recorded; `cwd` tells the daemon the folder the
 /// session runs in, so it can sign the session's proof there and the
 /// session's own end and compaction reports from that folder are not refused.
+/// A call that can revive the session's ended claim (a graph lookup, whose
+/// receipt renews the claim, or `neurostrata_guard_validate`) gets it beside
+/// an explicit root for the same reason: the revive signs that folder.
 fn inject_proxy_caller_cwd(request: &Value, caller_cwd: Option<&std::path::Path>) -> Value {
     let is_tools_call = request.get("method").and_then(|v| v.as_str()) == Some("tools/call");
     let (Some(cwd_path), true) = (caller_cwd, is_tools_call) else {
@@ -2689,14 +2692,16 @@ fn inject_proxy_caller_cwd(request: &Value, caller_cwd: Option<&std::path::Path>
     else {
         return request.clone();
     };
-    let is_claim = matches!(
-        request
-            .get("params")
-            .and_then(|p| p.get("name"))
-            .and_then(|v| v.as_str()),
-        Some("neurostrata_task_claim" | "neurostrata_task_update")
-    );
-    let roots: &[&str] = if is_claim {
+    let tool = request
+        .get("params")
+        .and_then(|p| p.get("name"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let needs_session_folder = matches!(
+        tool,
+        "neurostrata_task_claim" | "neurostrata_task_update" | "neurostrata_guard_validate"
+    ) || crate::task::snapshot_readiness::GRAPH_TOOLS.contains(&tool);
+    let roots: &[&str] = if needs_session_folder {
         &["cwd"]
     } else {
         &["cwd", "worktree", "project_root"]
@@ -5202,7 +5207,7 @@ fn receipt_session(args: Option<&Value>) -> String {
 /// neither counts on a task nor renews a claim here. The dispatch receipt
 /// renews the named session's claim in the call's `project_root`, else its
 /// folderless pick and its claim in the caller's folder
-/// (`record_tool_receipt_renewing_in`).
+/// (`record_tool_receipt_renewing_from`).
 async fn record_graph_query_for_caller_root(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
@@ -18036,6 +18041,9 @@ mod tests {
         for tool in [
             "neurostrata_task_claim",
             "neurostrata_task_update",
+            "neurostrata_guard_validate",
+            "neurostrata_memories_for_file",
+            "neurostrata_search_memory",
             "neurostrata_task_get",
         ] {
             for key in ["cwd", "worktree", "project_root"] {
@@ -18053,15 +18061,14 @@ mod tests {
                     serde_json::json!("/explicit/root"),
                     "explicit {key} must be preserved"
                 );
-                // A claim naming another root still learns the folder the
-                // session runs in; an explicit cwd is never replaced, and
-                // other tools get no cwd beside an explicit root.
+                // A claim, or a call that can revive one, naming another root
+                // still learns the folder the session runs in; an explicit cwd
+                // is never replaced, and other tools get no cwd beside an
+                // explicit root.
                 let expected = match (tool, key) {
                     (_, "cwd") => serde_json::json!("/explicit/root"),
-                    ("neurostrata_task_claim" | "neurostrata_task_update", _) => {
-                        serde_json::json!(cwd.to_string_lossy())
-                    }
-                    _ => serde_json::Value::Null,
+                    ("neurostrata_task_get", _) => serde_json::Value::Null,
+                    _ => serde_json::json!(cwd.to_string_lossy()),
                 };
                 assert_eq!(
                     out["params"]["arguments"]
