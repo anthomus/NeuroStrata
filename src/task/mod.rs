@@ -10999,7 +10999,7 @@ pub async fn task_claim_with_delivery(
                 Ok(r) => r,
                 Err(e) => {
                     return format!(
-                        "BLOCKED (Registry Ambiguity): task_claim refuses because the namespace registry root is ambiguous/unreadable: {e}"
+                        "BLOCKED (Registry Ambiguity): task_claim refuses because the namespace registry root is ambiguous/unreadable: {e}. Nothing was changed."
                     );
                 }
             };
@@ -11130,6 +11130,20 @@ pub async fn task_claim_with_delivery(
             scope,
         }) => (took_over_worktree, scope_root, scope),
     };
+    // Read before the graph context and the save: a refusal after the save
+    // would report BLOCKED for a claim already committed, and the context
+    // records what this session was sent. The root read here also authorizes
+    // the session-file write after the save; a registry relocation in
+    // between is judged on this read, and the checks fail closed.
+    let explicit_root = explicit_root_arg(&args).map(std::path::PathBuf::from);
+    let registry_root = match registry_project_root(&store, &namespace).await {
+        Ok(r) => r,
+        Err(e) => {
+            return format!(
+                "BLOCKED (Registry Ambiguity): task_claim refuses because the namespace registry root is ambiguous/unreadable: {e}. Nothing was changed."
+            );
+        }
+    };
 
     // No re-read guard here: the per-task claim lock above is held across
     // this save, so no claim-path writer can interleave between the load
@@ -11167,17 +11181,6 @@ pub async fn task_claim_with_delivery(
         );
         obj.insert(CLAIM_PRINCIPAL_KEY.to_string(), record);
     }
-    // Read before the save: a refusal after it would report BLOCKED for a
-    // claim already committed.
-    let explicit_root = explicit_root_arg(&args).map(std::path::PathBuf::from);
-    let registry_root = match registry_project_root(&store, &namespace).await {
-        Ok(r) => r,
-        Err(e) => {
-            return format!(
-                "BLOCKED (Registry Ambiguity): task_claim refuses because the namespace registry root is ambiguous/unreadable: {e}"
-            );
-        }
-    };
     // Sanitize before saving: drop entries whose row visibility/retirement
     // cannot be verified.
     task.payload = task_payload_without_retired_entries(&store, &namespace, &task.payload).await;
@@ -12160,14 +12163,16 @@ pub async fn handle_task_update(
     let finished = from == Status::InProgress && task.status() != Status::InProgress;
     let should_refresh = !finished && effective_session.is_some() && (new_claim || blocked_return);
     // The refresh's roots are read before the save: a refusal after it would
-    // report BLOCKED for a claim already committed.
+    // report BLOCKED for a claim already committed. They also authorize the
+    // session-file write after the save; a registry relocation in between is
+    // judged on this read, and the checks fail closed.
     let refresh_roots = if should_refresh {
         let explicit_root = explicit_root_arg(&args).map(std::path::PathBuf::from);
         let registry_root = match registry_project_root(&store, &namespace).await {
             Ok(r) => r,
             Err(e) => {
                 return format!(
-                    "BLOCKED (Registry Ambiguity): task_update refuses because the namespace registry root is ambiguous/unreadable: {e}"
+                    "BLOCKED (Registry Ambiguity): task_update refuses because the namespace registry root is ambiguous/unreadable: {e}. Nothing was changed."
                 );
             }
         };
@@ -12183,7 +12188,7 @@ pub async fn handle_task_update(
             Ok(r) => r,
             Err(e) => {
                 return format!(
-                    "BLOCKED (Registry Ambiguity): task_update refuses because the task scope is ambiguous/unreadable: {e}"
+                    "BLOCKED (Registry Ambiguity): task_update refuses because the task scope is ambiguous/unreadable: {e}. Nothing was changed."
                 );
             }
         };
