@@ -2151,8 +2151,9 @@ enum WalkEnd {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct WalkReport {
     end: WalkEnd,
-    /// Some id on the way named no row, or a row read did not keep the chain
-    /// whole ([`row_keeps_chain_whole`]), so the task tree above it is unknown.
+    /// Some id on the way named no row, a row read did not keep the chain
+    /// whole ([`row_keeps_chain_whole`]), or retired rows name each other as
+    /// successors, so the task tree above them is unknown.
     saw_missing: bool,
 }
 
@@ -2172,6 +2173,9 @@ async fn walk_ancestors(
     use std::ops::ControlFlow;
     let now = chrono::Utc::now().timestamp();
     let mut saw_missing = false;
+    // Each retired row read, by the id it was reached under, and the
+    // successor it names: a loop among these reaches no live row.
+    let mut successors: HashMap<String, String> = HashMap::new();
     let mut seen: HashSet<String> = HashSet::new();
     seen.insert(start.to_string());
     if visit(start).is_break() {
@@ -2223,6 +2227,9 @@ async fn walk_ancestors(
         if !row_keeps_chain_whole(&row, retired) {
             saw_missing = true;
         }
+        if let Some(next) = successor {
+            successors.insert(current.clone(), next.to_string());
+        }
         let parents: Box<dyn Iterator<Item = &str>> = if retired {
             Box::new(successor.into_iter())
         } else {
@@ -2248,9 +2255,28 @@ async fn walk_ancestors(
             queue.push_back((next.to_string(), depth + 1));
         }
     }
+    if successor_loop(&successors) {
+        saw_missing = true;
+    }
     Ok(WalkReport {
         end: WalkEnd::Done,
         saw_missing,
+    })
+}
+
+/// Whether following the successors of retired rows from any of them comes
+/// back to a row already passed, so that chain never reaches a live row.
+fn successor_loop(successors: &HashMap<String, String>) -> bool {
+    successors.keys().any(|from| {
+        let mut passed: HashSet<&str> = HashSet::new();
+        let mut at = from.as_str();
+        while let Some(next) = successors.get(at) {
+            if !passed.insert(at) {
+                return true;
+            }
+            at = next.as_str();
+        }
+        false
     })
 }
 
@@ -2261,7 +2287,8 @@ const SIMILAR_CHECK_ANCESTOR_BUDGET: usize = 64;
 /// The new task's effective parent and every ancestor above it, for the
 /// duplicate check to leave out. Any doubt ends the check instead of leaving a
 /// partial list: a store error, a missing row, a row that does not keep the
-/// chain whole ([`row_keeps_chain_whole`]), the depth bound or more than
+/// chain whole ([`row_keeps_chain_whole`]), a loop of successors, the depth
+/// bound or more than
 /// `SIMILAR_CHECK_ANCESTOR_BUDGET` distinct ids.
 pub(crate) async fn ancestor_ids_for_check(
     store: &Arc<dyn VectorStore>,
@@ -2356,9 +2383,9 @@ async fn resolve_parent_task(
 /// Whether `start` is `target` or sits below it in the task tree: the walk a
 /// parent move uses to refuse making a task its own ancestor. Each step reads
 /// the stored parent links, following a retired row to its live replacement so
-/// a replaced link cannot hide the tree; the walk is bounded and cycle-safe,
-/// and a missing or non-task row ends it (no loop can be proven through a
-/// broken tree). Exceeding the parent-chain depth bound fails closed.
+/// a replaced link cannot hide the tree; the walk is bounded and cycle-safe.
+/// A missing row ends that branch; a non-task row's parent links are still
+/// followed. Exceeding the parent-chain depth bound fails closed.
 async fn task_is_within(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
@@ -23227,11 +23254,30 @@ mod tests {
                 json!({"valid_to": 1, "superseded_by": 7}),
                 false,
             ),
+            (
+                "retired, naming itself",
+                json!({"valid_to": 1, "superseded_by": "{start}"}),
+                false,
+            ),
+            (
+                "retired, in a loop with another retired row",
+                json!({"valid_to": 1, "superseded_by": "{root}", "root_retired_back": true}),
+                false,
+            ),
+            (
+                "a parent and its live replacement both listed",
+                json!({"contained_by": ["{old}", "{root}"]}),
+                true,
+            ),
         ];
         for (case, fields, whole) in cases {
             let store = store_with_namespace("MyProj").await;
             let root = create_task(&store, "MyProj", "root", 2).await;
             let start = create_task(&store, "MyProj", "start", 2).await;
+            // A retired row whose live replacement is the root.
+            let old = create_task(&store, "MyProj", "old", 2).await;
+            set_meta(&store, &old, "valid_to", json!(1)).await;
+            set_meta(&store, &old, "superseded_by", json!(root.clone())).await;
             let (vector, mut rule) = store.get("MyProj", &root).await.unwrap().unwrap();
             rule.memory_type = "rule".to_string();
             store
@@ -23242,11 +23288,15 @@ mod tests {
                 .unwrap()
                 .replace("{root}", &root)
                 .replace("{rule}", "myproj-rule-1")
-                .replace("{start}", &start);
+                .replace("{start}", &start)
+                .replace("{old}", &old);
             let fields: Map<String, Value> = serde_json::from_str(&fields).unwrap();
             for (key, value) in fields {
                 if key == "root_back" {
                     set_meta(&store, &root, "contained_by", json!([start.clone()])).await;
+                } else if key == "root_retired_back" {
+                    set_meta(&store, &root, "valid_to", json!(1)).await;
+                    set_meta(&store, &root, "superseded_by", json!(start.clone())).await;
                 } else {
                     set_meta(&store, &start, &key, value).await;
                 }
