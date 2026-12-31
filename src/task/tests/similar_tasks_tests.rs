@@ -283,6 +283,21 @@ async fn an_empty_title_vector_gives_the_fixed_message() {
     }
 }
 
+/// The lookup uses the page form: a store that serves only that form, and
+/// refuses the list form as the trait default does, still lists the match.
+#[tokio::test]
+async fn a_store_serving_only_the_page_form_lists_similar_tasks() {
+    let inner = store_with_namespace("MyProj").await;
+    let (first, _) = create_titled(&inner, "alpha work").await;
+    let page_only: Arc<dyn VectorStore> = Arc::new(FaultStore {
+        refuse_list_raw_distance: true,
+        ..FaultStore::new(inner.clone())
+    });
+    let (_, reply) = create_titled(&page_only, "alpha work again").await;
+    assert!(reply.get("similar_tasks_error").is_none(), "{reply}");
+    assert_eq!(listed(&reply), vec![(first.as_str(), "open")], "{reply}");
+}
+
 #[tokio::test]
 async fn a_failed_lookup_creates_the_task_with_the_fixed_message() {
     let inner = store_with_namespace("MyProj").await;

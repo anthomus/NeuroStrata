@@ -50168,6 +50168,9 @@ mod tests {
         inner: Arc<dyn VectorStore>,
         /// Fail the raw-distance lookup with this text.
         fail_raw_distance: Option<String>,
+        /// Refuse the list form of the raw-distance lookup as a store that
+        /// serves only the page form does (the trait default).
+        refuse_list_raw_distance: bool,
         arm_list_failure_on_upsert: Option<String>,
         arm_list_failure_after_commit: bool,
         list_armed: std::sync::atomic::AtomicBool,
@@ -50240,6 +50243,7 @@ mod tests {
             FaultStore {
                 inner,
                 fail_raw_distance: None,
+                refuse_list_raw_distance: false,
                 arm_list_failure_on_upsert: None,
                 arm_list_failure_after_commit: false,
                 list_armed: std::sync::atomic::AtomicBool::new(false),
@@ -50289,6 +50293,9 @@ mod tests {
         ) -> anyhow::Result<Vec<crate::traits::RawDistanceCandidate>> {
             if let Some(message) = &self.fail_raw_distance {
                 anyhow::bail!("{message}");
+            }
+            if self.refuse_list_raw_distance {
+                anyhow::bail!(crate::traits::TASK_LOOKUP_UNSUPPORTED);
             }
             self.inner
                 .nearest_by_raw_distance(namespace, vector, query)
