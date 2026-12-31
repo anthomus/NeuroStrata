@@ -669,6 +669,51 @@ async fn a_create_under_a_broken_parent_chain_is_created_with_the_fixed_message(
 }
 
 #[tokio::test]
+async fn a_retired_ancestor_with_no_successor_gives_the_fixed_message() {
+    let store = store_with_namespace("MyProj").await;
+    let root = create(
+        &store,
+        json!({"namespace": "MyProj", "title": "alpha work"}),
+    )
+    .await;
+    let root_id = root["id"].as_str().unwrap();
+    let gone = create(
+        &store,
+        json!({"namespace": "MyProj", "title": "alpha work", "parent_id": root_id}),
+    )
+    .await;
+    let gone_id = gone["id"].as_str().unwrap();
+    let parent = create(&store, json!({"namespace": "MyProj", "title": "beta work"})).await;
+    let parent_id = parent["id"].as_str().unwrap();
+    // The middle task expired with no successor; it still names the root.
+    let (vector, mut payload) = store.get("MyProj", gone_id).await.unwrap().unwrap();
+    payload.metadata["valid_to"] = json!(1);
+    store
+        .upsert("MyProj", gone_id, vector, payload)
+        .await
+        .unwrap();
+    let (vector, mut payload) = store.get("MyProj", parent_id).await.unwrap().unwrap();
+    payload.metadata["contained_by"] = json!([gone_id]);
+    store
+        .upsert("MyProj", parent_id, vector, payload)
+        .await
+        .unwrap();
+    // The root is an ancestor the walk cannot reach, so it must not hold
+    // this back.
+    let reply = create(
+        &store,
+        json!({"namespace": "MyProj", "title": "alpha work", "parent_id": parent_id}),
+    )
+    .await;
+    assert_eq!(reply["created"], json!(true), "{reply}");
+    assert_eq!(
+        reply["similar_tasks_error"],
+        json!(similar_tasks::PARENT_CHAIN_UNREADABLE),
+        "{reply}"
+    );
+}
+
+#[tokio::test]
 async fn a_parent_link_that_is_not_an_id_gives_the_fixed_message() {
     let store = store_with_namespace("MyProj").await;
     create(

@@ -2115,20 +2115,22 @@ fn normalized_successor(metadata: &Value) -> Option<&str> {
         .filter(|next| !next.is_empty())
 }
 
-/// Whether the link a walk follows from this row holds something other than
-/// ids: a retired row's `superseded_by`, or a live row's `contained_by` (one
-/// id or a list of ids). Null or absent is no link; a blank string names none.
-fn links_unreadable(metadata: &Value, retired: bool) -> bool {
-    if retired {
-        return !matches!(
-            metadata.get("superseded_by"),
-            None | Some(Value::Null) | Some(Value::String(_))
-        );
+/// Whether a row read on the walk leaves the task tree above it fully known:
+/// its metadata parsed, it is a task, and each link the walk needs is absent,
+/// blank or an id. A live row needs its `contained_by` (one id or a list of
+/// ids); a retired row is followed only to its successor, so it needs a
+/// `superseded_by` that names one.
+fn row_keeps_chain_whole(row: &MemoryPayload, retired: bool) -> bool {
+    if crate::rebac::is_damaged_metadata(&row.metadata) || row.memory_type != "task" {
+        return false;
     }
-    match metadata.get("contained_by") {
-        None | Some(Value::Null) | Some(Value::String(_)) => false,
-        Some(Value::Array(ids)) => ids.iter().any(|id| !id.is_string()),
-        Some(_) => true,
+    if retired {
+        return normalized_successor(&row.metadata).is_some();
+    }
+    match row.metadata.get("contained_by") {
+        None | Some(Value::Null) | Some(Value::String(_)) => true,
+        Some(Value::Array(ids)) => ids.iter().all(Value::is_string),
+        Some(_) => false,
     }
 }
 
@@ -2149,9 +2151,8 @@ enum WalkEnd {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct WalkReport {
     end: WalkEnd,
-    /// Some id on the way named no row, a row that is not a task, a row whose
-    /// metadata could not be read, or a row whose parent or successor link is
-    /// not a string (so the task tree above it is unknown).
+    /// Some id on the way named no row, or a row read did not keep the chain
+    /// whole ([`row_keeps_chain_whole`]), so the task tree above it is unknown.
     saw_missing: bool,
 }
 
@@ -2188,42 +2189,38 @@ async fn walk_ancestors(
                 saw_missing,
             });
         }
-        let row = match crate::server::lookup_effective_row(store.as_ref(), namespace, &current)
-            .await
-        {
-            Ok(Some((effective, _, row))) => {
-                if effective != current && seen.insert(effective.clone()) {
-                    if budget.is_some_and(|limit| seen.len() > limit) {
-                        return Ok(WalkReport {
-                            end: WalkEnd::OverBudget,
-                            saw_missing,
-                        });
+        let row =
+            match crate::server::lookup_effective_row(store.as_ref(), namespace, &current).await {
+                Ok(Some((effective, _, row))) => {
+                    if effective != current && seen.insert(effective.clone()) {
+                        if budget.is_some_and(|limit| seen.len() > limit) {
+                            return Ok(WalkReport {
+                                end: WalkEnd::OverBudget,
+                                saw_missing,
+                            });
+                        }
+                        if let ControlFlow::Break(()) = visit(&effective) {
+                            return Ok(WalkReport {
+                                end: WalkEnd::Stopped,
+                                saw_missing,
+                            });
+                        }
                     }
-                    if let ControlFlow::Break(()) = visit(&effective) {
-                        return Ok(WalkReport {
-                            end: WalkEnd::Stopped,
-                            saw_missing,
-                        });
-                    }
+                    row
                 }
-                if crate::rebac::is_damaged_metadata(&row.metadata) || row.memory_type != "task" {
+                Ok(None) => {
                     saw_missing = true;
+                    continue;
                 }
-                row
-            }
-            Ok(None) => {
-                saw_missing = true;
-                continue;
-            }
-            Err(e) => return Err(format!("ERROR: could not read the task tree: {}", e)),
-        };
+                Err(e) => return Err(format!("ERROR: could not read the task tree: {}", e)),
+            };
         let retired = gate::is_retired(&row.metadata, now);
         let successor = if retired {
             normalized_successor(&row.metadata)
         } else {
             None
         };
-        if links_unreadable(&row.metadata, retired) {
+        if !row_keeps_chain_whole(&row, retired) {
             saw_missing = true;
         }
         let parents: Box<dyn Iterator<Item = &str>> = if retired {
@@ -2263,9 +2260,9 @@ const SIMILAR_CHECK_ANCESTOR_BUDGET: usize = 64;
 
 /// The new task's effective parent and every ancestor above it, for the
 /// duplicate check to leave out. Any doubt ends the check instead of leaving a
-/// partial list: a store error, a missing row, a row that is not a task, a
-/// row whose metadata or parent or successor link cannot be read, the depth
-/// bound or more than `SIMILAR_CHECK_ANCESTOR_BUDGET` distinct ids.
+/// partial list: a store error, a missing row, a row that does not keep the
+/// chain whole ([`row_keeps_chain_whole`]), the depth bound or more than
+/// `SIMILAR_CHECK_ANCESTOR_BUDGET` distinct ids.
 pub(crate) async fn ancestor_ids_for_check(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
@@ -23101,10 +23098,10 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.contains("no live successor"), "{err}");
-        let ids = ancestor_ids_for_check(&store, "MyProj", &old)
+        // Not followed, so the tree above it is unknown.
+        assert!(ancestor_ids_for_check(&store, "MyProj", &old)
             .await
-            .unwrap();
-        assert_eq!(ids, vec![old.clone()]);
+            .is_err());
     }
 
     #[tokio::test]
@@ -23172,37 +23169,91 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_parent_entry_that_is_not_an_id_ends_the_check() {
-        let store = store_with_namespace("MyProj").await;
-        let root = create_task(&store, "MyProj", "root", 2).await;
-        let hub = create_task(&store, "MyProj", "hub", 2).await;
-        for bad in [json!(7), json!(null), json!({"id": "x"})] {
-            let entries = vec![json!(root.clone()), bad.clone()];
-            set_meta(&store, &hub, "contained_by", Value::Array(entries)).await;
-            assert!(
-                ancestor_ids_for_check(&store, "MyProj", &hub)
-                    .await
-                    .is_err(),
-                "{bad}"
-            );
+    async fn the_duplicate_check_takes_a_chain_as_whole_only_when_every_row_is() {
+        // (case, what the start row holds, whether the chain is whole).
+        // "{root}", "{rule}" and "{start}" stand for those rows' ids.
+        let cases: Vec<(&str, Value, bool)> = vec![
+            ("one parent", json!({"contained_by": "{root}"}), true),
+            (
+                "a list of parents",
+                json!({"contained_by": ["{root}"]}),
+                true,
+            ),
+            ("no parent", json!({}), true),
+            ("a null parent", json!({"contained_by": null}), true),
+            (
+                "a blank parent",
+                json!({"contained_by": ["", "{root}"]}),
+                true,
+            ),
+            (
+                "a cycle",
+                json!({"contained_by": ["{root}"], "root_back": true}),
+                true,
+            ),
+            ("a self-link", json!({"contained_by": ["{start}"]}), true),
+            (
+                "a missing parent",
+                json!({"contained_by": ["myproj-gone"]}),
+                false,
+            ),
+            ("a number in the list", json!({"contained_by": [7]}), false),
+            ("a null in the list", json!({"contained_by": [null]}), false),
+            ("an object", json!({"contained_by": {"id": "x"}}), false),
+            ("a bare number", json!({"contained_by": 7}), false),
+            (
+                "a parent that is not a task",
+                json!({"contained_by": "{rule}"}),
+                false,
+            ),
+            (
+                "unreadable metadata",
+                json!({crate::rebac::DAMAGED_METADATA_SENTINEL_KEY: true}),
+                false,
+            ),
+            (
+                "retired, successor named",
+                json!({"valid_to": 1, "superseded_by": "{root}"}),
+                true,
+            ),
+            ("retired, no successor", json!({"valid_to": 1}), false),
+            (
+                "retired, no successor, parents named",
+                json!({"valid_to": 1, "contained_by": ["{root}"]}),
+                false,
+            ),
+            (
+                "retired, successor not an id",
+                json!({"valid_to": 1, "superseded_by": 7}),
+                false,
+            ),
+        ];
+        for (case, fields, whole) in cases {
+            let store = store_with_namespace("MyProj").await;
+            let root = create_task(&store, "MyProj", "root", 2).await;
+            let start = create_task(&store, "MyProj", "start", 2).await;
+            let (vector, mut rule) = store.get("MyProj", &root).await.unwrap().unwrap();
+            rule.memory_type = "rule".to_string();
+            store
+                .upsert("MyProj", "myproj-rule-1", vector, rule)
+                .await
+                .unwrap();
+            let fields = serde_json::to_string(&fields)
+                .unwrap()
+                .replace("{root}", &root)
+                .replace("{rule}", "myproj-rule-1")
+                .replace("{start}", &start);
+            let fields: Map<String, Value> = serde_json::from_str(&fields).unwrap();
+            for (key, value) in fields {
+                if key == "root_back" {
+                    set_meta(&store, &root, "contained_by", json!([start.clone()])).await;
+                } else {
+                    set_meta(&store, &start, &key, value).await;
+                }
+            }
+            let result = ancestor_ids_for_check(&store, "MyProj", &start).await;
+            assert_eq!(result.is_ok(), whole, "{case}: {result:?}");
         }
-    }
-
-    #[tokio::test]
-    async fn an_ancestor_that_is_not_a_task_ends_the_check() {
-        let store = store_with_namespace("MyProj").await;
-        let hub = create_task(&store, "MyProj", "hub", 2).await;
-        let (vector, mut payload) = store.get("MyProj", &hub).await.unwrap().unwrap();
-        payload.memory_type = "rule".to_string();
-        let rule_id = "myproj-rule-1";
-        store
-            .upsert("MyProj", rule_id, vector, payload)
-            .await
-            .unwrap();
-        set_meta(&store, &hub, "contained_by", json!(rule_id)).await;
-        assert!(ancestor_ids_for_check(&store, "MyProj", &hub)
-            .await
-            .is_err());
     }
 
     #[tokio::test]
