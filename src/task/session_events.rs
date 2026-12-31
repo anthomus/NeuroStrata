@@ -42,11 +42,6 @@ pub const HANDOFF_MAX_PATHS: usize = 20;
 /// P3-8): a longer string from the shared queries ledger is not a path the
 /// session looked up, it is planted text, and is dropped.
 pub const HANDOFF_MAX_PATH_CHARS: usize = 512;
-/// The most handoffs one start reply or snapshot names (P3-17).
-pub const HANDOFF_MAX_ITEMS: usize = 20;
-/// How long after a claim ended its handoff note may still be shown to
-/// other sessions in the folder (P2-7): the revive bound, not forever.
-pub const HANDOFF_DISCLOSE_MAX_AGE_SECS: i64 = claim::REVIVE_MAX_AGE_SECS;
 /// Clock-skew bound for client event stamps (F0411): a queued report
 /// flushed late keeps its event time, but only within this skew window —
 /// bounded by skew, not a flat day, so a stale (e.g. 23h-old) event time
@@ -688,7 +683,7 @@ pub(crate) async fn handle_session_event_at(
                 }
             };
             let mut out = did.into_reply();
-            out["handoffs"] = json!(handoffs_for(&rows, session, &root.to_string_lossy(), now));
+            out["handoffs"] = json!(handoffs_for(&rows, session, &root.to_string_lossy()));
             return out;
         }
         SessionEventKind::End => {
@@ -734,7 +729,7 @@ pub(crate) async fn handle_session_event_at(
                 }
             };
             let mut out = did.into_reply();
-            out["handoffs"] = json!(handoffs_for(&rows, session, &root.to_string_lossy(), now));
+            out["handoffs"] = json!(handoffs_for(&rows, session, &root.to_string_lossy()));
             return out;
         }
     }
@@ -2137,40 +2132,36 @@ pub(crate) fn latest_handoff(row: &SearchResult) -> Option<Value> {
     }))
 }
 
-/// The handoffs a session starting in `folder` should see: its own claimed
-/// tasks' (including one it inherited by handover), and those of in-progress
-/// tasks in the folder whose claim ended recently. Never a task another
-/// session holds, never a folder's ended claim older than
-/// [`HANDOFF_DISCLOSE_MAX_AGE_SECS`] (P2-7), and never the caller's own
-/// ended claim as a folder handoff — that is its active task, not a
-/// disclosure (P3-16). The claim's folder comes from the one derivation,
-/// `scope_of` (P3-11); a live claim whose holder names the session and
-/// records no folder counts everywhere, an ended one only counts in its
-/// folder. At
-/// most [`HANDOFF_MAX_ITEMS`] entries (P3-17).
+/// The handoff a session starting in `folder` should see, at most one (owner
+/// rule edbb7dd8): the newest handoff note of the task
+/// [`super::resolve::active_task_for`] picks among its own live claims here
+/// (one that records no folder counts everywhere), else among the folder's
+/// claims that their holder's own session ended, however long ago. Never a
+/// task another session holds, and never the caller's own ended claim as a
+/// folder handoff — that is its active task, not a disclosure (P3-16). The
+/// claim's folder comes from the one derivation, `scope_of` (P3-11). A
+/// picked task with no handoff note shows none.
 ///
 /// F0534 (#746): the ended arm is deliberately FOLDER-scoped, not
 /// holder-scoped. An ended claim is free work: its handoff is disclosed to
 /// whoever starts in that folder, whichever session held it before, and is
 /// withheld from a starter in another folder even when the old holder is the
-/// starting session. The earlier RETIRED disposition claimed holder scoping;
-/// this note re-scopes it.
-pub(crate) fn handoffs_for(
-    rows: &[SearchResult],
-    session: &str,
-    folder: &str,
-    now: i64,
-) -> Vec<Value> {
-    let mut out = Vec::new();
-    for row in rows {
+/// starting session.
+///
+/// The one-hour limit that #730 put on the ended arm (P2-7) is gone: the
+/// next day's session must still get the handoff, and any session can read
+/// the same note with `neurostrata_task_get`. Showing one, not every match,
+/// keeps old unfinished tasks out of the context.
+pub(crate) fn handoffs_for(rows: &[SearchResult], session: &str, folder: &str) -> Vec<Value> {
+    let shown = |row: &SearchResult| {
         if gate::task_status(row) != Status::InProgress {
-            continue;
+            return false;
         }
         let Some(value) = row.payload.metadata.get("task") else {
-            continue;
+            return false;
         };
         let Some(c) = claim::read_claim(value) else {
-            continue;
+            return false;
         };
         let worktree = claim::scope_of(Some(value)).1.filter(|w| !w.is_empty());
         let in_folder = worktree
@@ -2179,24 +2170,18 @@ pub(crate) fn handoffs_for(
         let own = c.ended.is_none()
             && c.holder.session_id == session
             && (worktree.is_none() || in_folder);
-        let ended_here = c.ended.is_some()
-            && c.holder.session_id != session
-            && in_folder
-            && c.ended
-                .as_ref()
-                .and_then(|e| gate::age_of_timestamp(&e.at, now))
-                .is_some_and(|age| (0..=HANDOFF_DISCLOSE_MAX_AGE_SECS).contains(&age));
-        if !(own || ended_here) {
-            continue;
-        }
-        if let Some(h) = latest_handoff(row) {
-            out.push(h);
-            if out.len() >= HANDOFF_MAX_ITEMS {
-                break;
-            }
-        }
-    }
-    out
+        let ended_here = c.ended.is_some() && c.holder.session_id != session && in_folder;
+        own || ended_here
+    };
+    let caller = super::resolve::Caller {
+        session_id: session,
+        folder: Some(folder),
+        agent_id: None,
+    };
+    super::resolve::active_task_for(rows, &caller, shown)
+        .and_then(latest_handoff)
+        .into_iter()
+        .collect()
 }
 
 #[cfg(test)]

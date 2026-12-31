@@ -242,80 +242,62 @@ fn handoff_row(
     }
 }
 
-/// F0419: handoff snapshot ordering preserves input order (no recency sort).
+/// Owner rule edbb7dd8: a session start shows one handoff at most, with no
+/// age limit. A session without a task gets the latest claim in its folder
+/// that its holder's own session ended, however long ago; a session with a
+/// task gets only that task's.
 #[test]
-fn handoff_snapshot_ordering_preserves_input_order() {
-    let older = handoff_row("t-older", "ses-a", Some("/repo/one"), Some(NOW - 10), NOW);
-    let newer = handoff_row("t-newer", "ses-b", Some("/repo/one"), Some(NOW - 1), NOW);
-    // newer appears first in input; output must not re-sort by recency.
-    let shown = handoffs_for(&[newer, older], "ses-x", "/repo/one", NOW);
-    let ids: Vec<&str> = shown.iter().filter_map(|h| h["task_id"].as_str()).collect();
-    assert_eq!(ids, vec!["t-newer", "t-older"], "input order preserved");
-}
-
-/// P2-7/P3-16/P3-17: handoff disclosure is folder-checked, age-bounded,
-/// capped, and never lists the caller's own ended claim as a handoff.
-#[test]
-fn handoffs_for_bounds_disclosure_by_folder_age_and_count() {
-    let recent = handoff_row("t-recent", "ses-a", Some("/repo/one"), Some(NOW - 10), NOW);
+fn handoffs_for_shows_one_handoff_with_no_age_limit() {
+    const DAY: i64 = 86_400;
+    let ids = |shown: &[Value]| -> Vec<String> {
+        shown
+            .iter()
+            .filter_map(|h| h["task_id"].as_str().map(str::to_string))
+            .collect()
+    };
+    // Claimed and ended two days ago: the next day's session still gets it.
     let old = handoff_row(
         "t-old",
         "ses-a",
         Some("/repo/one"),
-        Some(NOW - HANDOFF_DISCLOSE_MAX_AGE_SECS - 1),
-        NOW,
+        Some(NOW - 2 * DAY),
+        NOW - 2 * DAY,
     );
+    let shown = handoffs_for(std::slice::from_ref(&old), "ses-new", "/repo/one");
+    assert_eq!(ids(&shown), vec!["t-old"], "{shown:?}");
+    assert_eq!(shown[0]["title"], json!("title of t-old"));
+    assert_eq!(shown[0]["reason"], json!("end"));
+    assert!(shown[0]["at"].is_string(), "it carries its date: {shown:?}");
+
+    // Two ended claims in the folder: only the latest claim's handoff.
+    let newer = handoff_row("t-newer", "ses-b", Some("/repo/one"), Some(NOW - 10), NOW);
+    let shown = handoffs_for(&[old.clone(), newer.clone()], "ses-new", "/repo/one");
+    assert_eq!(ids(&shown), vec!["t-newer"], "{shown:?}");
+
+    // A session with its own task sees only that task's handoff, even when
+    // a later claim in the folder ended. A live claim with no folder counts
+    // as its own (#746: a stored empty worktree is no folder).
+    let own = handoff_row("t-own", "ses-new", Some(""), None, NOW - DAY);
+    let shown = handoffs_for(&[newer, own, old.clone()], "ses-new", "/repo/one");
+    assert_eq!(ids(&shown), vec!["t-own"], "{shown:?}");
+
+    // Never a task another session holds, an ended claim in another folder,
+    // or the caller's own claim in another folder.
+    let held = handoff_row("t-held", "ses-b", Some("/repo/one"), None, NOW);
+    let elsewhere = handoff_row("t-x", "ses-b", Some("/repo/two"), Some(NOW - 10), NOW);
     let own_elsewhere = handoff_row("t-own-x", "ses-new", Some("/repo/two"), None, NOW);
-    let own_empty = handoff_row("t-own-empty", "ses-new", Some(""), None, NOW);
+    let shown = handoffs_for(&[held, elsewhere, own_elsewhere], "ses-new", "/repo/one");
+    assert!(shown.is_empty(), "{shown:?}");
+
+    // The caller's own ended claim is not a folder handoff (P3-16), so it
+    // does not hide another session's ended claim here.
     let own_ended = handoff_row(
         "t-own-ended",
         "ses-new",
         Some("/repo/one"),
-        Some(NOW - 10),
+        Some(NOW - 5),
         NOW,
     );
-    // A second, younger handover row is placed BEFORE the older one in
-    // the input: the output must keep input order (no recency sort), so
-    // the permutation is pinned rather than one item's presence.
-    let younger = handoff_row("t-younger", "ses-b", Some("/repo/one"), Some(NOW - 1), NOW);
-    // F0534 (#746): the ended arm is folder-scoped, not holder-scoped.
-    // Another holder's ended claim in this folder is disclosed; the same
-    // starting session's ended claim in another folder is not.
-    let other_ended_elsewhere =
-        handoff_row("t-other-x", "ses-b", Some("/repo/two"), Some(NOW - 10), NOW);
-    let rows = vec![
-        recent,
-        younger,
-        old,
-        own_elsewhere,
-        own_empty,
-        own_ended,
-        other_ended_elsewhere,
-    ];
-    let shown = handoffs_for(&rows, "ses-new", "/repo/one", NOW);
-    let ids: Vec<&str> = shown.iter().filter_map(|h| h["task_id"].as_str()).collect();
-    // A stored empty worktree is no folder, not a folder named "" (#746).
-    assert_eq!(
-        ids,
-        vec!["t-recent", "t-younger", "t-own-empty"],
-        "{shown:?}"
-    );
-    // The output shape is pinned for one handover entry, not only ids.
-    assert_eq!(shown[0]["task_id"], json!("t-recent"));
-    assert_eq!(shown[0]["title"], json!("title of t-recent"));
-    assert_eq!(shown[0]["reason"], json!("end"));
-    assert!(
-        shown[0]["note"]
-            .as_str()
-            .is_some_and(|n| n.starts_with("handoff (end, ")),
-        "{shown:?}"
-    );
-
-    let many: Vec<SearchResult> = (0..HANDOFF_MAX_ITEMS + 5)
-        .map(|i| handoff_row(&format!("t-{i}"), "ses-new", Some("/repo/one"), None, NOW))
-        .collect();
-    assert_eq!(
-        handoffs_for(&many, "ses-new", "/repo/one", NOW).len(),
-        HANDOFF_MAX_ITEMS
-    );
+    let shown = handoffs_for(&[own_ended, old], "ses-new", "/repo/one");
+    assert_eq!(ids(&shown), vec!["t-old"], "{shown:?}");
 }
