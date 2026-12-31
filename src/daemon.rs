@@ -6793,7 +6793,7 @@ mod tests {
             let root = scratch_root(tag);
             // A project folder carries a marker. Without one, a folder under
             // a home without `.git` is scratch and refused, and Windows keeps
-            // the temp folder under the home folder.
+            // the temp folder under the home folder by default.
             std::fs::create_dir_all(root.join(".NeuroStrata")).unwrap();
             let root_s = root.to_string_lossy().into_owned();
             let store: Arc<dyn crate::traits::VectorStore> = Arc::new(
