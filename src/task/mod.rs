@@ -15,17 +15,21 @@ use hit_visibility::{rule_hit_is_visible, RuleHitVisibility};
 pub mod intake;
 pub mod intent;
 pub mod machine;
+mod notes_page;
 pub mod precheck;
 pub mod push_namespaces;
 pub mod receipt;
 mod receipt_renewal;
 mod replacement;
+pub use receipt_renewal::record_tool_receipt_renewing_from;
+#[cfg(test)]
 pub use receipt_renewal::record_tool_receipt_renewing_in;
 pub mod resolve;
 pub mod routing;
 mod rule_reread;
 mod ruling_text;
 pub mod session_events;
+pub(crate) mod similar_tasks;
 
 use replacement::refuse_write_to_replaced;
 pub(crate) use replacement::{
@@ -967,11 +971,14 @@ fn is_ready(
 
 /// The base record every tool returns alongside its own fields.
 ///
-/// The note history is the crash-recovery read: a fresh claim (a new
-/// session, or one taking over a stale claim) gets it whole to see where the
-/// work stopped (`with_history`). Every other reply goes to the session that
-/// wrote that history -- claims are exclusive per session -- so it carries
-/// only `history_count`; task_list returns the history on request.
+/// `with_history` puts the whole note history in `history`; otherwise only
+/// `history_count`. Replies that go to the session that wrote that history --
+/// claims are exclusive per session -- carry only the count; task_list
+/// returns the history on request. The crash-recovery read (a fresh claim by
+/// a new session, or one taking over a stale claim) and task_get start from
+/// the whole history and cut it to the latest notes and the handoff
+/// ([`notes_page::put_recent`]); a fresh claim also adds a pointer to older
+/// pages ([`fresh_claim_summary`]).
 pub fn task_summary(id: &str, payload: &MemoryPayload, with_history: bool) -> Value {
     let task = payload.metadata.get("task");
     let field = |key: &str| {
@@ -2604,7 +2611,7 @@ fn claim_reply_view(task: Option<&Value>, now: i64) -> Value {
 
 /// Sent beside `related_rulings_already_delivered`: a context can be emptied,
 /// or a reply lost, without the daemon hearing of it.
-const RULINGS_ALREADY_DELIVERED_NOTE: &str = "Rulings in related_rulings_already_delivered were sent earlier in this session. If you can't see one in your context, read it with neurostrata_task_get on its task_id and include_history: true.";
+const RULINGS_ALREADY_DELIVERED_NOTE: &str = "Rulings in related_rulings_already_delivered were sent earlier in this session. If you can't see one in your context, read it with neurostrata_task_get on its task_id: notes_query with words you expect in it, or page back from the newest note with notes_limit and then notes_before (each page's next_before), and read every note whose at falls in the same UTC second as the marker's (a stored at may be Unix seconds or carry fractions, so compare the time, not the string; several notes can share one second, across pages) to find the ruling by its text.";
 
 /// Leaves out of a task reply (`neurostrata_task_get` or
 /// `neurostrata_task_claim`) each related ruling the session's context
@@ -9523,15 +9530,41 @@ pub async fn task_create_with_delivery(
     .await
     {
         Ok((id, mut payload)) => {
+            // The task is written first: the lookup only lists similar work
+            // and never stops the create. The title is embedded again only
+            // when the context or the lookup will use it.
+            let lookup_runs = similar_tasks::cutoff_applies_to(&emb.embedding_descriptor());
+            let vector = if include_context || lookup_runs {
+                emb.embed(&payload.content).await.unwrap_or_else(|e| {
+                    tracing::warn!(error = %e, "task_create: could not embed the title again");
+                    Vec::new()
+                })
+            } else {
+                Vec::new()
+            };
+            let similar = if lookup_runs {
+                similar_tasks::find(
+                    store.as_ref(),
+                    emb.as_ref(),
+                    &namespace,
+                    &id,
+                    &vector,
+                    &principal,
+                )
+                .await
+            } else {
+                similar_tasks::SimilarTasks::Failed(similar_tasks::MODEL_UNSUPPORTED)
+            };
             if !include_context {
-                return encode_task_reply(json!({
+                let mut reply = json!({
                     "id": id,
                     "namespace": namespace,
                     "task": task_summary(&id, &payload, false),
                     "redactions": redactions_json(&redactions),
-                }));
+                });
+                similar.add_to(&mut reply);
+                return encode_task_reply(reply);
             }
-            let vector = emb.embed(&payload.content).await.unwrap_or_default();
             let (mut hits_json, subagent_prompt) =
                 build_task_graph_context_with_delivery_for_principal(
                     &store,
@@ -9725,14 +9758,16 @@ pub async fn task_create_with_delivery(
                     }
                 }
             }
-            encode_task_reply(json!({
+            let mut reply = json!({
                 "id": id,
                 "namespace": namespace,
                 "task": task_summary(&id, &payload, false),
                 "auto_retrieved_context": hits_for_reply,
                 "subagent_prompt_injection": subagent_prompt,
                 "redactions": redactions_json(&redactions),
-            }))
+            });
+            similar.add_to(&mut reply);
+            encode_task_reply(reply)
         }
         Err(e) => e,
     }
@@ -10957,6 +10992,17 @@ pub async fn task_claim_with_delivery(
     {
         Err(e) | Ok(ClaimOutcome::Refused(e)) => return e,
         Ok(ClaimOutcome::Held { wrote, scope }) => {
+            // Read before the save: a refusal after it would report BLOCKED
+            // for a claim already committed.
+            let explicit_root = explicit_root_arg(&args).map(std::path::PathBuf::from);
+            let registry_root = match registry_project_root(&store, &namespace).await {
+                Ok(r) => r,
+                Err(e) => {
+                    return format!(
+                        "BLOCKED (Registry Ambiguity): task_claim refuses because the namespace registry root is ambiguous/unreadable: {e}"
+                    );
+                }
+            };
             if wrote {
                 task.payload =
                     task_payload_without_retired_entries(&store, &namespace, &task.payload).await;
@@ -10976,15 +11022,6 @@ pub async fn task_claim_with_delivery(
             // a missing/stale session-map entry (e.g. after cleanup race)
             // must be restored so this session's context lookup resolves
             // to its own task.
-            let explicit_root = explicit_root_arg(&args).map(std::path::PathBuf::from);
-            let registry_root = match registry_project_root(&store, &namespace).await {
-                Ok(r) => r,
-                Err(e) => {
-                    return format!(
-                        "BLOCKED (Registry Ambiguity): task_claim refuses because the namespace registry root is ambiguous/unreadable: {e}"
-                    );
-                }
-            };
             // A repeat that names no worktree or project root keeps the claim
             // where it is recorded: its `cwd` (the proxy's folder) is where
             // the session runs, not where the task belongs.
@@ -11130,6 +11167,17 @@ pub async fn task_claim_with_delivery(
         );
         obj.insert(CLAIM_PRINCIPAL_KEY.to_string(), record);
     }
+    // Read before the save: a refusal after it would report BLOCKED for a
+    // claim already committed.
+    let explicit_root = explicit_root_arg(&args).map(std::path::PathBuf::from);
+    let registry_root = match registry_project_root(&store, &namespace).await {
+        Ok(r) => r,
+        Err(e) => {
+            return format!(
+                "BLOCKED (Registry Ambiguity): task_claim refuses because the namespace registry root is ambiguous/unreadable: {e}"
+            );
+        }
+    };
     // Sanitize before saving: drop entries whose row visibility/retirement
     // cannot be verified.
     task.payload = task_payload_without_retired_entries(&store, &namespace, &task.payload).await;
@@ -11148,15 +11196,7 @@ pub async fn task_claim_with_delivery(
     // registry root: explicit worktree/project_root/cwd wins; otherwise use the
     // registry project_root. Never fall back to daemon_root here -- a worktree
     // caller without a registry root must not write into the daemon checkout.
-    let explicit_root = explicit_root_arg(&args).map(std::path::PathBuf::from);
-    let registry_root = match registry_project_root(&store, &namespace).await {
-        Ok(r) => r,
-        Err(e) => {
-            return format!(
-                "BLOCKED (Registry Ambiguity): task_claim refuses because the namespace registry root is ambiguous/unreadable: {e}"
-            );
-        }
-    };
+    // The registry root was read before the save.
     let session_root = if let Some(ref exp) = explicit_root {
         scope
             .worktree
@@ -11246,14 +11286,15 @@ pub async fn task_claim_with_delivery(
     }
     let full_rows = wants_metadata(&args);
     let full_context_snapshot = hits_json.clone();
-    // A fresh claim is the crash-recovery read: it carries the whole history.
+    // A fresh claim is the crash-recovery read: the handoff whole, the latest
+    // notes, and one line on reading older ones in pages with task_get.
     let mut reply = json!({
         "id": id,
         "namespace": namespace,
         "status": task.status().as_str(),
         "claimed": true,
         "transition": { "from": from.as_str(), "to": "in_progress" },
-        "task": task_summary(&id, &task.payload, true),
+        "task": fresh_claim_summary(&id, &task.payload),
         "claim": claim_reply_view(task.payload.metadata.get("task"), now),
         "subagent_prompt_injection": subagent_prompt,
     });
@@ -11804,9 +11845,16 @@ pub async fn handle_task_update(
             // invariant, and task_update may be the only claim action a
             // session makes. `claim_into` judges the row's existing claim
             // (idempotent, live refusal, stale takeover) before any move. An
-            // Open row that still carries another holder's attribution is
-            // left to the bare move below, which keeps that attribution.
-            if claiming && caller_session.is_some() && (from_blocked || unclaimed) {
+            // Open legacy row with holder fields but no branch/worktree scope
+            // also takes a claim so the strict push gate can scope it; an Open
+            // row that already carries another holder's branch/worktree
+            // attribution is left to the bare move below.
+            let legacy_unscoped = from == Status::Open
+                && claim::is_legacy_unscoped(task.payload.metadata.get("task"));
+            if claiming
+                && caller_session.is_some()
+                && (from_blocked || unclaimed || legacy_unscoped)
+            {
                 new_claim = true;
                 let session = caller_session.clone().expect("checked above");
                 // The resolution note is the unblock's reason; the claim then
@@ -12099,28 +12147,6 @@ pub async fn handle_task_update(
         }
     }
 
-    // Sanitize before saving: drop entries whose row visibility/retirement
-    // cannot be verified.
-    task.payload = task_payload_without_retired_entries(&store, &namespace, &task.payload).await;
-    if let Err(e) = save_task(&store, &namespace, &id, vector, task.payload.clone()).await {
-        return e;
-    }
-    // Reconcile containment edges whenever parent_id was supplied, even when
-    // the logical parent did not change, so a retry after a failed cleanup
-    // converges by removing stale old edges.
-    if let Some((_, new_parent, _)) = &parent_plan {
-        let keep: Vec<String> = new_parent.iter().cloned().collect();
-        if let Err(e) = store
-            .reconcile_contains_parents(&namespace, &id, &keep)
-            .await
-        {
-            return format!(
-                "ERROR: task {} moved, but stale CONTAINS edges could not be reconciled: {}",
-                id, e
-            );
-        }
-    }
-    drop(parent_guard);
     // The session file is only refreshed for a real claim: a holder-less
     // transition, or an Open row that retained another holder's attribution,
     // must not announce this caller's task.
@@ -12138,10 +12164,11 @@ pub async fn handle_task_update(
     );
     let blocked_return =
         from == Status::Blocked && task.status() == Status::InProgress && caller_matches_holder;
-    let should_refresh = effective_session.is_some() && (new_claim || blocked_return);
-    if from == Status::InProgress && task.status() != Status::InProgress {
-        clear_finished_task_from_session_file(&store, &namespace, &id, &session_roots).await;
-    } else if should_refresh {
+    let finished = from == Status::InProgress && task.status() != Status::InProgress;
+    let should_refresh = !finished && effective_session.is_some() && (new_claim || blocked_return);
+    // The refresh's roots are read before the save: a refusal after it would
+    // report BLOCKED for a claim already committed.
+    let refresh_roots = if should_refresh {
         let explicit_root = explicit_root_arg(&args).map(std::path::PathBuf::from);
         let registry_root = match registry_project_root(&store, &namespace).await {
             Ok(r) => r,
@@ -12167,6 +12194,37 @@ pub async fn handle_task_update(
                 );
             }
         };
+        Some((explicit_root, registry_root, session_root))
+    } else {
+        None
+    };
+    // Sanitize before saving: drop entries whose row visibility/retirement
+    // cannot be verified.
+    task.payload = task_payload_without_retired_entries(&store, &namespace, &task.payload).await;
+    if let Err(e) = save_task(&store, &namespace, &id, vector, task.payload.clone()).await {
+        return e;
+    }
+    // Reconcile containment edges whenever parent_id was supplied, even when
+    // the logical parent did not change, so a retry after a failed cleanup
+    // converges by removing stale old edges. A failure is reported after any
+    // session-file work the update calls for: the update itself is saved.
+    let mut reconcile_error = None;
+    if let Some((_, new_parent, _)) = &parent_plan {
+        let keep: Vec<String> = new_parent.iter().cloned().collect();
+        if let Err(e) = store
+            .reconcile_contains_parents(&namespace, &id, &keep)
+            .await
+        {
+            reconcile_error = Some(format!(
+                "ERROR: task {} moved, but stale CONTAINS edges could not be reconciled: {}. The rest of the update was saved.",
+                id, e
+            ));
+        }
+    }
+    drop(parent_guard);
+    if finished {
+        clear_finished_task_from_session_file(&store, &namespace, &id, &session_roots).await;
+    } else if let Some((explicit_root, registry_root, session_root)) = refresh_roots {
         // An update that claims for another worktree is a claim route too:
         // the folder the session runs in gets its proof, as in task_claim.
         if let (true, Some(holder)) = (caller_matches_holder, effective_session.as_deref()) {
@@ -12235,6 +12293,9 @@ pub async fn handle_task_update(
         }
     } else if note.is_some() && task.status() == Status::InProgress {
         refresh_handoff_after_note(&store, &namespace, &task, &session_roots, None).await;
+    }
+    if let Some(error) = reconcile_error {
+        return error;
     }
     drop(_claim_guard);
     let event_id = arg_str(&args, "event_id")
@@ -12318,16 +12379,43 @@ fn label_history_row(summary: &mut Value, payload: &MemoryPayload, retired: bool
     }
 }
 
-/// Notes a `neurostrata_task_get` reply carries without `include_history`:
-/// the latest ones, where a handoff note lands.
-const TASK_GET_RECENT_NOTES: usize = 5;
+/// The task record a fresh claim returns: the latest notes with their index,
+/// `history_count`, `last_handoff` when the handoff's index is below theirs,
+/// and `older_notes` naming how to page back when older notes exist. The
+/// claim's transitions have already replaced a stored history that is not a
+/// list with a new list (`machine::apply`, as before paging): one claim entry
+/// for a direct claim, a release entry and then the claim entry for a
+/// takeover (of a stale holder, or an authorized one of a live holder). So
+/// the claim reply never shows the old value; the non-list arm below only
+/// keeps such a value from reading as an empty history.
+fn fresh_claim_summary(id: &str, payload: &MemoryPayload) -> Value {
+    let mut summary = task_summary(id, payload, true);
+    let notes = summary.get("history").and_then(|h| h.as_array()).cloned();
+    if let Some(obj) = summary.as_object_mut() {
+        let Some(notes) = notes else {
+            obj.insert("history_count".to_string(), json!(0));
+            return summary;
+        };
+        if let Some(oldest) = notes_page::put_recent(obj, &notes).filter(|&i| i > 0) {
+            obj.insert(
+                "older_notes".to_string(),
+                json!(notes_page::older_notes_hint(oldest, oldest)),
+            );
+        }
+    }
+    summary
+}
 
 /// `neurostrata_task_get`: one task's status, holder, worktree and notes,
 /// read without claiming it. A claim is a write: it is refused on a task a
 /// live session holds or a finished one, takes over a stale holder, and marks
 /// the task in progress, so it cannot stand in for a read. The reply carries
 /// the latest notes and `history_count`; `include_history: true` returns every
-/// note. A retired or archived row is still returned, labelled as
+/// note; `notes_before` / `notes_limit` / `notes_query` return one page of
+/// older notes ([`notes_page::put_page`]). Every note carries its `index`.
+/// A missing or null stored history reads as an empty list; any other stored
+/// history that is not a list is returned as stored, with a count of 0, as
+/// before paging. A retired or archived row is still returned, labelled as
 /// [`label_history_row`] says.
 pub async fn task_get_with_delivery(
     args: Value,
@@ -12375,31 +12463,30 @@ pub async fn task_get_with_delivery(
         .get("include_history")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+    let paging = match notes_page::parse_paging(&args, include_history) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
     let (id, payload) = match load_task_for_read(&store, &namespace, &id).await {
         Ok(row) => row,
         Err(e) => return e,
     };
     let mut summary = task_summary(&id, &payload, true);
-    let notes = summary
-        .get("history")
-        .and_then(|h| h.as_array())
-        .cloned()
-        .unwrap_or_default();
+    let notes = summary.get("history").and_then(|h| h.as_array()).cloned();
     if let Some(obj) = summary.as_object_mut() {
-        if !include_history && notes.len() > TASK_GET_RECENT_NOTES {
-            let (cut, recent) = notes.split_at(notes.len() - TASK_GET_RECENT_NOTES);
-            // An older version kept the handoff in the history, where the cut
-            // would hide it.
-            let full = json!({ "history": notes });
-            let handoff = session_events::handoff_entry(&full)
-                .filter(|h| cut.contains(h) && !recent.contains(h))
-                .cloned();
-            if let Some(handoff) = handoff {
-                obj.insert("last_handoff".to_string(), handoff);
+        match (notes, paging.as_ref()) {
+            (None, _) => {
+                obj.insert("history_count".to_string(), json!(0));
             }
-            obj.insert("history".to_string(), json!(recent));
+            (Some(notes), _) if include_history => {
+                obj.insert("history".to_string(), json!(notes_page::all_notes(&notes)));
+                obj.insert("history_count".to_string(), json!(notes.len()));
+            }
+            (Some(notes), Some(paging)) => notes_page::put_page(obj, &notes, paging),
+            (Some(notes), None) => {
+                notes_page::put_recent(obj, &notes);
+            }
         }
-        obj.insert("history_count".to_string(), json!(notes.len()));
     }
     let retired = gate::is_retired(&payload.metadata, chrono::Utc::now().timestamp());
     label_history_row(&mut summary, &payload, retired);
@@ -15001,7 +15088,7 @@ pub async fn handle_task_complete(
             .unwrap_or("")
             .to_string()
     });
-    {
+    let receipt_retention_verified = {
         let mut r = TASK_RECEIPTS.lock().unwrap_or_else(|e| e.into_inner());
         let binding =
             crate::task::receipt::Receipt::capture(&id, &crate::daemon::resolve_project_root());
@@ -15024,7 +15111,8 @@ pub async fn handle_task_complete(
         if !retention_ok {
             tracing::warn!("AC5 receipt retention check failed for task {}", id);
         }
-    }
+        retention_ok
+    };
 
     let extracted: Vec<String> = memories
         .iter()
@@ -15076,6 +15164,7 @@ pub async fn handle_task_complete(
         "follow_up_tasks_created": follow_up_created_ids,
         "task_intent_signals": signals,
         "transition": { "from": from_status.as_str(), "to": "done" },
+        "receipt_retention_verified": receipt_retention_verified,
         "redactions": redactions_json(&redactions),
     });
     if !waiting.is_empty() {
@@ -15413,7 +15502,7 @@ records via `neurostrata_supersede_memory`; never bulk-delete).
 - **Graph-First Lookup:** Before blind `grep`/`glob` or editing files, query `neurostrata_memories_for_file`, `neurostrata_related`, `neurostrata_trace_call_chain`, `neurostrata_impact_analysis`, `neurostrata_search_memory` (`mode`: `"hybrid"` (default), `include_references`: true), or `neurostrata_sparql_query` for `GOVERNS`, `DEPENDS_ON`, and AST `calls`/`imports` edges.
 - **Subagent Prompt Propagation:** Subagents start with a blank context window. Write the Graph-First rule into your session plan on init, and paste the `subagent_prompt_injection` block returned by `neurostrata_task_claim` into EVERY subagent prompt you spawn.
 - **Task Brief Again:** Need a claimed task's brief again (a new subagent, or after a compaction)? Call `neurostrata_task_list` with `status: "in_progress"`, `query: "<task id>"` and `include_prompt_injection: true`; without `query` you get every active task's brief.
-- **Zero-Touch Harness Plugin Auto-Install & Hooks:** On init (`neurostrata_bootstrap`, `neurostrata_task_setup`, and `neurostrata_get_snapshot`), NeuroStrata automatically detects the active CLI/terminal agent harness (`opencode`, `openclaw`, `claude`, `hermes`, `codex`, `github-cli`), installs/wires the zero-dependency plugin under `.NeuroStrata/plugins/<harness>/`, and self-heals both `.git/hooks/pre-push` and `.git/hooks/pre-commit`.
+- **Zero-Touch Harness Plugin Auto-Install & Hooks:** On init (`neurostrata_bootstrap`, `neurostrata_task_setup`, and `neurostrata_get_snapshot`), NeuroStrata automatically detects the active CLI/terminal agent harness (`opencode`, `openclaw`, `claude`, `hermes`, `codex`, `github-cli`) and installs/wires the zero-dependency plugin under `.NeuroStrata/plugins/<harness>/`. `neurostrata_get_snapshot` self-heals `.git/hooks/pre-push` and `pre-commit`; `neurostrata_bootstrap` and `neurostrata_task_setup` return the `neurostrata-mcp hooks install` command that must be run.
 
 ## 5. Task vs procedure (do not confuse)
 A `task` is a unit of work that finishes (it must reach `done` via
@@ -17647,44 +17736,52 @@ pub async fn handle_task_setup(
     }
 
     if let Some(beads_rel) = &scan.beads_path {
-        let count = std::fs::read_to_string(root.join(beads_rel))
-            .map(|text| text.lines().filter(|l| !l.trim().is_empty()).count())
-            .unwrap_or_else(|e| {
+        match std::fs::read_to_string(root.join(beads_rel)) {
+            Ok(text) => {
+                let count = text.lines().filter(|l| !l.trim().is_empty()).count();
+                let title = format!("Migrate {} beads issues into NeuroStrata tasks", count);
+                let import_cmd = format!(
+                    "neurostrata-mcp task import {} --from-beads {}",
+                    namespace, beads_rel
+                );
+                match new_setup_task(
+                    &store,
+                    &emb,
+                    &namespace,
+                    &title,
+                    Some("One-shot import, idempotent on bead_id: re-running it skips what is already imported."),
+                    1,
+                )
+                .await
+                {
+                    Ok((id, _)) => {
+                        tasks_created.push(json!({
+                            "id": id,
+                            "title": title,
+                            "metadata_hint": format!("run: {}", import_cmd),
+                        }));
+                    }
+                    Err(e) => setup_errors.push(json!({ "step": "beads_migration_task", "error": e })),
+                }
+                // The import does not depend on the tracking task, so a failed task
+                // write still leaves the command in the instructions.
+                instructions.push(
+                    json!({ "step": step, "kind": "action", "action": "run", "cmd": import_cmd }),
+                );
+                step += 1;
+            }
+            Err(e) => {
                 tracing::warn!(
                     "failed to read beads file {}: {e}",
                     root.join(beads_rel).display()
                 );
-                0
-            });
-        let title = format!("Migrate {} beads issues into NeuroStrata tasks", count);
-        let import_cmd = format!(
-            "neurostrata-mcp task import {} --from-beads {}",
-            namespace, beads_rel
-        );
-        match new_setup_task(
-            &store,
-            &emb,
-            &namespace,
-            &title,
-            Some("One-shot import, idempotent on bead_id: re-running it skips what is already imported."),
-            1,
-        )
-        .await
-        {
-            Ok((id, _)) => {
-                tasks_created.push(json!({
-                    "id": id,
-                    "title": title,
-                    "metadata_hint": format!("run: {}", import_cmd),
+                setup_errors.push(json!({
+                    "step": "beads_read",
+                    "path": beads_rel,
+                    "error": e.to_string(),
                 }));
             }
-            Err(e) => setup_errors.push(json!({ "step": "beads_migration_task", "error": e })),
         }
-        // The import does not depend on the tracking task, so a failed task
-        // write still leaves the command in the instructions.
-        instructions
-            .push(json!({ "step": step, "kind": "action", "action": "run", "cmd": import_cmd }));
-        step += 1;
     }
 
     let rules = suggested_rules(&scan);
@@ -17905,11 +18002,22 @@ pub async fn handle_task_setup(
     // Completing the setup tasks forces the first extractions (section 8).
     for created in &tasks_created {
         if let Some(id) = created.get("id").and_then(|v| v.as_str()) {
+            let title = created
+                .get("title")
+                .and_then(|v| v.as_str())
+                .unwrap_or("setup task");
             instructions.push(json!({
                 "step": step,
                 "action": "call_tool",
                 "tool": "neurostrata_task_complete",
-                "params": { "id": id, "namespace": namespace.as_str() },
+                "params": {
+                    "id": id,
+                    "namespace": namespace.as_str(),
+                    "memory": {
+                        "content": format!("Completed setup task: {}", title),
+                        "memory_type": "fact",
+                    },
+                },
             }));
             step += 1;
         }
@@ -18258,11 +18366,13 @@ pub async fn import_beads(
 mod tests {
     mod context_widening_tests;
     mod delivery_hook_tests;
+    mod notes_page_tests;
     mod replacement_tests;
     mod restricted_non_rule_tests;
     mod ruling_nudge_text_tests;
     mod search_failed_tests;
     mod setup_reply_failure_tests;
+    mod similar_tasks_tests;
     mod task_setup_reader_tests;
     mod visibility_tests;
     use super::*;
@@ -26867,7 +26977,7 @@ mod tests {
         // The claim plus seven notes; the latest five come back, newest last.
         assert_eq!(task["history_count"], json!(8), "{reply}");
         let notes = task["history"].as_array().expect("history");
-        assert_eq!(notes.len(), TASK_GET_RECENT_NOTES, "{reply}");
+        assert_eq!(notes.len(), notes_page::TASK_RECENT_NOTES, "{reply}");
         assert_eq!(notes.last().unwrap()["note"], json!("note 6"), "{reply}");
 
         let all: Value = serde_json::from_str(
@@ -26898,7 +27008,7 @@ mod tests {
         };
         let old = "handoff (compact, 2026-12-09T10:00:00Z): status in_progress.";
         note(old.to_string()).await;
-        for n in 1..TASK_GET_RECENT_NOTES {
+        for n in 1..notes_page::TASK_RECENT_NOTES {
             note(format!("note {n}")).await;
         }
         let read = read_task(&store, &id).await;
@@ -26910,7 +27020,7 @@ mod tests {
         assert_eq!(read["task"]["last_handoff"]["note"], old, "{read}");
         assert_eq!(
             read["task"]["history"].as_array().unwrap().len(),
-            TASK_GET_RECENT_NOTES,
+            notes_page::TASK_RECENT_NOTES,
             "{read}"
         );
 
@@ -26919,7 +27029,7 @@ mod tests {
         let read = read_task(&store, &id).await;
         assert!(read["task"].get("last_handoff").is_none(), "{read}");
         assert_eq!(
-            read["task"]["history"][TASK_GET_RECENT_NOTES - 1]["note"],
+            read["task"]["history"][notes_page::TASK_RECENT_NOTES - 1]["note"],
             fresh,
             "{read}"
         );
@@ -27129,7 +27239,7 @@ mod tests {
         let again = read(main.clone()).await;
         assert!(ruling_notes(&again).is_empty(), "{again}");
         let note = again["related_rulings_already_delivered_note"].as_str();
-        assert!(note.unwrap().contains("include_history: true"), "{again}");
+        assert!(note.unwrap().contains("notes_before"), "{again}");
         let held = &again["related_rulings_already_delivered"];
         assert_eq!(held[0]["task_id"], json!(a), "{again}");
         assert_eq!(held[0]["task_status"], json!("open"), "{again}");
@@ -27223,7 +27333,7 @@ mod tests {
         assert_eq!(held[0]["task_status"], json!("open"), "{again}");
         assert!(held[0]["at"].is_string(), "{again}");
         let note = again["related_rulings_already_delivered_note"].as_str();
-        assert!(note.unwrap().contains("include_history: true"), "{again}");
+        assert!(note.unwrap().contains("notes_before"), "{again}");
     }
 
     /// A non-repeated ruling (new context) is delivered in full, including title.
@@ -27440,7 +27550,7 @@ mod tests {
             "note must not be resent: {again}"
         );
         let note = again["related_rulings_already_delivered_note"].as_str();
-        assert!(note.unwrap().contains("include_history: true"), "{again}");
+        assert!(note.unwrap().contains("notes_before"), "{again}");
 
         // A ruling tied to the task after the first claim is new to the
         // context, so it is still sent while the old one stays omitted.
@@ -30948,6 +31058,33 @@ mod tests {
             assert_eq!(stored_task(&store, &id).await["status"], next);
         }
     }
+    /// Resuming a blocked row whose older claim went stale releases it; a
+    /// blank `assignee` on that call keeps the caller's token as the label.
+    #[tokio::test]
+    async fn a_blank_assignee_on_a_releasing_resume_stores_the_token() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim_as(&store, &id, "ses_a").await;
+        edit_task(&store, &id, |t| {
+            t["status"] = json!("blocked");
+            t["claim"]["seen_at"] = stamp_secs_ago(gate::STALE_AFTER_SECS + 60);
+        })
+        .await;
+        let reply = update_with(
+            &store,
+            &id,
+            json!({ "session_id": "ses_b", "status": "in_progress", "assignee": "", "note": "go on" }),
+        )
+        .await;
+        assert!(!reply.starts_with("ERROR"), "{reply}");
+        let task = stored_task(&store, &id).await;
+        assert_eq!(task["status"], "in_progress", "{task}");
+        assert_eq!(
+            task["assignee"],
+            json!(claim::opaque_session_token("ses_b")),
+            "{task}"
+        );
+    }
     /// Defines three actions on the store: `pause` blocks a task, `start`
     /// moves it to in progress and `release` moves it back to open.
     async fn define_task_actions(store: &Arc<dyn VectorStore>) {
@@ -32192,6 +32329,58 @@ mod tests {
         assert_eq!(ended["by"]["session_id"], "unknown", "{task}");
     }
 
+    /// A stored assignee that is the incoming caller's own raw session id is
+    /// not printed in the takeover note: the old holder is named by its token,
+    /// or `unknown` when it recorded no session.
+    #[tokio::test]
+    async fn a_takeover_note_never_prints_the_callers_own_raw_id() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        let reply = handle_task_claim(
+            json!({ "namespace": "MyProj", "id": id, "assignee": "ses_b", "session_id": "ses_a" }),
+            store.clone(),
+        )
+        .await;
+        assert!(!reply.starts_with("ERROR"), "{reply}");
+        assert_eq!(stored_task(&store, &id).await["assignee"], "ses_b");
+        age_claim(&store, &id).await;
+        claim_as(&store, &id, "ses_b").await;
+        let task = stored_task(&store, &id).await;
+        let note = task["history"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|h| h["note"].as_str())
+            .find(|n| n.contains("took over a stale claim"))
+            .unwrap_or_else(|| panic!("no takeover note: {task}"))
+            .to_string();
+        let token = claim::opaque_session_token("ses_a");
+        assert!(note.contains(&token), "{note}");
+        assert!(!note.contains("ses_b"), "{note}");
+
+        // An old holder that recorded no session has no token: `unknown`.
+        let other = create_task(&store, "MyProj", "other work", 2).await;
+        let reply = handle_task_claim(
+            json!({ "namespace": "MyProj", "id": other, "assignee": "ses_b", "session_id": "unknown" }),
+            store.clone(),
+        )
+        .await;
+        assert!(!reply.starts_with("ERROR"), "{reply}");
+        age_claim(&store, &other).await;
+        claim_as(&store, &other, "ses_b").await;
+        let task = stored_task(&store, &other).await;
+        let note = task["history"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|h| h["note"].as_str())
+            .find(|n| n.contains("took over a stale claim"))
+            .unwrap_or_else(|| panic!("no takeover note: {task}"))
+            .to_string();
+        assert!(note.ends_with("by unknown)"), "{note}");
+        assert!(!note.contains("ses_b"), "{note}");
+    }
+
     #[tokio::test]
     async fn task_update_to_in_progress_writes_a_claim() {
         let store = store_with_namespace("MyProj").await;
@@ -32698,10 +32887,11 @@ mod tests {
     }
 
     /// Claims are exclusive per session, so the session holding a task wrote
-    /// its note history and already has it. Only a fresh claim (the
-    /// crash-recovery read) and task_list include_history return it whole;
-    /// every other reply carries history_count. Sizes are measured on 45
-    /// notes of about 1 KB, which real tasks reach.
+    /// its note history and already has it. Only `include_history: true`
+    /// (task_list, task_get) returns it whole; a fresh claim (the
+    /// crash-recovery read) returns the latest notes, history_count and a
+    /// pointer to older pages; every other reply carries history_count. Sizes
+    /// are measured on 45 notes of about 1 KB, which real tasks reach.
     #[tokio::test]
     async fn task_replies_carry_the_history_only_where_the_caller_lacks_it() {
         // The size a reply had when task_summary carried the whole history.
@@ -32781,7 +32971,8 @@ mod tests {
         assert!(full["tasks"][0].get("history_count").is_none());
         let list_sizes = (text.len(), full_text.len());
 
-        // A fresh claim by a new session after the holder went stale: whole.
+        // A fresh claim by a new session after the holder went stale: the
+        // latest notes, the count, and where older ones are.
         age_claim(&store, &id).await;
         let text = handle_task_claim(
             json!({ "namespace": "MyProj", "id": id, "assignee": "agent-b", "session_id": "ses_b" }),
@@ -32791,9 +32982,17 @@ mod tests {
         let fresh: Value = serde_json::from_str(&text).unwrap();
         let history = stored_history(store.clone(), id.clone()).await;
         assert_eq!(history.as_array().unwrap().len(), 48, "+ release + claim");
-        assert_eq!(fresh["task"]["history"], history, "{text}");
-        assert!(fresh["task"].get("history_count").is_none());
-        let fresh_claim_size = text.len();
+        let recent: Vec<Value> = history.as_array().unwrap()[43..]
+            .iter()
+            .enumerate()
+            .map(|(i, n)| notes_page::with_index(n, 43 + i))
+            .collect();
+        assert_eq!(fresh["task"]["history"], json!(recent), "{text}");
+        assert_eq!(fresh["task"]["history_count"], json!(48));
+        assert!(fresh["task"]["older_notes"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("43 older notes:")));
+        let fresh_claim_sizes = (text.len(), size_with_history(&fresh, &history));
 
         // task_complete: the count.
         let vector = StubEmbedder.embed("the lesson").await.unwrap();
@@ -32833,13 +33032,14 @@ mod tests {
             "reply bytes, now vs with the whole history (46-49 notes of ~1 KB): \
              update {update_sizes:?}, repeat claim {repeat_claim_sizes:?}, \
              task_list {list_sizes:?}, complete {complete_sizes:?}; \
-             fresh claim {fresh_claim_size} (unchanged)"
+             fresh claim {fresh_claim_sizes:?}"
         );
         for (name, (now, before)) in [
             ("update", update_sizes),
             ("repeat claim", repeat_claim_sizes),
             ("task_list", list_sizes),
             ("complete", complete_sizes),
+            ("fresh claim", fresh_claim_sizes),
         ] {
             assert!(now * 5 < before, "{name}: {now} bytes vs {before}");
         }
@@ -34874,6 +35074,60 @@ mod tests {
         assert_eq!(
             payload.metadata["task"]["worktree"],
             json!(expected.worktree)
+        );
+    }
+
+    #[test]
+    fn task_update_open_legacy_row_with_holder_records_claim_branch_and_worktree() {
+        run_under_env_lock(
+            task_update_open_legacy_row_with_holder_records_claim_branch_and_worktree_body(),
+        );
+    }
+
+    async fn task_update_open_legacy_row_with_holder_records_claim_branch_and_worktree_body() {
+        let store = store_with_namespace("MyProj").await;
+        let (repo, _wt) = registry_checkout_with_side_worktree(&store).await;
+        let id = create_task(&store, "MyProj", "legacy open holder", 2).await;
+        let (vec, mut payload) = store.get("MyProj", &id).await.unwrap().unwrap();
+        payload.metadata["task"]["session_id"] = json!("legacy-ses");
+        payload.metadata["task"]["assignee"] = json!("legacy-agent");
+        if let Some(obj) = payload.metadata["task"].as_object_mut() {
+            obj.remove("claim");
+        }
+        store.upsert("MyProj", &id, vec, payload).await.unwrap();
+
+        let reply = handle_task_update(
+            json!({
+                "namespace": "MyProj",
+                "id": id,
+                "status": "in_progress",
+                "session_id": "new-ses",
+                "worktree": repo.path().to_string_lossy()
+            }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        assert!(!reply.starts_with("ERROR"), "{reply}");
+        let expected = gate::GateScope::capture(repo.path());
+        let (_, updated) = store.get("MyProj", &id).await.unwrap().unwrap();
+        assert_eq!(updated.metadata["task"]["status"], json!("in_progress"));
+        assert!(
+            updated.metadata["task"].get("claim").is_some(),
+            "open legacy row must acquire a claim: {}",
+            updated.metadata["task"]
+        );
+        assert_eq!(
+            updated.metadata["task"]["branch"],
+            json!(expected.branch),
+            "{}",
+            updated.metadata["task"]
+        );
+        assert_eq!(
+            updated.metadata["task"]["worktree"],
+            json!(expected.worktree),
+            "{}",
+            updated.metadata["task"]
         );
     }
 
@@ -45113,8 +45367,87 @@ mod tests {
     // ── task_setup (sections 3.2 and 8) ─────────────────────────────────
 
     #[tokio::test]
-    // The process-global test lock must stay held across the whole async test;
-    // dropping it at an await would let parallel tests race the environment.
+    #[allow(clippy::await_holding_lock)]
+    async fn setup_instructions_carry_memory_param_for_lock_2() {
+        let _env_guard = crate::daemon::project_root_env_test_lock();
+        let _home = crate::rebac::tests::HomeGuard::empty();
+        let root = std::env::temp_dir().join(format!("ns-setup-lock2-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join(".git/hooks")).unwrap();
+        std::fs::create_dir_all(root.join(".beads")).unwrap();
+        std::fs::write(
+            root.join(".beads/issues.jsonl"),
+            "{\"_type\":\"issue\",\"id\":\"s-1\",\"title\":\"One\"}\n",
+        )
+        .unwrap();
+        let store = store_with_namespace("proj").await;
+        let reply = handle_task_setup(
+            json!({ "namespace": "proj", "project_root": root.to_string_lossy() }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        let parsed: Value = serde_json::from_str(&reply).expect("json reply");
+        assert!(
+            parsed["instructions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|i| i["tool"] == "neurostrata_task_complete")
+                .all(|i| i["params"].get("memory").is_some()),
+            "setup task_complete instructions must carry memory param for Lock 2: {}",
+            parsed["instructions"]
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn setup_reports_non_utf8_beads_without_zero_issue_task() {
+        let _env_guard = crate::daemon::project_root_env_test_lock();
+        let _home = crate::rebac::tests::HomeGuard::empty();
+        let root =
+            std::env::temp_dir().join(format!("ns-setup-bad-beads-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join(".beads")).unwrap();
+        std::fs::write(root.join(".beads/issues.jsonl"), [0xff_u8, 0xfe, 0xfd]).unwrap();
+        let store = store_with_namespace("proj").await;
+        let reply = handle_task_setup(
+            json!({ "namespace": "proj", "project_root": root.to_string_lossy() }),
+            emb(),
+            store,
+        )
+        .await;
+        let parsed: Value = serde_json::from_str(&reply).expect("json reply");
+        assert!(
+            parsed["setup_errors"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["step"] == "beads_read"),
+            "expected beads_read error: {parsed}"
+        );
+        assert!(
+            !parsed["tasks_created"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["title"].as_str().is_some_and(|s| s.contains("beads"))),
+            "must not create 0-issue beads task: {parsed}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn onboarding_agents_text_does_not_claim_setup_self_heals_hooks() {
+        let text = agents_template("proj");
+        assert!(
+            text.contains("`neurostrata_bootstrap` and `neurostrata_task_setup` return the `neurostrata-mcp hooks install` command")
+                && text.contains("`neurostrata_get_snapshot` self-heals `.git/hooks/pre-push` and `pre-commit`")
+                && !text.contains("and self-heals both `.git/hooks/pre-push` and `.git/hooks/pre-commit`"),
+            "check onboarding hook wording: {text}"
+        );
+    }
+
+    #[tokio::test]
     #[allow(clippy::await_holding_lock)]
     async fn setup_detects_a_legacy_hook_and_beads_and_creates_the_migration_tasks() {
         // Setup checks project_root against NEUROSTRATA_PROJECT_ROOT when it is
@@ -46227,9 +46560,9 @@ mod tests {
         assert!(block.contains(golden), "{block}");
     }
 
-    /// R6: `handle_task_list` must recompute `subagent_prompt_injection` for
-    /// every in-progress task it returns, so an archived governing rule no
-    /// longer appears in the prompt.
+    /// R6: when a listing includes prompt blocks, `handle_task_list` must
+    /// recompute `subagent_prompt_injection` for every in-progress task it
+    /// returns, so an archived governing rule no longer appears in the prompt.
     #[tokio::test]
     async fn task_list_recomputes_prompt_when_governing_rule_is_archived() {
         let store = store_with_namespace("MyProj").await;
@@ -49985,6 +50318,8 @@ mod tests {
     /// `fail_namespaces` is set. Everything else delegates.
     struct FaultStore {
         inner: Arc<dyn VectorStore>,
+        /// Fail the raw-distance lookup with this text.
+        fail_raw_distance: Option<String>,
         arm_list_failure_on_upsert: Option<String>,
         arm_list_failure_after_commit: bool,
         list_armed: std::sync::atomic::AtomicBool,
@@ -50035,6 +50370,13 @@ mod tests {
         fail_doctor_state_upsert: bool,
         /// Fail an upsert whose content starts with this text.
         fail_upsert_content_prefix: Option<String>,
+        /// Fail registry reads (the canonical row and the listing) once the
+        /// row with this id is upserted.
+        fail_registry_after_upsert: Option<String>,
+        registry_armed: std::sync::atomic::AtomicBool,
+        /// Fail the Nth registry listing (1-based).
+        fail_registry_on_call: Option<usize>,
+        registry_calls: std::sync::atomic::AtomicUsize,
         /// Clears this session's context once, during the Nth namespace
         /// listing (`clear_on_namespaces_call`, 1 = the first).
         clear_on_namespaces: Option<(
@@ -50049,6 +50391,7 @@ mod tests {
         fn new(inner: Arc<dyn VectorStore>) -> Self {
             FaultStore {
                 inner,
+                fail_raw_distance: None,
                 arm_list_failure_on_upsert: None,
                 arm_list_failure_after_commit: false,
                 list_armed: std::sync::atomic::AtomicBool::new(false),
@@ -50074,6 +50417,10 @@ mod tests {
                 report_window_filled: false,
                 fail_doctor_state_upsert: false,
                 fail_upsert_content_prefix: None,
+                fail_registry_after_upsert: None,
+                registry_armed: std::sync::atomic::AtomicBool::new(false),
+                fail_registry_on_call: None,
+                registry_calls: std::sync::atomic::AtomicUsize::new(0),
                 clear_on_namespaces: None,
                 clear_on_namespaces_call: 1,
                 namespace_calls: std::sync::atomic::AtomicUsize::new(0),
@@ -50085,6 +50432,19 @@ mod tests {
     impl VectorStore for FaultStore {
         async fn init(&self, namespace: &str) -> anyhow::Result<()> {
             self.inner.init(namespace).await
+        }
+        async fn nearest_by_raw_distance(
+            &self,
+            namespace: &str,
+            vector: Vec<f32>,
+            query: crate::traits::RawDistanceQuery,
+        ) -> anyhow::Result<Vec<crate::traits::RawDistanceCandidate>> {
+            if let Some(message) = &self.fail_raw_distance {
+                anyhow::bail!("{message}");
+            }
+            self.inner
+                .nearest_by_raw_distance(namespace, vector, query)
+                .await
         }
         async fn active_generation_snapshot(
             &self,
@@ -50118,6 +50478,10 @@ mod tests {
             let report = self.inner.upsert(namespace, id, vector, payload).await?;
             if self.arm_list_failure_on_upsert.as_deref() == Some(id) {
                 self.list_armed
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            if self.fail_registry_after_upsert.as_deref() == Some(id) {
+                self.registry_armed
                     .store(true, std::sync::atomic::Ordering::SeqCst);
             }
             Ok(report)
@@ -50265,6 +50629,13 @@ mod tests {
             if self.fail_get_id.as_deref() == Some(id) {
                 anyhow::bail!("injected get failure");
             }
+            if id == crate::registry::registry_row_id(namespace)
+                && self
+                    .registry_armed
+                    .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                anyhow::bail!("injected registry read failure");
+            }
             self.inner.get(namespace, id).await
         }
         /// The trait's default row-by-row read, so `fail_get_id` still
@@ -50345,6 +50716,17 @@ mod tests {
             namespace: &str,
             limit: usize,
         ) -> anyhow::Result<Vec<SearchResult>> {
+            let call = self
+                .registry_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                + 1;
+            if self
+                .registry_armed
+                .load(std::sync::atomic::Ordering::SeqCst)
+                || self.fail_registry_on_call == Some(call)
+            {
+                anyhow::bail!("injected registry read failure");
+            }
             self.inner.list_marked_registry_rows(namespace, limit).await
         }
 
@@ -50356,6 +50738,265 @@ mod tests {
     impl crate::traits::AsAny for FaultStore {
         fn as_any(&self) -> &dyn std::any::Any {
             self
+        }
+    }
+
+    /// #1082 follow-up: a registry read that fails after a task_update claim
+    /// was saved must not refuse a claim the caller now holds. The handler
+    /// reads the session root before the save.
+    #[tokio::test]
+    async fn task_update_claim_is_not_refused_after_it_committed() {
+        let inner = store_with_namespace("MyProj").await;
+        let id = create_task(&inner, "MyProj", "claim me", 2).await;
+        let mut fault = FaultStore::new(inner.clone());
+        fault.fail_registry_after_upsert = Some(id.clone());
+        let store: Arc<dyn VectorStore> = Arc::new(fault);
+
+        let reply = handle_task_update(
+            json!({ "namespace": "MyProj", "id": id, "status": "in_progress", "session_id": "ses_a" }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        let (_, row) = inner.get("MyProj", &id).await.unwrap().unwrap();
+        let status = row.metadata["task"]["status"].clone();
+        assert!(!reply.starts_with("BLOCKED"), "status {status}: {reply}");
+        assert!(!reply.starts_with("ERROR"), "status {status}: {reply}");
+        assert_eq!(status, json!("in_progress"), "{reply}");
+    }
+
+    fn claim_args(id: &str) -> Value {
+        json!({ "namespace": "MyProj", "id": id, "assignee": "agent", "session_id": "ses_a" })
+    }
+
+    /// task_claim reads the registry root before it saves a claim, new or
+    /// repeated: a registry read that fails after the save must not refuse a
+    /// claim the caller now holds.
+    #[tokio::test]
+    async fn task_claim_new_claim_is_not_refused_after_it_committed() {
+        let inner = store_with_namespace("MyProj").await;
+        let id = create_task(&inner, "MyProj", "claim me", 2).await;
+        let mut fault = FaultStore::new(inner.clone());
+        fault.fail_registry_after_upsert = Some(id.clone());
+        let store: Arc<dyn VectorStore> = Arc::new(fault);
+        let reply = handle_task_claim(claim_args(&id), store).await;
+        let task = stored_task(&inner, &id).await;
+        assert!(
+            !reply.starts_with("BLOCKED"),
+            "new claim, status {}: {reply}",
+            task["status"]
+        );
+        assert!(!reply.starts_with("ERROR"), "new claim: {reply}");
+        assert_eq!(task["status"], json!("in_progress"), "{reply}");
+    }
+
+    /// A repeat claim by the same session and agent in a later second saves
+    /// the row again (claimed again).
+    #[tokio::test]
+    async fn task_claim_repeat_claim_is_not_refused_after_it_committed() {
+        let inner = store_with_namespace("MyProj").await;
+        let id = create_task(&inner, "MyProj", "claim me", 2).await;
+        let first = handle_task_claim(claim_args(&id), inner.clone()).await;
+        let held = stored_task(&inner, &id).await;
+        assert_eq!(
+            held["claim"]["holder"]["session_id"],
+            json!("ses_a"),
+            "{first}"
+        );
+        let (_, before) = inner.get("MyProj", &id).await.unwrap().unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        let mut fault = FaultStore::new(inner.clone());
+        fault.fail_registry_after_upsert = Some(id.clone());
+        let store: Arc<dyn VectorStore> = Arc::new(fault);
+        let reply = handle_task_claim(claim_args(&id), store).await;
+        let (_, after) = inner.get("MyProj", &id).await.unwrap().unwrap();
+        assert_ne!(
+            after.metadata, before.metadata,
+            "the repeat must be saved: {reply}"
+        );
+        assert!(!reply.starts_with("BLOCKED"), "repeat claim: {reply}");
+        assert!(!reply.starts_with("ERROR"), "repeat claim: {reply}");
+    }
+
+    /// task_claim reads the registry root before it saves: when that read
+    /// fails, a new or repeat claim is refused and nothing is stored. The
+    /// first registry read is the claim's scope, the second the root.
+    #[tokio::test]
+    async fn task_claim_refused_before_save_commits_nothing() {
+        for repeat in [false, true] {
+            let inner = store_with_namespace("MyProj").await;
+            let id = create_task(&inner, "MyProj", "claim me", 2).await;
+            if repeat {
+                handle_task_claim(claim_args(&id), inner.clone()).await;
+                let held = stored_task(&inner, &id).await;
+                assert_eq!(held["claim"]["holder"]["session_id"], json!("ses_a"));
+                // A later second, so the repeat has a write to save.
+                tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+            }
+            let (_, before) = inner.get("MyProj", &id).await.unwrap().unwrap();
+            let mut fault = FaultStore::new(inner.clone());
+            fault.fail_registry_on_call = Some(2);
+            let store: Arc<dyn VectorStore> = Arc::new(fault);
+
+            let reply = handle_task_claim(claim_args(&id), store).await;
+            assert!(
+                reply.starts_with("BLOCKED (Registry Ambiguity): task_claim refuses"),
+                "repeat {repeat}: {reply}"
+            );
+            let (_, after) = inner.get("MyProj", &id).await.unwrap().unwrap();
+            assert_eq!(after.metadata, before.metadata, "repeat {repeat}: {reply}");
+        }
+    }
+
+    /// The session root is read before the claim is saved: when that read
+    /// fails, the update is refused and nothing is committed.
+    #[tokio::test]
+    async fn task_update_claim_refused_before_save_commits_nothing() {
+        // Registry reads, in order: the claim's scope, the registry root,
+        // then, when the caller names a folder, its task scope.
+        let root = git_checkout();
+        let cases = [
+            (2, None, "the namespace registry root"),
+            (
+                3,
+                Some(root.path().to_string_lossy().into_owned()),
+                "the task scope",
+            ),
+        ];
+        for (call, cwd, refused) in cases {
+            let inner = store_with_namespace("MyProj").await;
+            let id = create_task(&inner, "MyProj", "claim me", 2).await;
+            let (_, before) = inner.get("MyProj", &id).await.unwrap().unwrap();
+            let mut fault = FaultStore::new(inner.clone());
+            fault.fail_registry_on_call = Some(call);
+            let store: Arc<dyn VectorStore> = Arc::new(fault);
+            let mut args = json!({
+                "namespace": "MyProj", "id": id, "status": "in_progress", "session_id": "ses_a"
+            });
+            if let Some(cwd) = cwd {
+                args["cwd"] = json!(cwd);
+            }
+
+            let reply = handle_task_update(args, emb(), store.clone()).await;
+            assert!(
+                reply.starts_with("BLOCKED (Registry Ambiguity): task_update refuses"),
+                "call {call}: {reply}"
+            );
+            assert!(reply.contains(refused), "call {call}: {reply}");
+            let (_, after) = inner.get("MyProj", &id).await.unwrap().unwrap();
+            assert_eq!(after.metadata, before.metadata, "call {call}: {reply}");
+        }
+    }
+
+    /// A claiming update that also moves the parent, whose edge cleanup then
+    /// fails, still refreshes the session file before it reports the error,
+    /// and the error says the rest of the update was saved.
+    #[tokio::test]
+    async fn task_update_claim_with_failed_parent_cleanup_still_refreshes_the_session_file() {
+        let inner = store_with_namespace("MyProj").await;
+        let root = git_checkout();
+        let p1 = create_task(&inner, "MyProj", "parent one", 2).await;
+        let p2 = create_task(&inner, "MyProj", "parent two", 2).await;
+        let child = create_child(&inner, "child work", &p1).await;
+        let fault = FaultStore {
+            fail_reconcile_contains_parents_once: std::sync::atomic::AtomicBool::new(true),
+            ..FaultStore::new(inner.clone())
+        };
+        let store: Arc<dyn VectorStore> = Arc::new(fault);
+
+        let reply = handle_task_update(
+            json!({
+                "namespace": "MyProj", "id": child, "status": "in_progress",
+                "session_id": "ses_a", "parent_id": p2,
+                "cwd": root.path().to_string_lossy()
+            }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        assert!(reply.starts_with("ERROR"), "{reply}");
+        assert!(
+            reply.contains("The rest of the update was saved."),
+            "{reply}"
+        );
+        let task = stored_task(&inner, &child).await;
+        assert_eq!(task["status"], json!("in_progress"), "{reply}");
+        assert_eq!(
+            task["claim"]["holder"]["session_id"],
+            json!("ses_a"),
+            "{task}"
+        );
+        let file = stored_session(root.path());
+        assert_eq!(file["task_id"], json!(child), "{file}");
+    }
+
+    /// A failed parent cleanup on a release or a note-only update is also
+    /// reported after the session-file work: a release clears the task from
+    /// the session file, and a note refreshes its handoff note.
+    #[tokio::test]
+    async fn a_failed_parent_cleanup_on_a_release_or_note_still_updates_the_session_file() {
+        for release in [true, false] {
+            let inner = store_with_namespace("MyProj").await;
+            let root = git_checkout();
+            let cwd = root.path().to_string_lossy().into_owned();
+            let p1 = create_task(&inner, "MyProj", "parent one", 2).await;
+            let p2 = create_task(&inner, "MyProj", "parent two", 2).await;
+            let child = create_child(&inner, "child work", &p1).await;
+            let claimed = handle_task_update(
+                json!({
+                    "namespace": "MyProj", "id": child, "status": "in_progress",
+                    "session_id": "ses_a", "cwd": cwd
+                }),
+                emb(),
+                inner.clone(),
+            )
+            .await;
+            assert_eq!(
+                stored_session(root.path())["task_id"],
+                json!(child),
+                "{claimed}"
+            );
+            let fault = FaultStore {
+                fail_reconcile_contains_parents_once: std::sync::atomic::AtomicBool::new(true),
+                ..FaultStore::new(inner.clone())
+            };
+            let store: Arc<dyn VectorStore> = Arc::new(fault);
+            let mut args = json!({
+                "namespace": "MyProj", "id": child, "session_id": "ses_a",
+                "parent_id": p2, "cwd": cwd
+            });
+            if release {
+                args["status"] = json!("open");
+            } else {
+                args["note"] = json!("the handoff after the move");
+            }
+
+            let reply = handle_task_update(args, emb(), store).await;
+            assert!(reply.starts_with("ERROR"), "release {release}: {reply}");
+            assert!(
+                reply.contains("The rest of the update was saved."),
+                "release {release}: {reply}"
+            );
+            let file = stored_session(root.path());
+            // `stored_session` reads an unreadable file as `{}`: the file
+            // must still parse before its lack of the task means anything.
+            assert_eq!(
+                file["namespace"],
+                json!("MyProj"),
+                "release {release}: {file}"
+            );
+            if release {
+                assert_eq!(stored_task(&inner, &child).await["status"], json!("open"));
+                assert_ne!(file.get("task_id"), Some(&json!(child)), "{file}");
+                let entry_tasks = session_entry_task_ids(&file["sessions"]["ses_a"]);
+                assert!(!entry_tasks.contains(&child), "{file}");
+            } else {
+                assert_eq!(
+                    file["handoff_note"],
+                    json!("the handoff after the move"),
+                    "{file}"
+                );
+            }
         }
     }
 

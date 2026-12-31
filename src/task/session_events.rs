@@ -579,7 +579,10 @@ pub(crate) async fn handle_session_event_at(
     } else {
         OCCURRED_AT_SKEW_SECS
     };
-    let timed_at = ev.occurred_at.filter(|t| *t <= now && now - *t <= max_age);
+    let timed_at = ev.occurred_at.filter(|t| {
+        now.checked_sub(*t)
+            .is_some_and(|age| age >= 0 && age <= max_age)
+    });
     let now = timed_at.unwrap_or(now);
     let reason_raw = ev.reason.as_deref().unwrap_or(kind.as_str());
     let reason: String = reason_raw
@@ -2072,11 +2075,12 @@ async fn hand_over_session(
             entry["signed"] = json!(false);
         }
         did.did.push(entry);
-        // Another principal's handover moves the claim but writes no session
-        // file for it, in the start folder or the claim's own: a claim write
-        // would sign an entry for `new` that names the claim, and a refresh in
-        // the folder the claim is recorded for can (when the file already
-        // names it for `new`, or the refresh picks that task).
+        // A handover by a principal that may not sign for the claim moves it
+        // but writes no session file for it, in the start folder or the
+        // claim's own: a claim write would sign an entry for `new` that names
+        // the claim, and a refresh in the folder the claim is recorded for can
+        // (when the file already names it for `new`, or the refresh picks that
+        // task).
         if !may_sign {
             if recorded {
                 tracing::warn!(
