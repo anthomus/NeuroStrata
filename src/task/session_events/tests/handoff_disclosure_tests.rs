@@ -270,7 +270,13 @@ fn a_start_without_a_task_shows_the_folders_newest_free_handoff() {
         Some(NOW - 2 * DAY),
         NOW - 2 * DAY,
     );
-    let shown = handoffs_for(std::slice::from_ref(&ended), "ses-new", "/repo/one", NOW);
+    let shown = handoffs_for(
+        std::slice::from_ref(&ended),
+        "ses-new",
+        "/repo/one",
+        "admin",
+        NOW,
+    );
     assert_eq!(ids(&shown), vec!["t-ended"], "{shown:?}");
     assert_eq!(shown[0]["title"], json!("title of t-ended"));
     assert_eq!(shown[0]["reason"], json!("end"));
@@ -279,7 +285,13 @@ fn a_start_without_a_task_shows_the_folders_newest_free_handoff() {
     // Never ended, but its holder made no call for days (the agent was left
     // open overnight, or crashed): no session is working on it either.
     let stale = handoff_row("t-stale", "ses-b", Some("/repo/one"), None, NOW - DAY);
-    let shown = handoffs_for(std::slice::from_ref(&stale), "ses-new", "/repo/one", NOW);
+    let shown = handoffs_for(
+        std::slice::from_ref(&stale),
+        "ses-new",
+        "/repo/one",
+        "admin",
+        NOW,
+    );
     assert_eq!(ids(&shown), vec!["t-stale"], "{shown:?}");
 
     // Of several, the newest note wins, not the latest claim: the claim taken
@@ -298,6 +310,7 @@ fn a_start_without_a_task_shows_the_folders_newest_free_handoff() {
         &[ended.clone(), stale.clone(), claimed_last],
         "ses-new",
         "/repo/one",
+        "admin",
         NOW,
     );
     assert_eq!(ids(&shown), vec!["t-stale"], "{shown:?}");
@@ -305,14 +318,20 @@ fn a_start_without_a_task_shows_the_folders_newest_free_handoff() {
     // A subagent's claim ranks by its note like any other.
     let mut by_agent = handoff_row("t-agent", "ses-d", Some("/repo/one"), Some(NOW - 5), NOW);
     by_agent.payload.metadata["task"]["claim"]["holder"]["agent_id"] = json!("worker");
-    let shown = handoffs_for(&[ended.clone(), by_agent], "ses-new", "/repo/one", NOW);
+    let shown = handoffs_for(
+        &[ended.clone(), by_agent],
+        "ses-new",
+        "/repo/one",
+        "admin",
+        NOW,
+    );
     assert_eq!(ids(&shown), vec!["t-agent"], "{shown:?}");
 
     // Never a task another session holds live, nor a free one in another
     // folder.
     let held = handoff_row("t-held", "ses-b", Some("/repo/one"), None, NOW);
     let elsewhere = handoff_row("t-x", "ses-b", Some("/repo/two"), Some(NOW - 10), NOW);
-    let shown = handoffs_for(&[held, elsewhere], "ses-new", "/repo/one", NOW);
+    let shown = handoffs_for(&[held, elsewhere], "ses-new", "/repo/one", "admin", NOW);
     assert!(shown.is_empty(), "{shown:?}");
 }
 
@@ -328,10 +347,17 @@ fn a_start_with_a_task_shows_only_its_own_handoff() {
         handoff_row("t-own-x", "ses-new", Some("/repo/two"), None, NOW),
         NOW - DAY,
     );
-    let shown = handoffs_for(&[free.clone(), own_elsewhere], "ses-new", "/repo/one", NOW);
+    let shown = handoffs_for(
+        &[free.clone(), own_elsewhere],
+        "ses-new",
+        "/repo/one",
+        "admin",
+        NOW,
+    );
     assert_eq!(ids(&shown), vec!["t-own-x"], "{shown:?}");
 
-    // Its claim closed by its own end, revived on a resume the next day.
+    // Its claim closed by its own end a day ago (a resume shows its note;
+    // showing it revives nothing).
     let own_ended = handoff_row(
         "t-own-ended",
         "ses-new",
@@ -339,7 +365,13 @@ fn a_start_with_a_task_shows_only_its_own_handoff() {
         Some(NOW - DAY),
         NOW - DAY,
     );
-    let shown = handoffs_for(&[free.clone(), own_ended], "ses-new", "/repo/one", NOW);
+    let shown = handoffs_for(
+        &[free.clone(), own_ended],
+        "ses-new",
+        "/repo/one",
+        "admin",
+        NOW,
+    );
     assert_eq!(ids(&shown), vec!["t-own-ended"], "{shown:?}");
 
     // Two of its own: the newest note, which is on the task it worked on
@@ -352,12 +384,58 @@ fn a_start_with_a_task_shows_only_its_own_handoff() {
         handoff_row("t-claimed-last", "ses-new", Some("/repo/one"), None, NOW),
         NOW - 60,
     );
-    let shown = handoffs_for(&[claimed_last, worked_on], "ses-new", "/repo/one", NOW);
+    let shown = handoffs_for(
+        &[claimed_last, worked_on],
+        "ses-new",
+        "/repo/one",
+        "admin",
+        NOW,
+    );
     assert_eq!(ids(&shown), vec!["t-worked-on"], "{shown:?}");
 
     // Its own task without a note shows none, not another session's.
     let mut bare = handoff_row("t-bare", "ses-new", Some("/repo/one"), None, NOW);
     bare.payload.metadata["task"]["history"] = json!([]);
-    let shown = handoffs_for(&[free, bare], "ses-new", "/repo/one", NOW);
+    let shown = handoffs_for(&[free, bare], "ses-new", "/repo/one", "admin", NOW);
     assert!(shown.is_empty(), "{shown:?}");
+}
+
+/// The rank is the event time in the note's header: a report delivered late
+/// is written later but happened earlier, and loses to a newer event. Rows
+/// the caller may not read, archived rows and rows that are not tasks never
+/// take the one slot.
+#[test]
+fn a_start_ranks_by_event_time_and_skips_rows_it_may_not_show() {
+    // Ended at NOW - 200, its report written at NOW - 1 (delivered late).
+    let mut late = handoff_row("t-late", "ses-a", Some("/repo/one"), Some(NOW - 200), NOW);
+    late.payload.metadata["task"]["history"] = json!([{ "session": "ses-a", "at": utc(NOW - 1), "note": format!("handoff (end, {}): status in_progress.", utc(NOW - 200)) }]);
+    let newer = note_at(
+        handoff_row("t-newer", "ses-b", Some("/repo/one"), Some(NOW - 100), NOW),
+        NOW - 100,
+    );
+    let shown = handoffs_for(&[late, newer.clone()], "ses-new", "/repo/one", "admin", NOW);
+    assert_eq!(ids(&shown), vec!["t-newer"], "{shown:?}");
+
+    // Each of these has the newest note, and none may take the slot.
+    let mut hidden = note_at(
+        handoff_row("t-hidden", "ses-c", Some("/repo/one"), Some(NOW - 5), NOW),
+        NOW - 5,
+    );
+    hidden.payload.metadata["visible_to"] = json!(["alice"]);
+    let mut archived = note_at(
+        handoff_row("t-archived", "ses-c", Some("/repo/one"), Some(NOW - 5), NOW),
+        NOW - 4,
+    );
+    archived.payload.metadata["archived"] = json!(true);
+    let mut not_a_task = note_at(
+        handoff_row("m-fact", "ses-c", Some("/repo/one"), Some(NOW - 5), NOW),
+        NOW - 3,
+    );
+    not_a_task.payload.memory_type = "fact".into();
+    let rows = [newer, hidden, archived, not_a_task];
+    let shown = handoffs_for(&rows, "ses-new", "/repo/one", "bob", NOW);
+    assert_eq!(ids(&shown), vec!["t-newer"], "{shown:?}");
+    // The reader the row names still gets it.
+    let shown = handoffs_for(&rows, "ses-new", "/repo/one", "alice", NOW);
+    assert_eq!(ids(&shown), vec!["t-hidden"], "{shown:?}");
 }

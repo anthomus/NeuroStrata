@@ -683,7 +683,13 @@ pub(crate) async fn handle_session_event_at(
                 }
             };
             let mut out = did.into_reply();
-            out["handoffs"] = json!(handoffs_for(&rows, session, &root.to_string_lossy(), now));
+            out["handoffs"] = json!(handoffs_for(
+                &rows,
+                session,
+                &root.to_string_lossy(),
+                principal,
+                now
+            ));
             return out;
         }
         SessionEventKind::End => {
@@ -729,7 +735,13 @@ pub(crate) async fn handle_session_event_at(
                 }
             };
             let mut out = did.into_reply();
-            out["handoffs"] = json!(handoffs_for(&rows, session, &root.to_string_lossy(), now));
+            out["handoffs"] = json!(handoffs_for(
+                &rows,
+                session,
+                &root.to_string_lossy(),
+                principal,
+                now
+            ));
             return out;
         }
     }
@@ -2136,15 +2148,20 @@ pub(crate) fn latest_handoff(row: &SearchResult) -> Option<Value> {
 /// The handoff a session starting in `folder` should see, at most one (owner
 /// rule edbb7dd8): the newest handoff note among the session's own tasks
 /// (claims it holds, in any folder, stale ones included, and claims its own
-/// end closed, which a resume revives). A session with none of its own gets
+/// end closed, however long ago; showing one revives nothing, and past the
+/// one-hour revival window the session must claim it again). A session with
+/// none of its own gets
 /// the newest handoff note among the folder's tasks that no session is
 /// working on: another session's claim recorded here that has ended or gone
 /// stale, however long ago. Never a task another session holds live. The
 /// claim's folder comes from the one derivation, `scope_of` (P3-11).
 ///
-/// Notes are ranked by their own time, not by claim time: `end` and `compact`
-/// write the note on the task the session last worked on, which need not be
-/// its latest claim. A session with tasks of its own never falls through to
+/// Notes are ranked by the event time in their header, not by claim time:
+/// `end` and `compact` write the note on the task the session last worked
+/// on, which need not be its latest claim, and a report delivered late keeps
+/// its event time there (the entry's `at` is the write time, used only when
+/// the header has none). Only task rows the caller may read count, and
+/// archived ones do not. A session with tasks of its own never falls through to
 /// another session's handoff, even when its own tasks carry no note.
 ///
 /// F0534 (#746): the folder arm is deliberately FOLDER-scoped, not
@@ -2160,12 +2177,21 @@ pub(crate) fn handoffs_for(
     rows: &[SearchResult],
     session: &str,
     folder: &str,
+    principal: &str,
     now: i64,
 ) -> Vec<Value> {
     let mut own = Vec::new();
     let mut free = Vec::new();
     for row in rows {
-        if gate::task_status(row) != Status::InProgress {
+        if !gate::is_task(row)
+            || gate::task_status(row) != Status::InProgress
+            || crate::lexical::archived_flag(&row.payload.metadata)
+            || !crate::rebac::can_read_memory(
+                principal,
+                &row.payload.user_id,
+                &row.payload.metadata,
+            )
+        {
             continue;
         }
         let Some(value) = row.payload.metadata.get("task") else {
@@ -2195,10 +2221,12 @@ pub(crate) fn handoffs_for(
     let pool = if own.is_empty() { free } else { own };
     pool.into_iter()
         .filter_map(latest_handoff)
-        .max_by(|a, b| {
-            let at = |h: &Value| h["at"].as_str().unwrap_or("").to_string();
-            let id = |h: &Value| h["task_id"].as_str().unwrap_or("").to_string();
-            at(a).cmp(&at(b)).then_with(|| id(a).cmp(&id(b)))
+        .max_by_key(|h| {
+            let note = h["note"].as_str().unwrap_or("");
+            let event = handoff_parts(note)
+                .and_then(|(_, stamp, _)| stamp_epoch(stamp))
+                .or_else(|| h["at"].as_str().and_then(stamp_epoch));
+            (event, h["task_id"].as_str().unwrap_or("").to_string())
         })
         .into_iter()
         .collect()

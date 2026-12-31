@@ -8643,8 +8643,13 @@ async fn get_snapshot_reading_with_delivery(
         // Computed after the renewal above (P3-16): one reply must not show
         // a task as both an ended folder claim and the caller's kept claim.
         if let Some(session) = session_id.as_deref() {
-            let handoffs =
-                crate::task::session_events::handoffs_for(&all_memories, session, root_str, now);
+            let handoffs = crate::task::session_events::handoffs_for(
+                &all_memories,
+                session,
+                root_str,
+                &snapshot_principal,
+                now,
+            );
             handoffs_line = format!(
                 "handoffs: {}",
                 serde_json::to_string(&handoffs).unwrap_or_else(|_| "[]".to_string())
