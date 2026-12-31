@@ -41,6 +41,7 @@ const HANDOFF_CHECKS = [
   'resume-note',
   'resume-note-both',
   'clear',
+  'end-twice',
   'after-clear',
   'worktree-compact',
   'worktree-end',

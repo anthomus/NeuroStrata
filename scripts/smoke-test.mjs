@@ -76,6 +76,7 @@ import {
   worktreeSession
 } from './smoke/shared.mjs'
 import { slowLookup, startReportHangs } from './smoke/held-call.mjs'
+import { endTwiceSession } from './smoke/end-twice.mjs'
 import {
   upgrade,
   upgradeChecks,
@@ -223,6 +224,8 @@ if (state.agents.length)
 // runSession label per harness and mode.
 const HANDOFF_SCENARIOS = [
   'clear',
+  'end-twice',
+  'end-twice-resumed',
   'worktree',
   'child',
   'child-both',
@@ -283,6 +286,8 @@ const planned = [
     [name, [copilot]],
     [`${name}-resumed`, [copilot]]
   ]),
+  ['end-twice', [claude, codex]],
+  ['end-twice-resumed', [claude, codex]],
   ['gate', [codex, opencode]],
   ['two', [opencode]],
   ['auto', [opencode]],
@@ -464,6 +469,18 @@ for (const a of [claude, codex, copilot])
     [['start-report-hangs', ['kept']]]
   )
 for (const a of [claude, codex, copilot]) await resumed(a)
+// A claimed session that ends, is resumed and ends again.
+if (!options.skip.has('handoff'))
+  for (const a of [claude, codex])
+    if (state.agents.includes(a))
+      await agentChecks(
+        a,
+        once(() => endTwiceSession(a)),
+        [
+          ['end-twice', ['kept']],
+          ['end-twice-session', ['kept']]
+        ]
+      )
 await agentChecks(
   copilot,
   once(() => besideClaudeSession(copilot)),

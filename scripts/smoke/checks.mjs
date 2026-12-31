@@ -11,6 +11,7 @@ import {
 import { firstChecks, liveChecks, nextChecks } from './first.mjs'
 import { heldCallChecks } from './held-call.mjs'
 import { frozenChecks, outageChecks, resumeChecks } from './outage.mjs'
+import { endTwiceChecks } from './end-twice.mjs'
 import { moreChecks } from './more-cases.mjs'
 import { clearChecks, sharedChecks } from './shared.mjs'
 
@@ -39,7 +40,8 @@ export async function agentChecks(a, session, checks, moot) {
         longChecks[name.replace(/-both$/, '')] ??
         againChecks[name] ??
         blockedChecks[name.replace(/-both$/, '')] ??
-        sharedChecks[name]
+        sharedChecks[name] ??
+        endTwiceChecks[name]
       )(s, a, s.project ?? a.project)
     }
     await check(`${a.name} ${name}`, needs, limit, judged, { moot })
