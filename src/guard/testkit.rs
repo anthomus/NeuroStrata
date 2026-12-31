@@ -105,6 +105,8 @@ pub struct MockStore {
     /// Whether `search_lexical` answers (rows whose content holds the query)
     /// instead of refusing as unsupported.
     lexical_matches: Mutex<bool>,
+    /// Whether `search_lexical` is refused as a busy store would refuse it.
+    lexical_busy: Mutex<bool>,
     /// The `exclude` list of each `list_excluding_types` call, in order, so a
     /// handler test can check that the type filter went to the store.
     excluding_types_calls: Mutex<Vec<Vec<String>>>,
@@ -137,9 +139,15 @@ impl MockStore {
             any_metadata_contains_result: Mutex::new(None),
             keyword_busy: Mutex::new(None),
             lexical_matches: Mutex::new(false),
+            lexical_busy: Mutex::new(false),
             excluding_types_calls: Mutex::new(Vec::new()),
             excluding_types_fails: Mutex::new(false),
         }
+    }
+
+    /// Make `search_lexical` refuse as a busy store would.
+    pub fn set_lexical_busy(&self, busy: bool) {
+        *self.lexical_busy.lock().expect("mock store lock") = busy;
     }
 
     /// Make `search_with_domain` report keyword reads refused as busy.
@@ -506,6 +514,12 @@ impl VectorStore for MockStore {
         &self,
         request: crate::traits::LexicalSearchRequest<'_>,
     ) -> Result<crate::traits::LexicalSearchOutcome> {
+        if *self.lexical_busy.lock().expect("mock store lock") {
+            return Err(crate::store::ladybug::StoreBusy::for_tests(
+                "lexical search",
+                false,
+            ));
+        }
         if !*self.lexical_matches.lock().expect("mock store lock") {
             anyhow::bail!("lexical-inhouse search is not supported by this store");
         }

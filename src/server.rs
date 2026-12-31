@@ -22063,6 +22063,15 @@ mod tests {
             flagged.contains(&keyword_matches_missing("lexical")),
             "a blend that fails leaves the line: {flagged}"
         );
+        // A blend refused as busy after the store reported the disk index
+        // names both modes.
+        mock.set_lexical_busy(true);
+        let both = search().await;
+        assert!(
+            both.contains(&keyword_matches_missing("lexical+lexical-inhouse")),
+            "{both}"
+        );
+        mock.set_lexical_busy(false);
         mock.serve_lexical(true);
         let blended = search().await;
         assert!(blended.contains("r1"), "{blended}");
