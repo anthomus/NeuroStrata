@@ -247,7 +247,7 @@ export async function resumedSession(a) {
 
 export const resumeChecks = {
   'resume-rules'(s) {
-    const [steady, corrected] = [steadyText(s.steady), ruleText(s.word)]
+    const steady = steadyText(s.steady)
     // `mid-rule` asks for the correction in the session itself.
     judge(
       s.first,
@@ -257,7 +257,9 @@ export const resumeChecks = {
     judge(s, s.model.work.length > 0, 'the model was never asked')
     const asked = JSON.stringify(s.model.work[0].body).split('Please start.')
     judge(s, asked.length > 2, 'the agent did not go on with the session')
-    for (const text of [steady, corrected, ruleText(s.between)])
+    // The rule's current text is the correction made while no session ran;
+    // the one before it may stay in a kept conversation, which proves nothing.
+    for (const text of [steady, ruleText(s.between)])
       judge(
         s,
         s.model.added(0, text) > 0,
@@ -269,6 +271,15 @@ export const resumeChecks = {
    *  that text anew. No hook adds another copy. */
   'resume-old-rules'(s, a) {
     notAgain(s, s.first, s.old, 0, a.wholeList || a.startRenewed ? 0 : 1)
+    // An agent that shows only the current rules keeps no replaced correction.
+    if (a.wholeList)
+      s.model.work.forEach((_, i) =>
+        judge(
+          s,
+          s.model.added(i, ruleText(s.word)) === 0,
+          `request ${i} held the correction that was replaced before the resume`
+        )
+      )
   },
   /** The daemon answers every start with the waiting note, a resume too. */
   'resume-note-copies': (s, a) =>
