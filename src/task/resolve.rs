@@ -258,6 +258,13 @@ pub(crate) async fn renew_seen_at_signing(
         {
             c.seen_at = Some(at)
         }
+        KernelClaimState::EndedByHolderSession => {
+            tracing::debug!(
+                task_id = %task_id,
+                "ended claim not revived: past the revive window"
+            );
+            return false;
+        }
         _ => return false,
     }
     claim::write_claim(super::task_obj_mut(&mut task.payload), &c, None);
@@ -290,9 +297,9 @@ pub(crate) async fn renew_seen_at_signing(
 /// (or an admin/owner; on a claim that recorded no principal, the anonymous
 /// caller) has a folder signed. Runs under the claim's guard,
 /// before the file lock (the lock order of `SESSION_FILE_LOCK`), so the
-/// guard is held across up to two proof writes and the root refresh, each of
-/// which may wait for the session-file lock; this happens only on a revive,
-/// at most once per ended claim. A failed or
+/// guard is held across up to two proof writes (each up to two refresh
+/// passes) and the root refresh: up to five session-file refreshes, each of
+/// which may wait for the session-file lock. This happens only on a revive. A failed or
 /// refused write is logged and leaves the revived claim as it is.
 async fn sign_revived_session(
     store: &Arc<dyn VectorStore>,

@@ -2839,10 +2839,11 @@ async fn a_revive_does_not_recreate_a_removed_worktree() {
 }
 
 /// Session in the checkout, claim in a side worktree: after its end, the
-/// resumed session's first call names the worktree. The stdio proxy sends the
-/// folder the session runs in as `cwd` beside that root, so the revive signs
-/// it and the session's end from there passes. Driven through MCP dispatch,
-/// for a graph lookup and for `neurostrata_guard_validate`.
+/// resumed session's first call names the worktree and carries the folder the
+/// session runs in as `cwd` (the stdio proxy adds it on a graph lookup; the
+/// plugins send it themselves on `neurostrata_guard_validate`), so the revive
+/// signs that folder and the session's end from there passes. Driven through
+/// MCP dispatch, for a graph lookup and for `neurostrata_guard_validate`.
 #[tokio::test]
 async fn a_revive_naming_the_worktree_signs_the_session_folder_through_dispatch() {
     for tool in ["neurostrata_search_memory", "neurostrata_guard_validate"] {

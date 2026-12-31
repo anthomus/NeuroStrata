@@ -2677,9 +2677,12 @@ fn proxy_client() -> reqwest::Client {
 /// decides where the claim is recorded; `cwd` tells the daemon the folder the
 /// session runs in, so it can sign the session's proof there and the
 /// session's own end and compaction reports from that folder are not refused.
-/// A call that can revive the session's ended claim (a graph lookup, whose
-/// receipt renews the claim, or `neurostrata_guard_validate`) gets it beside
-/// an explicit root for the same reason: the revive signs that folder.
+/// A graph lookup or a `neurostrata_context_plan` (a file touch), whose
+/// receipt can revive the session's ended claim, gets it beside an explicit
+/// root for the same reason: the revive signs that folder. Only the receipt
+/// layer reads `cwd` there, and it prefers the explicit root.
+/// `neurostrata_guard_validate` is left out: it judges and sandboxes in its
+/// `cwd`, and its plugins send their own.
 fn inject_proxy_caller_cwd(request: &Value, caller_cwd: Option<&std::path::Path>) -> Value {
     let is_tools_call = request.get("method").and_then(|v| v.as_str()) == Some("tools/call");
     let (Some(cwd_path), true) = (caller_cwd, is_tools_call) else {
@@ -2699,7 +2702,7 @@ fn inject_proxy_caller_cwd(request: &Value, caller_cwd: Option<&std::path::Path>
         .unwrap_or("");
     let needs_session_folder = matches!(
         tool,
-        "neurostrata_task_claim" | "neurostrata_task_update" | "neurostrata_guard_validate"
+        "neurostrata_task_claim" | "neurostrata_task_update" | "neurostrata_context_plan"
     ) || crate::task::snapshot_readiness::GRAPH_TOOLS.contains(&tool);
     let roots: &[&str] = if needs_session_folder {
         &["cwd"]
@@ -18041,9 +18044,10 @@ mod tests {
         for tool in [
             "neurostrata_task_claim",
             "neurostrata_task_update",
-            "neurostrata_guard_validate",
+            "neurostrata_context_plan",
             "neurostrata_memories_for_file",
             "neurostrata_search_memory",
+            "neurostrata_guard_validate",
             "neurostrata_task_get",
         ] {
             for key in ["cwd", "worktree", "project_root"] {
@@ -18067,7 +18071,9 @@ mod tests {
                 // explicit root.
                 let expected = match (tool, key) {
                     (_, "cwd") => serde_json::json!("/explicit/root"),
-                    ("neurostrata_task_get", _) => serde_json::Value::Null,
+                    ("neurostrata_task_get" | "neurostrata_guard_validate", _) => {
+                        serde_json::Value::Null
+                    }
                     _ => serde_json::json!(cwd.to_string_lossy()),
                 };
                 assert_eq!(
