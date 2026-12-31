@@ -26544,7 +26544,7 @@ mod tests {
             )
             .await
             .expect_err(
-                "MockStore has no action batch commit, so the run stops there, after every read",
+                "MockStore has no action batch commit, so the run stops there, after every read before the commit",
             );
             assert!(
                 err.contains("action batch commit not supported"),
