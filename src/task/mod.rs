@@ -26499,7 +26499,8 @@ mod tests {
         assert_eq!(mock.list_calls(), 1, "follow-ups read the taken ids once");
     }
 
-    /// `task_complete` itself takes both narrowed reads: its Lock 2 listing
+    /// `task_complete` itself takes both narrowed reads (counted up to the
+    /// commit, which MockStore can't run): its Lock 2 listing
     /// goes through `list_excluding_types`, and a whole-namespace listing for
     /// follow-up ids happens only when the call has follow-ups.
     #[tokio::test]
@@ -26510,11 +26511,28 @@ mod tests {
             let mock = Arc::new(MockStore::new());
             let store: Arc<dyn VectorStore> = mock.clone();
             store.init("MyProj").await.unwrap();
+            store
+                .upsert(
+                    "MyProj",
+                    "seed-rule",
+                    StubEmbedder.embed("always use podman").await.unwrap(),
+                    MemoryPayload {
+                        content: "always use podman".to_string(),
+                        user_id: "kenton".to_string(),
+                        memory_type: "rule".to_string(),
+                        agent_name: None,
+                        location: String::new(),
+                        location_lines: String::new(),
+                        metadata: json!({}),
+                    },
+                )
+                .await
+                .unwrap();
             let id = create_task(&store, "MyProj", "the work", 2).await;
             claim_as(&store, &id, "ses_a").await;
             let (lists_before, narrowed_before) =
                 (mock.list_calls(), mock.excluding_types_calls().len());
-            handle_task_complete(
+            let err = handle_task_complete(
                 json!({ "namespace": "MyProj", "id": id, "session_id": "ses_a",
                         "reason": "shipped",
                         "memory": { "content": "the lesson of this work" },
@@ -26525,7 +26543,13 @@ mod tests {
                 quiet_bus(),
             )
             .await
-            .expect("the completion commits");
+            .expect_err(
+                "MockStore has no action batch commit, so the run stops there, after every read",
+            );
+            assert!(
+                err.contains("action batch commit not supported"),
+                "the run must reach the commit: {err}"
+            );
             let narrowed = mock.excluding_types_calls().len() - narrowed_before;
             let all = mock.list_calls() - lists_before;
             (all - narrowed, narrowed)
