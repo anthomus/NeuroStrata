@@ -39168,6 +39168,29 @@ mod context_plan_tests {
         );
     }
 
+    /// A refused memory this context already holds is not sent again, so no
+    /// line asks for its side links: it came earlier with its links, or with
+    /// the line in that reply. The file still says its reads were refused.
+    #[test]
+    fn the_missing_links_line_skips_a_memory_already_delivered() {
+        let entry = serde_json::json!({"path": "a.rs", "memories": [], "not_shown": [], "side_links_missing": true});
+        let row = serde_json::json!({"id": "r", "memory_type": "rule", "content": "x".repeat(150), "delivery_key": "r#k", "side_links_missing": true});
+        let held: std::collections::HashSet<String> = ["r#k".to_string()].into();
+        let (reply, sent) = file_touch_render(
+            std::slice::from_ref(&entry),
+            &[vec![row]],
+            &[],
+            &held,
+            FILE_TOUCH_MAX_CHARS,
+            true,
+            "",
+        );
+        assert!(sent.is_empty(), "{reply}");
+        assert!(touched_ids(&reply, 0, "memories").is_empty(), "{reply}");
+        assert!(reply.get("overflow").is_none(), "{reply}");
+        assert_eq!(reply["files"][0]["side_links_missing"], true, "{reply}");
+    }
+
     /// Room the sent line does not use goes back to the memories: the line
     /// named fewer files than the room was sized for, and another file's
     /// memory now goes whole in what is left.
