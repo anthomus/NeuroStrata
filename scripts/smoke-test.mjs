@@ -274,13 +274,15 @@ const planned = [
     [`${name}-later`, [copilot]],
     [`${name}-resumed`, [copilot]]
   ]),
-  ...(state.agents.includes(claude) ? ['again', 'again-both'] : []).flatMap(
-    (name) => [
-      [`${name}-note`, [claude]],
-      [name, [copilot]],
-      [`${name}-resumed`, [copilot]]
-    ]
-  ),
+  // Claude Code writes the note, and only Copilot CLI's checks run them.
+  ...(state.agents.includes(claude) && state.agents.includes(copilot)
+    ? ['again', 'again-both']
+    : []
+  ).flatMap((name) => [
+    [`${name}-note`, [claude]],
+    [name, [copilot]],
+    [`${name}-resumed`, [copilot]]
+  ]),
   ['gate', [codex, opencode]],
   ['two', [opencode]],
   ['auto', [opencode]],
@@ -710,13 +712,19 @@ await check(
 await Promise.race([installing, sleep(1000)])
 await stopAll()
 // The pages reader refuses a run with a session that is not in the plan.
-await check('plan', [], MINUTE, () => {
-  const keys = planned.map((p) => p.key)
-  const others = Object.keys(manifest.data.outcomes).filter(
-    (key) => !keys.includes(key)
-  )
-  need(!others.length, `sessions not in the plan: ${others.join(', ')}`)
-})
+await check(
+  'plan',
+  [],
+  MINUTE,
+  () => {
+    const keys = planned.map((p) => p.key)
+    const others = Object.keys(manifest.data.outcomes).filter(
+      (key) => !keys.includes(key)
+    )
+    need(!others.length, `sessions not in the plan: ${others.join(', ')}`)
+  },
+  { ownClock: true }
+)
 // A planned session that never started (a check it needs failed) is skipped.
 for (const { key } of planned)
   if (!manifest.data.outcomes[key]) manifest.ran(key, 'skipped')

@@ -652,8 +652,8 @@ export const sharedChecks = {
     const note = s.compacted.handoffs.at(-1)
     judge(
       s,
-      note.reason !== a.endReason,
-      `the note is an end note ("${note.reason}"), not a compaction note`
+      note.reason === a.compactReason,
+      `the note's reason is "${note.reason}", not "${a.compactReason}"`
     )
     judge(s, s.compacted.live, 'the claim is no longer live')
     judge(

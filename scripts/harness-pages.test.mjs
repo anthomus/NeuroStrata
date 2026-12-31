@@ -2067,8 +2067,15 @@ test('a page says what the run did not test, and counts model lists apart', asyn
       session: 'main',
       route: kind === 'work' ? 'messages' : 'other',
       kind,
-      ...(kind === 'work' ? { line: 0 } : {})
-    }))
+      // The model list has a body too, so only its kind keeps it out.
+      line: id
+    })),
+    requests: {
+      claude: [
+        { kind: 'work', body: { messages: [], tools: [{ name: 'Read' }] } },
+        { kind: 'models', body: { messages: [], tools: [{ name: 'Read' }] } }
+      ]
+    }
   })
   const { loadRun, render } = await import('./harness-pages.mjs')
   const page = render(await loadRun(dir)).get('claude-code.md')

@@ -265,7 +265,6 @@ ${trusted.join('\n')}`
    *  and trusts NeuroStrata's hooks in Codex's own prompt. */
   async askTrust(p) {
     if (!options.askTrust || this.asked.has(p.dir)) return false
-    this.asked.add(p.dir)
     console.log(
       `\nCodex opens now in ${p.dir}.\nTrust its hooks, keep the existing model if it asks, then type /quit.`
     )
@@ -282,7 +281,11 @@ ${trusted.join('\n')}`
     })
     person.since = Date.now()
     try {
-      await new Promise((ok, bad) => c.once('close', ok).once('error', bad))
+      const code = await new Promise((ok, bad) =>
+        c.once('close', ok).once('error', bad)
+      )
+      // A prompt that did not end well is asked again in the next session.
+      if (code === 0) this.asked.add(p.dir)
     } finally {
       person.spent = person.time()
       person.since = undefined

@@ -1,6 +1,7 @@
 // One daemon call gets no answer while the daemon answers all the others.
 import fs from 'node:fs'
 import path from 'node:path'
+import { pathToFileURL } from 'node:url'
 import { ruleText, state } from './context.mjs'
 import { judge, runSession } from './agents.mjs'
 import { FAILED_WORDS } from './outage.mjs'
@@ -18,7 +19,7 @@ export async function holdingCall(a, call, session) {
   const log = path.join(state.HOME, `${a.name}-held-calls`)
   const preload = path.join(import.meta.dirname, 'held-call-preload.mjs')
   state.extraEnv = {
-    NODE_OPTIONS: `--import=${preload}`,
+    NODE_OPTIONS: `--import=${pathToFileURL(preload).href}`,
     SMOKE_HELD_CALL: call,
     SMOKE_HELD_LOG: log
   }
@@ -82,6 +83,17 @@ export async function slowLookup(a) {
 export const heldCallChecks = {
   'subagent-slow-lookup'(s, a, p) {
     judge(s, s.heldHooks.length > 0, 'no task lookup was held back')
+    // A lookup held in some later hook of the parent proves nothing: the one
+    // held must be in the hook that gave the subagent its rules.
+    const text = ruleText(p.rule)
+    const quoted = JSON.stringify(text).slice(1, -1)
+    judge(
+      s,
+      s.heldHooks.some(
+        (h) => h.output.includes(text) || h.output.includes(quoted)
+      ),
+      'no hook whose task lookup was held back still gave the rule'
+    )
     judge(s, s.child !== undefined, 'no subagent asked the model')
     judge(
       s,

@@ -55,7 +55,13 @@ export class Model {
         res.destroy()
       })
     )
-    await new Promise((ok) => m.server.listen(port, '127.0.0.1', ok))
+    await new Promise((ok, bad) => {
+      m.server.once('error', bad)
+      m.server.listen(port, '127.0.0.1', () => {
+        m.server.off('error', bad)
+        ok()
+      })
+    })
     m.url = `http://127.0.0.1:${m.server.address().port}`
     return m
   }

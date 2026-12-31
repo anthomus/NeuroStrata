@@ -139,6 +139,36 @@ test("an agent's own words tell its request for a summary", async () => {
   assert.equal(kind({}), 'work')
 })
 
+test("Copilot CLI's request for a summary is told by its wording", async () => {
+  const { Model } = await import('./smoke-model.mjs')
+  const body = (content) => ({
+    messages: [{ content }],
+    tools: [{ name: 'x' }]
+  })
+  const kind = (content) => Model.prototype.kindOf.call({}, body(content))
+  assert.equal(
+    kind(
+      'Please create a detailed summary of the conversation so far. Keep it short.'
+    ),
+    'summary'
+  )
+  assert.equal(
+    kind('Please create a summary of the conversation so far.'),
+    'work'
+  )
+})
+
+test('a port already in use fails the start instead of ending the process', async () => {
+  const { Model } = await import('./smoke-model.mjs')
+  const first = await Model.start('a', [])
+  const port = Number(new URL(first.url).port)
+  try {
+    await assert.rejects(Model.start('b', [], { port }), { code: 'EADDRINUSE' })
+  } finally {
+    first.stop()
+  }
+})
+
 test('the list of models is answered and noted as such', async () => {
   const kinds = []
   const { model, end } = await started([], {

@@ -233,12 +233,15 @@ export async function resumedSession(a) {
     '-resume'
   )
   clean(first)
+  // Only the resume can bring a correction made while no session ran.
+  const between = marker('liverule')
+  await correctRule(p, between, 'corrected between the sessions')
   const turns = [() => a.look(p, p.plain), { say: 'Done.' }]
   const session = await runSession(a, p, turns, false, '-resumed', {
     resume: { id: first.id }
   })
   const old = [ruleText(p.rule), steadyText(p.retiring.word)]
-  const all = { project: p, first, word, steady, old, note }
+  const all = { project: p, first, word, between, steady, old, note }
   return Object.assign(session, all)
 }
 
@@ -254,7 +257,7 @@ export const resumeChecks = {
     judge(s, s.model.work.length > 0, 'the model was never asked')
     const asked = JSON.stringify(s.model.work[0].body).split('Please start.')
     judge(s, asked.length > 2, 'the agent did not go on with the session')
-    for (const text of [steady, corrected])
+    for (const text of [steady, corrected, ruleText(s.between)])
       judge(
         s,
         s.model.added(0, text) > 0,

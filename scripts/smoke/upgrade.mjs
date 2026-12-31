@@ -183,12 +183,13 @@ export async function upgradeWhileOpen(a) {
     agentBin: state.agentBin,
     diagnose: state.diagnose
   }
-  state.HOME = home
-  state.agentBin = bin
-  state.diagnose = { home, bin }
-  state.client = await Mcp.open(home, bin)
   const late = { late: true }
+  // Inside the try, so that a failed open still gives the state back.
   try {
+    state.HOME = home
+    state.agentBin = bin
+    state.diagnose = { home, bin }
+    state.client = await Mcp.open(home, bin)
     await daemon.adopt(home, bin)
     const [open, fresh] = [
       await makeProject(state.client, `${a.name}-open`, { harness: a.name }),
@@ -275,8 +276,10 @@ export async function upgradeWhileOpen(a) {
     }
     return { opened, started, restarted }
   } finally {
-    await state.client.close().catch(() => {})
-    await daemon.shutdown().catch(() => {})
+    if (state.client !== saved.client)
+      await state.client.close().catch(() => {})
+    // Only this case's own daemon: an open that failed adopted none.
+    if (daemon.expected?.home === home) await daemon.shutdown().catch(() => {})
     ;({
       HOME: state.HOME,
       client: state.client,
@@ -459,10 +462,10 @@ export async function upgradeFiles() {
     client: state.client,
     diagnose: state.diagnose
   }
-  state.HOME = home
-  state.diagnose = { home, bin }
-  state.client = await Mcp.open(home, bin)
   try {
+    state.HOME = home
+    state.diagnose = { home, bin }
+    state.client = await Mcp.open(home, bin)
     await daemon.adopt(home, bin)
     const projects = []
     for (const harness of ['hermes', 'openclaw']) {
@@ -520,8 +523,10 @@ export async function upgradeFiles() {
       rightLines(later, words, `${harness}: after the next write`)
     }
   } finally {
-    await state.client.close().catch(() => {})
-    await daemon.shutdown().catch(() => {})
+    if (state.client !== saved.client)
+      await state.client.close().catch(() => {})
+    // Only this case's own daemon: an open that failed adopted none.
+    if (daemon.expected?.home === home) await daemon.shutdown().catch(() => {})
     ;({
       HOME: state.HOME,
       client: state.client,

@@ -307,6 +307,14 @@ export const againChecks = {
         `${name}: the handoff note stood ${notes} times, or not whole`
       )
     }
+    // A fresh session would pass the checks above too: only a resume carries
+    // the first session's last answer.
+    const said = JSON.stringify(s.model.work[0].body.messages)
+    judge(
+      s,
+      said.includes('"Done."'),
+      'the resumed session is not the first one'
+    )
   }
 }
 againChecks['resume-note-both'] = againChecks['resume-note']
