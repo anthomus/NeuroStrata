@@ -350,6 +350,7 @@ function startsAndEnds(a) {
   a.first = once(() => firstSession(a))
   return agentChecks(a, a.first, [
     ['rules', ['start']],
+    ['file-memory', ['start']],
     ['session', ['start']]
   ])
 }
