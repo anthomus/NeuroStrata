@@ -381,14 +381,11 @@ const SUBAGENT_RULE_MARKER: &str = "subagent_prompt_injection";
 /// Claude Code's copy of the task agent. The shared file's `tools:` is
 /// OpenCode's map (`bash: true`, ...); Claude Code reads `tools` as a list of
 /// tool names, finds none in a map and starts the agent with no tools. With
-/// no `tools` key it gets every tool the session has, the NeuroStrata MCP
-/// tools included, so the key and its indented lines are left out of the
-/// front matter.
+/// no `tools` key it inherits the session's tools that Claude Code gives a
+/// subagent, Bash, Read and the NeuroStrata MCP tools included, so the key
+/// and its indented lines are left out of the front matter. The shared file
+/// is kept LF by `.gitattributes`.
 fn claude_task_agent_md(shared: &str) -> String {
-    // A Windows checkout may have turned the file's line ends into CRLF.
-    if shared.contains("\r\n") {
-        return claude_task_agent_md(&shared.replace("\r\n", "\n")).replace('\n', "\r\n");
-    }
     let Some(rest) = shared.strip_prefix("---\n") else {
         return shared.to_string();
     };
@@ -6055,16 +6052,10 @@ mod tests {
     }
 
     #[test]
-    fn claude_task_agent_drops_the_tools_map_with_crlf_line_ends() {
-        let crlf = "---\r\nname: a\r\ntools:\r\n  bash: true\r\n  read: true\r\ndescription: d\r\n---\r\n\r\nBody\r\n";
-        assert_eq!(
-            claude_task_agent_md(crlf),
-            "---\r\nname: a\r\ndescription: d\r\n---\r\n\r\nBody\r\n"
-        );
-    }
-
-    #[test]
     fn claude_task_agent_has_no_opencode_tools_map_and_an_old_copy_is_repaired() {
+        // The installer also writes into the home folder: keep it empty.
+        let _env = no_namespace_env();
+        let _home = crate::rebac::tests::HomeGuard::empty();
         let tmp = tempfile::tempdir().expect("tempdir");
         let agent = tmp.path().join(".claude/agents/NeuroStrata-Task.md");
         std::fs::create_dir_all(agent.parent().unwrap()).expect("create .claude/agents");
