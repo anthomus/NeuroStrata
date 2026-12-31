@@ -12304,7 +12304,7 @@ async fn task_list_with_warnings(
         }
     };
     let statuses = task_statuses(&memories);
-    let committed = committed_follow_ups(&memories);
+    let mut committed = committed_follow_ups(&memories);
     let now = chrono::Utc::now().timestamp();
 
     // `id` lists the row task_get would read, built from that read, or none
@@ -12325,6 +12325,16 @@ async fn task_list_with_warnings(
         },
         None => None,
     };
+    // The bulk listing can drop the parent that committed a staged follow-up
+    // too, so for the `id` row its parent's commit list is read directly.
+    if let Some(row) = &exact_row {
+        if follow_up_is_staged(&row.payload)
+            && !committed.contains(&row.id)
+            && follow_up_may_proceed(&store, &namespace, &row.id, &row.payload).await
+        {
+            committed.insert(row.id.clone());
+        }
+    }
     let mut tasks: Vec<&SearchResult> = match &id_filter {
         Some(_) => exact_row.iter().filter(|m| gate::is_task(m)).collect(),
         None => memories.iter().filter(|m| gate::is_task(m)).collect(),

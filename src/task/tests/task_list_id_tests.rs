@@ -534,3 +534,60 @@ async fn task_list_id_reports_a_failed_brief_read() {
     assert!(reply.contains("injected get failure on read 2"), "{reply}");
     assert!(!reply.contains("\"tasks\""), "{reply}");
 }
+
+/// A staged follow-up whose parent committed it is listed by `id` even when
+/// the bulk listing drops that parent (it keeps one generation per bare id):
+/// the parent's commit list is read directly, as task_claim does.
+#[tokio::test]
+async fn task_list_id_lists_a_committed_follow_up_whose_parent_the_bulk_listing_drops() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let ladybug = Arc::new(
+        crate::store::ladybug::LadybugStore::for_testing(dir.path().join("db"), 4)
+            .expect("open temp database"),
+    );
+    let store: Arc<dyn VectorStore> = ladybug.clone();
+    store.init("global").await.expect("create the schema");
+    let staged = |parent: &str| {
+        json!({ "status": "open", "priority": 1, "follow_up_staged": true,
+            "spawned_from": parent })
+    };
+    for (id, task) in [
+        (
+            "MyProj::1::p",
+            json!({ "status": "done", "priority": 1,
+                "committed_follow_ups": ["MyProj-child"] }),
+        ),
+        ("MyProj::2::p", json!({ "status": "open", "priority": 1 })),
+        ("MyProj-child", staged("MyProj::1::p")),
+        ("MyProj-staged", staged("MyProj::2::p")),
+    ] {
+        upsert_task_row(&store, "MyProj", id, id, task, json!({})).await;
+    }
+    let bulk = listed(
+        &store,
+        json!({ "namespace": "MyProj", "include_done": true }),
+    )
+    .await;
+    assert!(
+        !listed_ids(&bulk).contains(&"MyProj::1::p"),
+        "the bulk listing drops the committing parent: {bulk}"
+    );
+
+    for args in [
+        json!({ "namespace": "MyProj", "id": "MyProj-child" }),
+        json!({ "namespace": "MyProj", "id": "MyProj-child", "ready": true }),
+    ] {
+        let list = listed(&store, args.clone()).await;
+        assert_eq!(listed_ids(&list), vec!["MyProj-child"], "{args}: {list}");
+        assert_eq!(list["tasks"][0]["ready"], json!(true), "{args}: {list}");
+    }
+    // A staged child its parent never committed stays hidden.
+    let hidden = listed(
+        &store,
+        json!({ "namespace": "MyProj", "id": "MyProj-staged" }),
+    )
+    .await;
+    assert_eq!(hidden["count"], json!(0), "{hidden}");
+    drop(store);
+    drop(ladybug);
+}
