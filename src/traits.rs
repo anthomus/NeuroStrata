@@ -203,6 +203,15 @@ pub struct SearchResult {
     pub evidence: Option<Vec<SearchEvidence>>,
 }
 
+/// One listing from [`VectorStore::list_typed_pairs`]: the rows
+/// `list(namespace, None, Some(memory_type))` would return.
+#[derive(Debug, Clone)]
+pub struct TypedListing {
+    pub namespace: String,
+    pub memory_type: String,
+    pub rows: Vec<SearchResult>,
+}
+
 /// How a search result was discovered relative to the direct matches.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "snake_case")]
@@ -349,8 +358,10 @@ pub enum SearchMode {
 pub struct DomainSearchOutcome {
     pub results: Vec<SearchResult>,
     pub mode: DomainMatchMode,
-    /// Set true when the FETCH_MULTIPLIER budget was exhausted and more
-    /// candidates remain — callers must paginate to avoid losing matches.
+    /// Set true when the page may be short of rows the caller can use: a
+    /// scan widened past rows the caller may not read reached its bound
+    /// before it held a full page of them, or a row the search picked
+    /// changed before the reply. Drives the reply's `search_scan` line.
     pub incomplete: bool,
     /// The store was too busy for the keyword reads, so `results` lack their
     /// matches: the `neurostrata_search_memory` mode that reads the refused
@@ -359,6 +370,11 @@ pub struct DomainSearchOutcome {
     /// refused as busy or another keyword read still returned matches; other
     /// read errors are only logged.
     pub keyword_busy: Option<&'static str>,
+    /// Set true when the last scan window came back full, so rows past it
+    /// were never read: rows filtered out after the engine's LIMIT (retired,
+    /// archived, other classes) may have left a short page that a wider
+    /// fetch would fill. A caller that widens its own fetch reads this.
+    pub window_filled: bool,
 }
 
 /// The request one domain-filtered search carries. Borrowed so a caller keeps
@@ -374,6 +390,10 @@ pub struct DomainSearchRequest<'a> {
     pub domains: &'a [String],
     pub query_text: Option<&'a str>,
     pub exact: bool,
+    /// The principal the search reads for. A store must leave out rows this
+    /// principal may not read (`crate::rebac::can_read_memory`) before it cuts
+    /// the page. Internal callers that see every row pass `"admin"`.
+    pub principal: &'a str,
 }
 
 /// The outcome of an in-house lexical search.
@@ -1110,6 +1130,25 @@ pub trait VectorStore: Send + Sync + AsAny {
         memory_type: Option<&str>,
     ) -> Result<Vec<SearchResult>>;
 
+    /// What `list(namespace, None, Some(memory_type))` returns for each
+    /// `(namespace, memory_type)` pair, one listing per pair in the order
+    /// given (a repeated pair is listed again). A store that can read them
+    /// all in one turn should override this, so a caller that needs several
+    /// listings waits for the store once. This default lists them one at a
+    /// time.
+    async fn list_typed_pairs(&self, pairs: &[(&str, &str)]) -> Result<Vec<TypedListing>> {
+        let mut out = Vec::with_capacity(pairs.len());
+        for &(namespace, memory_type) in pairs {
+            let rows = self.list(namespace, None, Some(memory_type)).await?;
+            out.push(TypedListing {
+                namespace: namespace.to_string(),
+                memory_type: memory_type.to_string(),
+                rows,
+            });
+        }
+        Ok(out)
+    }
+
     /// What ingest needs to know about each row of one generation, without the
     /// row's content or full metadata.
     ///
@@ -1311,20 +1350,37 @@ pub trait VectorStore: Send + Sync + AsAny {
         &self,
         request: DomainSearchRequest<'_>,
     ) -> Result<DomainSearchOutcome> {
-        let results = self
+        // Over-fetch so rows the principal may not read do not crowd out
+        // readable ones, then cut the page after the read check.
+        let fetch = request
+            .limit
+            .saturating_mul(4)
+            .min(request.limit.saturating_add(256));
+        let mut results = self
             .search(
                 request.namespace,
                 request.vector,
-                request.limit,
+                fetch,
                 request.include_tasks,
                 request.include_archived,
             )
             .await?;
+        let filled = results.len() >= fetch;
+        results.retain(|r| {
+            crate::rebac::can_read_memory(
+                request.principal,
+                &r.payload.user_id,
+                &r.payload.metadata,
+            )
+        });
+        let incomplete = filled && results.len() < request.limit;
+        results.truncate(request.limit);
         Ok(DomainSearchOutcome {
             results,
             mode: DomainMatchMode::Vector,
-            incomplete: false,
+            incomplete,
             keyword_busy: None,
+            window_filled: filled,
         })
     }
 
@@ -2004,3 +2060,6 @@ mod tests {
         assert!(!is_reserved_ingest_destination("project__neurostrata"));
     }
 }
+
+#[cfg(test)]
+mod search_with_domain_default_tests;

@@ -921,7 +921,7 @@ fn task_has_event_note(task: &Value, session: &str, event_id: &str) -> bool {
         .into_iter()
         .flatten()
         .any(|entry| {
-            entry.get("session").and_then(Value::as_str) == Some(session)
+            claim::entry_is_from(entry, session)
                 && entry
                     .get("note")
                     .and_then(Value::as_str)
@@ -1024,7 +1024,7 @@ pub(super) fn is_lifecycle_note(note: &str) -> bool {
 fn handoff_note_entry<'a>(task: &'a Value, session: &str, note: &str) -> Option<&'a Value> {
     let untimed = untimed_handoff(note)?;
     task.get("history")?.as_array()?.iter().find(|h| {
-        h.get("session").and_then(Value::as_str) == Some(session)
+        claim::entry_is_from(h, session)
             && h.get("note")
                 .and_then(Value::as_str)
                 .and_then(untimed_handoff)
@@ -1129,7 +1129,7 @@ fn last_activity(
         .into_iter()
         .flatten()
         .filter(|h| {
-            h.get("session").and_then(Value::as_str) == Some(session)
+            claim::entry_is_from(h, session)
                 && h.get("note")
                     .and_then(Value::as_str)
                     .is_some_and(|n| !super::is_automatic_note(h, n))
@@ -1290,7 +1290,7 @@ fn recovered_target(
             .into_iter()
             .flatten()
             .any(|entry| {
-                entry.get("session").and_then(Value::as_str) == Some(session)
+                claim::entry_is_from(entry, session)
                     && entry
                         .get("note")
                         .and_then(Value::as_str)
@@ -1474,8 +1474,14 @@ fn note_ctx(task: &Task, session: &str, note: String) -> Ctx {
     Ctx {
         reason: note,
         extraction_edge_exists: false,
-        actor: task.claim_fields().assignee.unwrap_or(session).to_string(),
-        session: session.to_string(),
+        // The daemon's own entry for the holder's session: its stored name,
+        // else that session's token, never a holder's raw session id.
+        actor: claim::history_actor(
+            &[claim::stored_name(task.payload.metadata.get("task")).as_deref()],
+            Some(session),
+        ),
+        caller_session: Some(session.to_string()),
+        via: None,
     }
 }
 
@@ -1568,27 +1574,47 @@ async fn note_session_tasks(
         worked_on(&rows, session, &at)
     };
     let mut rows = rows;
+    let mut target = target;
     // The handoff target first: a harness that exits can drop the request
     // after the first write, and a replay lands the remaining ends.
     rows.sort_by_key(|row| Some(row.id.as_str()) != target.as_deref());
-    for row in rows {
-        if held_claim(&row_task(&row), session).is_none() {
+    let mut queue: std::collections::VecDeque<String> = rows
+        .iter()
+        .filter(|row| held_claim(&row_task(row), session).is_some())
+        .map(|row| row.id.clone())
+        .collect();
+    let mut visited = std::collections::HashSet::new();
+    while let Some(row_id) = queue.pop_front() {
+        if !visited.insert(row_id.clone()) {
             continue;
         }
-        let lock = claim_lock(&row.id);
+        let lock = claim_lock(&row_id);
         let _guard = lock.lock().await;
-        let (task, vector) = match load_task(w.store, w.namespace, &row.id).await {
+        let (task, vector) = match load_task(w.store, w.namespace, &row_id).await {
             Ok(found) => found,
             Err(e) => {
-                w.did.failed.push(format!("{}: {e}", row.id));
+                w.did.failed.push(format!("{row_id}: {e}"));
                 continue;
             }
         };
+        // Replaced since the listing: its claim lives on in the replacement,
+        // so the report goes on there in this same pass, under the
+        // replacement's own lock and holder check. An expired row holds
+        // nothing.
+        if gate::is_retired(&task.payload.metadata, w.now) {
+            if let Some(next) = super::replaced_by(&task.payload, w.now) {
+                if target.as_deref() == Some(row_id.as_str()) {
+                    target = Some(next.to_string());
+                }
+                queue.push_front(next.to_string());
+            }
+            continue;
+        }
         // Re-read under the lock: another session may have claimed it since.
         let Some(mut held) = held_claim(&task, session) else {
             continue;
         };
-        let is_target = target.as_deref() == Some(row.id.as_str());
+        let is_target = target.as_deref() == Some(row_id.as_str());
         let value = task_value(&task);
         // Only a live claim is ended: an end makes a claim transferable to the
         // session that replaces this one, and a claim already stale must
@@ -1947,6 +1973,13 @@ async fn hand_over_session(
                 continue;
             }
         };
+        // Replaced since the listing: not acknowledged, so the replay finds
+        // the replacement.
+        if gate::is_retired(&task.payload.metadata, now) {
+            did.failed
+                .push(format!("{}: replaced while the report ran; retry", row.id));
+            continue;
+        }
         let Some(mut c) = handover_candidate(&task, old, principal, now) else {
             // Raced between listing and the lock (P3-15): the holder is
             // live again in this folder — report the start as not applied
@@ -1969,7 +2002,12 @@ async fn hand_over_session(
             continue;
         };
         let at = utc(now);
-        let raw_note = format!("session {old} replaced by {new} ({reason})");
+        let token = |s: &str| claim::history_actor(&[], Some(s));
+        let raw_note = format!(
+            "session {} replaced by {} ({reason})",
+            token(old),
+            token(new)
+        );
         let note = redact_into(&raw_note, &mut Vec::new());
         let to = Holder {
             session_id: new.to_string(),
@@ -2023,12 +2061,22 @@ async fn hand_over_session(
             did.failed.push(format!("{}: {e}", task.id));
             continue;
         }
-        did.did
-            .push(json!({ "task_id": task.id, "action": "handed_over", "from": old }));
+        let mut entry = json!({ "task_id": task.id, "action": "handed_over", "from": old });
+        // A claim the reporter may not sign for still moves, but the
+        // handover writes no session file for it: mark the entry, so a caller
+        // can tell the move was not a full handover (the new session may
+        // still be signed through another claim the same handover moved).
+        // The mark follows the principal rule; it does not report whether a
+        // later folder refresh succeeds.
+        if !may_sign {
+            entry["signed"] = json!(false);
+        }
+        did.did.push(entry);
         // Another principal's handover moves the claim but writes no session
-        // file for it, in the start folder or the claim's own: any write or
-        // refresh there would sign an entry for `new` that names the claim,
-        // whoever wrote it.
+        // file for it, in the start folder or the claim's own: a claim write
+        // would sign an entry for `new` that names the claim, and a refresh in
+        // the folder the claim is recorded for can (when the file already
+        // names it for `new`, or the refresh picks that task).
         if !may_sign {
             if recorded {
                 tracing::warn!(
@@ -2161,6 +2209,7 @@ pub(crate) mod tests {
     mod late_end_tests;
     mod legacy_claim_tests;
     mod recall_epoch_tests;
+    mod replaced_task_tests;
     mod session_file_evidence_tests;
     mod session_file_read_tests;
     mod session_proof_tests;
@@ -2383,8 +2432,24 @@ pub(crate) mod tests {
         pub(crate) fail_writes: AtomicBool,
         pub(crate) fail_list: AtomicBool,
         pub(crate) fail_write_id: std::sync::Mutex<Option<String>>,
+        /// A listing taken earlier, returned instead of a fresh one.
+        pub(crate) stale_list: std::sync::Mutex<Option<Vec<crate::traits::SearchResult>>>,
         /// Fail only the `global` listing, where the Golden Rules are read.
         pub(crate) fail_list_global: AtomicBool,
+    }
+
+    impl FlakyStore {
+        /// A store over `inner` that fails nothing until told to.
+        pub(crate) fn over(inner: Arc<dyn VectorStore>) -> Self {
+            Self {
+                inner,
+                fail_writes: AtomicBool::new(false),
+                fail_list: AtomicBool::new(false),
+                fail_write_id: std::sync::Mutex::new(None),
+                stale_list: std::sync::Mutex::new(None),
+                fail_list_global: AtomicBool::new(false),
+            }
+        }
     }
 
     impl crate::traits::AsAny for FlakyStore {
@@ -2513,6 +2578,9 @@ pub(crate) mod tests {
                 || (namespace == "global" && self.fail_list_global.load(Ordering::SeqCst))
             {
                 anyhow::bail!("injected list failure");
+            }
+            if let Some(rows) = self.stale_list.lock().unwrap().clone() {
+                return Ok(rows);
             }
             self.inner.list(namespace, user_id, memory_type).await
         }

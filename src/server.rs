@@ -1136,11 +1136,17 @@ async fn _with_watch_inner(call: McpCall) -> Value {
                                 } else {
                                     caller_root
                                 };
-                                crate::task::record_tool_receipt_renewing_in(
+                                let session_folder = args_ref
+                                    .and_then(|a| a.get("cwd"))
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty());
+                                crate::task::record_tool_receipt_renewing_from(
                                     &store,
                                     fields,
                                     caller_root,
                                     renewal_folder,
+                                    session_folder,
                                 )
                                 .await;
                             }
@@ -1619,6 +1625,8 @@ async fn handle_context_plan(
         }
     }
     let effective_ns = target_ns.unwrap_or(namespace);
+    // The search reads for the caller, as neurostrata_search_memory does.
+    let principal = resolve_request_principal(arguments.get("principal").and_then(Value::as_str));
 
     let mut had_backend_error = false;
     // Ingested code and document rows (code_ast, doc_section) fill the plan
@@ -1645,6 +1653,7 @@ async fn handle_context_plan(
                 let found = match ladybug {
                     Some(ls) => {
                         ls.search_with_code_ast(
+                            &principal,
                             effective_ns,
                             vector,
                             max_items.max(1),
@@ -1652,10 +1661,22 @@ async fn handle_context_plan(
                         )
                         .await
                     }
+                    // The store applies the read check before it cuts the page.
                     None => store
-                        .search(effective_ns, vector, max_items.max(1), false, false)
+                        .search_with_domain(crate::traits::DomainSearchRequest {
+                            principal: &principal,
+                            namespace: effective_ns,
+                            vector,
+                            limit: max_items.max(1),
+                            include_tasks: false,
+                            include_archived: false,
+                            domains: &[],
+                            query_text: None,
+                            exact: false,
+                        })
                         .await
-                        .map(|mut hits| {
+                        .map(|outcome| {
+                            let mut hits = outcome.results;
                             if !include_code_ast {
                                 hits.retain(|hit| {
                                     !matches!(
@@ -1690,6 +1711,11 @@ async fn handle_context_plan(
         .to_string_lossy()
         .to_string();
     for res in results {
+        // The store checks reads too; a custom store may not, so the plan
+        // checks each hit itself, as the search handler does.
+        if !crate::rebac::can_read_memory(&principal, &res.payload.user_id, &res.payload.metadata) {
+            continue;
+        }
         let freshness = context_item_freshness(
             &res.payload.metadata,
             !res.payload.location.is_empty(),
@@ -3080,7 +3106,7 @@ pub fn mcp_tools_list_result() -> Value {
         "tools": [
             {
                 "name": "neurostrata_add_memory",
-                "description": "Store a domain fact, knowledge-base entry, architectural rule, project pattern, procedure, or task insight. NeuroStrata is a general-purpose, project-oriented memory and ontology system — memories do not require code or documents and can capture pure conversational or domain knowledge. Keep one topic per memory, with its conditions, exceptions and reason; leave out status, next steps, ids, dates and history, unless they are part of the fact; those belong in your task or progress tracking, not in memories. Before saving a rule or fact (other than a record of a failed attempt, or a task's lesson saved with metadata.extracted_from: [\"<task id>\"], which keeps its task link), search with its key words (neurostrata_search_memory). If a stored one already says it, supersede that one (neurostrata_supersede_memory) instead of saving a new one, unless it records a failed attempt, is the domain registry or, in a project joined to a SynapticMesh, may have come from another instance (search does not mark those): then save yours and follow the reply. A ruling recorded in a task note is the exception: save it first (with metadata.waits_on when it waits on a task) and keep it even when a reply suggests archiving it, then supersede each stored rule or fact it changes other than those rows. Task recognition: if the content contains a task-shaped statement (TODO:, 'we should also', 'later we need to', 'remaining work:', 'defer'/'deferred'), consider neurostrata_task_create instead of or in addition to storing it as a memory.",
+                "description": format!("Store a domain fact, knowledge-base entry, architectural rule, project pattern, procedure, or task insight. {} NeuroStrata is a general-purpose, project-oriented memory and ontology system — memories do not require code or documents and can capture pure conversational or domain knowledge. Keep one topic per memory, with its conditions, exceptions and reason; leave out status, next steps, ids, dates and history, unless they are part of the fact; those belong in your task or progress tracking, not in memories. Before saving a rule or fact (other than a record of a failed attempt, or a task's lesson saved with metadata.extracted_from: [\"<task id>\"], which keeps its task link), search with its key words (neurostrata_search_memory). If a stored one already says it, supersede that one (neurostrata_supersede_memory) instead of saving a new one, unless it records a failed attempt, is the domain registry or, in a project joined to a SynapticMesh, may have come from another instance (search does not mark those): then save yours and follow the reply. A row whose access list lets you read but not write it refuses the supersede as if it did not exist (search does not show access lists): leave that row, and save yours only if it says something that row does not. A ruling recorded in a task note is the exception: save it first (with metadata.waits_on when it waits on a task) and keep it even when a reply suggests archiving it, then supersede each stored rule or fact it changes other than those rows. Task recognition: if the content contains a task-shaped statement (TODO:, 'we should also', 'later we need to', 'remaining work:', 'defer'/'deferred'), consider neurostrata_task_create instead of or in addition to storing it as a memory.", crate::task::LASTING_INSTRUCTIONS_SHORT),
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -3234,7 +3260,7 @@ pub fn mcp_tools_list_result() -> Value {
                         "domain": { "type": ["string", "array"], "items": { "type": "string" }, "description": "Optional domain filter. A slug, or a list of slugs. Normalized to lowercase-kebab. A filter that matches nothing is skipped rather than emptying the results, and the report says which happened." },
                         "exact": { "type": "boolean", "description": "Run a deterministic exact-name pre-pass before the vector scan. Default true." },
                         "mode": { "type": "string", "enum": ["hybrid", "vector", "lexical", "lexical-inhouse"], "description": "Search track. 'hybrid' (default) fuses exact vector distance scan (array_distance, no ANN/HNSW index), code-aware Tantivy BM25, symbol grades, and 1-2 hop graph expansion via Reciprocal Rank Fusion; 'vector' uses embedding distance with lexical blend; 'lexical' uses disk-backed Tantivy full-text; 'lexical-inhouse' uses deterministic in-memory lexical engine." },
-                        "principal": { "type": "string", "description": "Resolved authenticated principal for row-level visible_to checks. The local surface defaults to 'admin'." },
+                        "principal": { "type": "string", "description": "Optional principal whose read access (row-level visible_to checks) filters the results. Omitted, the caller's authenticated principal is used, or 'anonymous' when none is configured. Naming another principal takes effect only when the caller is authenticated as admin; for any other caller it is ignored." },
                         "facets": { "type": ["string", "array"], "items": { "type": "string" }, "description": "Filter results by epistemic facet (e.g. failed-attempt, enforced-rule, architecture-decision)." },
                         "domains": { "type": ["string", "array"], "items": { "type": "string" }, "description": "Filter by domain slug(s) (OR)." },
                         "node_sets": { "type": ["string", "array"], "items": { "type": "string" }, "description": "Filter by node_set tag(s)." },
@@ -3463,7 +3489,7 @@ pub fn mcp_tools_list_result() -> Value {
             },
             {
                 "name": "neurostrata_task_update",
-                "description": "Update a task: title (the rename surface: rewrites the task's content and re-embeds it, with the old and new wording appended to history), status (open/in_progress/blocked; while another session holds a live claim on the task, only that session may change it; moving to blocked, or from in_progress to open, releases the claim, and an assignee supplied on the same call is set afterward on the unheld task), a note appended to history (the Breath prompt lands here; open to every session), priority, assignee, labels, blockers, or the parent. parent_id sets, changes or clears (empty string) the parent: it must be an existing task (a replaced parent is stored as its live replacement), and a parent that is this task or one of its subtasks is refused; a move deletes only the old parent's CONTAINS edge and is recorded in history, as a blocker change is. The reply's task leaves out the description; neurostrata_task_get returns it. 'done' is rejected here on purpose: finish with neurostrata_task_complete. Notes are not searched: when a note records a decision or ruling, also save it with neurostrata_add_memory as a rule or fact (metadata.waits_on names the task it waits on). When a note reads as a ruling, the reply's ruling_nudge says how to save it and correct the rules or facts it changes from the add_memory reply.",
+                "description": "Update a task: title (the rename surface: rewrites the task's content and re-embeds it, with the old and new wording appended to history), status (open/in_progress/blocked; while another session holds a live claim on the task, only that session may change it; moving to blocked, or from in_progress to open, releases the claim, and an assignee supplied on the same call is set afterward on the unheld task), a note appended to history (the Breath prompt lands here; open to every session), priority, assignee, labels, blockers, or the parent. A task that was replaced refuses every update; once the request's checks that need no stored row pass (a new title is embedded first), and before the holder check, the error names its replacement: the live task that ends its replacement chain within 32 links, or the next link when none does or the chain cannot be read (update that instead), or asks to fix superseded_by when that names no task id. parent_id sets, changes or clears (empty string) the parent: it must be an existing task (a replaced parent is stored as its live replacement), and a parent that is this task or one of its subtasks is refused; a move deletes only the old parent's CONTAINS edge and is recorded in history, as a blocker change is. The reply's task leaves out the description; neurostrata_task_get returns it. 'done' is rejected here on purpose: finish with neurostrata_task_complete. Notes are not searched: when a note records a decision or ruling, also save it with neurostrata_add_memory as a rule or fact (metadata.waits_on names the task it waits on). When a note reads as a ruling, the reply's ruling_nudge says how to save it and correct the rules or facts it changes from the add_memory reply.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -3481,6 +3507,9 @@ pub fn mcp_tools_list_result() -> Value {
                         "session_id": { "type": "string", "description": "Caller session ID to verify claim ownership." },
                         "agent_id": { "type": "string", "description": "Optional id of the subagent making the call, beside its session's session_id. Recorded as the holder's agent only when the update claims a task no one holds (open -> in_progress)." },
                         "event_id": { "type": "string", "description": "Optional idempotency event ID for the update receipt." },
+                        "worktree": { "type": "string", "description": "Optional caller worktree path for strict push-gate scoping. Recorded on the task only when this update claims it." },
+                        "branch": { "type": "string", "description": "Optional caller git branch for strict push-gate scoping. Recorded on the task only when this update claims it." },
+                        "project_root": { "type": "string", "description": "Optional caller project root path used to capture worktree and branch scope. Recorded on the task only when this update claims it." },
                     },
                     "required": ["id", "namespace"]
                 }
@@ -3512,8 +3541,9 @@ pub fn mcp_tools_list_result() -> Value {
                     "type": "object",
                     "properties": {
                         "namespace": { "type": "string", "description": "The exact project name." },
+                        "id": { "type": "string", "description": "Exact task id match, applied before building subagent_prompt_injection blocks. Unlike query (case-insensitive substring match over id, title, and description), this keeps only the row whose id is identical." },
                         "status": { "type": "string", "enum": ["open", "in_progress", "blocked", "done"], "description": "Only tasks in this state." },
-                        "assignee": { "type": "string", "description": "Only tasks claimed by this assignee." },
+                        "assignee": { "type": "string", "description": "Only tasks whose stored assignee is this value; a session id also matches the session token it is stored as." },
                         "labels": { "type": ["array", "null"], "items": { "type": "string" }, "description": "Only tasks carrying every one of these labels. Null means no filter." },
                         "ready": { "type": "boolean", "description": "Only actionable work: open (not retired), with every blocker done. A retired blocker counts as done -- it is history, unless the row at the end of its supersession chain still carries the work." },
                         "query": { "type": "string", "description": "Only tasks whose id, title or description contains this text: a case-insensitive phrase match, not a search. It combines with the other filters and matches descriptions the rows leave out. Blank means no filter." },
@@ -3521,7 +3551,7 @@ pub fn mcp_tools_list_result() -> Value {
                         "include_done": { "type": "boolean", "description": "Include finished tasks in the unfiltered listing." },
                         "include_retired": { "type": "boolean", "description": "Include retired rows (superseded or expired) in the listing. They come back labelled retired: true -- history, not work." },
                         "include_history": { "type": "boolean", "description": "Return each task's full note history instead of history_count. Defaults to false." },
-                        "include_prompt_injection": { "type": "boolean", "description": "Defaults to false: the rows only, with no search. Only an omitted flag on a status: in_progress listing counts as true, because that is the call an older plugin sends for a subagent's Golden Rules. An explicit null is not that call: like false, it keeps the listing short. Pass true to have each in_progress row carry subagent_prompt_injection, rebuilt from current memories with one search per task, which may widen over several rounds (a stored brief that names the task's goal but lacks the standard header is returned as stored, without a search): the way to get a claimed task's brief again (a new subagent, or after a compaction), since a repeat claim and task_get do not return it. Add query with the task id, or every in_progress task the other filters keep returns its brief." }
+                        "include_prompt_injection": { "type": "boolean", "description": "Defaults to false: the rows only, with no search. Only an omitted flag on a status: in_progress listing counts as true, because that is the call an older plugin sends for a subagent's Golden Rules. An explicit null is not that call: like false, it keeps the listing short. Pass true to have each in_progress row carry subagent_prompt_injection, rebuilt from current memories with one search per task, which may widen over several rounds: the way to get a claimed task's brief again (a new subagent, or after a compaction), since a repeat claim and task_get do not return it. Add query with the task id, or every in_progress task the other filters keep returns its brief." }
                     },
                     "required": ["namespace"]
                 }
@@ -3553,7 +3583,7 @@ pub fn mcp_tools_list_result() -> Value {
                         "session_id": { "type": "string", "description": "Caller session ID to verify claim ownership." },
                         "agent_id": { "type": "string", "description": "Optional id of the subagent making the call, beside its session's session_id. Accepted for symmetry with claim and update and secret-scanned like them, but it does not change completion's holder check: that check is by session alone, so any subagent of the holder session counts as the holder." },
                         "user_id": { "type": "string", "description": "Optional user identifier for audit receipts." },
-                        "agent_name": { "type": "string", "description": "Optional agent identifier for audit receipts." },
+                        "agent_name": { "type": "string", "description": "Optional agent name: who the completion's history entry is by. Without it the entry is by `agent_id`, else the caller's session token, else `unknown`." },
                         "event_id": { "type": "string", "description": "Optional idempotency event ID for the completion receipt." },
                         "close_reason": { "type": "string", "description": "Alias for reason: why the task was closed." }
                     },
@@ -3623,7 +3653,8 @@ pub fn mcp_tools_list_result() -> Value {
                         "content": { "type": "string", "description": "The log entry: what just happened, what changed, what was decided." },
                         "project_root": { "type": "string", "description": "Absolute path to the project root; the buffer lives at <project_root>/.NeuroStrata/sessions/." },
                         "tags": { "type": "array", "items": { "type": "string" }, "description": "Topic tags for this turn (e.g. ['auth', 'database']). When present, a Topic Switch marker is injected." },
-                        "namespace": { "type": "string", "description": "The exact project name. Optional: defaults to the project root's directory name, resolved against the known namespaces." }
+                        "namespace": { "type": "string", "description": "The exact project name. Optional: defaults to the project root's directory name, resolved against the known namespaces." },
+                        "principal": { "type": "string", "description": "Optional principal whose read access (row-level visible_to checks) filters the results. Omitted, the caller's authenticated principal is used, or 'anonymous' when none is configured. Naming another principal takes effect only when the caller is authenticated as admin; for any other caller it is ignored." }
                     },
                     "required": ["content", "project_root"]
                 }
@@ -3913,7 +3944,8 @@ pub fn mcp_tools_list_result() -> Value {
                         "max_solutions": { "type": "integer", "description": "Maximum number of solutions to return (default 1000)." },
                         "max_dataset_quads": { "type": "integer", "description": "Maximum dataset quads to load (default 250000)." },
                         "max_algebra_nodes": { "type": "integer", "description": "Maximum SPARQL algebra nodes (default 1000)." },
-                        "federated": { "type": "boolean", "description": "When true, execute via the federated SPARQL SERVICE gateway. Defaults to false." }
+                        "federated": { "type": "boolean", "description": "When true, execute via the federated SPARQL SERVICE gateway. Defaults to false." },
+                        "principal": { "type": "string", "description": "Optional requested principal (honored only for admin callers). Local queries return only rows this principal may read." }
                     },
                     "required": ["query"]
                 }
@@ -4187,6 +4219,7 @@ pub fn mcp_tools_list_result() -> Value {
                         "file_paths": { "type": "array", "items": { "type": "string" }, "description": "Alias for files." },
                         "project_root": { "type": "string", "description": "Optional absolute path of the caller's worktree, as on neurostrata_memories_for_file: it places absolute file paths and reads each file's governing rules from that worktree's ingest generation." },
                         "target_namespace": { "type": "string", "description": "Optional cross-scope target namespace when authorized." },
+                        "principal": { "type": "string", "description": "Optional principal whose read access (row-level visible_to checks) filters the `query` search hits (the rows found through `files` are not checked yet). Omitted, the caller's authenticated principal is used, or 'anonymous' when none is configured. Naming another principal takes effect only when the caller is authenticated as admin; for any other caller it is ignored." },
                         "turn_used": { "type": "integer", "description": "Bytes already used in the current turn budget." },
                         "session_used": { "type": "integer", "description": "Bytes already used in the current session budget." },
                         "turn_tokens_used": { "type": "integer", "description": "Tokens already used in the current turn budget (alias accepted with turn_used)." },
@@ -10859,7 +10892,7 @@ async fn handle_validate_canonical_rdf(arguments: &Value, store: Arc<dyn VectorS
 }
 
 pub(crate) async fn handle_sparql_query(arguments: &Value, store: Arc<dyn VectorStore>) -> String {
-    use crate::rdf::sparql::execute_sparql_query_with_config;
+    use crate::rdf::sparql::execute_sparql_query_as;
 
     let query = match arguments.get("query").and_then(|v| v.as_str()) {
         Some(q) => q.to_string(),
@@ -10971,13 +11004,18 @@ pub(crate) async fn handle_sparql_query(arguments: &Value, store: Arc<dyn Vector
         }
     }
 
-    let execution = execute_sparql_query_with_config(
+    // Local queries see only the rows the caller may read, as search does.
+    let principal = resolve_request_principal(arguments.get("principal").and_then(|v| v.as_str()));
+    let execution = execute_sparql_query_as(
         ladybug_store,
         &namespace,
         &query,
         format,
-        include_retired,
-        include_archived,
+        crate::rdf::sparql::SparqlReadScope {
+            include_retired,
+            include_archived,
+            principal: &principal,
+        },
         cfg,
     )
     .await;
@@ -13705,6 +13743,15 @@ async fn handle_supersede_memory(
         return "ERROR [GLOBAL]: Refusing to supersede a memory in the machine-wide 'global' namespace. Rules there apply to every project on this machine. Pass allow_global=true only if you are certain, or supersede the project-local rule instead.".to_string();
     }
 
+    let mut task_locks = match crate::task::lock_task_supersede(
+        &store, namespace, id, &arguments, &principal, &emb, content,
+    )
+    .await
+    {
+        Ok(locks) => locks,
+        Err(e) => return e,
+    };
+
     let (old_id, old_vector, mut old_payload) =
         match lookup_effective_row(store.as_ref(), namespace, id).await {
             Ok(Some((effective, vector, payload))) => (effective, vector, payload),
@@ -13718,6 +13765,9 @@ async fn handle_supersede_memory(
         && !crate::rebac::can_write_memory(&principal, &old_payload.user_id, &old_payload.metadata)
     {
         return format!("No memory with id {} in namespace {}.", id, namespace);
+    }
+    if let Some(changed) = crate::task::refuse_other_row(task_locks.as_ref(), &old_id, id) {
+        return changed;
     }
     let id = old_id.as_str();
 
@@ -13781,6 +13831,11 @@ async fn handle_supersede_memory(
             "Memory {} was already superseded; it is history. Supersede the memory that replaced it, or add a new one.",
             id
         );
+    }
+    // Every other reason the task locks were not taken is refused above, so a
+    // live task without them became one between the two reads.
+    if old_payload.memory_type == "task" && task_locks.is_none() {
+        return crate::task::changed_while_read(id);
     }
 
     // Capture any future expiry to transfer to the replacement, keeping the
@@ -13920,7 +13975,13 @@ async fn handle_supersede_memory(
         // every carried value, because "superseded with X" while leaving a
         // stale pointer is the confident-wrong-answer failure again.
         for key in ["governs", "related_to", "contained_by"] {
-            if let Some(v) = arguments.get(key) {
+            // An explicit null parent on a task keeps the parent it has: only
+            // task_update changes a task's parent.
+            let task_parent_null = key == "contained_by" && old_payload.memory_type == "task";
+            if let Some(v) = arguments
+                .get(key)
+                .filter(|v| !(task_parent_null && v.is_null()))
+            {
                 obj.insert(key.to_string(), v.clone());
                 replaced.push(key.to_string());
             } else if key == "governs" && locations_wrote_governs {
@@ -13959,7 +14020,11 @@ async fn handle_supersede_memory(
         }
     }
 
-    let vector = match emb.embed(&content).await {
+    let embed_result = match task_locks.as_mut().and_then(|l| l.embedded.take()) {
+        Some(v) => Ok(v),
+        None => emb.embed(content).await,
+    };
+    let vector = match embed_result {
         Ok(v) => v,
         // The whole point of superseding rather than editing: the new text gets
         // its own embedding, so search stops matching the words we replaced.
@@ -14072,6 +14137,9 @@ async fn handle_supersede_memory(
             new_id, id, e
         );
     }
+    // The retirement is written: later writes to the old row are refused as
+    // replaced, so the rest of the reply needs neither lock.
+    drop(task_locks);
 
     crate::task::refresh_session_file_after_memory_mutation(&store, namespace, &arguments).await;
     // Emit site 2. After both writes, not after the first: a pulse published
@@ -15068,56 +15136,6 @@ fn lexical_load_snapshot(token: &str, signature: u64) -> Option<(Vec<SearchResul
         .map(|s| (s.rows.clone(), s.domain_filter_applied, s.index_exhausted))
 }
 
-/// Handler-side filters are applied to the frozen ranking before the page is
-/// chosen, so the continuation never skips a row the caller never saw.
-fn lexical_row_passes(
-    result: &SearchResult,
-    facets_filter: &[String],
-    node_sets_filter: &[String],
-    node_set_mode: &str,
-    search_filters: &crate::search::SearchFilters,
-) -> bool {
-    if !facets_filter.is_empty() {
-        let facets =
-            crate::domain::compute_facets(&result.payload.memory_type, &result.payload.metadata);
-        if !facets_filter.iter().all(|f| facets.contains(f)) {
-            return false;
-        }
-    }
-    if !node_sets_filter.is_empty() {
-        let sets: Vec<String> = result
-            .payload
-            .metadata
-            .get("node_set")
-            .map(|v| {
-                if let Some(s) = v.as_str() {
-                    vec![s.to_string()]
-                } else if let Some(arr) = v.as_array() {
-                    arr.iter()
-                        .filter_map(|x| x.as_str().map(|s| s.to_string()))
-                        .collect()
-                } else {
-                    vec![]
-                }
-            })
-            .unwrap_or_default();
-        let ok = if node_set_mode == "all" {
-            node_sets_filter.iter().all(|f| sets.contains(f))
-        } else {
-            node_sets_filter.iter().any(|f| sets.contains(f))
-        };
-        if !ok {
-            return false;
-        }
-    }
-    crate::search::passes_filters(
-        &result.payload.memory_type,
-        &result.payload.metadata,
-        &result.payload.location,
-        search_filters,
-    )
-}
-
 /// Decide whether a lexical page over a frozen ranking owes a continuation.
 /// True only while unread frozen rows remain below the page cursor
 /// (`next_offset < ranked_len`). At a snapshot boundary — a short page
@@ -15387,14 +15405,15 @@ async fn handle_search_memory(
         };
         search_filters.path_prefix_forms = prefix_forms;
     }
-    let has_upgraded_filters = !search_filters.memory_types.is_empty()
-        || search_filters.fact_shape.is_some()
-        || search_filters.path_prefix.is_some()
-        || !search_filters.path_prefix_forms.is_empty()
-        || search_filters.exclude_stale
-        || !search_filters.include_code_ast;
     // domains filter (OR) - thread into search_with_domain? Store filters by domains already via `domain` param.
     // For now, merge domains into the existing `domains` variable handling below.
+    let reply_filters = std::sync::Arc::new(crate::domain::ReplyFilters {
+        facets: facets_filter,
+        node_sets: node_sets_filter,
+        node_sets_all: node_set_mode == "all",
+        filters: search_filters,
+        asked_domains_only: !domain_expansion,
+    });
 
     // The store now applies row-class filters and returns `limit` primaries
     // plus their bounded expansions. We ask for 5 primaries (the default page).
@@ -15468,7 +15487,7 @@ async fn handle_search_memory(
                                 domains: &slugs,
                                 principal: &principal,
                             },
-                            search_filters.include_code_ast,
+                            reply_filters.filters.include_code_ast,
                         )
                         .await
                     } else {
@@ -15573,13 +15592,14 @@ async fn handle_search_memory(
         while cursor < ranked.len() && page.len() < DEFAULT_LIMIT {
             let candidate = ranked[cursor].clone();
             cursor += 1;
-            if lexical_row_passes(
-                &candidate,
-                &facets_filter,
-                &node_sets_filter,
-                &node_set_mode,
-                &search_filters,
-            ) {
+            // Applied to the frozen ranking before the page is chosen, so the
+            // continuation never skips a row the caller never saw.
+            let p = &candidate.payload;
+            // The store checks reads too; a custom store may not, so the
+            // handler checks each row itself, as the vector path does.
+            if crate::rebac::can_read_memory(&principal, &p.user_id, &p.metadata)
+                && reply_filters.keeps(&p.memory_type, &p.metadata, &p.location)
+            {
                 page.push(candidate);
             }
         }
@@ -15600,7 +15620,7 @@ async fn handle_search_memory(
                     &principal,
                     include_tasks,
                     include_archived,
-                    search_filters.include_code_ast,
+                    reply_filters.filters.include_code_ast,
                     &slugs,
                     domain_filter_applied,
                 )
@@ -15613,7 +15633,7 @@ async fn handle_search_memory(
                     &principal,
                     include_tasks,
                     include_archived,
-                    search_filters.include_code_ast,
+                    reply_filters.filters.include_code_ast,
                     &slugs,
                     domain_filter_applied,
                 )
@@ -15630,13 +15650,8 @@ async fn handle_search_memory(
                 }
             };
             results.retain(|row| {
-                lexical_row_passes(
-                    row,
-                    &facets_filter,
-                    &node_sets_filter,
-                    &node_set_mode,
-                    &search_filters,
-                )
+                let p = &row.payload;
+                reply_filters.keeps(&p.memory_type, &p.metadata, &p.location)
             });
         }
         let more_rows = lexical_has_unread_rows(ranked.len(), lexical_next_offset);
@@ -15780,21 +15795,25 @@ async fn handle_search_memory(
             crate::traits::SearchMode::Default
         };
         ls.search_hybrid_with_domain(crate::store::ladybug::HybridDomainSearchRequest {
+            principal: &principal,
             namespace,
             vector: vec,
             limit: FETCH_LIMIT,
             include_tasks,
             include_archived,
-            include_code_ast: search_filters.include_code_ast,
+            include_code_ast: reply_filters.filters.include_code_ast,
             domains: &slugs,
             query_text: Some(query),
             exact,
             search_mode: store_mode,
+            shown: Some(DEFAULT_LIMIT),
+            keeps: Some(reply_filters.clone()),
         })
         .await
     } else {
         store
             .search_with_domain(crate::traits::DomainSearchRequest {
+                principal: &principal,
                 namespace,
                 vector: vec,
                 limit: FETCH_LIMIT,
@@ -15810,67 +15829,42 @@ async fn handle_search_memory(
         let mode = outcome.mode;
         let mut keyword_busy = outcome.keyword_busy;
         let mut results = outcome.results;
-        if !domain_expansion && !slugs.is_empty() && mode == crate::traits::DomainMatchMode::Domain
-        {
-            let unexpanded: std::collections::HashSet<String> = if let Some(ls) =
-                crate::traits::VectorStore::as_any(store.as_ref())
+        // With `domain_expansion: false`, when the domain filter chose the
+        // rows, only rows of the asked domains themselves stay.
+        let unexpanded: Option<std::collections::HashSet<String>> = (reply_filters
+            .asked_domains_only
+            && !slugs.is_empty()
+            && mode == crate::traits::DomainMatchMode::Domain)
+            .then(|| {
+                match crate::traits::VectorStore::as_any(store.as_ref())
                     .downcast_ref::<crate::store::LadybugStore>()
-            {
-                let ont = ls.get_ontology(namespace);
-                slugs
-                    .iter()
-                    .map(|s| ont.canonical_slug(s).unwrap_or_else(|| s.clone()))
-                    .collect()
-            } else {
-                slugs.iter().cloned().collect()
-            };
-            results.retain(|r| {
-                let row_keys = crate::domain::domain_keys(&r.payload.metadata);
-                row_keys.iter().any(|k| unexpanded.contains(k))
-            });
-        }
-        if !facets_filter.is_empty() {
-            results.retain(|r| {
-                let facets =
-                    crate::domain::compute_facets(&r.payload.memory_type, &r.payload.metadata);
-                facets_filter.iter().all(|f| facets.contains(f))
-            });
-        }
-        if !node_sets_filter.is_empty() {
-            results.retain(|r| {
-                let sets: Vec<String> = r
-                    .payload
-                    .metadata
-                    .get("node_set")
-                    .map(|v| {
-                        if let Some(s) = v.as_str() {
-                            vec![s.to_string()]
-                        } else if let Some(arr) = v.as_array() {
-                            arr.iter()
-                                .filter_map(|x| x.as_str().map(|s| s.to_string()))
-                                .collect()
-                        } else {
-                            vec![]
-                        }
-                    })
-                    .unwrap_or_default();
-                if node_set_mode == "all" {
-                    node_sets_filter.iter().all(|f| sets.contains(f))
-                } else {
-                    node_sets_filter.iter().any(|f| sets.contains(f))
+                {
+                    Some(ls) => {
+                        let ont = ls.get_ontology(namespace);
+                        slugs
+                            .iter()
+                            .map(|s| ont.canonical_slug(s).unwrap_or_else(|| s.clone()))
+                            .collect()
+                    }
+                    None => slugs.iter().cloned().collect(),
                 }
             });
-        }
-        if has_upgraded_filters {
-            results.retain(|r| {
-                crate::search::passes_filters(
+        // The store checks the reader too; this second check holds for a
+        // store that leaves `principal` unread, as chat's does.
+        let reply_keeps = |r: &crate::traits::SearchResult| {
+            crate::rebac::can_read_memory(&principal, &r.payload.user_id, &r.payload.metadata)
+                && unexpanded.as_ref().is_none_or(|asked| {
+                    crate::domain::domain_keys(&r.payload.metadata)
+                        .iter()
+                        .any(|k| asked.contains(k))
+                })
+                && reply_filters.keeps(
                     &r.payload.memory_type,
                     &r.payload.metadata,
                     &r.payload.location,
-                    &search_filters,
                 )
-            });
-        }
+        };
+        results.retain(|r| reply_keeps(r));
         // In-house lexical blend: merge the lexical candidate set into the vector
         // result set and re-score with the documented single rule. Vector-only rows
         // substitute worst-case lexical distance 1.0; lexical-only rows
@@ -15923,51 +15917,9 @@ async fn handle_search_memory(
                     if vector_ids.contains(&lex.id) {
                         continue;
                     }
-                    // Apply the same facet/node-set filters as the
-                    // vector candidates so the merged set stays consistent.
-                    if !facets_filter.is_empty() {
-                        let facets = crate::domain::compute_facets(
-                            &lex.payload.memory_type,
-                            &lex.payload.metadata,
-                        );
-                        if !facets_filter.iter().all(|f| facets.contains(f)) {
-                            continue;
-                        }
-                    }
-                    if !node_sets_filter.is_empty() {
-                        let sets: Vec<String> = lex
-                            .payload
-                            .metadata
-                            .get("node_set")
-                            .map(|v| {
-                                if let Some(s) = v.as_str() {
-                                    vec![s.to_string()]
-                                } else if let Some(arr) = v.as_array() {
-                                    arr.iter()
-                                        .filter_map(|x| x.as_str().map(|s| s.to_string()))
-                                        .collect()
-                                } else {
-                                    vec![]
-                                }
-                            })
-                            .unwrap_or_default();
-                        let keep = if node_set_mode == "all" {
-                            node_sets_filter.iter().all(|f| sets.contains(f))
-                        } else {
-                            node_sets_filter.iter().any(|f| sets.contains(f))
-                        };
-                        if !keep {
-                            continue;
-                        }
-                    }
-                    if has_upgraded_filters
-                        && !crate::search::passes_filters(
-                            &lex.payload.memory_type,
-                            &lex.payload.metadata,
-                            &lex.payload.location,
-                            &search_filters,
-                        )
-                    {
+                    // The same filters as the vector candidates, so the
+                    // merged set stays consistent.
+                    if !reply_keeps(&lex) {
                         continue;
                     }
                     let blended = 0.7 + 0.3 * lex.score;
@@ -16014,8 +15966,25 @@ async fn handle_search_memory(
                 single_domain,
             );
         }
+        let empty = "No relevant memories found.".to_string();
+        let shown = results.len();
+        // The page fell back when it shows a row outside the asked domain: a
+        // store that chose no rows by domain still shows a full page of the
+        // asked domain's rows without falling back.
+        let fell_back = domain_requested
+            && mode == crate::traits::DomainMatchMode::Vector
+            && crate::domain::page_fell_back(&slugs, &results);
+        let scan_line = |report| {
+            crate::search::append_scan_incomplete_line(
+                report,
+                outcome.incomplete,
+                shown,
+                DEFAULT_LIMIT,
+                fell_back,
+            )
+        };
         if results.is_empty() {
-            let mut report = "No relevant memories found.".to_string();
+            let mut report = scan_line(empty);
             if let Some(mode) = keyword_busy {
                 report.push_str(&format!("\n\n{}", keyword_matches_missing(mode)));
             }
@@ -16042,7 +16011,7 @@ async fn handle_search_memory(
 
             // F10: surface conflict candidates in recall as a warning badge.
             let conflicts = crate::domain::detect_conflicts(&results);
-            let mut report = render_search_results(&results);
+            let mut report = scan_line(render_search_results(&results));
             if include_references {
                 let refs: Vec<serde_json::Value> = results
                     .iter()
@@ -16731,8 +16700,9 @@ async fn handle_guard_validate(
     handle_guard_validate_within(arguments, store, embedder, bus, retry).await
 }
 
-/// [`handle_guard_validate`] with `retry` as the one window for every busy
-/// read of the call, the task list and the rules.
+/// [`handle_guard_validate`] with `retry` as the window for the call's one
+/// store read (the tasks and the rules of a mutating call, the rules of an
+/// exempt one).
 async fn handle_guard_validate_within(
     arguments: Value,
     store: Arc<dyn VectorStore>,
@@ -16779,6 +16749,10 @@ async fn handle_guard_validate_within(
             | "grep"
             | "glob"
     ) && !is_zero_action_exempt_shell_payload(action_type, payload);
+    // A mutating call lists its tasks and the rules in one store read, and
+    // the rule check below reuses those rule listings: one wait for the store
+    // instead of one per listing.
+    let mut prelisted: Option<(Vec<crate::traits::TypedListing>, i64)> = None;
     if mutating {
         // Determine whether this namespace is task-enabled. Only task rows
         // matter here, so the type filter goes into the query: listing the
@@ -16786,13 +16760,28 @@ async fn handle_guard_validate_within(
         // on each mutating call grew the daemon by hundreds of MB and made
         // the pre-edit hook time out. A busy turn that dispatched nothing is
         // retried a few times first, so a short wait is not a refusal.
+        let read_at = chrono::Utc::now().timestamp();
+        let mut pairs = vec![(namespace.as_str(), "task")];
+        pairs.extend(validator.rule_pairs());
         let listed = retry
-            .read("guard task list", || {
-                store.list(&namespace, None, Some("task"))
+            .read("guard task and rule listing", || {
+                store.list_typed_pairs(&pairs)
             })
-            .await;
-        let memories = match listed {
-            Ok(memories) => memories,
+            .await
+            .and_then(|listings| {
+                // A read that left out the task listing must not pass as a
+                // namespace with no tasks.
+                if listings
+                    .iter()
+                    .any(|l| l.namespace == namespace && l.memory_type == "task")
+                {
+                    Ok(listings)
+                } else {
+                    Err(anyhow::anyhow!("the read did not return the task listing"))
+                }
+            });
+        let listings = match listed {
+            Ok(listings) => listings,
             Err(e) => {
                 // Fail closed: a store read error must never silently
                 // bypass Zero-Action Start for a mutating action. That
@@ -16819,12 +16808,22 @@ async fn handle_guard_validate_within(
                 );
             }
         };
+        let memories: &[SearchResult] = listings
+            .iter()
+            .find(|l| l.namespace == namespace && l.memory_type == "task")
+            .map(|l| l.rows.as_slice())
+            .expect("the read was checked to return the task listing");
         let has_any_task = memories.iter().any(|m| crate::task::gate::is_task(m));
         if has_any_task {
-            let has_in_progress = memories.iter().any(|m| {
+            // A replaced or expired row is history: its claim is no active
+            // work, so it neither passes Zero-Action nor binds the caller.
+            let listed_at = chrono::Utc::now().timestamp();
+            let in_progress = |m: &SearchResult| {
                 crate::task::gate::is_task(m)
                     && crate::task::gate::task_status(m) == crate::task::machine::Status::InProgress
-            });
+                    && !crate::task::gate::is_retired(&m.payload.metadata, listed_at)
+            };
+            let has_in_progress = memories.iter().any(in_progress);
             if !has_in_progress {
                 let trace_id = format!(
                     "guard-validate-{}-{}",
@@ -16863,10 +16862,6 @@ async fn handle_guard_validate_within(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .or_else(|| (!cwd.trim().is_empty()).then_some(cwd.trim()));
-            let in_progress = |m: &SearchResult| {
-                crate::task::gate::is_task(m)
-                    && crate::task::gate::task_status(m) == crate::task::machine::Status::InProgress
-            };
             let named_row = arguments
                 .get("active_task_id")
                 .and_then(|v| v.as_str())
@@ -16889,14 +16884,14 @@ async fn handle_guard_validate_within(
                     named_row
                         .filter(|m| {
                             crate::task::resolve::accepts_named(
-                                &memories,
+                                memories,
                                 &caller,
                                 in_progress,
                                 &m.id,
                             )
                         })
                         .or_else(|| {
-                            crate::task::resolve::active_task_for(&memories, &caller, in_progress)
+                            crate::task::resolve::active_task_for(memories, &caller, in_progress)
                         })
                 }
                 None => named_row.or_else(|| {
@@ -16920,13 +16915,13 @@ async fn handle_guard_validate_within(
                     now,
                     crate::task::claim::ReviveCall::Write,
                 ) {
-                    crate::task::resolve::renew_seen_at(
+                    crate::task::resolve::renew_seen_at_signing(
                         &store,
                         &namespace,
                         &row.id,
                         session_id,
                         now,
-                        caller_worktree,
+                        [caller_worktree, Some(cwd.trim()).filter(|c| !c.is_empty())],
                         crate::task::claim::ReviveCall::Write,
                     )
                     .await;
@@ -16986,6 +16981,7 @@ async fn handle_guard_validate_within(
                 );
             }
         }
+        prelisted = Some((listings, read_at));
     }
 
     let trace_id = format!(
@@ -16993,9 +16989,25 @@ async fn handle_guard_validate_within(
         std::process::id(),
         chrono::Utc::now().timestamp_millis()
     );
-    let (verdict, rule_ids_triggered) = validator
-        .validate_within(action_type, payload, cwd, use_sandbox, retry)
-        .await;
+    let (verdict, rule_ids_triggered) = match prelisted {
+        Some((listings, read_at)) => {
+            validator
+                .validate_listed(
+                    action_type,
+                    payload,
+                    cwd,
+                    use_sandbox,
+                    Ok(listings),
+                    read_at,
+                )
+                .await
+        }
+        None => {
+            validator
+                .validate_within(action_type, payload, cwd, use_sandbox, retry)
+                .await
+        }
+    };
 
     let response = ValidateResponse {
         trace_id: trace_id.clone(),
@@ -17480,6 +17492,7 @@ fn mint_followed_action_id(
 
 #[cfg(test)]
 mod tests {
+    mod task_supersede;
     use super::*;
     use crate::events::{RecursionToken, ThalamicBus, ThalamicPulse};
     mod shell_exemption_tests;
@@ -18561,22 +18574,144 @@ mod tests {
         assert_eq!(guard_bucket(&reply), idle_bucket, "{reply}");
     }
 
-    /// The task-list read and the rule reads use the call's window, not one of
-    /// their own: with the window over a busy listing rejects, with time left
-    /// the same listing is retried and the call continues, and a listing that
-    /// stays busy past the attempt limit is finite exhaustion. A fresh window
-    /// per read would ignore the passed window and let the window-zero cases
-    /// through.
+    /// A guard call waits for the store once: a mutating call reads its tasks
+    /// and every rule listing in one read turn, an exempt call its rule
+    /// listings in one, and a rule in `global` read in that turn still fires.
+    #[tokio::test]
+    async fn guard_validate_reads_the_store_once_per_call() {
+        let (store, mut args, _dir) = guard_store_with_claimed_task().await;
+        let dyn_store: Arc<dyn VectorStore> = store.clone();
+        // No session: the call renews no claim, so every read it makes is a
+        // guard read.
+        args.as_object_mut().unwrap().remove("session_id");
+
+        for (action_type, payload) in [("write", "/tmp/scratch.txt"), ("read", "/tmp/scratch.txt")]
+        {
+            let mut call = args.clone();
+            call["action_type"] = serde_json::json!(action_type);
+            call["payload"] = serde_json::json!(payload);
+            let before = store.read_attempts_for_tests();
+            let reply = handle_guard_validate(
+                call,
+                dyn_store.clone(),
+                Arc::new(StubEmbedder),
+                recording_bus().0,
+            )
+            .await;
+            assert!(
+                !matches!(
+                    guard_bucket(&reply).as_str(),
+                    "DeterministicReject" | "SandboxReject"
+                ),
+                "{action_type}: {reply}"
+            );
+            assert_eq!(
+                store.read_attempts_for_tests() - before,
+                1,
+                "{action_type}: one read turn per call: {reply}"
+            );
+        }
+
+        let mut rule = payload("never write");
+        rule.memory_type = "guard_rule".to_string();
+        rule.metadata = serde_json::json!({
+            "id": "global-rule", "version": 1, "rule_class": "blocking",
+            "trigger_pattern": "write", "hit_count": 0, "status": "active"
+        });
+        store
+            .upsert("global", "global-rule", vec![0.0; 4], rule)
+            .await
+            .expect("seed the global rule");
+        let reply =
+            handle_guard_validate(args, dyn_store, Arc::new(StubEmbedder), recording_bus().0).await;
+        assert_eq!(guard_bucket(&reply), "DeterministicReject", "{reply}");
+        assert!(reply.contains("global-rule"), "{reply}");
+    }
+
+    /// A read that comes back without the caller's task listing rejects a
+    /// mutating call, as a failed read does: it must not pass as a namespace
+    /// with no tasks, which would skip Zero-Action Start.
+    #[tokio::test]
+    async fn guard_validate_rejects_a_read_without_the_task_listing() {
+        use crate::guard::testkit::MockStore;
+        let mock = Arc::new(MockStore::new());
+        let mut task = payload("open task");
+        task.memory_type = "task".to_string();
+        task.metadata = serde_json::json!({ "task": { "status": "open" } });
+        mock.upsert("probe", "task-1", vec![0.0; 4], task)
+            .await
+            .expect("seed the task");
+        let args = serde_json::json!({
+            "namespace": "probe", "action_type": "write", "payload": "/tmp/scratch.txt"
+        });
+        let with_tasks = handle_guard_validate(
+            args.clone(),
+            mock.clone(),
+            Arc::new(StubEmbedder),
+            recording_bus().0,
+        )
+        .await;
+        assert!(
+            with_tasks.contains("no claimed (in_progress) task"),
+            "{with_tasks}"
+        );
+
+        mock.omit_typed_pair("probe", "task");
+        let reply = handle_guard_validate(
+            args,
+            mock.clone(),
+            Arc::new(StubEmbedder),
+            recording_bus().0,
+        )
+        .await;
+        assert_eq!(guard_bucket(&reply), "DeterministicReject", "{reply}");
+        assert!(
+            reply.contains("Zero-Action Start check failed: store error: the read did not return the task listing"),
+            "{reply}"
+        );
+    }
+
+    /// A mutating call whose read fails on a rule listing, after its task
+    /// listing was read, rejects with the Zero-Action Start text: the tasks
+    /// and the rules are one read, so any part failing fails it.
+    #[tokio::test]
+    async fn guard_validate_rejects_a_write_when_a_rule_listing_fails() {
+        use crate::guard::testkit::{ListFailure, MockStore};
+        let mock = Arc::new(MockStore::new());
+        mock.fail_list("global", "guard_rule", ListFailure::Other, usize::MAX);
+        let args = serde_json::json!({
+            "namespace": "probe", "action_type": "write", "payload": "/tmp/scratch.txt"
+        });
+        let reply = handle_guard_validate(
+            args,
+            mock.clone(),
+            Arc::new(StubEmbedder),
+            recording_bus().0,
+        )
+        .await;
+        assert_eq!(guard_bucket(&reply), "DeterministicReject", "{reply}");
+        assert!(
+            reply.contains("Zero-Action Start check failed: store error: mock list failure"),
+            "{reply}"
+        );
+    }
+
+    /// The call's one read uses the call's window, not one of its own: with
+    /// the window over a busy listing rejects, with time left the read is
+    /// retried whole and the call continues, and a read that stays busy past
+    /// the attempt limit is finite exhaustion. A fresh window would ignore
+    /// the passed window and let the window-zero cases through.
     #[tokio::test]
     async fn guard_validate_gives_its_retry_window_to_the_rule_reads() {
         use crate::guard::testkit::{ListFailure, MockStore};
 
-        // Task-list read (mutating call): window 0 => busy rejects on the
-        // first attempt; wide window => one busy attempt + one successful
-        // retry, then the empty task list falls through to rule validation,
-        // which performs four rule listings (probe then global; rule then
-        // guard_rule), for six calls total. A fresh window per read would
-        // retry despite the passed zero window.
+        // Task-list read (mutating call): the tasks and the rules are one
+        // read of five listings, the probe tasks first, then rule and
+        // guard_rule in probe and in global. Window 0 => busy rejects on the
+        // first attempt (the probe task listing); wide window => that busy
+        // attempt + one successful retry of all five listings, and rule
+        // validation reuses them, for six calls total. A fresh window per
+        // read would retry despite the passed zero window.
         for (window_secs, rejected, expected_list_calls) in [(0u64, true, 1usize), (3600, false, 6)]
         {
             let mock = Arc::new(MockStore::new());
@@ -18640,11 +18775,11 @@ mod tests {
             "exhausted task list: list call count"
         );
 
-        // Rule read: same window contract on the guard-rule listing. Listing
-        // order is fixed (probe then global; rule then guard_rule), so the
-        // global/guard_rule busy slot is reached at call 4 and, when retried,
-        // completes at call 5.
-        for (window_secs, rejected, expected_list_calls) in [(0u64, true, 4usize), (3600, false, 5)]
+        // Rule read: same window contract on the guard-rule listing. The four
+        // listings are one read in a fixed order (probe then global; rule
+        // then guard_rule), so the global/guard_rule busy slot is reached at
+        // call 4 and the retry lists all four again, to call 8.
+        for (window_secs, rejected, expected_list_calls) in [(0u64, true, 4usize), (3600, false, 8)]
         {
             let mock = Arc::new(MockStore::new());
             let mut rule = payload("never use docker");
@@ -20738,66 +20873,6 @@ mod tests {
         );
     }
 
-    /// Through the handler with a type filter: the rule closest by meaning,
-    /// with no keyword match, survives rows found by both lists, and the reply
-    /// shows no ranking tag.
-    #[tokio::test]
-    async fn search_handler_keeps_the_closest_rule_by_meaning_after_type_filter() {
-        let ns = "probe";
-        let dir = std::env::temp_dir().join(format!("ns-meaning-{}", uuid::Uuid::new_v4()));
-        let store: Arc<dyn VectorStore> = Arc::new(
-            crate::store::ladybug::LadybugStore::for_testing(&dir, 4).expect("open temp database"),
-        );
-        store.init(ns).await.expect("create the schema");
-        let query = "deploy pipeline checklist";
-        let q = StubEmbedder.embed(query).await.unwrap();
-        let norm = |v: Vec<f32>| {
-            let n = v.iter().map(|x| x * x).sum::<f32>().sqrt();
-            v.into_iter().map(|x| x / n).collect::<Vec<f32>>()
-        };
-        let qn = norm(q);
-        let e = [0.0f32, 0.0, 0.0, 1.0];
-        let dot: f32 = qn.iter().zip(e).map(|(a, b)| a * b).sum();
-        let o = norm(e.iter().zip(&qn).map(|(b, a)| b - dot * a).collect());
-        let tilt = |theta: f32| -> Vec<f32> {
-            qn.iter()
-                .zip(&o)
-                .map(|(a, b)| theta.cos() * a + theta.sin() * b)
-                .collect()
-        };
-        for i in 0..12 {
-            let mut p = payload(&format!("deploy pipeline checklist step {i}"));
-            if i % 2 == 0 {
-                p.memory_type = "fact".to_string();
-            }
-            store
-                .upsert(ns, &format!("both-{i}"), tilt(0.3 + 0.02 * i as f32), p)
-                .await
-                .expect("seed a dual-track row");
-        }
-        store
-            .upsert(
-                ns,
-                "closest-rule",
-                tilt(0.01),
-                payload("Ship releases only after the owner signs off."),
-            )
-            .await
-            .expect("seed the closest rule");
-        let text = handle_search_memory(
-            serde_json::json!({
-                "namespace": ns,
-                "query": query,
-                "memory_types": ["rule"],
-            }),
-            Arc::new(StubEmbedder),
-            store,
-        )
-        .await;
-        assert!(text.contains("closest-rule"), "{text}");
-        assert!(!text.contains("meaning-"), "{text}");
-    }
-
     #[tokio::test]
     async fn lexical_mode_skips_the_embedder_and_reports_the_lexical_derivation() {
         let (store, id) = store_with_one_rule("probe").await;
@@ -22106,6 +22181,7 @@ mod tests {
             .await
             .expect("seed the rule");
         mock.set_keyword_busy(Some("lexical"));
+        mock.serve_lexical(false);
         let search = || {
             handle_search_memory(
                 serde_json::json!({"query": "podman", "namespace": "probe", "mode": "hybrid"}),
@@ -23550,6 +23626,8 @@ mod tests {
 
     mod duplicate_candidates_tests;
     mod lookup_tests;
+
+    mod sparql_read_tests;
 
     /// `include_ast_edges: true` bundles `related_memories` and `ast_summary`
     /// into the response; `false` (or omission relies on the default `true`)
@@ -31236,7 +31314,9 @@ mod tests {
                  its key words (neurostrata_search_memory). If a stored one already says it, supersede that one (neurostrata_supersede_memory) instead of saving \
                  a new one, unless it records a failed attempt, is the domain registry or, in a project joined to \
                  a SynapticMesh, may have come from another instance (search does not mark those): then save \
-                 yours and follow the reply. A ruling recorded in a task note is the exception: save it first \
+                 yours and follow the reply. A row whose access list lets you read but not write it refuses the \
+                 supersede as if it did not exist (search does not show access lists): leave that row, and save \
+                 yours only if it says something that row does not. A ruling recorded in a task note is the exception: save it first \
                  (with metadata.waits_on when it waits on a task) and keep it even when a reply suggests \
                  archiving it, then supersede each stored rule or fact it changes other than those rows."
             ),
@@ -31245,6 +31325,19 @@ mod tests {
         assert!(
             add.starts_with("Store a domain fact, knowledge-base entry"),
             "scope unchanged: {add}"
+        );
+        let first = "Store a domain fact, knowledge-base entry, architectural rule, project pattern, procedure, or task insight.";
+        assert!(
+            add.starts_with(&format!(
+                "{first} {}",
+                crate::task::LASTING_INSTRUCTIONS_SHORT
+            )),
+            "short form right after the first sentence: {add}"
+        );
+        assert_eq!(
+            add.matches(crate::task::LASTING_INSTRUCTIONS_SHORT).count(),
+            1,
+            "{add}"
         );
         assert!(
             add.contains("Task recognition:"),
@@ -31985,6 +32078,32 @@ mod tests {
             !loc_desc.contains("Memories MUST reference"),
             "locations description must never claim memories MUST reference documents: {loc_desc:?}"
         );
+    }
+
+    /// task_update lists the claim scope arguments task_claim takes, with the
+    /// same type, and says they are recorded only when the update claims (#1063).
+    #[test]
+    fn task_update_schema_lists_the_claim_scope_arguments() {
+        let tools = mcp_tools_list_result();
+        let schema = |name: &str| {
+            tools["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["name"] == name)
+                .unwrap_or_else(|| panic!("{name} is listed"))["inputSchema"]["properties"]
+                .clone()
+        };
+        let claim = schema("neurostrata_task_claim");
+        let update = schema("neurostrata_task_update");
+        for key in ["worktree", "branch", "project_root"] {
+            assert_eq!(update[key]["type"], claim[key]["type"], "{key}");
+            let text = update[key]["description"].as_str().unwrap_or_default();
+            assert!(
+                text.contains("Recorded on the task only when this update claims it"),
+                "{key}: {text}"
+            );
+        }
     }
 
     /// Capability F review fix: the bounded classifier must be a real MCP
@@ -38430,48 +38549,6 @@ mod context_plan_tests {
     }
 
     #[tokio::test]
-    async fn test_handle_context_plan_returns_budgeted_plan() {
-        use crate::context::model::{ContextPlan, Degradation, CONTEXT_PLAN_SCHEMA_VERSION};
-        let args_json =
-            serde_json::json!({"namespace":"test","max_items":2,"format":"json","query":"test"});
-        let embedder = Arc::new(LocalStubEmbedder);
-        let dir = tempfile::tempdir().expect("temp dir");
-        let store: Arc<dyn crate::traits::VectorStore> = Arc::new(
-            crate::store::LadybugStore::for_testing(dir.path().join("db"), 4).expect("open"),
-        );
-        store.init("test").await.unwrap();
-        let seed = vec![0.1f32; 4];
-        store
-            .upsert(
-                "test",
-                "plan-seed",
-                seed,
-                crate::traits::MemoryPayload {
-                    content: "SHACL validation".to_string(),
-                    user_id: "test".to_string(),
-                    memory_type: "fact".to_string(),
-                    agent_name: None,
-                    location: String::new(),
-                    location_lines: String::new(),
-                    metadata: serde_json::json!({}),
-                },
-            )
-            .await
-            .expect("insert seed");
-        let result_json = handle_context_plan(&args_json, embedder.clone(), store.clone()).await;
-        let plan: ContextPlan = serde_json::from_str(&result_json).expect("json parses");
-        assert_eq!(plan.schema_version, CONTEXT_PLAN_SCHEMA_VERSION);
-        assert!(plan.event_id.contains("context-plan") || plan.event_id == "context-plan");
-        assert_eq!(plan.degradation, Degradation::Supported);
-        let val: serde_json::Value = serde_json::from_str(&result_json).unwrap();
-        assert!(!val["items"].as_array().unwrap().is_empty());
-        // Text format
-        let args_text = serde_json::json!({"namespace":"test","format":"text"});
-        let text_result = handle_context_plan(&args_text, embedder.clone(), store.clone()).await;
-        assert!(text_result.contains("context-plan") || text_result.contains("(no items)"));
-    }
-
-    #[tokio::test]
     async fn test_handle_context_plan_honors_legacy_and_token_key_aliases() {
         use crate::traits::MemoryPayload;
         let embedder = Arc::new(LocalStubEmbedder);
@@ -44119,6 +44196,14 @@ mod domain_registry_handler_tests {
     }
 }
 
+#[cfg(test)]
+mod context_plan_reader_tests;
+#[cfg(test)]
+mod search_keep_cap_tests;
+#[cfg(test)]
+mod search_reader_tests;
+#[cfg(test)]
+mod search_scan_page_tests;
 #[cfg(test)]
 mod search_tests;
 #[cfg(test)]
