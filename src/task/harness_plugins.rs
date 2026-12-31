@@ -4854,6 +4854,10 @@ mod tests {
             );
             assert!(text.contains("on an in-progress task"), "{name}");
             assert!(
+                text.contains("a blocked task: move it with `neurostrata_task_update` and a note"),
+                "{name}"
+            );
+            assert!(
                 text.contains("wait until") && text.contains("ask the owner"),
                 "{name}"
             );

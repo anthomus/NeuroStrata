@@ -3133,7 +3133,7 @@ pub fn mcp_tools_list_result() -> Value {
                         "assignee": { "type": "string", "description": "Who is doing the work (the agent or operator name)." },
                         "session_id": { "type": "string", "description": "Unique id of this session; the exclusivity check compares it against the holder's. With it, memories and related rulings this session's context already holds are left out of the reply." },
                         "agent_id": { "type": "string", "description": "Optional id of the subagent making the call, beside its session's session_id. Recorded as the holder's agent only when the subagent claims a task no one holds." },
-                        "takeover": { "type": "boolean", "description": "Take another session's live claim on an in-progress task at once. Accepted only from an authenticated admin or owner principal, with reason and the confirmed claim; anyone else waits until the claim goes stale (over 60 minutes since its holder was last seen) or asks the owner. Defaults to false." },
+                        "takeover": { "type": "boolean", "description": "Take another session's live claim on an in-progress task at once. Accepted only from an authenticated admin or owner principal, with reason and the confirmed claim; anyone else waits until the claim goes stale (over 60 minutes since its holder was last seen; for a claim made before claims were recorded, since the task's last update) or asks the owner. Defaults to false." },
                         "reason": { "type": "string", "description": "Why the claim is taken over; recorded in the claim's history. Required with takeover." },
                         "holder_session_id": { "type": "string", "description": "The session whose claim is taken over, supplied by the owner (refusals do not disclose it). Required with takeover: the takeover is refused if another session holds the claim by then." },
                         "holder_claimed_at": { "type": "string", "description": "The stored claim's claimed_at (or, for a claim made before claims were recorded, the task's updated_at), as task_get shows it. Required with takeover: the name alone does not confirm the claim, and a mismatched value evicts nothing." },
@@ -30806,6 +30806,7 @@ mod tests {
         assert!(
             description.contains("takes a live claim on an in-progress task at once")
                 && takeover.contains("live claim on an in-progress task at once")
+                && takeover.contains("since the task's last update")
                 && description.contains("a blocked task: move it with neurostrata_task_update"),
             "{description} / {takeover}"
         );
