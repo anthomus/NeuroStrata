@@ -4,6 +4,7 @@ import * as openClawPath from 'node:path'
 import {
   NeuroStrataMCPClient,
   addSessionWorktree,
+  currentRulesBlock,
   currentSessionEpoch,
   deliverWorkingSetFrame,
   detectTaskIntentsLocal,
@@ -741,8 +742,54 @@ function createOpenClawShim() {
     )
   }
 
+  // The plugin is installed once for the user, so it loads in every project:
+  // it acts only below a folder that holds `.NeuroStrata`.
+  function markedRoot(start: string): string | null {
+    let dir = resolve(start)
+    for (;;) {
+      try {
+        const stat = lstatSync(join(dir, '.NeuroStrata'))
+        if (stat.isDirectory() && !stat.isSymbolicLink()) return dir
+      } catch {
+        // not here; look one folder up
+      }
+      const parent = resolve(dir, '..')
+      if (parent === dir) return null
+      dir = parent
+    }
+  }
+
+  /** OpenClaw builds the system prompt anew for each model call, so every
+   *  prompt gets the current Golden Rules, whole, from the daemon. */
+  async function beforePromptBuild(
+    _event: unknown,
+    ctx?: Record<string, unknown>
+  ): Promise<{ appendSystemContext: string } | undefined> {
+    const root = markedRoot(asString(ctx?.workspaceDir) ?? process.cwd())
+    if (!root) return undefined
+    try {
+      if (!mcpClient || sessionProjectDir !== root) {
+        await openClawInitialize({ projectDir: root, config: {} })
+      }
+      const rules = await currentRulesBlock(config.namespace, root)
+      return rules ? { appendSystemContext: rules } : undefined
+    } catch {
+      return undefined
+    }
+  }
+
+  function register(api: {
+    on: (hook: string, handler: (...args: never[]) => unknown) => void
+  }): void {
+    api.on('before_prompt_build', beforePromptBuild)
+  }
+
   return {
-    id: 'neurostrata-openclaw',
+    id: 'neurostrata',
+    name: 'NeuroStrata',
+    description: 'Golden Rules from the NeuroStrata daemon in every prompt',
+    register,
+    beforePromptBuild,
     setup: openClawInitialize,
     initialize: openClawInitialize,
     handleHookEvent,

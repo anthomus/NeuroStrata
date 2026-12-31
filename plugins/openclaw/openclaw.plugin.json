@@ -1,0 +1,10 @@
+{
+  "id": "neurostrata",
+  "name": "NeuroStrata",
+  "description": "Golden Rules from the NeuroStrata daemon in every prompt",
+  "configSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {}
+  }
+}

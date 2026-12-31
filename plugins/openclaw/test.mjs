@@ -1281,6 +1281,22 @@ test('working-set GC bundled API and default export remain available', async () 
   ]
   for (const name of names)
     assert.notEqual(mod[name], undefined, `missing ${name}`)
-  assert.equal(mod.default.id, 'neurostrata-openclaw')
+  assert.equal(mod.default.id, 'neurostrata')
   assert.equal(typeof mod.default.setup, 'function')
+})
+
+test('OpenClaw entry: register hooks before_prompt_build, silent without a marker', async () => {
+  const mod = await import('./dist/index.js')
+  const hooks = {}
+  mod.default.register({ on: (name, fn) => (hooks[name] = fn) })
+  assert.deepEqual(Object.keys(hooks), ['before_prompt_build'])
+  const { mkdtempSync, rmSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const bare = mkdtempSync(join(tmpdir(), 'oc-bare-'))
+  try {
+    assert.equal(await hooks.before_prompt_build({}, { workspaceDir: bare }), undefined)
+  } finally {
+    rmSync(bare, { recursive: true, force: true })
+  }
 })
