@@ -950,6 +950,9 @@ mod tests {
         run_git(root, &["init", "-q"]);
         run_git(root, &["config", "user.email", "worker@example.com"]);
         run_git(root, &["config", "user.name", "worker"]);
+        // Git for Windows turns autocrlf on system-wide; a test that rewrites
+        // a checked-out file would then see it as modified.
+        run_git(root, &["config", "core.autocrlf", "false"]);
     }
 
     #[test]
@@ -1234,6 +1237,9 @@ mod tests {
         run_git(root, &["init", "-q"]);
         run_git(root, &["config", "user.email", "worker@example.com"]);
         run_git(root, &["config", "user.name", "worker"]);
+        // Git for Windows turns autocrlf on system-wide; a test that rewrites
+        // a checked-out file would then see it as modified.
+        run_git(root, &["config", "core.autocrlf", "false"]);
         run_git(root, &["add", "."]);
         run_git(root, &["commit", "-q", "-m", "baseline"]);
         run_git(root, &["update-ref", "refs/remotes/origin/main", "HEAD"]);

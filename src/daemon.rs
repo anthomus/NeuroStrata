@@ -6791,7 +6791,10 @@ mod tests {
     impl ReportRig {
         async fn new(tag: &str) -> Self {
             let root = scratch_root(tag);
-            std::fs::create_dir_all(&root).unwrap();
+            // A project folder carries a marker. Without one, a folder under
+            // a home without `.git` is scratch and refused, and Windows keeps
+            // the temp folder under the home folder.
+            std::fs::create_dir_all(root.join(".NeuroStrata")).unwrap();
             let root_s = root.to_string_lossy().into_owned();
             let store: Arc<dyn crate::traits::VectorStore> = Arc::new(
                 crate::store::LadybugStore::for_testing(root.join("db"), 8)
