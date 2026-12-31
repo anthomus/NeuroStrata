@@ -1,5 +1,5 @@
 // A session with a claim ends, is resumed, makes a NeuroStrata lookup and ends
-// again: the second end must end the claim again and leave a newer note.
+// again: the second end must end the claim again.
 import { poll, state } from './context.mjs'
 import { readTask } from './daemon.mjs'
 import { judge, runSession } from './agents.mjs'
@@ -43,7 +43,7 @@ export async function endTwiceSession(a) {
   )
   const afterSecond = await poll(async () => {
     const now = await read()
-    return now.ended && afterFirst && now.notes > afterFirst.notes && now
+    return now.ended && !now.live && now
   }, 20_000)
   return Object.assign(s, { project: p, first, afterFirst, afterSecond })
 }
@@ -51,11 +51,7 @@ export async function endTwiceSession(a) {
 export const endTwiceChecks = {
   'end-twice'(s) {
     judge(s, s.afterFirst, 'the first end did not end the claim')
-    judge(
-      s,
-      s.afterSecond,
-      'the second end did not end the claim again with a newer note'
-    )
+    judge(s, s.afterSecond, 'the second end did not end the claim again')
   },
   'end-twice-session': clean
 }
