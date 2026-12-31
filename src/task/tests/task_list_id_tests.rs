@@ -515,55 +515,6 @@ async fn task_list_id_reports_a_store_error() {
     assert!(!reply.contains("\"count\":0"), "{reply}");
 }
 
-/// A blocker the bulk listing drops (it keeps one generation per bare id) is
-/// read the way task_get reads it, so a task listed by `id` whose only
-/// blocker is a done older generation is ready.
-#[tokio::test]
-async fn task_list_id_reads_a_blocker_the_bulk_listing_drops() {
-    let dir = tempfile::tempdir().expect("temp dir");
-    let ladybug = Arc::new(
-        crate::store::ladybug::LadybugStore::for_testing(dir.path().join("db"), 4)
-            .expect("open temp database"),
-    );
-    let store: Arc<dyn VectorStore> = ladybug.clone();
-    store.init("global").await.expect("create the schema");
-    for (id, task) in [
-        ("MyProj::1::b", json!({ "status": "done", "priority": 1 })),
-        ("MyProj::2::b", json!({ "status": "open", "priority": 1 })),
-        (
-            "MyProj::1::a",
-            json!({ "status": "open", "priority": 1, "blocked_by": ["MyProj::1::b"] }),
-        ),
-    ] {
-        upsert_task_row(&store, "MyProj", id, id, task, json!({})).await;
-    }
-    let bulk = listed(
-        &store,
-        json!({ "namespace": "MyProj", "include_done": true }),
-    )
-    .await;
-    assert!(
-        !listed_ids(&bulk).contains(&"MyProj::1::b"),
-        "the bulk listing drops the done blocker: {bulk}"
-    );
-
-    let list = listed(
-        &store,
-        json!({ "namespace": "MyProj", "id": "MyProj::1::a" }),
-    )
-    .await;
-    assert_eq!(listed_ids(&list), vec!["MyProj::1::a"], "{list}");
-    assert_eq!(list["tasks"][0]["ready"], json!(true), "{list}");
-    let ready = listed(
-        &store,
-        json!({ "namespace": "MyProj", "id": "MyProj::1::a", "ready": true }),
-    )
-    .await;
-    assert_eq!(listed_ids(&ready), vec!["MyProj::1::a"], "{ready}");
-    drop(store);
-    drop(ladybug);
-}
-
 /// With `id`, the reply is that task's brief: when the row's second read
 /// (its vector, for the brief's search) fails after the first worked, the
 /// reply is an error, not a brief built from no vector.

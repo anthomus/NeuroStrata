@@ -12303,7 +12303,7 @@ async fn task_list_with_warnings(
             );
         }
     };
-    let mut statuses = task_statuses(&memories);
+    let statuses = task_statuses(&memories);
     let committed = committed_follow_ups(&memories);
     let now = chrono::Utc::now().timestamp();
 
@@ -12325,34 +12325,6 @@ async fn task_list_with_warnings(
         },
         None => None,
     };
-    // The bulk listing keeps one generation per bare id, so a blocker of the
-    // listed row can be missing from it; such a blocker is read the way
-    // task_get reads it, so `ready` does not call a done blocker missing.
-    if let Some(row) = &exact_row {
-        for dep in blocked_by_of(&row.payload) {
-            if statuses.contains_key(&dep) {
-                continue;
-            }
-            match resolve_task_row(&store, &namespace, &dep).await {
-                Ok(Some((_, stored, payload))) if payload.memory_type == "task" => {
-                    let blocker = SearchResult {
-                        id: stored,
-                        score: 0.0,
-                        payload,
-                        evidence: None,
-                    };
-                    let status = if gate::is_retired(&blocker.payload.metadata, now) {
-                        Status::Done
-                    } else {
-                        gate::task_status(&blocker)
-                    };
-                    statuses.insert(dep, status);
-                }
-                Ok(_) => {}
-                Err(e) => return format!("ERROR: {e}"),
-            }
-        }
-    }
     let mut tasks: Vec<&SearchResult> = match &id_filter {
         Some(_) => exact_row.iter().filter(|m| gate::is_task(m)).collect(),
         None => memories.iter().filter(|m| gate::is_task(m)).collect(),
