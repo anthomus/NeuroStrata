@@ -2666,26 +2666,77 @@ fn leave_out_delivered_rulings(
     plan.keys
 }
 
-/// The three reply fields [`leave_out_delivered_rulings`] rewrites, captured
-/// so a refused record can put them back exactly.
-fn ruling_sections(reply: &Value) -> [Option<Value>; 3] {
-    [
-        reply.get("related_rulings").cloned(),
-        reply.get("related_rulings_already_delivered").cloned(),
-        reply.get("related_rulings_already_delivered_note").cloned(),
-    ]
+/// Sent in place of `auto_retrieved_context` and `subagent_prompt_injection`
+/// when this context already got them for the task.
+const CONTEXT_ALREADY_DELIVERED_NOTE: &str = "auto_retrieved_context and subagent_prompt_injection were sent with this task's earlier claim in this context; claim with stateless: true to get them again.";
+
+/// Sent beside `task_decisions_already_delivered`.
+const DECISIONS_ALREADY_DELIVERED_NOTE: &str =
+    "Sent earlier in this context; read one again with neurostrata_get_memory.";
+
+/// The ledger key a claim reply records when it carries the task's context
+/// (`auto_retrieved_context` and `subagent_prompt_injection`), so a later
+/// claim of the task in the same context can leave both out.
+fn claim_context_key(task_id: &str) -> String {
+    crate::context::delivered::delivery_key(&format!("claim-context:{task_id}"), task_id)
 }
 
-fn restore_ruling_sections(reply: &mut Value, before: [Option<Value>; 3]) {
+/// Leaves out of a claim reply each task decision the context already holds,
+/// names them in `task_decisions_already_delivered` (`{id, memory_type}`), and
+/// returns the ledger keys of the ones it sends. A decision counts as held by
+/// its id and content, so an edited one is sent again.
+fn leave_out_delivered_decisions(
+    reply: &mut Value,
+    ledger: &crate::context::delivered::DeliveredLedger,
+    scope: &crate::context::delivered::SessionScope,
+) -> Vec<String> {
+    use crate::context::delivered::{plan_once, DeliveryItem};
+    let Some(decisions) = reply["task_decisions"].as_array().cloned() else {
+        return Vec::new();
+    };
+    let items: Vec<DeliveryItem> = decisions
+        .iter()
+        .map(|d| DeliveryItem {
+            id: format!("decision:{}", d["id"].as_str().unwrap_or_default()),
+            content: d["content"].as_str().unwrap_or_default().to_string(),
+        })
+        .collect();
+    let plan = plan_once(ledger, Some(scope), &items, usize::MAX);
+    if !plan.omitted.is_empty() {
+        let shown: HashSet<&str> = plan.show.iter().map(|item| item.id.as_str()).collect();
+        let (left_out, sent): (Vec<_>, Vec<_>) = decisions
+            .iter()
+            .zip(&items)
+            .partition(|(_, item)| !shown.contains(item.id.as_str()));
+        reply["task_decisions"] = sent.into_iter().map(|(d, _)| d.clone()).collect();
+        reply["task_decisions_already_delivered"] = left_out
+            .into_iter()
+            .map(|(d, _)| json!({ "id": d["id"], "memory_type": d["memory_type"] }))
+            .collect();
+        reply["task_decisions_already_delivered_note"] = json!(DECISIONS_ALREADY_DELIVERED_NOTE);
+    }
+    plan.keys
+}
+
+/// The reply fields [`leave_out_delivered_rulings`] and
+/// [`leave_out_delivered_decisions`] rewrite.
+const ONCE_PER_CONTEXT_SECTIONS: [&str; 6] = [
+    "related_rulings",
+    "related_rulings_already_delivered",
+    "related_rulings_already_delivered_note",
+    "task_decisions",
+    "task_decisions_already_delivered",
+    "task_decisions_already_delivered_note",
+];
+
+/// Those fields, captured so a refused record can put them back exactly.
+fn ruling_sections(reply: &Value) -> [Option<Value>; 6] {
+    ONCE_PER_CONTEXT_SECTIONS.map(|key| reply.get(key).cloned())
+}
+
+fn restore_ruling_sections(reply: &mut Value, before: [Option<Value>; 6]) {
     if let Some(obj) = reply.as_object_mut() {
-        for (key, value) in [
-            "related_rulings",
-            "related_rulings_already_delivered",
-            "related_rulings_already_delivered_note",
-        ]
-        .into_iter()
-        .zip(before)
-        {
+        for (key, value) in ONCE_PER_CONTEXT_SECTIONS.into_iter().zip(before) {
             match value {
                 Some(value) => {
                     obj.insert(key.to_string(), value);
@@ -2703,13 +2754,18 @@ fn restore_ruling_sections(reply: &mut Value, before: [Option<Value>; 3]) {
 /// request the caller already gave up on), the omitted rulings are put back
 /// whole, because the new context never got them, and `false` is returned.
 /// Otherwise the reply keeps the omissions the ledger now holds.
+/// With `decisions`, the task decisions follow the same rule (a claim reply).
 fn leave_out_and_record_rulings(
     reply: &mut Value,
     delivered: &crate::context::delivered::DeliveredLedger,
     rc: &crate::context::delivered::ReplyContext,
+    decisions: bool,
 ) -> bool {
     let before = ruling_sections(reply);
-    let keys = leave_out_delivered_rulings(reply, delivered, &rc.scope);
+    let mut keys = leave_out_delivered_rulings(reply, delivered, &rc.scope);
+    if decisions {
+        keys.extend(leave_out_delivered_decisions(reply, delivered, &rc.scope));
+    }
     #[cfg(test)]
     if let Some(hook) = take_task_delivery_before_record_hook() {
         hook();
@@ -11119,7 +11175,7 @@ pub async fn task_claim_with_delivery(
             if let Some(rc) = reply_scope.as_ref() {
                 let _turn = delivered.reply_turn();
                 if delivered.epoch(&rc.scope) == rc.epoch {
-                    leave_out_and_record_rulings(&mut body, delivered, rc);
+                    leave_out_and_record_rulings(&mut body, delivered, rc, true);
                 }
             }
             return encode_task_reply(body);
@@ -11334,9 +11390,24 @@ pub async fn task_claim_with_delivery(
     // context, so a stale reply sends them whole instead of naming them
     // already delivered. Kept so a refused record below can put them back.
     let rulings_before = ruling_sections(&reply);
+    // This context already got the task's context from an earlier claim (a
+    // repeat after its own release, say): the reply leaves it out, so none of
+    // its memory keys are recorded, only what the reply still sends.
+    let mut context_held = !stale_epoch
+        && reply_scope
+            .as_ref()
+            .is_some_and(|rc| delivered.is_delivered(&rc.scope, &claim_context_key(&id)));
     if !stale_epoch {
         if let (Some(rc), Some(keys)) = (reply_scope.as_ref(), keys.as_mut()) {
+            if context_held {
+                keys.clear();
+            } else {
+                keys.push(claim_context_key(&id));
+            }
             keys.extend(leave_out_delivered_rulings(
+                &mut reply, delivered, &rc.scope,
+            ));
+            keys.extend(leave_out_delivered_decisions(
                 &mut reply, delivered, &rc.scope,
             ));
         }
@@ -11461,6 +11532,7 @@ pub async fn task_claim_with_delivery(
                 // given-up request): the new context never got what this reply
                 // left out, so send it whole instead.
                 restore_ruling_sections(&mut reply, rulings_before);
+                context_held = false;
                 ctx = restored_task_context(full_context_snapshot, full_rows);
                 if let Some(obj) = ctx.as_object_mut() {
                     obj.remove("held_golden_rules_snapshot");
@@ -11468,7 +11540,17 @@ pub async fn task_claim_with_delivery(
             }
         }
     }
-    reply["auto_retrieved_context"] = ctx;
+    if context_held {
+        if let Some(obj) = reply.as_object_mut() {
+            obj.remove("subagent_prompt_injection");
+            obj.insert(
+                "context_already_delivered".to_string(),
+                json!(CONTEXT_ALREADY_DELIVERED_NOTE),
+            );
+        }
+    } else {
+        reply["auto_retrieved_context"] = ctx;
+    }
     encode_task_reply(reply)
 }
 
@@ -12499,7 +12581,7 @@ pub async fn task_get_with_delivery(
     // there: the rulings are sent whole and not recorded.
     if !stale_epoch {
         if let Some(rc) = reply_scope.as_ref() {
-            leave_out_and_record_rulings(&mut reply, delivered, rc);
+            leave_out_and_record_rulings(&mut reply, delivered, rc, false);
         }
     }
     encode(&reply)
@@ -18339,6 +18421,7 @@ mod tests {
     mod context_widening_tests;
     mod delivery_hook_tests;
     mod notes_page_tests;
+    mod repeat_claim_short_tests;
     mod replacement_tests;
     mod restricted_non_rule_tests;
     mod ruling_nudge_text_tests;
@@ -48606,10 +48689,12 @@ mod tests {
         assert_eq!(sent_and_held(&fresh), (BOTH.to_vec(), vec![]));
         release_for_real_claim(&store, &task_id).await;
         let settled = once_call(&store, &ledger, Some(&task_id), main).await;
-        assert_eq!(
-            sent_and_held(&settled),
-            (vec![], BOTH.to_vec()),
-            "a further claim must converge on held"
+        // The new epoch's claim sent the context, so a further claim of the
+        // same task leaves it out whole (neurostrata-x6jw).
+        assert!(
+            settled.get("auto_retrieved_context").is_none()
+                && settled["context_already_delivered"].is_string(),
+            "a further claim must converge on held: {settled}"
         );
     }
 
@@ -48660,10 +48745,12 @@ mod tests {
             json!({"session_id":"s1","settled":["r1","r2"],"request_id":"r3"}),
         )
         .await;
-        assert_eq!(
-            sent_and_held(&settled),
-            (vec![], BOTH.to_vec()),
-            "settled pending keys must not be resent"
+        // Settled, the first claim's context counts as held: this claim of
+        // the same task leaves it out whole (neurostrata-x6jw).
+        assert!(
+            settled.get("auto_retrieved_context").is_none()
+                && settled["context_already_delivered"].is_string(),
+            "settled pending keys must not be resent: {settled}"
         );
     }
 
