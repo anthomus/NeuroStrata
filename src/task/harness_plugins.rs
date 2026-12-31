@@ -1483,13 +1483,11 @@ enum CodexRegistration {
     Missing,
     /// The entry, and its `command` when it has one.
     Registered(Option<String>),
-    /// `enabled = false`: turned off on purpose, and its `command` when it
-    /// has one, checked only if a project turns the entry back on.
-    Disabled(Option<String>),
+    /// `enabled = false`: turned off on purpose; its command is not checked.
+    Disabled,
     /// A server table with no `command` or `url`, which in a project config
-    /// may add settings to the user's entry; true when it sets
-    /// `enabled = true`.
-    Partial(bool),
+    /// may add settings to the user's entry.
+    Partial,
     /// Unreadable, not TOML, or not a table where one belongs.
     Broken(String),
 }
@@ -1567,12 +1565,11 @@ fn codex_registration(path: &Path) -> CodexRegistration {
             .and_then(toml::Value::as_str)
             .map(str::to_string)
     };
-    let enabled = entry.get("enabled").and_then(toml::Value::as_bool);
     if set("command").is_none() && set("url").is_none() {
-        return CodexRegistration::Partial(enabled == Some(true));
+        return CodexRegistration::Partial;
     }
-    if enabled == Some(false) {
-        return CodexRegistration::Disabled(set("command"));
+    if entry.get("enabled").and_then(toml::Value::as_bool) == Some(false) {
+        return CodexRegistration::Disabled;
     }
     CodexRegistration::Registered(set("command"))
 }
@@ -1668,10 +1665,9 @@ fn check_codex_mcp_server(
     let exe_text = program_path_text(exe);
     let before = warnings.len();
     let mut registered = false;
-    // The user's entry names a server, working or not, and the command of a
-    // disabled one: a settings-only project entry is then not to blame.
-    let mut user_transport = false;
-    let mut disabled: Option<(PathBuf, String)> = None;
+    // The user's file has an entry, working or not: a settings-only project
+    // entry over it is not to blame, so it is not named.
+    let mut user_entry = false;
     let project = project_root.join(".codex/config.toml");
     let files = user_config
         .map(|user| (user.to_path_buf(), false))
@@ -1680,30 +1676,20 @@ fn check_codex_mcp_server(
     for (path, is_project) in files {
         match codex_registration(&path) {
             CodexRegistration::Registered(command) => {
-                user_transport |= !is_project;
+                user_entry |= !is_project;
                 match command.as_deref().and_then(command_problem) {
                     Some(problem) => command_warning(warnings, &path, &problem, &exe_text),
                     None => registered = true,
                 }
             }
-            // Turned off on purpose: nothing to check while it stays off.
-            CodexRegistration::Disabled(command) => {
+            // Turned off on purpose: nothing to check.
+            CodexRegistration::Disabled => {
                 registered = true;
-                user_transport |= !is_project;
-                if !is_project {
-                    disabled = command.map(|c| (path.clone(), c));
-                }
+                user_entry |= !is_project;
             }
-            // A project entry may only add settings to the user's; one that
-            // turns a disabled user entry back on starts its command.
-            CodexRegistration::Partial(enables) if is_project && user_transport => {
-                if let Some((user_path, command)) = disabled.as_ref().filter(|_| enables) {
-                    if let Some(problem) = command_problem(command) {
-                        command_warning(warnings, user_path, &problem, &exe_text);
-                    }
-                }
-            }
-            CodexRegistration::Partial(_) => push_codex_warning(
+            // A project entry may only add settings to the user's.
+            CodexRegistration::Partial if is_project && user_entry => {}
+            CodexRegistration::Partial => push_codex_warning(
                 warnings,
                 format!(
                     "{} has an [mcp_servers.neurostrata] entry with no command or url; fix that file",
@@ -1711,6 +1697,7 @@ fn check_codex_mcp_server(
                 ),
             ),
             CodexRegistration::Broken(why) => {
+                user_entry |= !is_project;
                 push_codex_warning(warnings, format!("{why}; fix that file"))
             }
             CodexRegistration::NoFile | CodexRegistration::Missing => {}
@@ -8166,35 +8153,7 @@ export async function lifecycleHookStep(name, event) {
         );
     }
 
-    /// A disabled user entry is not checked while it stays off; a project
-    /// that turns it back on starts its command, which is then checked.
-    #[test]
-    fn codex_mcp_server_checks_a_disabled_entry_a_project_turns_back_on() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let exe = tmp.path().join("neurostrata-mcp");
-        std::fs::write(&exe, b"").unwrap();
-        let user = tmp.path().join("codex-home/config.toml");
-        std::fs::create_dir_all(user.parent().unwrap()).unwrap();
-        let gone = tmp.path().join("gone/neurostrata-mcp");
-        std::fs::write(&user, format!("{}enabled = false\n", codex_entry(&gone))).unwrap();
-        let cfg = tmp.path().join(".codex/config.toml");
-        std::fs::create_dir_all(cfg.parent().unwrap()).unwrap();
-        std::fs::write(
-            &cfg,
-            "[mcp_servers.neurostrata]\nstartup_timeout_sec = 20\n",
-        )
-        .unwrap();
-        assert!(codex_check(tmp.path(), &exe, Some(&user)).is_empty());
-        std::fs::write(&cfg, "[mcp_servers.neurostrata]\nenabled = true\n").unwrap();
-        let warnings = codex_check(tmp.path(), &exe, Some(&user));
-        assert_eq!(warnings.len(), 1, "{warnings:?}");
-        assert!(
-            warnings[0].contains("does not exist") && warnings[0].contains("codex-home"),
-            "{warnings:?}"
-        );
-    }
-
-    /// A broken user command is named once; a settings-only project entry
+    /// A broken user entry is named once; a settings-only project entry
     /// over it is not blamed.
     #[test]
     fn codex_mcp_server_names_only_the_user_file_when_its_command_is_gone() {
@@ -8214,6 +8173,12 @@ export async function lifecycleHookStep(name, event) {
         let warnings = codex_check(tmp.path(), &exe, Some(&user));
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert!(warnings[0].contains("codex-home"), "{warnings:?}");
+        for text in ["[mcp_servers.neurostrata]\ncommand = \"\"\n", "not toml ["] {
+            std::fs::write(&user, text).unwrap();
+            let warnings = codex_check(tmp.path(), &exe, Some(&user));
+            assert_eq!(warnings.len(), 1, "{text}: {warnings:?}");
+            assert!(warnings[0].contains("codex-home"), "{text}: {warnings:?}");
+        }
     }
 
     #[test]
