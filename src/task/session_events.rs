@@ -2162,13 +2162,18 @@ pub(crate) fn latest_handoff(row: &SearchResult) -> Option<Value> {
 /// its event time there while the daemon trusts it (the entry's `at` is the
 /// write time, used only when the header has none). Archived rows and rows
 /// that are not tasks do not count, and only a note the caller may read is
-/// shown. A session with tasks of its own never falls through to another
-/// session's handoff, even when it may not read them or they carry no note.
+/// shown. A session with tasks of its own among `rows` never falls through
+/// to another session's handoff, even when it may not read them or they
+/// carry no note. The start and compaction replies pass rows not yet
+/// filtered by visibility; `get_snapshot` passes only rows its caller may
+/// read, as for every other part of the snapshot.
 ///
-/// F0534 (#746): the folder arm is deliberately FOLDER-scoped, not
-/// holder-scoped. A claim no session works on is free work: its handoff is
-/// disclosed to whoever starts in that folder, whichever session held it
-/// before, and is withheld from a starter in another folder.
+/// F0534 (#746): the folder arm, for a session with no task of its own, is
+/// deliberately FOLDER-scoped, not holder-scoped. A claim no session works on
+/// is free work: its handoff is disclosed to whoever starts in that folder,
+/// whichever session held it before, and is withheld from a starter in
+/// another folder. A session's own ended claim counts as its own task in any
+/// folder.
 ///
 /// The one-hour limit that #730 put on the folder arm (P2-7) is gone: the
 /// next day's session must still get the handoff, and any session can read
