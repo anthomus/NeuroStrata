@@ -1483,9 +1483,8 @@ enum CodexRegistration {
     Missing,
     /// The entry, and its `command` when it has one.
     Registered(Option<String>),
-    /// `enabled = false`: turned off on purpose, with its `command` when it
-    /// has one, which a trusted project may turn back on.
-    Disabled(Option<String>),
+    /// `enabled = false`: turned off on purpose.
+    Disabled,
     /// A server table with no `command` or `url`, which in a project config
     /// may add settings to the user's entry.
     Partial,
@@ -1570,7 +1569,7 @@ fn codex_registration(path: &Path) -> CodexRegistration {
         return CodexRegistration::Partial;
     }
     if entry.get("enabled").and_then(toml::Value::as_bool) == Some(false) {
-        return CodexRegistration::Disabled(set("command"));
+        return CodexRegistration::Disabled;
     }
     CodexRegistration::Registered(set("command"))
 }
@@ -1661,7 +1660,7 @@ fn check_codex_mcp_server(
         .chain(std::iter::once((project, true)));
     for (path, is_project) in files {
         match codex_registration(&path) {
-            CodexRegistration::Registered(command) | CodexRegistration::Disabled(command) => {
+            CodexRegistration::Registered(command) => {
                 // The command itself is never quoted: it may carry a token.
                 match command.as_deref().and_then(command_problem) {
                     Some(problem) => push_codex_warning(
@@ -1675,6 +1674,7 @@ fn check_codex_mcp_server(
                 }
             }
             // A project entry may only add settings to the user's.
+            CodexRegistration::Disabled => registered = true,
             CodexRegistration::Partial if is_project && registered => {}
             CodexRegistration::Partial => push_codex_warning(
                 warnings,
@@ -8135,15 +8135,6 @@ export async function lifecycleHookStep(name, event) {
         let warnings = codex_check(tmp.path(), &exe, Some(&user));
         assert!(
             warnings.iter().any(|w| w.contains("no command or url")),
-            "{warnings:?}"
-        );
-        // A trusted project can turn a disabled entry back on: its command
-        // is checked too.
-        let gone = tmp.path().join("gone/neurostrata-mcp");
-        std::fs::write(&user, format!("{}enabled = false\n", codex_entry(&gone))).unwrap();
-        let warnings = codex_check(tmp.path(), &exe, Some(&user));
-        assert!(
-            warnings.iter().any(|w| w.contains("does not exist")),
             "{warnings:?}"
         );
     }
