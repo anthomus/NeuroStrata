@@ -12947,8 +12947,9 @@ export async function runBridge(input) {
         if (scope && input.hook === 'transform_tool_result') {
             const tr = hermesTextResult(payload.tool_response);
             const event = hermesAsRecord(payload.event);
+            // Hermes names a result `ok` or `error` (its status for observer hooks).
             const failed = payload.is_error === true ||
-                (event.status !== undefined && event.status !== 'success') ||
+                event.status === 'error' ||
                 Boolean(event.error_type);
             const recall = tr.outputIsText && !failed
                 ? await fileTouchRecallAfter({

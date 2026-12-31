@@ -427,7 +427,7 @@ test("a read file's memories come after its text result, under their own heading
     assert.equal(failed.result.resultText, undefined)
     assert.equal(lookups.length, 0)
     const out = await hook('transform_tool_result', {
-      payload: { ...tool, tool_response: result, event: { status: 'success' } }
+      payload: { ...tool, tool_response: result, event: { status: 'ok' } }
     })
     assert.ok(
       out.result.resultText.startsWith(
