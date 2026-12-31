@@ -203,6 +203,8 @@ neurostrata-mcp task gate <namespace> [--strict] [--self-test]
 
 Advisory twin of `task gate`. Prints the full JSON/human readiness report (`violations`, `stale`, `unextracted_done`, `dangling_edges`, `counts`) and always exits `0`.
 
+The link diagnostics `dangling_edges` and `shape_warnings` come only from the daemon, and a link check that fails there leaves its field out. When no daemon answers within 10 seconds, the command reads the database directly and prints the metadata gate report without those two fields, if it can open the store; a daemon still holding the store, or a store that is locked or busy, gives an error line in place of the report.
+
 ```bash
 neurostrata-mcp task validate <namespace>
 ```
@@ -602,3 +604,7 @@ Tests in the CLI binary that mutate process environment variables share a poison
 ## Verification Note — Laya Shared Module Wiring
 
 The `src/main.rs` change in the #746 learn residual pass only wires the neutral `mod laya;` shared contract module into the crate for the judgment and learning subsystems. No CLI command, flag, output, or runtime behavior changes; the command reference above remains authoritative.
+
+## Test-Only CLI Binary Path Resolution
+
+The `t4_cli_binary` test helper in `src/main.rs` checks `NEXTEST_BIN_EXE_neurostrata-mcp` and `CARGO_BIN_EXE_neurostrata-mcp` first and then resolves `<profile>/neurostrata-mcp` from either `<profile>/deps/<bin>` or Cargo's `<profile>/build/<pkg>/<hash>/out/<bin>` layout (including extracted nextest archives). No CLI command, flag, output, or runtime behavior changes; the command reference above remains authoritative.
