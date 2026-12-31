@@ -253,6 +253,49 @@
         "docs/features-api/mcp-and-http-api.md",
         "docs/extend/harness-plugins.md"
       ]
+    },
+    {
+      "id": "task-create-hold-back",
+      "claim": "With the built-in embedding model, task_create creates nothing when one of the 10 nearest unfinished tasks outside the new task's parent chain (tasks under the reserved auto-ingestor user id or in a mesh conflict take none of the 10 places), readable by the caller and stored under a plain id, looks like the same work, names the closest such tasks (3 at most) in a created: false reply, and creates the task with its reason in history when called again with create_anyway.",
+      "entrypoints": [
+        {
+          "kind": "mcp_tool",
+          "file": "src/server.rs",
+          "symbol": "neurostrata_task_create"
+        },
+        {
+          "kind": "rust_fn",
+          "file": "src/task/similar_tasks.rs",
+          "symbol": "check_similar_tasks"
+        }
+      ],
+      "write_path": [
+        {
+          "kind": "rust_fn",
+          "file": "src/task/mod.rs",
+          "symbol": "task_create_with_delivery"
+        }
+      ],
+      "read_path": [
+        {
+          "kind": "rust_fn",
+          "file": "src/task/similar_tasks.rs",
+          "symbol": "nearest_readable"
+        }
+      ],
+      "witness": {
+        "runner": "rust-bin",
+        "target": "neurostrata-mcp",
+        "test": "task::tests::hold_back_tests::near_copy_is_held_and_nothing_written"
+      },
+      "persistence": null,
+      "mutation": {
+        "patch": "tests/capability-mutations/task-create-hold-back.patch",
+        "expected_failure": "TASK_CREATE_HOLD_BACK_WITNESS"
+      },
+      "docs": [
+        "docs/features-api/mcp-and-http-api.md"
+      ]
     }
   ]
 }

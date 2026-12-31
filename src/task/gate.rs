@@ -216,7 +216,7 @@ pub(crate) fn is_retired(metadata: &Value, now: i64) -> bool {
 
 /// The chain bound: a namespace is written by many hands, so a loop in the
 /// lineage is data, not a hang.
-const MAX_CHAIN: usize = 32;
+pub(crate) const MAX_CHAIN: usize = 32;
 
 /// The rows a row replaced, as borrowed ids. `supersedes` is written as one
 /// id, but a hand-edited row may carry a list, and a list is read as a list.
@@ -346,14 +346,28 @@ fn obligation_carried(metadata: &Value, memories: &[SearchResult], now: i64) -> 
 }
 
 pub fn task_status(result: &SearchResult) -> Status {
-    result
-        .payload
-        .metadata
-        .get("task")
-        .and_then(|t| t.get("status"))
-        .and_then(|s| s.as_str())
-        .and_then(Status::parse)
-        .unwrap_or(Status::Open)
+    task_status_of(&result.payload.metadata)
+}
+
+/// A task row's status from its metadata, with the same default as
+/// [`task_status`] (absent or unknown reads as open).
+pub fn task_status_of(metadata: &Value) -> Status {
+    stored_task_status(metadata).unwrap_or(Status::Open)
+}
+
+/// A task row's status from its metadata, telling a damaged value apart: an
+/// absent `task` object or an absent status reads as open (rows written
+/// before the fields existed); a `task` that is not an object, or a status
+/// that is present but not a known string, is `None`.
+pub fn stored_task_status(metadata: &Value) -> Option<Status> {
+    let Some(task) = metadata.get("task") else {
+        return Some(Status::Open);
+    };
+    let task = task.as_object()?;
+    match task.get("status") {
+        None => Some(Status::Open),
+        Some(value) => value.as_str().and_then(Status::parse),
+    }
 }
 
 /// The worktree the task's claim stamped, if any, also after its session's

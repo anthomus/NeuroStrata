@@ -189,6 +189,13 @@ fn bare_id_rule_reason(id: &str) -> Option<String> {
     None
 }
 
+/// True for a plain task id: no `::` anywhere, then the bare-id rule (1 to
+/// 128 characters of `A-Z a-z 0-9 . _ : -`). `task_create` only allocates
+/// such ids; a qualified, padded or oversized id is not one.
+pub fn is_plain_task_id(id: &str) -> bool {
+    !id.contains(NAMESPACE_SEPARATOR) && bare_id_rule_reason(id).is_none()
+}
+
 /// Validate an id under DR-2.
 ///
 /// A bare id is 1 to 128 ASCII characters from `[A-Za-z0-9._:-]`. A qualified
@@ -520,6 +527,18 @@ pub fn is_legacy_taxonomy_row_id(id: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn plain_task_id_rules() {
+        assert!(super::is_plain_task_id("neurostrata-ab12"));
+        assert!(super::is_plain_task_id("a:b"));
+        for bad in ["foo::bar", "::x", "x::", "a ", "", &"x".repeat(129)] {
+            assert!(
+                !super::is_plain_task_id(bad),
+                "{bad:?} is not a plain task id"
+            );
+        }
+    }
+
     use super::*;
 
     #[test]
@@ -1712,10 +1731,8 @@ mod tests {
 /// Compute epistemic facets from a memory's metadata (F16).
 pub fn compute_facets(memory_type: &str, metadata: &serde_json::Value) -> Vec<String> {
     let mut out = Vec::new();
-    if memory_type == "rule" {
-        if metadata.get("enforcement").is_some() {
-            out.push("enforced-rule".to_string());
-        }
+    if memory_type == "rule" && metadata.get("enforcement").is_some() {
+        out.push("enforced-rule".to_string());
     }
     if memory_type == "fact" {
         if let Some(attempt) = metadata.get("attempt") {
@@ -1743,25 +1760,23 @@ pub fn compute_facets(memory_type: &str, metadata: &serde_json::Value) -> Vec<St
         .and_then(|v| v.as_str())
         .map(|s| !s.trim().is_empty())
         .unwrap_or(false)
+        && !out.contains(&"enforced-rule".to_string())
     {
-        if !out.contains(&"enforced-rule".to_string()) {
-            out.push("enforced-rule".to_string());
-        }
+        out.push("enforced-rule".to_string());
     }
-    if metadata.get("attempt_status").and_then(|v| v.as_str()) == Some("failed") {
-        if !out.contains(&"failed-attempt".to_string()) {
-            out.push("failed-attempt".to_string());
-        }
+    if metadata.get("attempt_status").and_then(|v| v.as_str()) == Some("failed")
+        && !out.contains(&"failed-attempt".to_string())
+    {
+        out.push("failed-attempt".to_string());
     }
     if metadata
         .get("decision_type")
         .and_then(|v| v.as_str())
         .map(|s| !s.trim().is_empty())
         .unwrap_or(false)
+        && !out.contains(&"architecture-decision".to_string())
     {
-        if !out.contains(&"architecture-decision".to_string()) {
-            out.push("architecture-decision".to_string());
-        }
+        out.push("architecture-decision".to_string());
     }
     out
 }
@@ -1777,16 +1792,15 @@ pub struct InferredFacetEntry {
 /// Computes ONLY the rule/fact inferred facets (without copying metadata.facets).
 pub fn inferred_only_facets(memory_type: &str, metadata: &serde_json::Value) -> Vec<String> {
     let mut out = Vec::new();
-    if memory_type == "rule" {
-        if metadata.get("enforcement").is_some()
+    if memory_type == "rule"
+        && (metadata.get("enforcement").is_some()
             || metadata
                 .get("rule_kind")
                 .and_then(|v| v.as_str())
                 .map(|s| !s.trim().is_empty())
-                .unwrap_or(false)
-        {
-            out.push("enforced-rule".to_string());
-        }
+                .unwrap_or(false))
+    {
+        out.push("enforced-rule".to_string());
     }
     if memory_type == "fact" {
         if let Some(attempt) = metadata.get("attempt") {

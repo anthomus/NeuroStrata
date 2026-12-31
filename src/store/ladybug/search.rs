@@ -213,7 +213,11 @@ pub(super) fn rows_by_id<'a>(
 /// `LadybugStore::resolve_legacy_alias` for a caller already inside a turn.
 /// `legacy_alias_in_conn` is the writer's form and refuses protected rows,
 /// which a read must still find.
-fn legacy_alias_for_read(conn: &Connection, namespace: &str, id: &str) -> Result<Option<String>> {
+pub(super) fn legacy_alias_for_read(
+    conn: &Connection,
+    namespace: &str,
+    id: &str,
+) -> Result<Option<String>> {
     if let Some((scoped_namespace, generation, _)) = split_scoped_id(id) {
         if scoped_namespace == namespace && generation_is_closed(conn, namespace, generation)? {
             return Ok(None);
@@ -1895,6 +1899,19 @@ pub(super) const STRUCTURAL_MEMORY_TYPES: [&str; 10] = [
     "action_receipt",
 ];
 
+/// The query condition that drops done task rows before a task query's
+/// LIMIT, so they never take a row of the page. A task's status has no column
+/// of its own yet; it lives in the metadata JSON, matched as text by
+/// [`crate::task::machine::Status::metadata_text`]. The text match also drops
+/// a task whose metadata holds that text under another key; the task tools
+/// write no such key, and a status column would remove the case.
+pub(super) fn task_not_done_sql() -> String {
+    format!(
+        "(m.metadata IS NULL OR NOT m.metadata CONTAINS '{}')",
+        escape_ladybug_string(&crate::task::machine::Status::Done.metadata_text())
+    )
+}
+
 /// The memory types the domain-scoped duplicate checks leave out: the
 /// structural types above, tasks and procedures (each has its own scope), and
 /// the ingested code graph.
@@ -1905,7 +1922,7 @@ pub(crate) fn dedup_excluded_memory_types() -> Vec<&'static str> {
 }
 
 /// The Rust-side row filters of the raw-distance dedup lookup, stated once:
-/// the lookup and the fresh point read of a task row both call this.
+/// every scope of the lookup calls this.
 pub(super) fn raw_distance_row_passes(
     id: &str,
     namespace: &str,
@@ -1927,6 +1944,18 @@ pub(super) fn raw_distance_row_passes(
     // A task row whose metadata could not be parsed has no readable
     // lifecycle, so it is not offered as a live task.
     if memory_type == "task" && crate::rebac::is_damaged_metadata(metadata) {
+        return false;
+    }
+    // Only work that is not done is offered. The query drops done rows
+    // already ([`task_not_done_sql`]); this check also catches a status that
+    // is present but damaged, which the text match cannot see, and any row
+    // whose metadata was stored in another layout.
+    if memory_type == "task"
+        && !matches!(
+            crate::task::gate::stored_task_status(metadata),
+            Some(status) if status != crate::task::machine::Status::Done
+        )
+    {
         return false;
     }
     // ns-748: exclude superseded/staged-unpublished scoped rows.
