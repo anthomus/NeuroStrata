@@ -12,6 +12,7 @@ import { firstChecks, liveChecks, nextChecks } from './first.mjs'
 import { heldCallChecks } from './held-call.mjs'
 import { frozenChecks, outageChecks, resumeChecks } from './outage.mjs'
 import { moreChecks } from './more-cases.mjs'
+import { openclawChecks } from './openclaw.mjs'
 import { clearChecks, sharedChecks } from './shared.mjs'
 
 /** `moot`: why this agent cannot run the session at all in this run. */
@@ -39,7 +40,8 @@ export async function agentChecks(a, session, checks, moot) {
         longChecks[name.replace(/-both$/, '')] ??
         againChecks[name] ??
         blockedChecks[name.replace(/-both$/, '')] ??
-        sharedChecks[name]
+        sharedChecks[name] ??
+        openclawChecks[name]
       )(s, a, s.project ?? a.project)
     }
     await check(`${a.name} ${name}`, needs, limit, judged, { moot })

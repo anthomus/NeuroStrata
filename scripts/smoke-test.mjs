@@ -82,6 +82,7 @@ import {
   worktreeSession
 } from './smoke/shared.mjs'
 import { slowLookup, startReportHangs } from './smoke/held-call.mjs'
+import { quietSession, repoPluginSession } from './smoke/openclaw.mjs'
 import {
   upgrade,
   upgradeChecks,
@@ -248,6 +249,8 @@ const OLDER = [claude, codex, opencode, opencodeCode, copilot]
 const ALL = [...OLDER, ...MORE]
 const planned = [
   ['first', [...ALL, openclaw]],
+  ['quiet', [openclaw]],
+  ['repo-plugin', [openclaw]],
   ['next', ALL],
   ['live', ALL],
   ['down', ALL],
@@ -585,8 +588,27 @@ await agentChecks(
   ]
 )
 
-// OpenClaw runs only its first session: whether its plugin loads at all.
-if (state.agents.includes(openclaw)) await startsAndEnds(openclaw)
+// OpenClaw: whether its plugin loads, stays quiet where NeuroStrata is not
+// used, and is not replaced by a repo's own plugin of the same name.
+if (state.agents.includes(openclaw)) {
+  await startsAndEnds(openclaw)
+  await agentChecks(
+    openclaw,
+    once(() => quietSession(openclaw)),
+    [
+      ['quiet', ['start']],
+      ['quiet-session', ['start']]
+    ]
+  )
+  await agentChecks(
+    openclaw,
+    once(() => repoPluginSession(openclaw)),
+    [
+      ['repo-plugin', ['start']],
+      ['repo-plugin-session', ['start']]
+    ]
+  )
+}
 
 // The other four agents come last, so that they take no time from the checks
 // above, and so does the wait for their installers.
