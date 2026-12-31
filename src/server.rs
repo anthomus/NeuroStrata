@@ -22194,15 +22194,25 @@ mod tests {
             .await;
             let scan = reply.find("search_scan: incomplete");
             let busy = reply.find(&keyword_matches_missing("lexical"));
-            let contract = reply.find("search_contract");
+            let contract = reply
+                .find("search_contract")
+                .expect("the search contract line");
             assert!(scan.is_some() && busy.is_some(), "seeded {seeded}: {reply}");
             assert!(scan < busy, "seeded {seeded}: scan line first: {reply}");
-            if let Some(c) = contract {
-                assert!(
-                    busy < Some(c),
-                    "seeded {seeded}: lines before the contract: {reply}"
-                );
-            }
+            assert!(
+                busy < Some(contract),
+                "seeded {seeded}: lines before the contract: {reply}"
+            );
+            assert_eq!(
+                reply.contains("r1"),
+                seeded,
+                "seeded {seeded}: rows: {reply}"
+            );
+            assert_eq!(
+                reply.contains("No relevant memories found."),
+                !seeded,
+                "seeded {seeded}: empty notice: {reply}"
+            );
         }
     }
 
