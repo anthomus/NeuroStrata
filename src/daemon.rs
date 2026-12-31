@@ -6967,6 +6967,44 @@ mod tests {
         }
     }
 
+    /// A markerless folder inside a home folder without `.git` is refused even
+    /// when the registry names it; a `.NeuroStrata` in it lets the report in.
+    #[tokio::test]
+    async fn session_report_refuses_a_markerless_folder_under_home() {
+        let rig = ReportRig::new("report-home").await;
+        // The rig's folder plays the home folder: it has no `.git`. The rig
+        // holds the env lock the override asks for, and outlives it.
+        let _home = crate::task::override_home_dir_for_test(&rig.root);
+        let project = rig.root.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let emb: Arc<dyn crate::traits::Embedder> = Arc::new(StubEmbedder { dimensions: 8 });
+        crate::registry::cache_project_root(
+            &rig.store,
+            Some(&emb),
+            "ns",
+            &project.to_string_lossy(),
+        )
+        .await;
+        let report = serde_json::json!({"report": {
+            "namespace": "ns", "session_id": "ses-a",
+            "folder": project.to_string_lossy(), "kind": "compact", "reason": "manual"
+        }});
+        let refused = rig
+            .call(crate::server::SESSION_REPORT_TOOL, report.clone())
+            .await;
+        assert_eq!(
+            ReportRig::json_text(&refused)["skipped"],
+            serde_json::json!("folder not authorized")
+        );
+        std::fs::create_dir_all(project.join(".NeuroStrata")).unwrap();
+        let accepted = rig.call(crate::server::SESSION_REPORT_TOOL, report).await;
+        assert_eq!(
+            ReportRig::json_text(&accepted)["ok"],
+            serde_json::json!(true),
+            "{accepted}"
+        );
+    }
+
     /// A compaction over POST /mcp stores the handoff, keeps the claim and
     /// clears the ledger the file touch reads.
     #[tokio::test]
