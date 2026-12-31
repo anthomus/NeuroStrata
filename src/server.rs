@@ -22170,6 +22170,42 @@ mod tests {
         }
     }
 
+    /// A scan cut short and refused keyword reads are both said, in that
+    /// order, before the search contract, whether or not rows come back.
+    #[tokio::test]
+    async fn an_incomplete_scan_and_refused_keyword_reads_are_both_said() {
+        for seeded in [false, true] {
+            let mock = Arc::new(crate::guard::testkit::MockStore::new());
+            mock.init("probe").await.expect("init");
+            if seeded {
+                let vector = StubEmbedder.embed("always use podman").await.unwrap();
+                mock.upsert("probe", "r1", vector, payload("always use podman"))
+                    .await
+                    .expect("seed the rule");
+            }
+            mock.set_search_incomplete(true);
+            mock.set_keyword_busy(Some("lexical"));
+            mock.serve_lexical(false);
+            let reply = handle_search_memory(
+                serde_json::json!({"query": "podman", "namespace": "probe", "mode": "hybrid"}),
+                Arc::new(StubEmbedder),
+                mock.clone(),
+            )
+            .await;
+            let scan = reply.find("search_scan: incomplete");
+            let busy = reply.find(&keyword_matches_missing("lexical"));
+            let contract = reply.find("search_contract");
+            assert!(scan.is_some() && busy.is_some(), "seeded {seeded}: {reply}");
+            assert!(scan < busy, "seeded {seeded}: scan line first: {reply}");
+            if let Some(c) = contract {
+                assert!(
+                    busy < Some(c),
+                    "seeded {seeded}: lines before the contract: {reply}"
+                );
+            }
+        }
+    }
+
     /// On a store whose own search reports the keyword reads refused, a
     /// lexical blend that finds matches clears the line: the reply never
     /// says the matches it shows are missing.

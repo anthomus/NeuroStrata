@@ -1343,8 +1343,8 @@ pub(super) async fn search_inner_with_prefilter(
                 (usize, Option<usize>, f32, f32),
             > = std::collections::HashMap::new();
 
-            // Step 2: directed evidence expansion: four bounded queries, each naming
-            // the relationship with label(e) and its direction with an outgoing flag.
+            // Step 2: directed evidence expansion, seven bounded queries (see
+            // `expansion_queries`).
             // Not domain-filtered: a fact's GOVERNS neighbour is the context that made
             // it worth recalling (the one-hop path of parent spec §4.2.3).
             if !primary_ids.is_empty() {

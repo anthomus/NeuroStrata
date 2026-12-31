@@ -113,6 +113,8 @@ pub struct MockStore {
     lexical_matches: Mutex<bool>,
     /// Whether `search_lexical` is refused as a busy store would refuse it.
     lexical_busy: Mutex<bool>,
+    /// `search_with_domain` reports its scan cut short.
+    search_incomplete: Mutex<bool>,
     /// The `exclude` list of each `list_excluding_types` call, in order, so a
     /// handler test can check that the type filter went to the store.
     excluding_types_calls: Mutex<Vec<Vec<String>>>,
@@ -148,6 +150,7 @@ impl MockStore {
             keyword_busy: Mutex::new(None),
             lexical_matches: Mutex::new(true),
             lexical_busy: Mutex::new(false),
+            search_incomplete: Mutex::new(false),
             excluding_types_calls: Mutex::new(Vec::new()),
             excluding_types_fails: Mutex::new(false),
         }
@@ -156,6 +159,11 @@ impl MockStore {
     /// Make `search_lexical` refuse as a busy store would.
     pub fn set_lexical_busy(&self, busy: bool) {
         *self.lexical_busy.lock().expect("mock store lock") = busy;
+    }
+
+    /// Make `search_with_domain` report its scan cut short (incomplete).
+    pub fn set_search_incomplete(&self, incomplete: bool) {
+        *self.search_incomplete.lock().expect("mock store lock") = incomplete;
     }
 
     /// Make `search_with_domain` report keyword reads refused as busy.
@@ -584,7 +592,7 @@ impl VectorStore for MockStore {
         Ok(DomainSearchOutcome {
             results: chosen_primaries,
             mode,
-            incomplete: false,
+            incomplete: *self.search_incomplete.lock().expect("mock store lock"),
             keyword_busy: *self.keyword_busy.lock().expect("mock store lock"),
             window_filled: false,
         })
