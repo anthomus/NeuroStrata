@@ -662,6 +662,20 @@ async fn existing_ids(
         .map_err(|e| format!("Failed to list memories for id allocation: {}", e))
 }
 
+/// The ids a completion's follow-up tasks must not reuse. Only follow-ups
+/// need them, so a completion without follow-ups skips the whole-namespace
+/// read and gets an empty set.
+async fn follow_up_taken_ids(
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+    follow_ups: usize,
+) -> Result<HashSet<String>, String> {
+    if follow_ups == 0 {
+        return Ok(HashSet::new());
+    }
+    existing_ids(store, namespace).await
+}
+
 /// Mutable access to `metadata.task`, creating/coercing the object if a
 /// hand-edited row lost it.
 fn task_obj_mut(payload: &mut MemoryPayload) -> &mut Map<String, Value> {
@@ -14384,7 +14398,7 @@ pub async fn handle_task_complete(
         .init(&namespace)
         .await
         .map_err(|_| "Failed to initialize table.".to_string())?;
-    let existing_ids_set = existing_ids(&store, &namespace).await?;
+    let existing_ids_set = follow_up_taken_ids(&store, &namespace, follow_up_specs.len()).await?;
     let key = ns_key(&namespace);
     let mut allocated: std::collections::HashSet<String> = existing_ids_set.clone();
     for spec in &follow_up_specs {
@@ -26466,6 +26480,23 @@ mod tests {
             "{:?}",
             run.stale
         );
+    }
+
+    /// A completion lists the namespace for follow-up ids only when it has
+    /// follow-ups.
+    #[tokio::test]
+    async fn follow_up_ids_are_read_only_for_follow_ups() {
+        use crate::guard::testkit::MockStore;
+
+        let mock = Arc::new(MockStore::new());
+        let store: Arc<dyn VectorStore> = mock.clone();
+        assert!(follow_up_taken_ids(&store, "MyProj", 0)
+            .await
+            .unwrap()
+            .is_empty());
+        assert_eq!(mock.list_calls(), 0, "no follow-ups, no listing");
+        follow_up_taken_ids(&store, "MyProj", 2).await.unwrap();
+        assert_eq!(mock.list_calls(), 1, "follow-ups read the taken ids once");
     }
 
     /// The push gate asks the store for the narrowed listing, never the whole
