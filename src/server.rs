@@ -1956,7 +1956,7 @@ fn keyword_matches_missing(mode: &str) -> String {
         .map(|mode| format!("mode \"{mode}\""))
         .collect();
     format!(
-        "Keyword matches are missing because the database was busy. To get them, call neurostrata_search_memory with the same query and {}.",
+        "Keyword matches are missing because the database was busy. To get them, call neurostrata_search_memory with the same query and {}{SAME_LOOKUP_ARGS}.",
         modes.join(", then again with ")
     )
 }
@@ -1968,7 +1968,7 @@ fn both_refused_indexes_are_named() {
         keyword_matches_missing("lexical+lexical-inhouse"),
         "Keyword matches are missing because the database was busy. To get them, call \
          neurostrata_search_memory with the same query and mode \"lexical\", then again with \
-         mode \"lexical-inhouse\"."
+         mode \"lexical-inhouse\", with the same arguments as before."
     );
 }
 
