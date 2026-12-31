@@ -50519,6 +50519,10 @@ mod tests {
                 reply.starts_with("BLOCKED (Registry Ambiguity): task_claim refuses"),
                 "repeat {repeat}: {reply}"
             );
+            assert!(
+                reply.ends_with("Nothing was changed."),
+                "repeat {repeat}: {reply}"
+            );
             let (_, after) = inner.get("MyProj", &id).await.unwrap().unwrap();
             assert_eq!(after.metadata, before.metadata, "repeat {repeat}: {reply}");
         }
@@ -50559,6 +50563,10 @@ mod tests {
                 "call {call}: {reply}"
             );
             assert!(reply.contains(refused), "call {call}: {reply}");
+            assert!(
+                reply.ends_with("Nothing was changed."),
+                "call {call}: {reply}"
+            );
             let (_, after) = inner.get("MyProj", &id).await.unwrap().unwrap();
             assert_eq!(after.metadata, before.metadata, "call {call}: {reply}");
         }
