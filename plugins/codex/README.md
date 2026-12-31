@@ -36,7 +36,7 @@ That writes this entry to your own Codex config:
 command = "/absolute/path/to/neurostrata-mcp"
 ```
 
-NeuroStrata does not write the entry. When it wires the Codex plugin (`neurostrata-mcp hooks install`, `neurostrata_bootstrap`, `neurostrata_task_setup`, `neurostrata_get_snapshot`), it checks both files. With no entry, `hooks install` and the snapshot print the command above with this program's path. If either file has a broken entry, or one whose absolute `command` does not exist or is not a file, they name that file for you to fix. For a broken project entry, `codex mcp add` would not help, since a trusted project's `.codex/config.toml` overrides your own config; a stale `command` in your own config can be re-added with it.
+NeuroStrata does not write the entry. When it wires the Codex plugin (`neurostrata-mcp hooks install`, `neurostrata_bootstrap`, `neurostrata_task_setup`, `neurostrata_get_snapshot`), it checks both files. With no entry, `hooks install` and the snapshot print the command above with this program's path. If either file has a broken entry, or one whose absolute `command` does not exist or is not a file, they name that file for you to fix. For a project entry that sets a broken `command` or `url`, `codex mcp add` would not help, since a trusted project's `.codex/config.toml` overrides your own config; a stale `command` in your own config can be re-added with it.
 
 Codex reads a project's `.codex/config.toml` only when the project is trusted.
 
@@ -49,7 +49,7 @@ The plugin reads from `~/.codex/config.toml` or accepts inline config:
 [plugins.neurostrata-codex]
 namespace = "NeuroStrata"
 endpoint = "http://127.0.0.1:34343/mcp"
-bearerToken = null  # or path to token file
+# bearerToken = "..."  # or tokenFile = "/path/to/token"
 strictMode = true
 requestTimeoutMs = 5000
 
