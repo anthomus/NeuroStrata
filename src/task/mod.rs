@@ -752,16 +752,34 @@ async fn follow_up_committed(
     child_id: &str,
     parent_id: &str,
 ) -> bool {
-    match store.get(namespace, parent_id).await {
-        Ok(Some((_, parent))) => parent
-            .metadata
-            .get("task")
-            .and_then(|t| t.get("committed_follow_ups"))
-            .and_then(Value::as_array)
-            .map(|ids| ids.iter().any(|v| v.as_str() == Some(child_id)))
-            .unwrap_or(false),
-        _ => false,
-    }
+    try_follow_up_committed(store, namespace, child_id, parent_id)
+        .await
+        .unwrap_or(false)
+}
+
+/// [`follow_up_committed`], with a failed parent read returned as an error
+/// for a caller that must not read it as "not committed". A missing parent
+/// is still `Ok(false)`.
+async fn try_follow_up_committed(
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+    child_id: &str,
+    parent_id: &str,
+) -> Result<bool, String> {
+    let parent = store
+        .get(namespace, parent_id)
+        .await
+        .map_err(|e| format!("could not read parent '{}': {}", parent_id, e))?;
+    Ok(parent
+        .and_then(|(_, parent)| {
+            parent
+                .metadata
+                .get("task")
+                .and_then(|t| t.get("committed_follow_ups"))
+                .and_then(Value::as_array)
+                .map(|ids| ids.iter().any(|v| v.as_str() == Some(child_id)))
+        })
+        .unwrap_or(false))
 }
 
 /// A child row written by a completion that has not committed yet. The flag
@@ -12484,13 +12502,20 @@ async fn task_list_with_warnings(
         None => None,
     };
     // The bulk listing can drop the parent that committed a staged follow-up
-    // too, so for the `id` row its parent's commit list is read directly.
+    // too, so for the `id` row its parent's commit list is read directly. A
+    // staged row that names no parent stays hidden, as in the bulk listing,
+    // and a failed parent read is an error, not an empty listing.
     if let Some(row) = &exact_row {
-        if follow_up_is_staged(&row.payload)
-            && !committed.contains(&row.id)
-            && follow_up_may_proceed(&store, &namespace, &row.id, &row.payload).await
-        {
-            committed.insert(row.id.clone());
+        if follow_up_is_staged(&row.payload) && !committed.contains(&row.id) {
+            if let Some(parent) = spawned_from_of(&row.payload) {
+                match try_follow_up_committed(&store, &namespace, &row.id, &parent).await {
+                    Ok(true) => {
+                        committed.insert(row.id.clone());
+                    }
+                    Ok(false) => {}
+                    Err(e) => return format!("ERROR: {e}"),
+                }
+            }
         }
     }
     let mut tasks: Vec<&SearchResult> = match &id_filter {

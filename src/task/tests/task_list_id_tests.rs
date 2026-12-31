@@ -535,17 +535,10 @@ async fn task_list_id_reports_a_failed_brief_read() {
     assert!(!reply.contains("\"tasks\""), "{reply}");
 }
 
-/// A staged follow-up whose parent committed it is listed by `id` even when
-/// the bulk listing drops that parent (it keeps one generation per bare id):
-/// the parent's commit list is read directly, as task_claim does.
-#[tokio::test]
-async fn task_list_id_lists_a_committed_follow_up_whose_parent_the_bulk_listing_drops() {
-    let dir = tempfile::tempdir().expect("temp dir");
-    let ladybug = Arc::new(
-        crate::store::ladybug::LadybugStore::for_testing(dir.path().join("db"), 4)
-            .expect("open temp database"),
-    );
-    let store: Arc<dyn VectorStore> = ladybug.clone();
+/// `MyProj::1::p` (done) committed `MyProj-child`, and `MyProj::2::p` makes
+/// the bulk listing drop it; `MyProj-staged` is a staged child `MyProj::2::p`
+/// never committed.
+async fn seed_a_dropped_committing_parent(store: &Arc<dyn VectorStore>) {
     store.init("global").await.expect("create the schema");
     let staged = |parent: &str| {
         json!({ "status": "open", "priority": 1, "follow_up_staged": true,
@@ -561,8 +554,22 @@ async fn task_list_id_lists_a_committed_follow_up_whose_parent_the_bulk_listing_
         ("MyProj-child", staged("MyProj::1::p")),
         ("MyProj-staged", staged("MyProj::2::p")),
     ] {
-        upsert_task_row(&store, "MyProj", id, id, task, json!({})).await;
+        upsert_task_row(store, "MyProj", id, id, task, json!({})).await;
     }
+}
+
+/// A staged follow-up whose parent committed it is listed by `id` even when
+/// the bulk listing drops that parent (it keeps one generation per bare id):
+/// the parent's commit list is read directly, as task_claim does.
+#[tokio::test]
+async fn task_list_id_lists_a_committed_follow_up_whose_parent_the_bulk_listing_drops() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let ladybug = Arc::new(
+        crate::store::ladybug::LadybugStore::for_testing(dir.path().join("db"), 4)
+            .expect("open temp database"),
+    );
+    let store: Arc<dyn VectorStore> = ladybug.clone();
+    seed_a_dropped_committing_parent(&store).await;
     let bulk = listed(
         &store,
         json!({ "namespace": "MyProj", "include_done": true }),
@@ -590,4 +597,62 @@ async fn task_list_id_lists_a_committed_follow_up_whose_parent_the_bulk_listing_
     assert_eq!(hidden["count"], json!(0), "{hidden}");
     drop(store);
     drop(ladybug);
+}
+
+/// With `id`, a failed read of a staged follow-up's parent is an error, not
+/// an empty listing that reads like an unknown id.
+#[tokio::test]
+async fn task_list_id_reports_a_failed_parent_read() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let ladybug = Arc::new(
+        crate::store::ladybug::LadybugStore::for_testing(dir.path().join("db"), 4)
+            .expect("open temp database"),
+    );
+    let inner: Arc<dyn VectorStore> = ladybug.clone();
+    seed_a_dropped_committing_parent(&inner).await;
+    let store: Arc<dyn VectorStore> = Arc::new(FaultStore {
+        fail_get_id: Some("MyProj::1::p".to_string()),
+        ..FaultStore::new(inner.clone())
+    });
+    let reply = handle_task_list(
+        json!({ "namespace": "MyProj", "id": "MyProj-child" }),
+        store.clone(),
+    )
+    .await;
+    assert!(reply.starts_with("ERROR:"), "{reply}");
+    assert!(reply.contains("injected get failure"), "{reply}");
+    assert!(!reply.contains("\"count\":0"), "{reply}");
+    drop(store);
+    drop(inner);
+    drop(ladybug);
+}
+
+/// A staged row whose `spawned_from` is missing, empty or not a string names
+/// no parent that could have committed it, so `id` hides it, as the bulk
+/// listing does.
+#[tokio::test]
+async fn task_list_id_hides_a_staged_row_with_no_parent() {
+    let store = store_with_namespace("MyProj").await;
+    for (id, parent) in [
+        ("MyProj-none", None),
+        ("MyProj-empty", Some(json!(""))),
+        ("MyProj-number", Some(json!(7))),
+    ] {
+        let mut task = json!({ "status": "open", "priority": 1, "follow_up_staged": true });
+        if let Some(parent) = parent {
+            task["spawned_from"] = parent;
+        }
+        upsert_task_row(&store, "MyProj", id, id, task, json!({})).await;
+    }
+    for id in ["MyProj-none", "MyProj-empty", "MyProj-number"] {
+        let bulk = listed(&store, json!({ "namespace": "MyProj" })).await;
+        assert!(!listed_ids(&bulk).contains(&id), "bulk {id}: {bulk}");
+        for args in [
+            json!({ "namespace": "MyProj", "id": id }),
+            json!({ "namespace": "MyProj", "id": id, "ready": true }),
+        ] {
+            let list = listed(&store, args.clone()).await;
+            assert_eq!(list["count"], json!(0), "{args}: {list}");
+        }
+    }
 }
