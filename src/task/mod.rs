@@ -50272,17 +50272,17 @@ mod tests {
         async fn init(&self, namespace: &str) -> anyhow::Result<()> {
             self.inner.init(namespace).await
         }
-        async fn nearest_by_raw_distance(
+        async fn nearest_page_by_raw_distance(
             &self,
             namespace: &str,
             vector: Vec<f32>,
             query: crate::traits::RawDistanceQuery,
-        ) -> anyhow::Result<Vec<crate::traits::RawDistanceCandidate>> {
+        ) -> anyhow::Result<crate::traits::RawDistancePage> {
             if let Some(message) = &self.fail_raw_distance {
                 anyhow::bail!("{message}");
             }
             self.inner
-                .nearest_by_raw_distance(namespace, vector, query)
+                .nearest_page_by_raw_distance(namespace, vector, query)
                 .await
         }
         async fn active_generation_snapshot(
