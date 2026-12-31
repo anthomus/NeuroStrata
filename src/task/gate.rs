@@ -908,7 +908,41 @@ pub fn self_test() -> SelfTestReport {
     self_test_with(&["done_without_extraction", "in_progress", "p0_open_over_24h"])
 }
 
-/// Runs the engine against a store: one `list`, no embedder, milliseconds.
+/// The memory types the gate reads only when a row names one of
+/// [`GATE_METADATA_KEYS`]: the ingested code and document graph and the
+/// guard's event log, which outnumber a project's tasks and rules many times
+/// over. The gate's checks look at task and rule rows by type and at any other
+/// row only through those keys, so leaving the rest out changes no report.
+const GATE_SKIPPED_TYPES: &[&str] = &[
+    "code_ast",
+    "symbol",
+    "file",
+    "directory",
+    "doc_section",
+    "markdown",
+    "guard_event",
+    "guard_event_drop",
+    "guard_event_quarantine",
+];
+
+/// The metadata keys that bring a row of a skipped type back: a lesson's
+/// `extracted_from`, the stale advisory's `stale_after`, and the
+/// `supersedes` and `superseded_by` links a work's lineage follows.
+const GATE_METADATA_KEYS: &[&str] = &["extracted_from", "stale_after", "supersede"];
+
+/// The rows of `namespace` the gate and Lock 2 read: every row except those
+/// of [`GATE_SKIPPED_TYPES`] that name none of [`GATE_METADATA_KEYS`], in the
+/// order `list` gives them.
+pub(crate) async fn gate_rows(
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+) -> anyhow::Result<Vec<SearchResult>> {
+    store
+        .list_excluding_types(namespace, GATE_SKIPPED_TYPES, GATE_METADATA_KEYS)
+        .await
+}
+
+/// Runs the engine against a store: one listing, no embedder.
 pub async fn run(store: &Arc<dyn VectorStore>, namespace: &str) -> Result<GateReport, String> {
     run_scoped(store, namespace, None).await
 }
@@ -918,8 +952,7 @@ pub async fn run_scoped(
     namespace: &str,
     scope: Option<&GateScope>,
 ) -> Result<GateReport, String> {
-    let memories = store
-        .list(namespace, None, None)
+    let memories = gate_rows(store, namespace)
         .await
         .map_err(|e| format!("could not list tasks in '{}': {}", namespace, e))?;
     Ok(evaluate_scoped(

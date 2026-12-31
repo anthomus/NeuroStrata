@@ -13507,8 +13507,7 @@ pub async fn handle_task_complete(
     }
 
     let list_now = || async {
-        store
-            .list(&namespace, None, None)
+        gate::gate_rows(&store, &namespace)
             .await
             .map_err(|e| format!("Failed to list memories in '{}': {}", namespace, e))
     };
@@ -26304,6 +26303,107 @@ mod tests {
         assert!(!crate::server::is_zero_action_exempt_shell_payload(
             "edit", "git push"
         ));
+    }
+
+    /// The gate and Lock 2 read only the rows they use, and that changes no
+    /// report: a row of a skipped type still counts when it names a lesson, a
+    /// stale_after or a lineage link, and a plain one is left out.
+    #[tokio::test]
+    async fn gate_rows_keep_every_row_the_gate_reads() {
+        let store = store_with_namespace("MyProj").await;
+        let now = chrono::Utc::now().timestamp();
+        let put = |id: &'static str, memory_type: &'static str, metadata: Value| {
+            let store = store.clone();
+            async move {
+                let vector = StubEmbedder.embed(id).await.unwrap();
+                store
+                    .upsert(
+                        "MyProj",
+                        id,
+                        vector,
+                        MemoryPayload {
+                            content: format!("row {id}"),
+                            user_id: "kenton".to_string(),
+                            memory_type: memory_type.to_string(),
+                            agent_name: None,
+                            location: String::new(),
+                            location_lines: String::new(),
+                            metadata,
+                        },
+                    )
+                    .await
+                    .expect("seed the row");
+            }
+        };
+        let done = |extra: Value| {
+            let mut meta = json!({ "task": { "status": "done", "created_at": now } });
+            if let (Some(m), Some(e)) = (meta.as_object_mut(), extra.as_object()) {
+                m.extend(e.clone());
+            }
+            meta
+        };
+        // Lesson held by a document row.
+        put("t-lesson-doc", "task", done(json!({}))).await;
+        put(
+            "doc-lesson",
+            "doc_section",
+            json!({ "extracted_from": ["t-lesson-doc"] }),
+        )
+        .await;
+        // Lineage through a code row: the lesson names the oldest id.
+        put("t-new", "task", done(json!({ "supersedes": ["ast-mid"] }))).await;
+        put("ast-mid", "code_ast", json!({ "supersedes": ["t-orig"] })).await;
+        put("fact-orig", "fact", json!({ "extracted_from": ["t-orig"] })).await;
+        // No lesson anywhere: still blocks.
+        put("t-owes", "task", done(json!({}))).await;
+        // Stale advisory on an event row.
+        put(
+            "ev-stale",
+            "guard_event",
+            json!({ "stale_after": now - 3600 }),
+        )
+        .await;
+        // Plain bulk rows the gate never reads.
+        put("ev-plain", "guard_event", json!({ "action": "Bash" })).await;
+        put("ast-plain", "code_ast", json!({})).await;
+
+        let narrowed = gate::gate_rows(&store, "MyProj").await.unwrap();
+        let ids: Vec<&str> = narrowed.iter().map(|r| r.id.as_str()).collect();
+        for kept in [
+            "t-lesson-doc",
+            "doc-lesson",
+            "t-new",
+            "ast-mid",
+            "fact-orig",
+            "t-owes",
+            "ev-stale",
+        ] {
+            assert!(ids.contains(&kept), "{kept} missing from {ids:?}");
+        }
+        for skipped in ["ev-plain", "ast-plain"] {
+            assert!(
+                !ids.contains(&skipped),
+                "{skipped} should be left out: {ids:?}"
+            );
+        }
+
+        let full = store.list("MyProj", None, None).await.unwrap();
+        let expected = gate::evaluate(&full, now).validate_json();
+        assert_eq!(gate::evaluate(&narrowed, now).validate_json(), expected);
+        let run = gate::run_scoped(&store, "MyProj", None).await.unwrap();
+        assert_eq!(run.validate_json(), expected);
+        let owed: Vec<&str> = run
+            .violations
+            .iter()
+            .filter(|v| v.kind == "done_without_extraction")
+            .map(|v| v.id.as_str())
+            .collect();
+        assert_eq!(owed, vec!["t-owes"], "{:?}", run.violations);
+        assert!(
+            run.stale.iter().any(|v| v.id == "ev-stale"),
+            "{:?}",
+            run.stale
+        );
     }
 
     #[tokio::test]
