@@ -10966,7 +10966,7 @@ pub async fn task_claim_with_delivery(
                 Ok(r) => r,
                 Err(e) => {
                     return format!(
-                        "BLOCKED (Registry Ambiguity): task_claim refuses because the namespace registry root is ambiguous/unreadable: {e}"
+                        "BLOCKED (Registry Ambiguity): task_claim refuses because the namespace registry root is ambiguous/unreadable: {e}. The task was not changed."
                     );
                 }
             };
@@ -11097,6 +11097,18 @@ pub async fn task_claim_with_delivery(
             scope,
         }) => (took_over_worktree, scope_root, scope),
     };
+    // Read before the save, so a refusal never reports BLOCKED for a claim
+    // already committed, and before the graph context, so a refused claim
+    // does not build it for nothing.
+    let explicit_root = explicit_root_arg(&args).map(std::path::PathBuf::from);
+    let registry_root = match registry_project_root(&store, &namespace).await {
+        Ok(r) => r,
+        Err(e) => {
+            return format!(
+                "BLOCKED (Registry Ambiguity): task_claim refuses because the namespace registry root is ambiguous/unreadable: {e}. The task was not changed."
+            );
+        }
+    };
 
     // No re-read guard here: the per-task claim lock above is held across
     // this save, so no claim-path writer can interleave between the load
@@ -11134,17 +11146,6 @@ pub async fn task_claim_with_delivery(
         );
         obj.insert(CLAIM_PRINCIPAL_KEY.to_string(), record);
     }
-    // Read before the save: a refusal after it would report BLOCKED for a
-    // claim already committed.
-    let explicit_root = explicit_root_arg(&args).map(std::path::PathBuf::from);
-    let registry_root = match registry_project_root(&store, &namespace).await {
-        Ok(r) => r,
-        Err(e) => {
-            return format!(
-                "BLOCKED (Registry Ambiguity): task_claim refuses because the namespace registry root is ambiguous/unreadable: {e}"
-            );
-        }
-    };
     // Sanitize before saving: drop entries whose row visibility/retirement
     // cannot be verified.
     task.payload = task_payload_without_retired_entries(&store, &namespace, &task.payload).await;
@@ -12133,7 +12134,7 @@ pub async fn handle_task_update(
             Ok(r) => r,
             Err(e) => {
                 return format!(
-                    "BLOCKED (Registry Ambiguity): task_update refuses because the namespace registry root is ambiguous/unreadable: {e}"
+                    "BLOCKED (Registry Ambiguity): task_update refuses because the namespace registry root is ambiguous/unreadable: {e}. The task was not changed."
                 );
             }
         };
@@ -12149,7 +12150,7 @@ pub async fn handle_task_update(
             Ok(r) => r,
             Err(e) => {
                 return format!(
-                    "BLOCKED (Registry Ambiguity): task_update refuses because the task scope is ambiguous/unreadable: {e}"
+                    "BLOCKED (Registry Ambiguity): task_update refuses because the task scope is ambiguous/unreadable: {e}. The task was not changed."
                 );
             }
         };
@@ -50514,6 +50515,10 @@ mod tests {
                 reply.starts_with("BLOCKED (Registry Ambiguity): task_claim refuses"),
                 "repeat {repeat}: {reply}"
             );
+            assert!(
+                reply.ends_with("The task was not changed."),
+                "repeat {repeat}: {reply}"
+            );
             let (_, after) = inner.get("MyProj", &id).await.unwrap().unwrap();
             assert_eq!(after.metadata, before.metadata, "repeat {repeat}: {reply}");
         }
@@ -50554,6 +50559,10 @@ mod tests {
                 "call {call}: {reply}"
             );
             assert!(reply.contains(refused), "call {call}: {reply}");
+            assert!(
+                reply.ends_with("The task was not changed."),
+                "call {call}: {reply}"
+            );
             let (_, after) = inner.get("MyProj", &id).await.unwrap().unwrap();
             assert_eq!(after.metadata, before.metadata, "call {call}: {reply}");
         }
