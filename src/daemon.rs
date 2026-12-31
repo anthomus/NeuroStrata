@@ -2847,11 +2847,11 @@ struct TaskGateReq {
 
 /// POST /tasks/gate -- what the pre-push hook sees (section 4).
 ///
-/// Metadata-only by construction: the same `gate::run` the MCP validate tool
-/// and the CLI use, one `list` scan, no embedder -- so it answers inside a
-/// `git push`. Returns `{ok, violations}`; if the tasks cannot be listed at
-/// all that is a 500, because a gate that cannot see the work must never
-/// report it clean.
+/// Metadata-only by construction: the gate engine the MCP validate tool uses,
+/// over the same listing as the CLI (`gate::run_scoped`: only the rows the
+/// engine reads), no embedder -- so it answers inside a `git push`. Returns
+/// `{ok, violations}`; if the tasks cannot be listed at all that is a 500,
+/// because a gate that cannot see the work must never report it clean.
 async fn handle_tasks_gate(
     State(state): State<AppState>,
     Json(req): Json<TaskGateReq>,

@@ -26468,6 +26468,65 @@ mod tests {
         );
     }
 
+    /// The push gate asks the store for the narrowed listing, never the whole
+    /// namespace, and never skips the rows its checks or replies read by type.
+    #[tokio::test]
+    async fn the_push_gate_asks_for_the_narrowed_listing() {
+        use crate::guard::testkit::MockStore;
+
+        let mock = Arc::new(MockStore::new());
+        let store: Arc<dyn VectorStore> = mock.clone();
+        gate::run_scoped(&store, "MyProj", None).await.unwrap();
+        let calls = mock.excluding_types_calls();
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        let skipped = &calls[0];
+        for bulk in ["code_ast", "doc_section", "guard_event"] {
+            assert!(skipped.iter().any(|t| t == bulk), "{skipped:?}");
+        }
+        for read in ["task", "rule", "fact"] {
+            assert!(!skipped.iter().any(|t| t == read), "{skipped:?}");
+        }
+    }
+
+    /// Lock 2 finds a lesson held only by a row of a skipped type, through
+    /// the narrowed listing `task_complete` reads.
+    #[tokio::test]
+    async fn task_complete_accepts_a_lesson_held_by_a_document_row() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim_as(&store, &id, "ses_a").await;
+        let vector = StubEmbedder.embed("doc lesson").await.unwrap();
+        store
+            .upsert(
+                "MyProj",
+                "doc-lesson",
+                vector,
+                MemoryPayload {
+                    content: "the lesson, written in a document".to_string(),
+                    user_id: "kenton".to_string(),
+                    memory_type: "doc_section".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: json!({ "extracted_from": [id.clone()] }),
+                },
+            )
+            .await
+            .expect("seed the lesson");
+
+        let reply = handle_task_complete(
+            json!({ "namespace": "MyProj", "id": id, "session_id": "ses_a", "reason": "shipped" }),
+            emb(),
+            store.clone(),
+            None,
+            quiet_bus(),
+        )
+        .await
+        .expect("the document row's lesson satisfies Lock 2");
+        let done: Value = serde_json::from_str(&reply).expect(&reply);
+        assert_eq!(done["task"]["status"], "done", "{reply}");
+    }
+
     #[tokio::test]
     async fn holderless_open_to_in_progress_update_stays_unattributed_and_fails_closed() {
         let store = store_with_namespace("MyProj").await;
