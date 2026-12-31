@@ -1019,10 +1019,12 @@ pub fn task_summary(id: &str, payload: &MemoryPayload, with_history: bool) -> Va
     if with_history {
         // A task with no notes yet has no history field: an empty list, as
         // its history_count of 0 says.
-        summary["history"] = if history.is_null() {
-            json!([])
-        } else {
-            history
+        // Notes carry their index here too, so a task_list row and a
+        // task_get page name the same note the same way.
+        summary["history"] = match &history {
+            Value::Null => json!([]),
+            Value::Array(notes) => json!(notes_page::all_notes(notes)),
+            _ => history,
         };
     } else {
         summary["history_count"] = json!(history.as_array().map_or(0, Vec::len));
@@ -12393,7 +12395,7 @@ fn fresh_claim_summary(id: &str, payload: &MemoryPayload) -> Value {
         if let Some(oldest) = notes_page::put_recent(obj, &notes).filter(|&i| i > 0) {
             obj.insert(
                 "older_notes".to_string(),
-                json!(notes_page::older_notes_hint(oldest, oldest)),
+                json!(notes_page::older_notes_hint(oldest)),
             );
         }
     }
@@ -32942,7 +32944,11 @@ mod tests {
         )
         .await;
         let full: Value = serde_json::from_str(&full_text).unwrap();
-        assert_eq!(full["tasks"][0]["history"], history);
+        // The same notes, each with its index, as task_get gives them.
+        assert_eq!(
+            full["tasks"][0]["history"],
+            json!(notes_page::all_notes(history.as_array().unwrap()))
+        );
         assert!(full["tasks"][0].get("history_count").is_none());
         let list_sizes = (text.len(), full_text.len());
 
