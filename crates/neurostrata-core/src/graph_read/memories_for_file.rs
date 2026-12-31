@@ -403,9 +403,6 @@ fn next_action(
 ///
 /// At most three actions are emitted. An ordinary single-file edit (no
 /// triggers) emits an empty `next_actions` plus a `suppressed_reason`.
-// Only tests/graph_read/memories_for_file_test.rs calls it; the daemon uses
-// `recommended_next_actions_with_diff`.
-#[cfg(test)]
 pub fn recommended_next_actions(
     blast_radius_count: usize,
     bridge_ids: &[String],
