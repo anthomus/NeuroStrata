@@ -2018,6 +2018,14 @@ export type FileOpHandler = (op: FileOperation) => Promise<FileOpResult>;
 export type TurnEndHandler = (turn: ConversationTurn) => Promise<void>;
 declare const _default: {
     id: string;
+    name: string;
+    description: string;
+    register: (api: {
+        on: (hook: string, handler: (...args: never[]) => unknown) => void;
+    }) => void;
+    beforePromptBuild: (_event: unknown, ctx?: Record<string, unknown>) => Promise<{
+        appendSystemContext: string;
+    } | undefined>;
     setup: (ctx: (Partial<OpenClawPluginContext> & Record<string, unknown>) | undefined) => Promise<void>;
     initialize: (ctx: (Partial<OpenClawPluginContext> & Record<string, unknown>) | undefined) => Promise<void>;
     handleHookEvent: (event: Record<string, unknown>) => Promise<Record<string, unknown>>;
