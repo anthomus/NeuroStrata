@@ -468,6 +468,7 @@ async fn a_replaced_staged_follow_up_is_not_activated() {
                 task_meta,
                 top_level: Map::new(),
                 surface: "test_follow_up",
+                vector: None,
             })
             .await
             .expect("a parked child");
@@ -573,6 +574,7 @@ async fn a_retired_staged_follow_up_is_not_activated() {
             task_meta,
             top_level: Map::new(),
             surface: "test_follow_up",
+            vector: None,
         })
         .await
         .expect("a parked child");
