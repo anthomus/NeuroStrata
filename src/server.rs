@@ -39168,9 +39168,10 @@ mod context_plan_tests {
         );
     }
 
-    /// A refused memory this context already holds is not sent again, so no
-    /// line asks for its side links: it came earlier with its links, or with
-    /// the line in that reply. The file still says its reads were refused.
+    /// A refused memory this context already holds is not sent again, so this
+    /// reply adds no line for it (an earlier task brief may have sent it
+    /// without side links: neurostrata-0kx9). The file still says its reads
+    /// were refused.
     #[test]
     fn the_missing_links_line_skips_a_memory_already_delivered() {
         let entry = serde_json::json!({"path": "a.rs", "memories": [], "not_shown": [], "side_links_missing": true});
