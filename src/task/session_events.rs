@@ -2159,10 +2159,11 @@ pub(crate) fn latest_handoff(row: &SearchResult) -> Option<Value> {
 /// Notes are ranked by the event time in their header, not by claim time:
 /// `end` and `compact` write the note on the task the session last worked
 /// on, which need not be its latest claim, and a report delivered late keeps
-/// its event time there (the entry's `at` is the write time, used only when
-/// the header has none). Only task rows the caller may read count, and
-/// archived ones do not. A session with tasks of its own never falls through to
-/// another session's handoff, even when its own tasks carry no note.
+/// its event time there while the daemon trusts it (the entry's `at` is the
+/// write time, used only when the header has none). Archived rows and rows
+/// that are not tasks do not count, and only a note the caller may read is
+/// shown. A session with tasks of its own never falls through to another
+/// session's handoff, even when it may not read them or they carry no note.
 ///
 /// F0534 (#746): the folder arm is deliberately FOLDER-scoped, not
 /// holder-scoped. A claim no session works on is free work: its handoff is
@@ -2186,14 +2187,14 @@ pub(crate) fn handoffs_for(
         if !gate::is_task(row)
             || gate::task_status(row) != Status::InProgress
             || crate::lexical::archived_flag(&row.payload.metadata)
-            || !crate::rebac::can_read_memory(
-                principal,
-                &row.payload.user_id,
-                &row.payload.metadata,
-            )
         {
             continue;
         }
+        // Read only after ownership: a session's own task it may not read
+        // still means it has a task, so it shows none rather than another
+        // session's.
+        let readable =
+            crate::rebac::can_read_memory(principal, &row.payload.user_id, &row.payload.metadata);
         let Some(value) = row.payload.metadata.get("task") else {
             continue;
         };
@@ -2203,11 +2204,11 @@ pub(crate) fn handoffs_for(
         let state = claim::state(&c, claim::updated_at_of(Some(value), now), now);
         if c.holder.session_id == session {
             if c.ended.is_none() || matches!(state, KernelClaimState::EndedByHolderSession) {
-                own.push(row);
+                own.push((row, readable));
             }
             continue;
         }
-        if matches!(state, KernelClaimState::Live) {
+        if matches!(state, KernelClaimState::Live) || !readable {
             continue;
         }
         let in_folder = claim::scope_of(Some(value))
@@ -2215,12 +2216,13 @@ pub(crate) fn handoffs_for(
             .filter(|w| !w.is_empty())
             .is_some_and(|w| crate::paths::same_location(&w, folder));
         if in_folder {
-            free.push(row);
+            free.push((row, true));
         }
     }
     let pool = if own.is_empty() { free } else { own };
     pool.into_iter()
-        .filter_map(latest_handoff)
+        .filter(|(_, readable)| *readable)
+        .filter_map(|(row, _)| latest_handoff(row))
         .max_by_key(|h| {
             let note = h["note"].as_str().unwrap_or("");
             let event = handoff_parts(note)

@@ -438,4 +438,12 @@ fn a_start_ranks_by_event_time_and_skips_rows_it_may_not_show() {
     // The reader the row names still gets it.
     let shown = handoffs_for(&rows, "ses-new", "/repo/one", "alice", NOW);
     assert_eq!(ids(&shown), vec!["t-hidden"], "{shown:?}");
+
+    // A session's own task it may not read is still its task: it shows
+    // nothing rather than another session's handoff.
+    let mut own_hidden = handoff_row("t-own-hidden", "ses-new", Some("/repo/one"), None, NOW);
+    own_hidden.payload.metadata["visible_to"] = json!(["alice"]);
+    let free = handoff_row("t-free", "ses-a", Some("/repo/one"), Some(NOW - 5), NOW);
+    let shown = handoffs_for(&[own_hidden, free], "ses-new", "/repo/one", "bob", NOW);
+    assert!(shown.is_empty(), "{shown:?}");
 }

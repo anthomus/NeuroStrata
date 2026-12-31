@@ -756,3 +756,32 @@ async fn a_replaced_handoff_keeps_its_index_in_paged_reads() {
     put_recent(&mut obj, task["history"].as_array().unwrap());
     assert_eq!(obj["last_handoff"]["index"], json!(index), "{obj:?}");
 }
+
+/// A start reply shows a handoff only from a task the reporting principal
+/// may read: the read check runs with the report's principal.
+#[tokio::test]
+async fn a_start_shows_no_handoff_from_a_task_its_principal_may_not_read() {
+    let f = fixture().await;
+    seed(&f.store, "t-secret", ("ses-a", None), &f.root(), NOW - 90).await;
+    let end = send(&f, "admin", event("end", "ses-a", &f.root()), NOW + 5).await;
+    assert_eq!(end["ok"], json!(true), "{end}");
+    let (task, vector) = load_task(&f.store, NS, "t-secret").await.unwrap();
+    let mut payload = task.payload.clone();
+    payload.metadata["visible_to"] = json!(["alice"]);
+    save_task(&f.store, NS, "t-secret", vector, payload)
+        .await
+        .unwrap();
+    let shown = |reply: &Value| -> Vec<String> {
+        reply["handoffs"]
+            .as_array()
+            .unwrap_or_else(|| panic!("a start reply carries handoffs: {reply}"))
+            .iter()
+            .filter_map(|h| h["task_id"].as_str().map(str::to_string))
+            .collect()
+    };
+    let later = NOW + 2 * 86_400;
+    let bob = send(&f, "bob", event("start", "ses-b", &f.root()), later).await;
+    assert!(shown(&bob).is_empty(), "{bob}");
+    let alice = send(&f, "alice", event("start", "ses-c", &f.root()), later).await;
+    assert_eq!(shown(&alice), vec!["t-secret"], "{alice}");
+}
